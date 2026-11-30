@@ -17,7 +17,7 @@ use std::{
 use anyhow::Context as _;
 use husk_lexer::{Keyword, Lexer, TokenKind, Trivia};
 use libloading::Library;
-use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator, Tree};
+use tree_sitter::{InputEdit, Language, Parser, Query, QueryCursor, StreamingIterator, Tree};
 use tree_sitter_language::LanguageFn;
 
 pub use crate::utils::normalized_extension;
@@ -583,6 +583,140 @@ struct CachedHighlight {
     styles: Vec<StyleInfo>,
 }
 
+enum FenceUpdate<'a> {
+    Specialized,
+    Tree {
+        language: String,
+        code: &'a str,
+        edit: InputEdit,
+    },
+}
+
+impl CachedSyntaxTree {
+    fn update(&mut self, code: &str, edit: &InputEdit) {
+        self.tree.edit(edit);
+        self.source.clear();
+        self.source.push_str(code);
+    }
+}
+
+fn byte_shift(edit: &InputEdit) -> Option<isize> {
+    isize::try_from(edit.new_end_byte)
+        .ok()?
+        .checked_sub(isize::try_from(edit.old_end_byte).ok()?)
+}
+
+impl CachedHighlight {
+    /// A stable edit moves captures on its right and extends complete
+    /// covering captures. Partial overlap requires a fresh query.
+    fn shifted(&self, edit: &InputEdit) -> Option<Vec<StyleInfo>> {
+        let delta = byte_shift(edit)?;
+        let mut styles = self.styles.clone();
+        for style in &mut styles {
+            if style.end <= edit.start_byte {
+                continue;
+            }
+            if style.start >= edit.old_end_byte {
+                style.start = style.start.checked_add_signed(delta)?;
+                style.end = style.end.checked_add_signed(delta)?;
+            } else if style.start < edit.start_byte && style.end >= edit.old_end_byte {
+                style.end = style.end.checked_add_signed(delta)?;
+            } else {
+                return None;
+            }
+        }
+
+        Some(styles)
+    }
+
+    fn stable_husk(
+        &self,
+        region: std::ops::Range<usize>,
+        code: &str,
+        edit: &InputEdit,
+        styles: &HuskStyles,
+    ) -> bool {
+        let inserted = &code[edit.start_byte - region.start..edit.new_end_byte - region.start];
+        let removed = &self.code[edit.start_byte..edit.old_end_byte];
+        let covering = self.styles.iter().filter(|style| {
+            style.start >= region.start
+                && style.end <= region.end
+                && style.start < edit.start_byte
+                && style.end > edit.old_end_byte
+        });
+        for covering in covering {
+            let Some(token) = self.code.get(covering.start..covering.end) else {
+                return false;
+            };
+            let comment = styles
+                .comment
+                .as_ref()
+                .is_some_and(|style| *style == covering.style)
+                && token.starts_with("//")
+                && !token.contains('\n')
+                && edit.start_byte > covering.start.saturating_add(2);
+            let string = styles
+                .string
+                .as_ref()
+                .is_some_and(|style| *style == covering.style)
+                && token.starts_with('"')
+                && token.ends_with('"')
+                && !token.contains(['\r', '\n'])
+                && !inserted
+                    .chars()
+                    .chain(removed.chars())
+                    .any(|character| character.is_control() || matches!(character, '"' | '\\'));
+            if comment || string {
+                return true;
+            }
+        }
+        let start = edit.start_byte - region.start;
+        let end = edit.old_end_byte - region.start;
+        let old = &self.code[region];
+        stable_husk_numeric_token(old, start, end, inserted)
+            || stable_husk_identifier_token(old, code, start, end, inserted)
+    }
+
+    fn commit_line(
+        &self,
+        code: &str,
+        edit: &InputEdit,
+        styles: &GitCommitStyles,
+    ) -> Option<Vec<StyleInfo>> {
+        let delta = byte_shift(edit)?;
+        let line_start = self.code[..edit.start_byte]
+            .rfind('\n')
+            .map_or(0, |position| position + 1);
+        let old_line_end = self.code[edit.old_end_byte..]
+            .find('\n')
+            .map_or(self.code.len(), |offset| edit.old_end_byte + offset);
+        let new_line_end = old_line_end.checked_add_signed(delta)?;
+        let mut updated = Vec::with_capacity(self.styles.len() + 4);
+        updated.extend(
+            self.styles
+                .iter()
+                .filter(|style| style.end <= line_start)
+                .cloned(),
+        );
+        for mut style in highlight_git_commit(&code[line_start..new_line_end], styles) {
+            style.start += line_start;
+            style.end += line_start;
+            updated.push(style);
+        }
+        for style in self
+            .styles
+            .iter()
+            .filter(|style| style.start >= old_line_end)
+        {
+            let mut style = style.clone();
+            style.start = style.start.checked_add_signed(delta)?;
+            style.end = style.end.checked_add_signed(delta)?;
+            updated.push(style);
+        }
+        Some(updated)
+    }
+}
+
 pub struct Highlighter {
     highlighters: HashMap<String, LanguageHighlighter>,
     cached_highlight: Option<CachedHighlight>,
@@ -972,15 +1106,7 @@ impl Highlighter {
             }
         }
 
-        if let Some(styles) = self.reuse_specialized_token_highlight(language_id, code) {
-            return Ok(styles);
-        }
-
-        if let Some(styles) = self.reuse_markdown_injected_token_highlight(language_id, code) {
-            return Ok(styles);
-        }
-
-        if let Some(styles) = self.reuse_stable_token_highlight(language_id, code) {
+        if let Some(styles) = self.reuse_cached(language_id, code) {
             return Ok(styles);
         }
 
@@ -999,168 +1125,103 @@ impl Highlighter {
         Ok(styles)
     }
 
-    /// Recompute one independent commit line or preserve one stable Husk token.
-    fn reuse_specialized_token_highlight(
-        &mut self,
-        language_id: &str,
-        code: &str,
-    ) -> Option<Vec<StyleInfo>> {
-        if code.len() > MAX_CACHED_HIGHLIGHT_BYTES {
+    /// Validate the complete edit (including any nested language) before
+    /// publishing the affected tree sources and captured styles together.
+    fn reuse_cached(&mut self, language_id: &str, code: &str) -> Option<Vec<StyleInfo>> {
+        let cached = self.cached_highlight.as_ref()?;
+        if cached.language_id != language_id || code.len() > MAX_CACHED_HIGHLIGHT_BYTES {
             return None;
         }
         let definition = self.registry.languages.get(language_id)?;
-        let specialized = definition.specialized?;
-        if definition.grammar.is_some() || !definition.highlight_queries.is_empty() {
-            return None;
-        }
-        let cached = self.cached_highlight.as_mut()?;
-        if cached.language_id != language_id {
+        let specialized = definition.specialized.is_some()
+            && definition.grammar.is_none()
+            && definition.highlight_queries.is_empty();
+        if !specialized && !bundled_highlight_definition(definition, language_id) {
             return None;
         }
         let edit = replacement_edit(&cached.code, code);
-        let inserted = &code[edit.start_byte..edit.new_end_byte];
-        let removed = &cached.code[edit.start_byte..edit.old_end_byte];
-        if inserted.contains(['\r', '\n']) || removed.contains(['\r', '\n']) {
-            return None;
-        }
-        let delta = isize::try_from(edit.new_end_byte)
-            .ok()?
-            .checked_sub(isize::try_from(edit.old_end_byte).ok()?)?;
-
-        let styles = match (language_id, specialized) {
-            ("gitcommit", SpecializedHighlighter::GitCommit) => {
-                let line_start = cached.code[..edit.start_byte]
-                    .rfind('\n')
-                    .map_or(0, |position| position + 1);
-                let old_line_end = cached.code[edit.old_end_byte..]
-                    .find('\n')
-                    .map_or(cached.code.len(), |offset| edit.old_end_byte + offset);
-                let new_line_end = old_line_end.checked_add_signed(delta)?;
-                let mut updated = Vec::with_capacity(cached.styles.len() + 4);
-                updated.extend(
-                    cached
-                        .styles
-                        .iter()
-                        .filter(|style| style.end <= line_start)
-                        .cloned(),
-                );
-                for mut style in
-                    highlight_git_commit(&code[line_start..new_line_end], &self.git_commit_styles)
-                {
-                    style.start += line_start;
-                    style.end += line_start;
-                    updated.push(style);
-                }
-                for style in cached
-                    .styles
-                    .iter()
-                    .filter(|style| style.start >= old_line_end)
-                {
-                    let mut style = style.clone();
-                    style.start = style.start.checked_add_signed(delta)?;
-                    style.end = style.end.checked_add_signed(delta)?;
-                    updated.push(style);
-                }
-                updated
+        let mut fence = None;
+        let styles = if specialized {
+            let inserted = &code[edit.start_byte..edit.new_end_byte];
+            let removed = &cached.code[edit.start_byte..edit.old_end_byte];
+            if inserted.contains(['\r', '\n']) || removed.contains(['\r', '\n']) {
+                return None;
             }
-            ("husk", SpecializedHighlighter::Husk) => {
-                let covering = cached
-                    .styles
-                    .iter()
-                    .find(|style| style.start < edit.start_byte && style.end > edit.old_end_byte);
-                let (comment, string) = if let Some(covering) = covering {
-                    let token = cached.code.get(covering.start..covering.end)?;
-                    let comment = self
-                        .husk_styles
-                        .comment
-                        .as_ref()
-                        .is_some_and(|style| *style == covering.style)
-                        && token.starts_with("//")
-                        && !token.contains('\n')
-                        && edit.start_byte > covering.start.saturating_add(2);
-                    let string = self
-                        .husk_styles
-                        .string
-                        .as_ref()
-                        .is_some_and(|style| *style == covering.style)
-                        && token.starts_with('"')
-                        && token.ends_with('"')
-                        && !token.contains(['\r', '\n'])
-                        && !inserted.chars().chain(removed.chars()).any(|character| {
-                            character.is_control() || matches!(character, '"' | '\\')
-                        });
-                    (comment, string)
-                } else {
-                    (false, false)
-                };
-                let numeric = stable_husk_numeric_token(
-                    &cached.code,
-                    edit.start_byte,
-                    edit.old_end_byte,
-                    inserted,
-                );
-                let identifier = stable_husk_identifier_token(
-                    &cached.code,
-                    code,
-                    edit.start_byte,
-                    edit.old_end_byte,
-                    inserted,
-                );
-                if !comment && !string && !numeric && !identifier {
-                    return None;
+            match (language_id, definition.specialized?) {
+                ("gitcommit", SpecializedHighlighter::GitCommit) => {
+                    cached.commit_line(code, &edit, &self.git_commit_styles)?
                 }
-                let mut updated = cached.styles.clone();
-                for style in &mut updated {
-                    if style.end <= edit.start_byte {
-                        continue;
-                    }
-                    if style.start >= edit.old_end_byte {
-                        style.start = style.start.checked_add_signed(delta)?;
-                        style.end = style.end.checked_add_signed(delta)?;
-                    } else if style.start < edit.start_byte && style.end >= edit.old_end_byte {
-                        style.end = style.end.checked_add_signed(delta)?;
-                    } else {
+                ("husk", SpecializedHighlighter::Husk)
+                    if cached.stable_husk(0..cached.code.len(), code, &edit, &self.husk_styles) =>
+                {
+                    cached.shifted(&edit)?
+                }
+                _ => return None,
+            }
+        } else {
+            let syntax = self.highlighters.get(language_id)?.cached_tree.as_ref()?;
+            if syntax.source != cached.code {
+                return None;
+            }
+            if language_id == "markdown"
+                && definition.injection_query.as_deref() == Some(MARKDOWN_INJECTION_QUERY)
+            {
+                fence = self.fence_update(cached, syntax, code, &edit);
+            }
+            if fence.is_none() {
+                if language_id == "markdown" {
+                    let inline = self.registry.languages.get("markdown_inline")?;
+                    if definition.injection_query.as_deref() != Some(MARKDOWN_INJECTION_QUERY)
+                        || !bundled_highlight_definition(inline, "markdown_inline")
+                        || inline.injection_query.is_some()
+                    {
                         return None;
                     }
                 }
-                updated
+
+                stable_bundled_token(language_id, &cached.code, code, syntax, &edit)?;
             }
-            _ => return None,
+            cached.shifted(&edit)?
         };
         if styles.len() > MAX_CACHED_HIGHLIGHT_SPANS {
             return None;
         }
+        if !specialized {
+            self.update_tree(language_id, code, &edit);
+            if let Some(FenceUpdate::Tree {
+                language,
+                code,
+                edit,
+            }) = fence
+            {
+                self.update_tree(&language, code, &edit);
+            }
+        }
+        let cached = self
+            .cached_highlight
+            .as_mut()
+            .expect("cache checked before publication");
         cached.code.clear();
         cached.code.push_str(code);
         cached.styles.clone_from(&styles);
         Some(styles)
     }
 
-    /// Preserve Markdown and an optional injected tree for one stable fenced token.
-    fn reuse_markdown_injected_token_highlight(
-        &mut self,
-        language_id: &str,
-        code: &str,
-    ) -> Option<Vec<StyleInfo>> {
-        if language_id != "markdown" || code.len() > MAX_CACHED_HIGHLIGHT_BYTES {
-            return None;
-        }
-        let markdown = self.registry.languages.get("markdown")?;
-        if !bundled_highlight_definition(markdown, "markdown")
-            || markdown.injection_query.as_deref() != Some(MARKDOWN_INJECTION_QUERY)
-        {
-            return None;
-        }
+    fn update_tree(&mut self, language: &str, code: &str, edit: &InputEdit) {
+        self.highlighters
+            .get_mut(language)
+            .and_then(|h| h.cached_tree.as_mut())
+            .expect("tree checked before publication")
+            .update(code, edit);
+    }
 
-        let cached = self.cached_highlight.as_ref()?;
-        if cached.language_id != "markdown" {
-            return None;
-        }
-        let outer = self.highlighters.get("markdown")?.cached_tree.as_ref()?;
-        if outer.source != cached.code {
-            return None;
-        }
-        let outer_edit = replacement_edit(&cached.code, code);
+    fn fence_update<'a>(
+        &self,
+        cached: &CachedHighlight,
+        outer: &CachedSyntaxTree,
+        code: &'a str,
+        outer_edit: &InputEdit,
+    ) -> Option<FenceUpdate<'a>> {
         let inserted = code.get(outer_edit.start_byte..outer_edit.new_end_byte)?;
         let removed = cached
             .code
@@ -1208,206 +1269,43 @@ impl Highlighter {
             return None;
         }
 
-        let delta = isize::try_from(outer_edit.new_end_byte)
-            .ok()?
-            .checked_sub(isize::try_from(outer_edit.old_end_byte).ok()?)?;
+        let delta = byte_shift(outer_edit)?;
         let content_start = content.start_byte();
         let old_content_end = content.end_byte();
         let new_content_end = old_content_end.checked_add_signed(delta)?;
         let old_contents = cached.code.get(content_start..old_content_end)?;
         let new_contents = code.get(content_start..new_content_end)?;
-        let nested_edit = if specialized_husk {
-            let covering = cached.styles.iter().find(|style| {
-                style.start >= content_start
-                    && style.end <= old_content_end
-                    && style.start < outer_edit.start_byte
-                    && style.end > outer_edit.old_end_byte
-                    && (self
-                        .husk_styles
-                        .comment
-                        .as_ref()
-                        .is_some_and(|expected| *expected == style.style)
-                        || self
-                            .husk_styles
-                            .string
-                            .as_ref()
-                            .is_some_and(|expected| *expected == style.style)
-                        || self
-                            .husk_styles
-                            .numeric
-                            .as_ref()
-                            .is_some_and(|expected| *expected == style.style))
-            });
-            let (comment, string) = if let Some(covering) = covering {
-                let token = cached.code.get(covering.start..covering.end)?;
-                let comment = self
-                    .husk_styles
-                    .comment
-                    .as_ref()
-                    .is_some_and(|style| *style == covering.style)
-                    && token.starts_with("//")
-                    && !token.contains('\n')
-                    && outer_edit.start_byte > covering.start.saturating_add(2);
-                let string = self
-                    .husk_styles
-                    .string
-                    .as_ref()
-                    .is_some_and(|style| *style == covering.style)
-                    && token.starts_with('"')
-                    && token.ends_with('"')
-                    && !token.contains(['\r', '\n'])
-                    && !inserted
-                        .chars()
-                        .chain(removed.chars())
-                        .any(|character| matches!(character, '"' | '\\'));
-                (comment, string)
-            } else {
-                (false, false)
-            };
-            let numeric = stable_husk_numeric_token(
-                old_contents,
-                outer_edit.start_byte.checked_sub(content_start)?,
-                outer_edit.old_end_byte.checked_sub(content_start)?,
-                inserted,
-            );
-            let identifier = stable_husk_identifier_token(
-                old_contents,
-                new_contents,
-                outer_edit.start_byte.checked_sub(content_start)?,
-                outer_edit.old_end_byte.checked_sub(content_start)?,
-                inserted,
-            );
-            if !comment && !string && !numeric && !identifier {
-                return None;
-            }
-            None
-        } else {
-            let nested = self
-                .highlighters
-                .get(&injected_language)?
-                .cached_tree
-                .as_ref()?;
-            if nested.source != old_contents {
-                return None;
-            }
-            let nested_edit = replacement_edit(old_contents, new_contents);
-            stable_bundled_token(
-                &injected_language,
-                old_contents,
-                new_contents,
-                nested,
-                &nested_edit,
-            )?;
-            Some(nested_edit)
-        };
-
-        let mut styles = cached.styles.clone();
-        for style in &mut styles {
-            if style.end <= outer_edit.start_byte {
-                continue;
-            }
-            if style.start >= outer_edit.old_end_byte {
-                style.start = style.start.checked_add_signed(delta)?;
-                style.end = style.end.checked_add_signed(delta)?;
-            } else if style.start < outer_edit.start_byte && style.end >= outer_edit.old_end_byte {
-                style.end = style.end.checked_add_signed(delta)?;
-            } else {
-                return None;
-            }
+        if specialized_husk {
+            return cached
+                .stable_husk(
+                    content_start..old_content_end,
+                    new_contents,
+                    outer_edit,
+                    &self.husk_styles,
+                )
+                .then_some(FenceUpdate::Specialized);
         }
-
-        let outer = self
+        let nested = self
             .highlighters
-            .get_mut("markdown")?
+            .get(&injected_language)?
             .cached_tree
-            .as_mut()?;
-        outer.tree.edit(&outer_edit);
-        outer.source.clear();
-        outer.source.push_str(code);
-        if let Some(nested_edit) = nested_edit {
-            let nested = self
-                .highlighters
-                .get_mut(&injected_language)?
-                .cached_tree
-                .as_mut()?;
-            nested.tree.edit(&nested_edit);
-            nested.source.clear();
-            nested.source.push_str(new_contents);
-        }
-        let cached = self.cached_highlight.as_mut()?;
-        cached.code.clear();
-        cached.code.push_str(code);
-        cached.styles.clone_from(&styles);
-        Some(styles)
-    }
-
-    /// Preserve exact bundled captures when an edit cannot change one token's
-    /// grammar, boundaries, or predicates. Each supported grammar and token
-    /// has its own restrictive validation before sharing the existing tree.
-    fn reuse_stable_token_highlight(
-        &mut self,
-        language_id: &str,
-        code: &str,
-    ) -> Option<Vec<StyleInfo>> {
-        if code.len() > MAX_CACHED_HIGHLIGHT_BYTES {
+            .as_ref()?;
+        if nested.source != old_contents {
             return None;
         }
-
-        let definition = self.registry.languages.get(language_id)?;
-        if !bundled_highlight_definition(definition, language_id) {
-            return None;
-        }
-        if language_id == "markdown" {
-            let inline = self.registry.languages.get("markdown_inline")?;
-            if definition.injection_query.as_deref() != Some(MARKDOWN_INJECTION_QUERY)
-                || !bundled_highlight_definition(inline, "markdown_inline")
-                || inline.injection_query.is_some()
-            {
-                return None;
-            }
-        }
-
-        let cached = self.cached_highlight.as_mut()?;
-        if cached.language_id != language_id {
-            return None;
-        }
-        let syntax = self
-            .highlighters
-            .get_mut(language_id)?
-            .cached_tree
-            .as_mut()?;
-        if syntax.source != cached.code {
-            return None;
-        }
-
-        let edit = replacement_edit(&cached.code, code);
-        let delta = isize::try_from(edit.new_end_byte)
-            .ok()?
-            .checked_sub(isize::try_from(edit.old_end_byte).ok()?)?;
-        stable_bundled_token(language_id, &cached.code, code, syntax, &edit)?;
-
-        let mut styles = cached.styles.clone();
-        for style in &mut styles {
-            if style.end <= edit.start_byte {
-                continue;
-            }
-            if style.start >= edit.old_end_byte {
-                style.start = style.start.checked_add_signed(delta)?;
-                style.end = style.end.checked_add_signed(delta)?;
-            } else if style.start < edit.start_byte && style.end >= edit.old_end_byte {
-                style.end = style.end.checked_add_signed(delta)?;
-            } else {
-                return None;
-            }
-        }
-
-        syntax.tree.edit(&edit);
-        syntax.source.clear();
-        syntax.source.push_str(code);
-        cached.code.clear();
-        cached.code.push_str(code);
-        cached.styles.clone_from(&styles);
-        Some(styles)
+        let nested_edit = replacement_edit(old_contents, new_contents);
+        stable_bundled_token(
+            &injected_language,
+            old_contents,
+            new_contents,
+            nested,
+            &nested_edit,
+        )?;
+        Some(FenceUpdate::Tree {
+            language: injected_language,
+            code: new_contents,
+            edit: nested_edit,
+        })
     }
 
     fn highlight_with_depth(
@@ -1707,9 +1605,7 @@ fn stable_bundled_token(
         return None;
     }
 
-    let delta = isize::try_from(edit.new_end_byte)
-        .ok()?
-        .checked_sub(isize::try_from(edit.old_end_byte).ok()?)?;
+    let delta = byte_shift(edit)?;
     let inserted = source.get(edit.start_byte..edit.new_end_byte)?;
     match token.kind() {
         "integer_literal" | "decimal_integer_literal" | "integer" | "integer_scalar" | "number" => {

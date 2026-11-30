@@ -266,3 +266,9 @@ Independent review traced each issuance site, reload order, rollback and listene
 ### Native call targets
 
 A helper referenced inside a package child returned the root function’s result. The regression returned 1 for a local answer of 2. Native finalization now consults the defining module for bare helpers and associated functions, with explicit imports, registered roots and anchored paths controlling qualified resolution. The checker accepts a function sharing its module’s name. Legacy script lookup keeps its profile-specific order. Independent review identified the associated-function counterpart, now covered by the same fixture under checked and unchecked execution. The focused runtime, semantic and embedding suites passed 233 cases.
+
+### Incremental highlighting
+
+Three paths independently shifted byte captures and republished the cached source. Cache reuse now computes the edit once, validates eligibility for the exact language and any nested grammar, shifts complete captures with checked offsets, and publishes tree sources and styles together. Direct and fenced Husk use one region-relative token predicate. Git commit lines keep their independent line highlighter. Partial capture overlaps and changes in syntax or injection policy still take the full parse path.
+
+Independent review checked custom definitions, token boundaries, protected fences, nested cached sources and finite cache budgets. The 139 focused tests compare incremental output with fresh captures and cover parse counts. A subsequent 386-case run covered the final checked-boundary adjustment.
