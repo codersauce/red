@@ -1,6 +1,6 @@
 //! Durable edit receipts projected from retained before/after text and transactions.
 
-use super::inline_comments::InlineCommentOrigin;
+use super::inline_comments::{HistoryMarker, InlineCommentOrigin};
 use super::*;
 use crate::inline_history::{InlineHistoryTurn, InlineSourceState};
 
@@ -84,6 +84,18 @@ impl Editor {
         let Some((index, _, state)) = self.resolve_inline_change_source(turn) else {
             return "Applied · source unavailable".into();
         };
+        self.change_status(index, state, turn)
+    }
+
+    fn change_status(
+        &self,
+        index: usize,
+        state: InlineSourceState,
+        turn: &InlineHistoryTurn,
+    ) -> String {
+        if turn.disposition == InlineDisposition::Undone {
+            return "Undone".into();
+        }
         if state != InlineSourceState::Unchanged {
             return "Applied · source changed".into();
         }
@@ -112,25 +124,8 @@ impl Editor {
     /// A summary is editor-owned and survives the ephemeral provider session.
     pub(super) fn sync_inline_change_summaries(&mut self) {
         perf::increment("edit:inline_summary_refreshes", 1);
-        self.sync_inline_agent_markers();
-        if !self
-            .inline_history
-            .conversations
-            .iter()
-            .any(|conversation| {
-                conversation
-                    .turns
-                    .iter()
-                    .any(|turn| turn.change_summary.is_some())
-            })
-            && !self
-                .inline_comments
-                .iter()
-                .any(|comment| matches!(comment.origin, InlineCommentOrigin::ChangeSummary { .. }))
-        {
-            return;
-        }
-        let records =
+        let mut records = self.agent_markers();
+        records.extend(
             self.inline_history
                 .conversations
                 .iter()
@@ -178,51 +173,53 @@ impl Editor {
                     };
                     let message = format!(
                         "✓ {} · {} location(s)\n{} · Space v changes · Space H",
-                        self.inline_change_label(turn),
+                        self.change_status(index, state, turn),
                         summary.hunks.len(),
                         crate::ui::first_prompt_line(&turn.prompt)
                     );
-                    Some((turn.request_id.clone(), index, position.line, message))
-                })
-                .collect::<Vec<_>>();
-        let requests = records
+                    Some(HistoryMarker {
+                        origin: InlineCommentOrigin::ChangeSummary {
+                            request_id: turn.request_id.clone(),
+                        },
+                        buffer_index: index,
+                        line: position.line,
+                        message,
+                    })
+                }),
+        );
+        let mut wanted = records
             .iter()
-            .map(|(request, ..)| request.as_str())
-            .collect::<HashSet<_>>();
+            .map(|m| (&m.origin, m))
+            .collect::<HashMap<_, _>>();
         let mut changed = HashSet::new();
-        self.inline_comments
-            .retain(|comment| match &comment.origin {
-                InlineCommentOrigin::ChangeSummary { request_id } => {
-                    let keep = requests.contains(request_id.as_str());
-                    if !keep {
-                        changed.insert(comment.anchor.buffer_id);
-                    }
-                    keep
-                }
-                _ => true,
-            });
-        for (request_id, index, line, message) in records {
-            let mut value = Self::make_inline_comment_in_buffer(
-                &self.buffer_manager[index],
-                line,
-                line,
-                message,
-                InlineCommentOrigin::ChangeSummary {
-                    request_id: request_id.clone(),
-                },
-            );
-            if let Some(existing) = self.inline_comments.iter_mut().find(|comment|
-                matches!(&comment.origin, InlineCommentOrigin::ChangeSummary { request_id: owner } if owner == &request_id)) {
-                if existing.message == value.message && existing.anchor.buffer_id == value.anchor.buffer_id
-                    && existing.anchor.char_index == value.anchor.char_index && existing.end_anchor.char_index == value.end_anchor.char_index
-                    && !existing.detached { continue; }
-                changed.insert(existing.anchor.buffer_id);
-                changed.insert(value.anchor.buffer_id);
-                value.id = existing.id;
-                *existing = value;
-            } else {
-                changed.insert(value.anchor.buffer_id);
-                self.inline_comments.push(value);
+        self.inline_comments.retain_mut(|comment| {
+            if !matches!(
+                comment.origin,
+                InlineCommentOrigin::AgentOutcome { .. }
+                    | InlineCommentOrigin::ChangeSummary { .. }
+            ) {
+                return true;
+            }
+            let Some(marker) = wanted.remove(&comment.origin) else {
+                changed.insert(comment.anchor.buffer_id);
+                return false;
+            };
+            let buffer = &self.buffer_manager[marker.buffer_index];
+            if !marker.matches(comment, buffer) {
+                changed.insert(comment.anchor.buffer_id);
+                changed.insert(buffer.id());
+                let mut replacement = marker.comment(buffer);
+                replacement.id = comment.id;
+                *comment = replacement;
+            }
+            true
+        });
+        // Append new markers in history order even though lookup is indexed.
+        for marker in &records {
+            if let Some(marker) = wanted.remove(&marker.origin) {
+                let buffer = &self.buffer_manager[marker.buffer_index];
+                changed.insert(buffer.id());
+                self.inline_comments.push(marker.comment(buffer));
             }
         }
         if !changed.is_empty() {

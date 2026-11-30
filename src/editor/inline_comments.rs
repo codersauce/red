@@ -19,7 +19,7 @@ use crate::{
 pub(super) const MAX_BUFFER_COMMENTS: usize = 256;
 const MAX_FINGERPRINT_BYTES: usize = 256 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum InlineCommentOrigin {
     Sample,
     Activity {
@@ -46,6 +46,36 @@ pub(super) enum InlineCommentOrigin {
         request_id: String,
         comment_index: usize,
     },
+}
+
+pub(super) struct HistoryMarker {
+    pub origin: InlineCommentOrigin,
+    pub buffer_index: usize,
+    pub line: usize,
+    pub message: String,
+}
+
+impl HistoryMarker {
+    pub fn matches(&self, comment: &InlineComment, buffer: &Buffer) -> bool {
+        let line = self
+            .line
+            .min(buffer.navigable_line_count().saturating_sub(1));
+        let pos = buffer.position_to_char_idx(TextPosition::new(line, 0));
+        !comment.detached
+            && comment.message == self.message
+            && comment.anchor.buffer_id == buffer.id()
+            && comment.anchor.char_index == pos
+            && comment.end_anchor.char_index == pos
+    }
+    pub fn comment(&self, buffer: &Buffer) -> InlineComment {
+        Editor::make_inline_comment_in_buffer(
+            buffer,
+            self.line,
+            self.line,
+            self.message.clone(),
+            self.origin.clone(),
+        )
+    }
 }
 
 #[derive(Debug)]

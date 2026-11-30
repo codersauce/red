@@ -272,3 +272,7 @@ A helper referenced inside a package child returned the root function’s result
 Three paths independently shifted byte captures and republished the cached source. Cache reuse now computes the edit once, validates eligibility for the exact language and any nested grammar, shifts complete captures with checked offsets, and publishes tree sources and styles together. Direct and fenced Husk use one region-relative token predicate. Git commit lines keep their independent line highlighter. Partial capture overlaps and changes in syntax or injection policy still take the full parse path.
 
 Independent review checked custom definitions, token boundaries, protected fences, nested cached sources and finite cache budgets. The 139 focused tests compare incremental output with fresh captures and cover parse counts. A subsequent 386-case run covered the final checked-boundary adjustment.
+
+### Inline markers
+
+Agent outcomes and change summaries had separate implementations for replacing markers, retaining identities and invalidating layouts. Their two distinct source-selection rules now produce ordered marker descriptions. One indexed reconciliation keeps existing order and IDs, compares anchors before generating a UUID or fingerprint, appends new markers in source order and invalidates the affected buffer layouts together. File status and summary labels reuse the already resolved source. Independent review checked exact/modified/detached behavior, hidden entries, stale state and duplicate origins. The initial 209 inline cases and combined 386-case run passed.

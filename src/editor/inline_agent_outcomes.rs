@@ -64,8 +64,18 @@ impl Editor {
         None
     }
 
-    pub(super) fn sync_inline_agent_markers(&mut self) {
+    pub(super) fn agent_markers(&self) -> Vec<super::inline_comments::HistoryMarker> {
         use super::inline_comments::InlineCommentOrigin;
+        let existing = self
+            .inline_comments
+            .iter()
+            .filter_map(|c| match &c.origin {
+                InlineCommentOrigin::AgentOutcome { request_id, file } => {
+                    Some(((request_id, file), c))
+                }
+                _ => None,
+            })
+            .collect::<HashMap<_, _>>();
         let mut records = Vec::new();
         for conversation in self
             .inline_history
@@ -85,21 +95,22 @@ impl Editor {
                         continue;
                     };
                     let buffer = &self.buffer_manager[index];
-                    let existing = self.inline_comments.iter().find(|comment| matches!(&comment.origin, InlineCommentOrigin::AgentOutcome { request_id, file: path } if request_id == &turn.request_id && path == &file.path));
-                    let line = if buffer.contents_snapshot() == edit.after.as_str() {
+                    let previous = existing.get(&(&turn.request_id, &file.path));
+                    let unchanged = buffer.contents_snapshot() == edit.after.as_str();
+                    let line = if unchanged {
                         edit.changed_lines()
                             .first()
                             .copied()
                             .unwrap_or(0)
                             .min(buffer.last_navigable_line())
-                    } else if let Some(existing) = existing.filter(|comment| {
+                    } else if let Some(existing) = previous.filter(|comment| {
                         comment.anchor.buffer_id == buffer.id() && !comment.detached
                     }) {
                         existing.lines(buffer).0
                     } else {
                         continue;
                     };
-                    let (status, _) = self.inline_agent_file_status(file);
+                    let (status, _) = Self::open_file_status(buffer, unchanged);
                     let icon = match outcome.state {
                         InlineAgentState::Running => "↗",
                         InlineAgentState::Completed => "✓",
@@ -111,55 +122,19 @@ impl Editor {
                         outcome.files.len(),
                         crate::ui::first_prompt_line(&turn.prompt)
                     );
-                    records.push((
-                        turn.request_id.clone(),
-                        file.path.clone(),
-                        index,
+                    records.push(super::inline_comments::HistoryMarker {
+                        origin: InlineCommentOrigin::AgentOutcome {
+                            request_id: turn.request_id.clone(),
+                            file: file.path.clone(),
+                        },
+                        buffer_index: index,
                         line,
                         message,
-                    ));
+                    });
                 }
             }
         }
-        let wanted = records
-            .iter()
-            .map(|(request, file, ..)| (request.as_str(), file.as_str()))
-            .collect::<HashSet<_>>();
-        let mut changed = HashSet::new();
-        self.inline_comments
-            .retain(|comment| match &comment.origin {
-                InlineCommentOrigin::AgentOutcome { request_id, file }
-                    if !wanted.contains(&(request_id.as_str(), file.as_str())) =>
-                {
-                    changed.insert(comment.anchor.buffer_id);
-                    false
-                }
-                _ => true,
-            });
-        for (request_id, file, index, line, message) in records {
-            let mut value = Self::make_inline_comment_in_buffer(
-                &self.buffer_manager[index],
-                line,
-                line,
-                message,
-                InlineCommentOrigin::AgentOutcome {
-                    request_id: request_id.clone(),
-                    file: file.clone(),
-                },
-            );
-            if let Some(existing) = self.inline_comments.iter_mut().find(|comment| matches!(&comment.origin, InlineCommentOrigin::AgentOutcome { request_id: owner, file: path } if owner == &request_id && path == &file)) {
-                if existing.message == value.message && existing.anchor.buffer_id == value.anchor.buffer_id && existing.anchor.char_index == value.anchor.char_index && !existing.detached { continue; }
-                changed.insert(existing.anchor.buffer_id);
-                value.id = existing.id;
-                *existing = value;
-            } else { self.inline_comments.push(value); }
-            changed.insert(self.buffer_manager[index].id());
-        }
-        if !changed.is_empty() {
-            self.layout_cache
-                .borrow_mut()
-                .retain(|key, _| !changed.contains(&key.buffer_id));
-        }
+        records
     }
 
     pub(super) fn begin_inline_agent_outcome(
@@ -379,6 +354,15 @@ impl Editor {
         }
     }
 
+    fn open_file_status(buffer: &Buffer, unchanged: bool) -> (&'static str, HistoryTone) {
+        match (unchanged, buffer.is_dirty()) {
+            (false, true) => ("Changed since Agent · unsaved", HistoryTone::Warning),
+            (false, false) => ("Changed since Agent · saved", HistoryTone::Warning),
+            (true, true) => ("Unsaved", HistoryTone::Warning),
+            (true, false) => ("Saved", HistoryTone::Success),
+        }
+    }
+
     pub(super) fn inline_agent_file_status(
         &self,
         file: &InlineAgentFile,
@@ -388,21 +372,10 @@ impl Editor {
         };
         if let Some(index) = self.file_buffer_index(Path::new(&file.path)) {
             let buffer = &self.buffer_manager[index];
-            if buffer.contents_snapshot() != edit.after.as_str() {
-                return (
-                    if buffer.is_dirty() {
-                        "Changed since Agent · unsaved"
-                    } else {
-                        "Changed since Agent · saved"
-                    },
-                    HistoryTone::Warning,
-                );
-            }
-            return if buffer.is_dirty() {
-                ("Unsaved", HistoryTone::Warning)
-            } else {
-                ("Saved", HistoryTone::Success)
-            };
+            return Self::open_file_status(
+                buffer,
+                buffer.contents_snapshot() == edit.after.as_str(),
+            );
         }
         match fs::metadata(&file.path) {
             Ok(metadata)
