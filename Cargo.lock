@@ -1572,7 +1572,6 @@ dependencies = [
  "husk-lexer",
  "husk-package",
  "husk-parser",
- "husk-runtime",
  "husk-semantic",
  "husk-types",
  "tempfile",
@@ -1646,7 +1645,6 @@ dependencies = [
  "husk-extension",
  "husk-lexer",
  "husk-package",
- "husk-runtime",
  "husk-semantic",
  "husk-types",
  "husk-wasm",
@@ -1661,9 +1659,11 @@ dependencies = [
 name = "husk-package"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "husk-ast",
  "husk-extension",
  "husk-parser",
+ "husk-types",
  "semver",
  "serde",
  "tempfile",
@@ -3060,7 +3060,6 @@ dependencies = [
  "husk-lexer",
  "husk-parser",
  "husk-runtime",
- "husk-semantic",
  "ignore",
  "image",
  "include_dir",

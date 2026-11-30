@@ -13,7 +13,6 @@ husk-ast.workspace = true
 husk-extension.workspace = true
 husk-lexer.workspace = true
 husk-package.workspace = true
-husk-runtime = { workspace = true, features = ["wasm-extensions"] }
 husk-semantic.workspace = true
 husk-types.workspace = true
 husk-wasm.workspace = true

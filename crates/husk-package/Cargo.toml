@@ -7,9 +7,11 @@ repository.workspace = true
 description = "Deterministic local package and module resolution for Husk"
 
 [dependencies]
+anyhow = "1.0.79"
 husk-ast.workspace = true
 husk-extension.workspace = true
 husk-parser.workspace = true
+husk-types.workspace = true
 semver = { version = "1.0", features = ["serde"] }
 serde = { version = "1.0.196", features = ["derive"] }
 toml = "0.8.10"

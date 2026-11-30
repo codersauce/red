@@ -15,8 +15,10 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use husk_ast::{File, Span};
-use husk_package::{PackageLimits, ResolvedPackage, discover_manifest};
-use husk_runtime::{module_declaration_ast, source_module_descriptors};
+use husk_package::{
+    PackageLimits, ResolvedPackage, discover_manifest, module_declaration_ast,
+    source_module_descriptors,
+};
 use husk_semantic::{
     HoverInfo, SemanticOptions, SemanticProfile, SemanticResult,
     analyze_file_with_declarations_and_options,

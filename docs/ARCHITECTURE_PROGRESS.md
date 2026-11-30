@@ -18,3 +18,7 @@ Startup and recovery now share a set of normalized paths and physical file ident
 ### Language-server dependencies
 
 The LSP module now owns launch defaults, selectors and deserialization. Configuration re-exports its public types. Server routing and highlighting share extension normalization. Runtime instrumentation serves all consumers directly. The Husk checker and language server use one embedded declaration file. Review verified all 2,978 bytes against the previous literal and traced public imports. The focused run passed 444 tests. The source graph split into groups of 28 and 2, with LSP and terminal input outside both. The plugin workflow also watches the new defaults path.
+
+### Husk tooling and package declarations
+
+Analysis and the language server used the interpreter solely to derive package descriptors and declaration stubs. Moving those functions into the existing package crate removes their transitive VM and HIR dependencies. Runtime re-exports preserve the embedding API. The LSP still inspects Wasm descriptors through its direct Wasm dependency. Red shed an unused semantic dependency. Review compared 569 moved lines and checked feature selection. The five affected Husk packages passed 112 tests. The new workspace graph test checks normal and build dependencies, including optional and target-specific edges, for cycles and forbidden transitive dependencies.

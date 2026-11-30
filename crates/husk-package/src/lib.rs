@@ -1,4 +1,9 @@
-//! Deterministic, filesystem-only Husk package resolution.
+//! Deterministic resolution of filesystem and embedded Husk packages and their declarations.
+
+mod declarations;
+pub use declarations::{
+    module_declaration_ast, module_declaration_source, source_module_descriptors,
+};
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -162,6 +167,13 @@ pub struct SourceModule {
     pub display_path: PathBuf,
     pub source: Arc<str>,
     pub syntax: AstFile,
+}
+
+impl SourceModule {
+    /// Fully qualified logical name rooted at `crate`.
+    pub fn qualified_name(&self) -> String {
+        display_module(&self.module_path)
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use husk_extension::{BundleLimits, ExtensionBundle};
-use husk_package::{LOCK_FILE, PackageLock, PackageManifest, discover_manifest};
-use husk_runtime::{WasmCompileOptions, WasmComponent, module_declaration_source};
+use husk_package::{
+    LOCK_FILE, PackageLock, PackageManifest, discover_manifest, module_declaration_source,
+};
 use husk_types::ModuleDescriptor;
+use husk_wasm::{WasmCompileOptions, WasmComponent};
 use sha2::{Digest, Sha256};
 
 pub(crate) struct DependencyIndex {
