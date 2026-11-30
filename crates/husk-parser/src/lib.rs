@@ -3449,11 +3449,11 @@ impl<'src> Parser<'src> {
             _ => return None,
         };
         let token = self.current();
-        let TokenKind::StringLiteral(text) = &token.kind else {
+        let TokenKind::StringLiteral(_) = &token.kind else {
             return None;
         };
         let span = self.ast_span_from(&token.span);
-        let mut format = self.parse_format_string(text, &span);
+        let mut format = self.parse_format_string(&span);
         self.advance();
         let mut args = if self.matches_token(&TokenKind::RParen) {
             Vec::new()
@@ -3482,64 +3482,38 @@ impl<'src> Parser<'src> {
     }
 
     /// Parse a format string like "Hello, {}! Value: {:x}" into segments.
-    fn parse_format_string(&self, s: &str, span: &Span) -> FormatString {
+    fn parse_format_string(&self, span: &Span) -> FormatString {
+        let source = &self.source[span.range.clone()];
+        let mut chars = husk_lexer::string_literal_chars(source).peekable();
         let mut segments = Vec::new();
-        let mut chars = s.chars().peekable();
         let mut current_literal = String::new();
-        let mut char_offset = 0usize;
 
-        while let Some(c) = chars.next() {
-            if c == '{' {
-                // Check for escaped brace {{
-                if chars.peek() == Some(&'{') {
-                    chars.next();
-                    current_literal.push('{');
-                    char_offset += 2;
-                    continue;
-                }
-
-                // Start of placeholder - save any accumulated literal
-                if !current_literal.is_empty() {
-                    segments.push(FormatSegment::Literal(current_literal.clone()));
-                    current_literal.clear();
-                }
-
-                // Parse the placeholder contents
-                let placeholder_start = char_offset;
-                let mut placeholder_content = String::new();
-                char_offset += 1; // for the '{'
-
-                while let Some(&next) = chars.peek() {
-                    if next == '}' {
-                        chars.next();
-                        char_offset += 1;
-                        break;
-                    }
-                    placeholder_content.push(chars.next().unwrap());
-                    char_offset += 1;
-                }
-
-                let placeholder_span = Span {
-                    range: span.range.start + placeholder_start..span.range.start + char_offset,
-                    file: None,
-                };
-                let placeholder = self.parse_placeholder(&placeholder_content, &placeholder_span);
-                segments.push(FormatSegment::Placeholder(placeholder));
-            } else if c == '}' {
-                // Check for escaped brace }}
-                if chars.peek() == Some(&'}') {
-                    chars.next();
-                    current_literal.push('}');
-                    char_offset += 2;
-                    continue;
-                }
-                // Unmatched } - treat as error but continue
-                current_literal.push('}');
-                char_offset += 1;
-            } else {
-                current_literal.push(c);
-                char_offset += 1;
+        while let Some((range, ch)) = chars.next() {
+            if matches!(ch, '{' | '}') && chars.next_if(|(_, next)| *next == ch).is_some() {
+                current_literal.push(ch);
+                continue;
             }
+            if ch != '{' {
+                current_literal.push(ch);
+                continue;
+            }
+            if !current_literal.is_empty() {
+                segments.push(FormatSegment::Literal(std::mem::take(&mut current_literal)));
+            }
+            let mut content = String::new();
+            let mut end = range.end;
+            for (raw, ch) in chars.by_ref() {
+                end = raw.end;
+                if ch == '}' {
+                    break;
+                }
+                content.push(ch);
+            }
+            let placeholder_span =
+                Span::new(span.range.start + range.start, span.range.start + end);
+            segments.push(FormatSegment::Placeholder(
+                self.parse_placeholder(&content, &placeholder_span),
+            ));
         }
 
         // Add any remaining literal
@@ -3583,14 +3557,7 @@ impl<'src> Parser<'src> {
                     named_positions.insert(name.clone(), pos);
                     ph.position = Some(pos);
 
-                    // Create identifier expression for this variable
-                    args.push(Expr {
-                        kind: ExprKind::Ident(Ident {
-                            name: name.clone(),
-                            span: ph.span.clone(),
-                        }),
-                        span: ph.span.clone(),
-                    });
+                    args.push(ph.capture_expr().expect("named placeholder"));
                 }
             }
         }

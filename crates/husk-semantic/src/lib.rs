@@ -4300,6 +4300,13 @@ impl<'a> FnContext<'a> {
                 let mut next_argument = 0;
                 for ph in &placeholders {
                     let index = ph.argument_index(&mut next_argument);
+                    // Repeated captures share an argument at runtime, but each
+                    // spelling has its own hover and rename occurrence.
+                    if let Some(capture) = ph.capture_expr()
+                        && args.get(index).is_some_and(|arg| arg.span != capture.span)
+                    {
+                        self.check_expr(&capture);
+                    }
                     if let Some(ty_char @ ('x' | 'X' | 'b' | 'o')) = ph.spec.ty
                         && let Some(arg_ty) = arg_types.get(index)
                         && !matches!(
@@ -9296,6 +9303,25 @@ fn test() -> i32 {
             "expected at least 2 references for 'count', got {}",
             refs.len()
         );
+    }
+
+    #[test]
+    fn captures_refer_to_every_name_in_the_original_literal() {
+        let source =
+            r#"fn f() -> String { let count = 7; format("🦀\n{{ {count:02x} \"{count}\" }}") }"#;
+        let file = parse_str(source).file.unwrap();
+        let result = analyze_file(&file);
+        assert!(result.type_errors.is_empty(), "{:?}", result.type_errors);
+        let refs = &result.references[&("count".into(), ReferenceKind::Variable)];
+        let actual = refs
+            .iter()
+            .map(|r| r.span.range.clone())
+            .collect::<Vec<_>>();
+        let expected = source
+            .match_indices("count")
+            .map(|(i, name)| i..i + name.len())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
     }
 
     #[test]

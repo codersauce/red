@@ -389,6 +389,23 @@ pub struct FormatPlaceholder {
 }
 
 impl FormatPlaceholder {
+    /// The identifier inside a named placeholder, excluding its braces and format specifier.
+    pub fn capture_expr(&self) -> Option<Expr> {
+        let name = self.name.as_ref()?;
+        let start = self.span.range.start + 1;
+        let span = Span {
+            range: start..start + name.len(),
+            file: self.span.file.clone(),
+        };
+        Some(Expr {
+            kind: ExprKind::Ident(Ident {
+                name: name.clone(),
+                span: span.clone(),
+            }),
+            span,
+        })
+    }
+
     /// Explicit positions (including synthesized captures) leave the
     /// sequential argument cursor available to the next implicit placeholder.
     pub fn argument_index(&self, next: &mut usize) -> usize {
@@ -1206,6 +1223,11 @@ impl SetFilePath for Expr {
             }
             ExprKind::FormatPrint { format, args, .. } | ExprKind::Format { format, args } => {
                 format.span.set_file_path(file.clone());
+                for segment in &mut format.segments {
+                    if let FormatSegment::Placeholder(ph) = segment {
+                        ph.span.set_file_path(file.clone());
+                    }
+                }
                 for arg in args {
                     arg.set_file_path(file.clone());
                 }

@@ -44,16 +44,65 @@ impl Trivia {
     }
 }
 
-/// List of all Husk keywords.
-pub const KEYWORDS: &[&str] = &[
-    "as", "pub", "use", "fn", "let", "mod", "mut", "struct", "enum", "type", "extern", "if",
-    "else", "while", "loop", "match", "return", "true", "false", "break", "continue", "trait",
-    "impl", "for", "Self", "static", "const", "in", "global", "js",
-];
+// Preserve completion ordering independently of the public enum discriminants.
+macro_rules! keywords {
+    ($($variant:ident => $name:literal),* $(,)?) => {
+        /// All reserved spellings, in completion order.
+        pub const KEYWORDS: &[&str] = &[$(Keyword::$variant.spelling()),*];
+
+        impl Keyword {
+            const fn spelling(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name),*
+                }
+            }
+
+            fn from_name(name:&str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+keywords! {
+    As => "as",
+    Pub => "pub",
+    Use => "use",
+    Fn => "fn",
+    Let => "let",
+    Mod => "mod",
+    Mut => "mut",
+    Struct => "struct",
+    Enum => "enum",
+    Type => "type",
+    Extern => "extern",
+    If => "if",
+    Else => "else",
+    While => "while",
+    Loop => "loop",
+    Match => "match",
+    Return => "return",
+    True => "true",
+    False => "false",
+    Break => "break",
+    Continue => "continue",
+    Trait => "trait",
+    Impl => "impl",
+    For => "for",
+    SelfType => "Self",
+    Static => "static",
+    Const => "const",
+    In => "in",
+    Global => "global",
+    Js => "js",
+}
 
 /// Check if a string is a Husk reserved keyword.
 pub fn is_keyword(name: &str) -> bool {
-    KEYWORDS.contains(&name)
+    Keyword::from_name(name).is_some()
 }
 
 /// Check if a string is a valid Husk identifier.
@@ -236,304 +285,121 @@ impl Token {
     }
 }
 
+/// Decode a single scalar from a literal, keeping its original byte range.
+/// The iterator starts just after the opening quote and consumes the closing quote.
+fn decoded_char(chars: &mut std::str::CharIndices<'_>) -> Option<(Range<usize>, char)> {
+    let (start, ch) = chars.next()?;
+    let value = match ch {
+        '"' => return None,
+        '\\' => {
+            let (_, escape) = chars.clone().next()?;
+            let decoded = match escape {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '0' => '\0',
+                '\\' | '"' => escape,
+                // Preserve both characters of an unrecognized escape.
+                _ => return Some((start..chars.offset(), ch)),
+            };
+            chars.next();
+            decoded
+        }
+        other => other,
+    };
+    Some((start..chars.offset(), value))
+}
+
+/// Iterates over decoded scalars with offsets into a quoted string token.
+/// Used for source spans inside format strings.
+pub fn string_literal_chars(literal: &str) -> impl Iterator<Item = (Range<usize>, char)> + '_ {
+    let mut chars = literal.char_indices();
+    chars.next();
+    std::iter::from_fn(move || decoded_char(&mut chars)).fuse()
+}
+
 /// Simple lexer over a UTF-8 string.
 pub struct Lexer<'src> {
     src: &'src str,
     chars: std::str::CharIndices<'src>,
-    peeked: Option<(usize, char)>,
-    end: usize,
     finished: bool,
 }
 
 impl<'src> Lexer<'src> {
     pub fn new(src: &'src str) -> Self {
-        let end = src.len();
         Self {
             src,
             chars: src.char_indices(),
-            peeked: None,
-            end,
             finished: false,
         }
     }
 
-    fn bump(&mut self) -> Option<(usize, char)> {
-        if let Some(p) = self.peeked.take() {
-            Some(p)
+    fn consume(&mut self, ch: char) -> bool {
+        if self.chars.as_str().starts_with(ch) {
+            self.chars.next();
+            true
         } else {
-            self.chars.next()
+            false
         }
     }
 
-    fn peek(&mut self) -> Option<(usize, char)> {
-        if self.peeked.is_none() {
-            self.peeked = self.chars.next();
+    fn consume_while(&mut self, start: usize, pred: impl Fn(char) -> bool) -> &'src str {
+        while self.chars.as_str().starts_with(&pred) {
+            self.chars.next();
         }
-        self.peeked
+        &self.src[start..self.chars.offset()]
     }
 
-    fn make_span(&self, start: usize, end: usize) -> Span {
-        Span::new(start, end)
-    }
-
-    fn consume_while<F>(&mut self, start: usize, mut pred: F) -> (Span, &'src str)
-    where
-        F: FnMut(char) -> bool,
-    {
-        let mut last = start;
-        let mut saw_any = false;
-        while let Some((idx, ch)) = self.peek() {
-            if !pred(ch) {
-                break;
-            }
-            saw_any = true;
-            last = idx;
-            self.bump();
-        }
-        let end = if saw_any { last + 1 } else { start + 1 };
-        let span = self.make_span(start, end);
-        let lexeme = &self.src[span.range.clone()];
-        (span, lexeme)
-    }
-
-    /// Collect leading trivia: whitespace, newlines, and comments before a token.
-    fn collect_leading_trivia(&mut self) -> Vec<Trivia> {
+    // Trailing trivia stops before a newline, which belongs to the next token.
+    fn collect_trivia(&mut self, include_newlines: bool) -> Vec<Trivia> {
         let mut trivia = Vec::new();
-        loop {
-            match self.peek() {
-                Some((_, ' ')) | Some((_, '\t')) => {
-                    // Collect horizontal whitespace
-                    let mut ws = String::new();
-                    while let Some((_, ch)) = self.peek() {
-                        if ch == ' ' || ch == '\t' {
-                            ws.push(ch);
-                            self.bump();
-                        } else {
-                            break;
-                        }
+        while let Some((start, ch)) = self.chars.clone().next() {
+            let piece = match ch {
+                ' ' | '\t' => Trivia::Whitespace(
+                    self.consume_while(start, |c| matches!(c, ' ' | '\t'))
+                        .into(),
+                ),
+                '\r' | '\n' if include_newlines => {
+                    self.chars.next();
+                    if ch == '\r' {
+                        self.consume('\n');
                     }
-                    if !ws.is_empty() {
-                        trivia.push(Trivia::Whitespace(ws));
-                    }
+                    Trivia::Newline(self.src[start..self.chars.offset()].into())
                 }
-                Some((_, '\n')) => {
-                    self.bump();
-                    trivia.push(Trivia::Newline("\n".to_string()));
-                }
-                Some((_, '\r')) => {
-                    self.bump();
-                    if let Some((_, '\n')) = self.peek() {
-                        self.bump();
-                        trivia.push(Trivia::Newline("\r\n".to_string()));
-                    } else {
-                        // Standalone \r - treat as newline
-                        trivia.push(Trivia::Newline("\r".to_string()));
-                    }
-                }
-                Some((start, '/')) => {
-                    // Check if this is a line comment
-                    let mut clone = self.chars.clone();
-                    if let Some((_, '/')) = clone.next() {
-                        // It's a line comment
-                        let comment_start = start;
-                        self.bump(); // consume first '/'
-                        self.bump(); // consume second '/'
-
-                        // Collect until end of line
-                        while let Some((_, ch)) = self.peek() {
-                            if ch == '\n' {
-                                break;
-                            }
-                            self.bump();
-                        }
-
-                        // Extract the comment text from source
-                        let comment_end = self.peek().map(|(i, _)| i).unwrap_or(self.end);
-                        let comment = &self.src[comment_start..comment_end];
-                        trivia.push(Trivia::LineComment(comment.to_string()));
-                    } else {
-                        // Not a comment, done collecting trivia
-                        break;
-                    }
+                '/' if self.chars.as_str().starts_with("//") => {
+                    Trivia::LineComment(self.consume_while(start, |c| c != '\n').into())
                 }
                 _ => break,
-            }
+            };
+            trivia.push(piece);
         }
         trivia
     }
 
-    /// Collect trailing trivia: whitespace and comments on the same line after a token.
-    fn collect_trailing_trivia(&mut self) -> Vec<Trivia> {
-        let mut trivia = Vec::new();
-        loop {
-            match self.peek() {
-                Some((_, ' ')) | Some((_, '\t')) => {
-                    // Collect horizontal whitespace
-                    let mut ws = String::new();
-                    while let Some((_, ch)) = self.peek() {
-                        if ch == ' ' || ch == '\t' {
-                            ws.push(ch);
-                            self.bump();
-                        } else {
-                            break;
-                        }
-                    }
-                    if !ws.is_empty() {
-                        trivia.push(Trivia::Whitespace(ws));
-                    }
-                }
-                Some((start, '/')) => {
-                    // Check if this is a line comment
-                    let mut clone = self.chars.clone();
-                    if let Some((_, '/')) = clone.next() {
-                        // It's a trailing line comment
-                        let comment_start = start;
-                        self.bump(); // consume first '/'
-                        self.bump(); // consume second '/'
-
-                        // Collect until end of line
-                        while let Some((_, ch)) = self.peek() {
-                            if ch == '\n' {
-                                break;
-                            }
-                            self.bump();
-                        }
-
-                        // Extract the comment text from source
-                        let comment_end = self.peek().map(|(i, _)| i).unwrap_or(self.end);
-                        let comment = &self.src[comment_start..comment_end];
-                        trivia.push(Trivia::LineComment(comment.to_string()));
-                        // After a line comment, stop collecting trailing trivia
-                        break;
-                    } else {
-                        // Not a comment, done collecting trailing trivia
-                        break;
-                    }
-                }
-                _ => {
-                    // Newline or other character - stop collecting trailing trivia
-                    break;
-                }
-            }
-        }
-        trivia
-    }
-
-    fn classify_ident_or_keyword(&self, _span: Span, text: &str) -> TokenKind {
-        match text {
-            "as" => TokenKind::Keyword(Keyword::As),
-            "pub" => TokenKind::Keyword(Keyword::Pub),
-            "use" => TokenKind::Keyword(Keyword::Use),
-            "fn" => TokenKind::Keyword(Keyword::Fn),
-            "let" => TokenKind::Keyword(Keyword::Let),
-            "mod" => TokenKind::Keyword(Keyword::Mod),
-            "mut" => TokenKind::Keyword(Keyword::Mut),
-            "struct" => TokenKind::Keyword(Keyword::Struct),
-            "enum" => TokenKind::Keyword(Keyword::Enum),
-            "type" => TokenKind::Keyword(Keyword::Type),
-            "extern" => TokenKind::Keyword(Keyword::Extern),
-            "if" => TokenKind::Keyword(Keyword::If),
-            "else" => TokenKind::Keyword(Keyword::Else),
-            "while" => TokenKind::Keyword(Keyword::While),
-            "loop" => TokenKind::Keyword(Keyword::Loop),
-            "match" => TokenKind::Keyword(Keyword::Match),
-            "break" => TokenKind::Keyword(Keyword::Break),
-            "continue" => TokenKind::Keyword(Keyword::Continue),
-            "return" => TokenKind::Keyword(Keyword::Return),
-            "true" => TokenKind::Keyword(Keyword::True),
-            "false" => TokenKind::Keyword(Keyword::False),
-            "trait" => TokenKind::Keyword(Keyword::Trait),
-            "impl" => TokenKind::Keyword(Keyword::Impl),
-            "for" => TokenKind::Keyword(Keyword::For),
-            "in" => TokenKind::Keyword(Keyword::In),
-            "Self" => TokenKind::Keyword(Keyword::SelfType),
-            "static" => TokenKind::Keyword(Keyword::Static),
-            "const" => TokenKind::Keyword(Keyword::Const),
-            "global" => TokenKind::Keyword(Keyword::Global),
-            "js" => TokenKind::Keyword(Keyword::Js),
-            _ => TokenKind::Ident(text.to_string()),
-        }
-    }
-
-    fn lex_number(&mut self, start: usize, first_ch: char) -> (TokenKind, Span) {
-        let (span, _text) = self.consume_while(start, |c| c.is_ascii_digit());
-        let mut end = if span.range.start == span.range.end {
-            // only first_ch
-            start + first_ch.len_utf8()
+    fn lex_number(&mut self, start: usize) -> TokenKind {
+        let digits = self.consume_while(start, |c| c.is_ascii_digit());
+        if matches!(self.chars.as_str().as_bytes(), [b'.', b'0'..=b'9', ..]) {
+            self.chars.next();
+            TokenKind::FloatLiteral(self.consume_while(start, |c| c.is_ascii_digit()).into())
         } else {
-            span.range.end
-        };
-
-        // Check for decimal point followed by digits (float literal)
-        let mut is_float = false;
-        if let Some((dot_idx, '.')) = self.peek() {
-            // Look ahead to see if there's a digit after the dot
-            // We need to check if the next character after '.' is a digit
-            let after_dot = self.src.get(dot_idx + 1..dot_idx + 2);
-            if let Some(ch_str) = after_dot
-                && let Some(ch) = ch_str.chars().next()
-                && ch.is_ascii_digit()
-            {
-                // Consume the dot
-                self.bump();
-                // Consume the fractional digits
-                let (frac_span, _) = self.consume_while(dot_idx + 1, |c| c.is_ascii_digit());
-                end = frac_span.range.end;
-                is_float = true;
-            }
+            TokenKind::IntLiteral(digits.into())
         }
-
-        let full_span = Span::new(start, end);
-        let lexeme = &self.src[full_span.range.clone()];
-        let kind = if is_float {
-            TokenKind::FloatLiteral(lexeme.to_string())
-        } else {
-            TokenKind::IntLiteral(lexeme.to_string())
-        };
-        (kind, full_span)
     }
 
-    fn lex_ident_or_keyword(&mut self, start: usize) -> (TokenKind, Span) {
-        let (span, text) = self.consume_while(start, |c| c.is_alphanumeric() || c == '_');
-        let kind = self.classify_ident_or_keyword(span.clone(), text);
-        (kind, span)
+    fn lex_ident_or_keyword(&mut self, start: usize) -> TokenKind {
+        let text = self.consume_while(start, |c| c.is_alphanumeric() || c == '_');
+        match Keyword::from_name(text) {
+            Some(keyword) => TokenKind::Keyword(keyword),
+            None => TokenKind::Ident(text.to_owned()),
+        }
     }
 
-    fn lex_string(&mut self, start: usize) -> (TokenKind, Span) {
-        // Assumes opening quote has already been consumed.
-        let mut end = start;
+    fn lex_string(&mut self) -> TokenKind {
         let mut value = String::new();
-
-        while let Some((idx, ch)) = self.bump() {
-            if ch == '"' {
-                end = idx + 1;
-                break;
-            } else if ch == '\\' {
-                // Handle escape sequences
-                if let Some((esc_idx, esc_ch)) = self.bump() {
-                    end = esc_idx + 1;
-                    match esc_ch {
-                        'n' => value.push('\n'),
-                        't' => value.push('\t'),
-                        'r' => value.push('\r'),
-                        '0' => value.push('\0'),
-                        '\\' => value.push('\\'),
-                        '"' => value.push('"'),
-                        // For unknown escapes, keep as-is
-                        other => {
-                            value.push('\\');
-                            value.push(other);
-                        }
-                    }
-                }
-            } else {
-                value.push(ch);
-                end = idx + 1;
-            }
+        while let Some((_, ch)) = decoded_char(&mut self.chars) {
+            value.push(ch)
         }
-
-        let span = self.make_span(start, end);
-        (TokenKind::StringLiteral(value), span)
+        TokenKind::StringLiteral(value)
     }
 }
 
@@ -546,12 +412,12 @@ impl<'src> Iterator for Lexer<'src> {
         }
 
         // Collect leading trivia (whitespace, newlines, comments before this token)
-        let leading_trivia = self.collect_leading_trivia();
+        let leading_trivia = self.collect_trivia(true);
 
-        let (start, ch) = match self.bump() {
+        let (start, ch) = match self.chars.next() {
             Some(pair) => pair,
             None => {
-                let span = Span::new(self.end, self.end);
+                let span = Span::new(self.src.len(), self.src.len());
                 self.finished = true;
                 return Some(Token::with_trivia(
                     TokenKind::Eof,
@@ -562,137 +428,58 @@ impl<'src> Iterator for Lexer<'src> {
             }
         };
 
-        // Get the token kind and span
-        let (kind, span) = match ch {
+        let kind = match ch {
             c if c.is_ascii_alphabetic() || c == '_' => self.lex_ident_or_keyword(start),
-            c if c.is_ascii_digit() => self.lex_number(start, c),
-            '"' => self.lex_string(start),
-            '(' => (TokenKind::LParen, Span::new(start, start + 1)),
-            ')' => (TokenKind::RParen, Span::new(start, start + 1)),
-            '{' => (TokenKind::LBrace, Span::new(start, start + 1)),
-            '}' => (TokenKind::RBrace, Span::new(start, start + 1)),
-            ',' => (TokenKind::Comma, Span::new(start, start + 1)),
-            ':' => {
-                if let Some((idx2, ':')) = self.peek() {
-                    self.bump();
-                    (TokenKind::ColonColon, Span::new(start, idx2 + 1))
+            c if c.is_ascii_digit() => self.lex_number(start),
+            '"' => self.lex_string(),
+            '(' => TokenKind::LParen,
+            ')' => TokenKind::RParen,
+            '{' => TokenKind::LBrace,
+            '}' => TokenKind::RBrace,
+            ',' => TokenKind::Comma,
+            ':' if self.consume(':') => TokenKind::ColonColon,
+            ':' => TokenKind::Colon,
+            ';' => TokenKind::Semicolon,
+            '.' if self.consume('.') => {
+                if self.consume('=') {
+                    TokenKind::DotDotEq
                 } else {
-                    (TokenKind::Colon, Span::new(start, start + 1))
+                    TokenKind::DotDot
                 }
             }
-            ';' => (TokenKind::Semicolon, Span::new(start, start + 1)),
-            '.' => {
-                if let Some((idx2, '.')) = self.peek() {
-                    self.bump(); // consume second '.'
-
-                    if let Some((idx3, '=')) = self.peek() {
-                        self.bump(); // consume '='
-                        (TokenKind::DotDotEq, Span::new(start, idx3 + 1))
-                    } else {
-                        (TokenKind::DotDot, Span::new(start, idx2 + 1))
-                    }
-                } else {
-                    (TokenKind::Dot, Span::new(start, start + 1))
-                }
-            }
-            '-' => {
-                if let Some((idx2, '>')) = self.peek() {
-                    self.bump();
-                    (TokenKind::Arrow, Span::new(start, idx2 + 1))
-                } else if let Some((idx2, '=')) = self.peek() {
-                    self.bump();
-                    (TokenKind::MinusEq, Span::new(start, idx2 + 1))
-                } else {
-                    (TokenKind::Minus, Span::new(start, start + 1))
-                }
-            }
-            '=' => {
-                if let Some((idx2, next)) = self.peek() {
-                    match next {
-                        '>' => {
-                            self.bump();
-                            (TokenKind::FatArrow, Span::new(start, idx2 + 1))
-                        }
-                        '=' => {
-                            self.bump();
-                            (TokenKind::EqEq, Span::new(start, idx2 + 1))
-                        }
-                        _ => (TokenKind::Eq, Span::new(start, start + 1)),
-                    }
-                } else {
-                    (TokenKind::Eq, Span::new(start, start + 1))
-                }
-            }
-            '+' => {
-                if let Some((idx2, '=')) = self.peek() {
-                    self.bump();
-                    (TokenKind::PlusEq, Span::new(start, idx2 + 1))
-                } else {
-                    (TokenKind::Plus, Span::new(start, start + 1))
-                }
-            }
-            '*' => (TokenKind::Star, Span::new(start, start + 1)),
-            '/' => (TokenKind::Slash, Span::new(start, start + 1)),
-            '%' => {
-                if let Some((idx2, '=')) = self.peek() {
-                    self.bump();
-                    (TokenKind::PercentEq, Span::new(start, idx2 + 1))
-                } else {
-                    (TokenKind::Percent, Span::new(start, start + 1))
-                }
-            }
-            '!' => {
-                if let Some((idx2, '=')) = self.peek() {
-                    self.bump();
-                    (TokenKind::BangEq, Span::new(start, idx2 + 1))
-                } else {
-                    (TokenKind::Bang, Span::new(start, start + 1))
-                }
-            }
-            '?' => (TokenKind::Question, Span::new(start, start + 1)),
-            '<' => {
-                if let Some((idx2, '=')) = self.peek() {
-                    self.bump();
-                    (TokenKind::Le, Span::new(start, idx2 + 1))
-                } else {
-                    (TokenKind::Lt, Span::new(start, start + 1))
-                }
-            }
-            '>' => {
-                if let Some((idx2, '=')) = self.peek() {
-                    self.bump();
-                    (TokenKind::Ge, Span::new(start, idx2 + 1))
-                } else {
-                    (TokenKind::Gt, Span::new(start, start + 1))
-                }
-            }
-            '&' => {
-                if let Some((idx2, '&')) = self.peek() {
-                    self.bump();
-                    (TokenKind::AndAnd, Span::new(start, idx2 + 1))
-                } else {
-                    (TokenKind::Amp, Span::new(start, start + 1))
-                }
-            }
-            '|' => {
-                if let Some((idx2, '|')) = self.peek() {
-                    self.bump();
-                    (TokenKind::OrOr, Span::new(start, idx2 + 1))
-                } else {
-                    (TokenKind::Pipe, Span::new(start, start + 1))
-                }
-            }
-            '#' => (TokenKind::Hash, Span::new(start, start + 1)),
-            '[' => (TokenKind::LBracket, Span::new(start, start + 1)),
-            ']' => (TokenKind::RBracket, Span::new(start, start + 1)),
-            _ => {
-                // Unknown character, skip for now; in the future we will emit diagnostics.
-                (TokenKind::Eof, Span::new(start, start + 1))
-            }
+            '.' => TokenKind::Dot,
+            '-' if self.consume('>') => TokenKind::Arrow,
+            '-' if self.consume('=') => TokenKind::MinusEq,
+            '-' => TokenKind::Minus,
+            '=' if self.consume('>') => TokenKind::FatArrow,
+            '=' if self.consume('=') => TokenKind::EqEq,
+            '=' => TokenKind::Eq,
+            '+' if self.consume('=') => TokenKind::PlusEq,
+            '+' => TokenKind::Plus,
+            '*' => TokenKind::Star,
+            '/' => TokenKind::Slash,
+            '%' if self.consume('=') => TokenKind::PercentEq,
+            '%' => TokenKind::Percent,
+            '!' if self.consume('=') => TokenKind::BangEq,
+            '!' => TokenKind::Bang,
+            '?' => TokenKind::Question,
+            '<' if self.consume('=') => TokenKind::Le,
+            '<' => TokenKind::Lt,
+            '>' if self.consume('=') => TokenKind::Ge,
+            '>' => TokenKind::Gt,
+            '&' if self.consume('&') => TokenKind::AndAnd,
+            '&' => TokenKind::Amp,
+            '|' if self.consume('|') => TokenKind::OrOr,
+            '|' => TokenKind::Pipe,
+            '#' => TokenKind::Hash,
+            '[' => TokenKind::LBracket,
+            ']' => TokenKind::RBracket,
+            _ => TokenKind::Eof,
         };
+        let span = Span::new(start, self.chars.offset());
 
         // Collect trailing trivia (whitespace and comments on the same line after the token)
-        let trailing_trivia = self.collect_trailing_trivia();
+        let trailing_trivia = self.collect_trivia(false);
 
         Some(Token::with_trivia(
             kind,
@@ -706,6 +493,14 @@ impl<'src> Iterator for Lexer<'src> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_spans_cover_consumed_utf8_even_for_incomplete_input() {
+        for source in ["café", "a猫", "🦀", "\"é", "\"\\猫", "\"", "\"tail\\"] {
+            let token = Lexer::new(source).next().unwrap();
+            assert_eq!(source.get(token.span.range), Some(source));
+        }
+    }
 
     #[test]
     fn test_trivia_leading_whitespace() {
