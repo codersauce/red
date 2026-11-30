@@ -6,13 +6,10 @@ Use the [system map](../almanac/architecture/system-map.md) to locate owners. Co
 
 | Area | Evidence | Approach to verify |
 | --- | --- | --- |
-| Plugin loading | Installation and reload disagree on entrypoint format. The 250 ms poll watches a manifest while child modules can change. | Drive single-file and multi-file packages through installation, activation, polling, rejection and repair. |
-| Husk resolution | Embedded and disk packages traverse equivalent module trees separately. | Share module discovery and parsing with separate file backends. Compare diagnostics and ordering from both constructors. |
 | Configuration | Startup and live theme selection repeat asset resolution. Plugin theme changes use a separate text writer. | Reuse the appearance TOML writer and verify exact saved content, comments, reload and failure behavior. |
 | Workspace cache | A global path index can republish an invalidated scan. | Bind each scan to an editor-owned generation and verify invalidation while a worker still owns its slot. |
-| Protocols | UTF-16 offsets, LSP enumeration values, content-length frames and bounded lines have multiple implementations. | Exercise agent and LSP edits, completion, signature help and malformed frames. Preserve protocol-specific error mapping. |
+| Protocols | LSP enumeration values, content-length frames and bounded lines have multiple implementations. | Exercise wire values, channel readers and malformed frames. Preserve protocol-specific error mapping. |
 | Husk compiler | Formatting, trivia and declaration analysis repeat. Host value rendering duplicates interpreter logic. | Share language rules and preserve distinct host JSON, parser diagnostics and formatting results. |
-| Validation | Source deletions can evade selection of the test matrix. Cargo’s root selection misses workspace search tests. | Exercise an actual mixed documentation/deletion diff and check package coverage in CI. |
 | Editor services | Save and save-as repeat formatting logic. Pane transitions clone event payloads. | Trace scheduling, rollback and identifier ownership before merging paths. |
 
 ## Decisions requiring confirmation

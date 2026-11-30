@@ -8,6 +8,8 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'crates/husk*/**'
+      - 'scripts/check-husk-independence.sh'
+      - 'tools/husk-standalone/**'
       - 'default_config.toml'
       - 'examples/**'
       - 'plugins/**'
@@ -38,6 +40,8 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'crates/husk*/**'
+      - 'scripts/check-husk-independence.sh'
+      - 'tools/husk-standalone/**'
       - 'default_config.toml'
       - 'examples/**'
       - 'plugins/**'
@@ -114,7 +118,12 @@ jobs:
       - name: Test the plugin hosts and legacy compatibility
         run: |
           cargo test --locked --all-features -p red --lib --bin red -- plugin:: husk
-          cargo test --workspace --exclude red --all-features --tests
+          cargo test --locked -p 'husk*' --all-features --tests
+
+      - name: Verify Husk builds independently of Red
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: sh scripts/check-husk-independence.sh
 
       - name: Validate example plugin metadata
         run: python3 -m json.tool examples/example-plugin/package.json > /dev/null
