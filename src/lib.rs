@@ -51,6 +51,7 @@ pub mod onboarding;
 mod perf;
 pub mod plugin;
 pub mod preferences;
+mod private_storage;
 mod self_check;
 pub mod session;
 pub mod splash;

@@ -16,7 +16,6 @@ use std::path::Component;
 use serde::{Deserialize, Serialize};
 
 mod workspace;
-pub(crate) use workspace::WorkspaceLock;
 pub use workspace::WorkspaceSession;
 
 use crate::{
@@ -1659,12 +1658,7 @@ fn portable_session_file_metadata(path: &Path) -> io::Result<fs::Metadata> {
 }
 
 #[cfg(windows)]
-fn portable_session_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
+use crate::private_storage::is_reparse_point as portable_session_reparse_point;
 
 #[cfg(all(not(unix), not(windows)))]
 fn portable_session_reparse_point(_metadata: &fs::Metadata) -> bool {

@@ -1,13 +1,14 @@
 //! Ordinary quit and startup use the snapshot codec in a separate workspace store.
 
 use std::{
-    fs::{File, OpenOptions, TryLockError},
     io::Read as _,
     path::{Path, PathBuf},
 };
 
 use anyhow::Context as _;
 use sha2::{Digest as _, Sha256};
+
+use crate::private_storage::WorkspaceLock;
 
 use super::{SessionSnapshot, SessionStore, SnapshotWriteDirectory, MAX_SESSION_SNAPSHOT_BYTES};
 
@@ -17,33 +18,6 @@ pub struct WorkspaceSession {
     workspace: PathBuf,
     owner: String,
     lock: Option<WorkspaceLock>,
-}
-
-pub(crate) struct WorkspaceLock(File);
-
-impl WorkspaceLock {
-    pub(crate) fn try_acquire(file: File) -> std::io::Result<Option<Self>> {
-        match file.try_lock() {
-            Ok(()) => Ok(Some(Self(file))),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(error),
-        }
-    }
-
-    #[cfg(all(test, unix))]
-    pub(crate) fn duplicate_descriptor(&self) -> File {
-        self.0.try_clone().unwrap()
-    }
-}
-
-impl Drop for WorkspaceLock {
-    fn drop(&mut self) {
-        // A child process can still have the descriptor open between fork and exec.
-        // Release the lock without waiting for every copy of the descriptor to close.
-        if let Err(error) = self.0.unlock() {
-            crate::log!("Could not release workspace lock: {error}");
-        }
-    }
 }
 
 impl WorkspaceSession {
@@ -119,30 +93,9 @@ impl WorkspaceSession {
 
     fn try_lock(store: &SessionStore) -> anyhow::Result<Option<WorkspaceLock>> {
         let _directory = SnapshotWriteDirectory::open(store)?;
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options
-                .mode(0o600)
-                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let lock = options.open(store.directory.join("workspace.lock"))?;
-        let metadata = lock.metadata()?;
-        anyhow::ensure!(metadata.is_file(), "workspace lock must be a regular file");
-        #[cfg(windows)]
-        anyhow::ensure!(
-            !super::portable_session_reparse_point(&metadata),
-            "workspace lock must not be a reparse point"
-        );
-        Ok(WorkspaceLock::try_acquire(lock)?)
+        Ok(WorkspaceLock::try_acquire(
+            &store.directory.join("workspace.lock"),
+        )?)
     }
 
     pub(crate) fn save(
