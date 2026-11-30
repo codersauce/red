@@ -26,7 +26,7 @@ pub use crate::action::{
 mod agent_manager;
 mod agent_models;
 pub(crate) mod agent_pane;
-mod agent_pane_host;
+pub(crate) mod agent_pane_host;
 mod agent_sessions;
 mod buffer_actions;
 mod buffer_do;
@@ -1824,6 +1824,7 @@ pub struct Editor {
     lsp_coordinator: lsp_coordinator::LspCoordinator,
 
     /// Domain sub-controller managing background AI agent state and tool channels
+    agent_pane: agent_pane_host::AgentPaneHost,
     agent_manager: agent_manager::AgentManager,
     /// Agent writes waiting for, and answers about, the user's unsaved changes.
     agent_edit_decisions: agent_edit_decision::AgentEditDecisions,
@@ -3905,6 +3906,7 @@ impl Editor {
             session_manager,
             workspace_session: None,
             lsp_coordinator,
+            agent_pane: Default::default(),
             agent_manager,
             agent_edit_decisions: Default::default(),
             last_user_input_at: None,
@@ -10842,9 +10844,7 @@ impl Editor {
                     session_id,
                     resume,
                 } => {
-                    let accepted = self
-                        .agent_manager
-                        .update_pane(|lifecycle| lifecycle.switch_pending(&session_id));
+                    let accepted = self.agent_pane.switch_pending(&session_id);
                     if !accepted {
                         self.notify_agent(
                             runtime,
@@ -10968,8 +10968,7 @@ impl Editor {
                     );
                     self.agent_manager.mark_session_inactive(&session_id);
                     self.agent_manager.discard_session_queue(&session_id);
-                    self.agent_manager
-                        .update_pane(|lifecycle| lifecycle.session_closed(&session_id));
+                    self.agent_pane.session_closed(&session_id);
                     let Some(bridge) = self.agent_manager.bridge() else {
                         continue;
                     };

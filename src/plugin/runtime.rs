@@ -4744,12 +4744,11 @@ mod tests {
     }
 
     /// Plays the editor core for bundled Agent pane tests. Pane intents and agent
-    /// events go through the real [`AgentPaneLifecycle`], and its effects come
+    /// events go through the real [`crate::editor::agent_pane_host::AgentPaneHost`], and its effects come
     /// back as the requests and notifications the editor would produce.
     #[derive(Default)]
     struct AgentCore {
-        lifecycle: crate::editor::agent_pane::AgentPaneLifecycle,
-        published: Option<crate::editor::agent_pane::AgentPaneSnapshot>,
+        pane: crate::editor::agent_pane_host::AgentPaneHost,
         turns: u32,
         /// Runtime the state belongs to; a test with a new runtime starts fresh.
         runtime: Option<std::sync::Weak<Mutex<RuntimeInner>>>,
@@ -4767,10 +4766,10 @@ mod tests {
                 .is_some_and(|inner| Arc::ptr_eq(&inner, &runtime.inner));
             if !same {
                 // The editor publishes the idle snapshot at startup; only changes follow.
-                let lifecycle = crate::editor::agent_pane::AgentPaneLifecycle::default();
+                let mut pane = crate::editor::agent_pane_host::AgentPaneHost::default();
+                pane.mark_published(pane.snapshot());
                 *core.borrow_mut() = AgentCore {
-                    published: Some(lifecycle.snapshot()),
-                    lifecycle,
+                    pane,
                     runtime: Some(Arc::downgrade(&runtime.inner)),
                     ..AgentCore::default()
                 };
@@ -4844,137 +4843,63 @@ mod tests {
     /// Lets the core observe an agent event, notifies the plugin, then settles.
     async fn core_notify(runtime: &mut Runtime, event: &str, payload: serde_json::Value) {
         agent_core_for(runtime);
-        let effects = AGENT_CORE.with(|core| core.borrow_mut().lifecycle.observe(event, &payload));
+        AGENT_CORE.with(|core| core.borrow_mut().pane.observe(event, &payload));
         runtime.notify(event, payload).await.unwrap();
-        settle_agent_core(runtime, effects).await;
+        core_settle(runtime).await;
     }
 
-    /// Applies pending pane intents and runs the resulting effects.
-    async fn core_settle(runtime: &mut Runtime) {
-        settle_agent_core(runtime, Vec::new()).await;
-    }
-
-    /// Moves queued plugin requests out of the dispatcher, applying pane intents
-    /// to the core and keeping every other request in order.
-    fn absorb_plugin_requests(
-        passed: &mut Vec<PluginRequest>,
-        effects: &mut Vec<crate::editor::agent_pane::AgentPaneEffect>,
-    ) {
-        while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
-            let applied = AGENT_CORE.with(|core| {
-                let lifecycle = &mut core.borrow_mut().lifecycle;
-                match request {
-                    PluginRequest::AgentSubmit { text, transcript } => {
-                        Ok(lifecycle.submit(text, &transcript).1)
-                    }
-                    PluginRequest::AgentStop => Ok(lifecycle.stop()),
-                    PluginRequest::AgentSendQueued { transcript } => {
-                        Ok(lifecycle.send_queued(&transcript))
-                    }
-                    PluginRequest::AgentDiscardQueued => {
-                        lifecycle.discard_queued();
-                        Ok(Vec::new())
-                    }
-                    PluginRequest::AgentReset { start } => {
-                        let mut effects = lifecycle.reset();
-                        if start {
-                            effects.extend(lifecycle.start());
-                        }
-                        Ok(effects)
-                    }
-                    PluginRequest::AgentPrepare => Ok(lifecycle.prepare()),
-                    PluginRequest::AgentResolveInterruption { choice, transcript } => Ok(
-                        crate::editor::agent_pane::AgentInterruptionChoice::parse(&choice)
-                            .map(|choice| lifecycle.resolve_interruption(choice, &transcript))
-                            .unwrap_or_default(),
-                    ),
-                    other => Err(Box::new(other)),
-                }
-            });
-            match applied {
-                Ok(more) => effects.extend(more),
-                Err(other) => passed.push(*other),
+    fn absorb_plugin_requests(passed: &mut Vec<PluginRequest>) {
+        use crate::editor::agent_pane_host::PaneIntentResult;
+        while let Some(mut request) = ACTION_DISPATCHER.try_recv_request() {
+            let result = AGENT_CORE.with(|core| core.borrow_mut().pane.apply(&mut request));
+            if result == PaneIntentResult::Unrelated {
+                passed.push(request);
             }
         }
     }
 
-    async fn settle_agent_core(
-        runtime: &mut Runtime,
-        mut effects: Vec<crate::editor::agent_pane::AgentPaneEffect>,
-    ) {
-        use crate::editor::agent_pane::AgentPaneEffect;
+    async fn core_settle(runtime: &mut Runtime) {
         agent_core_for(runtime);
         let mut passed = Vec::new();
         for _ in 0..64 {
-            absorb_plugin_requests(&mut passed, &mut effects);
-            {
-                let snapshot = AGENT_CORE.with(|core| {
-                    let mut core = core.borrow_mut();
-                    let snapshot = core.lifecycle.snapshot();
-                    (core.published.as_ref() != Some(&snapshot)).then(|| {
-                        core.published = Some(snapshot.clone());
-                        snapshot
-                    })
-                });
-                if let Some(snapshot) = snapshot {
-                    // Like the editor, publish before running effects.
-                    runtime
-                        .notify("agent:pane_state", serde_json::to_value(snapshot).unwrap())
-                        .await
-                        .unwrap();
-                    absorb_plugin_requests(&mut passed, &mut effects);
-                } else if effects.is_empty() {
-                    break;
-                }
+            absorb_plugin_requests(&mut passed);
+            let snapshot = AGENT_CORE.with(|core| core.borrow_mut().pane.pending_snapshot());
+            let published = snapshot.is_some();
+            if let Some(snapshot) = snapshot {
+                runtime
+                    .notify("agent:pane_state", serde_json::to_value(&snapshot).unwrap())
+                    .await
+                    .unwrap();
+                AGENT_CORE.with(|core| core.borrow_mut().pane.mark_published(snapshot));
             }
-            for effect in std::mem::take(&mut effects) {
-                match effect {
-                    AgentPaneEffect::StartSession => passed.push(PluginRequest::AgentNewSession {
-                        cwd: PathBuf::from("/workspace"),
-                    }),
-                    AgentPaneEffect::ResumeSession { session_id, cwd } => {
-                        passed.push(PluginRequest::AgentResumeSession {
-                            cwd: PathBuf::from(cwd),
-                            session_id,
-                        })
-                    }
-                    AgentPaneEffect::Dispatch {
-                        session_id,
-                        wire_text,
-                        ..
-                    } => {
-                        passed.push(PluginRequest::AgentPrompt {
-                            session_id: session_id.clone(),
-                            text: wire_text,
-                        });
-                        // The editor confirms each dispatched turn with a turn id.
-                        let turn_id = AGENT_CORE.with(|core| {
-                            let mut core = core.borrow_mut();
-                            core.turns += 1;
-                            format!("turn-{}", core.turns)
-                        });
+            let mut requests = Vec::new();
+            AGENT_CORE.with(|core| {
+                core.borrow_mut().pane.drain(
+                    || PathBuf::from("/workspace"),
+                    |request| requests.push(request),
+                )
+            });
+            if published {
+                absorb_plugin_requests(&mut passed);
+            }
+            if !published && requests.is_empty() {
+                break;
+            }
+            for request in requests {
+                passed.push(request);
+                if let Some(PluginRequest::AgentPrompt { session_id, .. }) = passed.last() {
+                    // Simulate the backend acknowledging each dispatched turn.
+                    let payload = AGENT_CORE.with(|core| {
+                        let mut core = core.borrow_mut();
+                        core.turns += 1;
+                        let turn_id = format!("turn-{}", core.turns);
                         let payload =
-                            serde_json::json!({ "session_id": session_id, "turn_id": turn_id });
-                        effects.extend(AGENT_CORE.with(|core| {
-                            core.borrow_mut()
-                                .lifecycle
-                                .observe("agent:turn_started", &payload)
-                        }));
-                        runtime.notify("agent:turn_started", payload).await.unwrap();
-                        absorb_plugin_requests(&mut passed, &mut effects);
-                    }
-                    AgentPaneEffect::Interrupt { session_id } => {
-                        passed.push(PluginRequest::AgentCancel { session_id })
-                    }
-                    AgentPaneEffect::CloseSession { session_id } => {
-                        passed.push(PluginRequest::AgentCloseSession { session_id })
-                    }
-                    AgentPaneEffect::ForgetSession { session_id } => {
-                        passed.push(PluginRequest::AgentCloseSession {
-                            session_id: session_id.clone(),
-                        });
-                        passed.push(PluginRequest::AgentForgetSession { session_id });
-                    }
+                            serde_json::json!({"session_id":session_id, "turn_id":turn_id});
+                        core.pane.observe("agent:turn_started", &payload);
+                        payload
+                    });
+                    runtime.notify("agent:turn_started", payload).await.unwrap();
+                    absorb_plugin_requests(&mut passed);
                 }
             }
         }
@@ -10671,7 +10596,7 @@ mod tests {
             "a late failure of the forgotten thread leaves the fresh pane alone"
         );
         assert_eq!(
-            AGENT_CORE.with(|core| core.borrow().lifecycle.snapshot().session_id),
+            AGENT_CORE.with(|core| core.borrow().pane.snapshot().session_id),
             Some("fresh".to_string())
         );
     }
@@ -11145,7 +11070,7 @@ mod tests {
         }
         assert!(!idle, "a late cancellation changes nothing to re-render");
         assert_eq!(
-            AGENT_CORE.with(|core| core.borrow().lifecycle.snapshot().phase),
+            AGENT_CORE.with(|core| core.borrow().pane.snapshot().phase),
             crate::editor::agent_pane::AgentPanePhase::Idle,
             "late cancellation must leave the completed turn idle"
         );
@@ -11371,7 +11296,7 @@ mod tests {
         let requests = drain_collect();
         assert!(printed_messages(&requests).contains(&"Agent session started".to_string()));
         assert_eq!(
-            AGENT_CORE.with(|core| core.borrow().lifecycle.snapshot().session_id),
+            AGENT_CORE.with(|core| core.borrow().pane.snapshot().session_id),
             Some("session-2".to_string())
         );
     }
@@ -11536,7 +11461,7 @@ mod tests {
         assert!(blocks
             .iter()
             .any(|block| block.text == "Codex app-server stopped"));
-        let snapshot = AGENT_CORE.with(|core| core.borrow().lifecycle.snapshot());
+        let snapshot = AGENT_CORE.with(|core| core.borrow().pane.snapshot());
         assert!(snapshot.paused, "the prompt waits for an explicit retry");
         assert_eq!(snapshot.queued.len(), 1);
 
