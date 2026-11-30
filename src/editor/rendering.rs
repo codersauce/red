@@ -34,7 +34,7 @@ use crate::{
     plugin::{rpc::RpcStatuslineSide, DecorationAnchor},
     splash,
     theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
-    ui::IconCatalog,
+    ui::{statusline_section_icon, statusline_slot_style, IconCatalog},
     undo::{TextPosition, TextRange},
     unicode_utils::{
         char_prefix, display_width, display_width_with_tabs, fit_display_width, grapheme_len,
@@ -465,83 +465,6 @@ fn statusline_segment(
     })
 }
 
-pub(crate) fn statusline_section_icon(
-    section: StatuslineSection,
-    style: PickerIconStyle,
-) -> &'static str {
-    if style == PickerIconStyle::None {
-        return "";
-    }
-    match (section, style) {
-        (StatuslineSection::Mode, _) => "N",
-        (StatuslineSection::GitBranch, PickerIconStyle::NerdFont) => "",
-        (StatuslineSection::GitBranch, PickerIconStyle::Unicode) => "⑂",
-        (StatuslineSection::GitBranch, PickerIconStyle::Ascii) => "git",
-        (StatuslineSection::Diagnostics, PickerIconStyle::NerdFont) => "󰒡",
-        (StatuslineSection::Diagnostics, PickerIconStyle::Unicode) => "⚠",
-        (StatuslineSection::Diagnostics, PickerIconStyle::Ascii) => "diag",
-        (StatuslineSection::GitChanges, PickerIconStyle::NerdFont) => "󰊢",
-        (StatuslineSection::GitChanges, PickerIconStyle::Unicode) => "Δ",
-        (StatuslineSection::GitChanges, PickerIconStyle::Ascii) => "git",
-        (StatuslineSection::LspStatus, PickerIconStyle::NerdFont) => "",
-        (StatuslineSection::LspStatus, PickerIconStyle::Unicode) => "⚙",
-        (StatuslineSection::LspStatus, PickerIconStyle::Ascii) => "lsp",
-        (StatuslineSection::CurrentSymbol, _) => "ƒ",
-        (StatuslineSection::Selection, PickerIconStyle::NerdFont) => "󰒉",
-        (StatuslineSection::Selection, PickerIconStyle::Unicode) => "↔",
-        (StatuslineSection::Selection, PickerIconStyle::Ascii) => "sel",
-        (StatuslineSection::Recording, PickerIconStyle::NerdFont) => "󰑊",
-        (StatuslineSection::Recording, PickerIconStyle::Unicode) => "●",
-        (StatuslineSection::Recording, PickerIconStyle::Ascii) => "rec",
-        (StatuslineSection::SearchMatches, PickerIconStyle::NerdFont) => "",
-        (StatuslineSection::SearchMatches, PickerIconStyle::Unicode) => "⌕",
-        (StatuslineSection::SearchMatches, PickerIconStyle::Ascii) => "find",
-        (StatuslineSection::Indentation, PickerIconStyle::NerdFont) => "󰌒",
-        (StatuslineSection::Indentation, PickerIconStyle::Unicode) => "⇥",
-        (StatuslineSection::Indentation, PickerIconStyle::Ascii) => "spc",
-        (StatuslineSection::Encoding, PickerIconStyle::NerdFont) => "󰅩",
-        (StatuslineSection::Encoding, PickerIconStyle::Unicode) => "文",
-        (StatuslineSection::Encoding, PickerIconStyle::Ascii) => "enc",
-        (StatuslineSection::LineEndings, PickerIconStyle::NerdFont) => "󰌑",
-        (StatuslineSection::LineEndings, PickerIconStyle::Unicode) => "↵",
-        (StatuslineSection::LineEndings, PickerIconStyle::Ascii) => "eol",
-        (StatuslineSection::ReadOnly, PickerIconStyle::NerdFont) => "",
-        (StatuslineSection::ReadOnly, PickerIconStyle::Unicode) => "🔒",
-        (StatuslineSection::ReadOnly, PickerIconStyle::Ascii) => "ro",
-        (StatuslineSection::Modified, PickerIconStyle::Ascii) => "+",
-        (StatuslineSection::Modified, _) => "●",
-        (StatuslineSection::Workspace, PickerIconStyle::NerdFont) => "󰉋",
-        (StatuslineSection::Workspace, PickerIconStyle::Unicode) => "▣",
-        (StatuslineSection::Workspace, PickerIconStyle::Ascii) => "ws",
-        (StatuslineSection::RelativePath, PickerIconStyle::NerdFont) => "󰈔",
-        (StatuslineSection::RelativePath, PickerIconStyle::Unicode) => "↳",
-        (StatuslineSection::RelativePath, PickerIconStyle::Ascii) => "path",
-        (StatuslineSection::BufferIndex, PickerIconStyle::NerdFont) => "󰓩",
-        (StatuslineSection::BufferIndex, PickerIconStyle::Unicode) => "▤",
-        (StatuslineSection::BufferIndex, PickerIconStyle::Ascii) => "buf",
-        (StatuslineSection::WindowIndex, PickerIconStyle::NerdFont) => "󰖲",
-        (StatuslineSection::WindowIndex, PickerIconStyle::Unicode) => "□",
-        (StatuslineSection::WindowIndex, PickerIconStyle::Ascii) => "win",
-        (StatuslineSection::FileSize, PickerIconStyle::NerdFont) => "󰉉",
-        (StatuslineSection::FileSize, PickerIconStyle::Unicode) => "≋",
-        (StatuslineSection::FileSize, PickerIconStyle::Ascii) => "size",
-        (StatuslineSection::AgentActivity, PickerIconStyle::NerdFont) => "󰚩",
-        (StatuslineSection::AgentActivity, PickerIconStyle::Unicode) => "✦",
-        (StatuslineSection::AgentActivity, PickerIconStyle::Ascii) => "agent",
-        (StatuslineSection::Formatter, PickerIconStyle::NerdFont) => "󰉼",
-        (StatuslineSection::Formatter, PickerIconStyle::Unicode) => "≡",
-        (StatuslineSection::Formatter, PickerIconStyle::Ascii) => "fmt",
-        (StatuslineSection::Clock, PickerIconStyle::NerdFont) => "",
-        (StatuslineSection::Clock, PickerIconStyle::Unicode) => "◷",
-        (StatuslineSection::Clock, PickerIconStyle::Ascii) => "time",
-        (StatuslineSection::Position, PickerIconStyle::NerdFont) => "󰆤",
-        (StatuslineSection::Position, PickerIconStyle::Unicode) => "⌖",
-        (StatuslineSection::Position, PickerIconStyle::Ascii) => "pos",
-        (StatuslineSection::Filename | StatuslineSection::Syntax, _) => "",
-        (_, PickerIconStyle::None) => "",
-    }
-}
-
 fn statusline_diagnostics_label(
     errors: usize,
     warnings: usize,
@@ -618,16 +541,6 @@ fn statusline_icon_label(glyph: &str, label: &str) -> String {
     }
 }
 
-pub(crate) fn statusline_slot_style(theme: &Theme, index: usize) -> Style {
-    let base = &theme.statusline_style.inner_style;
-    let prominent = &theme.statusline_style.outer_style;
-    match index {
-        0 => prominent.clone(),
-        1 => statusline_context_style(base, prominent),
-        _ => base.clone(),
-    }
-}
-
 fn statusline_segments(
     sections: impl IntoIterator<Item = StatuslineSection>,
     context: &StatuslineContext<'_>,
@@ -645,23 +558,6 @@ fn statusline_segments(
             Some(segment)
         })
         .collect()
-}
-
-fn statusline_context_style(base: &Style, prominent: &Style) -> Style {
-    let (Some(base_bg), Some(accent)) = (base.bg, prominent.bg) else {
-        return base.clone();
-    };
-    let Color::Rgb { r, g, b } = blend_color(accent, base_bg) else {
-        unreachable!("blend_color always normalizes its result to RGB");
-    };
-    let bg = blend_color(Color::Rgba { r, g, b, a: 58 }, base_bg);
-    let fg = ensure_minimum_contrast(accent, bg, 3.0);
-    Style {
-        fg: Some(fg),
-        bg: Some(bg),
-        bold: true,
-        ..base.clone()
-    }
 }
 
 fn draw_statusline_left(
@@ -4872,7 +4768,7 @@ mod tests {
         editor.test_create_text_panel(
             "agent",
             crate::plugin::PanelConfig {
-                side: crate::plugin::PanelSide::Right,
+                side: crate::plugin_contract::PanelSide::Right,
                 width: 32,
                 composer: Some(crate::plugin::TextPanelComposerConfig {
                     placeholder: "Ask".to_string(),
@@ -5860,7 +5756,10 @@ mod tests {
             ..Style::default()
         };
 
-        let contextual = statusline_context_style(&base, &prominent);
+        let mut theme = Theme::default();
+        theme.statusline_style.inner_style = base.clone();
+        theme.statusline_style.outer_style = prominent.clone();
+        let contextual = statusline_slot_style(&theme, 1);
 
         assert_ne!(contextual.bg, base.bg);
         assert_ne!(contextual.bg, prominent.bg);

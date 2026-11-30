@@ -11,10 +11,11 @@ use super::{
 };
 use crate::{
     config::KeyAction,
-    editor::{Action, RenderBuffer},
+    editor::Action,
     keyboard::is_word_backspace,
     notification::{MessageAction, NotificationCounts, NotificationId},
     theme::Theme,
+    ui::RenderBuffer,
     unicode_utils::{fit_display_width, truncate_display_width},
 };
 

@@ -3,14 +3,17 @@ use std::sync::Arc;
 
 use crate::{
     config::KeyAction,
-    editor::{Action, Editor, RenderBuffer},
+    editor::{Action, Editor},
     highlighter::{Highlighter, LanguageRegistry},
     lsp::{Command as LspCommand, CommandLinkGroup},
-    plugin::markdown::{
-        render_diff_lines_with_highlighter, render_hover_markdown_lines_with_highlighter,
-        wrap_plain_text, RenderedTextLine, RenderedTextSpan, TextPanelSpanStyle,
-    },
     theme::{SelectionForegroundPriority, Style, Theme},
+    ui::{
+        markdown::{
+            render_diff_lines_with_highlighter, render_hover_markdown_lines_with_highlighter,
+            wrap_plain_text, RenderedTextLine, RenderedTextSpan, TextPanelSpanStyle,
+        },
+        RenderBuffer,
+    },
     unicode_utils::display_width,
 };
 

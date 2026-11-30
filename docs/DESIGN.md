@@ -173,7 +173,7 @@ plus a number. Do not invent a `×N` prefix or a colored pill for either.
 
 Nerd Font icons are the default (`PickerIconStyle::NerdFont`) for pickers,
 diagnostics, files, and the status line. The status line picks one glyph per
-section in `statusline_section_icon` (`src/editor/rendering.rs`): Nerd Font,
+section in `statusline_section_icon` (`src/ui/statusline_layout.rs`): Nerd Font,
 then a Unicode fallback, then a short ASCII word, and nothing when the icon
 style is `None`. Plugin trees use Nerd Font file and folder glyphs
 (``, ``, `` in `src/plugin/tree.rs`) and color them with an ordered list of

@@ -6,10 +6,11 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, 
 
 use crate::{
     config::KeyAction,
-    editor::{Action, Editor, Mode, RenderBuffer},
+    editor::{Action, Editor, Mode},
     keyboard::is_word_backspace,
     text_layout::{LayoutOptions, TextLayout},
     theme::{Style, Theme},
+    ui::RenderBuffer,
     unicode_utils::{grapheme_len, truncate_display_width},
 };
 

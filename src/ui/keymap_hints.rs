@@ -5,13 +5,19 @@
 //! responsibilities.
 
 use crate::{
-    command_palette::KeymapHint,
-    editor::RenderBuffer,
     theme::{Style, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 
 use super::{dialog::BorderStyle, Component, Dialog};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeymapHint {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) is_group: bool,
+}
 
 const COLUMN_GAP: usize = 3;
 const KEY_GAP: usize = 1;

@@ -3,10 +3,10 @@
 //! A catalog is discovery metadata, not native-code approval. Entries resolve a stable
 //! package id to one immutable, checksummed release bundle for each supported host target.
 
-use std::{collections::BTreeMap, path::PathBuf};
-
+pub use crate::plugin_contract::catalog::{
+    CatalogArtifact, CatalogPackage, CatalogRequirement, CatalogTier,
+};
 use anyhow::{Context, Result};
-use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -33,68 +33,6 @@ pub struct PluginCatalog {
     pub schema_version: u32,
     #[serde(default)]
     pub packages: Vec<CatalogPackage>,
-}
-
-/// Catalog review tier displayed to users without implying native-code trust.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CatalogTier {
-    Official,
-    Curated,
-}
-
-impl CatalogTier {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Official => "Official",
-            Self::Curated => "Curated",
-        }
-    }
-}
-
-/// One independently versioned language package in the catalog.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CatalogPackage {
-    pub id: PluginId,
-    pub name: String,
-    pub version: Version,
-    pub red_api: VersionReq,
-    pub description: String,
-    pub repository: String,
-    pub source_path: PathBuf,
-    pub resolved_commit: String,
-    pub license: String,
-    pub tier: CatalogTier,
-    #[serde(default)]
-    pub languages: Vec<String>,
-    #[serde(default)]
-    pub requirements: Vec<CatalogRequirement>,
-    #[serde(default)]
-    pub artifacts: BTreeMap<String, CatalogArtifact>,
-}
-
-/// External command needed for optional or complete language intelligence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CatalogRequirement {
-    pub command: String,
-    pub purpose: String,
-    #[serde(default)]
-    pub optional: bool,
-}
-
-/// Immutable package bundle for one Red host target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CatalogArtifact {
-    pub url: String,
-    pub sha256: String,
-    pub size: u64,
-    /// Native grammar digests keyed by language id.
-    #[serde(default)]
-    pub grammars: BTreeMap<String, String>,
 }
 
 impl PluginCatalog {

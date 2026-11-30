@@ -25,10 +25,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::KeyAction,
-    editor::{Action, Editor, RenderBuffer},
-    plugin::{LocationColumnEncoding, OpenLocationTarget, PluginLocation},
+    editor::{Action, Editor},
+    plugin_contract::location::{LocationColumnEncoding, OpenLocationTarget, PluginLocation},
     preferences::PickerFilterSlot,
     theme::Theme,
+    ui::RenderBuffer,
 };
 
 #[cfg(test)]

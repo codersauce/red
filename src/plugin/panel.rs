@@ -9,6 +9,7 @@
 //! manager-owned UI state. A plugin may replace content but must use the same panel ID to
 //! preserve that lifecycle intentionally.
 
+pub use crate::plugin_contract::{PanelSide, TextPanelDraftRevision, TextPanelTurnPart};
 use std::{
     cell::RefCell,
     collections::{hash_map::DefaultHasher, HashMap},
@@ -24,17 +25,16 @@ use serde::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::markdown::{
+use super::TreePanelModel;
+use crate::ui::markdown::{
     render_code_lines, render_markdown_lines, wrap_plain_text, RenderedTextLine,
     RenderedTextLineBreak, RenderedTextSpan, TextPanelLineSelection, TextPanelSpanSelection,
     TextPanelSpanStyle,
 };
-use super::text_link::{TextPanelLink, TextPanelLinkTarget};
-use super::TreePanelModel;
+use crate::ui::text_link::{TextPanelLink, TextPanelLinkTarget};
 use crate::{
     buffer::BufferId,
     color::{blend_color, Color},
-    editor::render_buffer::RenderBuffer,
     highlighter::{Highlighter, StyleInfo},
     text_layout::{LayoutOptions, TextLayout},
     theme::{
@@ -42,8 +42,9 @@ use crate::{
         Theme, ThemeStyleSpec,
     },
     ui::{
-        first_prompt_line, normalize_prompt_newlines, ActionBar, ActionPriority,
-        FollowTailViewport, PromptBuffer, PromptInput, PromptKeyPolicy, UiAction, PROMPT_MAX_BYTES,
+        first_prompt_line, normalize_prompt_newlines, render_buffer::RenderBuffer, ActionBar,
+        ActionPriority, FollowTailViewport, PromptBuffer, PromptInput, PromptKeyPolicy, UiAction,
+        PROMPT_MAX_BYTES,
     },
     unicode_utils::{
         display_width, fit_display_width, grapheme_to_byte, truncate_display_width,
@@ -51,16 +52,6 @@ use crate::{
     },
     window::Point,
 };
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PanelSide {
-    #[default]
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -979,21 +970,6 @@ pub(crate) enum TextPanelScrollbackInput {
     Handled,
     Yank(TextPanelYank),
     OpenTurnActions,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-/// The source text to copy from a conversation turn.
-pub enum TextPanelTurnPart {
-    Prompt,
-    Answer,
-}
-
-/// Identifies the exact unsent draft a replacement confirmation approved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextPanelDraftRevision {
-    buffer_id: BufferId,
-    revision: u64,
 }
 
 pub(crate) struct TextPanelTurnTarget {
@@ -5169,10 +5145,7 @@ impl PanelManager {
             .as_mut()
             .filter(|composer| composer.enabled)
             .ok_or("conversation composer is unavailable")?;
-        let revision = TextPanelDraftRevision {
-            buffer_id: composer.prompt.buffer().id(),
-            revision: composer.prompt.buffer().revision(),
-        };
+        let revision = TextPanelDraftRevision::for_buffer(composer.prompt.buffer());
         if expected_draft.is_some_and(|expected| expected != revision) {
             return Err("composer draft changed; choose reuse again");
         }

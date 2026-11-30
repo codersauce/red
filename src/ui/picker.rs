@@ -10,13 +10,16 @@
 
 use super::picker_items::PickerItems;
 
+pub use crate::plugin_contract::dialogs::{
+    LegacyPickerOptions, PickerIcon, PickerItem, PickerItemLayout, PickerKeyAction, PickerOptions,
+    PickerPresentation, PickerPreview, PickerUpdate,
+};
 use crossterm::event::{
     self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use fuzzy_matcher::skim::SkimMatcherV2;
 use rayon::prelude::*;
 use ropey::{Rope, RopeSlice};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
@@ -33,12 +36,12 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     color::Color,
     config::{KeyAction, PickerIconStyle, PickerIconsConfig, PickerInputPosition},
-    editor::{Action, Editor, PickerCallback, RenderBuffer},
-    highlighter::{style_info_to_highlight_spans, HighlightSpan},
-    highlighter::{Highlighter, LanguageRegistry},
+    editor::{Action, Editor},
+    highlighter::{style_info_to_highlight_spans, HighlightSpan, Highlighter, LanguageRegistry},
     keyboard::is_word_backspace,
-    plugin::PickerHandle,
+    plugin_contract::dialogs::{PickerCallback, PickerHandle},
     theme::{SelectionForegroundPriority, Style, Theme},
+    ui::RenderBuffer,
     unicode_utils::{
         byte_to_char, char_slice, delete_last_word, display_width, fit_display_width,
         is_printable_ascii, truncate_display_width,
@@ -141,45 +144,6 @@ const INTRINSIC_FOOTER_GAP: usize = 4;
 const BADGE_DIVIDER_LEAD: usize = 1;
 const RESET_FILTERS_BUTTON: &str = " F6 Reset filters ";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub struct PickerItem {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<PickerIcon>,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub annotation: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    #[serde(default)]
-    pub data: Value,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub matches: Vec<[usize; 2]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub detail_matches: Vec<[usize; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preview: Option<PickerPreview>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", untagged)]
-pub enum PickerIcon {
-    Text(String),
-    Styled {
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        role: Option<String>,
-    },
-    Symbol {
-        kind: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        role: Option<String>,
-    },
-}
-
 impl PickerIcon {
     fn text(&self, style: PickerIconStyle) -> &str {
         match self {
@@ -194,101 +158,6 @@ impl PickerIcon {
             Self::Styled { role, .. } | Self::Symbol { role, .. } => role.as_deref(),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", untagged)]
-pub enum PickerPreview {
-    Text {
-        text: String,
-        #[serde(default)]
-        language: Option<String>,
-    },
-    Location {
-        path: String,
-        #[serde(default)]
-        line: Option<usize>,
-        #[serde(default)]
-        column: Option<usize>,
-        /// UTF-8 byte ranges on the focused line.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        matches: Vec<[usize; 2]>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub struct PickerKeyAction {
-    pub key: String,
-    #[serde(alias = "id")]
-    pub action: String,
-    #[serde(default)]
-    pub label: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub struct PickerOptions {
-    #[serde(default)]
-    pub external_filter: bool,
-    #[serde(default)]
-    pub placeholder: Option<String>,
-    #[serde(default)]
-    pub initial_query: String,
-    #[serde(default)]
-    pub initial_selection: Option<String>,
-    #[serde(default)]
-    pub status: Option<String>,
-    /// Short labels for active filters, drawn at the start of the footer divider.
-    #[serde(default)]
-    pub badges: Vec<String>,
-    #[serde(default)]
-    pub busy: bool,
-    #[serde(default)]
-    pub actions: Vec<PickerKeyAction>,
-    #[serde(default)]
-    pub preview: Option<PickerPreview>,
-    /// Reserve full labels before allocating aligned secondary columns.
-    #[serde(default)]
-    pub item_layout: PickerItemLayout,
-    #[serde(default)]
-    pub presentation: PickerPresentation,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub struct LegacyPickerOptions {
-    #[serde(default)]
-    pub initial_selection: Option<String>,
-    #[serde(default)]
-    pub presentation: PickerPresentation,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PickerItemLayout {
-    #[default]
-    Default,
-    LabelFirst,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PickerPresentation {
-    #[default]
-    Default,
-    Compact,
-}
-
-#[derive(Debug, Clone)]
-pub enum PickerUpdate {
-    Items(Vec<PickerItem>),
-    Query(String),
-    Selection(String),
-    Status(Option<String>),
-    Badges(Vec<String>),
-    Busy(bool),
-    Preview(Option<PickerPreview>),
 }
 
 struct CachedPreviewHighlights {
@@ -4492,13 +4361,13 @@ mod tests {
         buffer::Buffer,
         color::{contrast_ratio, Color},
         config::{Config, KeyAction, PickerIconStyle, PickerInputPosition},
-        editor::{Action, Editor, PickerCallback, RenderBuffer},
+        editor::{Action, Editor},
         lsp::LspManager,
-        plugin::PickerHandle,
+        plugin_contract::dialogs::{PickerCallback, PickerHandle},
         theme::{SelectionForegroundPriority, Style, Theme, TokenStyle},
         ui::{
             Component, LegacyPickerOptions, Picker, PickerIcon, PickerItem, PickerOptions,
-            PickerPresentation, PickerPreview, PickerUpdate,
+            PickerPresentation, PickerPreview, PickerUpdate, RenderBuffer,
         },
         unicode_utils::display_width,
     };

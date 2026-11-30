@@ -4,11 +4,14 @@ use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind};
 
 use crate::{
     config::KeyAction,
-    editor::{Action, Editor, RenderBuffer},
-    plugin::markdown::{render_markdown_lines, RenderedTextLine, TextPanelSpanStyle},
+    editor::{Action, Editor},
     splash::{self, Role},
     theme::{SelectionForegroundPriority, Style, Theme},
     tutorial::{TutorialController, TutorialTrack},
+    ui::{
+        markdown::{render_markdown_lines, RenderedTextLine, TextPanelSpanStyle},
+        RenderBuffer,
+    },
     unicode_utils::{display_width, truncate_display_width},
 };
 

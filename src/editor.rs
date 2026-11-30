@@ -70,7 +70,7 @@ use crate::workspace_access::{
     resolve_agent_tool_path, resolve_agent_tool_path_kind, resolve_agent_tool_path_with_policy,
 };
 mod plugin_status;
-pub mod render_buffer;
+pub use crate::ui::render_buffer;
 pub mod rendering;
 #[cfg(test)]
 mod resize_tests;
@@ -127,6 +127,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::highlighter::style_info_to_highlight_spans;
 pub use crate::highlighter::{HighlightSpan, StyleInfo};
+pub use crate::plugin_contract::dialogs::{
+    ComposerCallback, ComposerCallbackKind, PickerCallback, PickerCallbackKind,
+};
 use crate::window::CursorGoal;
 pub use crate::window::Point;
 pub use render_buffer::RenderBuffer;
@@ -178,7 +181,8 @@ use crate::{
         MessageAction, Notice, NotificationCenter, NotificationError, NotificationId,
         NotificationSource, NotificationTime, Severity,
     },
-    plugin::{self, ComposerHandle, PickerHandle, PluginRegistry, RequestId, Runtime},
+    plugin::{self, PluginRegistry, RequestId, Runtime},
+    plugin_contract::dialogs::{ComposerHandle, PickerHandle},
     preferences::{PanelLayoutPreference, PickerFilterKind, PickerFilterSlot, PreferencesStore},
     session::{
         capture_session_disk_fingerprint, detect_disk_divergence, read_session_disk_contents,
@@ -2381,67 +2385,6 @@ impl SearchDirection {
         match self {
             Self::Forward => Self::Backward,
             Self::Backward => Self::Forward,
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-pub enum PickerCallbackKind {
-    Selected,
-    Cancelled,
-    Changed,
-    Query,
-    Action,
-}
-
-impl PickerCallbackKind {
-    pub(crate) const fn is_terminal(self) -> bool {
-        matches!(self, Self::Selected | Self::Cancelled)
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-pub enum PickerCallback {
-    Selected(PickerItem),
-    Cancelled,
-    Changed(PickerItem),
-    Query(String),
-    Action {
-        action: String,
-        item: Option<PickerItem>,
-        query: String,
-    },
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-pub enum ComposerCallbackKind {
-    Submitted,
-    Cancelled,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
-pub enum ComposerCallback {
-    Submitted(String),
-    Cancelled,
-}
-
-impl ComposerCallback {
-    pub(crate) const fn kind(&self) -> ComposerCallbackKind {
-        match self {
-            Self::Submitted(_) => ComposerCallbackKind::Submitted,
-            Self::Cancelled => ComposerCallbackKind::Cancelled,
-        }
-    }
-}
-
-impl PickerCallback {
-    pub(crate) const fn kind(&self) -> PickerCallbackKind {
-        match self {
-            Self::Selected(_) => PickerCallbackKind::Selected,
-            Self::Cancelled => PickerCallbackKind::Cancelled,
-            Self::Changed(_) => PickerCallbackKind::Changed,
-            Self::Query(_) => PickerCallbackKind::Query,
-            Self::Action { .. } => PickerCallbackKind::Action,
         }
     }
 }
@@ -17808,12 +17751,12 @@ impl Editor {
         })
     }
 
-    fn follow_text_panel_link(&mut self, target: plugin::TextPanelLinkTarget) -> KeyAction {
+    fn follow_text_panel_link(&mut self, target: crate::ui::TextPanelLinkTarget) -> KeyAction {
         match target {
-            plugin::TextPanelLinkTarget::Annotation { id } => {
+            crate::ui::TextPanelLinkTarget::Annotation { id } => {
                 KeyAction::Single(Action::OpenAgentAnnotation(id))
             }
-            plugin::TextPanelLinkTarget::File { path, location } => {
+            crate::ui::TextPanelLinkTarget::File { path, location } => {
                 let path = match self.resolve_text_panel_file_path(&path) {
                     Ok(path) => path,
                     Err(error) => {
@@ -17836,10 +17779,10 @@ impl Editor {
                     KeyAction::Single(Action::OpenFile(path))
                 }
             }
-            plugin::TextPanelLinkTarget::ExternalUrl(url) => {
+            crate::ui::TextPanelLinkTarget::ExternalUrl(url) => {
                 KeyAction::Single(Action::OpenExternalUrl(url))
             }
-            plugin::TextPanelLinkTarget::PanelAction { panel_id, block_id } => {
+            crate::ui::TextPanelLinkTarget::PanelAction { panel_id, block_id } => {
                 KeyAction::Multiple(vec![
                     Action::NotifyPlugins(
                         format!("panel:event:{panel_id}"),
@@ -51576,7 +51519,7 @@ while True:
         let mut render_buffer = RenderBuffer::new(40, 10, &Style::default());
         let mut runtime = Runtime::new();
 
-        let bare = editor.follow_text_panel_link(plugin::TextPanelLinkTarget::File {
+        let bare = editor.follow_text_panel_link(crate::ui::TextPanelLinkTarget::File {
             path: existing_path.to_string_lossy().into_owned(),
             location: None,
         });
@@ -51597,9 +51540,9 @@ while True:
             .unwrap();
         assert_eq!((editor.cx, editor.cy), (1, 2));
 
-        let explicit = editor.follow_text_panel_link(plugin::TextPanelLinkTarget::File {
+        let explicit = editor.follow_text_panel_link(crate::ui::TextPanelLinkTarget::File {
             path: existing_path.to_string_lossy().into_owned(),
-            location: Some(plugin::TextPanelFileLocation { line: 1, column: 1 }),
+            location: Some(crate::ui::TextPanelFileLocation { line: 1, column: 1 }),
         });
         let KeyAction::Single(explicit) = explicit else {
             panic!("located file link should produce one action");
@@ -51610,7 +51553,7 @@ while True:
             .unwrap();
         assert_eq!((editor.cx, editor.cy), (0, 0));
 
-        let unopened = editor.follow_text_panel_link(plugin::TextPanelLinkTarget::File {
+        let unopened = editor.follow_text_panel_link(crate::ui::TextPanelLinkTarget::File {
             path: new_path.to_string_lossy().into_owned(),
             location: None,
         });

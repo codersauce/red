@@ -692,9 +692,9 @@ impl Editor {
             }
         }
         if let HistoryAction::FollowFile { path, line, column } = action {
-            let target = plugin::TextPanelLinkTarget::File {
+            let target = crate::ui::TextPanelLinkTarget::File {
                 path: path.clone(),
-                location: line.map(|line| plugin::TextPanelFileLocation {
+                location: line.map(|line| crate::ui::TextPanelFileLocation {
                     line,
                     column: column.unwrap_or(1),
                 }),

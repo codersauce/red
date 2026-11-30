@@ -19,8 +19,7 @@ pub mod document;
 mod document_symbols;
 pub(crate) mod filesystem;
 pub mod gutter;
-pub mod location;
-pub(crate) mod markdown;
+pub use crate::plugin_contract::location;
 mod metadata;
 pub mod overlay;
 pub mod package;
@@ -30,7 +29,6 @@ mod registry;
 pub mod rpc;
 mod runtime;
 pub(crate) use runtime::lua::module_root as lua_module_root;
-mod text_link;
 pub mod timer_stats;
 mod tree;
 pub mod window_bar;
@@ -59,12 +57,6 @@ pub use runtime::{
 };
 pub use tree::{TreePanelChildren, TreePanelModel, TreePanelSpec};
 
-#[cfg(test)]
-pub(crate) use text_link::markdown_link_target;
-pub(crate) use text_link::{
-    annotation_link_destination, parse_source_location, TextPanelFileLocation, TextPanelLink,
-    TextPanelLinkTarget,
-};
 pub use window_bar::{
     RenderedWindowBar, WindowBarConfig, WindowBarEdge, WindowBarHitRegion, WindowBarManager,
     WindowBarOverflow, WindowBarSegment, WindowBarSemanticStyle, WindowBarStyle,

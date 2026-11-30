@@ -5,8 +5,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     config::KeyAction,
-    editor::RenderBuffer,
     theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 

@@ -4,9 +4,10 @@ use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind
 
 use crate::{
     config::KeyAction,
-    editor::{Action, Editor, RenderBuffer},
+    editor::{Action, Editor},
     learn::{Lesson, PracticeStep, TRACKS},
     theme::{Style, SurfaceCardColors, SurfaceCardPalette, SurfacePalette, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 

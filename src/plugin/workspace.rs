@@ -15,10 +15,12 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     config::PickerIconsConfig,
-    editor::render_buffer::RenderBuffer,
     highlighter::{Highlighter, LanguageRegistry},
     theme::{DiffPalette, SelectionForegroundPriority, Style, SurfacePalette, Theme},
-    ui::{ActionBar, ActionMenu, ActionPriority, IconCatalog, ScreenRect, UiAction},
+    ui::{
+        render_buffer::RenderBuffer, ActionBar, ActionMenu, ActionPriority, IconCatalog,
+        ScreenRect, UiAction,
+    },
     unicode_utils::{display_width, fit_display_width, truncate_display_width},
 };
 

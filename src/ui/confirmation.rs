@@ -8,9 +8,10 @@ use serde_json::Value;
 
 use crate::{
     config::KeyAction,
-    editor::{Action, Editor, PickerCallback, RenderBuffer},
-    plugin::PickerHandle,
+    editor::{Action, Editor},
+    plugin_contract::dialogs::{PickerCallback, PickerHandle},
     theme::{Style, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 

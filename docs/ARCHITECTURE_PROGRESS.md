@@ -42,3 +42,7 @@ A duplicated descriptor kept a conversation claim alive after its owner dropped.
 ### Window layout and operations
 
 Window owns point and cursor-goal types. Layout, separator hit testing and drag spans share one partition calculation. Both split directions update the selected leaf in place. Closing and moving reuse the same detach operation, with balancing specific to closing. Percentage resize follows the active leaf to the outermost matching axis. This removed whole-tree cloning on split, duplicate geometry and recursive removal, and redundant window ID allocation on restore. Independent review checked ordering, inherited view options, tiny windows, clamps and public paths. The focused suite passed 200 tests with one manual resize benchmark ignored. A nested-close regression verifies the surviving ratio and focus.
+
+### UI and plugin contracts
+
+A picker item, a callback handle and a release descriptor travel between producers and consumers independently of the plugin runtime. The plugin contract owns these serializable values. UI owns the shared terminal buffer, Markdown layout, link parser, keymap hint and statusline styles. The UI graph has shed its plugin and command-palette dependencies. Independent review compared 37 definitions plus the moved renderer files, and checked public re-exports. The focused run passed 1,198 tests with two ignored manual benchmarks. A further 142 tests passed after making draft revision capture atomic at construction. CI filters and live documentation reference the new files.

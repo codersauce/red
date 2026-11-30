@@ -13,12 +13,12 @@ use super::{
 };
 use crate::{
     config::KeyAction,
-    editor::{Action, Editor, RenderBuffer},
+    editor::{Action, Editor},
     highlighter::LanguageRegistry,
     inline_history::HistoryAction,
     keyboard::is_word_backspace,
-    plugin::{markdown::RenderedTextLine, TextPanelLinkTarget},
     theme::Theme,
+    ui::{markdown::RenderedTextLine, RenderBuffer, TextPanelLinkTarget},
     unicode_utils::{display_width, fit_display_width},
 };
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
@@ -584,8 +584,8 @@ mod tests {
 
     #[test]
     fn inline_history_renders_semantic_status_markdown_code_and_diffs() {
-        use crate::plugin::markdown::TextPanelSpanStyle;
         use crate::theme::{DiffPalette, Style, TokenStyle};
+        use crate::ui::markdown::TextPanelSpanStyle;
         for name in ["themes/one-dark-pro.json", "themes/atom-one-light.json"] {
             let mut theme = crate::theme::parse_vscode_theme(name).unwrap();
             let keyword = Color::Rgb {
@@ -758,7 +758,7 @@ mod tests {
         )];
         let target = TextPanelLinkTarget::File {
             path: "c/main.c".into(),
-            location: Some(crate::plugin::TextPanelFileLocation {
+            location: Some(crate::ui::TextPanelFileLocation {
                 line: 125,
                 column: 1,
             }),

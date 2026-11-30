@@ -5,9 +5,10 @@
 //! or an immutable curated-catalog bundle. Updates are staged and validated before an
 //! atomic directory swap so a failed install never replaces a working plugin.
 
+pub use crate::plugin_contract::catalog::PluginId;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt, fs,
+    fs,
     io::{Cursor, Read as _},
     path::{Component, Path, PathBuf},
     process::Stdio,
@@ -48,39 +49,6 @@ const COMMAND_ARGUMENTS_API_VERSION: &str = "0.11.0";
 const INDENTATION_API_VERSION: &str = "0.12.0";
 const RPC_PLUGIN_API_VERSION: &str = "0.19.0";
 const RPC_ARTIFACT_API_VERSION: &str = RPC_PLUGIN_API_VERSION;
-
-/// A parsed and validated stable plugin identifier.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct PluginId(String);
-
-impl PluginId {
-    /// Parses an identifier accepted in manifests and lifecycle commands.
-    pub fn parse(value: impl Into<String>) -> Result<Self> {
-        let value = value.into();
-        anyhow::ensure!(
-            !value.is_empty()
-                && value.len() <= 64
-                && value.bytes().all(|byte| byte.is_ascii_lowercase()
-                    || byte.is_ascii_digit()
-                    || matches!(byte, b'-' | b'_')),
-            "plugin id must contain only lowercase ASCII letters, digits, `-`, or `_`"
-        );
-        Ok(Self(value))
-    }
-
-    /// Returns the identifier as a string slice.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for PluginId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
 
 /// External plugin package manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

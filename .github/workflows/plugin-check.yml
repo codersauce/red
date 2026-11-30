@@ -20,6 +20,10 @@ on:
       - 'src/config.rs'
       - 'src/lsp/config.rs'
       - 'src/plugin/**'
+      - 'src/plugin_contract.rs'
+      - 'src/plugin_contract/**'
+      - 'src/ui/markdown.rs'
+      - 'src/ui/text_link.rs'
       - 'src/self_check.rs'
       - 'tests/test_json_workbench.py'
   pull_request:
@@ -40,6 +44,10 @@ on:
       - 'src/config.rs'
       - 'src/lsp/config.rs'
       - 'src/plugin/**'
+      - 'src/plugin_contract.rs'
+      - 'src/plugin_contract/**'
+      - 'src/ui/markdown.rs'
+      - 'src/ui/text_link.rs'
       - 'src/self_check.rs'
       - 'tests/test_json_workbench.py'
 

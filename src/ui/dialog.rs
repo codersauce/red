@@ -5,8 +5,8 @@
 //! continues to the normal action pipeline.
 
 use crate::{
-    editor::RenderBuffer,
     theme::{Style, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 

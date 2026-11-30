@@ -10,10 +10,11 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
 use crate::{
     config::KeyAction,
-    editor::{Action, ComposerCallback, Editor, RenderBuffer},
+    editor::{Action, Editor},
     keyboard::is_word_backspace,
-    plugin::ComposerHandle,
+    plugin_contract::dialogs::{ComposerCallback, ComposerHandle},
     theme::{Style, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, grapheme_len, grapheme_to_byte, truncate_display_width},
 };
 

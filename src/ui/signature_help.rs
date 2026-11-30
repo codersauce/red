@@ -5,9 +5,9 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    editor::RenderBuffer,
     lsp::{Documentation, SignatureHelp, SignatureHelpParameterLabel, SignatureHelpSignature},
     theme::{SelectionForegroundPriority, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 

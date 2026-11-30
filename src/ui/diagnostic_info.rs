@@ -7,9 +7,10 @@ use textwrap::Options;
 
 use crate::{
     config::KeyAction,
-    editor::{Action, Editor, RenderBuffer},
+    editor::{Action, Editor},
     lsp::{normalized_file_path, Diagnostic, DiagnosticSeverity},
     theme::{Style, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 

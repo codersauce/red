@@ -14,7 +14,7 @@ use crate::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::Point;
+use crate::window::Point;
 
 const CONTROL_REPLACEMENT: char = '\u{fffd}';
 
@@ -244,7 +244,7 @@ impl RenderBuffer {
     }
 
     /// Paint a row highlight beneath explicit syntax and decoration backgrounds.
-    pub(super) fn set_default_bg_for_range(
+    pub(crate) fn set_default_bg_for_range(
         &mut self,
         start: Point,
         end: Point,
@@ -512,7 +512,7 @@ impl RenderBuffer {
         }
     }
 
-    pub(super) fn diff_rows<'a>(&'a self, previous: &Self, rows: &[usize]) -> Vec<Change<'a>> {
+    pub(crate) fn diff_rows<'a>(&'a self, previous: &Self, rows: &[usize]) -> Vec<Change<'a>> {
         let _span = crate::perf::PerfSpan::start("render:compare_rows");
         let mut changes = Vec::new();
         for &y in rows.iter().filter(|&&y| y < self.height) {

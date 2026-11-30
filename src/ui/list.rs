@@ -4,8 +4,8 @@
 //! resulting editor actions. Row widths are clipped in terminal columns.
 
 use crate::{
-    editor::RenderBuffer,
     theme::Style,
+    ui::RenderBuffer,
     unicode_utils::{fit_display_width, truncate_display_width_with_marker, TruncationSide},
 };
 

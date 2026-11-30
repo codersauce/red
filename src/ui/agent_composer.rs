@@ -5,10 +5,11 @@ use serde_json::json;
 
 use crate::{
     config::KeyAction,
-    editor::{Action, ComposerCallback, Editor, Mode, RenderBuffer},
-    plugin::ComposerHandle,
+    editor::{Action, Editor, Mode},
+    plugin_contract::dialogs::{ComposerCallback, ComposerHandle},
     text_layout::{LayoutOptions, TextLayout},
     theme::{Style, Theme},
+    ui::RenderBuffer,
     unicode_utils::truncate_display_width,
 };
 

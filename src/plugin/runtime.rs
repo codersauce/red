@@ -15,6 +15,7 @@
 #[path = "lua/mod.rs"]
 pub(crate) mod lua;
 
+pub use crate::plugin_contract::dialogs::{ComposerHandle, PickerHandle};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
@@ -39,12 +40,12 @@ use crate::{
     assets::RuntimeAssetKind,
     config::{Config, PluginPermissions},
     dispatcher::Dispatcher,
-    editor::{
-        Action, ComposerCallback, ComposerCallbackKind, PickerCallback, PickerCallbackKind,
-        PluginRequest, PluginResponse, ACTION_DISPATCHER,
-    },
+    editor::{Action, PluginRequest, PluginResponse, ACTION_DISPATCHER},
     log,
     plugin::process::{ProcessManager, ProcessSpawnOptions},
+    plugin_contract::dialogs::{
+        ComposerCallback, ComposerCallbackKind, PickerCallback, PickerCallbackKind,
+    },
     ui::{PickerItem, PickerOptions},
 };
 
@@ -140,38 +141,6 @@ impl RequestId {
 
     #[must_use]
     pub const fn get(self) -> i64 {
-        self.0
-    }
-}
-
-/// Opaque host-generated identity for a callback-scoped picker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PickerHandle(i32);
-
-impl PickerHandle {
-    #[must_use]
-    pub const fn from_raw(value: i32) -> Self {
-        Self(value)
-    }
-
-    #[must_use]
-    pub const fn get(self) -> i32 {
-        self.0
-    }
-}
-
-/// Opaque host-generated identity for a callback-scoped composer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ComposerHandle(i32);
-
-impl ComposerHandle {
-    #[must_use]
-    pub const fn from_raw(value: i32) -> Self {
-        Self(value)
-    }
-
-    #[must_use]
-    pub const fn get(self) -> i32 {
         self.0
     }
 }

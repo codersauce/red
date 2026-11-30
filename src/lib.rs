@@ -50,6 +50,7 @@ pub mod notification;
 pub mod onboarding;
 mod perf;
 pub mod plugin;
+mod plugin_contract;
 pub mod preferences;
 mod private_storage;
 mod self_check;

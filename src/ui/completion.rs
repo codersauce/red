@@ -12,9 +12,10 @@ use rayon::prelude::*;
 
 use crate::{
     config::KeyAction,
-    editor::{Action, Mode, RenderBuffer},
+    editor::{Action, Mode},
     lsp::types::{CompletionItemKind, CompletionResponseItem},
     theme::{SelectionForegroundPriority, Style, Theme, UiStyle},
+    ui::RenderBuffer,
     unicode_utils::{
         display_width, fit_display_width, truncate_display_width_with_marker, TruncationSide,
     },

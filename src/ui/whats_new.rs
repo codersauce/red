@@ -7,15 +7,15 @@ use tokio::sync::oneshot;
 
 use crate::{
     config::KeyAction,
-    editor::{Action, Editor, RenderBuffer},
+    editor::{Action, Editor},
     highlighter::{Highlighter, LanguageRegistry},
     log,
-    plugin::{
-        markdown::{render_markdown_lines_with_highlighter, RenderedTextLine, RenderedTextSpan},
-        TextPanelLinkTarget,
-    },
     splash::{self, Role},
     theme::{Style, Theme},
+    ui::{
+        markdown::{render_markdown_lines_with_highlighter, RenderedTextLine, RenderedTextSpan},
+        RenderBuffer, TextPanelLinkTarget,
+    },
     unicode_utils::{display_width, truncate_display_width},
     whats_new::ReleaseNotes,
 };

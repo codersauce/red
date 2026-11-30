@@ -4,8 +4,9 @@
 //! through the [`Component`] contract.
 
 use crate::{
-    editor::{Editor, RenderBuffer},
+    editor::Editor,
     theme::{Style, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, fit_display_width},
 };
 

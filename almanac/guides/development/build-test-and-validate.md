@@ -38,7 +38,7 @@ sources:
     path: src/editor/rendering.rs
   - id: render-buffer
     type: file
-    path: src/editor/render_buffer.rs
+    path: src/ui/render_buffer.rs
   - id: picker
     type: file
     path: src/ui/picker.rs

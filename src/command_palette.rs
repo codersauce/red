@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
 use serde_json::json;
 
+use crate::ui::KeymapHint;
 use crate::{
     command::{self, CommandSpec},
     config::{KeyAction, Keys},
@@ -115,13 +116,6 @@ pub(crate) struct CommandPaletteEntry {
     pub(crate) aliases: Vec<String>,
     pub(crate) shortcuts: Vec<String>,
     pub(crate) action: Action,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct KeymapHint {
-    pub(crate) key: String,
-    pub(crate) label: String,
-    pub(crate) is_group: bool,
 }
 
 struct BuiltinCommand {

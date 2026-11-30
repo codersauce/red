@@ -2156,14 +2156,14 @@ impl PluginRegistry {
         &mut self,
         runtime: &mut Runtime,
         handle: super::PickerHandle,
-        event: crate::editor::PickerCallback,
+        event: crate::plugin_contract::dialogs::PickerCallback,
     ) -> anyhow::Result<bool> {
         let picker = self.rpc_pickers.get(&handle).expect("RPC picker exists");
         let params = match &event {
-            crate::editor::PickerCallback::Selected(item) => {
+            crate::plugin_contract::dialogs::PickerCallback::Selected(item) => {
                 json!({"id": picker.id, "event": "selected", "item": item})
             }
-            crate::editor::PickerCallback::Cancelled => {
+            crate::plugin_contract::dialogs::PickerCallback::Cancelled => {
                 json!({"id": picker.id, "event": "cancelled"})
             }
             _ => return Ok(true),
@@ -2187,7 +2187,7 @@ impl PluginRegistry {
         &mut self,
         runtime: &mut Runtime,
         handle: super::PickerHandle,
-        event: crate::editor::PickerCallback,
+        event: crate::plugin_contract::dialogs::PickerCallback,
     ) -> anyhow::Result<bool> {
         if self.rpc_pickers.contains_key(&handle) {
             return self.notify_rpc_picker(runtime, handle, event).await;
@@ -2227,7 +2227,7 @@ impl PluginRegistry {
         &mut self,
         runtime: &mut Runtime,
         handle: super::ComposerHandle,
-        event: crate::editor::ComposerCallback,
+        event: crate::plugin_contract::dialogs::ComposerCallback,
     ) -> anyhow::Result<bool> {
         let owner = runtime.composer_plugin(handle);
         match runtime.notify_composer(handle, event) {

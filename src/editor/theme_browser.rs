@@ -12,7 +12,7 @@ use crate::{
     config::{AppearanceConfig, AppearanceMode, Config},
     highlighter::Highlighter,
     notification::NotificationSource,
-    plugin::PickerHandle,
+    plugin_contract::dialogs::PickerHandle,
     theme::ThemeMode,
     ui::{ThemeBrowser, ThemeCatalogEntry, ThemeSettings},
 };

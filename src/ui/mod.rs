@@ -25,12 +25,16 @@ mod keyboard_shortcuts;
 mod keymap_hints;
 mod learn;
 mod list;
+pub(crate) mod markdown;
 mod messages;
 mod picker;
+pub(crate) mod text_link;
 pub(crate) use picker::{ThemeBrowser, ThemeCatalogEntry, ThemeSettings};
 mod picker_items;
 mod picker_matching;
 mod prompt_buffer;
+pub mod render_buffer;
+pub use render_buffer::RenderBuffer;
 mod rich_text;
 mod selection;
 mod shortcut_catalog;
@@ -73,6 +77,7 @@ pub(crate) use keyboard_shortcuts::{
     ShortcutHelpRegion, ShortcutTarget,
 };
 pub(crate) use keymap_hints::draw_keymap_hints;
+pub(crate) use keymap_hints::KeymapHint;
 pub(crate) use learn::{draw_learn_coach, CoachLayout, LearnHub};
 use list::List;
 pub(crate) use messages::{MessageRow, MessagesPanel, MessagesView};
@@ -93,15 +98,22 @@ pub(crate) use shortcut_catalog::{
 };
 pub(crate) use spinner::{spinner_frame, SPINNER_FRAME_INTERVAL_MS};
 pub use statusline_layout::StatuslineLayoutPanel;
+pub(crate) use statusline_layout::{statusline_section_icon, statusline_slot_style};
+#[cfg(test)]
+pub(crate) use text_link::markdown_link_target;
+pub(crate) use text_link::{
+    annotation_link_destination, parse_source_location, TextPanelFileLocation, TextPanelLink,
+    TextPanelLinkTarget,
+};
 pub(crate) use welcome::draw_tutorial_coach;
 pub use welcome::{TutorialDemoKind, TutorialDemoPanel, WelcomePanel};
 pub use whats_new::WhatsNewPanel;
 
 use crate::{
     config::KeyAction,
-    editor::{Action, Mode, RenderBuffer},
+    editor::{Action, Mode},
     lsp::types::CompletionResponseItem,
-    plugin::{ComposerHandle, PickerHandle},
+    plugin_contract::dialogs::{ComposerHandle, PickerHandle},
     theme::Theme,
 };
 

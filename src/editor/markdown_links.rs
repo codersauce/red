@@ -11,7 +11,6 @@ use super::{render_buffer::RenderBuffer, Action, Editor, Mode, Runtime};
 use crate::{
     buffer::{Buffer, BufferId},
     config::MarkdownLinkSplitFocus,
-    plugin,
     utils::normalized_file_path,
     window::{JumpList, WindowId},
 };
@@ -172,14 +171,14 @@ impl Target {
 
         // Split syntax before decoding: %23 and %3A can belong to filenames.
         let (path, position) =
-            if let Some((path, line, column)) = plugin::parse_source_location(destination) {
+            if let Some((path, line, column)) = crate::ui::parse_source_location(destination) {
                 (path, Position::Source { line, column })
             } else if let Some((path, fragment)) = destination.split_once('#') {
                 let fragment = decode_component(fragment)?;
                 let position = if fragment.is_empty() {
                     Position::Source { line: 1, column: 1 }
                 } else if let Some((_, line, column)) =
-                    plugin::parse_source_location(&format!("_#{fragment}"))
+                    crate::ui::parse_source_location(&format!("_#{fragment}"))
                 {
                     Position::Source { line, column }
                 } else {
