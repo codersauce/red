@@ -82,6 +82,7 @@ struct Server {
     exited: bool,
     cancelled: HashSet<String>,
     dependency_diagnostics: Vec<String>,
+    cache: crate::dependencies::DependencyCache,
 }
 
 impl Server {
@@ -93,6 +94,7 @@ impl Server {
             exited: false,
             cancelled: HashSet::new(),
             dependency_diagnostics: Vec::new(),
+            cache: Default::default(),
         }
     }
 
@@ -177,6 +179,15 @@ impl Server {
     }
 
     fn handle_notification(&mut self, method: &str, params: Value) -> anyhow::Result<Vec<Value>> {
+        // Generated documents belong to the dependency index. Late client
+        // notifications must not resurrect a superseded digest.
+        if matches!(
+            method,
+            "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose"
+        ) && is_dependency_stub(&file_path(text_document_uri(&params)?)?)
+        {
+            return Ok(Vec::new());
+        }
         let revision = self
             .workspace
             .as_ref()
@@ -239,7 +250,11 @@ impl Server {
                 Ok(notifications)
             }
             "textDocument/didSave" | "workspace/didChangeWatchedFiles" => {
-                self.workspace_mut()?.refresh_disk()?;
+                let root = self.workspace()?.root().to_owned();
+                let index = index_dependencies(&root, &mut self.cache);
+                self.workspace_mut()?
+                    .refresh_dependencies(index.modules, index.stubs)?;
+                self.dependency_diagnostics = index.diagnostics;
                 self.publish_after(revision, None)
             }
             "workspace/didChangeConfiguration" => {
@@ -281,7 +296,9 @@ impl Server {
                 loose_profile.unwrap_or(self.options.profile)
             }
         });
-        let mut workspace = Workspace::open(&root, profile)?;
+        let dependencies = index_dependencies(&root, &mut self.cache);
+        let mut workspace =
+            Workspace::open_indexed(&root, profile, dependencies.modules, dependencies.stubs)?;
         if let Some(flags) = parse_flags(params.pointer("/initializationOptions/cfgFlags")) {
             workspace.set_cfg_flags(flags);
         }
@@ -300,12 +317,7 @@ impl Server {
         if !declarations.is_empty() {
             workspace.set_trusted_declaration_sources(declarations)?;
         }
-        let dependencies = index_dependencies(&root);
         self.dependency_diagnostics = dependencies.diagnostics;
-        workspace.set_external_modules(dependencies.modules)?;
-        for (path, source) in dependencies.stubs {
-            workspace.update(path, 0, Arc::<str>::from(source))?;
-        }
         self.workspace = Some(workspace);
 
         Ok(json!({

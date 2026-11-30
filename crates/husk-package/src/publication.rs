@@ -351,6 +351,38 @@ pub(super) fn publish_file(path: &Path, contents: &[u8], replace: bool) -> Resul
     Ok(())
 }
 
+/// Publish a regenerable cache file, avoiding a write for identical contents.
+pub fn write_generated_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let Some(metadata) = metadata_if_present(path)? else {
+        if let Err(e) = publish_file(path, contents, false) {
+            if !e
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
+            {
+                return Err(e);
+            }
+        } else {
+            return Ok(());
+        }
+        return replace_generated_file(path, contents, fs::symlink_metadata(path)?);
+    };
+    replace_generated_file(path, contents, metadata)
+}
+
+fn replace_generated_file(path: &Path, contents: &[u8], metadata: fs::Metadata) -> Result<()> {
+    anyhow::ensure!(
+        metadata.is_file(),
+        "output `{}` is not a regular file",
+        path.display()
+    );
+    if metadata.len() == contents.len() as u64
+        && husk_extension::read_bounded_file(path, metadata.len()).is_ok_and(|v| v == contents)
+    {
+        return Ok(());
+    }
+    publish_file(path, contents, true)
+}
+
 pub fn write_new_file(path: &Path, contents: &[u8]) -> Result<()> {
     anyhow::ensure!(!path.exists(), "output `{}` already exists", path.display());
     publish_file(path, contents, false)

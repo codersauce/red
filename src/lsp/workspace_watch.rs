@@ -70,16 +70,27 @@ struct WorkspaceWatchFilter {
 impl WorkspaceWatchFilter {
     fn new(root: &Path, config: &LanguageServerConfig) -> Self {
         let documents = config.documents();
-        let extensions = documents
+        let mut extensions: HashSet<String> = documents
             .iter()
             .flat_map(|document| &document.file_extensions)
             .map(|extension| extension.trim_start_matches('.').to_ascii_lowercase())
             .collect();
-        let filenames = documents
+        let mut filenames = documents
             .iter()
             .flat_map(|document| document.filenames.iter().cloned())
             .chain(config.root_markers.iter().cloned())
             .collect::<HashSet<_>>();
+        if documents.iter().any(|doc| doc.language_id == "husk") {
+            filenames.extend(
+                [
+                    husk_package::LOCK_FILE,
+                    "extension.toml",
+                    "husk-adapter.json",
+                ]
+                .map(str::to_owned),
+            );
+            extensions.extend(["huskext", "wasm"].map(str::to_owned));
+        }
         Self {
             root: root.to_path_buf(),
             extensions,

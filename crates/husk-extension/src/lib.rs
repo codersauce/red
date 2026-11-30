@@ -156,6 +156,7 @@ impl ExtensionManifest {
 /// Fully bounded and canonicalized bundle ready for component inspection.
 #[derive(Debug, Clone)]
 pub struct ExtensionBundle {
+    manifest_bytes: Vec<u8>,
     root: PathBuf,
     manifest: ExtensionManifest,
     module: ModuleName,
@@ -219,6 +220,7 @@ impl ExtensionBundle {
         let digest = ComponentDigest::of(&component);
 
         Ok(Self {
+            manifest_bytes,
             root,
             manifest,
             module,
@@ -231,6 +233,17 @@ impl ExtensionBundle {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Materialize the verified inputs in a new directory.
+    pub fn write_to(&self, output: &Path) -> Result<(), BundleError> {
+        assemble(
+            output,
+            &self.manifest_bytes,
+            &self.manifest.artifact,
+            &self.component,
+            || Ok(()),
+        )
     }
 
     #[must_use]
@@ -282,18 +295,34 @@ pub fn pack_directory(
     let manifest = ExtensionManifest::parse(manifest_text)?;
     let component = read_bounded(component_path, limits.max_component_bytes)?;
 
+    assemble(
+        output,
+        &manifest_bytes,
+        &manifest.artifact,
+        &component,
+        || ExtensionBundle::open(output, limits),
+    )
+}
+
+fn assemble<T>(
+    output: &Path,
+    manifest_bytes: &[u8],
+    artifact: &Path,
+    component: &[u8],
+    finish: impl FnOnce() -> Result<T, BundleError>,
+) -> Result<T, BundleError> {
     fs::create_dir(output).map_err(|source| BundleError::Io {
         path: output.to_path_buf(),
         source,
     })?;
     let assembled = (|| {
-        fs::write(output.join(MANIFEST_FILE), &manifest_bytes).map_err(|source| {
+        fs::write(output.join(MANIFEST_FILE), manifest_bytes).map_err(|source| {
             BundleError::Io {
                 path: output.join(MANIFEST_FILE),
                 source,
             }
         })?;
-        let destination = output.join(&manifest.artifact);
+        let destination = output.join(artifact);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|source| BundleError::Io {
                 path: parent.to_path_buf(),
@@ -304,7 +333,7 @@ pub fn pack_directory(
             path: destination,
             source,
         })?;
-        ExtensionBundle::open(output, limits)
+        finish()
     })();
     if assembled.is_err() {
         let _ = fs::remove_dir_all(output);

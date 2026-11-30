@@ -201,18 +201,21 @@ pub struct ResolvedPackage {
     limits: PackageLimits,
 }
 
-impl ResolvedPackage {
-    pub fn open(
-        manifest_path: impl AsRef<Path>,
-        limits: PackageLimits,
-    ) -> Result<Self, PackageError> {
-        Self::open_observing(manifest_path, limits, |_| {})
+/// The physical source inputs, available before installing extensions.
+pub struct SourceGraph {
+    root: PathBuf,
+    source_root: PathBuf,
+    manifest_path: PathBuf,
+    pub manifest: PackageManifest,
+    pub modules: Vec<SourceModule>,
+}
+
+impl SourceGraph {
+    pub fn open(path: impl AsRef<Path>, limits: PackageLimits) -> Result<Self, PackageError> {
+        Self::open_observing(path, limits, |_| {})
     }
 
-    /// Resolve from disk, visiting input paths before probing them. Missing
-    /// alternatives are included so a watcher can retry after an error or
-    /// detect a new ambiguous module. Observations survive failed resolution.
-    pub fn open_observing(
+    fn open_observing(
         manifest_path: impl AsRef<Path>,
         limits: PackageLimits,
         mut observe: impl FnMut(&Path),
@@ -266,6 +269,39 @@ impl ResolvedPackage {
         resolver.resolve(Vec::new(), entry)?;
         let modules = resolver.finish();
 
+        Ok(Self {
+            root,
+            source_root,
+            manifest_path,
+            manifest,
+            modules,
+        })
+    }
+}
+
+impl ResolvedPackage {
+    pub fn open(
+        manifest_path: impl AsRef<Path>,
+        limits: PackageLimits,
+    ) -> Result<Self, PackageError> {
+        Self::open_observing(manifest_path, limits, |_| {})
+    }
+
+    /// Resolve from disk, visiting input paths before probing them. Missing
+    /// alternatives are included so a watcher can retry after an error or
+    /// detect a new ambiguous module. Observations survive failed resolution.
+    pub fn open_observing(
+        manifest_path: impl AsRef<Path>,
+        limits: PackageLimits,
+        mut observe: impl FnMut(&Path),
+    ) -> Result<Self, PackageError> {
+        let SourceGraph {
+            root,
+            source_root,
+            manifest_path,
+            manifest,
+            modules,
+        } = SourceGraph::open_observing(manifest_path, limits, &mut observe)?;
         let locked = if manifest
             .extensions
             .values()
@@ -304,31 +340,7 @@ impl ResolvedPackage {
                     )
                 }
             };
-            let unresolved = root.join(&source);
-            observe(&unresolved);
-            reject_symlink(&unresolved)?;
-            let canonical = unresolved
-                .canonicalize()
-                .map_err(|error| PackageError::Io {
-                    path: unresolved.clone(),
-                    source: error,
-                })?;
-            if !canonical.starts_with(&root) {
-                return Err(PackageError::PathEscapesRoot(canonical));
-            }
-            let bundle = ExtensionBundle::open_observing(&canonical, limits.bundle, &mut observe)
-                .map_err(|source| PackageError::Extension {
-                name: name.clone(),
-                source,
-            })?;
-            if bundle.manifest().name != *name {
-                return Err(PackageError::InvalidManifest {
-                    message: format!(
-                        "extension key `{name}` does not match bundle package `{}`",
-                        bundle.manifest().name
-                    ),
-                });
-            }
+            let bundle = open_bundle(&root, name, &source, limits, &mut observe)?;
             extensions.push(ResolvedExtension {
                 manifest_name: name.clone(),
                 source,
@@ -700,6 +712,92 @@ impl PackageLock {
     }
 }
 
+fn open_bundle(
+    root: &Path,
+    name: &str,
+    relative: &Path,
+    limits: PackageLimits,
+    mut observe: impl FnMut(&Path),
+) -> Result<ExtensionBundle, PackageError> {
+    let unresolved = root.join(relative);
+    observe(&unresolved);
+    reject_symlink(&unresolved)?;
+    let canonical = unresolved
+        .canonicalize()
+        .map_err(|error| PackageError::Io {
+            path: unresolved.clone(),
+            source: error,
+        })?;
+    if !canonical.starts_with(root) {
+        return Err(PackageError::PathEscapesRoot(canonical));
+    }
+    let bundle = ExtensionBundle::open_observing(&canonical, limits.bundle, &mut observe).map_err(
+        |source| PackageError::Extension {
+            name: name.to_owned(),
+            source,
+        },
+    )?;
+    if bundle.manifest().name != name {
+        return Err(PackageError::InvalidManifest {
+            message: format!(
+                "extension key `{name}` does not match bundle package `{}`",
+                bundle.manifest().name
+            ),
+        });
+    }
+    Ok(bundle)
+}
+
+impl LockedExtension {
+    /// Open a locked extension under the same root and name rules as resolution.
+    pub fn verified_bundle(
+        &self,
+        root: &Path,
+        name: &str,
+        relative: &Path,
+    ) -> anyhow::Result<ExtensionBundle> {
+        let bundle = open_bundle(
+            &root.canonicalize()?,
+            name,
+            relative,
+            PackageLimits::default(),
+            |_| {},
+        )?;
+        anyhow::ensure!(
+            bundle.digest().to_string() == self.sha256,
+            "extension `{name}` has digest {}, expected {}",
+            bundle.digest(),
+            self.sha256
+        );
+        anyhow::ensure!(
+            bundle.manifest().version == self.version && bundle.module().as_str() == self.module,
+            "extension `{name}` identity does not match Husk.lock"
+        );
+        Ok(bundle)
+    }
+
+    pub fn verified_report(&self, root: &Path, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let path = root.join("husk-adapter.json");
+        if self.report_sha256.is_none() && !path.try_exists()? {
+            return Ok(None);
+        }
+        let report = publication::read_adapter_report(&path)?;
+        if let Some(expected) = &self.report_sha256 {
+            let actual = publication::hex_digest(&report);
+            anyhow::ensure!(
+                actual == *expected,
+                "extension `{name}` adapter selection report has digest {actual}, expected {expected}"
+            );
+        }
+        Ok(Some(report))
+    }
+}
+
+/// Load a bounded UTF-8 source, including when a file grows during the read.
+pub fn read_document_text(path: &Path, maximum: u64) -> anyhow::Result<String> {
+    Ok(String::from_utf8(read_bounded(path, maximum)?)?)
+}
+
 pub fn installed_extension_path(digest: &str) -> PathBuf {
     PathBuf::from(INSTALL_DIRECTORY).join(format!("{digest}.huskext"))
 }
@@ -708,7 +806,8 @@ pub fn vendored_extension_path(digest: &str) -> PathBuf {
     PathBuf::from(VENDOR_DIRECTORY).join(format!("{digest}.huskext"))
 }
 
-fn read_manifest(manifest_path: &Path, limit: u64) -> Result<PackageManifest, PackageError> {
+pub fn read_manifest(manifest_path: &Path, limit: u64) -> Result<PackageManifest, PackageError> {
+    reject_symlink(manifest_path)?;
     let manifest_bytes = read_bounded(manifest_path, limit)?;
     let manifest_source =
         std::str::from_utf8(&manifest_bytes).map_err(|error| PackageError::InvalidManifest {
@@ -717,7 +816,7 @@ fn read_manifest(manifest_path: &Path, limit: u64) -> Result<PackageManifest, Pa
     PackageManifest::parse(manifest_source)
 }
 
-fn read_package_lock(path: &Path, maximum: u64) -> Result<PackageLock, PackageError> {
+pub fn read_package_lock(path: &Path, maximum: u64) -> Result<PackageLock, PackageError> {
     reject_symlink(path)?;
     let bytes = read_bounded(path, maximum)?;
     let source = std::str::from_utf8(&bytes).map_err(|error| PackageError::InvalidLock {
@@ -770,6 +869,13 @@ fn validate_local_path(path: &Path, kind: &str) -> Result<(), PackageError> {
 
 fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, PackageError> {
     use husk_extension::{FileReadError, read_bounded_file};
+    let metadata = fs::metadata(path).map_err(|source| PackageError::Io {
+        path: path.into(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(PackageError::NotFile(path.into()));
+    }
     read_bounded_file(path, maximum).map_err(|error| match error {
         FileReadError::Io(source) => PackageError::Io {
             path: path.to_owned(),

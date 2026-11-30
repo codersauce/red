@@ -1,17 +1,20 @@
 //! Read-only indexing for locked Husk extension adapters.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use husk_extension::{BundleLimits, ExtensionBundle};
+
 use husk_package::{
-    LOCK_FILE, PackageLock, PackageManifest, discover_manifest, module_declaration_source,
+    LOCK_FILE, PackageLimits, discover_manifest, module_declaration_source, publication,
+    read_manifest, read_package_lock,
 };
 use husk_types::ModuleDescriptor;
 use husk_wasm::{WasmCompileOptions, WasmComponent};
-use sha2::{Digest, Sha256};
+#[cfg(test)]
+use publication::hex_digest;
 
 pub(crate) struct DependencyIndex {
     pub(crate) modules: Vec<ModuleDescriptor>,
@@ -19,13 +22,23 @@ pub(crate) struct DependencyIndex {
     pub(crate) diagnostics: Vec<String>,
 }
 
-pub(crate) fn index_dependencies(root: &Path) -> DependencyIndex {
+/// Reuse decoded Wasm interfaces for the exact verified component input.
+#[derive(Default)]
+pub(crate) struct DependencyCache(BTreeMap<String, CachedInterface>);
+
+struct CachedInterface {
+    manifest: husk_extension::ExtensionManifest,
+    digest: String,
+    descriptor: ModuleDescriptor,
+}
+
+pub(crate) fn index_dependencies(root: &Path, cache: &mut DependencyCache) -> DependencyIndex {
     let mut index = DependencyIndex {
         modules: Vec::new(),
         stubs: Vec::new(),
         diagnostics: Vec::new(),
     };
-    if let Err(error) = index_dependencies_inner(root, &mut index) {
+    if let Err(error) = index_dependencies_inner(root, &mut index, cache) {
         index
             .diagnostics
             .push(format!("could not index Husk extensions: {error:#}"));
@@ -33,97 +46,89 @@ pub(crate) fn index_dependencies(root: &Path) -> DependencyIndex {
     index
 }
 
-fn index_dependencies_inner(root: &Path, index: &mut DependencyIndex) -> anyhow::Result<()> {
+fn index_dependencies_inner(
+    root: &Path,
+    index: &mut DependencyIndex,
+    cache: &mut DependencyCache,
+) -> anyhow::Result<()> {
+    let mut prior = std::mem::take(&mut cache.0);
     let Ok(manifest_path) = discover_manifest(root) else {
         return Ok(());
     };
     let package_root = manifest_path
         .parent()
         .context("Husk.toml has no parent directory")?;
-    let manifest_source = fs::read_to_string(&manifest_path)
-        .with_context(|| format!("read `{}`", manifest_path.display()))?;
-    let manifest = PackageManifest::parse(&manifest_source)?;
+    let limits = PackageLimits::default();
+    let manifest = read_manifest(&manifest_path, limits.max_manifest_bytes)?;
     if manifest.extensions.is_empty() {
         return Ok(());
     }
     let lock_path = package_root.join(LOCK_FILE);
-    let lock_source = fs::read_to_string(&lock_path).with_context(|| {
+    let lock = read_package_lock(&lock_path, limits.max_lock_bytes).with_context(|| {
         format!(
             "read `{}`; run `red husk install --locked --offline`",
             lock_path.display()
         )
     })?;
-    let lock = PackageLock::parse(&lock_source)?;
     lock.validate_manifest(&manifest)?;
 
     for (manifest_name, locked) in &lock.extensions {
-        let installed = package_root.join(&locked.source);
-        let artifact = locked
-            .artifact
-            .as_ref()
-            .map(|artifact| package_root.join(artifact));
-        let bundle_path = if installed.is_dir() {
-            installed
-        } else if artifact.as_ref().is_some_and(|artifact| artifact.is_dir()) {
-            artifact.expect("artifact existence was checked")
+        let relative = if package_root.join(&locked.source).is_dir() {
+            &locked.source
+        } else if let Some(artifact) = &locked.artifact {
+            artifact
         } else {
-            index.diagnostics.push(format!(
-                "extension `{manifest_name}` is not installed or vendored; run `red husk install --locked --offline`"
-            ));
+            index.diagnostics.push(format!("extension `{manifest_name}` is not installed or vendored; run `red husk install --locked --offline`"));
             continue;
         };
-        let bundle = match ExtensionBundle::open(&bundle_path, BundleLimits::default()) {
+        let bundle = match locked.verified_bundle(package_root, manifest_name, relative) {
             Ok(bundle) => bundle,
-            Err(error) => {
+            Err(e) => {
                 index.diagnostics.push(format!(
-                    "extension `{manifest_name}` at `{}` is invalid: {error}",
-                    bundle_path.display()
+                    "extension `{manifest_name}` at `{}` is invalid: {e:#}",
+                    relative.display()
                 ));
                 continue;
             }
         };
         let digest = bundle.digest().to_string();
-        if digest != locked.sha256 {
-            index.diagnostics.push(format!(
-                "extension `{manifest_name}` digest is {digest}, expected {}",
-                locked.sha256
-            ));
-            continue;
-        }
-        let report_path = bundle.root().join("husk-adapter.json");
-        let report = match fs::read(&report_path) {
-            Ok(report)
-                if locked
-                    .report_sha256
-                    .as_ref()
-                    .is_none_or(|expected| hex_digest(&report) == *expected) =>
-            {
-                Some(report)
-            }
-            Ok(_) => {
+        let report = match locked.verified_report(bundle.root(), manifest_name) {
+            Ok(report) => report,
+            Err(e) => {
                 index.diagnostics.push(format!(
-                    "extension `{manifest_name}` adapter report digest does not match Husk.lock"
+                    "extension `{manifest_name}` adapter report is unavailable: {e:#}"
                 ));
-                continue;
-            }
-            Err(error) if locked.report_sha256.is_some() => {
-                index.diagnostics.push(format!(
-                    "extension `{manifest_name}` adapter report is unavailable: {error}"
-                ));
-                continue;
-            }
-            Err(_) => None,
-        };
-        let component = match WasmComponent::from_bundle(&bundle, WasmCompileOptions::default()) {
-            Ok(component) => component,
-            Err(error) => {
-                index.diagnostics.push(format!(
-                    "extension `{manifest_name}` cannot be inspected: {error:#}"
-                ));
-                continue;
+                if locked.report_sha256.is_some() {
+                    continue;
+                }
+                None
             }
         };
-        let mut descriptor = component.descriptor().clone();
+        let raw = if let Some(previous) = prior.remove(manifest_name)
+            && previous.manifest == *bundle.manifest()
+            && previous.digest == digest
+        {
+            previous.descriptor
+        } else {
+            match WasmComponent::from_bundle(&bundle, WasmCompileOptions::default()) {
+                Ok(component) => component.descriptor().clone(),
+                Err(error) => {
+                    index.diagnostics.push(format!(
+                        "extension `{manifest_name}` cannot be inspected: {error:#}"
+                    ));
+                    continue;
+                }
+            }
+        };
+        let mut descriptor = raw.clone();
+        cache.0.insert(
+            manifest_name.clone(),
+            CachedInterface {
+                manifest: bundle.manifest().clone(),
+                digest: digest.clone(),
+                descriptor: raw,
+            },
+        );
         if let Some(report) = report
             && let Err(error) = enrich_documentation(&mut descriptor, &report)
         {
@@ -168,44 +173,9 @@ fn write_stub(root: &Path, path: &Path, source: &str) -> anyhow::Result<()> {
         .components()
     {
         current.push(component);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                anyhow::bail!(
-                    "dependency stub directory `{}` is a symlink",
-                    current.display()
-                );
-            }
-            Ok(metadata) => anyhow::ensure!(
-                metadata.is_dir(),
-                "dependency stub parent `{}` is not a directory",
-                current.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&current).with_context(|| {
-                    format!("create dependency stub directory `{}`", current.display())
-                })?;
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("inspect dependency stub directory `{}`", current.display())
-                });
-            }
-        }
+        publication::ensure_directory(&current)?;
     }
-    if path.is_symlink() {
-        anyhow::bail!("dependency stub `{}` is a symlink", path.display());
-    }
-    if path.is_file() && fs::read_to_string(path).is_ok_and(|existing| existing == source) {
-        return Ok(());
-    }
-    fs::write(path, source).with_context(|| format!("write dependency stub `{}`", path.display()))
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    publication::write_generated_file(path, source.as_bytes())
 }
 
 fn enrich_documentation(descriptor: &mut ModuleDescriptor, report: &[u8]) -> anyhow::Result<()> {
@@ -358,7 +328,8 @@ mod tests {
         )
         .expect("write package lock");
 
-        let index = index_dependencies(root);
+        let mut cache = DependencyCache::default();
+        let index = index_dependencies(root, &mut cache);
 
         assert!(index.diagnostics.is_empty(), "{:?}", index.diagnostics);
         assert_eq!(index.modules.len(), 1);
@@ -373,6 +344,29 @@ mod tests {
         );
         assert!(index.stubs[0].1.contains("mod global resource_fixture"));
         assert!(index.stubs[0].1.contains("fn new_item"));
+        let mut workspace =
+            husk_analysis::Workspace::open(root, husk_semantic::SemanticProfile::Native).unwrap();
+        let stub = index.stubs[0].0.clone();
+        workspace
+            .refresh_dependencies(index.modules, index.stubs)
+            .unwrap();
+        assert!(workspace.document(&stub).is_some());
+        let main = root.join("src/main.hk");
+        workspace.update(&main, 0, "fn edited() {}").unwrap();
+        let manifest = bundle.join("extension.toml");
+        let original = fs::read_to_string(&manifest).unwrap();
+        fs::write(&manifest, original.replace("0.1.0", "99.0.0")).unwrap();
+        let index = index_dependencies(root, &mut cache);
+        assert!(index.modules.is_empty());
+        assert!(!index.diagnostics.is_empty());
+        workspace
+            .refresh_dependencies(index.modules, index.stubs)
+            .unwrap();
+        assert!(workspace.document(&stub).is_none());
+        assert!(workspace.symbol_named("edited").is_some());
+        fs::write(&manifest, original).unwrap();
+        let index = index_dependencies(root, &mut cache);
+        assert_eq!(index.modules.len(), 1);
     }
 
     #[test]
@@ -419,7 +413,7 @@ mod tests {
         let error = write_stub(package.path(), &stub, "fn hidden() {}")
             .expect_err("symlink must be rejected");
 
-        assert!(error.to_string().contains("symlink"), "{error:#}");
+        assert!(error.to_string().contains("regular directory"), "{error:#}");
         assert!(!outside.path().join("lsp/digest/module.hk").exists());
     }
 }

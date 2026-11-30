@@ -51,6 +51,7 @@ pub struct AnalysisDiagnostic {
 /// Immutable source and analysis products for one document revision.
 pub struct Document {
     overlay: bool,
+    generated: bool,
     disabled: Vec<std::ops::Range<usize>>,
     path: PathBuf,
     module_path: Vec<String>,
@@ -199,6 +200,7 @@ impl PackageGraph {
 /// Mutable analysis state for one LSP workspace.
 pub struct Workspace {
     surface_revision: u64,
+    indexed: bool,
     package: Option<PackageGraph>,
     inactive: HashSet<PathBuf>,
     descriptors: Vec<ModuleDescriptor>,
@@ -213,15 +215,29 @@ pub struct Workspace {
     package_diagnostics: Vec<AnalysisDiagnostic>,
 }
 
+fn normalize_root(path: &Path) -> anyhow::Result<PathBuf> {
+    path.canonicalize()
+        .with_context(|| format!("resolve Husk workspace `{}`", path.display()))
+}
+
 impl Workspace {
     /// Open a workspace and index its bounded Husk source set.
     pub fn open(root: impl AsRef<Path>, profile: SemanticProfile) -> anyhow::Result<Self> {
-        let root = root
-            .as_ref()
-            .canonicalize()
-            .with_context(|| format!("resolve Husk workspace `{}`", root.as_ref().display()))?;
+        let root = normalize_root(root.as_ref())?;
         let mut workspace = Self::empty(root, profile);
         workspace.refresh_disk()?;
+        Ok(workspace)
+    }
+
+    /// Index source files while an external provider supplies the verified dependencies.
+    pub fn open_indexed(
+        root: &Path,
+        profile: SemanticProfile,
+        modules: Vec<ModuleDescriptor>,
+        stubs: Vec<(PathBuf, String)>,
+    ) -> anyhow::Result<Self> {
+        let mut workspace = Self::empty(normalize_root(root)?, profile);
+        workspace.refresh_dependencies(modules, stubs)?;
         Ok(workspace)
     }
 
@@ -229,6 +245,7 @@ impl Workspace {
         Self {
             package: None,
             surface_revision: 0,
+            indexed: false,
             inactive: HashSet::new(),
             descriptors: Vec::new(),
             external_declarations: Vec::new(),
@@ -277,6 +294,13 @@ impl Workspace {
 
     /// Replace the external typed module surface visible to every document.
     pub fn set_external_modules(&mut self, modules: Vec<ModuleDescriptor>) -> anyhow::Result<()> {
+        self.install_modules(modules)?;
+        self.set_host_declarations();
+        self.reanalyze();
+        Ok(())
+    }
+
+    fn install_modules(&mut self, modules: Vec<ModuleDescriptor>) -> anyhow::Result<()> {
         let mut declarations = Vec::new();
         for module in &modules {
             module.validate()?;
@@ -284,8 +308,6 @@ impl Workspace {
         }
         self.external_modules = modules;
         self.external_declarations = declarations;
-        self.set_host_declarations();
-        self.reanalyze();
         Ok(())
     }
 
@@ -399,6 +421,7 @@ impl Workspace {
             .unwrap_or_else(|| infer_module_path(&self.root, path));
         let mut doc = Document::parse(path.to_path_buf(), module_path, text);
         doc.overlay = overlay;
+        doc.generated = self.documents.get(path).is_some_and(|old| old.generated);
         doc.version = version;
         self.documents.insert(path.to_path_buf(), doc);
         Ok(true)
@@ -408,10 +431,8 @@ impl Workspace {
     pub fn close(&mut self, path: impl AsRef<Path>) -> anyhow::Result<()> {
         let path = normalize_path(path.as_ref());
         if path.is_file() {
-            let bytes = fs::read(&path)
+            let text = husk_package::read_document_text(&path, MAX_DOCUMENT_BYTES as u64)
                 .with_context(|| format!("read Husk document `{}`", path.display()))?;
-            let text = String::from_utf8(bytes)
-                .with_context(|| format!("Husk document `{}` is not UTF-8", path.display()))?;
             self.update(&path, 0, Arc::<str>::from(text))?;
             self.documents
                 .get_mut(&path)
@@ -433,35 +454,84 @@ impl Workspace {
 
     /// Reload source and package declarations without changing open overlays.
     pub fn refresh_disk(&mut self) -> anyhow::Result<()> {
+        let mut next = self.read_disk(self.indexed)?;
+        for doc in self.documents.values().filter(|doc| doc.generated) {
+            next.insert_generated(&doc.path, Arc::clone(&doc.text))?;
+        }
+        next.external_modules = std::mem::take(&mut self.external_modules);
+        next.external_declarations = std::mem::take(&mut self.external_declarations);
+        self.finish_refresh(next);
+        Ok(())
+    }
+
+    /// Publish refreshed physical files, dependency modules and their navigation
+    /// stubs as one analysis revision, retaining every unsaved user document.
+    pub fn refresh_dependencies(
+        &mut self,
+        modules: Vec<ModuleDescriptor>,
+        stubs: Vec<(PathBuf, String)>,
+    ) -> anyhow::Result<()> {
+        let mut next = self.read_disk(true)?;
+        next.install_modules(modules)?;
+        for (path, text) in stubs {
+            next.insert_generated(&normalize_path(&path), text.into())?;
+        }
+        self.finish_refresh(next);
+        Ok(())
+    }
+
+    fn insert_generated(&mut self, path: &Path, text: Arc<str>) -> anyhow::Result<()> {
+        self.insert_text(path, 0, text, false)?;
+        self.documents
+            .get_mut(path)
+            .expect("inserted dependency")
+            .generated = true;
+        Ok(())
+    }
+
+    fn read_disk(&self, indexed: bool) -> anyhow::Result<Self> {
         let mut next = Self::empty(self.root.clone(), self.profile);
         next.surface_revision = self.surface_revision;
         next.cfg_flags = self.cfg_flags.clone();
+        next.indexed = indexed;
         next.load_disk()?;
-        for doc in self.documents.values().filter(|doc| doc.overlay) {
+        for doc in self
+            .documents
+            .values()
+            .filter(|doc| doc.overlay && !doc.generated)
+        {
             next.insert_text(&doc.path, doc.version, Arc::clone(&doc.text), true)?;
         }
+        Ok(next)
+    }
+
+    fn finish_refresh(&mut self, mut next: Self) {
         next.trusted_declarations = std::mem::take(&mut self.trusted_declarations);
-        next.external_modules = std::mem::take(&mut self.external_modules);
-        next.external_declarations = std::mem::take(&mut self.external_declarations);
         next.set_host_declarations();
         next.update_surface();
         next.reanalyze();
         *self = next;
-        Ok(())
     }
 
     fn load_disk(&mut self) -> anyhow::Result<()> {
         let Ok(manifest) = discover_manifest(&self.root) else {
             return self.load_loose_sources();
         };
-        let package = match ResolvedPackage::open(&manifest, PackageLimits::default()) {
+        let limits = PackageLimits::default();
+        let package = if self.indexed {
+            husk_package::SourceGraph::open(&manifest, limits)
+                .map(|graph| (graph.manifest, graph.modules))
+        } else {
+            ResolvedPackage::open(&manifest, limits).map(|p| (p.manifest, p.modules))
+        };
+        let (manifest, modules) = match package {
             Ok(package) => package,
             Err(error) => {
                 self.package_error(error);
                 return self.load_loose_sources();
             }
         };
-        for module in package.modules {
+        for module in modules {
             self.documents.insert(
                 module.canonical_path.clone(),
                 Document::from_syntax(
@@ -474,7 +544,7 @@ impl Workspace {
             );
         }
         self.package = Some(PackageGraph {
-            manifest: package.manifest,
+            manifest,
             paths: self.documents.keys().cloned().collect(),
         });
         Ok(())
@@ -654,17 +724,8 @@ impl Workspace {
             MAX_WORKSPACE_DOCUMENTS
         );
         for path in paths {
-            let bytes = fs::read(&path)
+            let text = husk_package::read_document_text(&path, MAX_DOCUMENT_BYTES as u64)
                 .with_context(|| format!("read Husk document `{}`", path.display()))?;
-            anyhow::ensure!(
-                bytes.len() <= MAX_DOCUMENT_BYTES,
-                "Husk document `{}` is {} bytes; maximum is {}",
-                path.display(),
-                bytes.len(),
-                MAX_DOCUMENT_BYTES
-            );
-            let text = String::from_utf8(bytes)
-                .with_context(|| format!("Husk document `{}` is not UTF-8", path.display()))?;
             self.insert_text(&path, 0, Arc::from(text), false)?;
         }
         Ok(())
@@ -760,6 +821,7 @@ impl Document {
         let line_index = LineIndex::new(&text);
         Self {
             overlay: false,
+            generated: false,
             disabled: Vec::new(),
             path,
             module_path,

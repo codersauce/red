@@ -4,10 +4,8 @@ use std::{
 };
 
 use anyhow::Context;
-use husk::{
-    ExtensionSource, LOCK_FILE, PackageLimits, PackageLock, PackageManifest, ResolvedPackage,
-};
-use husk_extension::{BundleLimits, ExtensionBundle};
+use husk::{ExtensionSource, LOCK_FILE, PackageLimits, ResolvedPackage};
+use husk_package::{read_manifest, read_package_lock};
 
 pub(crate) struct InstallOptions {
     pub(crate) locked: bool,
@@ -27,15 +25,13 @@ pub(crate) fn install(
         .parent()
         .context("Husk.toml has no package directory")?;
     crate::publication::transaction(root, |tx| {
-        let manifest_source = fs::read_to_string(manifest_path)
-            .with_context(|| format!("read `{}`", manifest_path.display()))?;
-        let manifest = PackageManifest::parse(&manifest_source).context("parse Husk.toml")?;
+        let limits = PackageLimits::default();
+        let manifest = read_manifest(manifest_path, limits.max_manifest_bytes)?;
         let lock_path = root.join(LOCK_FILE);
-        let lock_source = fs::read_to_string(&lock_path).with_context(|| {
+        let lock = read_package_lock(&lock_path, limits.max_lock_bytes).with_context(|| {
             let mode = if options.locked { "locked " } else { "" };
             format!("read {mode}package file `{}`", lock_path.display())
         })?;
-        let lock = PackageLock::parse(&lock_source).context("parse Husk.lock")?;
         lock.validate_manifest(&manifest)
             .context("verify Husk.toml against Husk.lock")?;
 
@@ -65,33 +61,16 @@ pub(crate) fn install(
                 .artifact
                 .as_ref()
                 .context("validated crate extension omitted its artifact")?;
-            let artifact = resolve_package_path(root, artifact)?;
-            let source = ExtensionBundle::open(&artifact, BundleLimits::default())
-                .with_context(|| format!("validate vendored extension `{}`", artifact.display()))?;
-            anyhow::ensure!(
-                source.digest().to_string() == locked.sha256,
-                "vendored extension `{name}` has digest {}, expected {}",
-                source.digest(),
-                locked.sha256
-            );
-            anyhow::ensure!(
-                source.manifest().name == *name,
-                "vendored extension `{name}` declares package `{}`",
-                source.manifest().name
-            );
-            if let Some(expected) = &locked.report_sha256 {
-                verify_adapter_report(&artifact, name, expected)?;
-            }
-            let destination = staged_extensions.join(format!("{}.huskext", locked.sha256));
-            copy_adapter_bundle(&artifact, &destination)?;
-            let installed = ExtensionBundle::open(&destination, BundleLimits::default())
-                .with_context(|| format!("verify staged extension `{}`", destination.display()))?;
-            anyhow::ensure!(
-                installed.digest().to_string() == locked.sha256,
-                "staged extension `{name}` changed during installation"
-            );
-            if let Some(expected) = &locked.report_sha256 {
-                verify_adapter_report(&destination, name, expected)?;
+            let bundle = locked.verified_bundle(root, name, artifact)?;
+            let report = locked.verified_report(bundle.root(), name)?;
+            let relative = PathBuf::from(format!("{}.huskext", locked.sha256));
+            let destination = staged_extensions.join(&relative);
+            bundle.write_to(&destination)?;
+            if let Some(report) = report {
+                crate::publication::write_new_file(
+                    &destination.join("husk-adapter.json"),
+                    &report,
+                )?;
             }
             extension_count += 1;
         }
@@ -104,59 +83,4 @@ pub(crate) fn install(
             .context("verify installed Husk.lock")?;
         Ok(InstallOutput { extension_count })
     })
-}
-
-fn verify_adapter_report(bundle: &Path, name: &str, expected: &str) -> anyhow::Result<()> {
-    let report = crate::publication::read_adapter_report(&bundle.join("husk-adapter.json"))
-        .with_context(|| format!("read extension `{name}` adapter selection report"))?;
-    let actual = crate::publication::hex_digest(&report);
-    anyhow::ensure!(
-        actual == expected,
-        "extension `{name}` adapter selection report has digest {actual}, expected {expected}"
-    );
-    Ok(())
-}
-
-fn copy_adapter_bundle(source: &Path, destination: &Path) -> anyhow::Result<()> {
-    fs::create_dir(destination)
-        .with_context(|| format!("create staged bundle `{}`", destination.display()))?;
-    for name in ["extension.toml", "component.wasm", "husk-adapter.json"] {
-        let source_file = source.join(name);
-        if name == "husk-adapter.json" && !source_file.exists() {
-            continue;
-        }
-        let metadata = fs::symlink_metadata(&source_file)
-            .with_context(|| format!("inspect `{}`", source_file.display()))?;
-        anyhow::ensure!(
-            metadata.is_file() && !metadata.file_type().is_symlink(),
-            "bundle member `{}` is not a regular file",
-            source_file.display()
-        );
-        fs::copy(&source_file, destination.join(name))
-            .with_context(|| format!("copy `{}`", source_file.display()))?;
-    }
-    Ok(())
-}
-
-fn resolve_package_path(root: &Path, relative: &Path) -> anyhow::Result<PathBuf> {
-    let unresolved = root.join(relative);
-    let metadata = fs::symlink_metadata(&unresolved)
-        .with_context(|| format!("inspect `{}`", unresolved.display()))?;
-    anyhow::ensure!(
-        metadata.is_dir() && !metadata.file_type().is_symlink(),
-        "extension artifact `{}` is not a regular directory",
-        unresolved.display()
-    );
-    let resolved = unresolved
-        .canonicalize()
-        .with_context(|| format!("resolve `{}`", unresolved.display()))?;
-    let root = root
-        .canonicalize()
-        .with_context(|| format!("resolve package root `{}`", root.display()))?;
-    anyhow::ensure!(
-        resolved.starts_with(&root),
-        "extension artifact `{}` escapes the package root",
-        relative.display()
-    );
-    Ok(resolved)
 }
