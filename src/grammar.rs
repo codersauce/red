@@ -7,6 +7,7 @@
 use std::{
     collections::BTreeMap,
     fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 const TRUST_STORE_FILENAME: &str = "trusted-grammars.json";
-const MAX_NATIVE_GRAMMAR_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_NATIVE_GRAMMAR_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Returns the Rust target triple understood by portable language packages.
 #[must_use]
@@ -61,146 +62,99 @@ impl GrammarTrustStore {
 
     /// Explicitly approves the current bytes of one canonical native grammar.
     pub fn trust_path(&self, path: &Path) -> Result<String> {
-        let (canonical, digest) = inspect_native_grammar(path)?;
-        self.record_approval(&canonical, &digest)?;
-        Ok(digest)
+        let grammar = NativeGrammar::inspect(path)?;
+        self.approve(vec![grammar.approval()])?;
+        Ok(grammar.digest)
     }
 
     /// Approves a complete package grammar set in one durable trust-store update.
     pub(crate) fn trust_paths(&self, paths: &[PathBuf]) -> Result<()> {
-        if paths.is_empty() {
-            return Ok(());
-        }
-        let mut trust = self.load()?;
-        for path in paths {
-            let (canonical, digest) = inspect_native_grammar(path)?;
-            trust
-                .grammars
-                .insert(canonical.to_string_lossy().into_owned(), digest);
-        }
-        self.persist(&trust)
+        let approvals = paths
+            .iter()
+            .map(|path| Ok(NativeGrammar::inspect(path)?.approval()))
+            .collect::<Result<_>>()?;
+        self.approve(approvals)
     }
 
-    /// Returns the digest Red would bind to an approval without recording it.
     pub(crate) fn path_digest(path: &Path) -> Result<String> {
-        inspect_native_grammar(path).map(|(_, digest)| digest)
+        Ok(NativeGrammar::inspect(path)?.digest)
     }
 
-    /// Approves paths only when every current digest matches the bytes the user reviewed.
+    /// Approves paths only when every current digest matches the reviewed bytes.
     pub(crate) fn trust_paths_exact(&self, paths: &[(PathBuf, String)]) -> Result<()> {
-        if paths.is_empty() {
+        let mut approvals = Vec::with_capacity(paths.len());
+        for (path, expected_digest) in paths {
+            let grammar = NativeGrammar::inspect(path)?;
+            anyhow::ensure!(
+                grammar.digest.eq_ignore_ascii_case(expected_digest),
+                "native grammar {} changed since confirmation: expected {expected_digest}, got {}",
+                grammar.path.display(),
+                grammar.digest
+            );
+            approvals.push(grammar.approval());
+        }
+        self.approve(approvals)
+    }
+
+    fn approve(&self, approvals: Vec<(String, String)>) -> Result<()> {
+        if approvals.is_empty() {
             return Ok(());
         }
-        let mut inspected = Vec::with_capacity(paths.len());
-        for (path, expected_digest) in paths {
-            let (canonical, actual_digest) = inspect_native_grammar(path)?;
-            anyhow::ensure!(
-                actual_digest.eq_ignore_ascii_case(expected_digest),
-                "native grammar {} changed since confirmation: expected {}, got {actual_digest}",
-                canonical.display(),
-                expected_digest
-            );
-            inspected.push((canonical, actual_digest));
-        }
-
-        let mut trust = self.load()?;
-        for (canonical, digest) in inspected {
-            trust
-                .grammars
-                .insert(canonical.to_string_lossy().into_owned(), digest);
-        }
-        self.persist(&trust)
+        self.change(|data| {
+            data.grammars.extend(approvals);
+            Ok(())
+        })
     }
 
-    /// Revokes every digest approval associated with one canonical grammar path.
+    /// Revoke the approval associated with one canonical grammar path.
     pub fn revoke_path(&self, path: &Path) -> Result<()> {
         let canonical = path
             .canonicalize()
             .with_context(|| format!("failed to resolve native grammar {}", path.display()))?;
-        let mut trust = self.load()?;
-        trust.grammars.remove(canonical.to_string_lossy().as_ref());
-        self.persist(&trust)
+        self.change(|data| {
+            data.grammars.remove(canonical.to_string_lossy().as_ref());
+            Ok(())
+        })
     }
 
-    /// Returns an immutable approved copy, recording explicit configuration consent.
+    /// Load a digest-bound approval. Configuration consent can establish the
+    /// first approval. Every later content change needs explicit confirmation.
     pub(crate) fn approved_grammar_path(
         &self,
         path: &Path,
         explicitly_trusted: bool,
     ) -> Result<PathBuf> {
-        let (canonical, digest) = inspect_native_grammar(path)?;
-        let key = canonical.to_string_lossy().into_owned();
-        let trust = self.load()?;
-        match trust.grammars.get(&key) {
-            Some(approved_digest) => anyhow::ensure!(
-                approved_digest == &digest,
-                "native grammar {} changed since its approval; run `red language trust {}` to approve its current contents",
-                canonical.display(),
-                canonical.display()
-            ),
-            None if explicitly_trusted => self.record_approval(&canonical, &digest)?,
-            None => anyhow::bail!(
+        let grammar = NativeGrammar::inspect(path)?;
+        if !grammar.is_approved(&self.load()?)? {
+            anyhow::ensure!(explicitly_trusted,
                 "native grammar {} is not approved; run `red language trust {}` or set grammar.trusted = true explicitly",
-                canonical.display(),
-                canonical.display()
-            ),
-        }
-
-        let extension = canonical
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or("grammar");
-        let directory = self.config_dir.join("grammar-cache");
-        fs::create_dir_all(&directory)
-            .with_context(|| format!("failed to create grammar cache {}", directory.display()))?;
-        let staged = directory.join(format!("{digest}.{extension}"));
-        if !staged.is_file() {
-            let temporary = directory.join(format!(".{digest}.{}.tmp", std::process::id()));
-            fs::copy(&canonical, &temporary).with_context(|| {
-                format!("failed to stage native grammar {}", canonical.display())
-            })?;
-            let staged_bytes = fs::read(&temporary)?;
-            anyhow::ensure!(
-                format!("{:x}", Sha256::digest(&staged_bytes)) == digest,
-                "native grammar changed while its approved bytes were staged"
-            );
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                fs::set_permissions(&temporary, fs::Permissions::from_mode(0o500))?;
-            }
-            if let Err(error) = fs::rename(&temporary, &staged) {
-                let _ = fs::remove_file(&temporary);
-                if !staged.is_file() {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "failed to publish staged native grammar {}",
-                            staged.display()
-                        )
-                    });
+                grammar.path.display(),grammar.path.display());
+            self.change(|data| {
+                if !grammar.is_approved(data)? {
+                    let (path, digest) = grammar.approval();
+                    data.grammars.insert(path, digest);
                 }
-            }
+                Ok(())
+            })?;
         }
-        let (_, staged_digest) = inspect_native_grammar(&staged).with_context(|| {
-            format!(
-                "failed to verify cached native grammar {}",
-                staged.display()
-            )
-        })?;
-        anyhow::ensure!(
-            staged_digest == digest,
-            "cached native grammar {} does not match its approved digest",
-            staged.display()
-        );
-        Ok(staged)
+        grammar.stage(&self.config_dir.join("grammar-cache"))
     }
 
-    fn record_approval(&self, canonical: &Path, digest: &str) -> Result<()> {
-        let mut trust = self.load()?;
-        trust
-            .grammars
-            .insert(canonical.to_string_lossy().into_owned(), digest.to_string());
-        self.persist(&trust)
+    fn change(&self, apply: impl FnOnce(&mut GrammarTrustData) -> Result<()>) -> Result<()> {
+        fs::create_dir_all(&self.config_dir)?;
+        let lock = self.config_dir.join(".trusted-grammars.lock");
+        let _claim = crate::private_storage::WorkspaceLock::acquire(&lock)
+            .with_context(|| format!("lock native grammar approvals {}", lock.display()))?;
+        let mut data = self.load()?;
+        apply(&mut data)?;
+        let path = self.config_dir.join(TRUST_STORE_FILENAME);
+        crate::private_storage::replace_contents(&path, &serde_json::to_vec_pretty(&data)?)
+            .with_context(|| {
+                format!(
+                    "failed to update native-grammar trust store {}",
+                    path.display()
+                )
+            })
     }
 
     fn load(&self) -> Result<GrammarTrustData> {
@@ -219,59 +173,130 @@ impl GrammarTrustStore {
             }),
         }
     }
-
-    fn persist(&self, trust: &GrammarTrustData) -> Result<()> {
-        fs::create_dir_all(&self.config_dir)?;
-        let target = self.config_dir.join(TRUST_STORE_FILENAME);
-        let mut temporary = tempfile::Builder::new()
-            .prefix(&format!(".{TRUST_STORE_FILENAME}."))
-            .tempfile_in(&self.config_dir)
-            .with_context(|| {
-                format!(
-                    "failed to create native-grammar trust store replacement in {}",
-                    self.config_dir.display()
-                )
-            })?;
-        serde_json::to_writer_pretty(temporary.as_file_mut(), trust)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            temporary
-                .as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist(&target)
-            .map(|_| ())
-            .map_err(|error| error.error)
-            .with_context(|| {
-                format!(
-                    "failed to update native-grammar trust store {}",
-                    target.display()
-                )
-            })
-    }
 }
 
-fn inspect_native_grammar(path: &Path) -> Result<(PathBuf, String)> {
-    let canonical = path
-        .canonicalize()
-        .with_context(|| format!("failed to resolve native grammar {}", path.display()))?;
-    let metadata = fs::metadata(&canonical)?;
-    anyhow::ensure!(metadata.is_file(), "native grammar must be a regular file");
-    anyhow::ensure!(
-        metadata.len() <= MAX_NATIVE_GRAMMAR_BYTES,
-        "native grammar exceeds the {}-byte safety limit",
-        MAX_NATIVE_GRAMMAR_BYTES
-    );
-    let bytes = fs::read(&canonical)?;
-    Ok((canonical, format!("{:x}", Sha256::digest(bytes))))
+struct NativeGrammar {
+    path: PathBuf,
+    digest: String,
+    bytes: Vec<u8>,
+}
+
+impl NativeGrammar {
+    fn inspect(path: &Path) -> Result<Self> {
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("failed to resolve native grammar {}", path.display()))?;
+        Self::read(path)
+    }
+
+    fn read(path: PathBuf) -> Result<Self> {
+        let file = crate::private_storage::open_regular(&path, "native grammar")?;
+        let size = file.metadata()?.len();
+        let bytes = crate::file_io::read_bounded_bytes(file, size, MAX_NATIVE_GRAMMAR_BYTES)?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "native grammar exceeds the {MAX_NATIVE_GRAMMAR_BYTES}-byte safety limit"
+                )
+            })?;
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        Ok(Self {
+            path,
+            bytes,
+            digest,
+        })
+    }
+
+    fn approval(&self) -> (String, String) {
+        (
+            self.path.to_string_lossy().into_owned(),
+            self.digest.clone(),
+        )
+    }
+
+    fn is_approved(&self, data: &GrammarTrustData) -> Result<bool> {
+        let Some(approved) = data.grammars.get(self.path.to_string_lossy().as_ref()) else {
+            return Ok(false);
+        };
+        anyhow::ensure!(*approved==self.digest,
+            "native grammar {} changed since its approval; run `red language trust {}` to approve its current contents",
+            self.path.display(),self.path.display());
+        Ok(true)
+    }
+
+    fn stage(self, directory: &Path) -> Result<PathBuf> {
+        let extension = self
+            .path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("grammar");
+        crate::private_storage::ensure_private_directory(directory, "grammar cache")?;
+        let staged = directory.join(format!("{}.{extension}", self.digest));
+        if !staged.try_exists()? {
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
+            file.write_all(&self.bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o500))?;
+            }
+            file.as_file().sync_all()?;
+            if let Err(error) = file.persist_noclobber(&staged) {
+                if error.error.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(error.error).with_context(|| {
+                        format!(
+                            "failed to publish staged native grammar {}",
+                            staged.display()
+                        )
+                    });
+                }
+            }
+        }
+        drop(self.bytes);
+        let cached = Self::read(staged.clone()).with_context(|| {
+            format!(
+                "failed to verify cached native grammar {}",
+                staged.display()
+            )
+        })?;
+        anyhow::ensure!(
+            cached.digest == self.digest,
+            "cached native grammar {} does not match its approved digest",
+            staged.display()
+        );
+        Ok(staged)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_approvals_preserve_every_grammar() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = GrammarTrustStore::new(dir.path());
+        let paths = (0..8)
+            .map(|i| {
+                let file = dir.path().join(format!("{i}.grammar"));
+                fs::write(&file, b"grammar").unwrap();
+                file
+            })
+            .collect::<Vec<_>>();
+        let barrier = std::sync::Barrier::new(paths.len());
+        std::thread::scope(|scope| {
+            for path in &paths {
+                let barrier = &barrier;
+                let store = &store;
+                scope.spawn(move || {
+                    barrier.wait();
+                    store.trust_path(path).unwrap();
+                    store.approved_grammar_path(path, false).unwrap()
+                });
+            }
+        });
+        assert_eq!(store.load().unwrap().grammars.len(), paths.len());
+    }
 
     #[test]
     fn trust_is_bound_to_path_and_current_digest() {

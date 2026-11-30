@@ -35,7 +35,15 @@ impl WorkspaceLock {
             .open(path)
     }
 
-    pub(crate) fn try_claim(lock: File) -> io::Result<Option<Self>> {
+    /// Serialize a short synchronous read/modify/write of a shared record.
+    pub(crate) fn acquire(path: &Path) -> io::Result<Self> {
+        let lock = Self::open(path)?;
+        Self::validate(&lock)?;
+        lock.lock()?;
+        Ok(Self(lock))
+    }
+
+    fn validate(lock: &File) -> io::Result<()> {
         let metadata = lock.metadata()?;
         ensure_regular(&metadata, "workspace lock")?;
         #[cfg(windows)]
@@ -46,6 +54,11 @@ impl WorkspaceLock {
             ));
         }
 
+        Ok(())
+    }
+
+    pub(crate) fn try_claim(lock: File) -> io::Result<Option<Self>> {
+        Self::validate(&lock)?;
         match lock.try_lock() {
             Ok(()) => Ok(Some(Self(lock))),
             Err(TryLockError::WouldBlock) => Ok(None),
@@ -106,7 +119,9 @@ pub(crate) fn ensure_private_directory(directory: &Path, name: &str) -> io::Resu
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+        if metadata.permissions().mode() & 0o7777 != 0o700 {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+        }
     }
     Ok(())
 }
@@ -116,13 +131,12 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(
     name: &str,
     limit: u64,
 ) -> anyhow::Result<Option<T>> {
-    let file = match open_record(path) {
+    let file = match open_regular(path, name) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let metadata = file.metadata()?;
-    ensure_regular(&metadata, name)?;
     anyhow::ensure!(
         metadata.len() <= limit,
         "{name} must be a bounded regular file"
@@ -132,15 +146,18 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(
     Ok(Some(serde_json::from_slice(&contents)?))
 }
 
-#[cfg(unix)]
-fn open_record(path: &Path) -> io::Result<File> {
-    private_file_options().read(true).open(path)
-}
-
-#[cfg(not(unix))]
-fn open_record(path: &Path) -> io::Result<File> {
-    ensure_regular(&fs::symlink_metadata(path)?, "record")?;
-    File::open(path)
+pub(crate) fn open_regular(path: &Path, name: &str) -> io::Result<File> {
+    #[cfg(unix)]
+    let file = private_file_options().read(true).open(path)?;
+    #[cfg(not(unix))]
+    let file = {
+        // Synced directories on Windows can expose reparse metadata for
+        // ordinary files. Validate the entry, then open its contents normally.
+        ensure_regular(&fs::symlink_metadata(path)?, name)?;
+        File::open(path)?
+    };
+    ensure_regular(&file.metadata()?, name)?;
+    Ok(file)
 }
 
 pub(crate) fn write_record(destination: &Path, name: &str, contents: &[u8]) -> anyhow::Result<()> {
@@ -153,6 +170,14 @@ pub(crate) fn write_record(destination: &Path, name: &str, contents: &[u8]) -> a
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    Ok(replace_contents(destination, contents)?)
+}
+
+/// Publish synced owner-only bytes in an existing caller-managed directory.
+pub(crate) fn replace_contents(destination: &Path, contents: &[u8]) -> io::Result<()> {
+    let directory = destination
+        .parent()
+        .ok_or_else(|| io::Error::other("missing record directory"))?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     #[cfg(unix)]
     {
