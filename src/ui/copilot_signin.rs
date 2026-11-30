@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     action::{Action, KeyAction},
-    theme::{Style, Theme},
+    theme::Theme,
     ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
@@ -331,6 +331,7 @@ fn dialog_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Style;
     use crate::ui::SurfaceView;
     use crossterm::event::KeyEvent;
 

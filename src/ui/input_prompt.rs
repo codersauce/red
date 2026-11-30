@@ -13,7 +13,7 @@ use crate::{
     action::{Action, KeyAction},
     keyboard::is_word_backspace,
     plugin_contract::dialogs::{ComposerCallback, ComposerHandle},
-    theme::{Style, Theme},
+    theme::Theme,
     ui::RenderBuffer,
     unicode_utils::{display_width, grapheme_len, grapheme_to_byte, truncate_display_width},
 };
@@ -277,6 +277,7 @@ mod tests {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
+    use crate::theme::Style;
     use crate::ui::SurfaceView;
 
     fn key(code: KeyCode) -> Event {

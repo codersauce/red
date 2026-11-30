@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 use crate::editor::Editor;
-use crate::ui::SurfaceView;
+use crate::ui::{ScreenRect, SurfaceView};
 use std::{sync::Arc, time::Instant};
 
 mod detail;
@@ -50,6 +50,18 @@ pub(crate) struct InlineHistoryPanel {
     theme: Theme,
 }
 
+struct HistoryLayout {
+    width: usize,
+    height: usize,
+    y: usize,
+    list: ScreenRect,
+    detail: ScreenRect,
+    item_height: usize,
+    visible_items: usize,
+    first: usize,
+    wide: bool,
+}
+
 impl InlineHistoryPanel {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn for_view(
@@ -94,7 +106,7 @@ impl InlineHistoryPanel {
         Some(KeyAction::Single(Action::InlineHistoryAction(action)))
     }
 
-    fn list_item_at(&self, column: usize, row: usize) -> Option<usize> {
+    fn layout(&self) -> HistoryLayout {
         let width = self.width.saturating_sub(2);
         let height = (self.height / 2)
             .clamp(5, 16)
@@ -105,48 +117,61 @@ impl InlineHistoryPanel {
         let list_width = if wide { (width * 2 / 5).min(72) } else { width };
         let list_height = if wide { body } else { body.min(1) };
         let item_height = if wide { 2 } else { 1 };
-        if column < 1 || column > list_width || row <= y || row >= y + 1 + list_height {
-            return None;
-        }
+        let visible_items = (list_height / item_height).max(1);
         let first = self
             .selected
-            .saturating_sub((list_height / item_height).max(1).saturating_sub(1));
-        let index = first + (row - y - 1) / item_height;
-        (index < self.rows.len()).then_some(index)
+            .saturating_sub(visible_items.saturating_sub(1));
+        let list = ScreenRect {
+            x: 1,
+            y: y + 1,
+            width: list_width,
+            height: list_height,
+        };
+        let detail = if wide {
+            ScreenRect {
+                x: list_width + 3,
+                y: y + 1,
+                width: width.saturating_sub(list_width + 2),
+                height: body,
+            }
+        } else {
+            ScreenRect {
+                x: 1,
+                y: y + 1 + list_height,
+                width,
+                height: body.saturating_sub(list_height),
+            }
+        };
+        HistoryLayout {
+            width,
+            height,
+            y,
+            list,
+            detail,
+            item_height,
+            visible_items,
+            first,
+            wide,
+        }
     }
 
-    fn detail_geometry(&self) -> (usize, usize, usize, usize) {
-        let width = self.width.saturating_sub(2);
-        let height = (self.height / 2)
-            .clamp(5, 16)
-            .min(self.height.saturating_sub(2));
-        let y = self.height.saturating_sub(height + 2);
-        let body = height.saturating_sub(1);
-        if width >= 70 {
-            let list_width = (width * 2 / 5).min(72);
-            (
-                list_width + 3,
-                y + 1,
-                width.saturating_sub(list_width + 2),
-                body,
-            )
-        } else {
-            let list_height = body.min(1);
-            (
-                1,
-                y + 1 + list_height,
-                width,
-                body.saturating_sub(list_height),
-            )
+    fn list_item_at(&self, column: usize, row: usize) -> Option<usize> {
+        let layout = self.layout();
+        if !layout.list.contains(column, row) {
+            return None;
         }
+        let offset = (row - layout.list.y) / layout.item_height;
+        let index = layout.first + offset;
+        (offset < layout.visible_items && index < self.rows.len()).then_some(index)
     }
 
     fn reflow(&mut self) {
-        let (_, _, width, height) = self.detail_geometry();
+        let layout = self.layout();
+        let ScreenRect { width, height, .. } = layout.detail;
         self.rendered = self.render_cache.render(
             &self.detail,
             width,
-            self.width.saturating_sub(2) < 70,
+            !layout.wide,
             &self.theme,
             &self.registry,
         );
@@ -158,8 +183,9 @@ impl InlineHistoryPanel {
     }
 
     fn detail_link_at(&self, column: usize, row: usize) -> Option<KeyAction> {
-        let (x, y, width, height) = self.detail_geometry();
-        if !(x..x + width).contains(&column) || !(y..y + height).contains(&row) {
+        let detail = self.layout().detail;
+        let ScreenRect { x, y, width, .. } = detail;
+        if !detail.contains(column, row) {
             return None;
         }
         let line = self.rendered.get(self.scroll + row - y)?;
@@ -194,7 +220,7 @@ impl Component for InlineHistoryPanel {
     }
 
     fn scroll_inline_history(&mut self, delta: isize) -> Option<usize> {
-        let (_, _, _, height) = self.detail_geometry();
+        let height = self.layout().detail.height;
         self.scroll = self
             .scroll
             .saturating_add_signed(delta)
@@ -246,14 +272,20 @@ impl Component for InlineHistoryPanel {
         ]
     }
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        let width = self.width.saturating_sub(2);
-        let height = (self.height / 2)
-            .clamp(5, 16)
-            .min(self.height.saturating_sub(2));
-        let y = self.height.saturating_sub(height + 2);
+        let HistoryLayout {
+            width,
+            height,
+            y,
+            list,
+            detail,
+            wide,
+            item_height,
+            visible_items,
+            first,
+        } = self.layout();
         let title = if self.searching {
             format!("Inline history /{}", self.query)
-        } else if width < 70 && !self.rows.is_empty() {
+        } else if !wide && !self.rows.is_empty() {
             format!("Inline history · {}/{}", self.selected + 1, self.rows.len())
         } else {
             self.title.clone()
@@ -268,15 +300,8 @@ impl Component for InlineHistoryPanel {
             SurfaceRole::Dialog,
         );
         dialog.draw(buffer, &self.theme);
-        let body = height.saturating_sub(1);
-        let wide = width >= 70;
-        let list_width = if wide { (width * 2 / 5).min(72) } else { width };
-        let list_height = if wide { body } else { body.min(1) };
-        let item_height = if wide { 2 } else { 1 };
-        let visible_items = (list_height / item_height).max(1);
-        let first = self
-            .selected
-            .saturating_sub(visible_items.saturating_sub(1));
+        let list_width = list.width;
+        let list_height = list.height;
         for (offset, row) in self.rows.iter().enumerate().skip(first).take(visible_items) {
             let style = if offset == self.selected {
                 &self.theme.ui_style.picker_selected_item
@@ -321,23 +346,22 @@ impl Component for InlineHistoryPanel {
             }
         }
         if wide {
-            for row in 0..body {
+            for row in 0..list_height {
                 buffer.set_text(list_width + 1, y + 1 + row, "│", &self.theme.ui_style.muted);
             }
         }
-        let (detail_x, detail_y, detail_width, detail_height) = self.detail_geometry();
         for (offset, row) in self
             .rendered
             .iter()
             .skip(self.scroll)
-            .take(detail_height)
+            .take(detail.height)
             .enumerate()
         {
             super::hover_info::render_line(
                 buffer,
-                detail_x,
-                detail_y + offset,
-                detail_width,
+                detail.x,
+                detail.y + offset,
+                detail.width,
                 row,
                 false,
                 &self.theme,
@@ -404,8 +428,7 @@ impl Component for InlineHistoryPanel {
                         return Some(action);
                     }
                 }
-                let (x, y, width, height) = self.detail_geometry();
-                if (x..x + width).contains(&column) && (y..y + height).contains(&row) {
+                if self.layout().detail.contains(column, row) {
                     return match mouse.kind {
                         MouseEventKind::ScrollDown => Self::action(HistoryAction::ScrollDown),
                         MouseEventKind::ScrollUp => Self::action(HistoryAction::ScrollUp),
@@ -649,7 +672,12 @@ mod tests {
         for width in [120, 64, 34, 8, 3] {
             panel.resize(width, 40);
             panel.scroll = 0;
-            let (x, y, available, height) = panel.detail_geometry();
+            let ScreenRect {
+                x,
+                y,
+                width: available,
+                height,
+            } = panel.layout().detail;
             assert!(panel
                 .rendered
                 .iter()
@@ -716,7 +744,7 @@ mod tests {
         panel.detail.can_jump = false;
         panel.reflow();
         panel.scroll = 0;
-        let (x, y, _, _) = panel.detail_geometry();
+        let ScreenRect { x, y, .. } = panel.layout().detail;
         assert_eq!(panel.detail_link_at(x, y), None);
     }
 
@@ -767,7 +795,7 @@ mod tests {
         };
         for width in [120, 64, 34] {
             panel.resize(width, 40);
-            let (x, y, _, height) = panel.detail_geometry();
+            let ScreenRect { x, y, height, .. } = panel.layout().detail;
             let (row, column) = panel
                 .rendered
                 .iter()

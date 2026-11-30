@@ -888,22 +888,16 @@ impl Picker {
     }
 
     pub fn replace_items(&mut self, items: Vec<String>) {
-        let previous = self.selected_item();
-        self.item_preview_root = None;
-        self.dynamic_items = None;
-        self.tree_prefixes.get_mut().take();
-        self.filtered_query = None;
-        self.filtered_history.clear();
-        self.visible_dynamic_items.clear();
-        self.items = items;
-        let search = self.search.clone();
-        self.filter(&search);
-        self.reset_preview_scroll_if_selection_changed(previous);
+        self.replace_static_items(items, None);
     }
 
     pub fn replace_items_with_preview_root(&mut self, items: Vec<String>, root: PathBuf) {
+        self.replace_static_items(items, Some(root));
+    }
+
+    fn replace_static_items(&mut self, items: Vec<String>, root: Option<PathBuf>) {
         let previous = self.selected_item();
-        self.item_preview_root = Some(root);
+        self.item_preview_root = root;
         self.dynamic_items = None;
         self.tree_prefixes.get_mut().take();
         self.filtered_query = None;

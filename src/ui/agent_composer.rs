@@ -9,7 +9,7 @@ use crate::{
     editing::Mode,
     plugin_contract::dialogs::{ComposerCallback, ComposerHandle},
     text_layout::{LayoutOptions, TextLayout},
-    theme::{Style, Theme},
+    theme::Theme,
     ui::RenderBuffer,
     unicode_utils::truncate_display_width,
 };
@@ -443,6 +443,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::theme::Style;
     use crate::ui::SurfaceView;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {

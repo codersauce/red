@@ -11,7 +11,7 @@ use crate::{
     editing::Mode,
     keyboard::is_word_backspace,
     text_layout::{LayoutOptions, TextLayout},
-    theme::{Style, Theme},
+    theme::Theme,
     ui::RenderBuffer,
     unicode_utils::{grapheme_len, truncate_display_width},
 };
@@ -920,6 +920,7 @@ mod tests {
     use crossterm::event::{KeyEvent, KeyModifiers};
 
     use super::*;
+    use crate::theme::Style;
     use crate::{buffer::Buffer, config::Config, lsp::LspManager};
 
     fn editor() -> Editor {

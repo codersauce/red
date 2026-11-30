@@ -290,3 +290,9 @@ The formatter trimmed and reindented lines inside a multiline string, changing i
 ### Registered root fallback
 
 Review of native call precedence identified a corner case where a registered module and a local type share a name. The resolver now checks exact registered callables before the scoped fallback and keeps the original scoped candidate when the registered module lacks that member. The focused package suite passed within the 193-case run.
+
+### History panel layout
+
+History drawing, hit tests, reflow and scroll limits calculated their own list and detail geometry. One layout now supplies both rectangles, the visible items and the narrow/wide policy. Clicking an unpainted row cannot select a hidden item. Static picker replacement uses one reset path with an optional preview root. Widget imports used only in test modules are now scoped there.
+
+Review checked title, body, keyboard, scroll bounds and both mouse regions. The combined UI, registry and filesystem run passed 414 cases with two manual tests ignored.
