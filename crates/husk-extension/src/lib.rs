@@ -216,7 +216,7 @@ impl ExtensionBundle {
             return Err(BundleError::ArtifactNotFile(component_path));
         }
         let component = read_bounded(&component_path, limits.max_component_bytes)?;
-        let digest = ComponentDigest(Sha256::digest(&component).into());
+        let digest = ComponentDigest::of(&component);
 
         Ok(Self {
             root,
@@ -411,6 +411,11 @@ fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, BundleError> {
 pub struct ComponentDigest([u8; 32]);
 
 impl ComponentDigest {
+    /// Digest the exact bytes of a component or associated report.
+    pub fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+
     #[must_use]
     pub fn as_bytes(self) -> [u8; 32] {
         self.0

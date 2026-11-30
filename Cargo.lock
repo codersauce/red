@@ -1591,12 +1591,12 @@ dependencies = [
  "husk",
  "husk-extension",
  "husk-lsp",
+ "husk-package",
  "nix 0.28.0",
  "reqwest",
  "semver",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "toml_edit",
  "wit-component 0.251.0",
@@ -1668,6 +1668,7 @@ dependencies = [
  "serde",
  "tempfile",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

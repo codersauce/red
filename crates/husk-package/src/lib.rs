@@ -15,6 +15,8 @@ use std::{
 };
 
 use husk_ast::File as AstFile;
+pub mod publication;
+
 use husk_extension::{BundleLimits, ExtensionBundle};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -195,6 +197,7 @@ pub struct ResolvedPackage {
     pub modules: Vec<SourceModule>,
     pub extensions: Vec<ResolvedExtension>,
     pub lock: PackageLock,
+    disk_backed: bool,
     limits: PackageLimits,
 }
 
@@ -233,13 +236,7 @@ impl ResolvedPackage {
             .parent()
             .expect("a manifest path has a parent")
             .to_path_buf();
-        let manifest_bytes = read_bounded(&manifest_path, limits.max_manifest_bytes)?;
-        let manifest_source = std::str::from_utf8(&manifest_bytes).map_err(|error| {
-            PackageError::InvalidManifest {
-                message: format!("manifest is not UTF-8: {error}"),
-            }
-        })?;
-        let manifest = PackageManifest::parse(manifest_source)?;
+        let manifest = read_manifest(&manifest_path, limits.max_manifest_bytes)?;
 
         let entry_unresolved = root.join(&manifest.package.entry);
         observe(&entry_unresolved);
@@ -352,6 +349,7 @@ impl ResolvedPackage {
             modules,
             extensions,
             lock,
+            disk_backed: true,
             limits,
         })
     }
@@ -424,6 +422,7 @@ impl ResolvedPackage {
             modules,
             extensions: Vec::new(),
             lock,
+            disk_backed: false,
             limits,
         })
     }
@@ -443,11 +442,46 @@ impl ResolvedPackage {
 
     pub fn write_lock(&self) -> Result<(), PackageError> {
         let path = self.root.join(LOCK_FILE);
-        if path.exists() {
-            reject_symlink(&path)?;
-        }
         let source = self.lock.to_toml()?;
-        fs::write(&path, source).map_err(|source| PackageError::Io { path, source })
+        // Concurrent read-only commands normally find the exact lock ready.
+        let current = || -> Result<bool, PackageError> {
+            if path.try_exists().map_err(|source| PackageError::Io {
+                path: path.clone(),
+                source,
+            })? {
+                reject_symlink(&path)?;
+                return match read_bounded(&path, source.len() as u64) {
+                    Ok(bytes) => Ok(bytes == source.as_bytes()),
+                    Err(PackageError::TooLarge { .. }) => Ok(false),
+                    Err(error) => Err(error),
+                };
+            }
+            Ok(false)
+        };
+        if current()? {
+            return Ok(());
+        }
+        let io_error = |error: anyhow::Error| PackageError::Io {
+            path: path.clone(),
+            source: error
+                .downcast::<io::Error>()
+                .unwrap_or_else(|e| io::Error::other(format!("{e:#}"))),
+        };
+        let _claim = publication::Claim::acquire(&self.root).map_err(io_error)?;
+        if self.disk_backed {
+            let refreshed = Self::open(&self.manifest_path, self.limits)?;
+            if refreshed.manifest != self.manifest
+                || refreshed.lock != PackageLock::from_resolved(&self.manifest, &self.extensions)
+            {
+                return Err(PackageError::InvalidLock {
+                    message: "package inputs changed after resolution".into(),
+                });
+            }
+        }
+        if current()? {
+            return Ok(());
+        }
+        publication::publish_file(&path, source.as_bytes(), path.exists()).map_err(io_error)
     }
 }
 
@@ -672,6 +706,15 @@ pub fn installed_extension_path(digest: &str) -> PathBuf {
 
 pub fn vendored_extension_path(digest: &str) -> PathBuf {
     PathBuf::from(VENDOR_DIRECTORY).join(format!("{digest}.huskext"))
+}
+
+fn read_manifest(manifest_path: &Path, limit: u64) -> Result<PackageManifest, PackageError> {
+    let manifest_bytes = read_bounded(manifest_path, limit)?;
+    let manifest_source =
+        std::str::from_utf8(&manifest_bytes).map_err(|error| PackageError::InvalidManifest {
+            message: format!("manifest is not UTF-8: {error}"),
+        })?;
+    PackageManifest::parse(manifest_source)
 }
 
 fn read_package_lock(path: &Path, maximum: u64) -> Result<PackageLock, PackageError> {

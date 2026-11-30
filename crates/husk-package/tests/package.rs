@@ -402,3 +402,24 @@ fn existing_locks_without_specialization_or_report_provenance_remain_readable() 
             .is_empty()
     );
 }
+
+#[test]
+fn stale_resolution_cannot_replace_a_new_packages_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("Husk.toml");
+    let body = r#"schema_version = 1
+[package]
+name = "example"
+version = "0.1.0"
+entry = "src/main.hk"
+"#;
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/main.hk"), "fn main() {}").unwrap();
+    std::fs::write(&manifest, body).unwrap();
+    let stale = ResolvedPackage::open(&manifest, PackageLimits::default()).unwrap();
+    std::fs::write(&manifest, body.replace("0.1.0", "0.2.0")).unwrap();
+    let current = ResolvedPackage::open(&manifest, PackageLimits::default()).unwrap();
+    current.write_lock().unwrap();
+    assert!(stale.write_lock().is_err());
+    current.enforce_lock().unwrap();
+}
