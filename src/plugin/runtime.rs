@@ -156,6 +156,9 @@ static RED_HOST_PAYLOAD_SCHEMA: OnceLock<PluginPayloadSchema> = OnceLock::new();
 struct RedHost {
     generation: Option<std::sync::Weak<()>>,
     fixture: Option<lua::Services>,
+    request_ids: Sequence,
+    picker_ids: Sequence,
+    composer_ids: Sequence,
     dispatcher: Arc<Dispatcher<PluginRequest, PluginResponse>>,
     process_manager: ProcessManager,
     pending_timeouts: Vec<PendingTimeout>,
@@ -577,7 +580,7 @@ fn payload_variant_name(name: &str) -> String {
     result
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct RedPluginPolicy {
     lua_owners: lua::Owners,
     commands: HashMap<String, RedCommand>,
@@ -592,31 +595,16 @@ struct RedPluginPolicy {
     payload_schemas: HashMap<String, Arc<PluginPayloadSchema>>,
     lifecycle_callbacks: HashMap<String, HashMap<String, Callback>>,
     config_bindings: HashMap<String, HashSet<Option<String>>>,
-    next_request_id: i64,
-    next_picker_handle: i32,
-    next_composer_handle: i32,
 }
+/// Correlation IDs span active and staged generations. Rollback can skip
+/// unused values, while teardown and activation always get distinct IDs.
+#[derive(Default)]
+struct Sequence(i64);
 
-impl Default for RedPluginPolicy {
-    fn default() -> Self {
-        Self {
-            lua_owners: lua::Owners::default(),
-            commands: HashMap::new(),
-            event_listeners: HashMap::new(),
-            pending_requests: HashMap::new(),
-            picker_handlers: HashMap::new(),
-            composer_handlers: HashMap::new(),
-            plugin_states: HashMap::new(),
-            typed_states: HashMap::new(),
-            state_initializers: HashMap::new(),
-            state_record_types: HashMap::new(),
-            payload_schemas: HashMap::new(),
-            lifecycle_callbacks: HashMap::new(),
-            config_bindings: HashMap::new(),
-            next_request_id: 1,
-            next_picker_handle: 1,
-            next_composer_handle: 1,
-        }
+impl Sequence {
+    fn advance(&mut self, max: i64) -> i64 {
+        self.0 = if self.0 == max { 1 } else { self.0 + 1 };
+        self.0
     }
 }
 
@@ -710,48 +698,6 @@ impl RedPluginPolicy {
         self.lifecycle_callbacks.remove(plugin);
         self.config_bindings.remove(plugin);
     }
-
-    fn allocate_request_id(&mut self) -> RequestId {
-        loop {
-            let request_id = RequestId::from_raw(self.next_request_id);
-            self.next_request_id = if self.next_request_id == i64::MAX {
-                1
-            } else {
-                self.next_request_id + 1
-            };
-            if !self.pending_requests.contains_key(&request_id) {
-                return request_id;
-            }
-        }
-    }
-
-    fn allocate_picker_handle(&mut self) -> PickerHandle {
-        loop {
-            let handle = PickerHandle::from_raw(self.next_picker_handle);
-            self.next_picker_handle = if self.next_picker_handle == i32::MAX {
-                1
-            } else {
-                self.next_picker_handle + 1
-            };
-            if !self.picker_handlers.contains_key(&handle) {
-                return handle;
-            }
-        }
-    }
-
-    fn allocate_composer_handle(&mut self) -> ComposerHandle {
-        loop {
-            let handle = ComposerHandle::from_raw(self.next_composer_handle);
-            self.next_composer_handle = if self.next_composer_handle == i32::MAX {
-                1
-            } else {
-                self.next_composer_handle + 1
-            };
-            if !self.composer_handlers.contains_key(&handle) {
-                return handle;
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -787,6 +733,9 @@ impl RedHost {
             pending_timeouts: Vec::new(),
             next_timeout_at: None,
             snapshots: HashMap::new(),
+            request_ids: Sequence::default(),
+            picker_ids: Sequence::default(),
+            composer_ids: Sequence::default(),
             policy: RedPluginPolicy::default(),
             staged_policy: None,
             teardown_policy: None,
@@ -875,6 +824,49 @@ impl RedHost {
         self.staged_effects = None;
         self.staged_replacement_start = None;
         self.staged_teardown_start = None;
+    }
+
+    fn policies(&self) -> impl Iterator<Item = &RedPluginPolicy> {
+        std::iter::once(&self.policy)
+            .chain(self.staged_policy.iter())
+            .chain(self.teardown_policy.iter())
+    }
+
+    fn allocate_request_id(&mut self) -> RequestId {
+        loop {
+            let id = RequestId::from_raw(self.request_ids.advance(i64::MAX));
+            if self
+                .policies()
+                .all(|p| !p.pending_requests.contains_key(&id))
+            {
+                return id;
+            }
+        }
+    }
+
+    fn allocate_picker_handle(&mut self) -> PickerHandle {
+        loop {
+            let id = PickerHandle::from_raw(self.picker_ids.advance(i64::from(i32::MAX)) as i32);
+            if self
+                .policies()
+                .all(|p| !p.picker_handlers.contains_key(&id))
+            {
+                return id;
+            }
+        }
+    }
+
+    fn allocate_composer_handle(&mut self) -> ComposerHandle {
+        loop {
+            let id =
+                ComposerHandle::from_raw(self.composer_ids.advance(i64::from(i32::MAX)) as i32);
+            if self
+                .policies()
+                .all(|p| !p.composer_handlers.contains_key(&id))
+            {
+                return id;
+            }
+        }
     }
 
     fn policy(&self) -> &RedPluginPolicy {
@@ -1123,8 +1115,8 @@ impl RedHost {
                 self.send_request(PluginRequest::Action(Action::ListPlugins));
             }
             "OpenThemeBrowser" => {
+                let handle = self.allocate_picker_handle();
                 let policy = self.policy_mut();
-                let handle = policy.allocate_picker_handle();
                 policy.picker_handlers.insert(
                     handle,
                     PickerRegistration {
@@ -1395,7 +1387,7 @@ impl RedHost {
                         .ok_or_else(|| anyhow::anyhow!("OpenPicker requires PickerHandlers"))
                         .and_then(|value| red_picker_handlers(plugin, value, "OpenPicker"))?,
                 };
-                let handle = self.policy_mut().allocate_picker_handle();
+                let handle = self.allocate_picker_handle();
                 self.policy_mut().picker_handlers.insert(
                     handle,
                     PickerRegistration {
@@ -1428,7 +1420,7 @@ impl RedHost {
                     .map(serde_json::from_value::<crate::ui::ConfirmationOptions>)
                     .transpose()?
                     .unwrap_or_default();
-                let handle = self.policy_mut().allocate_picker_handle();
+                let handle = self.allocate_picker_handle();
                 self.policy_mut().picker_handlers.insert(
                     handle,
                     PickerRegistration {
@@ -1501,7 +1493,7 @@ impl RedHost {
                         .ok_or_else(|| anyhow::anyhow!("OpenComposer requires ComposerHandlers"))
                         .and_then(|value| red_composer_handlers(plugin, value, "OpenComposer"))?,
                 };
-                let handle = self.policy_mut().allocate_composer_handle();
+                let handle = self.allocate_composer_handle();
                 self.policy_mut().composer_handlers.insert(
                     handle,
                     ComposerRegistration {
@@ -1528,7 +1520,7 @@ impl RedHost {
                         .ok_or_else(|| anyhow::anyhow!("OpenInput requires ComposerHandlers"))
                         .and_then(|value| red_composer_handlers(plugin, value, "OpenInput"))?,
                 };
-                let handle = self.policy_mut().allocate_composer_handle();
+                let handle = self.allocate_composer_handle();
                 self.policy_mut().composer_handlers.insert(
                     handle,
                     ComposerRegistration {
@@ -2190,7 +2182,7 @@ impl RedHost {
         args: &[Value],
         callback: Handler,
     ) -> anyhow::Result<RequestId> {
-        let request_id = self.policy_mut().allocate_request_id();
+        let request_id = self.allocate_request_id();
         self.policy_mut().pending_requests.insert(
             request_id,
             PendingRequest {
@@ -3237,7 +3229,7 @@ impl Host for RedHost {
                     {
                         anyhow::bail!("duplicate `#[red::config]` binding for `{plugin}`");
                     }
-                    let request_id = self.policy_mut().allocate_request_id();
+                    let request_id = self.allocate_request_id();
                     self.policy_mut().pending_requests.insert(
                         request_id,
                         PendingRequest {
@@ -3351,27 +3343,28 @@ fn red_required_callback<'a>(
     }
 }
 
-fn red_picker_handlers(
-    plugin: &str,
-    value: &Value,
-    function: &str,
-) -> anyhow::Result<PickerHandlers> {
+fn red_handler_fields<'a>(
+    plugin: &'a str,
+    value: &'a Value,
+    function: &'a str,
+    nominal: &str,
+) -> anyhow::Result<impl Fn(&str) -> anyhow::Result<Option<Handler>> + 'a> {
     let fields = match value {
         Value::Struct { type_name, fields } => {
             anyhow::ensure!(
-                type_name == "PickerHandlers",
-                "`{function}` handlers must be PickerHandlers, found {type_name}"
+                type_name == nominal,
+                "`{function}` handlers must be {nominal}, found {type_name}"
             );
             fields
         }
         // Red still compiles plugins under the legacy semantic profile, which erases
         // nominal struct identity at runtime. Static checking has already established
-        // the PickerHandlers type before this adapter receives the native object.
+        // the nominal type before this adapter receives the native object.
         Value::Object(fields) => fields,
-        _ => anyhow::bail!("`{function}` handlers must be a PickerHandlers value"),
+        _ => anyhow::bail!("`{function}` handlers must be a {nominal} value"),
     };
 
-    let callback = |name: &str| -> anyhow::Result<Option<Handler>> {
+    let callback = move |name: &str| -> anyhow::Result<Option<Handler>> {
         match fields.get(name) {
             None | Some(Value::Unit | Value::Null | Value::Missing(_)) => Ok(None),
             Some(Value::Callback(callback)) => {
@@ -3386,6 +3379,15 @@ fn red_picker_handlers(
         }
     };
 
+    Ok(callback)
+}
+
+fn red_picker_handlers(
+    plugin: &str,
+    value: &Value,
+    function: &str,
+) -> anyhow::Result<PickerHandlers> {
+    let callback = red_handler_fields(plugin, value, function, "PickerHandlers")?;
     let handlers = PickerHandlers {
         selected: callback("selected")?,
         cancelled: callback("cancelled")?,
@@ -3405,33 +3407,7 @@ fn red_composer_handlers(
     value: &Value,
     function: &str,
 ) -> anyhow::Result<ComposerHandlers> {
-    let fields = match value {
-        Value::Struct { type_name, fields } => {
-            anyhow::ensure!(
-                type_name == "ComposerHandlers",
-                "`{function}` handlers must be ComposerHandlers, found {type_name}"
-            );
-            fields
-        }
-        Value::Object(fields) => fields,
-        _ => anyhow::bail!("`{function}` handlers must be a ComposerHandlers value"),
-    };
-
-    let callback = |name: &str| -> anyhow::Result<Option<Handler>> {
-        match fields.get(name) {
-            None | Some(Value::Unit | Value::Null | Value::Missing(_)) => Ok(None),
-            Some(Value::Callback(callback)) => {
-                anyhow::ensure!(
-                    callback.plugin() == plugin,
-                    "`{function}` handler `{name}` belongs to plugin `{}`, not `{plugin}`",
-                    callback.plugin()
-                );
-                Ok(Some(callback.clone().into()))
-            }
-            Some(_) => anyhow::bail!("`{function}` handler `{name}` must be a function callback"),
-        }
-    };
-
+    let callback = red_handler_fields(plugin, value, function, "ComposerHandlers")?;
     let handlers = ComposerHandlers {
         submitted: callback("submitted")?,
         cancelled: callback("cancelled")?,
@@ -3943,16 +3919,11 @@ impl Runtime {
 
     pub async fn notify(&mut self, event: &str, args: serde_json::Value) -> anyhow::Result<()> {
         let _span = crate::perf::PerfSpan::with_detail("plugin:notify", event);
-        let mut inner = self.inner.lock().unwrap();
-        let RuntimeInner { plugins, host, .. } = &mut *inner;
-        let Some(callbacks) = lua::event_handlers(host, event, &args) else {
-            return Ok(());
-        };
-        for callback in callbacks.iter() {
-            let argument = decoded_callback_payload(host, callback, 0, &args)?;
-            call_plugin_callback(plugins, host, callback, vec![argument])?;
+        let mut errors = self.deliver_event(None, event, args, true);
+        match errors.pop() {
+            Some((_, e)) => Err(e),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     pub fn notify_isolated(
@@ -3960,22 +3931,7 @@ impl Runtime {
         event: &str,
         args: serde_json::Value,
     ) -> Vec<(String, anyhow::Error)> {
-        let mut inner = self.inner.lock().unwrap();
-        let RuntimeInner { plugins, host, .. } = &mut *inner;
-        let Some(callbacks) = lua::event_handlers(host, event, &args) else {
-            return Vec::new();
-        };
-        callbacks
-            .iter()
-            .filter_map(|callback| {
-                decoded_callback_payload(host, callback, 0, &args)
-                    .and_then(|argument| {
-                        call_plugin_callback(plugins, host, callback, vec![argument])
-                    })
-                    .err()
-                    .map(|error| (callback.plugin().to_string(), error))
-            })
-            .collect()
+        self.deliver_event(None, event, args, false)
     }
 
     pub fn notify_plugin_isolated(
@@ -3984,23 +3940,36 @@ impl Runtime {
         event: &str,
         args: serde_json::Value,
     ) -> Vec<(String, anyhow::Error)> {
+        self.deliver_event(Some(plugin), event, args, false)
+    }
+
+    fn deliver_event(
+        &mut self,
+        plugin: Option<&str>,
+        event: &str,
+        args: serde_json::Value,
+        stop_on_error: bool,
+    ) -> Vec<(String, anyhow::Error)> {
         let mut inner = self.inner.lock().unwrap();
         let RuntimeInner { plugins, host, .. } = &mut *inner;
         let Some(callbacks) = lua::event_handlers(host, event, &args) else {
             return Vec::new();
         };
-        callbacks
+        let mut errors = Vec::new();
+        for callback in callbacks
             .iter()
-            .filter(|callback| callback.plugin() == plugin)
-            .filter_map(|callback| {
-                decoded_callback_payload(host, callback, 0, &args)
-                    .and_then(|argument| {
-                        call_plugin_callback(plugins, host, callback, vec![argument])
-                    })
-                    .err()
-                    .map(|error| (plugin.to_string(), error))
-            })
-            .collect()
+            .filter(|c| plugin.is_none_or(|p| c.plugin() == p))
+        {
+            let result = decoded_callback_payload(host, callback, 0, &args)
+                .and_then(|arg| call_plugin_callback(plugins, host, callback, vec![arg]));
+            if let Err(error) = result {
+                errors.push((callback.plugin().to_string(), error));
+                if stop_on_error {
+                    break;
+                }
+            }
+        }
+        errors
     }
 
     #[must_use]
@@ -12636,6 +12605,50 @@ mod tests {
             ACTION_DISPATCHER.recv_request(),
             PluginRequest::Action(Action::Print(message)) if message == "preserved"
         ));
+    }
+
+    #[tokio::test]
+    async fn teardown_and_replacement_have_distinct_callback_ids() {
+        drain_requests();
+        let mut runtime = Runtime::new();
+        runtime
+            .load_plugin(
+                "reload",
+                r#"
+            pub fn activate(){}
+            fn deactivate(){red::request("GetConfig",old,"cwd");}
+            fn old(value:Json){}
+        "#,
+            )
+            .await
+            .unwrap();
+        runtime
+            .load_plugin(
+                "reload",
+                r#"
+            pub fn activate(){red::request("GetConfig",new_callback,"cwd");}
+            fn new_callback(value:Json){red::execute("Print","new generation");}
+        "#,
+            )
+            .await
+            .unwrap();
+        let next = || match ACTION_DISPATCHER.try_recv_request().unwrap() {
+            PluginRequest::GetConfig { request_id, .. } => request_id,
+            _ => panic!("expected configuration request"),
+        };
+        let (old, new) = (next(), next());
+        assert_ne!(old, new);
+        assert!(!runtime
+            .resolve_request(old, serde_json::Value::Null)
+            .await
+            .unwrap());
+        assert!(runtime
+            .resolve_request(new, serde_json::Value::Null)
+            .await
+            .unwrap());
+        assert!(
+            matches!(ACTION_DISPATCHER.try_recv_request(),Some(PluginRequest::Action(Action::Print(s))) if s=="new generation")
+        );
     }
 
     #[tokio::test]

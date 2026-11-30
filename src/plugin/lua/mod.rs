@@ -518,7 +518,7 @@ impl Plugin {
                 "watch_id" => {
                     // Legacy plugins choose small positive IDs. Allocate new
                     // watcher IDs from a disjoint range.
-                    let handle = host.policy_mut().allocate_picker_handle();
+                    let handle = host.allocate_picker_handle();
                     HostValue::Int(-(handle.get() as i64))
                 }
                 "latest" => {
