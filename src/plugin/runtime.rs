@@ -18689,6 +18689,36 @@ mod tests {
             _ => panic!("expected native workspace search request"),
         };
 
+        // A refresh starts a new search with the same text and mode.
+        let superseded = request_id;
+        runtime
+            .notify(
+                "panel:event:neotree",
+                serde_json::json!({"action":"refresh","row":null}),
+            )
+            .await
+            .unwrap();
+        let requests =
+            std::iter::from_fn(|| ACTION_DISPATCHER.try_recv_request()).collect::<Vec<_>>();
+        let request_id = requests
+            .iter()
+            .find_map(|req| match req {
+                PluginRequest::SearchWorkspacePaths { request_id, .. } => Some(*request_id),
+                _ => None,
+            })
+            .expect("refresh should restart search");
+        runtime
+            .resolve_request(
+                superseded,
+                serde_json::json!({
+                    "query":"ui pick","directories_only":false,"children":[],"expanded":[],
+                    "matches":[],"total":0,"truncated":false,"error":null
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(ACTION_DISPATCHER.try_recv_request().is_none());
+
         runtime
             .resolve_request(request_id, serde_json::json!({
                 "query": "ui pick",
@@ -18728,7 +18758,7 @@ mod tests {
         ));
 
         let root = tempfile::tempdir().unwrap();
-        let stale = crate::workspace_paths::search_workspace_paths(root.path(), "ui pick", true);
+        let stale = crate::workspace_paths::TreePathCache::default().for_root(root.path()).search("ui pick", true);
         runtime
             .resolve_request(directory_request, json!(stale))
             .await
@@ -18783,7 +18813,9 @@ mod tests {
         else {
             panic!("expected workspace search");
         };
-        let result = crate::workspace_paths::search_workspace_paths(root.path(), "needle", false);
+        let result = crate::workspace_paths::TreePathCache::default()
+            .for_root(root.path())
+            .search("needle", false);
         runtime
             .resolve_request(request_id, serde_json::to_value(result).unwrap())
             .await

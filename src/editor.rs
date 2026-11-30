@@ -1813,6 +1813,7 @@ pub struct Editor {
     /// Native open-buffer watches plus a bounded fallback for dropped or unavailable events.
     open_file_watcher: Box<file_watch::OpenFileWatcher>,
 
+    tree_paths: crate::workspace_paths::TreePathCache,
     pub(crate) file_picker_cache: Arc<crate::ui::FilePickerCache>,
 
     /// Domain sub-controller managing session recovery and snapshots
@@ -3899,6 +3900,7 @@ impl Editor {
             buffer_manager,
             scratch_buffers: HashMap::new(),
             open_file_watcher: Box::default(),
+            tree_paths: Default::default(),
             file_picker_cache: Arc::default(),
             session_manager,
             workspace_session: None,
@@ -8604,11 +8606,17 @@ impl Editor {
         Ok((self.buffer_manager.len() - 1, true, name))
     }
 
+    fn invalidate_workspace_paths(&mut self, path: &Path) {
+        self.tree_paths.invalidate();
+        self.file_picker_cache.invalidate(path);
+    }
+
     /// A failed LSP notification must not turn a successful disk write into a failed save.
     async fn notify_lsp_saved(&mut self) {
         let Some(file) = self.current_buffer().file.clone() else {
             return;
         };
+        self.tree_paths.file_saved(Path::new(&file));
         self.file_picker_cache.file_saved(Path::new(&file));
         let contents = self.current_buffer().contents();
         if let Err(error) = self.lsp.did_save(&file, &contents).await {
@@ -8963,6 +8971,9 @@ impl Editor {
                 ensure_agent_writable_path(&root, &path)?;
                 let created =
                     crate::lsp::workspace_edit::secure_create_workspace_directory(&root, &path)?;
+                if !created.is_empty() {
+                    self.invalidate_workspace_paths(&path);
+                }
                 Ok(json!({
                     "ok": true,
                     "path": path.strip_prefix(&root)?,
@@ -12118,8 +12129,7 @@ impl Editor {
                     needs_render |= self.panel_manager.close_panel_search(&id);
                 }
                 PluginRequest::InvalidateWorkspacePaths { path } => {
-                    crate::workspace_paths::invalidate_workspace_path_index(Path::new(&path));
-                    self.file_picker_cache.invalidate(Path::new(&path));
+                    self.invalidate_workspace_paths(Path::new(&path));
                 }
                 PluginRequest::CreateTextPanel { id, config } => {
                     self.clear_replaced_panel_zoom(&id);
@@ -12338,24 +12348,9 @@ impl Editor {
                     request_id,
                 } => {
                     let callback_runtime = runtime.clone();
+                    let paths = self.tree_paths.for_root(Path::new(&path));
                     std::thread::spawn(move || {
-                        let result = crate::workspace_paths::search_workspace_paths(
-                            Path::new(&path),
-                            &query,
-                            directories_only,
-                        );
-                        let payload = serde_json::to_value(result).unwrap_or_else(|error| {
-                            json!({
-                                "query": query,
-                                "directories_only": directories_only,
-                                "children": [],
-                                "expanded": ["."],
-                                "matches": [],
-                                "total": 0,
-                                "truncated": false,
-                                "error": error.to_string(),
-                            })
-                        });
+                        let payload = json!(paths.search(&query, directories_only));
                         callback_runtime.send_request(PluginRequest::WorkspacePathsSearched {
                             request_id,
                             payload,
@@ -12436,6 +12431,10 @@ impl Editor {
                     request_id,
                 } => {
                     let outcome = plugin::filesystem::apply_file_operation(&operation);
+                    // A compound operation may change paths before returning an error.
+                    if operation.get("kind").and_then(Value::as_str) != Some("stat") {
+                        self.invalidate_workspace_paths(Path::new("."));
+                    }
                     self.reconcile_plugin_file_operation(&outcome).await?;
                     self.plugin_registry
                         .resolve_request(runtime, request_id, outcome.payload)
@@ -12574,6 +12573,8 @@ impl Editor {
                     );
                 }
                 PluginRequest::UnwatchDirectory { watch_id } => {
+                    // A scan can become stale while its directory is unwatched.
+                    self.tree_paths.invalidate();
                     self.directory_watchers.remove(&watch_id);
                 }
             }
@@ -29898,9 +29899,7 @@ impl Editor {
         }
 
         if !prepared.resource_operations.is_empty() {
-            if let Ok(root) = std::env::current_dir() {
-                self.file_picker_cache.invalidate(&root);
-            }
+            self.invalidate_workspace_paths(Path::new("."));
         }
 
         let original_index = self.buffer_manager.active_index();

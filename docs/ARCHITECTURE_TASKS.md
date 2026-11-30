@@ -6,8 +6,6 @@ Use the [system map](../almanac/architecture/system-map.md) to locate owners. Co
 
 | Area | Evidence | Approach to verify |
 | --- | --- | --- |
-| Configuration | Startup and live theme selection repeat asset resolution. Plugin theme changes use a separate text writer. | Reuse the appearance TOML writer and verify exact saved content, comments, reload and failure behavior. |
-| Workspace cache | A global path index can republish an invalidated scan. | Bind each scan to an editor-owned generation and verify invalidation while a worker still owns its slot. |
 | Protocols | LSP enumeration values, content-length frames and bounded lines have multiple implementations. | Exercise wire values, channel readers and malformed frames. Preserve protocol-specific error mapping. |
 | Husk compiler | Formatting, trivia and declaration analysis repeat. Host value rendering duplicates interpreter logic. | Share language rules and preserve distinct host JSON, parser diagnostics and formatting results. |
 | Editor services | Save and save-as repeat formatting logic. Pane transitions clone event payloads. | Trace scheduling, rollback and identifier ownership before merging paths. |
