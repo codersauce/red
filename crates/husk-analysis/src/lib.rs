@@ -355,7 +355,7 @@ impl Workspace {
 
     #[must_use]
     pub fn document(&self, path: impl AsRef<Path>) -> Option<&Document> {
-        self.documents.get(&normalize_path(path.as_ref()))
+        self.documents.get(&normalize_path(path.as_ref()).ok()?)
     }
 
     pub fn documents(&self) -> impl Iterator<Item = &Document> {
@@ -369,7 +369,7 @@ impl Workspace {
         version: i32,
         text: impl Into<Arc<str>>,
     ) -> anyhow::Result<&Document> {
-        let path = normalize_path(path.as_ref());
+        let path = normalize_path(path.as_ref())?;
         if self.insert_text(&path, version, text.into(), true)? {
             if self
                 .package
@@ -390,6 +390,16 @@ impl Workspace {
         Ok(&self.documents[&path])
     }
 
+    fn ensure_workspace_path(&self, path: &Path) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            path.starts_with(&self.root),
+            "Husk document `{}` is outside workspace `{}`",
+            path.display(),
+            self.root.display()
+        );
+        Ok(())
+    }
+
     fn insert_text(
         &mut self,
         path: &Path,
@@ -397,12 +407,7 @@ impl Workspace {
         text: Arc<str>,
         overlay: bool,
     ) -> anyhow::Result<bool> {
-        anyhow::ensure!(
-            path.starts_with(&self.root),
-            "Husk document `{}` is outside workspace `{}`",
-            path.display(),
-            self.root.display()
-        );
+        self.ensure_workspace_path(path)?;
         anyhow::ensure!(
             text.len() <= MAX_DOCUMENT_BYTES,
             "Husk document `{}` is {} bytes; maximum is {}",
@@ -432,8 +437,9 @@ impl Workspace {
 
     /// Drop an in-memory revision and reload the on-disk source when present.
     pub fn close(&mut self, path: impl AsRef<Path>) -> anyhow::Result<()> {
-        let path = normalize_path(path.as_ref());
+        let path = normalize_path(path.as_ref())?;
         if path.is_file() {
+            self.ensure_workspace_path(&path)?;
             let text = husk_package::read_document_text(&path, MAX_DOCUMENT_BYTES as u64)
                 .with_context(|| format!("read Husk document `{}`", path.display()))?;
             self.update(&path, 0, Arc::<str>::from(text))?;
@@ -477,7 +483,7 @@ impl Workspace {
         let mut next = self.read_disk(true)?;
         next.install_modules(modules)?;
         for (path, text) in stubs {
-            next.insert_generated(&normalize_path(&path), text.into())?;
+            next.insert_generated(&normalize_path(&path)?, text.into())?;
         }
         self.finish_refresh(next);
         Ok(())
@@ -954,8 +960,32 @@ fn collect_husk_files(directory: &Path, output: &mut Vec<PathBuf>) -> anyhow::Re
     Ok(())
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+/// Anchor a new document to its nearest existing ancestor so its key uses
+/// the same symlink resolution and Windows prefix as the workspace root.
+fn normalize_path(path: &Path) -> std::io::Result<PathBuf> {
+    let mut prefix = path;
+    let mut missing = Vec::new();
+    loop {
+        match prefix.canonicalize() {
+            Ok(mut resolved) => {
+                resolved.extend(missing.into_iter().rev());
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // file_name accepts a normal suffix and stops at an unresolved parent.
+                let (Some(name), Some(parent)) = (prefix.file_name(), prefix.parent()) else {
+                    return Err(error);
+                };
+                missing.push(name);
+                prefix = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn infer_module_path(root: &Path, path: &Path) -> Vec<String> {
@@ -1040,6 +1070,30 @@ mod tests {
             fs::read_to_string(&path).expect("read disk source"),
             "fn before() {}\n"
         );
+    }
+
+    #[test]
+    fn nested_unsaved_files_share_the_canonical_workspace_key() {
+        let root = tempfile::tempdir().unwrap();
+        let mut workspace = Workspace::open(root.path(), SemanticProfile::Native).unwrap();
+        let relative = Path::new("pending").join("sources").join("flags.hk");
+        let canonical = workspace.root().join(&relative);
+        let via_parent = root.path().join("existing").join("..").join(&relative);
+        fs::create_dir(root.path().join("existing")).unwrap();
+        workspace.update(&via_parent, 7, "fn added() {}").unwrap();
+        assert_eq!(workspace.document(&canonical).unwrap().version(), 7);
+        workspace.update(&canonical, 8, "fn changed() {}").unwrap();
+        assert_eq!(workspace.document(&via_parent).unwrap().version(), 8);
+        workspace.close(&via_parent).unwrap();
+        assert!(workspace.document(&canonical).is_none());
+        assert!(!root.path().join("pending").exists());
+        let outside = workspace
+            .root()
+            .join("pending")
+            .join("..")
+            .join("..")
+            .join("outside.hk");
+        assert!(workspace.update(&outside, 1, "").is_err());
     }
 
     #[test]
