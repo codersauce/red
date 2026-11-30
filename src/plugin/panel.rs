@@ -34,8 +34,9 @@ use super::TreePanelModel;
 use crate::{
     buffer::BufferId,
     color::{blend_color, Color},
-    editor::{render_buffer::RenderBuffer, Point, StyleInfo},
+    editor::{render_buffer::RenderBuffer, Point},
     highlighter::Highlighter,
+    highlighter::StyleInfo,
     text_layout::{LayoutOptions, TextLayout},
     theme::{
         SelectionForegroundPriority, Style, SurfaceCardColors, SurfaceCardPalette, SurfacePalette,

@@ -11,8 +11,8 @@ use super::text_link::{
     linkify_source_locations, markdown_link_target, TextPanelLink, TextPanelLinkTarget,
 };
 use crate::{
-    editor::StyleInfo,
     highlighter::Highlighter,
+    highlighter::StyleInfo,
     theme::{DiffPalette, Style, Theme},
     unicode_utils::display_width,
 };

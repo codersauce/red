@@ -52,6 +52,7 @@ pub use confirmation::{
 };
 pub(crate) use copilot_signin::{CopilotSignInDialog, CopilotSignInModel, CopilotSignInPhase};
 use crossterm::event::{Event, KeyCode, MouseEvent, MouseEventKind};
+pub(crate) use diagnostic_info::diagnostic_color;
 pub use diagnostic_info::DiagnosticInfo;
 use dialog::Dialog;
 pub use file_picker::FilePicker;

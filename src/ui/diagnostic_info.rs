@@ -377,9 +377,12 @@ fn related_information_text(related: &crate::lsp::DiagnosticRelatedInformation) 
     )
 }
 
-fn diagnostic_style(theme: &Theme, severity: Option<&DiagnosticSeverity>) -> Style {
+pub(crate) fn diagnostic_color(
+    theme: &Theme,
+    severity: Option<&DiagnosticSeverity>,
+) -> Option<crate::color::Color> {
     let color = |keys: &[&str]| keys.iter().find_map(|key| theme.colors.get(*key).copied());
-    let fg = match severity {
+    match severity {
         Some(DiagnosticSeverity::Warning) => color(&[
             "editorWarning.foreground",
             "list.warningForeground",
@@ -402,8 +405,12 @@ fn diagnostic_style(theme: &Theme, severity: Option<&DiagnosticSeverity>) -> Sty
         ])
         .or_else(|| theme.error_style.as_ref().and_then(|style| style.fg)),
     }
-    .or(theme.ui_style.dialog.fg)
-    .or(theme.style.fg);
+}
+
+fn diagnostic_style(theme: &Theme, severity: Option<&DiagnosticSeverity>) -> Style {
+    let fg = diagnostic_color(theme, severity)
+        .or(theme.ui_style.dialog.fg)
+        .or(theme.style.fg);
     Style {
         fg,
         bg: theme.ui_style.dialog.bg,

@@ -24,11 +24,69 @@ pub use crate::utils::normalized_extension;
 
 use crate::{
     config::{LanguageConfig, LanguageGrammarConfig},
-    editor::StyleInfo,
     language::GrammarTrustStore,
     theme::{Style, Theme},
     utils::expand_user_path,
 };
+
+#[derive(Debug, Clone)]
+/// Concrete syntax style over a UTF-8 byte range.
+pub struct StyleInfo {
+    /// Inclusive byte offset.
+    pub start: usize,
+    /// Exclusive byte offset.
+    pub end: usize,
+    /// Resolved style for the range.
+    pub style: Style,
+}
+
+impl StyleInfo {
+    /// Returns whether `pos` lies in this half-open byte range.
+    pub fn contains(&self, pos: usize) -> bool {
+        pos >= self.start && pos < self.end
+    }
+}
+
+#[derive(Debug, Clone)]
+/// Ordered syntax-highlight candidate over a UTF-8 byte range.
+pub struct HighlightSpan {
+    /// Inclusive byte offset.
+    pub start: usize,
+    /// Exclusive byte offset.
+    pub end: usize,
+    /// Original capture order used as a stable tie-breaker.
+    pub order: usize,
+    /// Original capture length in bytes. Used to pick the most specific
+    /// (shortest) span; kept separate from start/end so spans clipped to a
+    /// viewport slice keep their true specificity.
+    pub priority: usize,
+    /// Concrete theme style selected for the capture.
+    pub style: Style,
+}
+
+pub(crate) fn style_info_to_highlight_spans(style_info: Vec<StyleInfo>) -> Vec<HighlightSpan> {
+    let mut spans = style_info
+        .into_iter()
+        .enumerate()
+        .filter(|(_, info)| info.start < info.end)
+        .map(|(order, style_info)| HighlightSpan {
+            start: style_info.start,
+            end: style_info.end,
+            order,
+            priority: style_info.end - style_info.start,
+            style: style_info.style,
+        })
+        .collect::<Vec<_>>();
+
+    spans.sort_by(|left, right| {
+        left.start
+            .cmp(&right.start)
+            .then_with(|| left.end.cmp(&right.end))
+            .then_with(|| left.order.cmp(&right.order))
+    });
+
+    spans
+}
 
 mod markdown_inline;
 mod markdown_lists;

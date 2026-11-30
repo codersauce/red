@@ -401,7 +401,7 @@ pub struct PluginWorkspace {
     detail_diff_highlights: DiffHighlightMode,
     detail_selection_anchor: Option<usize>,
     key_prefix: Option<String>,
-    detail_highlights: Vec<Vec<crate::editor::StyleInfo>>,
+    detail_highlights: Vec<Vec<crate::highlighter::StyleInfo>>,
     detail_word_changes: Vec<Vec<Range<usize>>>,
     detail_visible: Vec<usize>,
     show_metadata: bool,
@@ -1646,7 +1646,7 @@ fn highlight_document(
     document: Option<&WorkspaceDocument>,
     theme: &Theme,
     registry: &Arc<LanguageRegistry>,
-) -> Vec<Vec<crate::editor::StyleInfo>> {
+) -> Vec<Vec<crate::highlighter::StyleInfo>> {
     let Some(document) = document else {
         return Vec::new();
     };
@@ -1677,7 +1677,7 @@ fn highlight_document_projection(
     document: &WorkspaceDocument,
     highlighter: &mut Highlighter,
     new_side: bool,
-) -> Vec<Vec<crate::editor::StyleInfo>> {
+) -> Vec<Vec<crate::highlighter::StyleInfo>> {
     let source_lines = document
         .lines
         .iter()
@@ -1713,7 +1713,7 @@ fn highlight_document_projection(
             .iter()
             .filter(|span| span.start < line_end && span.end > line_start)
         {
-            result[index].push(crate::editor::StyleInfo {
+            result[index].push(crate::highlighter::StyleInfo {
                 start: span.start.saturating_sub(line_start),
                 end: span.end.min(line_end).saturating_sub(line_start),
                 style: span.style.clone(),
@@ -2156,7 +2156,7 @@ fn render_syntax_overlays(
     rect: (usize, usize, usize),
     text: &str,
     visible: &DisplaySlice,
-    spans: &[crate::editor::StyleInfo],
+    spans: &[crate::highlighter::StyleInfo],
     line_style: &Style,
 ) {
     let (x, y, width) = rect;

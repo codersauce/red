@@ -26,3 +26,7 @@ Analysis and the language server used the interpreter solely to derive package d
 ### Document mutation and undo
 
 Buffer now records replacements and replays a selected history transaction for file and embedded hosts. History owns branch selection and commits its cursor after the document applies the edits. The editor consumes the returned transaction ID, cursor and ranges for attribution, marks and notifications. This removes the buffer/history dependency cycle while preserving the public history methods. Review prompted the post-application cursor commit and migration of two tests that extracted history manually. The library and editing, movement, multi-cursor, textarea and architecture suites passed 3,996 tests with three manual benchmarks ignored.
+
+### Full and partial terminal frames
+
+Full and sparse redraws now use one source-row painter. Sparse updates visit only requested physical rows. Full updates retain image sealing, comment order and trailing fill. Highlighting owns capture order and original span length, used by the editor and picker. The picker shares its plain-row painter and match-style composition while retaining distinct preview and result roles. Diagnostics share severity colors with surface-specific fallbacks. Independent review caught repeated geometry work in the first version and verified the revised loop. The focused run passed 791 tests, including comparisons of complete styled frames. Three manual benchmarks were ignored.

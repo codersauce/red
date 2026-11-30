@@ -1931,7 +1931,7 @@ impl Editor {
         }
 
         self.render_gutter_rows_in_window(buffer, &window, window_id, &local_rows);
-        self.render_main_content_rows_in_window(buffer, &window, &local_rows)?;
+        self.render_main_content_in_window(buffer, &window, Some(&local_rows))?;
         self.render_line_highlight_rows_in_window(buffer, &window, &local_rows);
         self.render_matching_brackets_in_window(buffer, &window, Some(terminal_rows));
 
@@ -2132,11 +2132,12 @@ impl Editor {
         }
     }
 
-    fn render_main_content_rows_in_window(
+    /// Paints the full layout or an ordered subset of its physical rows.
+    fn render_main_content_in_window(
         &mut self,
         buffer: &mut RenderBuffer,
         window: &crate::window::Window,
-        local_rows: &[usize],
+        local_rows: Option<&[usize]>,
     ) -> anyhow::Result<()> {
         let layout = self.layout_for_window(window);
         let style_info = self.viewport_highlight_spans(
@@ -2155,18 +2156,25 @@ impl Editor {
             .max(1);
         let mut cached_line: Option<(usize, String)> = None;
 
-        for &row in local_rows {
-            let term_y = self.window_to_terminal_y(window, row);
-            let term_x = self.window_to_terminal_x(window, content_start);
-
-            if let Some(comment) = layout.inline_comment_row(row) {
-                self.render_inline_comment_row_in_window(buffer, window, comment);
-                continue;
-            }
-            let Some(segment) = layout.row(row) else {
-                self.fill_line_in_window(buffer, term_x, term_y, content_width, &theme_style);
-                continue;
+        let term_x = self.window_to_terminal_x(window, content_start);
+        let row_count = local_rows.map_or(layout.rows.len(), <[usize]>::len);
+        for index in 0..row_count {
+            let segment = if let Some(rows) = local_rows {
+                let row = rows[index];
+                if let Some(comment) = layout.inline_comment_row(row) {
+                    self.render_inline_comment_row_in_window(buffer, window, comment);
+                    continue;
+                }
+                let Some(segment) = layout.row(row) else {
+                    let term_y = self.window_to_terminal_y(window, row);
+                    self.fill_line_in_window(buffer, term_x, term_y, content_width, &theme_style);
+                    continue;
+                };
+                segment
+            } else {
+                &layout.rows[index]
             };
+            let term_y = self.window_to_terminal_y(window, segment.row);
             if segment.image.is_some() {
                 self.paint_markdown_image_segment(
                     buffer,
@@ -2196,7 +2204,7 @@ impl Editor {
                 segment,
                 line,
                 SourceSegmentGeometry {
-                    x: self.window_to_terminal_x(window, content_start),
+                    x: term_x,
                     y: term_y,
                     width: content_width,
                     tab_width,
@@ -2216,6 +2224,16 @@ impl Editor {
         }
         self.seal_markdown_image_fingerprints(buffer);
 
+        if local_rows.is_none() {
+            for comment in &layout.inline_comments {
+                self.render_inline_comment_row_in_window(buffer, window, comment);
+            }
+
+            for y in layout.screen_height()..self.window_content_height(window) {
+                let term_y = self.window_to_terminal_y(window, y);
+                self.fill_line_in_window(buffer, term_x, term_y, content_width, &self.theme.style);
+            }
+        }
         Ok(())
     }
 
@@ -2331,7 +2349,7 @@ impl Editor {
             self.render_gutter_in_window(buffer, &window, window_id)?;
 
             // Render the window content with proper boundaries
-            self.render_main_content_in_window(buffer, &window)?;
+            self.render_main_content_in_window(buffer, &window, None)?;
 
             // Render overlays within window bounds
             self.render_overlays_in_window(buffer, &window)?;
@@ -2857,96 +2875,6 @@ impl Editor {
         true
     }
 
-    /// Renders the main editor content (text buffer) within a window
-    fn render_main_content_in_window(
-        &mut self,
-        buffer: &mut RenderBuffer,
-        window: &crate::window::Window,
-    ) -> anyhow::Result<()> {
-        let layout = self.layout_for_window(window);
-        let style_info = self.viewport_highlight_spans(
-            window.buffer_index,
-            window.vtop,
-            self.window_content_height(window),
-        )?;
-        let theme_style = self.theme.style.clone();
-        let mut style_cursor = StyleCursor::new(&style_info);
-
-        let gutter_width = self.gutter_width_for_window(window);
-        let content_start = gutter_width + 1;
-        let content_width = self.window_content_width(window);
-        let tab_width = self
-            .indentation_for_buffer_index(window.buffer_index)
-            .shift_width
-            .max(1);
-        let mut cached_line: Option<(usize, String)> = None;
-
-        for segment in &layout.rows {
-            let term_y = self.window_to_terminal_y(window, segment.row);
-            let term_x = self.window_to_terminal_x(window, gutter_width + 1);
-            if segment.image.is_some() {
-                self.paint_markdown_image_segment(
-                    buffer,
-                    window,
-                    segment,
-                    term_x,
-                    term_y,
-                    content_width,
-                );
-                continue;
-            }
-            if self.render_projected_segment_in_window(buffer, window, segment) {
-                continue;
-            }
-            if cached_line.as_ref().map(|(line, _)| *line) != Some(segment.line) {
-                cached_line = self.buffer_manager[window.buffer_index]
-                    .get(segment.line)
-                    .map(|line| (segment.line, line));
-            }
-            let Some((_, line)) = cached_line.as_ref() else {
-                self.fill_line_in_window(buffer, term_x, term_y, content_width, &theme_style);
-                continue;
-            };
-            let line = trim_line_ending(line);
-            render_source_segment(
-                buffer,
-                segment,
-                line,
-                SourceSegmentGeometry {
-                    x: self.window_to_terminal_x(window, content_start),
-                    y: term_y,
-                    width: content_width,
-                    tab_width,
-                },
-                &mut style_cursor,
-                &theme_style,
-                &self.theme,
-            );
-            self.render_decorations_for_segment(
-                buffer,
-                window,
-                segment,
-                line,
-                content_start,
-                content_width,
-            );
-        }
-
-        self.seal_markdown_image_fingerprints(buffer);
-
-        for comment in &layout.inline_comments {
-            self.render_inline_comment_row_in_window(buffer, window, comment);
-        }
-
-        for y in layout.screen_height()..self.window_content_height(window) {
-            let term_y = self.window_to_terminal_y(window, y);
-            let term_x = self.window_to_terminal_x(window, gutter_width + 1);
-            self.fill_line_in_window(buffer, term_x, term_y, content_width, &theme_style);
-        }
-
-        Ok(())
-    }
-
     fn render_inline_comment_row_in_window(
         &mut self,
         buffer: &mut RenderBuffer,
@@ -3063,7 +2991,7 @@ impl Editor {
 
     /// Fill a line with the given style within window bounds
     fn fill_line_in_window(
-        &mut self,
+        &self,
         buffer: &mut RenderBuffer,
         x: usize,
         y: usize,
@@ -4697,7 +4625,7 @@ mod tests {
         assert_eq!(frame.cells[start + 1].style.bg, line_background);
 
         editor
-            .render_main_content_rows_in_window(&mut frame, &window, &[0])
+            .render_main_content_in_window(&mut frame, &window, Some(&[0]))
             .unwrap();
         editor.render_line_highlight_rows_in_window(&mut frame, &window, &[0]);
         assert_eq!(frame.cells[start + 7].style.bg, code_background);
@@ -4833,7 +4761,7 @@ mod tests {
         let mut frame = RenderBuffer::new(60, 12, &editor.theme.inline_comment_style());
         editor.render_gutter_rows_in_window(&mut frame, &window, 0, &rows);
         editor
-            .render_main_content_rows_in_window(&mut frame, &window, &rows)
+            .render_main_content_in_window(&mut frame, &window, Some(&rows))
             .unwrap();
         let background = editor.theme.current_inline_comment_style().bg;
         let content_start = editor.gutter_width_for_window(&window) + 1;

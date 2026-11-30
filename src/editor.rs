@@ -121,6 +121,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::highlighter::style_info_to_highlight_spans;
+pub use crate::highlighter::{HighlightSpan, StyleInfo};
 pub use render_buffer::RenderBuffer;
 
 use crate::{
@@ -312,31 +314,7 @@ fn diagnostic_gutter_glyph(
 }
 
 fn diagnostic_foreground(theme: &Theme, severity: Option<&DiagnosticSeverity>) -> Option<Color> {
-    let color = |keys: &[&str]| keys.iter().find_map(|key| theme.colors.get(*key).copied());
-    match severity {
-        Some(DiagnosticSeverity::Warning) => color(&[
-            "editorWarning.foreground",
-            "list.warningForeground",
-            "terminal.ansiYellow",
-        ]),
-        Some(DiagnosticSeverity::Information) => color(&[
-            "editorInfo.foreground",
-            "notificationsInfoIcon.foreground",
-            "terminal.ansiBlue",
-        ]),
-        Some(DiagnosticSeverity::Hint) => color(&[
-            "editorHint.foreground",
-            "editorInlayHint.foreground",
-            "descriptionForeground",
-        ]),
-        Some(DiagnosticSeverity::Error) | None => color(&[
-            "editorError.foreground",
-            "errorForeground",
-            "terminal.ansiRed",
-        ])
-        .or_else(|| theme.error_style.as_ref().and_then(|style| style.fg)),
-    }
-    .or(theme.style.fg)
+    crate::ui::diagnostic_color(theme, severity).or(theme.style.fg)
 }
 
 #[inline(never)]
@@ -3378,41 +3356,6 @@ pub enum Mode {
     VisualBlock,
 }
 
-#[derive(Debug, Clone)]
-/// Concrete syntax style over a UTF-8 byte range.
-pub struct StyleInfo {
-    /// Inclusive byte offset.
-    pub start: usize,
-    /// Exclusive byte offset.
-    pub end: usize,
-    /// Resolved style for the range.
-    pub style: Style,
-}
-
-impl StyleInfo {
-    /// Returns whether `pos` lies in this half-open byte range.
-    pub fn contains(&self, pos: usize) -> bool {
-        pos >= self.start && pos < self.end
-    }
-}
-
-#[derive(Debug, Clone)]
-/// Ordered syntax-highlight candidate over a UTF-8 byte range.
-pub struct HighlightSpan {
-    /// Inclusive byte offset.
-    pub start: usize,
-    /// Exclusive byte offset.
-    pub end: usize,
-    /// Original capture order used as a stable tie-breaker.
-    pub order: usize,
-    /// Original capture length in bytes. Used to pick the most specific
-    /// (shortest) span; kept separate from start/end so spans clipped to a
-    /// viewport slice keep their true specificity.
-    pub priority: usize,
-    /// Concrete theme style selected for the capture.
-    pub style: Style,
-}
-
 /// Highlight spans for a parsed slice of a buffer (the viewport plus a
 /// margin), so scrolling line-by-line reuses one tree-sitter parse instead
 /// of re-parsing per scrolled line.
@@ -3532,31 +3475,6 @@ impl<'a> StyleCursor<'a> {
     fn is_empty(&self) -> bool {
         self.spans.is_empty()
     }
-}
-
-fn style_info_to_highlight_spans(style_info: Vec<StyleInfo>) -> Vec<HighlightSpan> {
-    let mut spans = style_info
-        .into_iter()
-        .enumerate()
-        .filter_map(|(order, style_info)| {
-            (style_info.start < style_info.end).then_some(HighlightSpan {
-                start: style_info.start,
-                end: style_info.end,
-                order,
-                priority: style_info.end - style_info.start,
-                style: style_info.style,
-            })
-        })
-        .collect::<Vec<_>>();
-
-    spans.sort_by(|left, right| {
-        left.start
-            .cmp(&right.start)
-            .then_with(|| left.end.cmp(&right.end))
-            .then_with(|| left.order.cmp(&right.order))
-    });
-
-    spans
 }
 
 #[derive(Debug, Clone, Copy)]

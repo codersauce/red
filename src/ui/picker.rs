@@ -33,7 +33,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     color::Color,
     config::{KeyAction, PickerIconStyle, PickerIconsConfig, PickerInputPosition},
-    editor::{Action, Editor, PickerCallback, RenderBuffer, StyleInfo},
+    editor::{Action, Editor, PickerCallback, RenderBuffer},
+    highlighter::{style_info_to_highlight_spans, HighlightSpan},
     highlighter::{Highlighter, LanguageRegistry},
     keyboard::is_word_backspace,
     plugin::PickerHandle,
@@ -290,21 +291,13 @@ pub enum PickerUpdate {
     Preview(Option<PickerPreview>),
 }
 
-#[derive(Debug, Clone)]
-struct PreviewHighlightSpan {
-    start: usize,
-    end: usize,
-    order: usize,
-    style: Style,
-}
-
 struct CachedPreviewHighlights {
     detection_prefix: String,
     key: String,
     location: bool,
     source: String,
     source_start: usize,
-    spans: Arc<[PreviewHighlightSpan]>,
+    spans: Arc<[HighlightSpan]>,
 }
 
 struct PreviewHighlighter {
@@ -327,7 +320,7 @@ impl PreviewHighlighter {
         preview: &PickerPreview,
         text: &str,
         detection_prefix: &str,
-    ) -> Vec<PreviewHighlightSpan> {
+    ) -> Vec<HighlightSpan> {
         let mut highlighter = self.highlighter.borrow_mut();
         let Some(highlighter) = highlighter.as_mut() else {
             return Vec::new();
@@ -357,31 +350,8 @@ impl PreviewHighlighter {
         }
         .unwrap_or_default();
 
-        preview_highlight_spans(style_info)
+        style_info_to_highlight_spans(style_info)
     }
-}
-
-fn preview_highlight_spans(style_info: Vec<StyleInfo>) -> Vec<PreviewHighlightSpan> {
-    let mut spans = style_info
-        .into_iter()
-        .enumerate()
-        .filter_map(|(order, style_info)| {
-            (style_info.start < style_info.end).then_some(PreviewHighlightSpan {
-                start: style_info.start,
-                end: style_info.end,
-                order,
-                style: style_info.style,
-            })
-        })
-        .collect::<Vec<_>>();
-
-    spans.sort_by(|left, right| {
-        left.start
-            .cmp(&right.start)
-            .then_with(|| left.end.cmp(&right.end))
-            .then_with(|| left.order.cmp(&right.order))
-    });
-    spans
 }
 
 struct PreviewLine<'a> {
@@ -1798,10 +1768,14 @@ impl Picker {
             .find_match_highlight_style
             .as_ref()
             .or(self.theme.find_match_style.as_ref());
+        self.match_style(base, themed, "peekViewResult.matchHighlightBackground")
+    }
+
+    fn match_style(&self, base: &Style, themed: Option<&Style>, role: &str) -> Style {
         Style {
             fg: themed.and_then(|style| style.fg).or(base.fg),
             bg: self
-                .theme_color("peekViewResult.matchHighlightBackground")
+                .theme_color(role)
                 .or_else(|| themed.and_then(|style| style.bg))
                 .or(base.bg),
             bold: base.bold || themed.is_some_and(|style| style.bold),
@@ -2693,36 +2667,6 @@ impl Picker {
     fn draw_plain_items(&self, buffer: &mut RenderBuffer, rect: PickerRect) {
         let selected = self.list.selected_index();
         let top = self.list.top_index();
-
-        for (offset, item) in self
-            .list
-            .items()
-            .iter()
-            .skip(top)
-            .take(rect.height)
-            .enumerate()
-        {
-            let item_index = top + offset;
-            let y = rect.y + offset;
-            let is_selected = selected == Some(item_index);
-            let row_style = self.result_row_style(is_selected);
-            buffer.fill_ascii_spaces(rect.x, y, rect.width, &row_style);
-            if is_selected {
-                let marker_style = self.semantic_foreground(
-                    &row_style,
-                    Some(self.theme.ui_style.picker_prompt.clone()),
-                    true,
-                );
-                buffer.set_text(rect.x, y, "›", &marker_style);
-            }
-            let visible = fit_display_width(item, rect.width.saturating_sub(2));
-            buffer.set_text(rect.x + 2, y, &visible, &row_style);
-        }
-    }
-
-    fn draw_legacy_items_with_preview(&self, buffer: &mut RenderBuffer, rect: PickerRect) {
-        let selected = self.list.selected_index();
-        let top = self.list.top_index();
         let x = rect.x + 2;
         let content_width = rect.width.saturating_sub(2);
 
@@ -2999,7 +2943,7 @@ impl Picker {
         text: &str,
         lines: &[PreviewLine<'_>],
         starts_document: bool,
-    ) -> Arc<[PreviewHighlightSpan]> {
+    ) -> Arc<[HighlightSpan]> {
         let Some(first) = lines.first() else {
             return Arc::from([]);
         };
@@ -3050,7 +2994,7 @@ impl Picker {
             span.start += start;
             span.end += start;
         }
-        let spans: Arc<[PreviewHighlightSpan]> = Arc::from(spans);
+        let spans: Arc<[HighlightSpan]> = Arc::from(spans);
         if spans.len() <= MAX_CACHED_PREVIEW_HIGHLIGHT_SPANS {
             *self.preview_highlight_cache.borrow_mut() = Some(CachedPreviewHighlights {
                 detection_prefix,
@@ -3073,7 +3017,7 @@ impl Picker {
         width: usize,
         line: &PreviewLine<'_>,
         line_style: &Style,
-        spans: &[PreviewHighlightSpan],
+        spans: &[HighlightSpan],
         selected: bool,
     ) {
         if spans.is_empty() || line.text.is_empty() {
@@ -3159,16 +3103,7 @@ impl Picker {
             .find_match_style
             .as_ref()
             .or(self.theme.find_match_highlight_style.as_ref());
-        Style {
-            fg: themed.and_then(|style| style.fg).or(base.fg),
-            bg: self
-                .theme_color("peekViewEditor.matchHighlightBackground")
-                .or_else(|| themed.and_then(|style| style.bg))
-                .or(base.bg),
-            bold: base.bold || themed.is_some_and(|style| style.bold),
-            italic: base.italic || themed.is_some_and(|style| style.italic),
-            underline: base.underline || themed.is_some_and(|style| style.underline),
-        }
+        self.match_style(base, themed, "peekViewEditor.matchHighlightBackground")
     }
 }
 
@@ -4169,8 +4104,6 @@ impl Component for Picker {
         self.dialog.draw(buffer)?;
         if self.dynamic_items.is_some() {
             self.draw_dynamic_items(buffer, layout.results);
-        } else if self.has_preview() {
-            self.draw_legacy_items_with_preview(buffer, layout.results);
         } else {
             self.draw_plain_items(buffer, layout.results);
         }
