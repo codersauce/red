@@ -38,3 +38,7 @@ Workspace access owns lexical restrictions, sensitive-path checks, platform alia
 ### Private records and workspace claims
 
 A duplicated descriptor kept a conversation claim alive after its owner dropped. The deterministic regression observed HeldElsewhere before the fix. Conversation and workspace session claims now use one guard that explicitly unlocks on drop. Diagnostic and conversation records share bounded reads and synced atomic replacement. Each store retains its keys, limits, schema and failure handling. Unix flags protect record and lock opens. Review identified a Windows compatibility issue with synced regular files, so the reader and writer retain the same regular-file policy while the lock uses stricter reparse checks. The final focused run passed 104 tests including the duplicate-descriptor regression.
+
+### Window layout and operations
+
+Window owns point and cursor-goal types. Layout, separator hit testing and drag spans share one partition calculation. Both split directions update the selected leaf in place. Closing and moving reuse the same detach operation, with balancing specific to closing. Percentage resize follows the active leaf to the outermost matching axis. This removed whole-tree cloning on split, duplicate geometry and recursive removal, and redundant window ID allocation on restore. Independent review checked ordering, inherited view options, tiny windows, clamps and public paths. The focused suite passed 200 tests with one manual resize benchmark ignored. A nested-close regression verifies the surviving ratio and focus.

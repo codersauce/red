@@ -186,7 +186,7 @@ impl Editor {
                     .current_buffer()
                     .byte_idx_to_position(selection.anchor.0)
                     .unwrap();
-                self.selection_start = Some(crate::editor::Point::new(
+                self.selection_start = Some(crate::window::Point::new(
                     self.char_to_grapheme_on_line(anchor.character, anchor.line),
                     anchor.line,
                 ));

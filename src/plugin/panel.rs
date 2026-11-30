@@ -34,9 +34,8 @@ use super::TreePanelModel;
 use crate::{
     buffer::BufferId,
     color::{blend_color, Color},
-    editor::{render_buffer::RenderBuffer, Point},
-    highlighter::Highlighter,
-    highlighter::StyleInfo,
+    editor::render_buffer::RenderBuffer,
+    highlighter::{Highlighter, StyleInfo},
     text_layout::{LayoutOptions, TextLayout},
     theme::{
         SelectionForegroundPriority, Style, SurfaceCardColors, SurfaceCardPalette, SurfacePalette,
@@ -50,6 +49,7 @@ use crate::{
         display_width, fit_display_width, grapheme_to_byte, truncate_display_width,
         truncate_display_width_from_end,
     },
+    window::Point,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

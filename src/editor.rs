@@ -127,6 +127,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::highlighter::style_info_to_highlight_spans;
 pub use crate::highlighter::{HighlightSpan, StyleInfo};
+use crate::window::CursorGoal;
+pub use crate::window::Point;
 pub use render_buffer::RenderBuffer;
 
 use crate::{
@@ -3168,24 +3170,6 @@ pub enum GoToLinePosition {
     Bottom,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum CursorGoal {
-    DisplayCol(usize),
-    /// Keep the requested screen column even when a short row clamps the cursor.
-    /// Physical-line motions use the most recent source display column instead.
-    ScreenCol {
-        screen_col: usize,
-        display_col: usize,
-    },
-    LineEnd,
-}
-
-impl Default for CursorGoal {
-    fn default() -> Self {
-        Self::DisplayCol(0)
-    }
-}
-
 struct ScreenLineTarget {
     line: usize,
     display_col: usize,
@@ -3355,37 +3339,6 @@ impl Rect {
 impl From<Rect> for (usize, usize, usize, usize) {
     fn from(rect: Rect) -> Self {
         (rect.x0, rect.y0, rect.x1, rect.y1)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-/// Zero-based terminal-cell point.
-pub struct Point {
-    /// Terminal column.
-    pub x: usize,
-    /// Terminal row.
-    pub y: usize,
-}
-
-impl Point {
-    /// Creates a terminal-cell point.
-    pub fn new(x: usize, y: usize) -> Self {
-        Self { x, y }
-    }
-}
-
-impl PartialEq for Point {
-    fn eq(&self, other: &Self) -> bool {
-        self.x == other.x && self.y == other.y
-    }
-}
-
-impl PartialOrd for Point {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        match self.y.cmp(&other.y) {
-            Ordering::Equal => self.x.partial_cmp(&other.x),
-            ordering => Some(ordering),
-        }
     }
 }
 
