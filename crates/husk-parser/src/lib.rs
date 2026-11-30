@@ -4201,6 +4201,34 @@ mod tests {
     }
 
     #[test]
+    fn path_stamping_includes_import_leaves_and_supertraits() {
+        use husk_ast::SetFilePath;
+        let parsed = parse_str("use module::{one,two}; trait Sub: Base {fn call(&self, arg:i32);}");
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let mut file = parsed.file.unwrap();
+        file.set_file_path("sample.hk".into());
+        let ItemKind::Use {
+            kind: husk_ast::UseKind::Variants(leaves),
+            ..
+        } = &file.items[0].kind
+        else {
+            panic!()
+        };
+        let ItemKind::Trait(def) = &file.items[1].kind else {
+            panic!()
+        };
+        let husk_ast::TraitItemKind::Method(method) = &def.items[0].kind;
+        for span in [
+            &leaves[1].span,
+            &def.span,
+            &def.supertraits[0].span,
+            &method.params[0].name.span,
+        ] {
+            assert_eq!(span.file.as_deref(), Some("sample.hk"));
+        }
+    }
+
+    #[test]
     fn files_and_fragments_report_invalid_input_and_missing_closing_tokens() {
         for source in [
             "fn f() { 42",

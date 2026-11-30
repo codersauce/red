@@ -312,3 +312,7 @@ Independent review checked the activation path, existing command output and plat
 ### Target-specific compilation
 
 Workspace Clippy identified an unnecessary parser branch after the declaration migration. The Windows cross-build identified Unix-only test helpers and an import, a Linux process decoder used by macOS tests, and deprecated integer constants in the patched terminal dependency. The items now carry their actual target conditions, and the vendor uses the current equivalent associated constants. Strict local workspace lint passed. Cross-target verification is recorded with the final checks.
+
+### Source provenance
+
+The final clone scan identified repeated path stamping in ordinary and external methods. Lists, parameter bounds and implementation members now recurse through their own SetFilePath implementations. A grouped import leaf, supertrait, trait definition and external property receive the declaring file path alongside their children. The parser fixture checks the imported leaf, trait and bound, and method parameter. Independent review traced parameter attributes, bodies and inherited locations.

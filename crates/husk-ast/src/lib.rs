@@ -1623,9 +1623,7 @@ impl SetFilePath for File {
 impl SetFilePath for Item {
     fn set_file_path(&mut self, file: Arc<str>) {
         self.span.set_file_path(file.clone());
-        for attr in &mut self.attributes {
-            attr.set_file_path(file.clone());
-        }
+        self.attributes.set_file_path(file.clone());
         match &mut self.kind {
             ItemKind::Mod { name } => name.set_file_path(file),
             ItemKind::Fn {
@@ -1636,25 +1634,12 @@ impl SetFilePath for Item {
                 body,
             } => {
                 name.set_file_path(file.clone());
-                for tp in type_params {
-                    tp.name.set_file_path(file.clone());
-                    for bound in &mut tp.bounds {
-                        bound.set_file_path(file.clone());
-                    }
-                }
-                for param in params {
-                    for attr in &mut param.attributes {
-                        attr.set_file_path(file.clone());
-                    }
-                    param.name.set_file_path(file.clone());
-                    param.ty.set_file_path(file.clone());
-                }
+                type_params.set_file_path(file.clone());
+                params.set_file_path(file.clone());
                 if let Some(ret) = ret_type {
                     ret.set_file_path(file.clone());
                 }
-                for stmt in body {
-                    stmt.set_file_path(file.clone());
-                }
+                body.set_file_path(file.clone());
             }
             ItemKind::Struct {
                 name,
@@ -1662,9 +1647,7 @@ impl SetFilePath for Item {
                 fields,
             } => {
                 name.set_file_path(file.clone());
-                for tp in type_params {
-                    tp.set_file_path(file.clone());
-                }
+                type_params.set_file_path(file.clone());
                 for field in fields {
                     field.name.set_file_path(file.clone());
                     field.ty.set_file_path(file.clone());
@@ -1676,17 +1659,13 @@ impl SetFilePath for Item {
                 variants,
             } => {
                 name.set_file_path(file.clone());
-                for tp in type_params {
-                    tp.set_file_path(file.clone());
-                }
+                type_params.set_file_path(file.clone());
                 for variant in variants {
                     variant.name.set_file_path(file.clone());
                     match &mut variant.fields {
                         EnumVariantFields::Unit => {}
                         EnumVariantFields::Tuple(types) => {
-                            for ty in types {
-                                ty.set_file_path(file.clone());
-                            }
+                            types.set_file_path(file.clone());
                         }
                         EnumVariantFields::Struct(fields) => {
                             for field in fields {
@@ -1702,44 +1681,30 @@ impl SetFilePath for Item {
                 ty.set_file_path(file);
             }
             ItemKind::ExternBlock { items, .. } => {
-                for item in items {
-                    item.set_file_path(file.clone());
-                }
+                items.set_file_path(file.clone());
             }
-            ItemKind::Use { path, .. } => {
-                for seg in path {
-                    seg.set_file_path(file.clone());
+            ItemKind::Use { path, kind, .. } => {
+                if let UseKind::Variants(leaves) = kind {
+                    leaves.set_file_path(file.clone());
                 }
+                path.set_file_path(file.clone());
             }
             ItemKind::Trait(trait_def) => {
+                trait_def.span.set_file_path(file.clone());
+                trait_def.supertraits.set_file_path(file.clone());
                 trait_def.name.set_file_path(file.clone());
-                for tp in &mut trait_def.type_params {
-                    tp.name.set_file_path(file.clone());
-                    for bound in &mut tp.bounds {
-                        bound.set_file_path(file.clone());
-                    }
-                }
+                trait_def.type_params.set_file_path(file.clone());
                 for item in &mut trait_def.items {
                     item.span.set_file_path(file.clone());
                     let TraitItemKind::Method(method) = &mut item.kind;
-                    for attr in &mut method.attributes {
-                        attr.set_file_path(file.clone());
-                    }
+                    method.attributes.set_file_path(file.clone());
                     method.name.set_file_path(file.clone());
-                    for param in &mut method.params {
-                        for attr in &mut param.attributes {
-                            attr.set_file_path(file.clone());
-                        }
-                        param.name.set_file_path(file.clone());
-                        param.ty.set_file_path(file.clone());
-                    }
+                    method.params.set_file_path(file.clone());
                     if let Some(ret) = &mut method.ret_type {
                         ret.set_file_path(file.clone());
                     }
                     if let Some(body) = &mut method.default_body {
-                        for stmt in body {
-                            stmt.set_file_path(file.clone());
-                        }
+                        body.set_file_path(file.clone());
                     }
                 }
             }
@@ -1753,56 +1718,19 @@ impl SetFilePath for Item {
 impl SetFilePath for ImplBlock {
     fn set_file_path(&mut self, file: Arc<str>) {
         self.span.set_file_path(file.clone());
-        for tp in &mut self.type_params {
-            tp.name.set_file_path(file.clone());
-            for bound in &mut tp.bounds {
-                bound.set_file_path(file.clone());
-            }
-        }
+        self.type_params.set_file_path(file.clone());
         if let Some(trait_ref) = &mut self.trait_ref {
             trait_ref.set_file_path(file.clone());
         }
         self.self_ty.set_file_path(file.clone());
-        for item in &mut self.items {
-            item.span.set_file_path(file.clone());
-            match &mut item.kind {
-                ImplItemKind::Method(method) => {
-                    for attr in &mut method.attributes {
-                        attr.set_file_path(file.clone());
-                    }
-                    method.name.set_file_path(file.clone());
-                    for param in &mut method.params {
-                        for attr in &mut param.attributes {
-                            attr.set_file_path(file.clone());
-                        }
-                        param.name.set_file_path(file.clone());
-                        param.ty.set_file_path(file.clone());
-                    }
-                    if let Some(ret) = &mut method.ret_type {
-                        ret.set_file_path(file.clone());
-                    }
-                    for stmt in &mut method.body {
-                        stmt.set_file_path(file.clone());
-                    }
-                }
-                ImplItemKind::Property(prop) => {
-                    for attr in &mut prop.attributes {
-                        attr.set_file_path(file.clone());
-                    }
-                    prop.name.set_file_path(file.clone());
-                    prop.ty.set_file_path(file.clone());
-                }
-            }
-        }
+        self.items.set_file_path(file);
     }
 }
 
 impl SetFilePath for ExternItem {
     fn set_file_path(&mut self, file: Arc<str>) {
         self.span.set_file_path(file.clone());
-        for attr in &mut self.attributes {
-            attr.set_file_path(file.clone());
-        }
+        self.attributes.set_file_path(file.clone());
         match &mut self.kind {
             ExternItemKind::Fn {
                 name,
@@ -1810,74 +1738,29 @@ impl SetFilePath for ExternItem {
                 ret_type,
             } => {
                 name.set_file_path(file.clone());
-                for param in params {
-                    for attr in &mut param.attributes {
-                        attr.set_file_path(file.clone());
-                    }
-                    param.name.set_file_path(file.clone());
-                    param.ty.set_file_path(file.clone());
-                }
+                params.set_file_path(file.clone());
                 if let Some(ret) = ret_type {
                     ret.set_file_path(file);
                 }
             }
             ExternItemKind::Mod { binding, items, .. } => {
                 binding.set_file_path(file.clone());
-                for item in items {
-                    item.set_file_path(file.clone());
-                }
+                items.set_file_path(file.clone());
             }
             ExternItemKind::Struct {
                 name, type_params, ..
             } => {
                 name.set_file_path(file.clone());
-                for tp in type_params {
-                    tp.set_file_path(file.clone());
-                }
+                type_params.set_file_path(file.clone());
             }
             ExternItemKind::Impl {
                 type_params,
                 self_ty,
                 items,
             } => {
-                for tp in type_params {
-                    tp.name.set_file_path(file.clone());
-                    for bound in &mut tp.bounds {
-                        bound.set_file_path(file.clone());
-                    }
-                }
+                type_params.set_file_path(file.clone());
                 self_ty.set_file_path(file.clone());
-                for item in items {
-                    item.span.set_file_path(file.clone());
-                    match &mut item.kind {
-                        ImplItemKind::Method(method) => {
-                            for attr in &mut method.attributes {
-                                attr.set_file_path(file.clone());
-                            }
-                            method.name.set_file_path(file.clone());
-                            for param in &mut method.params {
-                                for attr in &mut param.attributes {
-                                    attr.set_file_path(file.clone());
-                                }
-                                param.name.set_file_path(file.clone());
-                                param.ty.set_file_path(file.clone());
-                            }
-                            if let Some(ret) = &mut method.ret_type {
-                                ret.set_file_path(file.clone());
-                            }
-                            for stmt in &mut method.body {
-                                stmt.set_file_path(file.clone());
-                            }
-                        }
-                        ImplItemKind::Property(prop) => {
-                            for attr in &mut prop.attributes {
-                                attr.set_file_path(file.clone());
-                            }
-                            prop.name.set_file_path(file.clone());
-                            prop.ty.set_file_path(file.clone());
-                        }
-                    }
-                }
+                items.set_file_path(file);
             }
             ExternItemKind::Static { name, ty } => {
                 name.set_file_path(file.clone());
@@ -1894,9 +1777,7 @@ impl SetFilePath for ExternItem {
 impl SetFilePath for ModItem {
     fn set_file_path(&mut self, file: Arc<str>) {
         self.span.set_file_path(file.clone());
-        for attr in &mut self.attributes {
-            attr.set_file_path(file.clone());
-        }
+        self.attributes.set_file_path(file.clone());
         match &mut self.kind {
             ModItemKind::Fn {
                 name,
@@ -1904,17 +1785,57 @@ impl SetFilePath for ModItem {
                 ret_type,
             } => {
                 name.set_file_path(file.clone());
-                for param in params {
-                    for attr in &mut param.attributes {
-                        attr.set_file_path(file.clone());
-                    }
-                    param.name.set_file_path(file.clone());
-                    param.ty.set_file_path(file.clone());
-                }
+                params.set_file_path(file.clone());
                 if let Some(ret) = ret_type {
                     ret.set_file_path(file);
                 }
             }
         }
+    }
+}
+
+impl SetFilePath for ImplItem {
+    fn set_file_path(&mut self, file: Arc<str>) {
+        self.span.set_file_path(file.clone());
+        match &mut self.kind {
+            ImplItemKind::Method(method) => {
+                method.attributes.set_file_path(file.clone());
+                method.name.set_file_path(file.clone());
+                method.params.set_file_path(file.clone());
+                if let Some(ret) = &mut method.ret_type {
+                    ret.set_file_path(file.clone());
+                }
+                method.body.set_file_path(file.clone());
+            }
+            ImplItemKind::Property(prop) => {
+                prop.attributes.set_file_path(file.clone());
+                prop.span.set_file_path(file.clone());
+                prop.name.set_file_path(file.clone());
+                prop.ty.set_file_path(file.clone());
+            }
+        }
+    }
+}
+
+impl<T: SetFilePath> SetFilePath for [T] {
+    fn set_file_path(&mut self, file: Arc<str>) {
+        for item in self {
+            item.set_file_path(file.clone());
+        }
+    }
+}
+
+impl SetFilePath for Param {
+    fn set_file_path(&mut self, file: Arc<str>) {
+        self.attributes.set_file_path(file.clone());
+        self.name.set_file_path(file.clone());
+        self.ty.set_file_path(file);
+    }
+}
+
+impl SetFilePath for TypeParam {
+    fn set_file_path(&mut self, file: Arc<str>) {
+        self.name.set_file_path(file.clone());
+        self.bounds.set_file_path(file);
     }
 }
