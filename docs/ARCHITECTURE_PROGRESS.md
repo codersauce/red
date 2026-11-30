@@ -386,3 +386,7 @@ The guest runs used 18 library suites and eight integration suites covering move
 ### Editor packaging
 
 The maintainer confirmed that the editor runtime and public library should ship together in `red`. At `b8356950`, Cargo metadata listed 20 workspace packages. Only `red` used the editor, including both interactive and detached sessions. [ADR 0010](adr/0010-subsystem-dependencies.md#editor-packaging) records when to revisit extraction and independent versioning.
+
+### Window ownership
+
+The maintainer approved moving live cursor and viewport ownership into each window. At `91c2b6e7`, `sync_with_window` and `sync_to_window` copy the focused view between editor fields and the window. Implementation starts with the two-split regression described in the [task pool](ARCHITECTURE_TASKS.md#window-cursor-and-viewport). [Ownership decision](adr/0010-subsystem-dependencies.md#window-ownership)

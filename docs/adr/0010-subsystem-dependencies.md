@@ -34,6 +34,12 @@ The editor runtime and its public Rust API ship in the `red` crate on Red’s re
 
 Revisit extracting a specific capability into a private workspace crate when a second consumer needs it. Consider independent versioning when a consumer needs to upgrade that capability on its own schedule.
 
+## Window ownership
+
+The agreed design gives each window sole ownership of its live cursor and viewport, including the cursor’s preferred column for vertical motion and the scroll offset within a wrapped line. The editor routes input to the focused window. Splits showing the same buffer share text and undo history. Each split has its own position, and edits adjust affected positions in every view. A buffer can remember a position for when a window next opens it.
+
+Rendering, plugin queries, detached frames and session snapshots should read the window’s current position even before a redraw. The current editor copies view state in both directions on focus changes and during rendering. The [approved migration](../ARCHITECTURE_TASKS.md#approved-migrations) tracks removal of that copy.
+
 ## Decisions applied during migration
 
 | Boundary | Chosen design | Tradeoff |

@@ -34,13 +34,20 @@ The [progress log](ARCHITECTURE_PROGRESS.md) records the migrations, deleted imp
 | Further module boundaries | The checked graph uses top-level owners. Nested operations within the editor remain organized under the single interactive writer. | Use new feature work and the graph checks to identify boundaries with independent state or service lifetimes. |
 | Benchmarks | Current checks exercise real document and frame output and retain each historical percentile definition. | Establish a common baseline before changing historical timing formulas. |
 
+## Approved migrations
+
+### Window cursor and viewport
+
+1. Open the same buffer in two splits. Move and scroll each split, switch focus, and assert both positions before a redraw. Check that plugin queries and session snapshots see those positions.
+2. Route motion and scrolling to the focused window. Have rendering, plugins and snapshot writers read each window’s view directly. Preserve the buffer’s fallback for reopening and the existing snapshot format.
+3. Remove the editor’s duplicate live fields after migrating their readers and writers. Verify edits and undo across splits, resize, wrapped lines and detach/reattach. [Ownership decision](adr/0010-subsystem-dependencies.md#window-ownership)
+
 ## Decisions requiring confirmation
 
 [ADR 0010](adr/0010-subsystem-dependencies.md) records confirmed decisions.
 
 | Question | Why it needs a decision |
 | --- | --- |
-| Should a window exclusively own cursor and viewport during all editor operations? | Active-window projections, detached rendering, persisted layouts and public fields would all need a coordinated migration. |
 | Should Red replace its Husk VM host integration with the public Engine/Instance API? | Callback handles, legacy language profiles, plugin generations and rollback need an explicit compatibility plan. [Husk status](HUSK_IMPLEMENTATION_STATUS.md) |
 | Should deprecated JavaScript examples, types and harness be retired? | Their historical status is documented and external links may depend on their paths. [Examples](../examples/README.md) |
 | Should escaped closures have distinct storage for bindings in separate sibling blocks? | Existing slots are interned by resolved name and executable frame depth. Per-declaration slots would change heap budgets and observable legacy aliasing. |
