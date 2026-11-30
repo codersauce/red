@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use husk_ast::{self as ast, FormatString, Span, TypeExpr, TypeExprKind};
+use husk_ast::{self as ast, FormatString, Span};
 
 pub use husk_ast::{AssignOp, BinaryOp, UnaryOp};
 pub use husk_stdlib::StdIntrinsic;
@@ -611,7 +611,7 @@ impl<'resolution> Lowerer<'resolution> {
                 StmtKind::Let {
                     mutable: *mutable,
                     pattern,
-                    ty: ty.as_ref().map(format_type),
+                    ty: ty.as_ref().map(ToString::to_string),
                     value,
                     else_block,
                 }
@@ -729,7 +729,7 @@ impl<'resolution> Lowerer<'resolution> {
             } => ExprKind::Call {
                 callee: Box::new(self.lower_expression(callee)),
                 target: CallTarget::Unresolved,
-                type_args: type_args.iter().map(format_type).collect(),
+                type_args: type_args.iter().map(ToString::to_string).collect(),
                 args: args
                     .iter()
                     .map(|argument| self.lower_expression(argument))
@@ -750,7 +750,7 @@ impl<'resolution> Lowerer<'resolution> {
                 method: method.name.clone(),
                 method_span: method.span.clone(),
                 target: MethodTarget::Unresolved,
-                type_args: type_args.iter().map(format_type).collect(),
+                type_args: type_args.iter().map(ToString::to_string).collect(),
                 args: args
                     .iter()
                     .map(|argument| self.lower_expression(argument))
@@ -830,7 +830,7 @@ impl<'resolution> Lowerer<'resolution> {
                         .iter()
                         .map(|parameter| ClosureParameter {
                             local: lowerer.parameter(&parameter.name),
-                            ty: parameter.ty.as_ref().map(format_type),
+                            ty: parameter.ty.as_ref().map(ToString::to_string),
                         })
                         .collect::<Vec<_>>();
                     let body = lowerer.lower_expression(body);
@@ -845,7 +845,7 @@ impl<'resolution> Lowerer<'resolution> {
                 ExprKind::Closure {
                     params,
                     captures,
-                    ret_type: ret_type.as_ref().map(format_type),
+                    ret_type: ret_type.as_ref().map(ToString::to_string),
                     body: Box::new(body),
                 }
             }
@@ -878,7 +878,7 @@ impl<'resolution> Lowerer<'resolution> {
             ast::ExprKind::JsLiteral { code } => ExprKind::JsLiteral { code: code.clone() },
             ast::ExprKind::Cast { expr, target_ty } => ExprKind::Cast {
                 expr: Box::new(self.lower_expression(expr)),
-                target_ty: format_type(target_ty),
+                target_ty: target_ty.to_string(),
             },
             ast::ExprKind::Tuple { elements } => ExprKind::Tuple {
                 elements: elements
@@ -915,38 +915,6 @@ impl<'resolution> Lowerer<'resolution> {
 
 fn path_names(path: &[ast::Ident]) -> Vec<String> {
     path.iter().map(|segment| segment.name.clone()).collect()
-}
-
-fn format_type(ty: &TypeExpr) -> String {
-    match &ty.kind {
-        TypeExprKind::Named(name) => name.name.clone(),
-        TypeExprKind::Generic { name, args } => format!(
-            "{}<{}>",
-            name.name,
-            args.iter().map(format_type).collect::<Vec<_>>().join(", ")
-        ),
-        TypeExprKind::Function { params, ret } => format!(
-            "fn({}) -> {}",
-            params
-                .iter()
-                .map(format_type)
-                .collect::<Vec<_>>()
-                .join(", "),
-            format_type(ret)
-        ),
-        TypeExprKind::Array(element) => format!("[{}]", format_type(element)),
-        TypeExprKind::Tuple(elements) => format!(
-            "({})",
-            elements
-                .iter()
-                .map(format_type)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        TypeExprKind::ImplTrait { trait_ty } => {
-            format!("impl {}", format_type(trait_ty))
-        }
-    }
 }
 
 #[cfg(test)]

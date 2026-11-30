@@ -578,6 +578,80 @@ pub enum TypeExprKind {
     },
 }
 
+/// Constructors for the textual syntax shared by parsed and inferred types.
+pub mod type_syntax {
+    fn list(items: impl Iterator<Item = String>) -> String {
+        items.collect::<Vec<_>>().join(", ")
+    }
+
+    pub fn tuple(items: impl ExactSizeIterator<Item = String>) -> String {
+        let mut out = String::new();
+        push_tuple(&mut out, items, |s, item| s.push_str(&item));
+        out
+    }
+
+    pub fn push_tuple<T>(
+        out: &mut String,
+        items: impl ExactSizeIterator<Item = T>,
+        mut write: impl FnMut(&mut String, T),
+    ) {
+        let singleton = items.len() == 1;
+        out.push('(');
+        for (index, item) in items.enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            write(out, item);
+        }
+        if singleton {
+            out.push(',');
+        }
+        out.push(')');
+    }
+
+    pub fn applied(name: &str, args: impl ExactSizeIterator<Item = String>) -> String {
+        if args.len() == 0 {
+            name.to_owned()
+        } else {
+            format!("{name}<{}>", list(args))
+        }
+    }
+
+    pub fn function(params: impl Iterator<Item = String>, result: String) -> String {
+        format!("fn({}) -> {result}", list(params))
+    }
+}
+
+impl TypeExpr {
+    /// Implementation lookup uses the bound within each opaque type.
+    pub fn trait_key(&self) -> String {
+        self.render(false)
+    }
+
+    fn render(&self, opaque: bool) -> String {
+        let render = |t: &TypeExpr| t.render(opaque);
+        match &self.kind {
+            TypeExprKind::Named(name) => name.name.clone(),
+            TypeExprKind::Generic { name, args } => {
+                type_syntax::applied(&name.name, args.iter().map(render))
+            }
+            TypeExprKind::Function { params, ret } => {
+                type_syntax::function(params.iter().map(render), render(ret))
+            }
+            TypeExprKind::Tuple(items) => type_syntax::tuple(items.iter().map(render)),
+            TypeExprKind::Array(element) => format!("[{}]", render(element)),
+            TypeExprKind::ImplTrait { trait_ty } if opaque => format!("impl {}", render(trait_ty)),
+            TypeExprKind::ImplTrait { trait_ty } => render(trait_ty),
+        }
+    }
+}
+
+impl std::fmt::Display for TypeExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.render(true))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeExpr {
     pub kind: TypeExprKind,

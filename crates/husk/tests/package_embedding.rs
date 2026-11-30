@@ -33,6 +33,19 @@ fn resolve(directory: &Path) -> ResolvedPackage {
 }
 
 #[test]
+fn a_singleton_tuple_preserves_its_shape_across_module_boundaries() {
+    let directory = write_package(
+        "mod util;fn main()->i32 { util::one().0 }",
+        &[("util.hk", "pub fn one()->(i32,) { (42,) }")],
+    );
+    let package = resolve(directory.path());
+    let engine = Engine::<()>::builder().build().unwrap();
+    let compiled = engine.compile_package(&package).unwrap();
+    let mut vm = engine.instantiate(compiled, ()).unwrap();
+    assert_eq!(vm.call("main", &[]).unwrap(), OwnedValue::I64(42));
+}
+
+#[test]
 fn conditional_declarations_select_the_same_executable_and_public_source_modules() {
     let directory = write_package(
         "#[cfg(test)] mod extra; mod util; fn main()->i32 { util::value() }",

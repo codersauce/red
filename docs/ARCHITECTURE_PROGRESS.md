@@ -220,3 +220,9 @@ Read-only review checked marker ownership, stale updates, cleanup, filename sema
 The Git commit-message plugin could remain waiting indefinitely if the bridge ended outside its polling branch. A real plugin callback on a bounded mock channel reproduced the missing reply. A typed request registry now owns model, session list, preview and commit callbacks, registers only after successful enqueue, and settles an ID once. Teardown drains all pending kinds with their protocol-specific error fields, even if another callback fails. Removed the four sets, per-kind submit/complete paths and second poll-only drain. The model catalog keeps its camelCase fields.
 
 Independent review checked bridge selection, metadata-only session behavior, late results and the exact error shapes. The early-stop test repeats cleanup and observes one reply. The focused agent and commit suites passed 61 tests.
+
+### Type spelling
+
+A public singleton tuple returned across a package boundary became a scalar in its declaration stub. A matching function-valued trait bound was rejected because the checker spelled it differently at the bound and implementation. Both failures reproduced before migration. Parsed types now implement Display for HIR, hover and symbol detail. Inferred types and parsed types share tuple, application and function syntax, preserving the singleton comma and full parameter/result lists. Trait keys share the same spelling with the opaque impl marker omitted within bounds. Descriptors write tuple syntax into their existing output buffer. ABI hashes and WIT retain their own representations.
+
+Independent review checked the inferred and declared keys, the singleton descriptor and allocation behavior. Focused tests passed 212 cases, including executing tuple access through a real package and rejecting a mismatching function signature.

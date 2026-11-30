@@ -547,14 +547,7 @@ fn push_type_declaration(source: &mut String, ty: &TypeDescriptor) {
             source.push(']');
         }
         TypeDescriptor::Tuple(elements) => {
-            source.push('(');
-            for (index, element) in elements.iter().enumerate() {
-                if index > 0 {
-                    source.push_str(", ");
-                }
-                push_type_declaration(source, element);
-            }
-            source.push(')');
+            husk_ast::type_syntax::push_tuple(source, elements.iter(), push_type_declaration)
         }
         TypeDescriptor::Option(element) => {
             source.push_str("Option<");

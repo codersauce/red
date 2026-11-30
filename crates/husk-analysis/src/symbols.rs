@@ -3,9 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use husk_ast::{
-    EnumVariantFields, ExternItemKind, File, Ident, ImplItemKind, ItemKind, TypeExpr, TypeExprKind,
-};
+use husk_ast::{EnumVariantFields, ExternItemKind, File, Ident, ImplItemKind, ItemKind, TypeExpr};
 use husk_semantic::{ReferenceKind, SemanticResult};
 
 /// A language-level symbol category.
@@ -99,7 +97,7 @@ pub(crate) fn extract_symbols(
                     function_detail(
                         &name.name,
                         params.iter().map(|parameter| {
-                            (parameter.name.name.as_str(), type_name(&parameter.ty))
+                            (parameter.name.name.as_str(), parameter.ty.to_string())
                         }),
                         ret_type.as_ref(),
                     ),
@@ -149,7 +147,7 @@ pub(crate) fn extract_symbols(
                         &name.name,
                         &field.name,
                         SymbolKind::Field,
-                        format!("{}: {}", field.name.name, type_name(&field.ty)),
+                        format!("{}: {}", field.name.name, field.ty),
                     );
                 }
             }
@@ -187,7 +185,11 @@ pub(crate) fn extract_symbols(
                             "{}::{}({})",
                             name.name,
                             variant.name.name,
-                            types.iter().map(type_name).collect::<Vec<_>>().join(", ")
+                            types
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         ),
                         EnumVariantFields::Struct(fields) => format!(
                             "{}::{} {{ {} }}",
@@ -195,11 +197,7 @@ pub(crate) fn extract_symbols(
                             variant.name.name,
                             fields
                                 .iter()
-                                .map(|field| format!(
-                                    "{}: {}",
-                                    field.name.name,
-                                    type_name(&field.ty)
-                                ))
+                                .map(|field| format!("{}: {}", field.name.name, field.ty))
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         ),
@@ -222,7 +220,7 @@ pub(crate) fn extract_symbols(
                 name,
                 item.span.range.clone(),
                 SymbolKind::TypeAlias,
-                format!("type {} = {}", name.name, type_name(ty)),
+                format!("type {} = {}", name.name, ty),
             ),
             ItemKind::Trait(definition) => {
                 push_symbol(
@@ -246,7 +244,7 @@ pub(crate) fn extract_symbols(
                         function_detail(
                             &method.name.name,
                             method.params.iter().map(|parameter| {
-                                (parameter.name.name.as_str(), type_name(&parameter.ty))
+                                (parameter.name.name.as_str(), parameter.ty.to_string())
                             }),
                             method.ret_type.as_ref(),
                         ),
@@ -254,7 +252,7 @@ pub(crate) fn extract_symbols(
                 }
             }
             ItemKind::Impl(block) => {
-                let container = type_name(&block.self_ty);
+                let container = block.self_ty.to_string();
                 for impl_item in &block.items {
                     match &impl_item.kind {
                         ImplItemKind::Method(method) => push_nested_symbol(
@@ -267,7 +265,7 @@ pub(crate) fn extract_symbols(
                             function_detail(
                                 &method.name.name,
                                 method.params.iter().map(|parameter| {
-                                    (parameter.name.name.as_str(), type_name(&parameter.ty))
+                                    (parameter.name.name.as_str(), parameter.ty.to_string())
                                 }),
                                 method.ret_type.as_ref(),
                             ),
@@ -279,7 +277,7 @@ pub(crate) fn extract_symbols(
                             &container,
                             &property.name,
                             SymbolKind::Property,
-                            format!("{}: {}", property.name.name, type_name(&property.ty)),
+                            format!("{}: {}", property.name.name, property.ty),
                         ),
                     }
                 }
@@ -460,7 +458,7 @@ fn extract_extern_symbols(
                     &name.name,
                     params
                         .iter()
-                        .map(|parameter| (parameter.name.name.as_str(), type_name(&parameter.ty))),
+                        .map(|parameter| (parameter.name.name.as_str(), parameter.ty.to_string())),
                     ret_type.as_ref(),
                 ),
             ),
@@ -490,7 +488,7 @@ fn extract_extern_symbols(
                         function_detail(
                             &name.name,
                             params.iter().map(|parameter| {
-                                (parameter.name.name.as_str(), type_name(&parameter.ty))
+                                (parameter.name.name.as_str(), parameter.ty.to_string())
                             }),
                             ret_type.as_ref(),
                         ),
@@ -514,11 +512,11 @@ fn extract_extern_symbols(
                     name,
                     item.span.range.clone(),
                     SymbolKind::Constant,
-                    format!("{}: {}", name.name, type_name(ty)),
+                    format!("{}: {}", name.name, ty),
                 );
             }
             ExternItemKind::Impl { self_ty, items, .. } => {
-                let container = type_name(self_ty);
+                let container = self_ty.to_string();
                 for nested in items {
                     match &nested.kind {
                         ImplItemKind::Method(method) => push_nested_symbol(
@@ -531,7 +529,7 @@ fn extract_extern_symbols(
                             function_detail(
                                 &method.name.name,
                                 method.params.iter().map(|parameter| {
-                                    (parameter.name.name.as_str(), type_name(&parameter.ty))
+                                    (parameter.name.name.as_str(), parameter.ty.to_string())
                                 }),
                                 method.ret_type.as_ref(),
                             ),
@@ -543,7 +541,7 @@ fn extract_extern_symbols(
                             &container,
                             &property.name,
                             SymbolKind::Property,
-                            format!("{}: {}", property.name.name, type_name(&property.ty)),
+                            format!("{}: {}", property.name.name, property.ty),
                         ),
                     }
                 }
@@ -601,34 +599,8 @@ fn function_detail<'a>(
         .map(|(name, ty)| format!("{name}: {ty}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let result = ret_type.map_or_else(|| "()".to_string(), type_name);
+    let result = ret_type.map_or_else(|| "()".to_string(), ToString::to_string);
     format!("fn {name}({parameters}) -> {result}")
-}
-
-pub(crate) fn type_name(ty: &TypeExpr) -> String {
-    match &ty.kind {
-        TypeExprKind::Named(name) => name.name.clone(),
-        TypeExprKind::Generic { name, args } => format!(
-            "{}<{}>",
-            name.name,
-            args.iter().map(type_name).collect::<Vec<_>>().join(", ")
-        ),
-        TypeExprKind::Function { params, ret } => format!(
-            "fn({}) -> {}",
-            params.iter().map(type_name).collect::<Vec<_>>().join(", "),
-            type_name(ret)
-        ),
-        TypeExprKind::Array(element) => format!("[{}]", type_name(element)),
-        TypeExprKind::Tuple(elements) => format!(
-            "({})",
-            elements
-                .iter()
-                .map(type_name)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        TypeExprKind::ImplTrait { trait_ty } => format!("impl {}", type_name(trait_ty)),
-    }
 }
 
 fn documentation_before(source: &str, offset: usize) -> Option<String> {

@@ -274,41 +274,27 @@ fn native_profile_errors(file: &File) -> Vec<SemanticError> {
 
 /// Format a Type for display in error messages.
 fn format_type(ty: &Type) -> String {
+    render_type(ty, true)
+}
+
+fn trait_key(ty: &Type) -> String {
+    render_type(ty, false)
+}
+
+fn render_type(ty: &Type, opaque: bool) -> String {
+    use husk_ast::type_syntax;
+    let render = |t: &Type| render_type(t, opaque);
     match ty {
-        Type::Primitive(p) => match p {
-            PrimitiveType::I32 => "i32".to_string(),
-            PrimitiveType::I64 => "i64".to_string(),
-            PrimitiveType::F64 => "f64".to_string(),
-            PrimitiveType::Bool => "bool".to_string(),
-            PrimitiveType::String => "String".to_string(),
-            PrimitiveType::Unit => "()".to_string(),
-        },
-        Type::Array(inner) => format!("[{}]", format_type(inner)),
-        Type::Named { name, args } if args.is_empty() => name.clone(),
-        Type::Named { name, args } => {
-            let args_str = args.iter().map(format_type).collect::<Vec<_>>().join(", ");
-            format!("{}<{}>", name, args_str)
-        }
-        Type::Function { params, ret } => {
-            let params_str = params
-                .iter()
-                .map(format_type)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("fn({}) -> {}", params_str, format_type(ret))
-        }
+        Type::Primitive(p) => primitive_type_name(p).to_string(),
         Type::Var(id) => format!("?{}", id.0),
-        Type::Tuple(elements) => {
-            let elements_str = elements
-                .iter()
-                .map(format_type)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("({})", elements_str)
+        Type::Named { name, args } => type_syntax::applied(name, args.iter().map(render)),
+        Type::Function { params, ret } => {
+            type_syntax::function(params.iter().map(render), render(ret))
         }
-        Type::ImplTrait { trait_ty } => {
-            format!("impl {}", format_type(trait_ty))
-        }
+        Type::Tuple(items) => type_syntax::tuple(items.iter().map(render)),
+        Type::Array(element) => format!("[{}]", render(element)),
+        Type::ImplTrait { trait_ty } if opaque => format!("impl {}", render(trait_ty)),
+        Type::ImplTrait { trait_ty } => render(trait_ty),
     }
 }
 
@@ -577,26 +563,7 @@ impl FnDef {
 fn type_param_to_info(tp: &husk_ast::TypeParam) -> TypeParamInfo {
     TypeParamInfo {
         name: tp.name.name.clone(),
-        bounds: tp.bounds.iter().map(type_expr_to_trait_name).collect(),
-    }
-}
-
-/// Extract the trait name from a TypeExpr (for bounds).
-fn type_expr_to_trait_name(ty: &husk_ast::TypeExpr) -> String {
-    use husk_ast::TypeExprKind;
-    match &ty.kind {
-        TypeExprKind::Named(name) => name.name.clone(),
-        TypeExprKind::Generic { name, args } => {
-            let arg_strs: Vec<String> = args.iter().map(type_expr_to_trait_name).collect();
-            format!("{}<{}>", name.name, arg_strs.join(", "))
-        }
-        TypeExprKind::Function { .. } => "Fn".to_string(), // Simplified
-        TypeExprKind::Array(elem) => format!("[{}]", type_expr_to_trait_name(elem)),
-        TypeExprKind::Tuple(types) => {
-            let type_strs: Vec<String> = types.iter().map(type_expr_to_trait_name).collect();
-            format!("({})", type_strs.join(", "))
-        }
-        TypeExprKind::ImplTrait { trait_ty } => type_expr_to_trait_name(trait_ty),
+        bounds: tp.bounds.iter().map(TypeExpr::trait_key).collect(),
     }
 }
 
@@ -787,32 +754,6 @@ fn is_generic_type_param(inner: &str) -> bool {
     inner.len() == 1 && inner.chars().next().is_some_and(|c| c.is_uppercase())
 }
 
-/// Extract a simple type name from a TypeExpr (for impl/trait lookups).
-fn type_expr_to_name(ty: &TypeExpr) -> String {
-    match &ty.kind {
-        TypeExprKind::Named(ident) => ident.name.clone(),
-        TypeExprKind::Generic { name, args } => {
-            if args.is_empty() {
-                name.name.clone()
-            } else {
-                let args_str = args
-                    .iter()
-                    .map(type_expr_to_name)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("{}<{}>", name.name, args_str)
-            }
-        }
-        TypeExprKind::Function { .. } => "<fn>".to_string(),
-        TypeExprKind::Array(elem) => format!("[{}]", type_expr_to_name(elem)),
-        TypeExprKind::Tuple(types) => {
-            let type_strs: Vec<String> = types.iter().map(type_expr_to_name).collect();
-            format!("({})", type_strs.join(", "))
-        }
-        TypeExprKind::ImplTrait { trait_ty } => type_expr_to_name(trait_ty),
-    }
-}
-
 /// Get the canonical name for a primitive type.
 /// Used to look up impl blocks for primitive types (e.g., `impl String { ... }`).
 fn primitive_type_name(p: &PrimitiveType) -> &'static str {
@@ -992,7 +933,7 @@ impl TypeChecker {
                     };
                     let fields_str = fields
                         .iter()
-                        .map(|f| format!("    {}: {}", f.name.name, Self::format_type_expr(&f.ty)))
+                        .map(|f| format!("    {}: {}", f.name.name, f.ty))
                         .collect::<Vec<_>>()
                         .join(",\n");
                     let signature = if fields.is_empty() {
@@ -1064,7 +1005,7 @@ impl TypeChecker {
                                 EnumVariantFields::Tuple(types) => {
                                     let types_str = types
                                         .iter()
-                                        .map(Self::format_type_expr)
+                                        .map(ToString::to_string)
                                         .collect::<Vec<_>>()
                                         .join(", ");
                                     format!("    {}({})", variant_name, types_str)
@@ -1076,7 +1017,7 @@ impl TypeChecker {
                                             format!(
                                                 "{}: {}",
                                                 f.name.name,
-                                                Self::format_type_expr(&f.ty)
+                                                ToString::to_string(&f.ty)
                                             )
                                         })
                                         .collect::<Vec<_>>()
@@ -1137,7 +1078,7 @@ impl TypeChecker {
                                         let bounds = p
                                             .bounds
                                             .iter()
-                                            .map(Self::format_type_expr)
+                                            .map(ToString::to_string)
                                             .collect::<Vec<_>>()
                                             .join(" + ");
                                         format!("{}: {}", p.name.name, bounds)
@@ -1149,14 +1090,12 @@ impl TypeChecker {
                     };
                     let params_str = params
                         .iter()
-                        .map(|p| {
-                            format!("{}: {}", p.name.name, TypeChecker::format_type_expr(&p.ty))
-                        })
+                        .map(|p| format!("{}: {}", p.name.name, p.ty))
                         .collect::<Vec<_>>()
                         .join(", ");
                     let ret_str = ret_type
                         .as_ref()
-                        .map(TypeChecker::format_type_expr)
+                        .map(ToString::to_string)
                         .unwrap_or_else(|| "()".to_string());
                     let signature = format!(
                         "fn {}{}({}) -> {}",
@@ -1288,7 +1227,7 @@ impl TypeChecker {
                             }
                             husk_ast::ExternItemKind::Impl { self_ty, items, .. } => {
                                 // Handle impl blocks inside extern blocks - register methods on the type
-                                let self_ty_name = type_expr_to_name(self_ty);
+                                let self_ty_name = TypeExpr::trait_key(self_ty);
                                 let mut methods = HashMap::new();
                                 let mut properties = HashMap::new();
                                 for item in items {
@@ -1355,7 +1294,7 @@ impl TypeChecker {
                         supertraits: trait_def
                             .supertraits
                             .iter()
-                            .map(type_expr_to_name)
+                            .map(TypeExpr::trait_key)
                             .collect(),
                         methods,
                     };
@@ -1368,8 +1307,8 @@ impl TypeChecker {
                     );
                 }
                 ItemKind::Impl(impl_block) => {
-                    let self_ty_name = type_expr_to_name(&impl_block.self_ty);
-                    let trait_name = impl_block.trait_ref.as_ref().map(type_expr_to_name);
+                    let self_ty_name = TypeExpr::trait_key(&impl_block.self_ty);
+                    let trait_name = impl_block.trait_ref.as_ref().map(TypeExpr::trait_key);
 
                     let mut methods = HashMap::new();
                     let mut properties = HashMap::new();
@@ -1813,45 +1752,6 @@ impl TypeChecker {
         }
     }
 
-    /// Format a TypeExpr as a human-readable string for hover information.
-    fn format_type_expr(ty: &TypeExpr) -> String {
-        match &ty.kind {
-            TypeExprKind::Named(ident) => ident.name.clone(),
-            TypeExprKind::Generic { name, args } => {
-                if args.is_empty() {
-                    name.name.clone()
-                } else {
-                    let args_str = args
-                        .iter()
-                        .map(Self::format_type_expr)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("{}<{}>", name.name, args_str)
-                }
-            }
-            TypeExprKind::Function { params, ret } => {
-                let params_str = params
-                    .iter()
-                    .map(Self::format_type_expr)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("fn({}) -> {}", params_str, Self::format_type_expr(ret))
-            }
-            TypeExprKind::Array(elem) => format!("[{}]", Self::format_type_expr(elem)),
-            TypeExprKind::Tuple(types) => {
-                let types_str = types
-                    .iter()
-                    .map(Self::format_type_expr)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("({})", types_str)
-            }
-            TypeExprKind::ImplTrait { trait_ty } => {
-                format!("impl {}", Self::format_type_expr(trait_ty))
-            }
-        }
-    }
-
     fn resolve_named_type(
         &mut self,
         ident: &Ident,
@@ -2106,7 +2006,7 @@ impl<'a> FnContext<'a> {
         self.tcx.name_resolution.insert(key, resolved);
         self.tcx
             .add_reference(name, ReferenceKind::Variable, ident.span.clone());
-        let type_str = self.format_type(&binding.ty);
+        let type_str = format_type(&binding.ty);
         if Some(&ident.span) != binding.definition.as_ref() {
             self.tcx.type_resolution.insert(key, type_str.clone());
         }
@@ -2493,8 +2393,8 @@ impl<'a> FnContext<'a> {
                         self.tcx.errors.push(SemanticError {
                             message: format!(
                                 "mismatched types in match arms: expected `{}`, found `{}`",
-                                self.format_type(expected),
-                                self.format_type(&arm_ty)
+                                format_type(expected),
+                                format_type(&arm_ty)
                             ),
                             span: arm.expr.span.clone(),
                         });
@@ -2664,7 +2564,7 @@ impl<'a> FnContext<'a> {
                         self.tcx.errors.push(SemanticError {
                             message: format!(
                                 "expected tuple type for tuple pattern, found `{}`",
-                                self.format_type(scrut_ty)
+                                format_type(scrut_ty)
                             ),
                             span: pat.span.clone(),
                         });
@@ -2698,8 +2598,8 @@ impl<'a> FnContext<'a> {
                             self.tcx.errors.push(SemanticError {
                                 message: format!(
                                     "mismatched types in `let`: expected `{}`, found `{}`",
-                                    self.format_type(&a),
-                                    self.format_type(&v)
+                                    format_type(&a),
+                                    format_type(&v)
                                 ),
                                 span: stmt.span.clone(),
                             });
@@ -2890,7 +2790,7 @@ impl<'a> FnContext<'a> {
                 // Record iterable type for codegen (needed for Range iteration)
                 self.tcx.type_resolution.insert(
                     (iterable.span.range.start, iterable.span.range.end),
-                    self.format_type(&iter_ty),
+                    format_type(&iter_ty),
                 );
 
                 // Extract element type from iterable ([T], Vec<T>, Range<T>, String)
@@ -3067,15 +2967,13 @@ impl<'a> FnContext<'a> {
                     let params_str = fn_def
                         .params
                         .iter()
-                        .map(|p| {
-                            format!("{}: {}", p.name.name, TypeChecker::format_type_expr(&p.ty))
-                        })
+                        .map(|p| format!("{}: {}", p.name.name, p.ty))
                         .collect::<Vec<_>>()
                         .join(", ");
                     let ret_str = fn_def
                         .ret_type
                         .as_ref()
-                        .map(TypeChecker::format_type_expr)
+                        .map(ToString::to_string)
                         .unwrap_or_else(|| "()".to_string());
                     self.tcx.hover_info.insert(
                         (id.span.range.start, id.span.range.end),
@@ -3272,7 +3170,7 @@ impl<'a> FnContext<'a> {
                         for (argument, ty) in args.iter().zip(&arg_tys) {
                             self.tcx.type_resolution.insert(
                                 (argument.span.range.start, argument.span.range.end),
-                                self.format_type(ty),
+                                format_type(ty),
                             );
                         }
                         let matching =
@@ -3318,7 +3216,7 @@ impl<'a> FnContext<'a> {
                         self.tcx.errors.push(SemanticError {
                             message: format!(
                                 "cannot call non-function type `{}`",
-                                self.format_type(&other)
+                                format_type(&other)
                             ),
                             span: expr.span.clone(),
                         });
@@ -3409,7 +3307,7 @@ impl<'a> FnContext<'a> {
                             // Get the substituted type for this type parameter
                             if let Some(concrete_type) = substitutions.get(&type_param.name) {
                                 // Extract the type name for trait lookup
-                                let concrete_type_name = Self::type_to_name(concrete_type);
+                                let concrete_type_name = trait_key(concrete_type);
 
                                 // Check each trait bound
                                 for bound in &type_param.bounds {
@@ -3441,7 +3339,7 @@ impl<'a> FnContext<'a> {
                     // Check first two arguments for PartialEq
                     for (i, arg) in args.iter().take(2).enumerate() {
                         let arg_ty = self.check_expr(arg);
-                        let arg_type_name = Self::type_to_name(&arg_ty);
+                        let arg_type_name = trait_key(&arg_ty);
 
                         // Skip if type is JsValue or an extern type (already opaque)
                         if arg_type_name != "JsValue"
@@ -3481,7 +3379,7 @@ impl<'a> FnContext<'a> {
                         Type::Array(_) | Type::Primitive(PrimitiveType::String) => {
                             let field_ty = Type::Primitive(PrimitiveType::I32);
                             // Register hover info for .length field
-                            let base_name = self.format_type(&base_ty);
+                            let base_name = format_type(&base_ty);
                             self.tcx.hover_info.insert(
                                 (member.span.range.start, member.span.range.end),
                                 HoverInfo {
@@ -3511,7 +3409,7 @@ impl<'a> FnContext<'a> {
                             .cloned()
                             .unwrap_or(Type::Primitive(PrimitiveType::I32))
                     };
-                    let type_str = self.format_type(&field_ty);
+                    let type_str = format_type(&field_ty);
                     self.tcx.hover_info.insert(
                         (member.span.range.start, member.span.range.end),
                         HoverInfo {
@@ -3538,7 +3436,7 @@ impl<'a> FnContext<'a> {
                         let _ = args;
                         let field_ty = self.tcx.resolve_type_expr(field_ty_expr, &def.type_params);
                         // Register hover info for struct field access
-                        let type_str = self.format_type(&field_ty);
+                        let type_str = format_type(&field_ty);
                         self.tcx.hover_info.insert(
                             (member.span.range.start, member.span.range.end),
                             HoverInfo {
@@ -3634,7 +3532,7 @@ impl<'a> FnContext<'a> {
 
                 // Record receiver type for codegen (used for js_name resolution)
                 // This allows codegen to know when a method is called on a known stdlib type
-                let receiver_type_name = self.format_type(&receiver_ty);
+                let receiver_type_name = format_type(&receiver_ty);
                 self.tcx.type_resolution.insert(
                     (receiver.span.range.start, receiver.span.range.end),
                     receiver_type_name,
@@ -3850,7 +3748,7 @@ impl<'a> FnContext<'a> {
                         self.tcx.errors.push(SemanticError {
                             message: format!(
                                 "cannot call `to_array()` on tuple with mixed types `{}`",
-                                self.format_type(&receiver_ty)
+                                format_type(&receiver_ty)
                             ),
                             span: expr.span.clone(),
                         });
@@ -3948,7 +3846,7 @@ impl<'a> FnContext<'a> {
                                 message: format!(
                                     "method `{}` is ambiguous for type `{}`",
                                     method_name,
-                                    self.format_type(&receiver_ty)
+                                    format_type(&receiver_ty)
                                 ),
                                 span: method.span.clone(),
                             });
@@ -4013,7 +3911,7 @@ impl<'a> FnContext<'a> {
                                 message: format!(
                                     "no method named `{}` found for type `{}`",
                                     method_name,
-                                    self.format_type(&receiver_ty)
+                                    format_type(&receiver_ty)
                                 ),
                                 span: method.span.clone(),
                             });
@@ -4103,8 +4001,8 @@ impl<'a> FnContext<'a> {
                             self.tcx.errors.push(SemanticError {
                                 message: format!(
                                     "cannot compare `{}` with `{}`",
-                                    self.format_type(&left_ty),
-                                    self.format_type(&right_ty)
+                                    format_type(&left_ty),
+                                    format_type(&right_ty)
                                 ),
                                 span: expr.span.clone(),
                             });
@@ -4149,8 +4047,8 @@ impl<'a> FnContext<'a> {
                     self.tcx.errors.push(SemanticError {
                         message: format!(
                             "if/else branches must have the same type, found `{}` and `{}`",
-                            self.format_type(&then_ty),
-                            self.format_type(&else_ty)
+                            format_type(&then_ty),
+                            format_type(&else_ty)
                         ),
                         span: expr.span.clone(),
                     });
@@ -4344,10 +4242,7 @@ impl<'a> FnContext<'a> {
                         }
                         _ => {
                             self.tcx.errors.push(SemanticError {
-                                message: format!(
-                                    "cannot slice type `{}`",
-                                    self.format_type(&base_ty)
-                                ),
+                                message: format!("cannot slice type `{}`", format_type(&base_ty)),
                                 span: base.span.clone(),
                             });
                             Type::unit()
@@ -4370,7 +4265,7 @@ impl<'a> FnContext<'a> {
                         self.tcx.errors.push(SemanticError {
                             message: format!(
                                 "array index must be integer, found `{}`",
-                                self.format_type(&index_ty)
+                                format_type(&index_ty)
                             ),
                             span: index.span.clone(),
                         });
@@ -4400,7 +4295,7 @@ impl<'a> FnContext<'a> {
                             self.tcx.errors.push(SemanticError {
                                 message: format!(
                                     "cannot index into type `{}`",
-                                    self.format_type(&base_ty)
+                                    format_type(&base_ty)
                                 ),
                                 span: base.span.clone(),
                             });
@@ -4432,7 +4327,7 @@ impl<'a> FnContext<'a> {
                         self.tcx.errors.push(SemanticError {
                             message: format!(
                                 "range start must be an integer (i32 or i64), found {}",
-                                self.format_type(&start_ty)
+                                format_type(&start_ty)
                             ),
                             span: start_expr.span.clone(),
                         });
@@ -4454,7 +4349,7 @@ impl<'a> FnContext<'a> {
                         self.tcx.errors.push(SemanticError {
                             message: format!(
                                 "range end must be an integer (i32 or i64), found {}",
-                                self.format_type(&end_ty)
+                                format_type(&end_ty)
                             ),
                             span: end_expr.span.clone(),
                         });
@@ -4538,15 +4433,15 @@ impl<'a> FnContext<'a> {
                     let message = if let Some(hint) = hint {
                         format!(
                             "cannot cast `{}` to `{}`; {}",
-                            self.format_type(&inner_ty),
-                            self.format_type(&target),
+                            format_type(&inner_ty),
+                            format_type(&target),
                             hint
                         )
                     } else {
                         format!(
                             "cannot cast `{}` to `{}`",
-                            self.format_type(&inner_ty),
-                            self.format_type(&target)
+                            format_type(&inner_ty),
+                            format_type(&target)
                         )
                     };
 
@@ -4586,7 +4481,7 @@ impl<'a> FnContext<'a> {
                         self.tcx.errors.push(SemanticError {
                             message: format!(
                                 "type `{}` cannot be indexed with a tuple field access; expected a tuple",
-                                self.format_type(&base_ty)
+                                format_type(&base_ty)
                             ),
                             span: base.span.clone(),
                         });
@@ -4625,7 +4520,7 @@ impl<'a> FnContext<'a> {
                             "the `?` operator can only be used in a function that returns `Result` or `Option`\n\
                              {} returns `{}`",
                             fn_context,
-                            self.format_type(&self.ret_ty)
+                            format_type(&self.ret_ty)
                         ),
                         span: expr.span.clone(),
                     });
@@ -4641,7 +4536,7 @@ impl<'a> FnContext<'a> {
                                 message: format!(
                                     "cannot use `?` on a `Result` value in a function that returns `{}`. \
                                      Use `?` on `Result` values only in functions that return `Result`",
-                                    self.format_type(&self.ret_ty)
+                                    format_type(&self.ret_ty)
                                 ),
                                 span: expr.span.clone(),
                             });
@@ -4656,7 +4551,7 @@ impl<'a> FnContext<'a> {
                                 message: format!(
                                     "cannot use `?` on an `Option` value in a function that returns `{}`. \
                                      Use `?` on `Option` values only in functions that return `Option`",
-                                    self.format_type(&self.ret_ty)
+                                    format_type(&self.ret_ty)
                                 ),
                                 span: expr.span.clone(),
                             });
@@ -4668,7 +4563,7 @@ impl<'a> FnContext<'a> {
                         self.tcx.errors.push(SemanticError {
                             message: format!(
                                 "the `?` operator can only be applied to values of type `Result` or `Option`, found `{}`",
-                                self.format_type(&inner_ty)
+                                format_type(&inner_ty)
                             ),
                             span: expr.span.clone(),
                         });
@@ -4784,17 +4679,16 @@ impl<'a> FnContext<'a> {
                     self.tcx.errors.push(SemanticError {
                         message: format!(
                             "the trait `From<{}>` is not implemented for `{}`",
-                            self.format_type(&receiver_ty),
-                            self.format_type(&target)
+                            format_type(&receiver_ty),
+                            format_type(&target)
                         ),
                         span: span.clone(),
                     });
                 }
                 // Record the resolved type for codegen
-                self.tcx.type_resolution.insert(
-                    (span.range.start, span.range.end),
-                    self.format_type(&target),
-                );
+                self.tcx
+                    .type_resolution
+                    .insert((span.range.start, span.range.end), format_type(&target));
                 target
             }
             None => {
@@ -4824,7 +4718,7 @@ impl<'a> FnContext<'a> {
             self.tcx.errors.push(SemanticError {
                 message: format!(
                     "`.parse()` is only available on `String`, found `{}`",
-                    self.format_type(&receiver_ty)
+                    format_type(&receiver_ty)
                 ),
                 span: span.clone(),
             });
@@ -4854,16 +4748,15 @@ impl<'a> FnContext<'a> {
                     self.tcx.errors.push(SemanticError {
                         message: format!(
                             "the trait `TryFrom<String>` is not implemented for `{}`",
-                            self.format_type(&target)
+                            format_type(&target)
                         ),
                         span: span.clone(),
                     });
                 }
                 // Record the resolved type for codegen
-                self.tcx.type_resolution.insert(
-                    (span.range.start, span.range.end),
-                    self.format_type(&target),
-                );
+                self.tcx
+                    .type_resolution
+                    .insert((span.range.start, span.range.end), format_type(&target));
                 // parse() returns Result<TargetType, String>
                 Type::Named {
                     name: "Result".to_string(),
@@ -4912,17 +4805,16 @@ impl<'a> FnContext<'a> {
                     self.tcx.errors.push(SemanticError {
                         message: format!(
                             "the trait `TryFrom<{}>` is not implemented for `{}`",
-                            self.format_type(&receiver_ty),
-                            self.format_type(&target)
+                            format_type(&receiver_ty),
+                            format_type(&target)
                         ),
                         span: span.clone(),
                     });
                 }
                 // Record the resolved type for codegen
-                self.tcx.type_resolution.insert(
-                    (span.range.start, span.range.end),
-                    self.format_type(&target),
-                );
+                self.tcx
+                    .type_resolution
+                    .insert((span.range.start, span.range.end), format_type(&target));
                 Type::Named {
                     name: "Result".to_string(),
                     args: vec![target, Type::Primitive(PrimitiveType::String)],
@@ -4970,20 +4862,18 @@ impl<'a> FnContext<'a> {
         match collection_ty {
             Some(collection) => {
                 // Record the resolved type for codegen
-                self.tcx.type_resolution.insert(
-                    (span.range.start, span.range.end),
-                    self.format_type(&collection),
-                );
+                self.tcx
+                    .type_resolution
+                    .insert((span.range.start, span.range.end), format_type(&collection));
                 collection
             }
             None => {
                 // Default to array if no type annotation
                 // This allows iter.collect() to work without explicit type
                 let array_ty = Type::Array(Box::new(elem_ty.clone()));
-                self.tcx.type_resolution.insert(
-                    (span.range.start, span.range.end),
-                    self.format_type(&array_ty),
-                );
+                self.tcx
+                    .type_resolution
+                    .insert((span.range.start, span.range.end), format_type(&array_ty));
                 array_ty
             }
         }
@@ -5137,7 +5027,7 @@ impl<'a> FnContext<'a> {
                                 self.tcx.errors.push(SemanticError {
                                     message: format!(
                                         "take/skip count must be an integer, found `{}`",
-                                        self.format_type(&count_ty)
+                                        format_type(&count_ty)
                                     ),
                                     span: args[0].span.clone(),
                                 });
@@ -5182,8 +5072,8 @@ impl<'a> FnContext<'a> {
 
     /// Check whether `TargetType` implements `From<SourceType>`.
     fn type_implements_from(&self, target: &Type, source: &Type) -> bool {
-        let target_name = self.format_type(target);
-        let source_name = self.format_type(source);
+        let target_name = format_type(target);
+        let source_name = format_type(source);
 
         for impl_info in &self.tcx.env.impls {
             if impl_info.self_ty_name == target_name
@@ -5207,8 +5097,8 @@ impl<'a> FnContext<'a> {
 
     /// Check whether `TargetType` implements `TryFrom<SourceType>`.
     fn type_implements_try_from(&self, target: &Type, source: &Type) -> bool {
-        let target_name = self.format_type(target);
-        let source_name = self.format_type(source);
+        let target_name = format_type(target);
+        let source_name = format_type(source);
 
         for impl_info in &self.tcx.env.impls {
             if impl_info.self_ty_name == target_name
@@ -5357,48 +5247,6 @@ impl<'a> FnContext<'a> {
         Type::Function {
             params: param_types,
             ret: Box::new(actual_ret_ty),
-        }
-    }
-
-    fn format_type(&self, ty: &Type) -> String {
-        // Delegate to the free function to avoid duplication
-        format_type(ty)
-    }
-
-    /// Convert a Type to a string name for trait lookup.
-    fn type_to_name(ty: &Type) -> String {
-        match ty {
-            Type::Named { name, args } => {
-                if args.is_empty() {
-                    name.clone()
-                } else {
-                    let arg_strs: Vec<String> = args.iter().map(Self::type_to_name).collect();
-                    format!("{}<{}>", name, arg_strs.join(", "))
-                }
-            }
-            Type::Primitive(prim) => match prim {
-                PrimitiveType::I32 => "i32".to_string(),
-                PrimitiveType::I64 => "i64".to_string(),
-                PrimitiveType::F64 => "f64".to_string(),
-                PrimitiveType::Bool => "bool".to_string(),
-                PrimitiveType::String => "String".to_string(),
-                PrimitiveType::Unit => "()".to_string(),
-            },
-            Type::Array(elem) => format!("[{}]", Self::type_to_name(elem)),
-            Type::Function { params, ret } => {
-                let param_strs: Vec<String> = params.iter().map(Self::type_to_name).collect();
-                format!(
-                    "fn({}) -> {}",
-                    param_strs.join(", "),
-                    Self::type_to_name(ret)
-                )
-            }
-            Type::Var(id) => format!("?{}", id.0),
-            Type::Tuple(elements) => {
-                let elem_strs: Vec<String> = elements.iter().map(Self::type_to_name).collect();
-                format!("({})", elem_strs.join(", "))
-            }
-            Type::ImplTrait { trait_ty } => Self::type_to_name(trait_ty),
         }
     }
 
@@ -6113,7 +5961,7 @@ impl Resolver {
                         husk_ast::ExternItemKind::Impl { self_ty, .. } => {
                             // Impl blocks inside extern don't define a named symbol,
                             // but we track them with a synthetic name
-                            let self_ty_name = type_expr_to_name(self_ty);
+                            let self_ty_name = TypeExpr::trait_key(self_ty);
                             let impl_name = format!("<extern impl {}>", self_ty_name);
                             let synth_ident = Ident {
                                 name: impl_name,
@@ -6131,9 +5979,9 @@ impl Resolver {
             ItemKind::Impl(impl_block) => {
                 // Impl blocks don't define a named symbol, but we track them
                 // We can use a synthetic name for debugging/tracking
-                let self_ty_name = type_expr_to_name(&impl_block.self_ty);
+                let self_ty_name = TypeExpr::trait_key(&impl_block.self_ty);
                 let impl_name = if let Some(trait_ref) = &impl_block.trait_ref {
-                    let trait_name = type_expr_to_name(trait_ref);
+                    let trait_name = TypeExpr::trait_key(trait_ref);
                     format!("<impl {} for {}>", trait_name, self_ty_name)
                 } else {
                     format!("<impl {}>", self_ty_name)
@@ -6320,6 +6168,24 @@ mod tests {
         TypeExpr {
             kind: TypeExprKind::Named(id.clone()),
             span: id.span,
+        }
+    }
+
+    #[test]
+    fn a_function_type_in_a_bound_matches_only_the_same_signature() {
+        for ty in ["i32", "i64"] {
+            let source = format!(
+                "trait Marker<F> {{}} struct Flag {{}} impl Marker<fn(i32) -> i32> for Flag {{}} fn need<X: Marker<fn({ty}) -> i32>>(x:X) -> bool {{ true }} fn run()->bool {{ need(Flag {{}}) }}"
+            );
+            let parsed = parse_str(&source);
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            let result = analyze_file(&parsed.file.unwrap());
+            assert_eq!(
+                result.type_errors.is_empty(),
+                ty == "i32",
+                "{:?}",
+                result.type_errors
+            );
         }
     }
 
