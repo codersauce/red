@@ -374,45 +374,7 @@ pub enum SemanticProfile {
 
 /// Run semantic analysis (name resolution + type checking) over the given file with options.
 pub fn analyze_file_with_options(file: &File, opts: SemanticOptions) -> SemanticResult {
-    // Filter items based on cfg predicates
-    let filtered_file = filtered_items_by_cfg(file, &opts.cfg_flags);
-
-    let symbols = ModuleSymbols::from_file(&filtered_file);
-
-    let mut checker = TypeChecker::new(opts.profile, opts.module_path.clone());
-    if opts.prelude {
-        let prelude = prelude_file(opts.profile);
-        checker.build_type_env(prelude);
-        if opts.profile == SemanticProfile::LegacyJavaScript {
-            checker.build_type_env(js_globals_file());
-        }
-    }
-    checker.build_type_env(&filtered_file);
-    let (
-        type_errors,
-        name_resolution,
-        type_resolution,
-        variant_calls,
-        variant_patterns,
-        hover_info,
-        references,
-    ) = checker.check_file(&filtered_file);
-    let mut result = SemanticResult {
-        symbols,
-        type_errors,
-        name_resolution,
-        type_resolution,
-        variant_calls,
-        variant_patterns,
-        hover_info,
-        references,
-    };
-    if opts.profile == SemanticProfile::Native {
-        result
-            .type_errors
-            .extend(native_profile_errors(&filtered_file));
-    }
-    result
+    analyze_file_with_declarations_and_options(file, &[], opts)
 }
 
 /// Run full semantic analysis with the stdlib prelude enabled (default).
@@ -4277,104 +4239,7 @@ impl<'a> FnContext<'a> {
                     args: Vec::new(),
                 }
             }
-            ExprKind::FormatPrint {
-                format,
-                args,
-                newline: _,
-            } => {
-                // Count placeholders (excluding escaped braces which are literals)
-                let mut placeholders: Vec<&husk_ast::FormatPlaceholder> = Vec::new();
-                for segment in &format.segments {
-                    if let FormatSegment::Placeholder(ph) = segment {
-                        placeholders.push(ph);
-                    }
-                }
-
-                // Check for mixing explicit numeric positions (like {0}) with implicit positions ({}).
-                // Named placeholders like {x} are allowed to mix with implicit {} since the parser
-                // synthesizes arguments for them separately.
-                let has_explicit_numeric_position = placeholders
-                    .iter()
-                    .any(|ph| ph.position.is_some() && ph.name.is_none());
-                let has_implicit_position = placeholders
-                    .iter()
-                    .any(|ph| ph.position.is_none() && ph.name.is_none());
-
-                if has_explicit_numeric_position && has_implicit_position {
-                    self.tcx.errors.push(SemanticError {
-                        message: "cannot mix positional and implicit argument indexing".to_string(),
-                        span: format.span.clone(),
-                    });
-                }
-
-                // Validate argument count
-                // Named placeholders have synthesized arguments with explicit positions
-                let has_explicit_position = placeholders.iter().any(|ph| ph.position.is_some());
-                if has_explicit_position {
-                    // With explicit positions, check that all indices are in bounds
-                    for ph in &placeholders {
-                        if let Some(pos) = ph.position
-                            && pos >= args.len()
-                        {
-                            self.tcx.errors.push(SemanticError {
-                                    message: format!(
-                                        "positional argument {} is out of range (only {} argument(s) provided)",
-                                        pos,
-                                        args.len()
-                                    ),
-                                    span: ph.span.clone(),
-                                });
-                        }
-                    }
-                } else {
-                    // With implicit positions, count must match exactly
-                    let placeholder_count = placeholders.len();
-                    if placeholder_count != args.len() {
-                        self.tcx.errors.push(SemanticError {
-                            message: format!(
-                                "format string requires {} argument(s), but {} provided",
-                                placeholder_count,
-                                args.len()
-                            ),
-                            span: expr.span.clone(),
-                        });
-                    }
-                }
-
-                // Type-check all format arguments
-                let arg_types: Vec<Type> = args.iter().map(|arg| self.check_expr(arg)).collect();
-
-                // Validate type compatibility for numeric format specifiers
-                for (i, ph) in placeholders.iter().enumerate() {
-                    let arg_index = ph.position.unwrap_or(i);
-                    if let Some(arg_ty) = arg_types.get(arg_index) {
-                        // Numeric format specifiers require i32
-                        if let Some(ty_char) = ph.spec.ty {
-                            match ty_char {
-                                'x' | 'X' | 'b' | 'o' => {
-                                    if !matches!(arg_ty, Type::Primitive(PrimitiveType::I32)) {
-                                        self.tcx.errors.push(SemanticError {
-                                            message: format!(
-                                                "format specifier `:{ty_char}` requires numeric type, found `{arg_ty:?}`"
-                                            ),
-                                            span: ph.span.clone(),
-                                        });
-                                    }
-                                }
-                                '?' => {
-                                    // Debug format works with any type
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-
-                // println returns unit
-                Type::Primitive(PrimitiveType::Unit)
-            }
-            ExprKind::Format { format, args } => {
-                // Same validation as FormatPrint
+            ExprKind::FormatPrint { format, args, .. } | ExprKind::Format { format, args } => {
                 let mut placeholders: Vec<&husk_ast::FormatPlaceholder> = Vec::new();
                 for segment in &format.segments {
                     if let FormatSegment::Placeholder(ph) = segment {
@@ -4402,10 +4267,10 @@ impl<'a> FnContext<'a> {
                 // Named placeholders have synthesized arguments with explicit positions
                 let has_explicit_position = placeholders.iter().any(|ph| ph.position.is_some());
                 if has_explicit_position {
+                    let mut next_argument = 0;
                     for ph in &placeholders {
-                        if let Some(pos) = ph.position
-                            && pos >= args.len()
-                        {
+                        let pos = ph.argument_index(&mut next_argument);
+                        if pos >= args.len() {
                             self.tcx.errors.push(SemanticError {
                                     message: format!(
                                         "positional argument {} is out of range (only {} argument(s) provided)",
@@ -4432,30 +4297,29 @@ impl<'a> FnContext<'a> {
 
                 let arg_types: Vec<Type> = args.iter().map(|arg| self.check_expr(arg)).collect();
 
-                for (i, ph) in placeholders.iter().enumerate() {
-                    let arg_index = ph.position.unwrap_or(i);
-                    if let Some(arg_ty) = arg_types.get(arg_index)
-                        && let Some(ty_char) = ph.spec.ty
+                let mut next_argument = 0;
+                for ph in &placeholders {
+                    let index = ph.argument_index(&mut next_argument);
+                    if let Some(ty_char @ ('x' | 'X' | 'b' | 'o')) = ph.spec.ty
+                        && let Some(arg_ty) = arg_types.get(index)
+                        && !matches!(
+                            arg_ty,
+                            Type::Primitive(PrimitiveType::I32 | PrimitiveType::I64)
+                        )
                     {
-                        match ty_char {
-                            'x' | 'X' | 'b' | 'o' => {
-                                if !matches!(arg_ty, Type::Primitive(PrimitiveType::I32)) {
-                                    self.tcx.errors.push(SemanticError {
-                                            message: format!(
-                                                "format specifier `:{ty_char}` requires numeric type, found `{arg_ty:?}`"
-                                            ),
-                                            span: ph.span.clone(),
-                                        });
-                                }
-                            }
-                            '?' => {}
-                            _ => {}
-                        }
+                        self.tcx.errors.push(SemanticError {
+                            message: format!(
+                                "format specifier `:{ty_char}` requires numeric type, found `{arg_ty:?}`"
+                            ),
+                            span: ph.span.clone(),
+                        });
                     }
                 }
-
-                // format returns String
-                Type::Primitive(PrimitiveType::String)
+                if matches!(expr.kind, ExprKind::Format { .. }) {
+                    Type::Primitive(PrimitiveType::String)
+                } else {
+                    Type::unit()
+                }
             }
             ExprKind::Closure {
                 params,

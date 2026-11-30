@@ -5727,11 +5727,7 @@ fn format_husk_values(format: &husk_ast::FormatString, values: &[Value]) -> anyh
                         "named format placeholder `{{{name}}}` is not supported without named arguments"
                     );
                 }
-                let index = placeholder.position.unwrap_or_else(|| {
-                    let index = next_argument;
-                    next_argument += 1;
-                    index
-                });
+                let index = placeholder.argument_index(&mut next_argument);
                 let value = values.get(index).ok_or_else(|| {
                     anyhow::anyhow!("format placeholder references missing argument {index}")
                 })?;

@@ -3076,24 +3076,9 @@ impl<'src> Parser<'src> {
         let mut expr = self.parse_primary()?;
         loop {
             if self.matches_token(&TokenKind::LParen) {
-                // Function call - check if it's a println, print, or format with format string
-                if let ExprKind::Ident(ref id) = expr.kind {
-                    if id.name == "println" {
-                        if let Some(format_expr) = self.try_parse_format_print(&expr, true) {
-                            expr = format_expr;
-                            continue;
-                        }
-                    } else if id.name == "print" {
-                        if let Some(format_expr) = self.try_parse_format_print(&expr, false) {
-                            expr = format_expr;
-                            continue;
-                        }
-                    } else if id.name == "format"
-                        && let Some(format_expr) = self.try_parse_format(&expr)
-                    {
-                        expr = format_expr;
-                        continue;
-                    }
+                if let Some(format_expr) = self.try_parse_format(&expr) {
+                    expr = format_expr;
+                    continue;
                 }
 
                 // Regular function call (no turbofish in this path since we already matched LParen)
@@ -3408,10 +3393,14 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_argument_list(&mut self) -> Vec<Expr> {
-        let mut args = Vec::new();
         if self.matches_token(&TokenKind::RParen) {
-            return args;
+            return Vec::new();
         }
+        self.parse_nonempty_argument_list()
+    }
+
+    fn parse_nonempty_argument_list(&mut self) -> Vec<Expr> {
+        let mut args = Vec::new();
         while let Some(arg) = self.parse_expr() {
             args.push(arg);
             if self.matches_token(&TokenKind::RParen) {
@@ -3448,125 +3437,52 @@ impl<'src> Parser<'src> {
         type_args
     }
 
-    /// Try to parse a println/print call as a FormatPrint expression.
-    /// Returns None if first argument is not a string literal with format placeholders,
-    /// in which case it falls back to a regular Call.
-    /// We're positioned right after the `(` of `println(...)` or `print(...)`.
-    fn try_parse_format_print(&mut self, callee_expr: &Expr, newline: bool) -> Option<Expr> {
-        let start = callee_expr.span.range.start;
-
-        // Check if first token is a string literal
-        let format_tok = self.current().clone();
-        let format_str = match &format_tok.kind {
-            TokenKind::StringLiteral(s) => s.clone(),
-            _ => return None, // Not a string literal, fall back to regular call
+    /// Recognize the literal form of a format call immediately after its opening parenthesis.
+    fn try_parse_format(&mut self, callee: &Expr) -> Option<Expr> {
+        let ExprKind::Ident(id) = &callee.kind else {
+            return None;
         };
-
-        // Parse the format string to check if it has placeholders
-        let format_span = self.ast_span_from(&format_tok.span);
-        let mut parsed_format = self.parse_format_string(&format_str, &format_span);
-
-        // Advance past the format string
+        let newline = match id.name.as_str() {
+            "format" => None,
+            "print" => Some(false),
+            "println" => Some(true),
+            _ => return None,
+        };
+        let token = self.current();
+        let TokenKind::StringLiteral(text) = &token.kind else {
+            return None;
+        };
+        let span = self.ast_span_from(&token.span);
+        let mut format = self.parse_format_string(text, &span);
         self.advance();
-
-        // Collect remaining arguments
-        let mut args = Vec::new();
-        if !self.matches_token(&TokenKind::RParen) {
-            // There are more arguments after the format string
-            if !self.matches_token(&TokenKind::Comma) {
-                self.error_here("expected `,` or `)` after format string");
-                return None;
-            }
-            while let Some(arg) = self.parse_expr() {
-                args.push(arg);
-                if self.matches_token(&TokenKind::RParen) {
-                    break;
-                }
-                if !self.matches_token(&TokenKind::Comma) {
-                    self.error_here("expected `,` or `)` in argument list");
-                    break;
-                }
-            }
-        }
-
-        // Synthesize implicit arguments from named placeholders (Rust-style {var_name})
-        self.synthesize_named_placeholder_args(&mut parsed_format, &mut args);
-
-        let end = self.previous().span.range.end;
-
-        Some(Expr {
-            kind: ExprKind::FormatPrint {
-                format: parsed_format,
+        let mut args = if self.matches_token(&TokenKind::RParen) {
+            Vec::new()
+        } else if self.matches_token(&TokenKind::Comma) {
+            self.parse_nonempty_argument_list()
+        } else {
+            self.error_here("expected `,` or `)` after format string");
+            return None;
+        };
+        self.synthesize_named_placeholder_args(&mut format, &mut args);
+        let kind = match newline {
+            Some(newline) => ExprKind::FormatPrint {
+                format,
                 args,
                 newline,
             },
-            span: Span {
-                range: start..end,
-                file: None,
-            },
-        })
-    }
-
-    /// Try to parse a format call as a Format expression.
-    /// Returns None if first argument is not a string literal with format placeholders,
-    /// in which case it falls back to a regular Call.
-    /// We're positioned right after the `(` of `format(...)`.
-    fn try_parse_format(&mut self, callee_expr: &Expr) -> Option<Expr> {
-        let start = callee_expr.span.range.start;
-
-        // Check if first token is a string literal
-        let format_tok = self.current().clone();
-        let format_str = match &format_tok.kind {
-            TokenKind::StringLiteral(s) => s.clone(),
-            _ => return None, // Not a string literal, fall back to regular call
+            None => ExprKind::Format { format, args },
         };
-
-        // Parse the format string to check if it has placeholders
-        let format_span = self.ast_span_from(&format_tok.span);
-        let mut parsed_format = self.parse_format_string(&format_str, &format_span);
-
-        // Advance past the format string
-        self.advance();
-
-        // Collect remaining arguments
-        let mut args = Vec::new();
-        if !self.matches_token(&TokenKind::RParen) {
-            // There are more arguments after the format string
-            if !self.matches_token(&TokenKind::Comma) {
-                self.error_here("expected `,` or `)` after format string");
-                return None;
-            }
-            while let Some(arg) = self.parse_expr() {
-                args.push(arg);
-                if self.matches_token(&TokenKind::RParen) {
-                    break;
-                }
-                if !self.matches_token(&TokenKind::Comma) {
-                    self.error_here("expected `,` or `)` in argument list");
-                    break;
-                }
-            }
-        }
-
-        // Synthesize implicit arguments from named placeholders (Rust-style {var_name})
-        self.synthesize_named_placeholder_args(&mut parsed_format, &mut args);
-
-        let end = self.previous().span.range.end;
-
         Some(Expr {
-            kind: ExprKind::Format {
-                format: parsed_format,
-                args,
-            },
+            kind,
             span: Span {
-                range: start..end,
+                range: callee.span.range.start..self.previous().span.range.end,
                 file: None,
             },
         })
     }
 
     /// Parse a format string like "Hello, {}! Value: {:x}" into segments.
-    fn parse_format_string(&mut self, s: &str, span: &Span) -> FormatString {
+    fn parse_format_string(&self, s: &str, span: &Span) -> FormatString {
         let mut segments = Vec::new();
         let mut chars = s.chars().peekable();
         let mut current_literal = String::new();

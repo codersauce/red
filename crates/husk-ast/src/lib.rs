@@ -388,6 +388,18 @@ pub struct FormatPlaceholder {
     pub span: Span,
 }
 
+impl FormatPlaceholder {
+    /// Explicit positions (including synthesized captures) leave the
+    /// sequential argument cursor available to the next implicit placeholder.
+    pub fn argument_index(&self, next: &mut usize) -> usize {
+        self.position.unwrap_or_else(|| {
+            let index = *next;
+            *next += 1;
+            index
+        })
+    }
+}
+
 /// Format specifier details like width, precision, alignment, etc.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FormatSpec {

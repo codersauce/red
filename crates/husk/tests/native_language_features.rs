@@ -47,6 +47,45 @@ fn executes_ranges_checked_casts_and_formatting_through_hir() {
 }
 
 #[test]
+fn named_captures_do_not_consume_implicit_format_arguments() {
+    let mut instance = instance(
+        r#"
+        fn render(wide: i64) -> String {
+            let label = "value";
+            print("{label} {:x}", 42);
+            println("{label} {:x}", 42);
+            format("{label} {:x} {label} {:b} {:x}", 42, 3, wide)
+        }
+    "#,
+    );
+    assert_eq!(
+        instance
+            .call("render", &[OwnedValue::I64(1_i64 << 40)])
+            .unwrap(),
+        OwnedValue::String("value 2a value 11 10000000000".into())
+    );
+}
+
+#[test]
+fn captures_cannot_hide_missing_or_mistyped_format_arguments() {
+    let engine = Engine::<()>::builder().build().unwrap();
+    for (call, problem) in [
+        (
+            r#"format("{number} {:x}", "text")"#,
+            "requires numeric type",
+        ),
+        (r#"format("{number} {} {}")"#, "out of range"),
+    ] {
+        let source = format!("fn render() -> String {{ let number = 42; {call} }}");
+        let error = engine
+            .compile_source("features", "features.hk", &source)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(problem), "{error}");
+    }
+}
+
+#[test]
 fn ranges_are_nominal_and_slices_support_open_unicode_bounds() {
     let mut instance = instance(
         r#"
