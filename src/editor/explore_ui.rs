@@ -393,12 +393,6 @@ impl Editor {
         if self.explore_index.is_some() {
             return "An index is already running.".to_string();
         }
-        let Some(root) = self.explore_root() else {
-            return "No directory to index.".to_string();
-        };
-        let registry = self.highlighter.registry().as_ref().clone();
-        let receiver =
-            crate::explore::spawn_index(root, registry, review, base.map(str::to_string));
         let label = if review { "review" } else { "project" };
         let notification = self.notifications.begin_progress(
             crate::notification::NotificationSource::Editor,
@@ -409,6 +403,14 @@ impl Editor {
         );
         match notification {
             Ok(notification) => {
+                let receiver = crate::explore::spawn_index(
+                    self.explore_file_key(),
+                    self.highlighter.registry().as_ref().clone(),
+                    review,
+                    base.map(str::to_string),
+                    #[cfg(test)]
+                    self.explore_index_pause.take(),
+                );
                 self.explore_index = Some(ExploreIndexRun {
                     receiver,
                     notification,
@@ -608,14 +610,6 @@ impl Editor {
             revision,
             receiver,
         });
-    }
-
-    fn explore_root(&self) -> Option<std::path::PathBuf> {
-        let key = self.explore_file_key();
-        if key.starts_with("buffer:") {
-            return crate::explore::repo_root(Path::new("."));
-        }
-        self.explore.root_for(&key)
     }
 
     fn index_summary(review: bool, stats: &crate::explore::ScanStats) -> String {
@@ -1828,7 +1822,6 @@ fn review(owned: bool) -> bool {
 
     #[tokio::test]
     async fn project_index_lets_the_editor_take_input_while_it_runs() {
-        use std::sync::{Arc, Barrier};
         use std::time::{Duration, Instant};
 
         let directory = tempfile::tempdir().unwrap();
@@ -1854,15 +1847,8 @@ fn review(owned: bool) -> bool {
         editor.test_disable_terminal_output();
         let mut screen = RenderBuffer::new(80, 24, &editor.theme.style);
         let mut runtime = crate::plugin::Runtime::new();
-        let barrier = Arc::new(Barrier::new(2));
-        crate::explore::set_index_pause_for_test(Some(barrier.clone()));
-        struct ClearPause;
-        impl Drop for ClearPause {
-            fn drop(&mut self) {
-                crate::explore::set_index_pause_for_test(None);
-            }
-        }
-        let _clear = ClearPause;
+        let (release, pause) = std::sync::mpsc::channel();
+        editor.explore_index_pause = Some(pause);
 
         let started = Instant::now();
         editor
@@ -1894,7 +1880,7 @@ fn review(owned: bool) -> bool {
             .execute(&Action::DeleteBuffer(true), &mut screen, &mut runtime)
             .await
             .unwrap();
-        barrier.wait();
+        release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         while editor.explore_index.is_some() {
             assert!(Instant::now() < deadline, "index did not finish");
