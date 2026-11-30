@@ -81,42 +81,9 @@ mod workspace_paths;
 #[doc(hidden)]
 pub mod test_utils;
 
-use once_cell::sync::OnceCell;
-
-pub use logger::Logger;
+#[doc(hidden)]
+pub use editor::plugin_fixture::run_plugin_worker;
+pub use logger::{Logger, LOGGER};
 pub use lsp::{LspManager, RealLspClient};
 #[doc(hidden)]
 pub use self_check::{run as run_self_check, SelfCheckReport};
-
-#[allow(unused)]
-pub static LOGGER: OnceCell<Option<Logger>> = OnceCell::new();
-
-#[macro_export]
-macro_rules! log {
-    ($($arg:tt)*) => {
-        {
-            if let Some(logger) = $crate::LOGGER
-                .get_or_init(|| $crate::Logger::try_new("red.log").ok())
-                .as_ref()
-            {
-                let log_message = format!($($arg)*);
-                logger.log(&log_message);
-            }
-        }
-    };
-}
-
-#[macro_export]
-macro_rules! log_warn {
-    ($($arg:tt)*) => {
-        {
-            if let Some(logger) = $crate::LOGGER
-                .get_or_init(|| $crate::Logger::try_new("red.log").ok())
-                .as_ref()
-            {
-                let log_message = format!($($arg)*);
-                logger.log_with_level($crate::logger::LogLevel::Warn, &log_message);
-            }
-        }
-    };
-}

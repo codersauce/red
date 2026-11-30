@@ -14,12 +14,30 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub(crate) mod lua_catalog;
 mod lua_bundle;
 use lua_bundle::eject_lua;
 
 use include_dir::{include_dir, Dir};
 
 use crate::cli_style;
+
+pub(crate) fn config_dir() -> PathBuf {
+    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(config_home).join("red");
+    }
+
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            #[allow(deprecated)]
+            std::env::home_dir()
+        })
+        .expect("home directory must be available to locate red config");
+
+    home.join(".config").join("red")
+}
 
 /// Complete configuration defaults embedded in the Red binary.
 pub const DEFAULT_CONFIG: &str = include_str!("../default_config.toml");

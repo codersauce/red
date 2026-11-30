@@ -2,23 +2,18 @@
 
 Use the [system map](../almanac/architecture/system-map.md) to locate owners. Completed changes and test evidence go in the [progress log](ARCHITECTURE_PROGRESS.md).
 
-## Candidates from the initial scan
+## Remaining candidates
 
-| Area | Repeated rule or dependency | Preferred direction |
+| Area | Evidence | Approach to verify |
 | --- | --- | --- |
-| Recovery | Startup and snapshot restore separately identify aliases. Three platforms repeat the bounded read and identity recheck. | Share file identity and read policy, preserve platform-specific opening. |
-| Documents | File and embedded editors extract undo history for replay. The buffer refers to LSP types. | Put transactional edits and replay on the document, protocol conversion at the adapter. |
-| UI | Editor and picker project captures independently. Partial and full renders compose the same row differently. Severity roles and picker styles repeat. | Share capture ordering, row painting and role selection at the existing owners. |
-| Editor dependencies | Window, highlighter, textarea, renderer, services and plugins reach back into the editor for data types or instrumentation. | Move each contract to the domain using it and keep old public paths. |
-| Workspace access | Agent, inline context and LSP share path checks, platform aliases and trusted reads. | Separate shared mechanics from caller-specific read and write grants. |
-| Protocols | UTF-16 offsets, LSP enumeration values, content-length frames and bounded lines have multiple implementations. | Share exact wire rules while preserving individual errors, EOF and retry semantics. |
-| Configuration | Theme loading and persistence diverge across startup, browser and plugin actions. Installed manifests are loaded repeatedly. | Resolve one effective asset and one validated package inventory per operation. |
-| Path cache | The global workspace path index can republish an invalidated scan. | Make the cache editor-owned and retire pending builds on invalidation. |
-| Persistence | Agent continuity and diagnostic cache use similar private JSON stores. | Share the file primitive only where limits, permissions and recovery semantics agree. |
-| Plugins | Source, package, startup and reload repeat activation and rollback. Host schema and feature gates have independent checks. | One activation transaction, one validated source path, one command-feature analysis. |
-| Husk | Tooling imports execution for source declarations. Disk/embedded module discovery, format parsing, semantic checks and value rendering repeat. | Reuse the package and frontend owners while preserving distinct host encodings. |
-| Detach | A prototype owner and server have only test callers. Production protocol types share a module with server lifecycle. | Move behavioral coverage to the production owner, isolate transport data and inspect public compatibility. |
-| Validation | Deletions can evade the changed-path filter. Cargo's root selection omits independent crates. | Test changes in every affected subsystem, enforce dependency direction in ordinary CI. |
+| Plugin loading | Installation and reload disagree on entrypoint format. The 250 ms poll watches a manifest while child modules can change. | Drive single-file and multi-file packages through installation, activation, polling, rejection and repair. |
+| Husk resolution | Embedded and disk packages traverse equivalent module trees separately. | Share module discovery and parsing with separate file backends. Compare diagnostics and ordering from both constructors. |
+| Configuration | Startup and live theme selection repeat asset resolution. Plugin theme changes use a separate text writer. | Reuse the appearance TOML writer and verify exact saved content, comments, reload and failure behavior. |
+| Workspace cache | A global path index can republish an invalidated scan. | Bind each scan to an editor-owned generation and verify invalidation while a worker still owns its slot. |
+| Protocols | UTF-16 offsets, LSP enumeration values, content-length frames and bounded lines have multiple implementations. | Exercise agent and LSP edits, completion, signature help and malformed frames. Preserve protocol-specific error mapping. |
+| Husk compiler | Formatting, trivia and declaration analysis repeat. Host value rendering duplicates interpreter logic. | Share language rules and preserve distinct host JSON, parser diagnostics and formatting results. |
+| Validation | Source deletions can evade selection of the test matrix. Cargo’s root selection misses workspace search tests. | Exercise an actual mixed documentation/deletion diff and check package coverage in CI. |
+| Editor services | Save and save-as repeat formatting logic. Pane transitions clone event payloads. | Trace scheduling, rollback and identifier ownership before merging paths. |
 
 ## Decisions requiring confirmation
 
@@ -28,3 +23,4 @@ Use the [system map](../almanac/architecture/system-map.md) to locate owners. Co
 | Should a window exclusively own cursor and viewport during all editor operations? | Active-window projections, detached rendering, persisted layouts and public fields would all need a coordinated migration. |
 | Should Red replace its Husk VM host integration with the public Engine/Instance API? | Callback handles, legacy language profiles, plugin generations and rollback need an explicit compatibility plan. [Husk status](HUSK_IMPLEMENTATION_STATUS.md) |
 | Should deprecated JavaScript examples, types and harness be retired? | Their historical status is documented and external links may depend on their paths. [Examples](../examples/README.md) |
+| May the two public Rust detach prototype symbols be retired? | Only test harnesses in this repository call HeadlessOwner and serve_connection. The production CLI uses DetachedEditorCore. The in-memory tests can exercise the production owner, but deleting the legacy symbols needs an API decision. |

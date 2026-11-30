@@ -5,6 +5,8 @@
 
 pub(crate) mod catalog;
 pub(crate) mod dialogs;
+pub(crate) mod fixture;
+pub(crate) mod host_api;
 pub mod location;
 
 use crate::buffer::BufferId;

@@ -1,7 +1,7 @@
 //! Lua 5.5 instances. Red resumes a handler only on the editor thread. Each
 //! yielded operation is translated by the same host used by the Husk adapter.
 mod agent;
-pub mod catalog;
+pub(crate) use crate::assets::lua_catalog as catalog;
 mod command;
 pub(crate) use agent::Invocation;
 mod fixture;

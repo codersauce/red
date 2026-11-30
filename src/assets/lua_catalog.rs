@@ -1,5 +1,5 @@
 //! The installed binary is the authority for Lua discovery and editor types.
-use crate::plugin::api::{signature_parameters, HostCall, HOST_API};
+use crate::plugin_contract::host_api::{signature_parameters, HostCall, HOST_API};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -271,7 +271,7 @@ pub fn declarations() -> String {
         let (ns, f) = s.symbol.split_once('.').unwrap_or(("red", &s.symbol));
         groups.entry(ns).or_default().push((s, f));
     }
-    let mut out = include_str!("types.lua").to_string();
+    let mut out = include_str!("../plugin/lua/types.lua").to_string();
     for (name, fields) in &HOST_API.events {
         if name == "editor:resize" {
             continue;
@@ -363,9 +363,7 @@ pub fn declarations() -> String {
 pub fn sdk_path() -> Result<PathBuf> {
     let src = declarations();
     let digest = format!("{:x}", Sha256::digest(src.as_bytes()));
-    let path = crate::config::Config::config_dir()
-        .join("sdk/lua")
-        .join(&digest[..16]);
+    let path = super::config_dir().join("sdk/lua").join(&digest[..16]);
     std::fs::create_dir_all(&path)?;
     let file = path.join("red.lua");
     if !file.is_file() {

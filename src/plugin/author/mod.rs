@@ -14,7 +14,7 @@ use crate::assets;
 use anyhow::{ensure, Context, Result};
 pub use cli::{run, AuthorCommand};
 use std::path::{Path, PathBuf};
-pub(crate) use worker::{check_workspace, Job};
+pub(crate) use worker::{check_workspace, worker as run_worker, Job};
 
 struct Package {
     id: String,

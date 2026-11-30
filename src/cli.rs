@@ -197,6 +197,8 @@ pub struct PluginArgs {
 pub enum PluginCommand {
     #[command(flatten)]
     Author(crate::plugin::author::AuthorCommand),
+    #[command(hide = true, name = "__worker")]
+    Worker { input: PathBuf },
     /// Install a plugin from GitHub or a local development checkout.
     Install(PluginInstallArgs),
     /// List curated language packs available for this Red release.

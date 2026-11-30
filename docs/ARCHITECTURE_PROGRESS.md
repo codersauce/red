@@ -66,3 +66,7 @@ Each configuration pass now loads one sorted inventory of validated active manif
 ### Detach protocol and startup
 
 Session IPC owns the wire vocabulary, framing, bounds, endpoint and liveness checks. The updater checks for live owners without linking to editor startup. The headless server and client use that contract, and native and detached editors share runtime construction and ordered plugin initialization. Independent review compared definitions, codec and endpoint logic and verified the public imports. Documentation now describes IPC version 5. The focused run passed 123 tests and 40 more through detach, mouse, self-check and agent integration targets. The explicit library path scan reached zero cyclic groups.
+
+### Architecture checks
+
+The ordinary integration suite prints package and subsystem dependencies and rejects cycles. It also checks domain-to-host edges and raw replacement calls, including qualified macro input. Production logging and its macros now have one owner. Independent review compared the explicit path graph with macOS compiler-resolved references. Both found 64 owners and zero cyclic groups after the protocol split, down from one group of 34. Moving logging into its owner also exposed logging edges to the source check. Four architecture tests passed, including synthetic cycle, conditional import and raw-mutation cases. The ADR describes the scanner’s scope and limitations.

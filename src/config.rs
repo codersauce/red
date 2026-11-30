@@ -1198,21 +1198,7 @@ impl Config {
     /// `XDG_CONFIG_HOME` takes precedence; otherwise Red uses
     /// `$HOME/.config/red`.
     pub fn config_dir() -> PathBuf {
-        if let Some(config_home) =
-            std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
-        {
-            return PathBuf::from(config_home).join("red");
-        }
-
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                #[allow(deprecated)]
-                std::env::home_dir()
-            })
-            .expect("home directory must be available to locate red config");
-
-        home.join(".config").join("red")
+        crate::assets::config_dir()
     }
 
     /// Resolves a configuration-relative path.

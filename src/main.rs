@@ -448,6 +448,7 @@ async fn run_plugin_command(command: &PluginCommand) -> anyhow::Result<()> {
     let manager = PluginPackageManager::new(Config::config_dir());
     let color = cli_style::stdout_color_enabled();
     match command {
+        PluginCommand::Worker { input } => return red::run_plugin_worker(input).await,
         PluginCommand::Author(cmd) => return red::plugin::author::run(cmd).await,
         PluginCommand::Install(arguments) => {
             let installed = if let Some(path) = &arguments.path {

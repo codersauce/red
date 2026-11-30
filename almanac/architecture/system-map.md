@@ -65,6 +65,19 @@ Arrows above show who composes or calls a subsystem. A subprocess sends replies 
 
 ## Workspace and shipped assets
 
+Run `cargo test --locked --test architecture -- --nocapture --test-threads=1` to print both adjacency lists. Each line names a subsystem and its direct dependencies. The package graph covers local workspace members, and the library graph folds every declared production module under its top-level owner. [Graph definitions](../../tests/architecture.rs)
+
+| Contract | Change here | Consumers |
+| --- | --- | --- |
+| Semantic operation and key binding | `src/action.rs` and `src/action/keys.rs` | Config, command discovery, plugin host and UI produce intents. Editor executes them. |
+| Document mutation | `src/buffer/history.rs` and `src/undo.rs` | File and embedded editors consume recorded edits. History owns branch traversal. |
+| Surface construction | `src/ui/view.rs` and `src/editor/surfaces.rs` | The editor projects read-only geometry, theme and picker inputs. UI owns terminal-cell storage and Markdown layout. |
+| Plugin effects | `src/plugin_contract.rs` and `src/plugin/host.rs` | Wire values cross hosts. The runtime enqueues requests, and the editor applies them. |
+| Language configuration | `src/language.rs`, `src/grammar.rs`, `src/lsp/config.rs` | Assembly consumes validated active packages. Grammar approval and server selection have their own owners. |
+| Files and claims | `src/workspace_access.rs`, `src/private_storage.rs`, `src/utils.rs` | Services enforce grants, stores own their schemas, and buffer loading resolves aliases. |
+| Live detach | `src/session_ipc.rs` and `src/session_ipc/endpoint.rs` | The headless server, client and editor share typed frames. The updater checks endpoint liveness. |
+| Instrumentation | `src/logger.rs` and `src/perf.rs` | Startup supplies the configured logger. Components measure spans directly. |
+
 - `Cargo.toml` and `Cargo.lock` define the build graph. Run `cargo tree --workspace --edges normal,build --depth 1 --locked` for direct dependencies or `cargo metadata --format-version 1 --no-deps --locked` for local members, targets, features and dependency kinds. Red consumes Husk and workspace search. The standalone Husk smoke workspace reconstructs the language distribution. [Husk architecture](husk/README.md)
 - Husk separates tokens and source ranges (`lexer`, `ast`, `diagnostics`), syntax (`parser`), type checking (`types`, `semantic`), packages and extensions (`package`, `extension`), execution (`hir`, `stdlib`, `value`, `runtime`, optional `wasm`), tooling (`analysis`, `lsp`, `cli`) and the public `husk` facade. A compiled program can serve multiple isolated instances. [Ownership decision](../../docs/adr/0005-husk-engine-ownership.md)
 - `plugins/`, `themes/`, `src/queries/` and `default_config.toml` are runtime inputs. `vendor/crossterm` is a patched upstream dependency with its own tests. `examples/` contains both executable RPC/Husk fixtures and historical JavaScript examples. `types/` and `test-harness/` describe the historical JavaScript surface. [Example status](../../examples/README.md)

@@ -31,7 +31,7 @@ pub(super) fn apply_workspace_settings(
             .file_stem()
             .is_some_and(|name| name == "lua-language-server")
     {
-        if let Ok(path) = crate::plugin::author::catalog::sdk_path() {
+        if let Ok(path) = crate::assets::lua_catalog::sdk_path() {
             let settings = config.settings.get_or_insert_with(|| serde_json::json!({}));
             apply_lua_library(settings, path);
         }

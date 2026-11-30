@@ -1,71 +1,19 @@
 //! Exercises Lua drafts with the normal detached editor and controlled services.
 //! The CLI starts this driver in a disposable workspace.
+use crate::plugin_contract::fixture::{Fixture, Step};
 use crate::{
     assets,
     buffer::Buffer,
     config::Config,
     editor::{DetachedEditorCore, Editor},
-    headless::{InputEvent, KeyCode, KeyKind},
     lsp::LspManager,
     plugin::PluginStatus,
+    session_ipc::{InputEvent, KeyCode, KeyKind},
     theme::parse_vscode_theme_contents,
 };
 use anyhow::{bail, ensure, Context, Result};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Component, Path};
-
-#[derive(Deserialize, Default)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct Fixture {
-    buffers: Vec<InputBuffer>,
-    pub command: Option<String>,
-    pub args: Value,
-    steps: Vec<Step>,
-    defer: Vec<String>,
-    processes: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InputBuffer {
-    name: String,
-    #[serde(default)]
-    text: String,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum Step {
-    Process {
-        process: String,
-        value: Value,
-    },
-    Key {
-        key: String,
-    },
-    Command {
-        command: String,
-        #[serde(default)]
-        args: Value,
-    },
-    Event {
-        event: String,
-        #[serde(default)]
-        payload: Value,
-    },
-    Reply {
-        reply: String,
-        index: Option<usize>,
-        value: Value,
-    },
-    Advance {
-        advance_ms: u64,
-    },
-    Reload {
-        reload: bool,
-    },
-}
 
 async fn settle(core: &mut DetachedEditorCore) -> Result<()> {
     // The editor drains synchronous effects, including responses and actions,
@@ -85,7 +33,16 @@ fn invoke(core: &mut DetachedEditorCore, command: &str, args: Value) -> Result<(
     core.runtime.try_command(command, args)
 }
 
-pub(crate) async fn run(name: &str, path: &str, source: &str, input: Fixture) -> Result<Value> {
+/// Drive fixture jobs in the supervised CLI child using the detached editor.
+#[doc(hidden)]
+pub async fn run_plugin_worker(input: &Path) -> Result<()> {
+    crate::plugin::author::run_worker(input, |name, path, source, fixture| {
+        Box::pin(run(name, path, source, fixture))
+    })
+    .await
+}
+
+async fn run(name: &str, path: &str, source: &str, input: Fixture) -> Result<Value> {
     ensure!(
         input.buffers.len() <= 64 && input.steps.len() <= 256,
         "fixture supports 64 buffers and 256 steps"

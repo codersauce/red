@@ -90,3 +90,44 @@ fn workspace_dependencies_preserve_standalone_boundaries() {
     assert!(!dependencies(&graph, "husk-analysis").contains("husk-wasm"));
     assert!(!dependencies(&graph, "red-workspace-search").contains("red"));
 }
+
+#[path = "architecture/modules.rs"]
+mod modules;
+
+#[test]
+fn production_library_dependencies_are_acyclic() {
+    let graph = modules::library_graph();
+    print_graph(&graph);
+    for owner in graph.keys() {
+        let targets = dependencies(&graph, owner);
+        if targets.contains(owner.as_str()) {
+            let cycle: Vec<_> = targets
+                .iter()
+                .filter(|module| dependencies(&graph, module).contains(owner.as_str()))
+                .collect();
+            panic!("circular dependencies between {cycle:?}");
+        }
+    }
+    for domain in [
+        "action",
+        "agent_tools",
+        "buffer",
+        "config",
+        "editing",
+        "grammar",
+        "highlighter",
+        "inline_context",
+        "lsp",
+        "plugin_contract",
+        "session_ipc",
+        "undo",
+        "window",
+        "workspace_access",
+    ] {
+        let targets = dependencies(&graph, domain);
+        for host in ["editor", "headless", "plugin", "ui"] {
+            assert!(!targets.contains(host), "{domain} reaches its host {host}");
+        }
+    }
+    assert!(!dependencies(&graph, "ui").contains("plugin"));
+}
