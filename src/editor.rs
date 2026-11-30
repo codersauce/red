@@ -192,7 +192,6 @@ use crate::{
         NotificationTime, Severity,
     },
     plugin::{self, PluginRegistry, RequestId, Runtime},
-    plugin_contract::dialogs::PickerHandle,
     preferences::{PanelLayoutPreference, PickerFilterKind, PickerFilterSlot, PreferencesStore},
     session::{
         capture_session_disk_fingerprint, detect_disk_divergence, read_session_disk_contents,
@@ -678,12 +677,12 @@ fn native_grammar_consent_message(
     package: &plugin::catalog::CatalogPackage,
 ) -> anyhow::Result<String> {
     let artifact = package
-        .artifact(crate::language::host_target())
+        .artifact(crate::grammar::host_target())
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "language pack `{}` is unavailable for `{}`",
                 package.id,
-                crate::language::host_target()
+                crate::grammar::host_target()
             )
         })?;
     let digests = artifact
@@ -755,7 +754,7 @@ fn catalog_package_availability(
         );
     }
 
-    let host_target = crate::language::host_target();
+    let host_target = crate::grammar::host_target();
     if package.artifact(host_target).is_none() {
         return (
             "Unavailable on this platform".to_string(),
@@ -32834,6 +32833,7 @@ impl Editor {
 mod test {
     use super::*;
     use crate::lsp::DiagnosticSeverity;
+    use crate::plugin_contract::dialogs::PickerHandle;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -33860,7 +33860,7 @@ mod test {
                 optional: true,
             }],
             artifacts: BTreeMap::from([(
-                crate::language::host_target().to_string(),
+                crate::grammar::host_target().to_string(),
                 plugin::catalog::CatalogArtifact {
                     url: "https://github.com/codersauce/red-language-packs/releases/download/go%2Fv0.2.0/go.tar.gz".to_string(),
                     sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -33949,13 +33949,13 @@ mod test {
         let (_, message) = catalog_package_availability(
             &catalog[&plugin::package::PluginId::parse("go-language").unwrap()],
         );
-        assert!(message.unwrap().contains(crate::language::host_target()));
+        assert!(message.unwrap().contains(crate::grammar::host_target()));
     }
 
     #[test]
     fn catalog_install_action_binds_the_artifact_shown_for_consent() {
         let mut package = catalog_test_package();
-        let target = crate::language::host_target();
+        let target = crate::grammar::host_target();
         let shown_digest = package.artifacts[target].grammars["go"].clone();
         let action = confirmed_catalog_install_action(
             plugin::catalog::DEFAULT_PLUGIN_CATALOG_URL,
@@ -33987,7 +33987,7 @@ mod test {
     #[test]
     fn native_grammar_consent_shows_the_exact_confirmed_digest_and_source() {
         let package = catalog_test_package();
-        let digest = package.artifacts[crate::language::host_target()].grammars["go"].clone();
+        let digest = package.artifacts[crate::grammar::host_target()].grammars["go"].clone();
 
         let message = native_grammar_consent_message(&package).unwrap();
 

@@ -5,6 +5,7 @@
 //! or an immutable curated-catalog bundle. Updates are staged and validated before an
 //! atomic directory swap so a failed install never replaces a working plugin.
 
+use crate::grammar::host_target;
 pub use crate::plugin_contract::catalog::PluginId;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt as _, process::Command};
 
-use crate::{config::LanguageConfig, language::GrammarTrustStore};
+use crate::{config::LanguageConfig, grammar::GrammarTrustStore};
 
 use super::{
     catalog::{validate_catalog_url, CatalogArtifact, CatalogPackage, PluginCatalog},
@@ -199,6 +200,12 @@ pub struct InstalledPlugin {
     pub languages: Vec<String>,
     pub source: PluginInstallSource,
     pub package_root: PathBuf,
+}
+
+/// Manifest and root from one validated, enabled and compatible installation.
+pub struct ActivePackage {
+    pub root: PathBuf,
+    pub manifest: PluginPackageManifest,
 }
 
 /// External package lifecycle authority for one Red configuration root.
@@ -782,6 +789,27 @@ impl PluginPackageManager {
 
     /// Lists installed packages in stable identifier order.
     pub fn list(&self) -> Result<Vec<InstalledPlugin>> {
+        Ok(self
+            .inventory()?
+            .into_iter()
+            .map(|(plugin, _)| plugin)
+            .collect())
+    }
+
+    /// Snapshots current manifests in identifier order for one configuration pass.
+    pub fn active_packages(&self) -> Result<Vec<ActivePackage>> {
+        Ok(self
+            .inventory()?
+            .into_iter()
+            .filter(|(plugin, _)| plugin.enabled && plugin.compatible)
+            .map(|(plugin, manifest)| ActivePackage {
+                root: plugin.package_root,
+                manifest,
+            })
+            .collect())
+    }
+
+    fn inventory(&self) -> Result<Vec<(InstalledPlugin, PluginPackageManifest)>> {
         let mut plugins = Vec::new();
         let directory = self.packages_dir();
         if !directory.is_dir() {
@@ -806,7 +834,7 @@ impl PluginPackageManager {
             let record = read_record(&record_path)?;
             plugins.push(installed_from_record(record)?);
         }
-        plugins.sort_by(|left, right| left.id.cmp(&right.id));
+        plugins.sort_by(|(left, _), (right, _)| left.id.cmp(&right.id));
         Ok(plugins)
     }
 
@@ -815,19 +843,15 @@ impl PluginPackageManager {
     /// This only reads manifests and installation records. It never launches a
     /// companion, accesses Git, or performs a network request.
     pub fn enabled_husk_plugins(&self) -> Result<Vec<(PluginId, PathBuf)>> {
-        self.list()?
+        Ok(self
+            .active_packages()?
             .into_iter()
-            .filter(|plugin| plugin.enabled && plugin.compatible)
-            .filter_map(|plugin| {
-                let manifest = match PluginPackageManifest::load(&plugin.package_root) {
-                    Ok(manifest) => manifest,
-                    Err(error) => return Some(Err(error)),
-                };
+            .filter_map(|ActivePackage { root, manifest }| {
                 manifest
-                    .husk_entry(&plugin.package_root)
-                    .map(|entry| Ok((plugin.id, entry)))
+                    .husk_entry(&root)
+                    .map(|entry| (manifest.plugin.id, entry))
             })
-            .collect()
+            .collect())
     }
 
     /// Resolves manifest-declared legacy session fields into private plugin storage.
@@ -839,15 +863,14 @@ impl PluginPackageManager {
         legacy: &BTreeMap<String, serde_json::Value>,
     ) -> Result<Vec<(PluginId, String, serde_json::Value)>> {
         let mut imports = Vec::new();
-        for plugin in self
-            .list()?
-            .into_iter()
-            .filter(|plugin| plugin.enabled && plugin.compatible)
-        {
-            let manifest = PluginPackageManifest::load(&plugin.package_root)?;
+        for ActivePackage { manifest, .. } in self.active_packages()? {
             for (field, storage_key) in &manifest.migration.legacy_session_fields {
                 if let Some(value) = legacy.get(field) {
-                    imports.push((plugin.id.clone(), storage_key.clone(), value.clone()));
+                    imports.push((
+                        manifest.plugin.id.clone(),
+                        storage_key.clone(),
+                        value.clone(),
+                    ));
                 }
             }
         }
@@ -856,6 +879,21 @@ impl PluginPackageManager {
 
     /// Returns one installed package.
     pub fn installed(&self, id: &PluginId) -> Result<Option<InstalledPlugin>> {
+        Ok(self.installed_with_manifest(id)?.map(|(plugin, _)| plugin))
+    }
+
+    pub(super) fn require_package(
+        &self,
+        id: &PluginId,
+    ) -> Result<(InstalledPlugin, PluginPackageManifest)> {
+        self.installed_with_manifest(id)?
+            .ok_or_else(|| anyhow::anyhow!("plugin `{id}` is not installed"))
+    }
+
+    fn installed_with_manifest(
+        &self,
+        id: &PluginId,
+    ) -> Result<Option<(InstalledPlugin, PluginPackageManifest)>> {
         let record_path = self
             .packages_dir()
             .join(id.as_str())
@@ -878,19 +916,13 @@ impl PluginPackageManager {
 
     /// Explicitly approves every current native grammar shipped by one installed package.
     pub fn trust_package_grammars(&self, id: &PluginId) -> Result<()> {
-        let installed = self
-            .installed(id)?
-            .ok_or_else(|| anyhow::anyhow!("plugin `{id}` is not installed"))?;
-        let manifest = PluginPackageManifest::load(&installed.package_root)?;
+        let (installed, manifest) = self.require_package(id)?;
         self.approve_package_grammars(&manifest, &installed.package_root)
     }
 
     /// Returns the current native grammar digests keyed by package language id.
     pub fn package_grammar_digests(&self, id: &PluginId) -> Result<BTreeMap<String, String>> {
-        let installed = self
-            .installed(id)?
-            .ok_or_else(|| anyhow::anyhow!("plugin `{id}` is not installed"))?;
-        let manifest = PluginPackageManifest::load(&installed.package_root)?;
+        let (installed, manifest) = self.require_package(id)?;
         let paths = package_grammar_paths(&manifest, &installed.package_root);
         paths
             .into_iter()
@@ -910,10 +942,7 @@ impl PluginPackageManager {
         id: &PluginId,
         expected_digests: &BTreeMap<String, String>,
     ) -> Result<()> {
-        let installed = self
-            .installed(id)?
-            .ok_or_else(|| anyhow::anyhow!("plugin `{id}` is not installed"))?;
-        let manifest = PluginPackageManifest::load(&installed.package_root)?;
+        let (installed, manifest) = self.require_package(id)?;
         let paths = package_grammar_paths(&manifest, &installed.package_root);
         let current_languages = paths.keys().cloned().collect::<BTreeSet<_>>();
         let confirmed_languages = expected_digests.keys().cloned().collect::<BTreeSet<_>>();
@@ -1411,7 +1440,9 @@ fn validate_github_repository(repository: &str) -> Result<()> {
     Ok(())
 }
 
-fn installed_from_record(record: PluginInstallRecord) -> Result<InstalledPlugin> {
+fn installed_from_record(
+    record: PluginInstallRecord,
+) -> Result<(InstalledPlugin, PluginPackageManifest)> {
     anyhow::ensure!(
         record.schema_version == 1,
         "unsupported install record schema"
@@ -1433,10 +1464,10 @@ fn installed_from_record(record: PluginInstallRecord) -> Result<InstalledPlugin>
                 .grammar_path(&record.package_root, id, language)
                 .is_some()
     });
-    Ok(InstalledPlugin {
+    let plugin = InstalledPlugin {
         id: record.id,
-        name: manifest.plugin.name,
-        version: manifest.plugin.version,
+        name: manifest.plugin.name.clone(),
+        version: manifest.plugin.version.clone(),
         enabled: record.enabled,
         compatible: host_api_requirement_is_supported(&manifest.plugin.red_api)?,
         has_companion: manifest.companion.is_some(),
@@ -1448,7 +1479,8 @@ fn installed_from_record(record: PluginInstallRecord) -> Result<InstalledPlugin>
         languages,
         source: record.source,
         package_root: record.package_root,
-    })
+    };
+    Ok((plugin, manifest))
 }
 
 async fn install_executable_artifact(
@@ -1838,10 +1870,6 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or_default()
-}
-
-fn host_target() -> &'static str {
-    crate::language::host_target()
 }
 
 fn companion_binary_name() -> &'static str {

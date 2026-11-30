@@ -24,7 +24,7 @@ pub use crate::utils::normalized_extension;
 
 use crate::{
     config::{LanguageConfig, LanguageGrammarConfig},
-    language::GrammarTrustStore,
+    grammar::GrammarTrustStore,
     theme::{Style, Theme},
     utils::expand_user_path,
 };
@@ -88,6 +88,8 @@ pub(crate) fn style_info_to_highlight_spans(style_info: Vec<StyleInfo>) -> Vec<H
     spans
 }
 
+mod query;
+pub(crate) use query::{replacement_edit, validate_indent_query};
 mod markdown_inline;
 mod markdown_lists;
 
@@ -364,7 +366,7 @@ impl LanguageRegistry {
             if !definition.indent_queries.is_empty() {
                 let query = Query::new(&language, &definition.indent_queries.join("\n"))
                     .with_context(|| format!("language `{id}` has an invalid indentation query"))?;
-                crate::syntax_indent::validate_query(&query)?;
+                validate_indent_query(&query)?;
             }
             if let Some(query) = &definition.injection_query {
                 Query::new(&language, query)
@@ -478,7 +480,7 @@ fn grammar_path(
     if let Some(path) = &grammar.path {
         return resolve_language_path(path, config_dir).map(Some);
     }
-    let Some(artifact) = grammar.targets.get(crate::language::host_target()) else {
+    let Some(artifact) = grammar.targets.get(crate::grammar::host_target()) else {
         return Ok(None);
     };
     artifact
@@ -1015,7 +1017,7 @@ impl Highlighter {
         if cached.language_id != language_id {
             return None;
         }
-        let edit = crate::syntax_indent::replacement_edit(&cached.code, code);
+        let edit = replacement_edit(&cached.code, code);
         let inserted = &code[edit.start_byte..edit.new_end_byte];
         let removed = &cached.code[edit.start_byte..edit.old_end_byte];
         if inserted.contains(['\r', '\n']) || removed.contains(['\r', '\n']) {
@@ -1158,7 +1160,7 @@ impl Highlighter {
         if outer.source != cached.code {
             return None;
         }
-        let outer_edit = crate::syntax_indent::replacement_edit(&cached.code, code);
+        let outer_edit = replacement_edit(&cached.code, code);
         let inserted = code.get(outer_edit.start_byte..outer_edit.new_end_byte)?;
         let removed = cached
             .code
@@ -1288,7 +1290,7 @@ impl Highlighter {
             if nested.source != old_contents {
                 return None;
             }
-            let nested_edit = crate::syntax_indent::replacement_edit(old_contents, new_contents);
+            let nested_edit = replacement_edit(old_contents, new_contents);
             stable_bundled_token(
                 &injected_language,
                 old_contents,
@@ -1378,7 +1380,7 @@ impl Highlighter {
             return None;
         }
 
-        let edit = crate::syntax_indent::replacement_edit(&cached.code, code);
+        let edit = replacement_edit(&cached.code, code);
         let delta = isize::try_from(edit.new_end_byte)
             .ok()?
             .checked_sub(isize::try_from(edit.old_end_byte).ok()?)?;
@@ -1469,10 +1471,7 @@ impl Highlighter {
                 return Ok(Vec::new());
             };
             let previous_tree = highlighter.cached_tree.take().map(|mut cached| {
-                cached.tree.edit(&crate::syntax_indent::replacement_edit(
-                    &cached.source,
-                    code,
-                ));
+                cached.tree.edit(&replacement_edit(&cached.source, code));
                 cached.tree
             });
             let parsed = highlighter.parser.parse(code, previous_tree.as_ref());
@@ -4476,9 +4475,14 @@ mod tests {
 
     #[test]
     fn rust_identifier_edits_reuse_captures_inside_real_editor_viewports() {
-        let mut source = include_str!("editor.rs")
+        let editor = include_str!("editor.rs");
+        let imports = editor
             .lines()
-            .skip(60)
+            .position(|line| line == "use crate::{")
+            .unwrap();
+        let mut source = editor
+            .lines()
+            .skip(imports.saturating_sub(40))
             .take(80)
             .collect::<Vec<_>>()
             .join("\n");

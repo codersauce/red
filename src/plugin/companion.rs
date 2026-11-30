@@ -23,7 +23,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::package::{PluginId, PluginPackageManager, PluginPackageManifest};
+use super::package::{PluginId, PluginPackageManager};
 
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
@@ -146,12 +146,8 @@ impl CompanionManager {
     }
 
     async fn spawn(&self, owner: &PluginId) -> Result<CompanionProcess> {
-        let installed = self
-            .packages
-            .installed(owner)?
-            .ok_or_else(|| anyhow::anyhow!("plugin `{owner}` is not installed"))?;
+        let (installed, manifest) = self.packages.require_package(owner)?;
         anyhow::ensure!(installed.enabled, "plugin `{owner}` is disabled");
-        let manifest = PluginPackageManifest::load(&installed.package_root)?;
         let command = manifest
             .companion_command(&installed.package_root)
             .ok_or_else(|| {

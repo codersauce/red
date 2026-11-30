@@ -3,6 +3,7 @@
 //! Queries describe structure, never edits. Display-column decisions are applied by
 //! the editor's existing transaction boundary. Unknown query features are rejected.
 
+use crate::highlighter::{replacement_edit, validate_indent_query};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -12,8 +13,7 @@ use std::{
 
 use anyhow::{anyhow, Context as _};
 use tree_sitter::{
-    InputEdit, ParseOptions, Parser, Point, Query, QueryCursor, QueryCursorOptions,
-    StreamingIterator, Tree,
+    ParseOptions, Parser, Query, QueryCursor, QueryCursorOptions, StreamingIterator, Tree,
 };
 
 use crate::{
@@ -76,44 +76,6 @@ pub(crate) struct SyntaxIndentation {
     // Fields drop in declaration order: native grammar libraries must outlive
     // the queries, parsers, and trees that refer to their static tables.
     registry: Arc<LanguageRegistry>,
-}
-
-pub(crate) fn validate_query(query: &Query) -> anyhow::Result<()> {
-    for name in query.capture_names() {
-        anyhow::ensure!(
-            matches!(
-                *name,
-                "indent.begin"
-                    | "indent.end"
-                    | "indent.branch"
-                    | "indent.ignore"
-                    | "indent.zero"
-                    | "indent.match"
-                    | "indent.continuation"
-            ),
-            "unsupported indentation capture @{name}"
-        );
-    }
-    for pattern in 0..query.pattern_count() {
-        anyhow::ensure!(
-            query.general_predicates(pattern).is_empty()
-                && query.property_predicates(pattern).is_empty(),
-            "unsupported indentation predicate in pattern {pattern}"
-        );
-        for property in query.property_settings(pattern) {
-            anyhow::ensure!(
-                property.capture_id.is_none()
-                    && property.key.as_ref() == "indent.match"
-                    && property
-                        .value
-                        .as_deref()
-                        .is_some_and(|value| !value.is_empty()),
-                "unsupported indentation property {}",
-                property.key
-            );
-        }
-    }
-    Ok(())
 }
 
 /// Avoid reparsing ordinary text while allowing keyword closers such as `end`.
@@ -337,7 +299,7 @@ impl SyntaxIndentation {
                 return Ok(None);
             };
             let query = Query::new(&language, &text)?;
-            validate_query(&query)?;
+            validate_indent_query(&query)?;
             let query = Arc::new(query);
             self.queries
                 .insert(language_id.to_owned(), Arc::clone(&query));
@@ -554,44 +516,6 @@ fn columns(line: &str, tab_width: usize) -> usize {
     display_width_with_tabs(whitespace, tab_width.max(1))
 }
 
-fn point(source: &str, byte: usize) -> Point {
-    let prefix = &source[..byte];
-    Point::new(
-        prefix.bytes().filter(|b| *b == b'\n').count(),
-        prefix.rfind('\n').map_or(byte, |i| byte - i - 1),
-    )
-}
-
-pub(crate) fn replacement_edit(old: &str, new: &str) -> InputEdit {
-    let mut start = old
-        .bytes()
-        .zip(new.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
-        start -= 1;
-    }
-    let mut suffix = old[start..]
-        .bytes()
-        .rev()
-        .zip(new[start..].bytes().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
-        suffix -= 1;
-    }
-    let old_end = old.len() - suffix;
-    let new_end = new.len() - suffix;
-    InputEdit {
-        start_byte: start,
-        old_end_byte: old_end,
-        new_end_byte: new_end,
-        start_position: point(old, start),
-        old_end_position: point(old, old_end),
-        new_end_position: point(new, new_end),
-    }
-}
-
 /// Runs portable indentation fixtures against the same provider used by the editor.
 pub fn check_fixtures(
     path: &std::path::Path,
@@ -699,7 +623,7 @@ mod tests {
             let (grammar, source) = registry.indentation_language(language).unwrap();
             let query =
                 Query::new(&grammar, &source).unwrap_or_else(|error| panic!("{language}: {error}"));
-            validate_query(&query).unwrap();
+            validate_indent_query(&query).unwrap();
         }
     }
 
@@ -830,7 +754,7 @@ mod tests {
             "((block) @indent.begin (#unknown? @indent.begin))",
         ] {
             let query = Query::new(&language, source).unwrap();
-            assert!(validate_query(&query).is_err());
+            assert!(validate_indent_query(&query).is_err());
         }
     }
 }

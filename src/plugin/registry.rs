@@ -1090,7 +1090,7 @@ impl PluginRegistry {
             anyhow::anyhow!(
                 "JSON-RPC plugin `{}` has no executable for `{}`",
                 manifest.plugin.id,
-                crate::language::host_target()
+                crate::grammar::host_target()
             )
         })?;
         let mut command = Command::new(executable);

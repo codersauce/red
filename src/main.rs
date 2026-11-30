@@ -721,15 +721,10 @@ fn run_language_command(command: &LanguageCommand, overrides: &[String]) -> anyh
         .transpose()?;
     if path.is_none() {
         let manager = red::plugin::package::PluginPackageManager::new(&config_dir);
-        for installed in manager
-            .list()?
-            .into_iter()
-            .filter(|plugin| plugin.enabled && plugin.compatible)
-        {
-            let manifest =
-                red::plugin::package::PluginPackageManifest::load(&installed.package_root)?;
+        for package in manager.active_packages()? {
+            let manifest = package.manifest;
             if let Some(language) = manifest.languages.get(value) {
-                path = manifest.grammar_path(&installed.package_root, value, language);
+                path = manifest.grammar_path(&package.root, value, language);
                 if path.is_some() {
                     break;
                 }
@@ -1366,22 +1361,14 @@ fn finalize_runtime_config(
 ) -> anyhow::Result<(LoadedConfig, Theme, Option<Logger>)> {
     let config_dir = Config::config_dir();
     let package_manager = red::plugin::package::PluginPackageManager::new(&config_dir);
-    for installed in package_manager
-        .list()?
-        .into_iter()
-        .filter(|plugin| plugin.enabled && plugin.compatible)
-    {
-        let manifest = red::plugin::package::PluginPackageManifest::load(&installed.package_root)?;
+    let packages = package_manager.active_packages()?;
+    for package in &packages {
+        let manifest = &package.manifest;
         apply_plugin_default_keymaps(&mut loaded.config.keys, &manifest.keymaps);
-        red::language::merge_package_languages(
-            &mut loaded.config,
-            &manifest,
-            &installed.package_root,
-        );
-        let entrypoint = manifest.script_entry(&installed.package_root).or_else(|| {
+        let entrypoint = manifest.script_entry(&package.root).or_else(|| {
             manifest.rpc.is_some().then(|| {
-                installed
-                    .package_root
+                package
+                    .root
                     .join(red::plugin::package::PLUGIN_MANIFEST_FILE)
             })
         });
@@ -1391,10 +1378,14 @@ fn finalize_runtime_config(
         loaded
             .config
             .plugins
-            .entry(installed.id.to_string())
+            .entry(manifest.plugin.id.to_string())
             .or_insert_with(|| entrypoint.to_string_lossy().into_owned());
     }
-    red::language::finalize_language_configuration(&mut loaded, &config_dir)?;
+    red::language::finalize_language_configuration_with_packages(
+        &mut loaded,
+        &config_dir,
+        &packages,
+    )?;
     for plugin in loaded.config.missing_plugins(&config_dir) {
         loaded.config.plugins.remove(&plugin);
         loaded.add_runtime_diagnostic(
