@@ -65,7 +65,11 @@ pub(super) fn select(
 
 fn ensure_supported(version: u64, access: Access) -> io::Result<()> {
     if version > u64::from(SESSION_SCHEMA_VERSION) {
-        return Err(io::Error::new(match access {Access::Recover=>io::ErrorKind::InvalidData,Access::Rotate=>io::ErrorKind::Unsupported},format!(
+        let kind = match access {
+            Access::Recover => io::ErrorKind::InvalidData,
+            Access::Rotate => io::ErrorKind::Unsupported,
+        };
+        return Err(io::Error::new(kind,format!(
             "session snapshot version {version} is newer than supported version {SESSION_SCHEMA_VERSION}"
         )));
     }
@@ -139,16 +143,20 @@ fn check_prefix(reader: impl Read, length: u64, limit: u64) -> io::Result<()> {
 
 pub(super) fn decode(mut file: File, access: Access) -> io::Result<SessionSnapshot> {
     let length = regular_len(&file)?;
-    let decoded = crate::private_storage::read_bounded_bytes(
-        &mut file,
-        length,
-        MAX_SESSION_SNAPSHOT_BYTES,
-        || format!("session snapshot exceeds the {MAX_SESSION_SNAPSHOT_BYTES}-byte recovery limit"),
-    )
-    .and_then(|bytes| {
-        serde_json::from_slice(&bytes)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-    });
+    let decoded =
+        crate::file_io::read_bounded_bytes(&mut file, length, MAX_SESSION_SNAPSHOT_BYTES)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                "session snapshot exceeds the {MAX_SESSION_SNAPSHOT_BYTES}-byte recovery limit"
+            ),
+                )
+            })
+            .and_then(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+            });
     if matches!(access, Access::Rotate)
         && matches!(&decoded,Err(e) if e.kind()==io::ErrorKind::InvalidData)
     {

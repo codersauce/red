@@ -12,7 +12,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     future::Future,
-    io::Read,
     path::{Path, PathBuf},
     pin::Pin,
 };
@@ -252,10 +251,11 @@ impl Draft {
                 overlay
             } else {
                 let file = cap.open(rel)?;
-                ensure!(file.metadata()?.is_file(), "expected regular file");
-                let mut contents = String::new();
-                file.take((budget + 1) as u64)
-                    .read_to_string(&mut contents)?;
+                let metadata = file.metadata()?;
+                ensure!(metadata.is_file(), "expected regular file");
+                let contents =
+                    crate::file_io::read_bounded_text(file, metadata.len(), budget as u64)?
+                        .context("plugin draft exceeds 4 MiB")?;
                 (agent_disk_revision(&contents), contents)
             };
             budget = budget

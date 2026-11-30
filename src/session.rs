@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{self, Read as _, Write as _},
+    io::{self, Write as _},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -37,23 +37,15 @@ const MAX_SESSION_DISK_CONTENT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SESSION_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
 static NEXT_TEMPORARY_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(unix)]
+pub(crate) use crate::file_io::unix::FileFingerprint as SessionDiskFingerprint;
+#[cfg(unix)]
+use crate::file_io::unix::{open_at, open_or_create_child, Open};
+
+#[cfg(not(unix))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SessionDiskFingerprint {
     len: u64,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    #[cfg(unix)]
-    mode: u32,
-    #[cfg(unix)]
-    modified_seconds: i64,
-    #[cfg(unix)]
-    modified_nanoseconds: i64,
-    #[cfg(unix)]
-    changed_seconds: i64,
-    #[cfg(unix)]
-    changed_nanoseconds: i64,
     #[cfg(windows)]
     volume_serial: u64,
     #[cfg(windows)]
@@ -453,6 +445,27 @@ impl SessionStore {
         self.directory.join(PREVIOUS)
     }
 
+    #[cfg(any(unix, windows))]
+    fn namespace(&self) -> io::Result<Option<(&Path, &std::ffi::OsStr)>> {
+        let Some(root) = self.namespace_root.as_deref() else {
+            return Ok(None);
+        };
+        let relative = self.directory.strip_prefix(root).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session snapshot directory is outside its namespace root",
+            )
+        })?;
+        let mut components = relative.components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(name)), None) => Ok(Some((root, name))),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session snapshot namespace contains an invalid directory component",
+            )),
+        }
+    }
+
     fn temporary_name() -> String {
         let id = NEXT_TEMPORARY_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed);
         format!("snapshot-{}-{id}.tmp", std::process::id())
@@ -567,25 +580,10 @@ impl SnapshotWriteDirectory {
     fn open(store: &SessionStore) -> io::Result<Self> {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let directory = if let Some(root) = store.namespace_root.as_deref() {
-            let mut directory = open_or_create_session_directory(root)?;
+        let directory = if let Some((root, name)) = store.namespace()? {
+            let directory = open_or_create_session_directory(root)?;
             directory.set_permissions(fs::Permissions::from_mode(0o700))?;
-            let relative = store.directory.strip_prefix(root).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "session snapshot directory is outside its namespace root",
-                )
-            })?;
-            for component in relative.components() {
-                let Component::Normal(name) = component else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "session snapshot namespace contains an invalid directory component",
-                    ));
-                };
-                directory = open_or_create_session_child(&directory, name)?;
-            }
-            directory
+            open_or_create_session_child(&directory, name)?
         } else {
             open_or_create_session_directory(&store.directory)?
         };
@@ -594,58 +592,22 @@ impl SnapshotWriteDirectory {
     }
 
     fn open_file(&self, name: &str) -> io::Result<File> {
-        use std::os::fd::{AsRawFd as _, FromRawFd as _};
-
-        use nix::{
-            errno::Errno,
-            fcntl::{openat, OFlag},
-            sys::stat::Mode,
-        };
-
-        let descriptor = match openat(
-            Some(self.directory.as_raw_fd()),
-            name,
-            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
-            Mode::empty(),
-        ) {
-            Ok(descriptor) => descriptor,
-            Err(Errno::ENOENT) => return Err(io::Error::from(io::ErrorKind::NotFound)),
-            Err(Errno::ELOOP | Errno::ENOTDIR) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "session snapshot must be a regular file and cannot be a symlink",
-                ));
-            }
-            Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
-        };
-        // SAFETY: `openat` returned a new owned descriptor and `File` becomes its sole owner.
-        Ok(unsafe { File::from_raw_fd(descriptor) })
+        use nix::errno::Errno;
+        open_at(Some(&self.directory), name.as_ref(), Open::Read).map_err(|error| match error {
+            Errno::ELOOP | Errno::ENOTDIR => io::Error::new(
+                io::ErrorKind::InvalidData,
+                "session snapshot must be a regular file and cannot be a symlink",
+            ),
+            other => other.into(),
+        })
     }
 
     fn create(&self, name: &str, creation: Creation) -> io::Result<File> {
-        use std::os::fd::{AsRawFd as _, FromRawFd as _};
-
-        use nix::{
-            fcntl::{openat, OFlag},
-            sys::stat::Mode,
+        let how = match creation {
+            Creation::Temporary => Open::CreateNew(0o600),
+            Creation::Lock => Open::Claim,
         };
-
-        let descriptor = openat(
-            Some(self.directory.as_raw_fd()),
-            name,
-            OFlag::O_WRONLY
-                | OFlag::O_CREAT
-                | OFlag::O_NOFOLLOW
-                | OFlag::O_CLOEXEC
-                | match creation {
-                    Creation::Temporary => OFlag::O_EXCL,
-                    Creation::Lock => OFlag::O_NONBLOCK,
-                },
-            Mode::from_bits_truncate(0o600),
-        )
-        .map_err(|error| io::Error::from_raw_os_error(error as i32))?;
-        // SAFETY: `openat` returned a new owned descriptor and `File` becomes its sole owner.
-        Ok(unsafe { File::from_raw_fd(descriptor) })
+        Ok(open_at(Some(&self.directory), name.as_ref(), how)?)
     }
 
     fn remove_if_exists(&self, name: &str) -> io::Result<()> {
@@ -693,7 +655,7 @@ struct SnapshotWriteDirectory {
 #[cfg(windows)]
 impl SnapshotWriteDirectory {
     fn open(store: &SessionStore) -> io::Result<Self> {
-        let directories = if let Some(root) = store.namespace_root.as_deref() {
+        let directories = if let Some((root, name)) = store.namespace()? {
             let mut directories = open_windows_session_directories(
                 root, /*create*/ true, /*write_dac*/ true,
             )?;
@@ -703,26 +665,12 @@ impl SnapshotWriteDirectory {
                     .ok_or_else(empty_session_directory_stack)?,
                 /*inherit*/ true,
             )?;
-            let relative = store.directory.strip_prefix(root).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "session snapshot directory is outside its namespace root",
-                )
-            })?;
-            for component in relative.components() {
-                let Component::Normal(name) = component else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "session snapshot namespace contains an invalid directory component",
-                    ));
-                };
-                let parent = directories
-                    .last()
-                    .ok_or_else(empty_session_directory_stack)?;
-                directories.push(open_windows_session_directory_child(
-                    parent, name, /*create*/ true, /*write_dac*/ true,
-                )?);
-            }
+            let parent = directories
+                .last()
+                .ok_or_else(empty_session_directory_stack)?;
+            directories.push(open_windows_session_directory_child(
+                parent, name, /*create*/ true, /*write_dac*/ true,
+            )?);
             directories
         } else {
             open_windows_session_directories(
@@ -1651,100 +1599,21 @@ fn open_or_create_session_directory(path: &Path) -> io::Result<File> {
 #[cfg(unix)]
 fn open_or_create_session_directory_with_component_hook(
     path: &Path,
-    mut before_component: impl FnMut(bool, usize),
+    before_component: impl FnMut(bool, usize),
 ) -> io::Result<File> {
-    let path = normalized_session_disk_path(path)?;
-    let components = path
-        .components()
-        .filter(|component| !matches!(component, Component::RootDir | Component::CurDir))
-        .collect::<Vec<_>>();
-    let mut depth = 0usize;
-    let component_depths = components
-        .iter()
-        .map(|component| {
-            match component {
-                Component::Normal(_) => depth = depth.saturating_add(1),
-                Component::ParentDir => depth = depth.saturating_sub(1),
-                Component::RootDir | Component::CurDir | Component::Prefix(_) => unreachable!(),
-            }
-            depth
-        })
-        .collect::<Vec<_>>();
-    let mut future_minimum_depths = vec![depth; components.len() + 1];
-    for index in (0..components.len()).rev() {
-        future_minimum_depths[index] =
-            future_minimum_depths[index + 1].min(component_depths[index]);
-    }
-    let mut directories = vec![File::open("/")?];
-    for (index, component) in components.iter().enumerate() {
-        match component {
-            Component::ParentDir => {
-                before_component(/*is_parent*/ true, directories.len());
-                if directories.len() > 1 {
-                    directories.pop();
-                }
-            }
-            Component::Normal(name) => {
-                before_component(/*is_parent*/ false, directories.len());
-                let parent = directories.last().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "session snapshot directory stack is empty",
-                    )
-                })?;
-                directories.push(open_or_create_session_child(parent, name)?);
-            }
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => unreachable!(),
-        }
-        retain_required_session_directories(
-            &mut directories,
-            component_depths[index],
-            future_minimum_depths[index + 1],
-        );
-    }
-    directories.pop().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "session snapshot directory stack is empty",
-        )
-    })
+    walk_session_path(path, Walk::CreateDirectory, before_component)?
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
 }
 
 #[cfg(unix)]
 fn open_or_create_session_child(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-
-    use nix::{
-        errno::Errno,
-        fcntl::{openat, OFlag},
-        sys::stat::{mkdirat, Mode},
-    };
-
-    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
-    let descriptor = match openat(Some(parent.as_raw_fd()), name, flags, Mode::empty()) {
-        Ok(descriptor) => descriptor,
-        Err(Errno::ENOENT) => {
-            match mkdirat(
-                Some(parent.as_raw_fd()),
-                name,
-                Mode::from_bits_truncate(0o700),
-            ) {
-                Ok(()) | Err(Errno::EEXIST) => {}
-                Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
-            }
-            openat(Some(parent.as_raw_fd()), name, flags, Mode::empty())
-                .map_err(|error| io::Error::from_raw_os_error(error as i32))?
-        }
-        Err(Errno::ELOOP | Errno::ENOTDIR) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "session snapshot directory must not be a symlink or contain a non-directory component",
-            ));
-        }
-        Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
-    };
-    // SAFETY: `openat` returned a new owned descriptor and `File` becomes its sole owner.
-    Ok(unsafe { File::from_raw_fd(descriptor) })
+    use nix::errno::Errno;
+    open_or_create_child(parent,name,0o700,||Ok::<_,Errno>(()))
+        .map(|(file,_)|file)
+        .map_err(|error|match error {
+            Errno::ELOOP|Errno::ENOTDIR=>io::Error::new(io::ErrorKind::InvalidData,"session snapshot directory must not be a symlink or contain a non-directory component"),
+            other=>other.into(),
+        })
 }
 
 /// Compares every file-backed snapshot buffer with its current disk contents.
@@ -1819,10 +1688,14 @@ pub(crate) fn read_session_disk_contents(
         ));
     }
 
-    let mut contents = String::new();
-    (&file)
-        .take(MAX_SESSION_DISK_CONTENT_BYTES + 1)
-        .read_to_string(&mut contents)?;
+    let contents =
+        crate::file_io::read_bounded_text(&file, expected.len, MAX_SESSION_DISK_CONTENT_BYTES)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "session disk base exceeds the snapshot read limit",
+                )
+            })?;
     let after = file_fingerprint(&file)?;
     let at_path = capture_session_disk_fingerprint(path)?;
     if contents.len() as u64 != expected.len || after != expected || at_path != Some(expected) {
@@ -1890,22 +1763,30 @@ fn open_session_disk_file(path: &Path) -> io::Result<Option<File>> {
 #[cfg(unix)]
 fn open_session_disk_file_with_component_hook(
     path: &Path,
+    before_component: impl FnMut(bool, usize),
+) -> io::Result<Option<File>> {
+    walk_session_path(path, Walk::ReadFile, before_component)
+}
+
+#[cfg(unix)]
+enum Walk {
+    CreateDirectory,
+    ReadFile,
+}
+
+#[cfg(unix)]
+fn walk_session_path(
+    path: &Path,
+    intent: Walk,
     mut before_component: impl FnMut(bool, usize),
 ) -> io::Result<Option<File>> {
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-
-    use nix::{
-        errno::Errno,
-        fcntl::{openat, OFlag},
-        sys::stat::Mode,
-    };
-
+    use nix::errno::Errno;
     let path = normalized_session_disk_path(path)?;
     let components = path
         .components()
         .filter(|component| !matches!(component, Component::RootDir | Component::CurDir))
         .collect::<Vec<_>>();
-    if components.is_empty() {
+    if components.is_empty() && matches!(intent, Walk::ReadFile) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "session disk base must be a regular file below the filesystem root",
@@ -1929,59 +1810,51 @@ fn open_session_disk_file_with_component_hook(
             future_minimum_depths[index + 1].min(component_depths[index]);
     }
     let mut directories = vec![File::open("/")?];
+    // Pin each ancestor that a later parent component will revisit.
     for (index, component) in components.iter().enumerate() {
-        let final_component = index + 1 == components.len();
-        let name = match component {
-            Component::Normal(name) => name,
+        let leaf_file = index + 1 == components.len() && matches!(intent, Walk::ReadFile);
+        match component {
             Component::ParentDir => {
-                if final_component {
+                if leaf_file {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "session disk base must be a regular file",
                     ));
                 }
-                before_component(/*is_parent*/ true, directories.len());
+                before_component(true, directories.len());
                 if directories.len() > 1 {
                     directories.pop();
                 }
-                retain_required_session_directories(
-                    &mut directories,
-                    component_depths[index],
-                    future_minimum_depths[index + 1],
-                );
-                continue;
             }
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => unreachable!(),
-        };
-        before_component(/*is_parent*/ false, directories.len());
-        let mut flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
-        if !final_component {
-            flags |= OFlag::O_DIRECTORY;
+            Component::Normal(name) => {
+                before_component(false, directories.len());
+                let parent = directories.last().expect("pinned root or child");
+                let child = match intent {
+                    Walk::CreateDirectory => open_or_create_session_child(parent, name)?,
+                    Walk::ReadFile => {
+                        let how = if leaf_file {
+                            Open::Read
+                        } else {
+                            Open::Directory
+                        };
+                        match open_at(Some(parent), name, how) {
+                            Ok(child) => child,
+                            Err(Errno::ENOENT) => return Ok(None),
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                };
+                directories.push(child);
+            }
+            _ => unreachable!("normalized session path"),
         }
-        let directory = directories.last().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "session disk directory stack is empty",
-            )
-        })?;
-        let descriptor = match openat(Some(directory.as_raw_fd()), *name, flags, Mode::empty()) {
-            Ok(descriptor) => descriptor,
-            Err(Errno::ENOENT) => return Ok(None),
-            Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
-        };
-        // SAFETY: `openat` returned a new owned descriptor and `File` becomes its sole owner.
-        let file = unsafe { File::from_raw_fd(descriptor) };
-        if final_component {
-            return Ok(Some(file));
-        }
-        directories.push(file);
         retain_required_session_directories(
             &mut directories,
             component_depths[index],
             future_minimum_depths[index + 1],
         );
     }
-    Ok(None)
+    Ok(directories.pop())
 }
 
 #[cfg(unix)]
@@ -2046,18 +1919,7 @@ fn session_disk_fingerprint(metadata: &fs::Metadata) -> io::Result<SessionDiskFi
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt as _;
-
-        Ok(SessionDiskFingerprint {
-            len: metadata.len(),
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            mode: metadata.mode(),
-            modified_seconds: metadata.mtime(),
-            modified_nanoseconds: metadata.mtime_nsec(),
-            changed_seconds: metadata.ctime(),
-            changed_nanoseconds: metadata.ctime_nsec(),
-        })
+        Ok(SessionDiskFingerprint::from_metadata(metadata))
     }
     #[cfg(all(not(unix), not(windows)))]
     {
@@ -2176,6 +2038,8 @@ fn open_snapshot(path: &Path) -> io::Result<File> {
 mod tests {
     use super::*;
     use crate::window::{SplitSnapshot, WindowManagerSnapshot};
+    #[cfg(unix)]
+    use std::io::Read as _;
 
     fn snapshot(contents: &str) -> SessionSnapshot {
         SessionSnapshot {

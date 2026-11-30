@@ -211,23 +211,14 @@ fn find_settings_file(workspace_root: &Path) -> Option<PathBuf> {
 
 fn read_settings_file(path: &Path) -> io::Result<Value> {
     let file = fs::File::open(path)?;
-    if file.metadata()?.len() > MAX_SETTINGS_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "settings file exceeds the size limit",
-        ));
-    }
-
-    let mut contents = Vec::new();
-    file.take(MAX_SETTINGS_BYTES + 1)
-        .read_to_end(&mut contents)?;
-    if contents.len() as u64 > MAX_SETTINGS_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "settings file exceeds the size limit",
-        ));
-    }
-
+    let len = file.metadata()?.len();
+    let contents =
+        crate::file_io::read_bounded_bytes(file, len, MAX_SETTINGS_BYTES)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "settings file exceeds the size limit",
+            )
+        })?;
     let mut uncommented = String::new();
     StripComments::new(contents.as_slice()).read_to_string(&mut uncommented)?;
     let normalized = strip_trailing_commas(&uncommented);

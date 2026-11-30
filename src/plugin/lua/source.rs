@@ -1,7 +1,6 @@
 //! Resolution for single-file plugins, embedded modules and package-local source.
 use std::{
     collections::HashSet,
-    io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -110,11 +109,8 @@ fn read(dir: &Dir, path: &Path) -> Result<String> {
         meta.is_file() && meta.len() <= MAX_SOURCE as u64,
         "expected a Lua source file up to 4 MiB"
     );
-    let mut source = String::new();
-    file.take(MAX_SOURCE as u64 + 1)
-        .read_to_string(&mut source)?;
-    ensure!(source.len() <= MAX_SOURCE, "Lua source exceeds 4 MiB");
-    Ok(source)
+    crate::file_io::read_bounded_text(file, meta.len(), MAX_SOURCE as u64)?
+        .context("Lua source exceeds 4 MiB")
 }
 
 enum Root {

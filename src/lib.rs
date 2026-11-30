@@ -34,6 +34,7 @@ pub mod dispatcher;
 pub mod editing;
 pub mod editor;
 pub mod explore;
+mod file_io;
 pub mod formatter;
 mod framing;
 mod grammar;

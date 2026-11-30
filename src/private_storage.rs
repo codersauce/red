@@ -6,7 +6,7 @@
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    io::{self, Read as _, Write as _},
+    io::{self, Write as _},
     path::Path,
 };
 
@@ -127,30 +127,9 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(
         metadata.len() <= limit,
         "{name} must be a bounded regular file"
     );
-    let contents = read_bounded_bytes(file, metadata.len(), limit, || {
-        format!("{name} exceeds its read limit")
-    })?;
+    let contents = crate::file_io::read_bounded_bytes(file, metadata.len(), limit)?
+        .ok_or_else(|| anyhow::anyhow!("{name} exceeds its read limit"))?;
     Ok(Some(serde_json::from_slice(&contents)?))
-}
-
-pub(crate) fn read_bounded_bytes(
-    reader: impl io::Read,
-    length: u64,
-    limit: u64,
-    error: impl Fn() -> String,
-) -> io::Result<Vec<u8>> {
-    let oversized = || io::Error::new(io::ErrorKind::InvalidData, error());
-    if length > limit {
-        return Err(oversized());
-    }
-    let mut contents = Vec::with_capacity(usize::try_from(length).map_err(|_| oversized())?);
-    reader
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut contents)?;
-    if contents.len() as u64 > limit {
-        return Err(oversized());
-    }
-    Ok(contents)
 }
 
 #[cfg(unix)]

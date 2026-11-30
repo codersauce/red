@@ -3,13 +3,15 @@
 //! Callers choose their read/write grant and size limit. On Unix the descriptor
 //! walk pins each directory while opening the next component without following links.
 
+#[cfg(unix)]
+use crate::file_io::unix::{open_at, Open};
+#[cfg(unix)]
+use std::fs::File;
 use std::{
     ffi::OsStr,
     fs,
     path::{Component, Path, PathBuf},
 };
-#[cfg(unix)]
-use std::{fs::File, io::Read as _};
 
 use anyhow::{Context as _, Result};
 
@@ -230,29 +232,13 @@ pub(crate) enum OpenDirectoryError {
 
 #[cfg(unix)]
 pub(crate) fn open_workspace_directory(root: &Path) -> Result<File, OpenDirectoryError> {
-    use nix::{
-        fcntl::{openat, OFlag},
-        sys::stat::Mode,
-    };
-    use std::os::fd::{AsRawFd, FromRawFd};
-
-    let flags = OFlag::O_RDONLY
-        | OFlag::O_CLOEXEC
-        | OFlag::O_DIRECTORY
-        | OFlag::O_NOFOLLOW
-        | OFlag::O_NONBLOCK;
-    let open = |parent, name: &OsStr| {
-        openat(parent, name, flags, Mode::empty()).map(|fd| {
-            // SAFETY: openat returned an owned descriptor and File takes sole ownership.
-            unsafe { File::from_raw_fd(fd) }
-        })
-    };
-    let mut directory = open(None, OsStr::new("/")).map_err(OpenDirectoryError::Root)?;
+    let mut directory =
+        open_at(None, OsStr::new("/"), Open::Directory).map_err(OpenDirectoryError::Root)?;
     for component in physical_workspace_root(root).components() {
         match component {
             Component::RootDir | Component::CurDir => continue,
             Component::Normal(name) => {
-                directory = open(Some(directory.as_raw_fd()), name)
+                directory = open_at(Some(&directory), name, Open::Directory)
                     .map_err(OpenDirectoryError::Component)?;
             }
             Component::ParentDir | Component::Prefix(_) => {
@@ -265,13 +251,6 @@ pub(crate) fn open_workspace_directory(root: &Path) -> Result<File, OpenDirector
 
 #[cfg(unix)]
 fn open_workspace_file_at(directory: &File, relative: &Path) -> Result<Option<File>> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-
-    use nix::{
-        fcntl::{openat, OFlag},
-        sys::stat::Mode,
-    };
-
     let mut components = relative.components().peekable();
     let mut opened_directory: Option<File> = None;
     while let Some(component) = components.next() {
@@ -279,17 +258,15 @@ fn open_workspace_file_at(directory: &File, relative: &Path) -> Result<Option<Fi
             anyhow::bail!("workspace walker returned a non-normal path");
         };
         let final_component = components.peek().is_none();
-        let mut flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
-        if !final_component {
-            flags |= OFlag::O_DIRECTORY;
-        }
-        let parent = opened_directory.as_ref().unwrap_or(directory);
-        let descriptor = match openat(Some(parent.as_raw_fd()), name, flags, Mode::empty()) {
-            Ok(descriptor) => descriptor,
-            Err(_) => return Ok(None),
+        let how = if final_component {
+            Open::Read
+        } else {
+            Open::Directory
         };
-        // SAFETY: `openat` returned a new descriptor and `File` becomes its sole owner.
-        let file = unsafe { File::from_raw_fd(descriptor) };
+        let parent = opened_directory.as_ref().unwrap_or(directory);
+        let Ok(file) = open_at(Some(parent), name, how) else {
+            return Ok(None);
+        };
         if final_component {
             return Ok(Some(file));
         }
@@ -350,13 +327,12 @@ fn read_file_at(directory: &File, relative: &str, limit: usize) -> Result<Option
         return Ok(None);
     };
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > limit as u64 {
+    if !metadata.is_file() {
         return Ok(None);
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
+    let Some(bytes) = crate::file_io::read_bounded_bytes(file, metadata.len(), limit as u64)?
+    else {
         return Ok(None);
-    }
+    };
     Ok(String::from_utf8(bytes).ok())
 }

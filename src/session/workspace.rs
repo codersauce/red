@@ -1,9 +1,6 @@
 //! Ordinary quit and startup use the snapshot codec in a separate workspace store.
 
-use std::{
-    io::Read as _,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use sha2::{Digest as _, Sha256};
@@ -160,18 +157,10 @@ fn refresh_workspace_files(snapshot: &mut SessionSnapshot) {
 fn read_workspace_file(path: &Path) -> anyhow::Result<String> {
     let file = super::open_session_disk_file(path)?.context("file does not exist")?;
 
-    let mut contents = String::new();
-    anyhow::ensure!(
-        file.metadata()?.is_file(),
-        "workspace file must be a regular file"
-    );
-    file.take(MAX_SESSION_SNAPSHOT_BYTES + 1)
-        .read_to_string(&mut contents)?;
-    anyhow::ensure!(
-        contents.len() as u64 <= MAX_SESSION_SNAPSHOT_BYTES,
-        "file exceeds the session restore size limit"
-    );
-    Ok(contents)
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "workspace file must be a regular file");
+    crate::file_io::read_bounded_text(file, metadata.len(), MAX_SESSION_SNAPSHOT_BYTES)?
+        .context("file exceeds the session restore size limit")
 }
 
 #[cfg(all(test, unix))]

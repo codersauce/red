@@ -29,13 +29,11 @@ struct Input {
 }
 
 fn read(path: &Path) -> Result<Value> {
-    use std::io::Read;
     let f = fs::File::open(path)?;
-    ensure!(
-        f.metadata()?.len() <= LIMIT,
-        "worker input or result exceeds 4 MiB"
-    );
-    Ok(serde_json::from_reader(f.take(LIMIT))?)
+    let size = f.metadata()?.len();
+    let buf = crate::file_io::read_bounded_bytes(f, size, LIMIT)?
+        .context("worker input or result exceeds 4 MiB")?;
+    Ok(serde_json::from_slice(&buf)?)
 }
 
 pub(crate) async fn check_workspace(path: &Path, job: Job) -> Result<Value> {

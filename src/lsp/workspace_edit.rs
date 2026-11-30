@@ -21,17 +21,19 @@ use std::{
 use path_absolutize::Absolutize;
 
 #[cfg(unix)]
-use std::io::{Read, Write};
+use crate::file_io::unix::{open_at, open_or_create_child, FileFingerprint, Open};
+#[cfg(unix)]
+use std::io::Write;
 
 #[cfg(unix)]
 use {
     nix::{
         errno::Errno,
-        fcntl::{openat, renameat, AtFlags, OFlag},
-        sys::stat::{fstatat, mkdirat, Mode, SFlag},
+        fcntl::{renameat, AtFlags},
+        sys::stat::{fstatat, SFlag},
         unistd::{unlinkat, UnlinkatFlags},
     },
-    std::os::fd::{AsRawFd, FromRawFd},
+    std::os::fd::AsRawFd,
 };
 
 use super::{file_path, file_uri, LspError, WorkspaceEditOperation};
@@ -130,37 +132,6 @@ struct FileSnapshot {
     permissions: Option<fs::Permissions>,
     #[cfg(unix)]
     fingerprint: Option<FileFingerprint>,
-}
-
-#[cfg(unix)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileFingerprint {
-    device: u64,
-    inode: u64,
-    mode: u32,
-    length: u64,
-    modified_seconds: i64,
-    modified_nanoseconds: i64,
-    changed_seconds: i64,
-    changed_nanoseconds: i64,
-}
-
-#[cfg(unix)]
-impl FileFingerprint {
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
-
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            mode: metadata.mode(),
-            length: metadata.len(),
-            modified_seconds: metadata.mtime(),
-            modified_nanoseconds: metadata.mtime_nsec(),
-            changed_seconds: metadata.ctime(),
-            changed_nanoseconds: metadata.ctime_nsec(),
-        }
-    }
 }
 
 pub fn prepare_workspace_edit(
@@ -766,18 +737,7 @@ fn secure_parent(
                     path.display()
                 )));
             };
-            let raw = openat(
-                Some(parent.as_raw_fd()),
-                component,
-                OFlag::O_RDONLY
-                    | OFlag::O_DIRECTORY
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_NONBLOCK
-                    | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )?;
-            // SAFETY: `openat` returned a new, owned descriptor.
-            parent = unsafe { fs::File::from_raw_fd(raw) };
+            parent = open_at(Some(&parent), component, Open::Directory)?;
         }
     }
     Ok((parent, leaf.to_os_string()))
@@ -786,13 +746,8 @@ fn secure_parent(
 #[cfg(unix)]
 fn secure_snapshot_file(root: &PinnedWorkspaceRoot, path: &Path) -> Result<FileSnapshot, LspError> {
     let (parent, leaf) = secure_parent(root, path)?;
-    let raw = match openat(
-        Some(parent.as_raw_fd()),
-        leaf.as_os_str(),
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(raw) => raw,
+    let file = match open_at(Some(&parent), &leaf, Open::Read) {
+        Ok(file) => file,
         Err(Errno::ENOENT) => {
             return Ok(FileSnapshot {
                 path: path.to_path_buf(),
@@ -803,8 +758,6 @@ fn secure_snapshot_file(root: &PinnedWorkspaceRoot, path: &Path) -> Result<FileS
         }
         Err(error) => return Err(error.into()),
     };
-    // SAFETY: `openat` returned a new, owned descriptor.
-    let file = unsafe { fs::File::from_raw_fd(raw) };
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(protocol_error(format!(
@@ -812,21 +765,14 @@ fn secure_snapshot_file(root: &PinnedWorkspaceRoot, path: &Path) -> Result<FileS
             path.display()
         )));
     }
-    if metadata.len() > MAX_WORKSPACE_FILE_BYTES {
-        return Err(protocol_error(format!(
-            "LSP workspace file exceeds {MAX_WORKSPACE_FILE_BYTES} bytes: {}",
-            path.display()
-        )));
-    }
-    let mut contents = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_WORKSPACE_FILE_BYTES + 1)
-        .read_to_end(&mut contents)?;
-    if contents.len() as u64 > MAX_WORKSPACE_FILE_BYTES {
-        return Err(protocol_error(format!(
-            "LSP workspace file exceeds {MAX_WORKSPACE_FILE_BYTES} bytes: {}",
-            path.display()
-        )));
-    }
+    let contents =
+        crate::file_io::read_bounded_bytes(file, metadata.len(), MAX_WORKSPACE_FILE_BYTES)?
+            .ok_or_else(|| {
+                protocol_error(format!(
+                    "LSP workspace file exceeds {MAX_WORKSPACE_FILE_BYTES} bytes: {}",
+                    path.display()
+                ))
+            })?;
     Ok(FileSnapshot {
         path: path.to_path_buf(),
         contents: Some(contents),
@@ -838,14 +784,7 @@ fn secure_snapshot_file(root: &PinnedWorkspaceRoot, path: &Path) -> Result<FileS
 #[cfg(unix)]
 fn secure_create(root: &PinnedWorkspaceRoot, path: &Path) -> Result<(), LspError> {
     let (parent, leaf) = secure_parent(root, path)?;
-    let raw = openat(
-        Some(parent.as_raw_fd()),
-        leaf.as_os_str(),
-        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::from_bits_truncate(0o644),
-    )?;
-    // SAFETY: `openat` returned a new, owned descriptor.
-    drop(unsafe { fs::File::from_raw_fd(raw) });
+    open_at(Some(&parent), &leaf, Open::CreateNew(0o644))?;
     Ok(())
 }
 
@@ -1010,14 +949,7 @@ fn atomic_write_with_permissions(
 ) -> Result<(), LspError> {
     let (parent, leaf) = secure_parent(root, path)?;
     let temp = std::ffi::OsString::from(format!(".red-lsp-{}.tmp", uuid::Uuid::new_v4()));
-    let raw = openat(
-        Some(parent.as_raw_fd()),
-        temp.as_os_str(),
-        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::from_bits_truncate(0o600),
-    )?;
-    // SAFETY: `openat` returned a new, owned descriptor.
-    let mut file = unsafe { fs::File::from_raw_fd(raw) };
+    let mut file = open_at(Some(&parent), &temp, Open::CreateNew(0o600))?;
     let result = (|| -> Result<(), LspError> {
         file.write_all(contents)?;
         if let Some(permissions) = permissions {
@@ -1090,37 +1022,18 @@ fn secure_create_directories(
         )));
     }
     verify_logical_workspace_root(root)?;
-    let flags = OFlag::O_RDONLY
-        | OFlag::O_DIRECTORY
-        | OFlag::O_NOFOLLOW
-        | OFlag::O_NONBLOCK
-        | OFlag::O_CLOEXEC;
     let mut directory = root.directory.try_clone()?;
     let mut relative_path = PathBuf::new();
     let mut created = Vec::new();
     for component in components {
         relative_path.push(component);
-        let raw = match openat(Some(directory.as_raw_fd()), component, flags, Mode::empty()) {
-            Ok(raw) => raw,
-            Err(Errno::ENOENT) => {
-                verify_logical_workspace_root(root)?;
-                match mkdirat(
-                    Some(directory.as_raw_fd()),
-                    component,
-                    Mode::from_bits_truncate(0o777),
-                ) {
-                    Ok(()) => created.push(relative_path.clone()),
-                    // Another creator may have won. The no-follow open below
-                    // still requires the resulting entry to be a directory.
-                    Err(Errno::EEXIST) => {}
-                    Err(error) => return Err(error.into()),
-                }
-                openat(Some(directory.as_raw_fd()), component, flags, Mode::empty())?
-            }
-            Err(error) => return Err(error.into()),
-        };
-        // SAFETY: `openat` returned a new, owned directory descriptor.
-        directory = unsafe { fs::File::from_raw_fd(raw) };
+        let (child, added) = open_or_create_child(&directory, component, 0o777, || {
+            verify_logical_workspace_root(root)
+        })?;
+        if added {
+            created.push(relative_path.clone());
+        }
+        directory = child;
     }
     verify_logical_workspace_root(root)?;
     Ok(created)
