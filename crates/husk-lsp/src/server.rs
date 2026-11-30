@@ -58,11 +58,20 @@ impl Default for ServerOptions {
 
 /// Run one Husk LSP session over process standard input and output.
 pub fn run_stdio(options: ServerOptions) -> anyhow::Result<()> {
+    run_stdio_with_host(options, None)
+}
+
+/// Use host-selected language settings when the client opts in at initialization.
+pub fn run_stdio_with_host(
+    options: ServerOptions,
+    host: Option<husk_analysis::LanguageHost>,
+) -> anyhow::Result<()> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
     let mut server = Server::new(options);
+    server.host = host;
     while let Some(message) = read_message(&mut reader)? {
         let responses = server.handle(message);
         for response in responses {
@@ -76,6 +85,7 @@ pub fn run_stdio(options: ServerOptions) -> anyhow::Result<()> {
 }
 
 struct Server {
+    host: Option<husk_analysis::LanguageHost>,
     options: ServerOptions,
     workspace: Option<Workspace>,
     shutdown_requested: bool,
@@ -89,6 +99,7 @@ impl Server {
     fn new(options: ServerOptions) -> Self {
         Self {
             options,
+            host: None,
             workspace: None,
             shutdown_requested: false,
             exited: false,
@@ -314,8 +325,33 @@ impl Server {
                     .map(ToString::to_string),
             );
         }
+        let host = self.host.filter(|_| {
+            params
+                .pointer("/initializationOptions/useLanguageHost")
+                .and_then(Value::as_bool)
+                == Some(true)
+        });
+        if let Some(host) = host {
+            declarations.retain(|s| s != (host.declarations)(SemanticProfile::LegacyJavaScript));
+        }
         if !declarations.is_empty() {
             workspace.set_trusted_declaration_sources(declarations)?;
+        }
+        if let Some(host) = host {
+            let registered = params
+                .pointer("/initializationOptions/legacyEntries")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+            workspace.set_language_host(
+                host,
+                explicit_profile,
+                loose_profile.unwrap_or(self.options.profile),
+                registered,
+            )?;
         }
         self.dependency_diagnostics = dependencies.diagnostics;
         self.workspace = Some(workspace);
@@ -1135,11 +1171,8 @@ fn parse_flags(value: Option<&Value>) -> Option<impl Iterator<Item = String> + '
 }
 
 fn parse_profile(profile: &str) -> anyhow::Result<SemanticProfile> {
-    match profile {
-        "native" => Ok(SemanticProfile::Native),
-        "legacyJavaScript" | "legacy_javascript" | "red" => Ok(SemanticProfile::LegacyJavaScript),
-        _ => anyhow::bail!("unknown Husk semantic profile `{profile}`"),
-    }
+    SemanticProfile::parse(profile)
+        .ok_or_else(|| anyhow::anyhow!("unknown Husk semantic profile `{profile}`"))
 }
 
 fn text_document_uri(params: &Value) -> anyhow::Result<&str> {
@@ -1513,6 +1546,57 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn host_manifests_select_profiles_per_script_and_refresh_open_overlays() {
+        let root = tempfile::tempdir().unwrap();
+        let primary = root.path().join("first.hk");
+        let other = root.path().join("second.hk");
+        let policy = primary.with_extension("profile");
+        std::fs::write(&policy, "native").unwrap();
+        let mut server = Server::new(ServerOptions::default());
+        server.host = Some(husk_analysis::LanguageHost {
+            select: |path| {
+                Ok(std::fs::read_to_string(path.with_extension("profile"))
+                    .ok()
+                    .as_deref()
+                    .and_then(SemanticProfile::parse))
+            },
+            declarations: |profile| match profile {
+                SemanticProfile::Native => r#"extern "husk" {mod global api {fn checked(n:i32);}}"#,
+                SemanticProfile::LegacyJavaScript => {
+                    r#"extern "husk" {mod global api {fn checked();}}"#
+                }
+            },
+        });
+        server.initialize(json!({"rootUri":file_uri(root.path()).unwrap(),"initializationOptions":{"useLanguageHost":true,"looseSemanticProfile":"legacyJavaScript"}})).unwrap();
+        for path in [&primary, &other] {
+            server.handle_notification("textDocument/didOpen",json!({"textDocument":{"uri":file_uri(path).unwrap(),"text":"fn probe(){api::checked(false);}","version":1}})).unwrap();
+        }
+        let errors = |s: &Server, path: &Path| {
+            s.workspace()
+                .unwrap()
+                .document(path)
+                .unwrap()
+                .diagnostics()
+                .len()
+        };
+        assert_eq!(errors(&server, &primary), 1);
+        assert_eq!(errors(&server, &other), 0);
+        std::fs::rename(&policy, other.with_extension("profile")).unwrap();
+        server
+            .handle_notification("workspace/didChangeWatchedFiles", json!({}))
+            .unwrap();
+        assert_eq!(errors(&server, &primary), 0);
+        assert_eq!(errors(&server, &other), 1);
+        server
+            .handle_notification(
+                "workspace/didChangeConfiguration",
+                json!({"settings":{"husk":{"semanticProfile":"legacyJavaScript"}}}),
+            )
+            .unwrap();
+        assert_eq!(errors(&server, &other), 0);
+    }
 
     #[test]
     fn completion_context_handles_flat_external_paths() {

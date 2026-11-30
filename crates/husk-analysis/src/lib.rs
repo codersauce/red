@@ -6,8 +6,11 @@
 
 mod calls;
 pub use calls::CallEdge;
+mod environment;
 mod formatter;
 mod symbols;
+pub use environment::LanguageHost;
+use environment::{Environment, parse_declaration};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -202,6 +205,7 @@ impl PackageGraph {
 
 /// Mutable analysis state for one LSP workspace.
 pub struct Workspace {
+    environment: Option<Environment>,
     surface_revision: u64,
     indexed: bool,
     package: Option<PackageGraph>,
@@ -246,6 +250,7 @@ impl Workspace {
 
     fn empty(root: PathBuf, profile: SemanticProfile) -> Self {
         Self {
+            environment: None,
             package: None,
             surface_revision: 0,
             indexed: false,
@@ -270,7 +275,10 @@ impl Workspace {
 
     #[must_use]
     pub fn profile(&self) -> SemanticProfile {
-        self.profile
+        self.environment
+            .as_ref()
+            .and_then(Environment::package_profile)
+            .unwrap_or(self.profile)
     }
 
     /// Changes whenever an edit or configuration refresh invalidates other documents.
@@ -279,7 +287,11 @@ impl Workspace {
     }
 
     pub fn set_profile(&mut self, profile: SemanticProfile) {
-        if self.profile != profile {
+        let overridden = self
+            .environment
+            .as_mut()
+            .is_some_and(|environment| environment.override_profile(profile));
+        if self.profile != profile || overridden {
             self.profile = profile;
             self.update_surface();
             self.reanalyze();
@@ -314,30 +326,33 @@ impl Workspace {
         Ok(())
     }
 
+    /// Select plugin language semantics and host declarations for this workspace.
+    /// Directory packages share the manifest profile, loose scripts select it individually.
+    pub fn set_language_host(
+        &mut self,
+        host: LanguageHost,
+        explicit: Option<SemanticProfile>,
+        loose: SemanticProfile,
+        registered: Vec<PathBuf>,
+    ) -> anyhow::Result<()> {
+        self.environment = Some(Environment::new(
+            host, &self.root, explicit, loose, registered,
+        )?);
+        self.set_host_declarations();
+        self.update_surface();
+        self.reanalyze();
+        Ok(())
+    }
+
     /// Replace trusted host declaration sources, such as Red's plugin API.
     pub fn set_trusted_declaration_sources(
         &mut self,
         sources: impl IntoIterator<Item = String>,
     ) -> anyhow::Result<()> {
-        let mut trusted = Vec::new();
-        for source in sources {
-            let parsed = husk_parser::parse_str(&source);
-            if !parsed.errors.is_empty() {
-                let messages = parsed
-                    .errors
-                    .iter()
-                    .map(|error| error.message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                anyhow::bail!("trusted Husk declaration did not parse: {messages}");
-            }
-            trusted.push(
-                parsed
-                    .file
-                    .expect("the recovery parser always returns a Husk file"),
-            );
-        }
-        self.trusted_declarations = trusted;
+        self.trusted_declarations = sources
+            .into_iter()
+            .map(|s| parse_declaration(&s))
+            .collect::<anyhow::Result<_>>()?;
         self.set_host_declarations();
         self.reanalyze();
         Ok(())
@@ -380,11 +395,16 @@ impl Workspace {
                 self.reanalyze();
             } else {
                 let doc = self.documents.get_mut(&path).expect("just inserted");
-                if self.inactive.contains(&path) {
-                    doc.clear_analysis()
-                } else {
-                    doc.analyze(self.profile, &self.cfg_flags, &self.declarations);
-                }
+                doc.analyze_in(
+                    self.profile,
+                    &self.cfg_flags,
+                    &self.declarations,
+                    self.environment.as_mut(),
+                    self.package
+                        .as_ref()
+                        .is_some_and(|p| p.paths.contains(&path)),
+                    self.inactive.contains(&path),
+                );
             }
         }
         Ok(&self.documents[&path])
@@ -515,6 +535,10 @@ impl Workspace {
     }
 
     fn finish_refresh(&mut self, mut next: Self) {
+        if let Some(mut env) = self.environment.take() {
+            env.refresh(&next.root);
+            next.environment = Some(env);
+        }
         next.trusted_declarations = std::mem::take(&mut self.trusted_declarations);
         next.set_host_declarations();
         next.update_surface();
@@ -746,6 +770,13 @@ impl Workspace {
             .extend(self.trusted_declarations.iter().cloned());
         self.declarations
             .extend(self.external_declarations.iter().cloned());
+        if let Some(env) = self.environment.as_mut() {
+            env.set_declarations(
+                &self.declarations[..self.descriptors.len()],
+                &self.trusted_declarations,
+                &self.external_declarations,
+            );
+        }
     }
 
     /// Only a change to the exported surface or module reachability needs
@@ -756,7 +787,7 @@ impl Workspace {
         };
         let (descriptors, inactive) = package.select(
             &self.documents,
-            self.profile.executable_flags(&self.cfg_flags),
+            self.profile().executable_flags(&self.cfg_flags),
         );
         let changed = self.inactive != inactive;
         self.inactive = inactive;
@@ -790,11 +821,16 @@ impl Workspace {
     fn reanalyze(&mut self) {
         self.surface_revision = self.surface_revision.wrapping_add(1);
         for (path, document) in &mut self.documents {
-            if self.inactive.contains(path) {
-                document.clear_analysis();
-            } else {
-                document.analyze(self.profile, &self.cfg_flags, &self.declarations);
-            }
+            document.analyze_in(
+                self.profile,
+                &self.cfg_flags,
+                &self.declarations,
+                self.environment.as_mut(),
+                self.package
+                    .as_ref()
+                    .is_some_and(|p| p.paths.contains(path)),
+                self.inactive.contains(path),
+            );
         }
     }
 }

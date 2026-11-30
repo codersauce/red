@@ -9,6 +9,8 @@ mod stdlib_index;
 
 pub use stdlib_index::{InferenceStrategy, MethodKey, StdlibIndex, StdlibMethodInfo};
 
+mod host;
+use host::Arity;
 #[cfg(test)]
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -315,6 +317,22 @@ pub enum SemanticProfile {
 }
 
 impl SemanticProfile {
+    /// Canonical spelling for configuration and tool protocols.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::LegacyJavaScript => "legacyJavaScript",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "native" => Some(Self::Native),
+            "legacyJavaScript" | "legacy_javascript" | "red" => Some(Self::LegacyJavaScript),
+            _ => None,
+        }
+    }
+
     /// Native artifacts apply the checker flags to executable declarations.
     /// Historical plugins retain their complete parse-only executable surface.
     pub fn executable_flags(self, flags: &HashSet<String>) -> Option<&HashSet<String>> {
@@ -426,19 +444,19 @@ fn analyze(
     let mut checker = TypeChecker::new(opts.profile, opts.module_path.clone());
     checker.navigation = navigation;
     if opts.prelude {
-        checker.build_type_env(prelude_file(opts.profile));
+        checker.build_type_env(prelude_file(opts.profile), false);
         if opts.profile == SemanticProfile::LegacyJavaScript {
-            checker.build_type_env(js_globals_file());
+            checker.build_type_env(js_globals_file(), false);
         }
     }
     for declaration in declarations {
-        checker.build_type_env(declaration);
+        checker.build_type_env(declaration, opts.profile == SemanticProfile::Native);
     }
     if checker.navigation.is_some() {
         checker.references.clear();
         checker.hover_info.clear();
     }
-    checker.build_type_env(&filtered_file);
+    checker.build_type_env(&filtered_file, false);
     checker.check_file(&filtered_file);
     let mut result = checker.take_result(symbols);
     if opts.profile == SemanticProfile::Native {
@@ -529,6 +547,7 @@ struct Resolver {
 /// Information about a struct type.
 #[derive(Debug, Clone)]
 struct StructDef {
+    host_payload: bool,
     type_params: Vec<String>,
     fields: HashMap<String, TypeExpr>,
 }
@@ -558,6 +577,7 @@ struct TypeParamInfo {
 /// Information about a function type.
 #[derive(Debug, Clone)]
 struct FnDef {
+    host_arity: Option<Arity>,
     type_params: Vec<TypeParamInfo>,
     params: Vec<Param>,
     ret_type: Option<TypeExpr>,
@@ -935,7 +955,7 @@ impl TypeChecker {
             });
     }
 
-    fn build_type_env(&mut self, file: &File) {
+    fn build_type_env(&mut self, file: &File, host: bool) {
         for item in file.items.iter() {
             match &item.kind {
                 ItemKind::Struct {
@@ -944,6 +964,7 @@ impl TypeChecker {
                     fields,
                 } => {
                     let def = StructDef {
+                        host_payload: false,
                         type_params: type_params.iter().map(|id| id.name.clone()).collect(),
                         fields: fields
                             .iter()
@@ -1101,6 +1122,7 @@ impl TypeChecker {
                     ..
                 } => {
                     let def = FnDef {
+                        host_arity: None,
                         type_params: type_params.iter().map(type_param_to_info).collect(),
                         params: params.clone(),
                         ret_type: ret_type.clone(),
@@ -1175,6 +1197,7 @@ impl TypeChecker {
                                 ret_type,
                             } => {
                                 let def = FnDef {
+                                    host_arity: None,
                                     type_params: Vec::new(), // Extern functions don't have generics
                                     params: params.clone(),
                                     ret_type: ret_type.clone(),
@@ -1232,6 +1255,11 @@ impl TypeChecker {
                                             ret_type,
                                         } = &mod_item.kind;
                                         let def = FnDef {
+                                            host_arity: if host {
+                                                self.host_arity(&binding.name, &name.name, params)
+                                            } else {
+                                                None
+                                            },
                                             type_params: Vec::new(), // Mod functions don't have generics
                                             params: params.clone(),
                                             ret_type: ret_type.clone(),
@@ -1256,6 +1284,11 @@ impl TypeChecker {
                             husk_ast::ExternItemKind::Struct { name, type_params } => {
                                 // Register extern struct as a type
                                 let def = StructDef {
+                                    host_payload: host
+                                        && item
+                                            .attributes
+                                            .iter()
+                                            .any(|a| a.name.name == "host_payload"),
                                     type_params: type_params
                                         .iter()
                                         .map(|p| p.name.clone())
@@ -3008,6 +3041,273 @@ impl<'a> FnContext<'a> {
             });
     }
 
+    fn check_call(&mut self, expr: &Expr, callee: &Expr, args: &[Expr]) -> Type {
+        // A bare imported module is a legacy JavaScript callable with
+        // no known signature. Qualified module functions have an
+        // explicit descriptor/declaration signature and are checked.
+        let is_untyped_module_call = match &callee.kind {
+            ExprKind::Ident(id) if self.tcx.profile == SemanticProfile::LegacyJavaScript => {
+                self.tcx.env.modules.contains_key(&id.name)
+            }
+            ExprKind::Path { segments }
+                if self.tcx.profile == SemanticProfile::LegacyJavaScript =>
+            {
+                segments
+                    .first()
+                    .is_some_and(|segment| self.tcx.env.modules.contains_key(&segment.name))
+            }
+            _ => false,
+        };
+
+        // Check if the callee is an imported enum variant and record it for codegen
+        if let ExprKind::Ident(id) = &callee.kind
+            && let Some((enum_name, _variant_def)) =
+                self.tcx.env.variant_imports.get(&id.name).cloned()
+        {
+            // Record this call as a variant call for codegen
+            self.tcx.variant_calls.insert(
+                (expr.span.range.start, expr.span.range.end),
+                (enum_name, id.name.clone()),
+            );
+        }
+
+        // Get the function name for looking up generic type parameters
+        let fn_name = match &callee.kind {
+            ExprKind::Ident(id) => Some(id.name.clone()),
+            _ => None,
+        };
+
+        // Get the function definition for generic type inference
+        let fn_def = fn_name
+            .as_ref()
+            .and_then(|name| self.tcx.env.functions.get(name).cloned());
+
+        let mut prechecked_arg_tys = None;
+        let callee_ty = if let ExprKind::Path { segments } = &callee.kind
+            && segments.len() >= 2
+        {
+            let type_name = &segments[0].name;
+            let method_name = &segments[segments.len() - 1].name;
+            let overloads: Vec<_> = self
+                .tcx
+                .env
+                .impls
+                .iter()
+                .filter(|implementation| implementation.self_ty_name == *type_name)
+                .filter_map(|implementation| {
+                    implementation
+                        .methods
+                        .get(method_name)
+                        .filter(|method| method.receiver.is_none())
+                        .cloned()
+                })
+                .collect();
+
+            if overloads.len() > 1 {
+                let arg_tys: Vec<_> = args
+                    .iter()
+                    .map(|argument| self.check_expr(argument))
+                    .collect();
+                for (argument, ty) in args.iter().zip(&arg_tys) {
+                    self.tcx.type_resolution.insert(
+                        (argument.span.range.start, argument.span.range.end),
+                        format_type(ty),
+                    );
+                }
+                let matching = overloads.into_iter().find(|method| {
+                    method.params.len() == arg_tys.len()
+                        && method
+                            .params
+                            .iter()
+                            .zip(&arg_tys)
+                            .all(|(parameter, actual)| {
+                                let expected = self.tcx.resolve_type_expr(&parameter.ty, &[]);
+                                self.types_compatible(&expected, actual)
+                            })
+                });
+
+                if let Some(method) = matching {
+                    let params = method
+                        .params
+                        .iter()
+                        .map(|parameter| self.tcx.resolve_type_expr(&parameter.ty, &[]))
+                        .collect();
+                    let ret = method
+                        .ret_type
+                        .as_ref()
+                        .map(|ty| self.tcx.resolve_type_expr(ty, &[]))
+                        .unwrap_or_else(Type::unit);
+                    prechecked_arg_tys = Some(arg_tys);
+                    Type::Function {
+                        params,
+                        ret: Box::new(ret),
+                    }
+                } else {
+                    self.check_expr(callee)
+                }
+            } else {
+                self.check_expr(callee)
+            }
+        } else {
+            self.check_expr(callee)
+        };
+        let (param_tys, ret_ty) = match callee_ty {
+            Type::Function { params, ret } => (params, *ret),
+            other => {
+                self.tcx.errors.push(SemanticError {
+                    message: format!("cannot call non-function type `{}`", format_type(&other)),
+                    span: expr.span.clone(),
+                });
+                if self.tcx.navigation.is_some() {
+                    let errors = self.tcx.errors.len();
+                    for arg in args {
+                        self.check_expr(arg);
+                    }
+                    self.tcx.errors.truncate(errors);
+                }
+                return Type::Primitive(PrimitiveType::Unit);
+            }
+        };
+
+        // Skip arity checking for module imports - they accept any number of args
+        let definition = match &callee.kind {
+            ExprKind::Path { segments } => self.tcx.resolve_module_function(segments),
+            ExprKind::Ident(id) if self.local(&id.name).is_none() => fn_def.as_ref(),
+            _ => None,
+        };
+        let arity = definition
+            .and_then(|def| def.host_arity)
+            .unwrap_or_else(|| Arity::exact(param_tys.len()));
+        if !is_untyped_module_call && !arity.accepts(args.len()) {
+            self.tcx.errors.push(SemanticError {
+                message: format!("function expects {} argument(s), got {}", arity, args.len()),
+                span: expr.span.clone(),
+            });
+        }
+
+        // Collect type substitutions for generic functions
+        let mut substitutions = std::collections::HashMap::new();
+        let type_param_names: Vec<String> = fn_def
+            .as_ref()
+            .map(|d| d.type_param_names())
+            .unwrap_or_default();
+
+        // Type-check arguments with expected types for closure inference
+        // (skip for module calls since we don't know the signature)
+        if !is_untyped_module_call {
+            for (i, arg) in args.iter().enumerate() {
+                let expected = param_tys.get(arity.parameter(i));
+                // Use check_expr_with_expected to enable closure parameter inference
+                let arg_ty = prechecked_arg_tys
+                    .as_ref()
+                    .and_then(|types| types.get(i))
+                    .cloned()
+                    .unwrap_or_else(|| self.check_expr_with_expected(arg, expected));
+
+                // Collect substitutions for generic type parameters
+                if let Some(param_ty) = expected {
+                    Self::unify_types(param_ty, &arg_ty, &type_param_names, &mut substitutions);
+                }
+
+                // For generic functions, we skip strict type checking since types
+                // like T should match any concrete type
+                if let Some(expected) = expected {
+                    // Only check compatibility for non-generic parameter types
+                    let is_generic_param = match expected {
+                        Type::Named { name, args } if args.is_empty() => {
+                            type_param_names.contains(name)
+                        }
+                        _ => false,
+                    };
+                    if !is_generic_param && !self.types_compatible(expected, &arg_ty) {
+                        self.tcx.errors.push(SemanticError {
+                                    message: format!(
+                                        "mismatched argument type at position {}: expected `{:?}`, found `{:?}`",
+                                        i, expected, arg_ty
+                                    ),
+                                    span: arg.span.clone(),
+                                });
+                    }
+                }
+            }
+        } else {
+            // Still type-check the arguments, but don't enforce types
+            for arg in args.iter() {
+                let _ = self.check_expr(arg);
+            }
+        }
+
+        // Verify trait bounds for generic type parameters
+        if let Some(ref fn_def) = fn_def {
+            for type_param in &fn_def.type_params {
+                if !type_param.bounds.is_empty() {
+                    // Get the substituted type for this type parameter
+                    if let Some(concrete_type) = substitutions.get(&type_param.name) {
+                        // Extract the type name for trait lookup
+                        let concrete_type_name = trait_key(concrete_type);
+
+                        // Check each trait bound
+                        for bound in &type_param.bounds {
+                            if !self
+                                .tcx
+                                .env
+                                .type_implements_trait(&concrete_type_name, bound)
+                            {
+                                self.tcx.errors.push(SemanticError {
+                                    message: format!(
+                                        "the trait bound `{}: {}` is not satisfied",
+                                        concrete_type_name, bound
+                                    ),
+                                    span: expr.span.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Special handling for assert_eq and assert_ne: enforce PartialEq on arguments
+        // These are extern "js" functions that accept JsValue, but semantically we want
+        // to require PartialEq on the types being compared.
+        if let Some(ref name) = fn_name
+            && (name == "assert_eq" || name == "assert_ne")
+        {
+            // Check first two arguments for PartialEq
+            for (i, arg) in args.iter().take(2).enumerate() {
+                let arg_ty = self.check_expr(arg);
+                let arg_type_name = trait_key(&arg_ty);
+
+                // Skip if type is JsValue or an extern type (already opaque)
+                if arg_type_name != "JsValue"
+                    && !arg_type_name.starts_with('?')
+                    && !self
+                        .tcx
+                        .env
+                        .type_implements_trait(&arg_type_name, "PartialEq")
+                {
+                    self.tcx.errors.push(SemanticError {
+                        message: format!(
+                            "the trait bound `{}: PartialEq` is not satisfied",
+                            arg_type_name
+                        ),
+                        span: args
+                            .get(i)
+                            .map(|a| a.span.clone())
+                            .unwrap_or_else(|| expr.span.clone()),
+                    });
+                }
+            }
+        }
+
+        // Apply substitutions to the return type for generic functions
+        if !type_param_names.is_empty() {
+            Self::apply_substitutions(&ret_ty, &substitutions)
+        } else {
+            ret_ty
+        }
+    }
+
     fn check_expr(&mut self, expr: &Expr) -> Type {
         self.record_call(expr);
         match &expr.kind {
@@ -3183,278 +3483,7 @@ impl<'a> FnContext<'a> {
                 });
                 Type::Primitive(PrimitiveType::Unit)
             }
-            ExprKind::Call {
-                callee,
-                type_args: _,
-                args,
-            } => {
-                // A bare imported module is a legacy JavaScript callable with
-                // no known signature. Qualified module functions have an
-                // explicit descriptor/declaration signature and are checked.
-                let is_untyped_module_call = match &callee.kind {
-                    ExprKind::Ident(id) => self.tcx.env.modules.contains_key(&id.name),
-                    ExprKind::Path { segments }
-                        if self.tcx.profile == SemanticProfile::LegacyJavaScript =>
-                    {
-                        segments
-                            .first()
-                            .is_some_and(|segment| self.tcx.env.modules.contains_key(&segment.name))
-                    }
-                    _ => false,
-                };
-
-                // Check if the callee is an imported enum variant and record it for codegen
-                if let ExprKind::Ident(id) = &callee.kind
-                    && let Some((enum_name, _variant_def)) =
-                        self.tcx.env.variant_imports.get(&id.name).cloned()
-                {
-                    // Record this call as a variant call for codegen
-                    self.tcx.variant_calls.insert(
-                        (expr.span.range.start, expr.span.range.end),
-                        (enum_name, id.name.clone()),
-                    );
-                }
-
-                // Get the function name for looking up generic type parameters
-                let fn_name = match &callee.kind {
-                    ExprKind::Ident(id) => Some(id.name.clone()),
-                    _ => None,
-                };
-
-                // Get the function definition for generic type inference
-                let fn_def = fn_name
-                    .as_ref()
-                    .and_then(|name| self.tcx.env.functions.get(name).cloned());
-
-                let mut prechecked_arg_tys = None;
-                let callee_ty = if let ExprKind::Path { segments } = &callee.kind
-                    && segments.len() >= 2
-                {
-                    let type_name = &segments[0].name;
-                    let method_name = &segments[segments.len() - 1].name;
-                    let overloads: Vec<_> = self
-                        .tcx
-                        .env
-                        .impls
-                        .iter()
-                        .filter(|implementation| implementation.self_ty_name == *type_name)
-                        .filter_map(|implementation| {
-                            implementation
-                                .methods
-                                .get(method_name)
-                                .filter(|method| method.receiver.is_none())
-                                .cloned()
-                        })
-                        .collect();
-
-                    if overloads.len() > 1 {
-                        let arg_tys: Vec<_> = args
-                            .iter()
-                            .map(|argument| self.check_expr(argument))
-                            .collect();
-                        for (argument, ty) in args.iter().zip(&arg_tys) {
-                            self.tcx.type_resolution.insert(
-                                (argument.span.range.start, argument.span.range.end),
-                                format_type(ty),
-                            );
-                        }
-                        let matching =
-                            overloads.into_iter().find(|method| {
-                                method.params.len() == arg_tys.len()
-                                    && method.params.iter().zip(&arg_tys).all(
-                                        |(parameter, actual)| {
-                                            let expected =
-                                                self.tcx.resolve_type_expr(&parameter.ty, &[]);
-                                            self.types_compatible(&expected, actual)
-                                        },
-                                    )
-                            });
-
-                        if let Some(method) = matching {
-                            let params = method
-                                .params
-                                .iter()
-                                .map(|parameter| self.tcx.resolve_type_expr(&parameter.ty, &[]))
-                                .collect();
-                            let ret = method
-                                .ret_type
-                                .as_ref()
-                                .map(|ty| self.tcx.resolve_type_expr(ty, &[]))
-                                .unwrap_or_else(Type::unit);
-                            prechecked_arg_tys = Some(arg_tys);
-                            Type::Function {
-                                params,
-                                ret: Box::new(ret),
-                            }
-                        } else {
-                            self.check_expr(callee)
-                        }
-                    } else {
-                        self.check_expr(callee)
-                    }
-                } else {
-                    self.check_expr(callee)
-                };
-                let (param_tys, ret_ty) = match callee_ty {
-                    Type::Function { params, ret } => (params, *ret),
-                    other => {
-                        self.tcx.errors.push(SemanticError {
-                            message: format!(
-                                "cannot call non-function type `{}`",
-                                format_type(&other)
-                            ),
-                            span: expr.span.clone(),
-                        });
-                        if self.tcx.navigation.is_some() {
-                            let errors = self.tcx.errors.len();
-                            for arg in args {
-                                self.check_expr(arg);
-                            }
-                            self.tcx.errors.truncate(errors);
-                        }
-                        return Type::Primitive(PrimitiveType::Unit);
-                    }
-                };
-
-                // Skip arity checking for module imports - they accept any number of args
-                if !is_untyped_module_call && param_tys.len() != args.len() {
-                    self.tcx.errors.push(SemanticError {
-                        message: format!(
-                            "function expects {} argument(s), got {}",
-                            param_tys.len(),
-                            args.len()
-                        ),
-                        span: expr.span.clone(),
-                    });
-                }
-
-                // Collect type substitutions for generic functions
-                let mut substitutions = std::collections::HashMap::new();
-                let type_param_names: Vec<String> = fn_def
-                    .as_ref()
-                    .map(|d| d.type_param_names())
-                    .unwrap_or_default();
-
-                // Type-check arguments with expected types for closure inference
-                // (skip for module calls since we don't know the signature)
-                if !is_untyped_module_call {
-                    for (i, arg) in args.iter().enumerate() {
-                        let expected = param_tys.get(i);
-                        // Use check_expr_with_expected to enable closure parameter inference
-                        let arg_ty = prechecked_arg_tys
-                            .as_ref()
-                            .and_then(|types| types.get(i))
-                            .cloned()
-                            .unwrap_or_else(|| self.check_expr_with_expected(arg, expected));
-
-                        // Collect substitutions for generic type parameters
-                        if let Some(param_ty) = expected {
-                            Self::unify_types(
-                                param_ty,
-                                &arg_ty,
-                                &type_param_names,
-                                &mut substitutions,
-                            );
-                        }
-
-                        // For generic functions, we skip strict type checking since types
-                        // like T should match any concrete type
-                        if let Some(expected) = expected {
-                            // Only check compatibility for non-generic parameter types
-                            let is_generic_param = match expected {
-                                Type::Named { name, args } if args.is_empty() => {
-                                    type_param_names.contains(name)
-                                }
-                                _ => false,
-                            };
-                            if !is_generic_param && !self.types_compatible(expected, &arg_ty) {
-                                self.tcx.errors.push(SemanticError {
-                                    message: format!(
-                                        "mismatched argument type at position {}: expected `{:?}`, found `{:?}`",
-                                        i, expected, arg_ty
-                                    ),
-                                    span: arg.span.clone(),
-                                });
-                            }
-                        }
-                    }
-                } else {
-                    // Still type-check the arguments, but don't enforce types
-                    for arg in args.iter() {
-                        let _ = self.check_expr(arg);
-                    }
-                }
-
-                // Verify trait bounds for generic type parameters
-                if let Some(ref fn_def) = fn_def {
-                    for type_param in &fn_def.type_params {
-                        if !type_param.bounds.is_empty() {
-                            // Get the substituted type for this type parameter
-                            if let Some(concrete_type) = substitutions.get(&type_param.name) {
-                                // Extract the type name for trait lookup
-                                let concrete_type_name = trait_key(concrete_type);
-
-                                // Check each trait bound
-                                for bound in &type_param.bounds {
-                                    if !self
-                                        .tcx
-                                        .env
-                                        .type_implements_trait(&concrete_type_name, bound)
-                                    {
-                                        self.tcx.errors.push(SemanticError {
-                                            message: format!(
-                                                "the trait bound `{}: {}` is not satisfied",
-                                                concrete_type_name, bound
-                                            ),
-                                            span: expr.span.clone(),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Special handling for assert_eq and assert_ne: enforce PartialEq on arguments
-                // These are extern "js" functions that accept JsValue, but semantically we want
-                // to require PartialEq on the types being compared.
-                if let Some(ref name) = fn_name
-                    && (name == "assert_eq" || name == "assert_ne")
-                {
-                    // Check first two arguments for PartialEq
-                    for (i, arg) in args.iter().take(2).enumerate() {
-                        let arg_ty = self.check_expr(arg);
-                        let arg_type_name = trait_key(&arg_ty);
-
-                        // Skip if type is JsValue or an extern type (already opaque)
-                        if arg_type_name != "JsValue"
-                            && !arg_type_name.starts_with('?')
-                            && !self
-                                .tcx
-                                .env
-                                .type_implements_trait(&arg_type_name, "PartialEq")
-                        {
-                            self.tcx.errors.push(SemanticError {
-                                message: format!(
-                                    "the trait bound `{}: PartialEq` is not satisfied",
-                                    arg_type_name
-                                ),
-                                span: args
-                                    .get(i)
-                                    .map(|a| a.span.clone())
-                                    .unwrap_or_else(|| expr.span.clone()),
-                            });
-                        }
-                    }
-                }
-
-                // Apply substitutions to the return type for generic functions
-                if !type_param_names.is_empty() {
-                    Self::apply_substitutions(&ret_ty, &substitutions)
-                } else {
-                    ret_ty
-                }
-            }
+            ExprKind::Call { callee, args, .. } => self.check_call(expr, callee, args),
             ExprKind::Field { base, member } => {
                 let base_ty = self.check_expr(base);
 
@@ -3507,6 +3536,9 @@ impl<'a> FnContext<'a> {
                 }
 
                 if let Type::Named { name, args } = &base_ty {
+                    if self.tcx.is_host_payload(&base_ty) {
+                        return base_ty;
+                    }
                     if name == "JsValue" {
                         return Type::Named {
                             name: "JsValue".to_string(),
@@ -3590,6 +3622,22 @@ impl<'a> FnContext<'a> {
                 if let ExprKind::Ident(ref id) = receiver.kind
                     && self.local(&id.name).is_none()
                 {
+                    if self.tcx.profile == SemanticProfile::Native
+                        && self
+                            .tcx
+                            .env
+                            .modules
+                            .get(&id.name)
+                            .is_some_and(|module| module.functions.contains_key(method_name))
+                    {
+                        let callee = Expr {
+                            kind: ExprKind::Path {
+                                segments: vec![id.clone(), method.clone()],
+                            },
+                            span: receiver.span.clone(),
+                        };
+                        return self.check_call(expr, &callee, args);
+                    }
                     // Clone the return type to avoid borrow conflicts
                     let module_fn_ret_type: Option<Option<TypeExpr>> = self
                         .tcx
@@ -4215,6 +4263,9 @@ impl<'a> FnContext<'a> {
                     // Simple index operation: arr[i]
                     let index_ty = self.check_expr(index);
 
+                    if self.tcx.is_host_payload(&base_ty) {
+                        return base_ty;
+                    }
                     // Verify index is integer
                     let dynamic_collection = matches!(
                         &base_ty,
@@ -5118,6 +5169,9 @@ impl<'a> FnContext<'a> {
     }
 
     fn types_compatible_inner(&self, expected: &Type, actual: &Type) -> bool {
+        if self.tcx.is_host_payload(expected) || self.tcx.is_host_payload(actual) {
+            return true;
+        }
         // JsValue is compatible with any type (it's JavaScript's dynamic "any" type)
         // This allows passing primitives to functions expecting JsValue (e.g., assert_eq)
         if is_dynamic_type(self.tcx.profile, expected) || is_dynamic_type(self.tcx.profile, actual)

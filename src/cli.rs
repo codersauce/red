@@ -223,8 +223,8 @@ pub struct PluginInstallArgs {
         conflicts_with_all = ["path", "catalog"]
     )]
     pub source: Option<String>,
-    /// Install a local package checkout for development.
-    #[arg(long, value_name = "DIRECTORY", conflicts_with = "catalog")]
+    /// Install a package directory or a .hk script with a sibling manifest for development.
+    #[arg(long, value_name = "PATH", conflicts_with = "catalog")]
     pub path: Option<PathBuf>,
     /// Install a curated language pack by its stable catalog id.
     #[arg(long, value_name = "ID", conflicts_with_all = ["source", "path"])]

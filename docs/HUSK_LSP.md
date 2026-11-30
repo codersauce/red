@@ -36,7 +36,7 @@ them, but rename never edits them.
 
 ## Packages and external crates
 
-For a package with `Husk.toml`, the server uses native Husk semantics and the
+For a standalone package with `Husk.toml`, the server uses native Husk semantics and the
 same public-module descriptors as package compilation. It indexes every source
 module in deterministic package order.
 
@@ -72,25 +72,19 @@ Red's embedded server definition launches `red husk lsp --stdio`, selects
 `Husk.toml` and then `.git` as workspace roots, and routes both supported file
 extensions to language ID `husk`.
 
-Real packages always use `SemanticProfile::Native`. Loose Husk files opened as
-Red plugins use the legacy JavaScript compatibility profile and receive Red's
-trusted host declarations, so `red::*`, `Json`, callback types, and editor host
-signatures participate in completion and type checking.
+The embedded client enables `useLanguageHost`. The server reads the plugin’s
+manifest and loads matching Red signatures for diagnostics, completion and
+navigation. Directory packages share their entry’s profile across modules.
+Each independent script in a workspace can choose its own profile. Red watches
+the manifests and the server reanalyzes unsaved overlays after changes.
+[Plugin profiles](EXTERNAL_PLUGINS.md#husk-language-profile)
 
-The equivalent custom initialization options are:
-
-```json
-{
-  "semanticProfile": "native",
-  "looseSemanticProfile": "legacyJavaScript",
-  "declarations": ["optional trusted Husk declaration source"]
-}
-```
-
-`semanticProfile` explicitly selects a profile for every workspace.
-`looseSemanticProfile` is only used when no `Husk.toml` is discoverable.
-Clients can update `husk.semanticProfile` and `husk.cfgFlags` through
-`workspace/didChangeConfiguration`.
+`semanticProfile` is an explicit workspace override. The embedded client uses
+`looseSemanticProfile` for scripts without a manifest and `legacyEntries` for
+configured plugin paths, including bare `Husk.toml` entries. Standalone packages
+default to native. A custom standalone server receives the historical Red
+declarations supplied in `declarations`. Clients can update
+`husk.semanticProfile` and `husk.cfgFlags` through `workspace/didChangeConfiguration`.
 
 ## Boundaries
 

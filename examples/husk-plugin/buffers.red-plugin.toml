@@ -1,0 +1,9 @@
+schema_version = 1
+
+[plugin]
+id = "husk-buffers"
+name = "Husk Buffers"
+version = "0.1.0"
+red_api = "^0.23.0"
+entry = "buffers.hk"
+semantic_profile = "native"

@@ -50,7 +50,7 @@ Each script call borrows Red’s mutable host. A registered closure keeps its ca
 
 Existing Red plugins use the legacy profile until their authors explicitly select native Husk. A manifest selects the profile for validation, arithmetic and conditional compilation, including language-server diagnostics. The plugin host API version describes which editor capabilities a plugin requires. It can evolve independently of the language profile.
 
-The first native plugin will be the buffer picker using the public host. Verify installation, command dispatch, callbacks, both reload outcomes and diagnostics before setting native mode in new plugin templates. Migrate the other bundled plugins individually with their behavioral tests. [Migration steps](../ARCHITECTURE_TASKS.md#native-plugin-profiles)
+The buffer picker selected native first. Its adjacent manifest travels with the script during ejection and local installation. The registry and embedded language server use the same manifest discovery rules. A directory package can set the same field. A script belonging to multiple manifests produces a diagnostic. [Verification](../ARCHITECTURE_PROGRESS.md#native-picker)
 
 ## Decisions applied during migration
 

@@ -261,6 +261,15 @@ pub fn run() -> ExitCode {
 /// The first value is the display name used by clap, allowing Red to forward
 /// `red husk ...` without spawning a second process.
 pub fn run_from(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
+    run_from_with_host(arguments, None)
+}
+pub use husk_lsp::LanguageHost;
+
+/// Forward the CLI with optional host support for language-server sessions.
+pub fn run_from_with_host(
+    arguments: impl IntoIterator<Item = OsString>,
+    host: Option<LanguageHost>,
+) -> ExitCode {
     let cli = match Cli::try_parse_from(arguments) {
         Ok(cli) => cli,
         Err(error) => {
@@ -270,7 +279,7 @@ pub fn run_from(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
     };
 
-    match execute(cli) {
+    match execute(cli, host) {
         Ok(status) => status,
         Err(error) => {
             eprintln!("{error:#}");
@@ -279,7 +288,7 @@ pub fn run_from(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
     }
 }
 
-fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
+fn execute(cli: Cli, host: Option<LanguageHost>) -> anyhow::Result<ExitCode> {
     match cli.command {
         Command::New { path, name } => {
             let created = package_new::create(&package_new::NewOptions {
@@ -334,7 +343,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 stdio,
                 "the Husk language server currently requires `--stdio`"
             );
-            husk_lsp::run_stdio(husk_lsp::ServerOptions::default())?;
+            husk_lsp::run_stdio_with_host(husk_lsp::ServerOptions::default(), host)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Check {

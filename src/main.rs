@@ -58,7 +58,7 @@ const DETACHED_RENDER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
     if let Some(arguments) = forwarded_husk_arguments() {
-        return husk_cli::run_from(arguments);
+        return husk_cli::run_from_with_host(arguments, Some(red::plugin::language_host()));
     }
     if let Err(error) = run().await {
         print_error(&error);
@@ -1384,6 +1384,23 @@ fn finalize_runtime_config(
             "configured plugin could not be found",
             "quarantined the affected plugin",
         );
+    }
+
+    let entries = loaded
+        .config
+        .plugins
+        .values()
+        .map(|v| Config::resolve_plugin_path(v))
+        .filter(|s| !assets::is_bundled_plugin_specifier(s) && !s.ends_with(".lua"))
+        .collect::<Vec<_>>();
+    for server in loaded.config.lsp.servers.values_mut() {
+        if let Some(options) = server
+            .initialization_options
+            .as_mut()
+            .filter(|v| v["useLanguageHost"] == true)
+        {
+            options["legacyEntries"] = serde_json::json!(entries);
+        }
     }
 
     let theme = match red::theme::load(&loaded.config.theme, &config_dir) {

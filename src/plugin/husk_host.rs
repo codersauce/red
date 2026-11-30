@@ -4,9 +4,17 @@ use super::*;
 use husk::{FunctionDescriptor, ParameterDescriptor, TypeDescriptor};
 use husk_ast::{ExternItemKind, ModItemKind};
 
-fn red_module() -> anyhow::Result<NativeModule<RedHost>> {
+fn host_type(ty: &husk_ast::TypeExpr) -> anyhow::Result<TypeDescriptor> {
+    if ty.to_string() == "JsValue" {
+        Ok(TypeDescriptor::Named("JsValue".into()))
+    } else {
+        husk_package::host_type_descriptor(ty)
+    }
+}
+
+fn red_module(profile: SemanticProfile) -> anyhow::Result<NativeModule<RedHost>> {
     let mut builder = NativeModule::builder("red");
-    for item in &red_host_ast().items {
+    for item in &red_host_ast(profile).items {
         let ItemKind::ExternBlock { items, .. } = &item.kind else {
             continue;
         };
@@ -28,23 +36,21 @@ fn red_module() -> anyhow::Result<NativeModule<RedHost>> {
                     .map(|p| {
                         Ok(ParameterDescriptor::new(
                             p.name.name.clone(),
-                            husk_package::host_type_descriptor(&p.ty)?,
+                            host_type(&p.ty)?,
                         )?)
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?;
-                let result = match ret_type.as_ref() {
-                    Some(ty) if ty.to_string() == "JsValue" => {
-                        TypeDescriptor::Named("JsValue".into())
-                    }
-                    Some(ty) => husk_package::host_type_descriptor(ty)?,
-                    None => TypeDescriptor::Unit,
-                };
+                let result = ret_type
+                    .as_ref()
+                    .map(host_type)
+                    .transpose()?
+                    .unwrap_or(TypeDescriptor::Unit);
                 let descriptor = FunctionDescriptor::new(&name.name, params, result)?;
                 let path = format!("red::{}", name.name);
                 builder = builder.borrowing_function(
                     descriptor,
                     move |host: &mut RedHost, functions, args| {
-                        host.dispatch(functions, &path, args)
+                        host.dispatch(profile, functions, &path, args)
                     },
                 );
             }
@@ -68,8 +74,8 @@ pub(super) fn plugin_engine(
         .get_or_init(|| {
             (|| {
                 Engine::builder()
-                    .register_module(red_module()?.with_legacy_fallback())?
-                    .compile_options(compile_options(checked).with_profile(profile))
+                    .register_module(red_module(profile)?.with_legacy_fallback())?
+                    .compile_options(compile_options(profile, checked))
                     .limits(Limits {
                         max_source_bytes: usize::MAX,
                         instructions_per_call: PLUGIN_INSTRUCTION_BUDGET,
@@ -170,7 +176,9 @@ pub(super) fn activate(
         host.rollback_reload();
         return Err(error);
     }
-    inner.plugins.insert(name.to_owned(), Instance::Husk(Box::new(instance)));
+    inner
+        .plugins
+        .insert(name.to_owned(), Instance::Husk(Box::new(instance)));
     host.commit_reload();
     Ok(())
 }

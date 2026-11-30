@@ -1217,6 +1217,11 @@ pub struct Calls<'a, T> {
 }
 
 impl<T, S> Instance<T, S> {
+    /// Language profile baked into this generation’s compiled source.
+    pub fn semantic_profile(&self) -> SemanticProfile {
+        self.compiled.program.semantic_profile()
+    }
+
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation

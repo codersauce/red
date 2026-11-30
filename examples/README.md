@@ -11,6 +11,10 @@ command and an editor-ready handler. The [external panel](external-hello-plugin/
 is a lazy, installable Lua package. Run `red plugin example` for executable
 templates, or start with the [author guide](../docs/PLUGIN_SYSTEM.md).
 
+The [Husk buffer picker](husk-plugin/buffers.hk) shows how an external Husk
+plugin opts in to native semantics and registers a selection callback.
+[Installation and profile settings](../docs/EXTERNAL_PLUGINS.md#husk-language-profile)
+
 For a JavaScript plugin, start with the [Node.js JSON-RPC example](rpc-hello-node-plugin/).
 Red launches it as a separate process, so `node` must be on your `PATH`.
 The [Python example](rpc-hello-plugin/) demonstrates the same host methods.

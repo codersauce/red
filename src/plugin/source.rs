@@ -30,16 +30,34 @@ pub(super) fn is_husk_package(path: impl AsRef<Path>) -> bool {
 }
 
 impl Runtime {
-    pub(super) async fn load_entry(&mut self, name: &str, path: &Path) -> anyhow::Result<()> {
-        if is_husk_package(path) {
-            return self.load_plugin_package(name, path).await;
-        }
-        self.load_plugin_at(
+    /// Loads an entry using the language profile in its Red plugin manifest.
+    pub async fn load_plugin_from_path(&mut self, name: &str, path: &Path) -> anyhow::Result<()> {
+        self.load_entry(
             name,
-            path.to_string_lossy(),
-            &plugin_source(path)?,
+            path,
+            super::registry::entry_profile(path)?,
+            &mut PluginInputs::default(),
         )
         .await
+    }
+
+    pub(super) async fn load_entry(
+        &mut self,
+        name: &str,
+        path: &Path,
+        profile: husk::SemanticProfile,
+        inputs: &mut PluginInputs,
+    ) -> anyhow::Result<()> {
+        if is_husk_package(path) {
+            return self.load_package(name, path, profile);
+        }
+        self.load_source(
+            name,
+            &path.to_string_lossy(),
+            &plugin_source(path)?,
+            profile,
+            inputs,
+        )
     }
 }
 
@@ -106,6 +124,12 @@ impl PluginInputs {
         self.0
             .entry(path.to_owned())
             .or_insert_with(|| FileStamp::read(path));
+    }
+
+    pub(super) fn extend(&mut self, other: Self) {
+        for (path, stamp) in other.0 {
+            self.0.entry(path).or_insert(stamp);
+        }
     }
 
     pub(super) fn changed(&self) -> bool {

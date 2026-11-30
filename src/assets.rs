@@ -6,6 +6,9 @@
 //! relative asset specifiers; accepting parent traversal would let a runtime operation
 //! escape the configured asset roots.
 
+pub(crate) mod lua_catalog;
+pub(crate) mod plugin_manifest;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     env,
@@ -14,7 +17,6 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(crate) mod lua_catalog;
 mod lua_bundle;
 use lua_bundle::eject_lua;
 
@@ -43,7 +45,60 @@ pub(crate) fn config_dir() -> PathBuf {
 pub const DEFAULT_CONFIG: &str = include_str!("../default_config.toml");
 
 /// Red signatures shared by the Husk type checker and language server.
-pub(crate) const HUSK_HOST_DECLARATIONS: &str = include_str!("plugin/host_declarations.hk");
+pub(crate) fn host_declarations(profile: husk::SemanticProfile) -> &'static str {
+    use std::sync::OnceLock;
+    const NATIVE: &str = concat!(
+        "#[host_payload]\nextern \"husk\" { struct HostValue; }\n",
+        include_str!("plugin/host_declarations.hk")
+    );
+    static LEGACY: OnceLock<String> = OnceLock::new();
+    match profile {
+        husk::SemanticProfile::Native => NATIVE,
+        husk::SemanticProfile::LegacyJavaScript => LEGACY.get_or_init(legacy_declarations),
+    }
+}
+
+// Historical consumers see zero-parameter JavaScript declarations, including
+// on imported functions. Derive that view from the native signatures.
+fn legacy_declarations() -> String {
+    use husk_ast::{ExternItemKind, ItemKind, ModItemKind};
+    use std::fmt::Write;
+    let source = include_str!("plugin/host_declarations.hk");
+    let declarations = husk_parser::parse_str(source)
+        .file
+        .expect("embedded host declarations");
+    let mut legacy = String::from("type Json = JsValue;\n");
+    for item in declarations.items {
+        let ItemKind::ExternBlock { items, .. } = item.kind else {
+            legacy.push_str(&source[item.span.range].replace("HostValue", "Json"));
+            legacy.push('\n');
+            continue;
+        };
+        legacy.push_str("extern \"red\" {\n");
+        for item in items {
+            let ExternItemKind::Mod { binding, items, .. } = item.kind else {
+                unreachable!("host module")
+            };
+            writeln!(legacy, "mod global {} {{", binding.name).unwrap();
+            for function in items {
+                let ModItemKind::Fn { name, ret_type, .. } = function.kind;
+                write!(legacy, "fn {}()", name.name).unwrap();
+                if let Some(ty) = ret_type {
+                    let ty = if name.name == "blend_color" {
+                        "String".to_owned()
+                    } else {
+                        ty.to_string().replace("HostValue", "JsValue")
+                    };
+                    write!(legacy, " -> {ty}").unwrap();
+                }
+                legacy.push_str(";\n");
+            }
+            legacy.push_str("}\n");
+        }
+        legacy.push_str("}\n");
+    }
+    legacy
+}
 
 static THEMES: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/themes");
 static PLUGINS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/plugins");
@@ -319,6 +374,18 @@ pub(crate) fn lua_sources() -> Vec<(&'static Path, &'static str)> {
     result
 }
 
+/// A single-file plugin can keep its package manifest alongside its source.
+pub(crate) fn script_manifest(script: &Path) -> PathBuf {
+    script.with_extension("red-plugin.toml")
+}
+
+pub(crate) fn bundled_plugin_manifest(specifier: &str) -> Option<&'static str> {
+    let name = bundled_plugin_name(specifier)?;
+    PLUGINS
+        .get_file(script_manifest(Path::new(name)))?
+        .contents_utf8()
+}
+
 /// Resolves a private bundled plugin URI back to embedded source.
 pub fn bundled_plugin_contents(specifier: &str) -> Option<&'static str> {
     let path = bundled_plugin_name(specifier)?;
@@ -523,7 +590,11 @@ pub fn eject_runtime_asset(asset: &str, config_dir: &Path, force: bool) -> anyho
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&target, contents)?;
+    if kind == RuntimeAssetKind::Plugin {
+        plugin_manifest::eject(&source, &target, &contents, force)?;
+    } else {
+        fs::write(&target, contents)?;
+    }
     Ok(target)
 }
 

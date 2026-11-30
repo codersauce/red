@@ -40,7 +40,7 @@ use super::{
 };
 
 /// File name of the Red-specific package manifest.
-pub const PLUGIN_MANIFEST_FILE: &str = "red-plugin.toml";
+pub use crate::assets::plugin_manifest::PLUGIN_MANIFEST_FILE;
 /// File name of Red's installation record inside an installed package directory.
 pub const INSTALL_RECORD_FILE: &str = ".red-install.json";
 /// Current external plugin manifest schema.
@@ -90,6 +90,13 @@ pub struct PluginMigration {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginManifestSection {
+    /// Husk semantics for validation, execution and language tools.
+    #[serde(
+        default,
+        with = "super::metadata::profile",
+        skip_serializing_if = "super::metadata::profile::is_legacy"
+    )]
+    pub semantic_profile: husk::SemanticProfile,
     pub id: PluginId,
     pub name: String,
     pub version: Version,
@@ -247,22 +254,92 @@ impl InstalledPlugin {
     }
 }
 
+pub(super) fn external_plugin_package(
+    plugin: &str,
+    observe: &mut dyn FnMut(&Path),
+) -> anyhow::Result<Option<(std::path::PathBuf, PluginPackageManifest)>> {
+    let found = find_entry_manifest(plugin, observe)?;
+    if let Some((root, package)) = &found {
+        package.validate_observing(root, observe)?;
+    }
+    Ok(found)
+}
+
+pub(super) fn find_entry_manifest(
+    plugin: &str,
+    observe: &mut dyn FnMut(&Path),
+) -> anyhow::Result<Option<(std::path::PathBuf, PluginPackageManifest)>> {
+    if crate::assets::is_bundled_plugin_specifier(plugin) {
+        return Ok(None);
+    }
+    let path = Path::new(plugin);
+    let Some(file) = crate::assets::plugin_manifest::find(path, observe)? else {
+        return Ok(None);
+    };
+    let manifest: PluginPackageManifest = toml::from_str(&file.source)
+        .with_context(|| format!("failed to parse plugin manifest {}", file.path.display()))?;
+    if file.single_file {
+        manifest.validate_script(path)?;
+    }
+    Ok(Some((file.path.parent().unwrap().to_owned(), manifest)))
+}
+
 impl PluginPackageManifest {
     /// Loads, parses, and validates a package manifest.
     pub fn load(package_root: &Path) -> Result<Self> {
         Self::load_observing(package_root, &mut |_| {})
     }
 
+    /// Load a local directory package or a single-file package with its sibling manifest.
+    fn local(source: &Path) -> Result<(PathBuf, Self)> {
+        if source.is_dir() {
+            return Ok((source.to_owned(), Self::load(source)?));
+        }
+        anyhow::ensure!(
+            source.extension().is_some_and(|ext| ext == "hk"),
+            "expected a plugin directory or a .hk script"
+        );
+        let root = source.parent().context("script has no parent")?;
+        let (_, manifest) = external_plugin_package(&source.to_string_lossy(), &mut |_| {})?
+            .context("missing plugin manifest")?;
+        manifest.validate_script(source)?;
+        anyhow::ensure!(
+            crate::assets::script_manifest(source).is_file(),
+            "missing single-file manifest for {}",
+            source.display()
+        );
+        Ok((root.to_owned(), manifest))
+    }
+
+    pub(super) fn validate_script(&self, source: &Path) -> Result<()> {
+        anyhow::ensure!(
+            self.plugin.husk_manifest.is_none()
+                && self.plugin.entry.as_deref() == source.file_name().map(Path::new)
+                && self.rpc.is_none()
+                && self.companion.is_none()
+                && self.languages.is_empty(),
+            "single-file plugin manifest must only target its adjacent script {}",
+            source.display()
+        );
+        Ok(())
+    }
+
     pub(super) fn load_observing(
         package_root: &Path,
         observe: &mut dyn FnMut(&Path),
     ) -> Result<Self> {
-        let path = package_root.join(PLUGIN_MANIFEST_FILE);
-        let source = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read plugin manifest {}", path.display()))?;
+        let manifest = Self::parse(&package_root.join(PLUGIN_MANIFEST_FILE))?;
+        if let Some(entry) = manifest.script_entry(package_root) {
+            crate::assets::plugin_manifest::find(&entry, observe)?;
+        }
+        manifest.validate_observing(package_root, observe)?;
+        Ok(manifest)
+    }
+
+    fn parse(path: &Path) -> Result<Self> {
+        let source = crate::assets::plugin_manifest::read(path)?;
         let manifest: Self = toml::from_str(&source)
             .with_context(|| format!("failed to parse plugin manifest {}", path.display()))?;
-        manifest.validate_observing(package_root, observe)?;
         Ok(manifest)
     }
 
@@ -445,17 +522,22 @@ impl PluginPackageManifest {
         let Some(entry) = self.husk_entry(package_root) else {
             return features;
         };
+        let flags = Default::default();
+        let selected = self.plugin.semantic_profile.executable_flags(&flags);
         if super::source::is_husk_package(&entry) {
             if let Ok(package) =
                 ResolvedPackage::open_observing(entry, PackageLimits::default(), observe)
             {
+                let selection = package.select_sources(selected);
                 for module in &package.modules {
-                    features.include(&module.syntax);
+                    if let Some(file) = selection.get(&module.module_path) {
+                        features.include(file);
+                    }
                 }
             }
         } else if let Ok(source) = fs::read_to_string(entry) {
             if let Some(file) = husk_parser::parse_str(&source).file {
-                features.include(&file);
+                features.include(&file.configured(selected));
             }
         }
         features
@@ -548,6 +630,7 @@ impl PluginPackageManifest {
 }
 
 struct PreparedInstallation {
+    local_root: Option<PathBuf>,
     manifest: PluginPackageManifest,
     stage: tempfile::TempDir,
     source: PluginInstallSource,
@@ -611,12 +694,13 @@ impl PluginPackageManager {
         let source = source
             .canonicalize()
             .with_context(|| format!("failed to resolve plugin path {}", source.display()))?;
-        let manifest = PluginPackageManifest::load(&source)?;
+        let (root, manifest) = PluginPackageManifest::local(&source)?;
         let stage = self.staging_dir()?;
-        self.validate_local_destination(&source, &manifest.plugin.id)?;
-        validate_script_package(&manifest, &source).await?;
-        let grammars = self.prepare_language_artifacts(&manifest, &source).await?;
+        self.validate_local_destination(&root, &manifest.plugin.id)?;
+        validate_script_package(&manifest, &root).await?;
+        let grammars = self.prepare_language_artifacts(&manifest, &root).await?;
         Ok(PreparedInstallation {
+            local_root: Some(root),
             manifest,
             stage,
             source: PluginInstallSource::Path { path: source },
@@ -682,6 +766,7 @@ impl PluginPackageManager {
         self.install_rpc_artifact(&manifest, staging).await?;
         let grammars = self.prepare_language_artifacts(&manifest, staging).await?;
         Ok(PreparedInstallation {
+            local_root: None,
             manifest,
             stage,
             source: PluginInstallSource::GitHub {
@@ -781,6 +866,7 @@ impl PluginPackageManager {
         validate_script_package(&manifest, staging).await?;
         let grammars = self.prepare_language_artifacts(&manifest, staging).await?;
         Ok(PreparedInstallation {
+            local_root: None,
             manifest,
             stage,
             source: PluginInstallSource::Catalog {
@@ -816,6 +902,7 @@ impl PluginPackageManager {
         expected: Option<PluginInstallRecord>,
     ) -> Result<InstalledPlugin> {
         let PreparedInstallation {
+            local_root,
             manifest,
             stage,
             source,
@@ -848,7 +935,7 @@ impl PluginPackageManager {
                     destination.display()
                 );
             }
-            let package_root = if let PluginInstallSource::Path { path } = &source {
+            let package_root = if let Some(path) = &local_root {
                 self.validate_local_destination(path, id)?;
                 for grammar in grammars {
                     tx.install_artifact(grammar.file, &grammar.destination)?;
@@ -1261,7 +1348,12 @@ async fn validate_script_package(
         validate_package_file(package_root, entry.strip_prefix(package_root)?, &mut |_| {})?;
     }
     Runtime::new()
-        .load_entry(manifest.plugin.id.as_str(), &entry)
+        .load_entry(
+            manifest.plugin.id.as_str(),
+            &entry,
+            manifest.plugin.semantic_profile,
+            &mut Default::default(),
+        )
         .await
         .with_context(|| format!("failed to compile Husk package {}", entry.display()))
 }
@@ -1463,7 +1555,16 @@ impl StagedArtifact {
 fn installed_from_record(
     record: PluginInstallRecord,
 ) -> Result<(InstalledPlugin, PluginPackageManifest)> {
-    let manifest = PluginPackageManifest::load(&record.package_root)?;
+    let manifest = match &record.source {
+        PluginInstallSource::Path { path } if path != &record.package_root => {
+            anyhow::ensure!(
+                path.parent() == Some(record.package_root.as_path()),
+                "inconsistent local package root"
+            );
+            PluginPackageManifest::local(path)?.1
+        }
+        _ => PluginPackageManifest::load(&record.package_root)?,
+    };
     anyhow::ensure!(
         manifest.plugin.id == record.id,
         "install record id does not match plugin manifest"
@@ -2440,6 +2541,7 @@ symbol = "tree_sitter_buildspec"
         let error = manager
             .activate(
                 PreparedInstallation {
+                    local_root: None,
                     manifest,
                     stage,
                     source: PluginInstallSource::GitHub {
@@ -2476,6 +2578,7 @@ symbol = "tree_sitter_buildspec"
         let error = manager
             .activate(
                 PreparedInstallation {
+                    local_root: None,
                     manifest,
                     stage,
                     source: PluginInstallSource::GitHub {

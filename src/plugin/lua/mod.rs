@@ -11,7 +11,8 @@ mod check;
 mod resources;
 pub(super) use resources::{event_handlers, Owners};
 mod source;
-pub(super) use source::Inputs;
+use crate::plugin::source::PluginInputs;
+use source::Inputs;
 mod value;
 
 pub(crate) use source::{is_entry, module_root, read_entry};
@@ -25,14 +26,14 @@ use mlua::{
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{
-        atomic::{AtomicU64,AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
 
 use super::{
-    CommandMetadata, ComposerHandlers, DialogHandlers, Handler as HostHandler,
-    Instance, PickerHandlers, RedCommand, RedHost, Runtime, RuntimeInner, Value as HostValue,
+    CommandMetadata, ComposerHandlers, DialogHandlers, Handler as HostHandler, Instance,
+    PickerHandlers, RedCommand, RedHost, Runtime, RuntimeInner, Value as HostValue,
 };
 use crate::plugin::api::HOST_API;
 
@@ -107,6 +108,13 @@ fn callbacks(declarations: &Table, group: &str) -> Result<Vec<(String, Function)
 }
 
 impl Plugin {
+    fn discard_sources(&self) {
+        self.sources.sources.lock().unwrap().clear();
+        if self.entry_source.is_empty() {
+            self.sources.modules.lock().unwrap().clear();
+        }
+    }
+
     pub(crate) fn prepare(name: &str, path: &str, src: &str) -> Result<Self> {
         Self::prepare_with(name, path, path, src, Inputs::default())
     }
@@ -546,8 +554,7 @@ impl Plugin {
                                 "removed":summary.removed,"total_lines":summary.total_lines,"truncated":summary.total_lines>summary.preview_lines}),
                             )
                         }
-                        _ => host
-                            .call_helper(&self.name,&format!("red::{name}"), &args)?,
+                        _ => host.call_helper(&self.name, &format!("red::{name}"), &args)?,
                     }
                 }
                 "request" | "start" => {
@@ -601,7 +608,11 @@ impl Plugin {
         values.into_iter().map(|v| from_lua(&self.lua, v)).collect()
     }
 
-    fn dialog_handlers(&self, name: &str, args: &mut MultiValue) -> Result<Option<DialogHandlers<'static,'static>>> {
+    fn dialog_handlers(
+        &self,
+        name: &str,
+        args: &mut MultiValue,
+    ) -> Result<Option<DialogHandlers<'static, 'static>>> {
         let i = match name {
             "OpenPicker" | "OpenComposer" => 3,
             "OpenConfirm" | "OpenInput" => 2,
@@ -644,26 +655,24 @@ fn take_string(values: &mut MultiValue) -> Result<String> {
 }
 
 impl Runtime {
-    pub(crate) fn modules_changed(&self, name: &str) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .lua_inputs
-            .get(name)
-            .is_some_and(Inputs::changed)
-    }
-
     pub(super) fn load_lua_at(&mut self, name: &str, path: &str, src: &str) -> Result<()> {
+        self.load_lua_observing(name, path, src, &mut PluginInputs::default())
+    }
+    pub(super) fn load_lua_observing(
+        &mut self,
+        name: &str,
+        path: &str,
+        src: &str,
+        observed: &mut PluginInputs,
+    ) -> Result<()> {
         let _span = crate::perf::PerfSpan::with_detail("lua:load", name);
         let inputs = Inputs::default();
         let candidate = Plugin::prepare_with(name, path, path, src, inputs.clone());
-        self.inner
-            .lock()
-            .unwrap()
-            .lua_inputs
-            .insert(name.into(), inputs);
+        // require() is sealed after preparation. Keep probes from rejected
+        // attempts so the registry also sees a repaired or newly created file.
+        observed.extend(std::mem::take(&mut *inputs.stamps.lock().unwrap()));
         let candidate = candidate?;
-        if let Some((_, m)) = crate::plugin::registry::external_plugin_package(path,&mut |_|{})? {
+        if let Some((_, m)) = crate::plugin::package::external_plugin_package(path, &mut |_| {})? {
             candidate.validate_manifest(&m)?;
         }
         self.activate_prepared_lua(name, candidate)
@@ -675,19 +684,22 @@ impl Runtime {
         mut candidate: Plugin,
     ) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        let inputs = candidate.sources.clone();
-        inputs.sources.lock().unwrap().clear();
-        if candidate.entry_source.is_empty() {
-            inputs.modules.lock().unwrap().clear();
-        }
-        inner.lua_inputs.insert(name.into(), inputs);
+        candidate.discard_sources();
         let RuntimeInner { plugins, host, .. } = &mut *inner;
-        let previous = plugins.get_mut(name);
-        host.begin_reload();
+        let previous = match plugins.get_mut(name) {
+            Some(Instance::Husk(_)) => bail!("unload {name} before changing engines"),
+            Some(Instance::Lua(vm)) => {
+                host.begin_reload();
+                Some(vm)
+            }
+            None => {
+                host.begin_initial_activation();
+                None
+            }
+        };
         let stage = (|| {
             let state = match previous {
-                Some(Instance::Husk(_)) => bail!("unload {name} before changing engines"),
-                Some(Instance::Lua(vm)) if vm.hooks.contains_key("state_export") => {
+                Some(vm) if vm.hooks.contains_key("state_export") => {
                     Some(vm.lifecycle("state_export", None, host)?)
                 }
                 _ => None,
@@ -726,11 +738,8 @@ impl Runtime {
     pub(crate) async fn load_bundled_plugin(&mut self, name: &str) -> Result<()> {
         let path = crate::assets::bundled_plugin_specifier(&format!("{name}.lua"))
             .context("unknown bundled plugin")?;
-        self.load_lua_at(
-            name,
-            &path,
-            crate::assets::bundled_plugin_contents(&path).unwrap(),
-        )
+        self.load_plugin_from_path(name, std::path::Path::new(&path))
+            .await
     }
 
     pub(super) fn lua_state(&self, name: &str) -> serde_json::Value {
@@ -756,11 +765,9 @@ pub(super) fn legacy_helper(
         } else {
             r#"exports={path=require("path")}"#
         };
-        *slot = Some(Plugin::prepare(
-            name,
-            &format!("red-bundled:///plugins/{name}.lua"),
-            source,
-        )?);
+        let plugin = Plugin::prepare(name, &format!("red-bundled:///plugins/{name}.lua"), source)?;
+        plugin.discard_sources();
+        *slot = Some(plugin);
     }
     let vm = slot.as_mut().unwrap();
     let (module, key) = function.split_once("::").context("missing module")?;
@@ -777,4 +784,4 @@ pub(super) fn legacy_helper(
     from_lua(&vm.lua, f.call(values)?)
 }
 
-static LUA_GENERATIONS:AtomicU64=AtomicU64::new(1);
+static LUA_GENERATIONS: AtomicU64 = AtomicU64::new(1);

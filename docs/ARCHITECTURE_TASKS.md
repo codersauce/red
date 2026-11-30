@@ -46,6 +46,6 @@ Implemented. [Ownership decision](adr/0010-subsystem-dependencies.md#husk-plugin
 
 ### Native plugin profiles
 
-1. Finish the public host integration and make the buffer picker installable under the native profile. Its command, request callback, successful and failed reloads, and language-server diagnostics must exercise the selected profile.
-2. Use an explicit plugin manifest setting for native validation, arithmetic and conditional compilation. Existing plugins default to the legacy profile. Use one selection policy for installation, activation, reload and analysis.
-3. Once the picker works end to end, make new plugin templates select native mode. Migrate bundled plugins individually against their behavioral fixtures. [Profile decision](adr/0010-subsystem-dependencies.md#plugin-language-profile)
+The installer, public host, reload and embedded language server support explicit profiles. The native picker has passed the installation, callback and diagnostics checks. [Verification](ARCHITECTURE_PROGRESS.md#native-picker)
+
+Make new plugin templates select native mode. Migrate bundled plugins individually against their behavioral fixtures. [Profile decision](adr/0010-subsystem-dependencies.md#plugin-language-profile)

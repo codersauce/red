@@ -179,7 +179,8 @@ pub fn default_language_servers() -> HashMap<String, LanguageServerConfig> {
                 env: HashMap::new(),
                 initialization_options: Some(json!({
                     "looseSemanticProfile": "legacyJavaScript",
-                    "declarations": [crate::assets::HUSK_HOST_DECLARATIONS]
+                    "useLanguageHost": true,
+                    "declarations":[crate::assets::host_declarations(husk::SemanticProfile::LegacyJavaScript)]
                 })),
                 settings: None,
                 workspace_name: Some("husk".to_string()),

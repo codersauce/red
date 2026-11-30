@@ -26,6 +26,14 @@ pub mod overlay;
 pub mod package;
 pub mod panel;
 pub mod process;
+/// Project settings for the embedded Husk language server.
+pub fn language_host() -> husk_cli::LanguageHost {
+    husk_cli::LanguageHost {
+        select: registry::declared_profile,
+        declarations: crate::assets::host_declarations,
+    }
+}
+
 mod registry;
 pub mod rpc;
 mod runtime;
