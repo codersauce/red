@@ -99,7 +99,7 @@ struct ClientClipboardState {
 pub(crate) type ClipboardReadRequest = tokio::sync::oneshot::Sender<Result<Option<String>, String>>;
 
 impl ClientClipboard {
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     pub fn set_reader(&self, reader: tokio::sync::mpsc::UnboundedSender<ClipboardReadRequest>) {
         self.state.lock().unwrap().reader = Some(reader);
     }

@@ -2409,7 +2409,7 @@ impl DetachedEditorCore {
         self.client_clipboard.take_write()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     pub(crate) async fn input_with_clipboard_reader(
         &mut self,
         event: crate::session_ipc::InputEvent,

@@ -4,229 +4,18 @@ use std::sync::Arc;
 #[cfg(any(unix, test))]
 use std::time::Duration;
 
+#[cfg(any(unix, test))]
+use std::rc::Rc;
 #[cfg(unix)]
-use std::{cell::Cell, path::Path, rc::Rc};
+use std::{cell::Cell, path::Path};
 
 pub use crate::session_ipc::*;
-use tokio::{
-    io::{AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf},
-    sync::Mutex,
-};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf};
 
+#[cfg(any(unix, test))]
+use tokio::io::AsyncBufRead;
 #[cfg(unix)]
-use tokio::{io::AsyncBufRead, net::UnixStream};
-
-/// Small persistent owner used to validate detach mechanics.
-#[derive(Debug, Clone)]
-pub struct HeadlessOwner {
-    lines: Vec<String>,
-    cursor: (usize, usize),
-    revision: u64,
-    pending_paste: String,
-}
-
-impl HeadlessOwner {
-    /// Creates a minimal owner initialized with `text` and a cursor at origin.
-    #[must_use]
-    pub fn new(text: &str) -> Self {
-        let mut lines = text.split('\n').map(str::to_string).collect::<Vec<_>>();
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
-        Self {
-            lines,
-            cursor: (0, 0),
-            revision: 0,
-            pending_paste: String::new(),
-        }
-    }
-
-    #[must_use]
-    /// Returns the current render revision.
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    fn snapshot(&self, last_revision: Option<u64>) -> RenderDelta {
-        let lines = if last_revision == Some(self.revision) {
-            Vec::new()
-        } else {
-            self.lines
-                .iter()
-                .enumerate()
-                .map(|(row, text)| LinePatch {
-                    row,
-                    text: text.clone(),
-                    spans: vec![StyledSpan {
-                        text: text.clone(),
-                        style: crate::theme::Style::default(),
-                    }],
-                })
-                .collect()
-        };
-        RenderDelta {
-            revision: self.revision,
-            lines,
-            cursor: self.cursor,
-            cursor_state: None,
-        }
-    }
-
-    fn apply(&mut self, event: InputEvent) -> anyhow::Result<RenderDelta> {
-        let intermediate_paste = matches!(
-            &event,
-            InputEvent::PasteChunk {
-                final_chunk: false,
-                ..
-            }
-        );
-        let changed_row = match event {
-            InputEvent::TerminalAppearance { .. } => Vec::new(),
-            InputEvent::Key {
-                code, modifiers, ..
-            } => {
-                self.pending_paste.clear();
-                anyhow::ensure!(
-                    modifiers.is_empty(),
-                    "detach spike only accepts unmodified editing keys"
-                );
-                self.apply_key(code)?
-            }
-            InputEvent::Paste { text } => {
-                self.pending_paste.clear();
-                self.apply_paste(&text)
-            }
-            InputEvent::PasteChunk { text, final_chunk } => {
-                let next_size = self.pending_paste.len().saturating_add(text.len());
-                if next_size > MAX_PENDING_PASTE_BYTES {
-                    self.pending_paste.clear();
-                    anyhow::bail!(
-                        "detach paste exceeds {MAX_PENDING_PASTE_BYTES} bytes before completion"
-                    );
-                }
-                self.pending_paste.push_str(&text);
-                if final_chunk {
-                    let text = std::mem::take(&mut self.pending_paste);
-                    self.apply_paste(&text)
-                } else {
-                    Vec::new()
-                }
-            }
-            InputEvent::Mouse { event } => {
-                self.pending_paste.clear();
-                let row = usize::from(event.row).min(self.lines.len().saturating_sub(1));
-                let column = usize::from(event.column).min(self.lines[row].chars().count());
-                self.cursor = (column, row);
-                Vec::new()
-            }
-        };
-        if !intermediate_paste {
-            self.revision = self.revision.saturating_add(1);
-        }
-        Ok(RenderDelta {
-            revision: self.revision,
-            lines: changed_row
-                .into_iter()
-                .map(|row| LinePatch {
-                    row,
-                    text: self.lines[row].clone(),
-                    spans: vec![StyledSpan {
-                        text: self.lines[row].clone(),
-                        style: crate::theme::Style::default(),
-                    }],
-                })
-                .collect(),
-            cursor: self.cursor,
-            cursor_state: None,
-        })
-    }
-
-    fn apply_key(&mut self, code: KeyCode) -> anyhow::Result<Vec<usize>> {
-        match code {
-            KeyCode::Character(character) => {
-                let (column, row) = self.cursor;
-                let byte = char_to_byte(&self.lines[row], column);
-                self.lines[row].insert(byte, character);
-                self.cursor.0 += 1;
-                Ok(vec![row])
-            }
-            KeyCode::Enter => {
-                let (column, row) = self.cursor;
-                let byte = char_to_byte(&self.lines[row], column);
-                let suffix = self.lines[row].split_off(byte);
-                self.lines.insert(row + 1, suffix);
-                self.cursor = (0, row + 1);
-                Ok(vec![row, row + 1])
-            }
-            KeyCode::Backspace => {
-                let (column, row) = self.cursor;
-                anyhow::ensure!(column > 0, "backspace at line start is outside spike scope");
-                let start = char_to_byte(&self.lines[row], column - 1);
-                let end = char_to_byte(&self.lines[row], column);
-                self.lines[row].replace_range(start..end, "");
-                self.cursor.0 -= 1;
-                Ok(vec![row])
-            }
-            KeyCode::Tab => self.apply_key(KeyCode::Character('\t')),
-            KeyCode::Delete => {
-                let (column, row) = self.cursor;
-                let line_len = self.lines[row].chars().count();
-                if column >= line_len {
-                    return Ok(Vec::new());
-                }
-                let start = char_to_byte(&self.lines[row], column);
-                let end = char_to_byte(&self.lines[row], column + 1);
-                self.lines[row].replace_range(start..end, "");
-                Ok(vec![row])
-            }
-            KeyCode::Left => {
-                self.cursor.0 = self.cursor.0.saturating_sub(1);
-                Ok(Vec::new())
-            }
-            KeyCode::Right => {
-                self.cursor.0 = (self.cursor.0 + 1).min(self.lines[self.cursor.1].chars().count());
-                Ok(Vec::new())
-            }
-            KeyCode::Up => {
-                self.cursor.1 = self.cursor.1.saturating_sub(1);
-                self.cursor.0 = self.cursor.0.min(self.lines[self.cursor.1].chars().count());
-                Ok(Vec::new())
-            }
-            KeyCode::Down => {
-                self.cursor.1 = (self.cursor.1 + 1).min(self.lines.len().saturating_sub(1));
-                self.cursor.0 = self.cursor.0.min(self.lines[self.cursor.1].chars().count());
-                Ok(Vec::new())
-            }
-            KeyCode::Home => {
-                self.cursor.0 = 0;
-                Ok(Vec::new())
-            }
-            KeyCode::End => {
-                self.cursor.0 = self.lines[self.cursor.1].chars().count();
-                Ok(Vec::new())
-            }
-            KeyCode::Escape
-            | KeyCode::BackTab
-            | KeyCode::Function(_)
-            | KeyCode::PageUp
-            | KeyCode::PageDown => Ok(Vec::new()),
-        }
-    }
-
-    fn apply_paste(&mut self, text: &str) -> Vec<usize> {
-        let (column, row) = self.cursor;
-        let byte = char_to_byte(&self.lines[row], column);
-        self.lines[row].insert_str(byte, text);
-        self.cursor.0 += text.chars().count();
-        vec![row]
-    }
-}
-
-fn char_to_byte(text: &str, character_index: usize) -> usize {
-    text.char_indices()
-        .nth(character_index)
-        .map_or(text.len(), |(byte, _)| byte)
-}
+use tokio::net::UnixStream;
 
 #[cfg(unix)]
 /// Runs the detachable editor owner until an authenticated client stops it.
@@ -296,9 +85,9 @@ pub async fn serve_editor_session(
         .await
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 async fn serve_editor_connection(
-    stream: UnixStream,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
     expected_token: &str,
     core: Rc<tokio::sync::Mutex<crate::editor::DetachedEditorCore>>,
 ) -> anyhow::Result<bool> {
@@ -566,7 +355,7 @@ pub async fn stop_session(directory: &Path, name: &str) -> anyhow::Result<()> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 async fn input_with_client_clipboard(
     core: &mut crate::editor::DetachedEditorCore,
     event: InputEvent,
@@ -620,132 +409,6 @@ async fn write_clipboard_effect(
         }
         remaining = &remaining[end..];
     }
-}
-
-/// Serve one attached client over any ordered local byte stream.
-///
-/// # Errors
-///
-/// Returns an error for invalid framing, version mismatch, disconnect, or invalid input.
-pub async fn serve_connection<S>(stream: S, owner: Arc<Mutex<HeadlessOwner>>) -> anyhow::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let (reader, mut writer) = tokio::io::split(stream);
-    let mut reader = BufReader::new(reader);
-    let Some(ClientMessage::Connect {
-        protocol_version,
-        last_revision,
-        columns,
-        rows,
-        ..
-    }) = read_frame_with_timeout(
-        &mut reader,
-        CLIENT_HANDSHAKE_TIMEOUT,
-        "detach IPC connect handshake timed out",
-    )
-    .await?
-    else {
-        anyhow::bail!("first detach message must be a connect handshake");
-    };
-    anyhow::ensure!(
-        protocol_version == IPC_PROTOCOL_VERSION,
-        "unsupported detach protocol version {protocol_version}"
-    );
-    validate_terminal_size(columns, rows)?;
-    let render = owner.lock().await.snapshot(last_revision);
-    let mut client_revision = render.revision;
-    write_frame(
-        &mut writer,
-        &ServerMessage::Connected {
-            protocol_version: IPC_PROTOCOL_VERSION,
-            render,
-            clipboard: crate::config::ClipboardConfig::default(),
-        },
-    )
-    .await?;
-
-    while let Some(message) = read_frame_with_timeout(
-        &mut reader,
-        CLIENT_HEARTBEAT_LEASE,
-        "detach IPC client heartbeat timed out",
-    )
-    .await?
-    {
-        match message {
-            ClientMessage::Input {
-                sequence, event, ..
-            } => {
-                let delta = owner.lock().await.apply(event)?;
-                client_revision = delta.revision;
-                write_frame(&mut writer, &ServerMessage::Render { sequence, delta }).await?;
-            }
-            ClientMessage::Connect { .. } | ClientMessage::ClipboardReadResult { .. } => {
-                write_frame(
-                    &mut writer,
-                    &ServerMessage::Error {
-                        message: "connection is already initialized".to_string(),
-                    },
-                )
-                .await?;
-            }
-            ClientMessage::StopControl { .. } => {
-                write_frame(
-                    &mut writer,
-                    &ServerMessage::Error {
-                        message: "control messages are not supported by this owner".to_string(),
-                    },
-                )
-                .await?;
-            }
-            ClientMessage::Resize { columns, rows } => {
-                validate_terminal_size(columns, rows)?;
-                let delta = owner.lock().await.snapshot(/*last_revision*/ None);
-                client_revision = delta.revision;
-                write_frame(
-                    &mut writer,
-                    &ServerMessage::Render {
-                        sequence: /*sequence*/ 0,
-                        delta,
-                    },
-                )
-                .await?;
-            }
-            ClientMessage::Focus { .. } => {
-                let delta = owner.lock().await.snapshot(/*last_revision*/ None);
-                client_revision = delta.revision;
-                write_frame(
-                    &mut writer,
-                    &ServerMessage::Render {
-                        sequence: /*sequence*/ 0,
-                        delta,
-                    },
-                )
-                .await?;
-            }
-            ClientMessage::Heartbeat | ClientMessage::ClipboardResult { .. } => {
-                let delta = owner.lock().await.snapshot(Some(client_revision));
-                client_revision = delta.revision;
-                write_frame(
-                    &mut writer,
-                    &ServerMessage::Render {
-                        sequence: /*sequence*/ 0,
-                        delta,
-                    },
-                )
-                .await?;
-            }
-            ClientMessage::Detach => {
-                write_frame(&mut writer, &ServerMessage::Detached).await?;
-                return Ok(());
-            }
-            ClientMessage::Stop => {
-                write_frame(&mut writer, &ServerMessage::Stopped).await?;
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Request/response client for a single attached terminal.
@@ -1184,44 +847,81 @@ mod tests {
         sent.unwrap();
     }
 
-    #[test]
-    fn paste_chunks_apply_once_when_the_final_chunk_arrives() {
-        let mut owner = HeadlessOwner::new("end");
-
-        let first = owner
-            .apply(InputEvent::PasteChunk {
-                text: "first ".to_string(),
-                final_chunk: false,
-            })
-            .unwrap();
-        let second = owner
-            .apply(InputEvent::PasteChunk {
-                text: "second ".to_string(),
-                final_chunk: true,
-            })
-            .unwrap();
-
-        assert_eq!(first.revision, 0);
-        assert!(first.lines.is_empty());
-        assert_eq!(second.revision, 1);
-        assert_eq!(second.lines[0].text, "first second end");
+    async fn owner(text: &str) -> crate::editor::DetachedEditorCore {
+        use crate::{
+            buffer::Buffer,
+            config::Config,
+            editor::{DetachedEditorCore, Editor},
+            lsp::LspManager,
+            plugin::host::ACTION_DISPATCHER,
+            theme::Theme,
+        };
+        while ACTION_DISPATCHER.try_recv_request().is_some() {}
+        let config = Config::from_user_toml_with_overrides("", &[]).unwrap();
+        let lsp = Box::new(LspManager::new(config.lsp.clone()));
+        let editor = Editor::with_size(
+            lsp,
+            40,
+            10,
+            config,
+            Theme::default(),
+            vec![Buffer::new(None, format!("{text}\n"))],
+        )
+        .unwrap();
+        DetachedEditorCore::new(editor).await.unwrap()
     }
 
-    #[test]
-    fn oversized_pending_paste_is_rejected_and_cleared() {
-        let mut owner = HeadlessOwner::new("end");
-        owner.pending_paste = "x".repeat(MAX_PENDING_PASTE_BYTES);
+    fn press(c: char) -> InputEvent {
+        InputEvent::Key {
+            code: KeyCode::Character(c),
+            modifiers: Vec::new(),
+            key_kind: KeyKind::Press,
+        }
+    }
 
-        let error = owner
-            .apply(InputEvent::PasteChunk {
-                text: "x".to_string(),
+    fn chunk(text: &str, final_chunk: bool) -> InputEvent {
+        InputEvent::PasteChunk {
+            text: text.to_owned(),
+            final_chunk,
+        }
+    }
+
+    fn has_text(render: &RenderDelta, text: &str) -> bool {
+        render.lines.iter().any(|row| row.text.contains(text))
+    }
+
+    #[tokio::test]
+    async fn paste_chunks_apply_once_when_the_final_chunk_arrives() {
+        let mut owner = owner("end").await;
+        let insert = owner.input(press('i')).await.unwrap();
+        let first = owner.input(chunk("first ", false)).await.unwrap();
+        let second = owner.input(chunk("second ", true)).await.unwrap();
+        assert_eq!(first.revision, insert.revision);
+        assert!(first.lines.is_empty());
+        assert_eq!(second.revision, first.revision + 1);
+        assert_eq!(second.cursor.0, insert.cursor.0 + "first second ".len());
+        assert!(has_text(&second, "first second end"));
+    }
+
+    #[tokio::test]
+    async fn oversized_pending_paste_is_rejected_and_cleared() {
+        let mut owner = owner("end").await;
+        owner.input(press('i')).await.unwrap();
+        owner
+            .input(InputEvent::PasteChunk {
+                text: "x".repeat(MAX_PENDING_PASTE_BYTES),
                 final_chunk: false,
             })
+            .await
+            .unwrap();
+        let error = owner
+            .input(chunk("x", false))
+            .await
             .unwrap_err()
             .to_string();
-
         assert!(error.contains("detach paste exceeds"));
-        assert!(owner.pending_paste.is_empty());
+        let applied = owner.input(chunk("fresh ", true)).await.unwrap();
+        assert!(has_text(&applied, "fresh end"));
     }
 
     #[cfg(unix)]
@@ -1277,7 +977,12 @@ mod tests {
         let server = tokio::spawn(async move {
             let (reader, mut writer) = tokio::io::split(server_stream);
             let mut reader = BufReader::new(reader);
-            let owner = HeadlessOwner::new("");
+            let render = RenderDelta {
+                revision: 0,
+                lines: Vec::new(),
+                cursor: (0, 0),
+                cursor_state: None,
+            };
             assert!(matches!(
                 read_frame(&mut reader).await.unwrap(),
                 Some(ClientMessage::Connect { .. })
@@ -1286,7 +991,7 @@ mod tests {
                 &mut writer,
                 &ServerMessage::Connected {
                     protocol_version: IPC_PROTOCOL_VERSION,
-                    render: owner.snapshot(None),
+                    render: render.clone(),
                     clipboard: crate::config::ClipboardConfig::default(),
                 },
             )
@@ -1310,7 +1015,7 @@ mod tests {
                     &mut writer,
                     &ServerMessage::Render {
                         sequence,
-                        delta: owner.snapshot(None),
+                        delta: render.clone(),
                     },
                 )
                 .await
@@ -1336,124 +1041,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn duplex_stream_accepts_input_and_returns_a_render_delta() {
-        const DUPLEX_CAPACITY: usize = 4096;
-        let owner = Arc::new(Mutex::new(HeadlessOwner::new("abc")));
-        let (client_stream, server_stream) = tokio::io::duplex(DUPLEX_CAPACITY);
-        let server_owner = Arc::clone(&owner);
-        let server = tokio::spawn(async move {
-            serve_connection(server_stream, server_owner).await.unwrap();
-        });
-        let mut client = HeadlessClient::connect(client_stream, /*last_revision*/ None)
-            .await
-            .unwrap();
-        assert_eq!(client.initial_render.lines[0].text, "abc");
+    async fn duplex_stream_tracks_edits_background_frames_and_reconnects() {
+        let owner = Rc::new(tokio::sync::Mutex::new(owner("abc").await));
+        let (client, server) = tokio::io::duplex(4096);
+        let interact = async {
+            let mut client = HeadlessClient::connect_session(client, "token", None, (40, 10), true)
+                .await
+                .unwrap();
+            assert!(has_text(&client.initial_render, "abc"));
+            let insert = client.input(press('i')).await.unwrap();
+            let edit = client.input(press('λ')).await.unwrap();
+            assert_eq!(edit.revision, insert.revision + 1);
+            let row = edit
+                .lines
+                .iter()
+                .find(|row| row.text.contains("λabc"))
+                .unwrap();
+            assert_eq!(
+                row.spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>(),
+                row.text
+            );
+            assert_eq!(edit.cursor, (insert.cursor.0 + 1, insert.cursor.1));
+            assert!(edit.cursor_state.is_some());
 
-        let delta = client
-            .input(InputEvent::Key {
-                code: KeyCode::Character('λ'),
-                modifiers: Vec::new(),
-                key_kind: KeyKind::Press,
-            })
-            .await
-            .unwrap();
-        assert_eq!(delta.revision, 1);
-        assert_eq!(
-            delta.lines,
-            [LinePatch {
-                row: 0,
-                text: "λabc".into(),
-                spans: vec![StyledSpan {
-                    text: "λabc".into(),
-                    style: crate::theme::Style::default(),
-                }],
-            }]
+            owner
+                .lock()
+                .await
+                .input(chunk("after ", true))
+                .await
+                .unwrap();
+            let refreshed = client.heartbeat().await.unwrap();
+            assert!(has_text(&refreshed, "λafter abc"));
+            assert!(client.heartbeat().await.unwrap().lines.is_empty());
+            refreshed.revision
+        };
+        let (stop, revision) = tokio::join!(
+            serve_editor_connection(server, "token", owner.clone()),
+            interact
         );
-        assert_eq!(delta.cursor, (1, 0));
+        assert!(!stop.unwrap());
 
-        drop(client);
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn reconnect_at_current_revision_avoids_a_full_repaint() {
-        const DUPLEX_CAPACITY: usize = 4096;
-        const CURRENT_REVISION: u64 = 7;
-        let owner = Arc::new(Mutex::new(HeadlessOwner::new("abc")));
-        owner.lock().await.revision = CURRENT_REVISION;
-        let (client_stream, server_stream) = tokio::io::duplex(DUPLEX_CAPACITY);
-        let server_owner = Arc::clone(&owner);
-        let server = tokio::spawn(async move {
-            serve_connection(server_stream, server_owner).await.unwrap();
-        });
-
-        let client = HeadlessClient::connect(client_stream, Some(CURRENT_REVISION))
-            .await
-            .unwrap();
-        assert!(client.initial_render.lines.is_empty());
-        assert_eq!(client.initial_render.revision, CURRENT_REVISION);
-
-        drop(client);
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn heartbeat_returns_changes_produced_by_background_owner_work() {
-        const DUPLEX_CAPACITY: usize = 4096;
-
-        let owner = Arc::new(Mutex::new(HeadlessOwner::new("before")));
-        let server_owner = Arc::clone(&owner);
-        let (client_stream, server_stream) = tokio::io::duplex(DUPLEX_CAPACITY);
-        let server = tokio::spawn(async move {
-            serve_connection(server_stream, server_owner).await.unwrap();
-        });
-        let mut client = HeadlessClient::connect(client_stream, /*last_revision*/ None)
-            .await
-            .unwrap();
-        owner
-            .lock()
-            .await
-            .apply(InputEvent::Paste {
-                text: "after ".to_string(),
-            })
-            .unwrap();
-
-        let delta = client.heartbeat().await.unwrap();
-
-        assert_eq!(delta.lines[0].text, "after before");
-        drop(client);
-        server.await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn unix_socket_proves_the_local_ipc_boundary() {
-        use tokio::net::{UnixListener, UnixStream};
-
-        let socket = std::env::temp_dir().join(format!("red-detach-{}.sock", uuid::Uuid::new_v4()));
-        let listener = UnixListener::bind(&socket).unwrap();
-        let owner = Arc::new(Mutex::new(HeadlessOwner::new("ready")));
-        let server_owner = Arc::clone(&owner);
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            serve_connection(stream, server_owner).await.unwrap();
-        });
-
-        let stream = UnixStream::connect(&socket).await.unwrap();
-        let mut client = HeadlessClient::connect(stream, /*last_revision*/ None)
-            .await
-            .unwrap();
-        let delta = client
-            .input(InputEvent::Paste {
-                text: "!".to_string(),
-            })
-            .await
-            .unwrap();
-        assert_eq!(delta.lines[0].text, "!ready");
-
-        drop(client);
-        server.await.unwrap();
-        std::fs::remove_file(socket).unwrap();
+        let (client, server) = tokio::io::duplex(4096);
+        let reconnect = async {
+            let client =
+                HeadlessClient::connect_session(client, "token", Some(revision), (40, 10), true)
+                    .await
+                    .unwrap();
+            assert_eq!(client.initial_render.revision, revision);
+            assert!(client.initial_render.lines.is_empty());
+        };
+        let (stop, ()) = tokio::join!(serve_editor_connection(server, "token", owner), reconnect);
+        assert!(!stop.unwrap());
     }
 
     #[cfg(unix)]
@@ -1461,27 +1102,7 @@ mod tests {
     async fn production_editor_owner_survives_client_drop_and_reattach() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        use crate::{
-            buffer::Buffer,
-            config::Config,
-            editor::{DetachedEditorCore, Editor},
-            lsp::LspManager,
-            plugin::host::ACTION_DISPATCHER,
-            theme::Theme,
-        };
-        while ACTION_DISPATCHER.try_recv_request().is_some() {}
-        let config = Config::from_user_toml_with_overrides("", &[]).unwrap();
-        let lsp = Box::new(LspManager::new(config.lsp.clone()));
-        let editor = Editor::with_size(
-            lsp,
-            40,
-            10,
-            config,
-            Theme::default(),
-            vec![Buffer::new(None, "base\n".to_string())],
-        )
-        .unwrap();
-        let core = DetachedEditorCore::new(editor).await.unwrap();
+        let core = owner("base").await;
         let directory = tempfile::tempdir().unwrap();
         let session = bind_session(directory.path(), "work").unwrap();
         assert_eq!(
@@ -1524,14 +1145,6 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            first
-                .input(InputEvent::Key {
-                    code: KeyCode::Escape,
-                    modifiers: Vec::new(),
-                    key_kind: KeyKind::Press,
-                })
-                .await
-                .unwrap();
             drop(first); // Simulate a terminal or SSH connection disappearing.
             tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -1547,14 +1160,6 @@ mod tests {
                 "restored rows: {:?}",
                 second.initial_render.lines
             );
-            second
-                .input(InputEvent::Key {
-                    code: KeyCode::Character('i'),
-                    modifiers: Vec::new(),
-                    key_kind: KeyKind::Press,
-                })
-                .await
-                .unwrap();
             let applied = second
                 .input(InputEvent::PasteChunk {
                     text: "fresh ".to_string(),
@@ -1577,27 +1182,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn idle_editor_owner_accepts_authenticated_stop_control() {
-        use crate::{
-            buffer::Buffer,
-            config::Config,
-            editor::{DetachedEditorCore, Editor},
-            lsp::LspManager,
-            plugin::host::ACTION_DISPATCHER,
-            theme::Theme,
-        };
-        while ACTION_DISPATCHER.try_recv_request().is_some() {}
-        let config = Config::from_user_toml_with_overrides("", &[]).unwrap();
-        let lsp = Box::new(LspManager::new(config.lsp.clone()));
-        let editor = Editor::with_size(
-            lsp,
-            40,
-            10,
-            config,
-            Theme::default(),
-            vec![Buffer::new(None, "idle\n".to_string())],
-        )
-        .unwrap();
-        let core = DetachedEditorCore::new(editor).await.unwrap();
+        let core = owner("idle").await;
         let directory = tempfile::tempdir().unwrap();
         let session = bind_session(directory.path(), "idle").unwrap();
 

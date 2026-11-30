@@ -16,6 +16,7 @@ pub(crate) const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 /// The owner rejects the paste once accumulated UTF-8 bytes exceed this
 /// boundary and clears the pending paste state.
 pub const MAX_PENDING_PASTE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(any(unix, test))]
 pub(crate) const CLIENT_HEARTBEAT_LEASE: Duration = Duration::from_secs(15);
 pub(crate) const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
