@@ -1808,24 +1808,14 @@ pub fn detect_disk_divergence(snapshot: &SessionSnapshot) -> Vec<RecoveryDiverge
         .collect()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn capture_session_disk_fingerprint(
     path: &Path,
 ) -> io::Result<Option<SessionDiskFingerprint>> {
     let Some(file) = open_session_disk_file(path)? else {
         return Ok(None);
     };
-    session_disk_fingerprint(&file.metadata()?).map(Some)
-}
-
-#[cfg(windows)]
-pub(crate) fn capture_session_disk_fingerprint(
-    path: &Path,
-) -> io::Result<Option<SessionDiskFingerprint>> {
-    let Some(file) = open_windows_session_disk_file(path)? else {
-        return Ok(None);
-    };
-    windows_session_disk_fingerprint(&file).map(Some)
+    file_fingerprint(&file).map(Some)
 }
 
 #[cfg(all(not(unix), not(windows)))]
@@ -1839,7 +1829,6 @@ pub(crate) fn capture_session_disk_fingerprint(
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn read_session_disk_contents(
     path: &Path,
     expected: SessionDiskFingerprint,
@@ -1850,7 +1839,7 @@ pub(crate) fn read_session_disk_contents(
             "session disk base was removed before snapshot read",
         )
     })?;
-    let before = session_disk_fingerprint(&file.metadata()?)?;
+    let before = file_fingerprint(&file)?;
     if before != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1862,41 +1851,7 @@ pub(crate) fn read_session_disk_contents(
     (&file)
         .take(MAX_SESSION_DISK_CONTENT_BYTES + 1)
         .read_to_string(&mut contents)?;
-    let after = session_disk_fingerprint(&file.metadata()?)?;
-    let at_path = capture_session_disk_fingerprint(path)?;
-    if contents.len() as u64 != expected.len || after != expected || at_path != Some(expected) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "session disk base changed during snapshot read",
-        ));
-    }
-    Ok(contents)
-}
-
-#[cfg(windows)]
-pub(crate) fn read_session_disk_contents(
-    path: &Path,
-    expected: SessionDiskFingerprint,
-) -> io::Result<String> {
-    let file = open_windows_session_disk_file(path)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "session disk base was removed before snapshot read",
-        )
-    })?;
-    let before = windows_session_disk_fingerprint(&file)?;
-    if before != expected {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "session disk base changed before snapshot read",
-        ));
-    }
-
-    let mut contents = String::new();
-    (&file)
-        .take(MAX_SESSION_DISK_CONTENT_BYTES + 1)
-        .read_to_string(&mut contents)?;
-    let after = windows_session_disk_fingerprint(&file)?;
+    let after = file_fingerprint(&file)?;
     let at_path = capture_session_disk_fingerprint(path)?;
     if contents.len() as u64 != expected.len || after != expected || at_path != Some(expected) {
         return Err(io::Error::new(
@@ -1908,37 +1863,13 @@ pub(crate) fn read_session_disk_contents(
 }
 
 #[cfg(all(not(unix), not(windows)))]
-pub(crate) fn read_session_disk_contents(
-    path: &Path,
-    expected: SessionDiskFingerprint,
-) -> io::Result<String> {
+fn open_session_disk_file(path: &Path) -> io::Result<Option<File>> {
     portable_session_file_metadata(path)?;
-    let file = OpenOptions::new().read(true).open(path)?;
-    let before = session_disk_fingerprint(&file.metadata()?)?;
-    if before != expected {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "session disk base changed before snapshot read",
-        ));
-    }
-
-    let mut contents = String::new();
-    (&file)
-        .take(MAX_SESSION_DISK_CONTENT_BYTES + 1)
-        .read_to_string(&mut contents)?;
-    let after = session_disk_fingerprint(&file.metadata()?)?;
-    let at_path = capture_session_disk_fingerprint(path)?;
-    if contents.len() as u64 != expected.len || after != expected || at_path != Some(expected) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "session disk base changed during snapshot read",
-        ));
-    }
-    Ok(contents)
+    File::open(path).map(Some)
 }
 
 #[cfg(windows)]
-fn open_windows_session_disk_file(path: &Path) -> io::Result<Option<File>> {
+fn open_session_disk_file(path: &Path) -> io::Result<Option<File>> {
     use windows_sys::{
         Wdk::Storage::FileSystem::FILE_OPEN, Win32::Storage::FileSystem::FILE_GENERIC_READ,
     };
@@ -2136,6 +2067,11 @@ fn read_current_session_disk_contents(path: &Path) -> io::Result<Option<String>>
 }
 
 #[cfg(not(windows))]
+fn file_fingerprint(file: &File) -> io::Result<SessionDiskFingerprint> {
+    session_disk_fingerprint(&file.metadata()?)
+}
+
+#[cfg(not(windows))]
 fn session_disk_fingerprint(metadata: &fs::Metadata) -> io::Result<SessionDiskFingerprint> {
     if !metadata.file_type().is_file() {
         return Err(io::Error::new(
@@ -2174,7 +2110,7 @@ fn session_disk_fingerprint(metadata: &fs::Metadata) -> io::Result<SessionDiskFi
 }
 
 #[cfg(windows)]
-fn windows_session_disk_fingerprint(file: &File) -> io::Result<SessionDiskFingerprint> {
+fn file_fingerprint(file: &File) -> io::Result<SessionDiskFingerprint> {
     use std::{mem, os::windows::io::AsRawHandle as _};
 
     use windows_sys::Win32::Storage::FileSystem::{
@@ -2290,21 +2226,15 @@ fn read_snapshot(path: &Path) -> io::Result<SessionSnapshot> {
     read_snapshot_file(file)
 }
 
-#[cfg(windows)]
+#[cfg(not(unix))]
 fn read_snapshot(path: &Path) -> io::Result<SessionSnapshot> {
-    let file = open_windows_session_disk_file(path)?.ok_or_else(|| {
+    let file = open_session_disk_file(path)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "session snapshot was removed before it could be read",
         )
     })?;
     read_snapshot_file(file)
-}
-
-#[cfg(all(not(unix), not(windows)))]
-fn read_snapshot(path: &Path) -> io::Result<SessionSnapshot> {
-    portable_session_file_metadata(path)?;
-    read_snapshot_file(OpenOptions::new().read(true).open(path)?)
 }
 
 fn read_snapshot_file(file: File) -> io::Result<SessionSnapshot> {

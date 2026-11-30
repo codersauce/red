@@ -205,15 +205,7 @@ fn refresh_workspace_files(snapshot: &mut SessionSnapshot) {
 }
 
 fn read_workspace_file(path: &Path) -> anyhow::Result<String> {
-    #[cfg(unix)]
     let file = super::open_session_disk_file(path)?.context("file does not exist")?;
-    #[cfg(windows)]
-    let file = super::open_windows_session_disk_file(path)?.context("file does not exist")?;
-    #[cfg(all(not(unix), not(windows)))]
-    let file = {
-        super::portable_session_file_metadata(path)?;
-        File::open(path)?
-    };
 
     let mut contents = String::new();
     anyhow::ensure!(

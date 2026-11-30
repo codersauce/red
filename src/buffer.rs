@@ -15,7 +15,6 @@ pub(crate) mod directory;
 
 use ropey::{Rope, RopeSlice};
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -25,54 +24,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::undo::{TextPosition, TextRange, UndoHistory};
 use crate::unicode_utils::{char_to_column, column_to_char, display_width, trim_line_ending};
-use crate::utils::{expand_user_path, normalized_file_path, same_file_path};
+use crate::utils::{expand_user_path, normalized_file_path, same_file_path, FileIdentities};
 
 const FIRST_BUFFER_ID: u64 = 1;
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(FIRST_BUFFER_ID);
-
-#[derive(Default)]
-struct StartupFileIdentities {
-    paths: HashSet<PathBuf>,
-    #[cfg(unix)]
-    files: HashSet<(u64, u64)>,
-}
-
-impl StartupFileIdentities {
-    fn insert(&mut self, path: &Path) -> bool {
-        if self.paths.contains(path) {
-            return false;
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-
-            if std::fs::metadata(path)
-                .ok()
-                .is_some_and(|metadata| !self.files.insert((metadata.dev(), metadata.ino())))
-            {
-                return false;
-            }
-        }
-
-        #[cfg(not(unix))]
-        if self
-            .paths
-            .iter()
-            .any(|previous| same_file_path(previous, path))
-        {
-            return false;
-        }
-
-        self.paths.insert(path.to_path_buf())
-    }
-}
 
 /// Loads startup files in argument order while collapsing aliases of the same file.
 #[doc(hidden)]
 pub async fn load_startup_buffers(files: &[String]) -> anyhow::Result<Vec<Buffer>> {
     let mut buffers = Vec::with_capacity(files.len());
-    let mut identities = StartupFileIdentities::default();
+    let mut identities = FileIdentities::default();
     for file in files {
         let buffer = Buffer::load_path(file).await?;
         let duplicate = buffer

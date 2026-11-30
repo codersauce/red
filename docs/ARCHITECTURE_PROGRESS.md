@@ -10,3 +10,7 @@ The [system map](../almanac/architecture/system-map.md) routes changes to owners
 - The top-level production graph had one cycle group containing 34 modules. Important reverse edges included `editing → editor` for mode, `session → editor` for registers, `lsp → editor` for instrumentation, `config → editor` for actions, and `highlighter → editor` for captures. Package analysis reached the VM for declaration generation.
 
 ## Completed batches
+
+### Recovery and startup
+
+Startup and recovery now share a set of normalized paths and physical file identities. Recovery keeps duplicate content in unnamed buffers and reports the IDs actually detached. Deriving warnings from those buffers removes two filesystem scans. An extended regression removed a hard link between reconstruction and reporting. It failed before the fix and passed afterward. One bounded read validates the open handle before and after reading and verifies the current path. Platform adapters own opening and fingerprinting. Workspace restore uses the same opener with its own size limit. Independent review covered all three platform branches. The focused session, startup, path and notification run passed 120 tests on macOS.

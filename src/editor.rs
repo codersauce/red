@@ -195,7 +195,7 @@ use crate::{
     undo::{AppliedTextEdit, CursorSnapshot, EditOrigin, RevertEdit, TextPosition, TextRange},
     utils::{
         expand_user_path, get_workspace_path, git_checkout_root, normalized_file_path,
-        same_file_path,
+        same_file_path, FileIdentities,
     },
     whats_new::ReleaseNotes,
     window::{
@@ -1211,55 +1211,6 @@ struct PaneResizeMode {
 
 fn expanded_path_string(path: &str) -> anyhow::Result<String> {
     Ok(expand_user_path(path)?.to_string_lossy().into_owned())
-}
-
-#[derive(Default)]
-struct SnapshotFileIdentities {
-    paths: HashSet<PathBuf>,
-    #[cfg(unix)]
-    files: HashSet<(u64, u64)>,
-}
-
-impl SnapshotFileIdentities {
-    fn insert(&mut self, path: PathBuf) -> bool {
-        if self.paths.contains(&path) {
-            return false;
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-
-            if fs::metadata(&path)
-                .ok()
-                .is_some_and(|metadata| !self.files.insert((metadata.dev(), metadata.ino())))
-            {
-                return false;
-            }
-        }
-
-        #[cfg(not(unix))]
-        if self
-            .paths
-            .iter()
-            .any(|existing| same_file_path(existing, &path))
-        {
-            return false;
-        }
-
-        self.paths.insert(path)
-    }
-}
-
-fn snapshot_duplicate_file_count(snapshot: &SessionSnapshot) -> usize {
-    let mut unique_paths = SnapshotFileIdentities::default();
-    snapshot
-        .buffers
-        .iter()
-        .filter_map(|buffer| buffer.path.as_deref())
-        .filter_map(|path| normalized_file_path(path).ok())
-        .filter(|path| !unique_paths.insert(path.clone()))
-        .count()
 }
 
 fn open_external_url(url: &str) -> std::io::Result<tokio::process::Child> {
@@ -30227,7 +30178,7 @@ impl Editor {
     }
 
     pub fn buffers_from_session_snapshot(snapshot: &SessionSnapshot) -> Vec<Buffer> {
-        let mut restored_paths = SnapshotFileIdentities::default();
+        let mut restored_paths = FileIdentities::default();
         snapshot
             .buffers
             .iter()
@@ -30235,7 +30186,7 @@ impl Editor {
                 let mut detached_duplicate = false;
                 let path = saved.path.as_deref().and_then(|path| {
                     match normalized_file_path(path) {
-                        Ok(normalized) if !restored_paths.insert(normalized.clone()) => {
+                        Ok(normalized) if !restored_paths.insert(&normalized) => {
                             // Preserve the duplicate's recoverable contents without keeping a
                             // second live document identity for the same file.
                             detached_duplicate = true;
@@ -30278,6 +30229,8 @@ impl Editor {
             .collect()
     }
 
+    /// Restores layout and metadata after reconstructing buffers in snapshot order
+    /// with [`Self::buffers_from_session_snapshot`].
     pub fn restore_session_snapshot(
         &mut self,
         snapshot: &SessionSnapshot,
@@ -30290,7 +30243,6 @@ impl Editor {
             self.buffer_manager.len() == snapshot.buffers.len(),
             "session buffer count does not match the reconstructed editor"
         );
-        let duplicate_file_count = snapshot_duplicate_file_count(snapshot);
         let divergences = detect_disk_divergence(snapshot);
         let buffer_map = self.restore_session_layout(snapshot);
         *self.file_vim = Default::default();
@@ -30471,7 +30423,6 @@ impl Editor {
                 self.report_issue("recovery-transcript".into(), "Recovered transcript could not be persisted. Open Agent and export/copy it before closing Red.".into());
             }
         }
-        let mut unique_paths = SnapshotFileIdentities::default();
         let mut divergent_buffers = HashSet::new();
         let mut duplicate_buffers = HashSet::new();
         for (index, saved) in snapshot.buffers.iter().enumerate() {
@@ -30482,10 +30433,7 @@ impl Editor {
             if divergences.iter().any(|divergence| divergence.path == path) {
                 divergent_buffers.insert(id);
             }
-            if normalized_file_path(path)
-                .ok()
-                .is_some_and(|path| !unique_paths.insert(path))
-            {
+            if self.buffer_manager[index].is_unnamed() {
                 duplicate_buffers.insert(id);
             }
         }
@@ -30505,6 +30453,7 @@ impl Editor {
             }
             self.report_issue("recovery-files".into(), format!("{warning}. Compare the recovered buffers with disk, then save or discard them."));
         }
+        let duplicate_file_count = duplicate_buffers.len();
         if duplicate_file_count > 0 {
             self.recovery_issue_buffers
                 .insert("recovery-duplicates".into(), duplicate_buffers);
@@ -48095,7 +48044,8 @@ builtin = "rust"
             ),
         ]);
 
-        let restored = Editor::buffers_from_session_snapshot(&editor.test_session_snapshot());
+        let snapshot = editor.test_session_snapshot();
+        let restored = Editor::buffers_from_session_snapshot(&snapshot);
 
         assert_eq!(restored.len(), 3);
         assert_eq!(restored[0].file.as_deref(), original.to_str());
@@ -48103,6 +48053,16 @@ builtin = "rust"
         assert_eq!(restored[1].contents(), "unsaved symlink\n");
         assert!(restored[2].file.is_none() && restored[2].is_dirty());
         assert_eq!(restored[2].contents(), "unsaved hardlink\n");
+
+        // Reporting follows the actual detached buffers even if their aliases disappear.
+        std::fs::remove_file(hardlink).unwrap();
+        let detached = std::collections::HashSet::from([restored[1].id(), restored[2].id()]);
+        let mut recovered = lsp_test_editor(restored);
+        recovered.restore_session_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            recovered.recovery_issue_buffers["recovery-duplicates"],
+            detached
+        );
     }
 
     #[tokio::test]
