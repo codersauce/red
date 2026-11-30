@@ -1056,6 +1056,31 @@ impl Buffer {
         TextPosition::new(line, char_index.saturating_sub(line_start))
     }
 
+    /// Preserve exact scalar edits when a later change in the same batch
+    /// has joined CR and LF. Canonical ranges include the complete ending.
+    pub(crate) fn scalar_replacement<'a>(
+        &self,
+        start: usize,
+        end: usize,
+        text: &'a str,
+    ) -> (TextRange, std::borrow::Cow<'a, str>) {
+        let mut from = self.char_idx_to_position(start);
+        let mut to = self.char_idx_to_position(end);
+        let canonical_start = self.position_to_char_idx(from);
+        let split_end = self.position_to_char_idx(to) < end;
+        if canonical_start == start && !split_end {
+            return (TextRange::new(from, to), std::borrow::Cow::Borrowed(text));
+        }
+        from = self.char_idx_to_position(canonical_start);
+        if split_end {
+            to = TextPosition::new(to.line + 1, 0);
+        }
+        let mut expanded = self.text_in_char_range(canonical_start, start);
+        expanded.push_str(text);
+        expanded.push_str(&self.text_in_char_range(end, self.position_to_char_idx(to)));
+        (TextRange::new(from, to), std::borrow::Cow::Owned(expanded))
+    }
+
     /// Converts a UTF-8 byte boundary to Red's canonical line/scalar position.
     pub(crate) fn byte_idx_to_position(&self, byte_index: usize) -> Option<TextPosition> {
         self.content

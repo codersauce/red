@@ -912,14 +912,36 @@ fn substitute_replacement_with_line_ending<'a>(
     }
 }
 
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct EditorViewState {
+    cx: usize,
+    vx: usize,
+    cursor_goal: CursorGoal,
     vtop: usize,
     vleft: usize,
     skipcol: usize,
     cy: usize,
     wrap: bool,
+}
+
+impl EditorViewState {
+    fn project(&self, window: &mut crate::window::Window, index: usize) {
+        window.buffer_index = index;
+        window.vtop = self.vtop;
+        window.vleft = self.vleft;
+        window.skipcol = self.skipcol;
+        window.wrap = self.wrap;
+        window.cx = self.cx;
+        window.cy = self.cy;
+        window.cursor_goal = self.cursor_goal;
+        window.vx = self.vx;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveBufferView {
+    id: BufferId,
+    view: EditorViewState,
 }
 
 /// Geometry and document identity represented by the last committed editor frame.
@@ -3107,8 +3129,7 @@ struct RpcDocumentUndoParams {
 }
 
 struct RpcDocumentMutationState {
-    index: usize,
-    view: (usize, usize, usize, usize, usize),
+    view: ActiveBufferView,
     resume_insert: bool,
     terminal_output: bool,
 }
@@ -4447,23 +4468,44 @@ impl Editor {
 
     /// Synchronizes the active window with the editor's state
     fn sync_to_window(&mut self) {
+        let view = self.editor_view_state();
         if let Some(window) = self.window_manager.active_window_mut() {
-            window.buffer_index = self.buffer_manager.active_index();
-            window.vtop = self.vtop;
-            window.vleft = self.vleft;
-            window.skipcol = self.skipcol;
-            window.wrap = self.wrap;
-            window.cx = self.cx;
-            window.cy = self.cy;
-            window.cursor_goal = self.cursor_goal;
-            window.vx = self.vx;
+            view.project(window, self.buffer_manager.active_index());
         }
         self.reconcile_markdown_link_destinations();
     }
 
-    #[cfg(test)]
+    fn active_buffer_view(&self) -> ActiveBufferView {
+        ActiveBufferView {
+            id: self.current_buffer().id(),
+            view: self.editor_view_state(),
+        }
+    }
+
+    fn restore_active_view(&mut self, saved: ActiveBufferView) {
+        if self.current_buffer().id() != saved.id {
+            let Some(index) = self.buffer_manager.iter().position(|b| b.id() == saved.id) else {
+                return;
+            };
+            self.select_buffer_for_edit(index);
+        }
+        let view = saved.view;
+        self.vtop = view.vtop;
+        self.vleft = view.vleft;
+        self.skipcol = view.skipcol;
+        self.cy = view.cy;
+        self.cx = view.cx;
+        self.vx = view.vx;
+        self.cursor_goal = view.cursor_goal;
+        self.wrap = view.wrap;
+        self.check_bounds();
+    }
+
     fn editor_view_state(&self) -> EditorViewState {
         EditorViewState {
+            cx: self.cx,
+            vx: self.vx,
+            cursor_goal: self.cursor_goal,
             vtop: self.vtop,
             vleft: self.vleft,
             skipcol: self.skipcol,
@@ -4508,15 +4550,8 @@ impl Editor {
 
     fn active_window_with_editor_view(&self) -> Option<crate::window::Window> {
         let mut window = self.window_manager.active_window()?.clone();
-        window.buffer_index = self.buffer_manager.active_index();
-        window.vtop = self.vtop;
-        window.vleft = self.vleft;
-        window.skipcol = self.skipcol;
-        window.wrap = self.wrap;
-        window.cx = self.cx;
-        window.cy = self.cy;
-        window.cursor_goal = self.cursor_goal;
-        window.vx = self.vx;
+        self.editor_view_state()
+            .project(&mut window, self.buffer_manager.active_index());
         Some(window)
     }
 
@@ -23117,11 +23152,10 @@ impl Editor {
     }
 
     fn active_jump_list_mut(&mut self) -> &mut JumpList {
-        &mut self
-            .window_manager
+        self.window_manager
             .active_window_mut()
             .expect("editor must always retain an active window")
-            .jump_list
+            .jump_list_mut()
     }
 
     fn current_jump_entry(&self) -> JumpEntry {
@@ -23207,23 +23241,20 @@ impl Editor {
 
     fn forget_jumps_for_buffer(&mut self, buffer_id: BufferId) {
         for window in self.window_manager.windows_mut() {
-            let old_index = window.jump_list.index.min(window.jump_list.entries.len());
-            let retained_before_index = window.jump_list.entries[..old_index]
+            let list = window.jump_list_mut();
+            let old_index = list.index.min(list.entries.len());
+            let retained_before_index = list.entries[..old_index]
                 .iter()
                 .filter(|entry| entry.buffer_id != buffer_id)
                 .count();
-            window
-                .jump_list
-                .entries
-                .retain(|entry| entry.buffer_id != buffer_id);
-            window.jump_list.index = retained_before_index.min(window.jump_list.entries.len());
-            if window
-                .jump_list
+            list.entries.retain(|entry| entry.buffer_id != buffer_id);
+            list.index = retained_before_index.min(list.entries.len());
+            if list
                 .previous_context
                 .as_ref()
                 .is_some_and(|entry| entry.buffer_id == buffer_id)
             {
-                window.jump_list.previous_context = None;
+                list.previous_context = None;
             }
         }
     }
@@ -24174,18 +24205,26 @@ impl Editor {
     }
 
     async fn notify_change(&mut self, runtime: &mut Runtime) -> anyhow::Result<()> {
-        if self.block_replay_depth > 0 {
+        self.notify_change_at(self.buffer_manager.active_index(), runtime)
+            .await
+    }
+
+    async fn notify_change_at(
+        &mut self,
+        index: usize,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        if self.block_replay_depth > 0 && index == self.buffer_manager.active_index() {
             self.block_replay_change_deferred = true;
             return Ok(());
         }
         if self.edit_batch.is_active() {
-            let id = self.current_buffer().id();
+            let id = self.buffer_manager[index].id();
             self.edit_batch.record_change(id);
             perf::increment("edit:notifications_deferred", 1);
             return Ok(());
         }
-        self.notify_buffer_change(self.buffer_manager.active_index(), runtime)
-            .await
+        self.notify_buffer_change(index, runtime).await
     }
 
     /// Publish one buffer without changing the active window or cursor.
@@ -26379,7 +26418,7 @@ impl Editor {
         self.current_buffer().undo_history.is_transaction_active()
     }
 
-    fn commit_active_transaction_before_save(&mut self) -> bool {
+    fn pause_edit_transaction(&mut self) -> bool {
         let was_active = self.transaction_active();
         if was_active {
             self.commit_transaction(self.cursor_snapshot());
@@ -26387,7 +26426,7 @@ impl Editor {
         was_active
     }
 
-    fn resume_insert_transaction_after_save(&mut self, was_active: bool) {
+    fn resume_insert_transaction(&mut self, was_active: bool) {
         if was_active && self.is_insert() && !self.transaction_active() {
             self.begin_transaction("insert");
         }
@@ -26589,8 +26628,7 @@ impl Editor {
             || self.window_manager.windows().into_iter().any(|window| {
                 window
                     .jump_list
-                    .entries
-                    .iter()
+                    .positions()
                     .any(|entry| entry.buffer_id == buffer_id)
             });
         // Every caller replaces the last-change mark immediately after this
@@ -26630,7 +26668,7 @@ impl Editor {
             }
         }
         for window in self.window_manager.windows_mut() {
-            for entry in &mut window.jump_list.entries {
+            for entry in window.jump_list_mut().positions_mut() {
                 if entry.buffer_id == buffer_id {
                     let mut anchor = EditAnchor {
                         buffer_id: entry.buffer_id,
@@ -26674,7 +26712,7 @@ impl Editor {
                 self.window_manager
                     .windows()
                     .into_iter()
-                    .flat_map(|window| window.jump_list.entries.iter())
+                    .flat_map(|window| window.jump_list.positions())
                     .filter(|entry| entry.buffer_id == buffer_id)
                     .map(|entry| entry.char_index),
             )
@@ -26699,9 +26737,8 @@ impl Editor {
             .for_each(update_fallback);
         for window in self.window_manager.windows_mut() {
             window
-                .jump_list
-                .entries
-                .iter_mut()
+                .jump_list_mut()
+                .positions_mut()
                 .filter(|entry| entry.buffer_id == buffer_id)
                 .for_each(|entry| {
                     if let Some(position) = fallback_positions.get(&entry.char_index) {
@@ -27726,7 +27763,7 @@ impl Editor {
         let mut windows = self.window_manager.windows_mut();
         for (window_index, jump_list) in restored_window_jumps {
             if let Some(window) = windows.get_mut(window_index) {
-                *window.jump_list = jump_list;
+                window.jump_list = Arc::new(jump_list);
             }
         }
         self.local_marks.clear();
@@ -29613,8 +29650,7 @@ impl Editor {
             self.invalidate_workspace_paths(Path::new("."));
         }
 
-        let original_index = self.buffer_manager.active_index();
-        let original_view = (self.cx, self.cy, self.vtop, self.vleft, self.skipcol);
+        let original_view = self.active_buffer_view();
         let mut changed = Vec::new();
         let mut renamed = Vec::new();
         let mut newly_opened = 0usize;
@@ -29638,28 +29674,17 @@ impl Editor {
                 continue;
             }
 
-            self.select_buffer_for_lsp_edit(index);
-            if self.transaction_active() {
-                self.commit_transaction(self.cursor_snapshot());
-            }
-            self.begin_transaction_with_origin(
+            self.apply_prepared_document(
+                index,
+                &document,
                 label,
                 EditOrigin::Lsp {
-                    server: "language server".to_string(),
+                    server: "language server".into(),
                 },
             );
-            for batch in document.edit_batches {
-                // Ranges in a protocol batch refer to the same pre-edit snapshot.
-                for edit in batch.into_iter().rev() {
-                    let start = self.current_buffer().char_idx_to_position(edit.start);
-                    let end = self.current_buffer().char_idx_to_position(edit.end);
-                    self.replace_range(TextRange::new(start, end), &edit.new_text);
-                }
-            }
-            debug_assert_eq!(self.current_buffer().contents(), document.contents);
-            self.commit_transaction(self.cursor_snapshot());
             changed.push(index);
         }
+        self.restore_active_view(original_view);
         for (uri, file, index) in &renamed {
             if let Ok(file) = lsp_file_path(uri) {
                 if let Err(error) = self.lsp.did_close(&file).await {
@@ -29698,16 +29723,12 @@ impl Editor {
         }
         self.sync_diagnostic_gutter_signs();
         for index in changed {
-            self.select_buffer_for_lsp_edit(index);
-            if let Err(error) = self.notify_change(runtime).await {
+            if let Err(error) = self.notify_change_at(index, runtime).await {
                 self.set_legacy_message(Some(format!(
                     "LSP edit applied but notification failed: {error}"
                 )));
             }
         }
-        self.select_buffer_for_lsp_edit(original_index);
-        (self.cx, self.cy, self.vtop, self.vleft, self.skipcol) = original_view;
-        self.check_bounds();
         if let Some(command) = command {
             if let Err(error) = self
                 .execute_lsp_command(
@@ -29758,7 +29779,35 @@ impl Editor {
         Ok(())
     }
 
-    fn select_buffer_for_lsp_edit(&mut self, index: usize) {
+    /// Apply validated scalar ranges as one attributed undo transaction.
+    /// The caller restores the originating view before any notification.
+    fn apply_prepared_document(
+        &mut self,
+        index: usize,
+        document: &crate::lsp::PreparedWorkspaceDocument,
+        label: &str,
+        origin: EditOrigin,
+    ) {
+        if index != self.buffer_manager.active_index() {
+            self.select_buffer_for_edit(index);
+        }
+        let resume = self.pause_edit_transaction();
+        self.begin_transaction_with_origin(label, origin);
+        for batch in &document.edit_batches {
+            // Ranges in a protocol batch refer to the same pre-edit snapshot.
+            for edit in batch.iter().rev() {
+                let (range, text) =
+                    self.current_buffer()
+                        .scalar_replacement(edit.start, edit.end, &edit.new_text);
+                self.replace_range(range, &text);
+            }
+        }
+        debug_assert_eq!(self.current_buffer().contents(), document.contents);
+        self.commit_transaction(self.cursor_snapshot());
+        self.resume_insert_transaction(resume);
+    }
+
+    fn select_buffer_for_edit(&mut self, index: usize) {
         let previous = self.buffer_manager.active_index();
         self.buffer_manager[previous].pos = (self.cx, self.cy);
         self.buffer_manager[previous].vtop = self.vtop;
@@ -31656,8 +31705,8 @@ mod test {
             .unwrap();
         assert_eq!(editor.buffer_manager.active_index(), 0);
 
-        editor.select_buffer_for_lsp_edit(1);
-        editor.select_buffer_for_lsp_edit(0);
+        editor.select_buffer_for_edit(1);
+        editor.select_buffer_for_edit(0);
         editor
             .execute(&Action::AlternateBuffer, &mut buffer, &mut runtime)
             .await
@@ -45575,6 +45624,89 @@ while True:
         .unwrap();
         editor.test_disable_terminal_output();
         editor
+    }
+
+    #[tokio::test]
+    async fn adjacent_workspace_edits_can_temporarily_form_a_crlf() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.rs");
+        let mut editor = lsp_test_editor(vec![Buffer::new(
+            Some(path.to_string_lossy().into_owned()),
+            "a\rb".into(),
+        )]);
+        let uri = editor.current_buffer().uri().unwrap().unwrap();
+        editor
+            .test_execute_production_action(Action::ApplyLspWorkspaceEdit {
+                documents: vec![LspDocumentEdit {
+                    uri: uri.clone(),
+                    version: None,
+                    edits: vec![
+                        lsp_edit((0, 0), (0, 2), "X"),
+                        lsp_edit((0, 2), (0, 2), "\n"),
+                    ],
+                }],
+                expected_revisions: Vec::new(),
+                command: None,
+                label: "format".into(),
+                source: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(editor.current_buffer().contents(), "X\nb");
+        editor
+            .test_execute_production_action(Action::Undo)
+            .await
+            .unwrap();
+        assert_eq!(editor.current_buffer().contents(), "a\rb");
+        editor
+            .test_execute_production_action(Action::Redo)
+            .await
+            .unwrap();
+        assert_eq!(editor.current_buffer().contents(), "X\nb");
+    }
+
+    #[tokio::test]
+    async fn a_workspace_edit_resumes_insert_mode_as_one_undo_group() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.rs");
+        let mut editor = lsp_test_editor(vec![Buffer::new(
+            Some(path.to_string_lossy().into_owned()),
+            "abc".into(),
+        )]);
+        editor.mode = Mode::Insert;
+        editor.begin_transaction("insert");
+        let uri = editor.current_buffer().uri().unwrap().unwrap();
+        let revision = editor.current_buffer().revision();
+        editor
+            .test_execute_production_action(Action::ApplyLspWorkspaceEdit {
+                documents: vec![LspDocumentEdit {
+                    uri: uri.clone(),
+                    version: None,
+                    edits: vec![lsp_edit((0, 2), (0, 3), "C")],
+                }],
+                expected_revisions: vec![(uri, revision)],
+                command: None,
+                label: "format".into(),
+                source: None,
+            })
+            .await
+            .unwrap();
+        for ch in ['x', 'y'] {
+            editor
+                .test_execute_production_action(Action::InsertCharAtCursorPos(ch))
+                .await
+                .unwrap();
+        }
+        assert_eq!(editor.current_buffer().contents(), "xyabC");
+        editor.commit_transaction(editor.cursor_snapshot());
+        editor.mode = Mode::Normal;
+        for expected in ["abC", "abc"] {
+            editor
+                .test_execute_production_action(Action::Undo)
+                .await
+                .unwrap();
+            assert_eq!(editor.current_buffer().contents(), expected);
+        }
     }
 
     #[test]

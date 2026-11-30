@@ -19,8 +19,7 @@ impl Editor {
         runtime: &mut Runtime,
         force: bool,
     ) -> anyhow::Result<()> {
-        let original_id = self.current_buffer().id();
-        let original_view = (self.cx, self.cy, self.vtop, self.vleft, self.skipcol);
+        let original_view = self.active_buffer_view();
         let targets = self
             .buffer_manager
             .iter()
@@ -61,7 +60,7 @@ impl Editor {
                 continue;
             }
 
-            self.select_buffer_for_lsp_edit(index);
+            self.select_buffer_for_edit(index);
             let saved = self.save_action(None, force, buffer, runtime).await;
             match saved {
                 Ok(_) => {
@@ -84,15 +83,7 @@ impl Editor {
             }
         }
 
-        if let Some(index) = self
-            .buffer_manager
-            .iter()
-            .position(|source| source.id() == original_id)
-        {
-            self.select_buffer_for_lsp_edit(index);
-        }
-        (self.cx, self.cy, self.vtop, self.vleft, self.skipcol) = original_view;
-        self.check_bounds();
+        self.restore_active_view(original_view);
         self.sync_inline_change_summaries();
 
         if let Some(error) = operation_error {

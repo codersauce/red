@@ -579,9 +579,9 @@ impl Editor {
             filter_replacement(output, target.line_ending, target.followed_by_content)?;
 
         let original_index = self.buffer_manager.active_index();
-        let original_view = (self.cx, self.cy, self.vtop, self.vleft, self.skipcol);
+        let original_view = self.active_buffer_view();
         if index != original_index {
-            self.select_buffer_for_lsp_edit(index);
+            self.select_buffer_for_edit(index);
         }
 
         let mut range = target.range;
@@ -594,18 +594,15 @@ impl Editor {
             range.start = TextPosition::new(previous_line, self.line_character_len(previous_line));
         }
 
-        if self.transaction_active() {
-            self.commit_transaction(self.cursor_snapshot());
-        }
+        let resume = self.pause_edit_transaction();
         self.begin_transaction("shell filter");
         self.replace_range(range, &replacement);
         self.move_to_text_position(range.start);
         let changed = self.commit_transaction(self.cursor_snapshot());
+        self.resume_insert_transaction(resume);
 
         if index != original_index {
-            self.select_buffer_for_lsp_edit(original_index);
-            (self.cx, self.cy, self.vtop, self.vleft, self.skipcol) = original_view;
-            self.check_bounds();
+            self.restore_active_view(original_view);
         }
         if changed {
             self.notify_buffer_change(index, runtime).await?;

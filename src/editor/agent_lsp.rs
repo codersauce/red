@@ -937,44 +937,52 @@ impl Editor {
             })
             .collect::<Vec<_>>();
         self.check_inline_agent_receipts_capacity(&context.session, &receipts)?;
-        let original_index = self.buffer_manager.active_index();
-        let view = (self.cx, self.cy, self.vtop, self.vleft, self.skipcol);
+        let mut targets = Vec::with_capacity(prepared.documents.len());
+        for document in &prepared.documents {
+            let path = crate::lsp::file_path(&document.uri)?;
+            let index =
+                if let Some(snapshot) = document.index.and_then(|idx| context.snapshots.get(idx)) {
+                    Some(
+                        self.buffer_manager
+                            .iter()
+                            .position(|b| b.id() == snapshot.id)
+                            .ok_or_else(|| anyhow::anyhow!("rename target closed since preview"))?,
+                    )
+                } else {
+                    self.file_buffer_index(Path::new(&path))
+                };
+            if let Some(index) = index {
+                anyhow::ensure!(
+                    self.buffer_manager[index].contents_snapshot()
+                        == document.original_contents.as_str(),
+                    "rename target changed since preview"
+                );
+            }
+            targets.push((path, index));
+        }
+        let view = self.active_buffer_view();
+        let origin = EditOrigin::Agent {
+            session_id: context.session.clone(),
+            turn_id: self
+                .agent_manager
+                .turn_id(&context.session)
+                .unwrap_or("unattributed")
+                .to_string(),
+        };
         let mut changed = Vec::new();
         // All targets and snapshots have been validated. Do not await between mutations.
-        for document in prepared.documents {
+        for (document, (path, index)) in prepared.documents.into_iter().zip(targets) {
             if !document.text_changed {
                 continue;
             }
-            let path = crate::lsp::file_path(&document.uri)?;
-            let before = document.original_contents;
-            let index = self.file_buffer_index(Path::new(&path)).unwrap_or_else(|| {
-                self.buffer_manager
-                    .push_buffer(Buffer::new(Some(path.clone()), before.clone()));
+            let index = index.unwrap_or_else(|| {
+                self.buffer_manager.push_buffer(Buffer::new(
+                    Some(path.clone()),
+                    document.original_contents.clone(),
+                ));
                 self.buffer_manager.len() - 1
             });
-            self.select_buffer_for_lsp_edit(index);
-            if self.transaction_active() {
-                self.commit_transaction(self.cursor_snapshot());
-            }
-            self.begin_transaction_with_origin(
-                "LSP rename",
-                EditOrigin::Agent {
-                    session_id: context.session.clone(),
-                    turn_id: self
-                        .agent_manager
-                        .turn_id(&context.session)
-                        .unwrap_or("unattributed")
-                        .to_string(),
-                },
-            );
-            for batch in document.edit_batches {
-                for edit in batch.into_iter().rev() {
-                    let start = self.current_buffer().char_idx_to_position(edit.start);
-                    let end = self.current_buffer().char_idx_to_position(edit.end);
-                    self.replace_range(TextRange::new(start, end), &edit.new_text);
-                }
-            }
-            self.commit_transaction(self.cursor_snapshot());
+            self.apply_prepared_document(index, &document, "LSP rename", origin.clone());
             if let Some(transaction) = self.current_buffer().undo_history.latest_transaction() {
                 let transaction_id = transaction.id.clone();
                 self.record_inline_agent_edit(
@@ -982,7 +990,7 @@ impl Editor {
                     Path::new(&path),
                     false,
                     crate::inline_history::InlineAgentEdit::new(
-                        before,
+                        document.original_contents,
                         document.contents,
                         transaction_id,
                         false,
@@ -991,19 +999,16 @@ impl Editor {
             }
             changed.push(index);
         }
+        self.restore_active_view(view);
         let mut files = Vec::new();
         let mut errors = Vec::new();
         for index in changed {
-            self.select_buffer_for_lsp_edit(index);
-            if let Err(error) = self.notify_change(runtime).await {
+            if let Err(error) = self.notify_change_at(index, runtime).await {
                 errors.push(bounded_text(&error.to_string(), 1024));
             }
-            let buffer = self.current_buffer();
+            let buffer = &self.buffer_manager[index];
             files.push(json!({"path": buffer.file.as_deref().and_then(|file| Path::new(file).strip_prefix(&context.root).ok()), "revision": buffer.revision(), "dirty": buffer.is_dirty()}));
         }
-        self.select_buffer_for_lsp_edit(original_index);
-        (self.cx, self.cy, self.vtop, self.vleft, self.skipcol) = view;
-        self.check_bounds();
         self.sync_inline_change_summaries();
         if let Err(error) = self.render(render) {
             errors.push(bounded_text(&error.to_string(), 1024));
@@ -1267,12 +1272,17 @@ fn validate_prepared_paths(
         prepared.resource_operations.is_empty(),
         "agent LSP plans cannot create, rename, or delete files"
     );
+    let mut identities = crate::utils::FileIdentities::default();
     for document in &prepared.documents {
-        resolve_agent_tool_path_with_policy(
+        let path = resolve_agent_tool_path_with_policy(
             root,
             &crate::lsp::file_path(&document.uri)?,
             allow_sensitive,
         )?;
+        anyhow::ensure!(
+            identities.insert(&path),
+            "rename includes multiple paths for the same file"
+        );
     }
     Ok(())
 }
@@ -1320,6 +1330,7 @@ fn prepare_rename_preview(
         .map(|snapshot| (snapshot.uri.clone(), snapshot.revision))
         .collect::<Vec<_>>();
     let prepared = crate::lsp::prepare_workspace_edit(&operations, &revisions, open, Some(root))?;
+    validate_prepared_paths(&prepared, root, allow_sensitive)?;
     anyhow::ensure!(
         prepared
             .documents
@@ -1361,4 +1372,23 @@ fn prepare_rename_preview(
     anyhow::ensure!(!files.is_empty(), "rename returned no text changes");
     let payload = json!({"ok": true, "applied": false, "saved": false, "files": files, "diff": preview, "diff_truncated": truncated});
     Ok((prepared, payload))
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_refuses_two_paths_for_the_same_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("a.rs");
+    let alias = root.join("b.rs");
+    std::fs::write(&path, "abc").unwrap();
+    std::fs::hard_link(&path, &alias).unwrap();
+    let mut changes = serde_json::Map::new();
+    for file in [&path, &alias] {
+        let edit = json!([{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"newText":"long_name"}]);
+        changes.insert(crate::lsp::file_uri(file.to_str().unwrap()).unwrap(), edit);
+    }
+    let error =
+        prepare_rename_preview(json!({"changes":changes}), &root, &root, &[], false).unwrap_err();
+    assert!(error.to_string().contains("same file"), "{error}");
 }

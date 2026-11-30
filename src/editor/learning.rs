@@ -316,9 +316,9 @@ impl Editor {
             } else {
                 // Use the editor's real buffer save and transaction semantics,
                 // without running project formatters or user plugin hooks.
-                let resume_insert = self.commit_active_transaction_before_save();
+                let resume_insert = self.pause_edit_transaction();
                 let result = self.current_buffer_mut().save();
-                self.resume_insert_transaction_after_save(resume_insert);
+                self.resume_insert_transaction(resume_insert);
                 match result {
                     Ok(message) => self.set_notification_message(Severity::Success, Some(message)),
                     Err(error) => {

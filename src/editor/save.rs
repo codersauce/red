@@ -879,17 +879,17 @@ impl Editor {
             None
         };
 
-        let resume = self.commit_active_transaction_before_save();
+        let resume = self.pause_edit_transaction();
         let prepared = self.prepare_save(target, force, buffer, runtime).await;
         let plan = match prepared {
             Ok(Some(plan)) => plan,
             other => {
-                self.resume_insert_transaction_after_save(resume);
+                self.resume_insert_transaction(resume);
                 return other.map(|_| false);
             }
         };
         let result = self.buffer_manager[index].write(target, force);
-        self.resume_insert_transaction_after_save(resume);
+        self.resume_insert_transaction(resume);
         self.finish_save(index, result, original, plan, runtime)
             .await?;
         Ok(true)

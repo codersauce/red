@@ -13,6 +13,7 @@ use crate::{buffer::BufferId, undo::TextPosition};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Zero-based column and row, ordered by row first. The view supplies the units.
@@ -234,7 +235,7 @@ pub struct Window {
     pub vx: usize,
 
     /// Cursor locations remembered for CTRL-O/CTRL-I navigation in this window.
-    pub(crate) jump_list: Box<JumpList>,
+    pub(crate) jump_list: Arc<JumpList>,
 }
 
 /// One edit-tracked destination in a window's jumplist.
@@ -254,7 +255,24 @@ pub(crate) struct JumpList {
     pub(crate) previous_context: Option<JumpEntry>,
 }
 
+impl JumpList {
+    pub(crate) fn positions(&self) -> impl Iterator<Item = &JumpEntry> {
+        self.entries.iter().chain(self.previous_context.iter())
+    }
+
+    pub(crate) fn positions_mut(&mut self) -> impl Iterator<Item = &mut JumpEntry> {
+        self.entries
+            .iter_mut()
+            .chain(self.previous_context.iter_mut())
+    }
+}
+
 impl Window {
+    /// Render projections and fresh splits borrow history until it changes.
+    pub(crate) fn jump_list_mut(&mut self) -> &mut JumpList {
+        Arc::make_mut(&mut self.jump_list)
+    }
+
     /// Creates a new window with the given buffer index and dimensions
     pub fn new(buffer_index: usize, position: Point, size: (usize, usize)) -> Self {
         Self {
@@ -275,7 +293,7 @@ impl Window {
             cursor_goal: CursorGoal::default(),
             active: false,
             vx: 0,
-            jump_list: Box::default(),
+            jump_list: Arc::default(),
         }
     }
 

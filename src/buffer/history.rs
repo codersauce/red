@@ -65,23 +65,13 @@ impl Buffer {
         let cursor = match direction {
             HistoryDirection::Undo => {
                 for edit in transaction.edits.iter().rev() {
-                    let TextEdit::Replace {
-                        range,
-                        old_text,
-                        new_text,
-                        ..
-                    } = edit;
-                    let range = self.range_for_text(range.start, new_text);
-                    edits.push(self.replay_replacement(range, old_text));
+                    edits.push(self.replay_replacement(edit, direction));
                 }
                 transaction.before_cursor
             }
             HistoryDirection::Redo => {
                 for edit in &transaction.edits {
-                    let TextEdit::Replace {
-                        range, new_text, ..
-                    } = edit;
-                    edits.push(self.replay_replacement(*range, new_text));
+                    edits.push(self.replay_replacement(edit, direction));
                 }
                 transaction.after_cursor
             }
@@ -89,10 +79,28 @@ impl Buffer {
         (cursor, edits)
     }
 
-    fn replay_replacement(&mut self, range: TextRange, text: &str) -> AppliedTextEdit {
-        let start = self.position_to_char_idx(range.start);
-        let end = self.position_to_char_idx(range.end);
-        self.apply_replacement(start, end, text)
+    fn replay_replacement(
+        &mut self,
+        edit: &TextEdit,
+        direction: HistoryDirection,
+    ) -> AppliedTextEdit {
+        let TextEdit::Replace {
+            start_char,
+            old_text,
+            new_text,
+            ..
+        } = edit;
+        let (removed, inserted) = match direction {
+            HistoryDirection::Undo => (new_text, old_text),
+            HistoryDirection::Redo => (old_text, new_text),
+        };
+        // The recorded scalar offset also represents the interior of a
+        // line ending temporarily joined by two edits in this transaction.
+        let start = (*start_char).min(self.content.len_chars());
+        let end = start
+            .saturating_add(removed.chars().count())
+            .min(self.content.len_chars());
+        self.apply_replacement(start, end, inserted)
     }
 
     fn apply_replacement(&mut self, start: usize, end: usize, text: &str) -> AppliedTextEdit {

@@ -521,24 +521,20 @@ impl Editor {
         }
 
         let original = self.buffer_manager.active_index();
-        let original_view = (self.cx, self.cy, self.vtop, self.vleft, self.skipcol);
+        let original_view = self.active_buffer_view();
         if index != original {
-            self.select_buffer_for_lsp_edit(index);
+            self.select_buffer_for_edit(index);
         }
-        let resume_insert_transaction = self.commit_active_transaction_before_save();
+        let resume_insert_transaction = self.pause_edit_transaction();
         let end = self.current_buffer().char_idx_to_position(usize::MAX);
         self.begin_transaction("reload externally changed file");
         self.replace_range(TextRange::new(TextPosition::new(0, 0), end), &contents);
         self.current_buffer_mut().file = Some(path.clone());
         self.commit_transaction(self.cursor_snapshot());
         self.current_buffer_mut().mark_saved();
-        self.resume_insert_transaction_after_save(resume_insert_transaction);
+        self.resume_insert_transaction(resume_insert_transaction);
 
-        if index != original {
-            self.select_buffer_for_lsp_edit(original);
-            (self.cx, self.cy, self.vtop, self.vleft, self.skipcol) = original_view;
-        }
-        self.check_bounds();
+        self.restore_active_view(original_view);
         self.sync_to_window();
         self.notify_buffer_change(index, runtime).await?;
         self.plugin_registry
