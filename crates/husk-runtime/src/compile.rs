@@ -1,6 +1,6 @@
 //! Compilation of single scripts and resolved packages into immutable VM programs.
 use husk_ast::{Ident, ImplItemKind, Param};
-use husk_hir::lower_function;
+use husk_hir::lower_function_with_reservations;
 use husk_semantic::SemanticOptions;
 use std::borrow::Cow;
 
@@ -358,6 +358,20 @@ impl<'a> Compiler<'a> {
 }
 
 #[derive(Debug, Default)]
+pub(super) struct FunctionScope {
+    pub(super) module: Arc<ModuleScope>,
+    pub(super) reservations: HashSet<LocalId>,
+}
+
+impl FunctionScope {
+    pub(super) fn root() -> Arc<Self> {
+        static ROOT: std::sync::LazyLock<Arc<FunctionScope>> =
+            std::sync::LazyLock::new(Arc::default);
+        Arc::clone(&ROOT)
+    }
+}
+
+#[derive(Debug, Default)]
 pub(super) struct ModuleScope {
     profile: SemanticProfile,
     path: Vec<String>,
@@ -371,11 +385,6 @@ impl ModuleScope {
 
     pub(super) fn arithmetic(&self, ty: Option<&str>) -> stdlib::Arithmetic {
         stdlib::Arithmetic::new(self.profile, ty)
-    }
-
-    pub(super) fn root() -> Arc<Self> {
-        static ROOT: std::sync::LazyLock<Arc<ModuleScope>> = std::sync::LazyLock::new(Arc::default);
-        Arc::clone(&ROOT)
     }
 
     // The VM charges closure metadata using its logical size even when shared.
@@ -459,26 +468,30 @@ fn insert_file_functions(
     mut context: Option<husk_semantic::MethodContext>,
     package: bool,
 ) -> anyhow::Result<()> {
-    let lower = |name: &str,
-                 params: &[Param],
-                 body: &[husk_ast::Stmt],
-                 checked: &SemanticResult| Function {
-        qualified_name: scope.qualify(name),
-        hir: lower_function(
-            params,
-            body,
-            &checked.name_resolution,
-            &checked.type_resolution,
-            &checked.variant_calls,
-            &checked.variant_patterns,
-        ),
-        scope: Arc::clone(&scope),
-        test: None,
-        receiver: None,
-        attributes: Vec::new(),
-        return_type: None,
-        declaration_order: usize::MAX,
-    };
+    let lower =
+        |name: &str, params: &[Param], body: &[husk_ast::Stmt], checked: &SemanticResult| {
+            let (hir, reservations) = lower_function_with_reservations(
+                params,
+                body,
+                &checked.name_resolution,
+                &checked.type_resolution,
+                &checked.variant_calls,
+                &checked.variant_patterns,
+            );
+            Function {
+                qualified_name: scope.qualify(name),
+                hir,
+                scope: Arc::new(FunctionScope {
+                    module: Arc::clone(&scope),
+                    reservations,
+                }),
+                test: None,
+                receiver: None,
+                attributes: Vec::new(),
+                return_type: None,
+                declaration_order: usize::MAX,
+            }
+        };
     for item in &file.items {
         let ItemKind::Fn {
             name,
@@ -742,7 +755,7 @@ fn finalize_function_table(
     for (_, function) in &mut entries {
         Resolver {
             registered_roots,
-            scope: &function.scope,
+            scope: &function.scope.module,
             functions: &by_name,
             modules: &module_ids,
         }

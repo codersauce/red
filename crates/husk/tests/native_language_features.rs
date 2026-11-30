@@ -677,12 +677,85 @@ fn unchecked_recursive_closure_captures_its_reserved_cell() {
             };
             sum(3)
         }
+
+        fn repeated() -> i32 {
+            let mut result = 0;
+            for i in 1..=2 {
+                if true {
+                    let x = if i == 1 { 42 } else { let previous = || x; previous() };
+                    result = x;
+                }
+            }
+            result
+        }
     "#;
     let compiled = engine
         .compile_source("features", "features.hk", source)
         .unwrap();
     let mut vm = engine.instantiate(compiled, ()).unwrap();
     assert_eq!(vm.call("run", &[]).unwrap(), OwnedValue::I64(6));
+    assert_eq!(vm.call("repeated", &[]).unwrap(), OwnedValue::I64(42));
+}
+
+#[test]
+fn escaped_closures_share_cells_by_declaration_in_both_profiles() {
+    use husk::{Limits, SemanticProfile};
+
+    let source = r#"
+        fn siblings() -> (i32, i32) {
+            let first = if true { let x = 1; || x } else { || 0 };
+            let second = if true { let x = 2; || x } else { || 0 };
+            (first(), second())
+        }
+
+        fn shared() -> (i32, i32) {
+            let mut x = 1;
+            let read = || x;
+            let write = || { x = 2; };
+            let before = read();
+            write();
+            (before, read())
+        }
+
+        fn repeated() -> i32 {
+            let mut read = || 0;
+            for i in 1..=2 {
+                if true { let x = i; if i == 1 { read = || x; } }
+                if true { let x = 9; }
+            }
+            read()
+        }
+    "#;
+    let expected = OwnedValue::Tuple(vec![OwnedValue::I64(1), OwnedValue::I64(2)]);
+    for profile in [SemanticProfile::Native, SemanticProfile::LegacyJavaScript] {
+        for checked in [true, false] {
+            let engine = Engine::<()>::builder()
+                .semantic_profile(profile)
+                .typecheck(checked)
+                .limits(Limits {
+                    max_heap_objects: 6,
+                    ..Limits::default()
+                })
+                .build()
+                .unwrap();
+            let compiled = engine
+                .compile_source("captures", "captures.hk", source)
+                .unwrap();
+            let mut instance = engine.instantiate(compiled, ()).unwrap();
+            for function in ["siblings", "shared"] {
+                assert_eq!(
+                    instance.call(function, &[]).unwrap(),
+                    expected,
+                    "{profile:?} {function}, checked={checked}"
+                );
+            }
+            assert_eq!(
+                instance.call("repeated", &[]).unwrap(),
+                OwnedValue::I64(2),
+                "{profile:?}, checked={checked}"
+            );
+        }
+    }
 }
 
 #[test]

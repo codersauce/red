@@ -304,6 +304,57 @@ fn repl_preserves_items_locals_and_native_module_state() {
 }
 
 #[test]
+fn sibling_blocks_can_run_with_one_uncaptured_local_cell() {
+    for profile in [
+        husk::SemanticProfile::Native,
+        husk::SemanticProfile::LegacyJavaScript,
+    ] {
+        let engine = Engine::<()>::builder()
+            .semantic_profile(profile)
+            .limits(Limits {
+                max_heap_objects: 1,
+                ..Limits::default()
+            })
+            .build()
+            .unwrap();
+        let source = "fn run() -> i32 { if true { let x = 1; } if true { let x = 2; } 7 }";
+        let compiled = engine
+            .compile_source("scopes", "scopes.hk", source)
+            .unwrap();
+        let mut instance = engine.instantiate(compiled, ()).unwrap();
+        assert_eq!(instance.call("run", &[]).unwrap(), OwnedValue::I64(7));
+        let mut session = engine.repl(()).unwrap();
+        for _ in 0..4 {
+            session.submit("if true { let x = 1; }").unwrap();
+        }
+    }
+}
+
+#[test]
+fn repl_keeps_escaped_cells_reachable_through_their_closures() {
+    let engine = Engine::<()>::builder()
+        .limits(Limits {
+            max_heap_objects: 6,
+            ..Limits::default()
+        })
+        .build()
+        .unwrap();
+    let mut session = engine.repl(()).unwrap();
+    session
+        .submit("let saved = if true { let x = 1; || x } else { || 0 };")
+        .unwrap();
+    for _ in 0..4 {
+        session
+            .submit("if true { let x = 2; let read = || x; read(); }")
+            .unwrap();
+        assert_eq!(
+            session.submit("saved()").unwrap(),
+            ReplOutcome::Value(OwnedValue::I64(1))
+        );
+    }
+}
+
+#[test]
 fn repl_collects_unreachable_closures_between_submissions() {
     let limits = Limits {
         max_heap_objects: 2,

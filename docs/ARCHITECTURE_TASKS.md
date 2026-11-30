@@ -54,5 +54,4 @@ The [progress log](ARCHITECTURE_PROGRESS.md) records the migrations, deleted imp
 
 | Question | Why it needs a decision |
 | --- | --- |
-| Should escaped closures have distinct storage for bindings in separate sibling blocks? | Existing slots are interned by resolved name and executable frame depth. Per-declaration slots would change heap budgets and observable legacy aliasing. |
-| Should legacy language profiles adopt native validation, arithmetic and conditional-compilation rules? | Released plugin code can rely on loose typing and floating-point coercions. Native changes follow the accepted [value semantics](adr/0008-husk-value-semantics.md). |
+| Should existing plugins adopt native validation, arithmetic and conditional compilation? | With Red’s current host declarations and type checking enabled, all 13 bundled entrypoints compiled under `LegacyJavaScript`. Changing only the profile to `Native` produced errors in all 13, including unknown `JsValue` and mismatched return types. The [approved host migration](#husk-plugin-host) provides a starting point for testing a native plugin. [Native value semantics](adr/0008-husk-value-semantics.md) |

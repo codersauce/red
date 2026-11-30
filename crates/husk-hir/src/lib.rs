@@ -4,7 +4,7 @@
 //! diagnostics. Execution consumes this smaller representation, whose node and
 //! local identifiers are stable for a deterministic source traversal.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use husk_ast::{self as ast, FormatString, Span};
 
@@ -360,6 +360,28 @@ pub fn lower_function(
     variant_calls: &HashMap<(usize, usize), (String, String)>,
     variant_patterns: &HashMap<(usize, usize), (String, String)>,
 ) -> Function {
+    lower_function_with_reservations(
+        parameters,
+        body,
+        name_resolution,
+        type_resolution,
+        variant_calls,
+        variant_patterns,
+    )
+    .0
+}
+
+/// Lower a function and identify the locals a closure captures during their
+/// own initialization. An interpreter reserves their cells before evaluation.
+#[must_use]
+pub fn lower_function_with_reservations(
+    parameters: &[ast::Param],
+    body: &[ast::Stmt],
+    name_resolution: &HashMap<(usize, usize), String>,
+    type_resolution: &HashMap<(usize, usize), String>,
+    variant_calls: &HashMap<(usize, usize), (String, String)>,
+    variant_patterns: &HashMap<(usize, usize), (String, String)>,
+) -> (Function, HashSet<LocalId>) {
     let mut lowerer = Lowerer::new(
         name_resolution,
         type_resolution,
@@ -374,12 +396,13 @@ pub fn lower_function(
         .iter()
         .map(|statement| lowerer.lower_statement(statement))
         .collect();
-    Function {
+    let function = Function {
         parameters,
         body,
         node_count: lowerer.next_node,
         local_count: lowerer.next_local,
-    }
+    };
+    (function, lowerer.recursive)
 }
 
 #[derive(Clone, Copy)]
@@ -394,9 +417,9 @@ struct Lowerer<'resolution> {
     type_resolution: &'resolution HashMap<(usize, usize), String>,
     variant_calls: &'resolution HashMap<(usize, usize), (String, String)>,
     variant_patterns: &'resolution HashMap<(usize, usize), (String, String)>,
-    slots: HashMap<(usize, String), LocalId>,
     scopes: Vec<HashMap<String, Binding>>,
     captures: Vec<BTreeSet<LocalId>>,
+    recursive: HashSet<LocalId>,
     next_node: u32,
     next_local: u32,
 }
@@ -413,9 +436,9 @@ impl<'resolution> Lowerer<'resolution> {
             type_resolution,
             variant_calls,
             variant_patterns,
-            slots: HashMap::new(),
             scopes: vec![HashMap::new()],
             captures: Vec::new(),
+            recursive: HashSet::new(),
             next_node: 0,
             next_local: 0,
         }
@@ -453,19 +476,12 @@ impl<'resolution> Lowerer<'resolution> {
     }
 
     fn lower_local(&mut self, ident: &ast::Ident) -> Local {
-        // Intern in declaration order for stable IDs and unchanged cell budgets.
-        let name = self.resolved_name(&ident.span, &ident.name).to_owned();
-        let id = *self
-            .slots
-            .entry((self.captures.len(), name))
-            .or_insert_with(|| {
-                let id = LocalId(self.next_local);
-                self.next_local = self
-                    .next_local
-                    .checked_add(1)
-                    .expect("a function cannot contain more than u32::MAX locals");
-                id
-            });
+        // A closure can retain the cell after this declaration leaves scope.
+        let id = LocalId(self.next_local);
+        self.next_local = self
+            .next_local
+            .checked_add(1)
+            .expect("a function cannot contain more than u32::MAX locals");
         Local {
             id,
             name: ident.name.clone(),
@@ -520,6 +536,9 @@ impl<'resolution> Lowerer<'resolution> {
                 .get(name)
                 .filter(|b| !b.reserved || depth > b.closure_depth)
         })?;
+        if binding.reserved {
+            self.recursive.insert(binding.id);
+        }
         // Every closure between the binding and its use forwards the same cell.
         for captures in &mut self.captures[binding.closure_depth..] {
             captures.insert(binding.id);

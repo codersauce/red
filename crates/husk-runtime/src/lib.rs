@@ -6,7 +6,7 @@
 //! standalone CLI.
 
 mod compile;
-use compile::ModuleScope;
+use compile::FunctionScope;
 mod embedding;
 mod stdlib;
 
@@ -433,6 +433,7 @@ pub struct HirFunctionSummary {
     pub id: FunctionId,
     pub qualified_name: String,
     pub node_count: u32,
+    /// Number of lowered declarations, including parameters and closure locals.
     pub local_count: u32,
 }
 
@@ -598,7 +599,7 @@ pub type Program = CompiledProgram;
 struct Function {
     qualified_name: String,
     hir: HirFunction,
-    scope: Arc<ModuleScope>,
+    scope: Arc<FunctionScope>,
     test: Option<TestDescriptor>,
     receiver: Option<SelfReceiver>,
     attributes: Vec<husk_ast::Attribute>,
@@ -618,7 +619,7 @@ struct ClosureObject {
     body: Expr,
     captures: HashMap<LocalId, CellHandle>,
     plugin: String,
-    scope: Arc<ModuleScope>,
+    scope: Arc<FunctionScope>,
 }
 
 #[derive(Debug, Clone)]
@@ -627,10 +628,20 @@ enum HeapObject {
     Closure(Box<ClosureObject>),
 }
 
+/// A block can release its local cells immediately until a closure captures them.
+#[derive(Debug, Clone, Copy)]
+enum CellBinding {
+    Local(LocalId),
+    Captured,
+    /// The declaring scope has ended, or this slot holds a closure object.
+    Detached,
+}
+
 #[derive(Debug, Clone)]
 struct HeapSlot {
     generation: u32,
     marked: bool,
+    binding: CellBinding,
     object: Option<HeapObject>,
 }
 
@@ -789,7 +800,7 @@ impl RuntimeHeap {
         self.max_bytes = max_bytes;
     }
 
-    fn allocate(&mut self, object: HeapObject) -> anyhow::Result<CellHandle> {
+    fn allocate(&mut self, object: HeapObject, binding: CellBinding) -> anyhow::Result<CellHandle> {
         if self.live_objects >= self.max_objects {
             anyhow::bail!(
                 "Husk heap object limit exceeded (maximum {})",
@@ -813,6 +824,14 @@ impl RuntimeHeap {
                 self.max_bytes
             );
         }
+        if let HeapObject::Closure(closure) = &object {
+            for cell in closure.captures.values() {
+                let binding = &mut self.slots[cell.slot as usize].binding;
+                if matches!(binding, CellBinding::Local(_)) {
+                    *binding = CellBinding::Captured;
+                }
+            }
+        }
         self.live_objects += 1;
         self.live_bytes = next_bytes;
         if let Some(slot_index) = self.free.pop() {
@@ -821,6 +840,7 @@ impl RuntimeHeap {
                 .get_mut(slot_index as usize)
                 .expect("free heap slot index is valid");
             debug_assert!(slot.object.is_none());
+            slot.binding = binding;
             slot.object = Some(object);
             return Ok(CellHandle {
                 slot: slot_index,
@@ -833,6 +853,7 @@ impl RuntimeHeap {
         self.slots.push(HeapSlot {
             generation: 1,
             marked: false,
+            binding,
             object: Some(object),
         });
         Ok(CellHandle {
@@ -841,8 +862,8 @@ impl RuntimeHeap {
         })
     }
 
-    fn allocate_cell(&mut self, value: Value) -> anyhow::Result<CellHandle> {
-        self.allocate(HeapObject::Cell(value))
+    fn allocate_cell(&mut self, local: LocalId, value: Value) -> anyhow::Result<CellHandle> {
+        self.allocate(HeapObject::Cell(value), CellBinding::Local(local))
     }
 
     fn allocate_closure(
@@ -850,7 +871,10 @@ impl RuntimeHeap {
         instance_generation: u64,
         closure: ClosureObject,
     ) -> anyhow::Result<FunctionHandle> {
-        let handle = self.allocate(HeapObject::Closure(Box::new(closure)))?;
+        let handle = self.allocate(
+            HeapObject::Closure(Box::new(closure)),
+            CellBinding::Detached,
+        )?;
         self.live_closures += 1;
         Ok(FunctionHandle {
             instance_generation,
@@ -943,6 +967,25 @@ impl RuntimeHeap {
         slot.object
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("stale Husk heap handle refers to a freed object"))
+    }
+
+    /// Recycle cells created in this scope. Captures stay owned by the frame
+    /// until it returns or the REPL traces its surviving top-level bindings.
+    fn end_scope(&mut self, frame: &mut Frame, start: usize) {
+        let mut index = start;
+        while index < frame.owned_cells.len() {
+            let handle = frame.owned_cells[index];
+            let slot = &mut self.slots[handle.slot as usize];
+            if let CellBinding::Local(local) = slot.binding {
+                frame.locals.remove(&local);
+                self.free_cell(handle);
+                frame.owned_cells.swap_remove(index);
+            } else {
+                // Keep the cell available when a loop revisits the same declaration.
+                slot.binding = CellBinding::Detached;
+                index += 1;
+            }
+        }
     }
 
     fn free_cell(&mut self, handle: CellHandle) {
@@ -1040,7 +1083,7 @@ fn heap_object_size(object: &HeapObject) -> usize {
             closure
                 .plugin
                 .len()
-                .saturating_add(closure.scope.size_bytes())
+                .saturating_add(closure.scope.module.size_bytes())
                 .saturating_add(
                     closure
                         .parameters
@@ -1680,7 +1723,7 @@ impl Vm {
             plugin,
             locals: HashMap::new(),
             owned_cells: Vec::new(),
-            scope: ModuleScope::root(),
+            scope: FunctionScope::root(),
             remaining: self.instruction_budget,
             remaining_host_calls: self.host_call_budget,
             call_depth: 0,
@@ -1695,6 +1738,13 @@ impl Vm {
     }
 
     fn collect_session(&mut self, frame: &mut Frame) {
+        // Later submissions see top-level bindings and everything they capture.
+        frame.locals.retain(|_, handle| {
+            !matches!(
+                self.heap.slots[handle.slot as usize].binding,
+                CellBinding::Detached
+            )
+        });
         let mut trace = self.trace(None);
         trace.pending.extend(frame.locals.values().copied());
         self.heap.collect(trace);
@@ -1733,6 +1783,17 @@ impl Vm {
         }
     }
 
+    fn in_scope<R>(
+        &mut self,
+        frame: &mut Frame,
+        eval: impl FnOnce(&mut Self, &mut Frame) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        let start = frame.owned_cells.len();
+        let result = eval(self, frame);
+        self.heap.end_scope(frame, start);
+        result
+    }
+
     fn bind_local(
         &mut self,
         frame: &mut Frame,
@@ -1743,7 +1804,7 @@ impl Vm {
             self.heap.set_cell(handle, value)?;
             return Ok(handle);
         }
-        let handle = self.heap.allocate_cell(value)?;
+        let handle = self.heap.allocate_cell(local, value)?;
         frame.locals.insert(local, handle);
         frame.owned_cells.push(handle);
         Ok(handle)
@@ -1909,7 +1970,7 @@ impl Vm {
                 function.qualified_name
             );
         }
-        let legacy_arity = function.scope.legacy();
+        let legacy_arity = function.scope.module.legacy();
         if !legacy_arity && args.len() != function.hir.parameters.len() {
             anyhow::bail!(
                 "Husk function `{}::{}` expects {} argument{}, got {}",
@@ -2019,9 +2080,12 @@ impl Vm {
                 if let PatternKind::Binding(local) = &pattern.kind
                     && !frame.locals.contains_key(&local.id)
                 {
-                    // Reserving the cell before evaluating the initializer
-                    // lets a closure capture its own binding safely.
-                    self.bind_local(frame, local.id, Value::Unit)?;
+                    // Check the cell budget before any initializer effects.
+                    let cell = self.bind_local(frame, local.id, Value::Unit)?;
+                    if frame.scope.reservations.contains(&local.id) {
+                        // A later iteration can read the cell during initialization.
+                        self.heap.slots[cell.slot as usize].binding = CellBinding::Captured;
+                    }
                 }
                 let value = if let Some(value) = value {
                     self.eval_expr(value, frame, host)?
@@ -2115,8 +2179,11 @@ impl Vm {
                     frame.consume().map_err(|error| {
                         self.enrich_runtime_error(error, frame, &statement.span)
                     })?;
-                    self.bind_local(frame, binding.id, item)?;
-                    match self.eval_block(body, frame, host)? {
+                    let flow = self.in_scope(frame, |vm, frame| {
+                        vm.bind_local(frame, binding.id, item)?;
+                        vm.eval_block_body(body, frame, host)
+                    })?;
+                    match flow {
                         Flow::Continue(next) => value = next,
                         Flow::Return(result) => return Ok(Flow::Return(result)),
                         Flow::Break => break,
@@ -2136,8 +2203,10 @@ impl Vm {
                 let value = self.eval_expr(scrutinee, frame, host)?;
                 let mut bindings = Vec::new();
                 if match_pattern(pattern, &value, &mut bindings) {
-                    self.bind_locals(frame, bindings)?;
-                    self.eval_block(then_branch, frame, host)
+                    self.in_scope(frame, |vm, frame| {
+                        vm.bind_locals(frame, bindings)?;
+                        vm.eval_block_body(then_branch, frame, host)
+                    })
                 } else if let Some(else_branch) = else_branch {
                     self.eval_statement(else_branch, frame, host)
                 } else {
@@ -2148,6 +2217,15 @@ impl Vm {
     }
 
     fn eval_block<H: Host>(
+        &mut self,
+        block: &Block,
+        frame: &mut Frame,
+        host: &mut H,
+    ) -> anyhow::Result<Flow> {
+        self.in_scope(frame, |vm, frame| vm.eval_block_body(block, frame, host))
+    }
+
+    fn eval_block_body<H: Host>(
         &mut self,
         block: &Block,
         frame: &mut Frame,
@@ -2323,7 +2401,7 @@ impl Vm {
                         case,
                         vec![Value::Object(Arc::new(object))],
                     ))
-                } else if frame.scope.legacy()
+                } else if frame.scope.module.legacy()
                     && !host.preserves_nominal_record(&frame.plugin, &type_path)
                 {
                     Ok(Value::Object(Arc::new(object)))
@@ -2359,10 +2437,16 @@ impl Vm {
             }
             ExprKind::Unary { op, expr } => {
                 let value = self.eval_expr(expr, frame, host)?;
-                frame.scope.arithmetic(expr.ty.as_deref()).unary(*op, value)
+                frame
+                    .scope
+                    .module
+                    .arithmetic(expr.ty.as_deref())
+                    .unary(*op, value)
             }
             ExprKind::Binary { op, left, right } => self.eval_binary(*op, left, right, frame, host),
-            ExprKind::Block(block) => self.eval_statements(&block.statements, frame, host),
+            ExprKind::Block(block) => self.in_scope(frame, |vm, frame| {
+                vm.eval_statements(&block.statements, frame, host)
+            }),
             ExprKind::If {
                 cond,
                 then_branch,
@@ -2380,8 +2464,10 @@ impl Vm {
                 for arm in arms {
                     let mut bindings = Vec::new();
                     if match_pattern(&arm.pattern, &value, &mut bindings) {
-                        self.bind_locals(frame, bindings)?;
-                        matched = Some(self.eval_expr(&arm.expr, frame, host));
+                        matched = Some(self.in_scope(frame, |vm, frame| {
+                            vm.bind_locals(frame, bindings)?;
+                            vm.eval_expr(&arm.expr, frame, host)
+                        }));
                         break;
                     }
                 }
@@ -2397,7 +2483,7 @@ impl Vm {
             } => self.eval_range(start.as_deref(), end.as_deref(), *inclusive, frame, host),
             ExprKind::Cast { expr, target_ty } => {
                 let value = self.eval_expr(expr, frame, host)?;
-                cast_value(value, target_ty, !frame.scope.legacy())
+                cast_value(value, target_ty, !frame.scope.module.legacy())
             }
             ExprKind::Try { expr } => {
                 let value = self.eval_expr(expr, frame, host)?;
@@ -2583,7 +2669,7 @@ impl Vm {
         host: &mut H,
     ) -> anyhow::Result<Value> {
         let right = self.eval_expr(value, frame, host)?;
-        let arithmetic = frame.scope.arithmetic(target.ty.as_deref());
+        let arithmetic = frame.scope.module.arithmetic(target.ty.as_deref());
         match &target.kind {
             ExprKind::Ident {
                 local: Some(local), ..
@@ -2771,7 +2857,7 @@ impl Vm {
             | BinaryOp::Gt
             | BinaryOp::Le
             | BinaryOp::Ge => {
-                let arithmetic = frame.scope.arithmetic(left.ty.as_deref());
+                let arithmetic = frame.scope.module.arithmetic(left.ty.as_deref());
                 let left = self.eval_expr(left, frame, host)?;
                 let right = self.eval_expr(right, frame, host)?;
                 arithmetic.binary(op, left, right)
@@ -3196,7 +3282,7 @@ impl Vm {
         host: &mut H,
     ) -> anyhow::Result<Value> {
         match callee {
-            Value::String(name) if frame.scope.legacy() => {
+            Value::String(name) if frame.scope.module.legacy() => {
                 self.call_legacy_named(&name, args, frame, host)
             }
             Value::Callback(callback) => self.call_function_in_frame(&callback, args, frame, host),
@@ -3460,7 +3546,7 @@ impl Vm {
             anyhow::bail!("Husk call depth exceeded");
         }
         let closure = self.heap.closure(handle, self.instance_generation)?.clone();
-        let legacy_arity = closure.scope.legacy();
+        let legacy_arity = closure.scope.module.legacy();
         if !legacy_arity && args.len() != closure.parameters.len() {
             anyhow::bail!(
                 "Husk closure expects {} argument{}, got {}",
@@ -3487,7 +3573,8 @@ impl Vm {
         let names = &self.programs.get(&frame.plugin)?.functions.by_name;
         frame
             .scope
-            .function(name, &frame.scope.resolve(name), names)
+            .module
+            .function(name, &frame.scope.module.resolve(name), names)
             .map(|(key, _)| key.clone())
     }
 
@@ -3498,10 +3585,10 @@ impl Vm {
         frame: &mut Frame,
         host: &mut H,
     ) -> anyhow::Result<Value> {
-        let mut resolved_name = frame.scope.resolve(name);
+        let mut resolved_name = frame.scope.module.resolve(name);
         if !name.contains("::")
-            && !frame.scope.is_import(name)
-            && let Some(local) = frame.scope.relative(name)
+            && !frame.scope.module.is_import(name)
+            && let Some(local) = frame.scope.module.relative(name)
             && self.has_function(&frame.plugin, &local)
         {
             resolved_name = local;
@@ -3531,7 +3618,7 @@ impl Vm {
             return result;
         }
         if name.contains("::")
-            && let Some(relative) = frame.scope.relative(name)
+            && let Some(relative) = frame.scope.module.relative(name)
             && self.has_function(&frame.plugin, &relative)
         {
             return self.call_function_in_frame(
@@ -3618,7 +3705,7 @@ struct Frame {
     plugin: String,
     locals: HashMap<LocalId, CellHandle>,
     owned_cells: Vec<CellHandle>,
-    scope: Arc<ModuleScope>,
+    scope: Arc<FunctionScope>,
     remaining: usize,
     remaining_host_calls: usize,
     call_depth: usize,
@@ -3635,7 +3722,7 @@ impl Frame {
     fn child(
         &self,
         callback: &Callback,
-        scope: Arc<ModuleScope>,
+        scope: Arc<FunctionScope>,
         locals: HashMap<LocalId, CellHandle>,
     ) -> Self {
         Frame {
