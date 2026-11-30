@@ -521,6 +521,10 @@ pub fn check_fixtures(
     path: &std::path::Path,
     registry: Arc<LanguageRegistry>,
 ) -> anyhow::Result<usize> {
+    check_fixture_text(&std::fs::read_to_string(path)?, registry)
+}
+
+fn check_fixture_text(source: &str, registry: Arc<LanguageRegistry>) -> anyhow::Result<usize> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Fixture {
@@ -535,8 +539,8 @@ pub fn check_fixtures(
     fn four() -> usize {
         4
     }
-    let fixtures: Vec<Fixture> = serde_json::from_str(&std::fs::read_to_string(path)?)
-        .context("invalid indentation fixtures")?;
+    let fixtures: Vec<Fixture> =
+        serde_json::from_str(source).context("invalid indentation fixtures")?;
     for fixture in &fixtures {
         anyhow::ensure!(
             registry.indentation_language(&fixture.language).is_some(),
@@ -593,12 +597,9 @@ mod tests {
 
     #[test]
     fn bundled_language_behavior_fixtures() {
-        let path = std::path::Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/indent/bundled.json"
-        ));
+        let source = include_str!("../tests/fixtures/indent/bundled.json");
         assert_eq!(
-            check_fixtures(path, Arc::new(LanguageRegistry::bundled())).unwrap(),
+            check_fixture_text(source, Arc::new(LanguageRegistry::bundled())).unwrap(),
             18
         );
     }

@@ -2646,7 +2646,13 @@ mod tests {
                 _ => unreachable!(),
             };
             if let Err(error) = link {
-                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+                use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+                assert!(
+                    error.kind() == io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD as i32),
+                    "{error}"
+                );
+                eprintln!("symlink fixture requires Windows symbolic link privilege: {error}");
                 return;
             }
             fs::write(

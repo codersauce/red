@@ -397,12 +397,13 @@ async fn latest_candidate(
     let bytes = download_bytes(client, source.api, MAX_METADATA_BYTES).await?;
     let release: LatestRelease =
         serde_json::from_slice(&bytes).context("latest Red release metadata was invalid")?;
-    select_candidate(&release, current)
+    select_candidate(&release, current, archive_name)
 }
 
 fn select_candidate(
     release: &LatestRelease,
     current: &Version,
+    archive_name: impl FnOnce() -> anyhow::Result<String>,
 ) -> anyhow::Result<Option<Candidate>> {
     anyhow::ensure!(
         !release.draft && !release.prerelease,
@@ -853,6 +854,14 @@ mod tests {
     #[cfg(unix)]
     use tokio::io::AsyncWriteExt as _;
 
+    const TEST_ARCHIVE: &str = "red-test.tar.gz";
+    fn select_fixture(
+        release: &LatestRelease,
+        current: &Version,
+    ) -> anyhow::Result<Option<Candidate>> {
+        select_candidate(release, current, || Ok(TEST_ARCHIVE.into()))
+    }
+
     fn release(version: &str) -> LatestRelease {
         LatestRelease {
             tag_name: format!("v{version}"),
@@ -860,7 +869,7 @@ mod tests {
             prerelease: false,
             assets: vec![
                 ReleaseAsset {
-                    name: archive_name().unwrap(),
+                    name: TEST_ARCHIVE.to_owned(),
                     size: 1024,
                 },
                 ReleaseAsset {
@@ -1065,11 +1074,11 @@ mod tests {
     #[test]
     fn latest_stable_release_must_be_strictly_newer() {
         let current = Version::parse("0.8.1").unwrap();
-        assert!(select_candidate(&release("0.8.1"), &current)
+        assert!(select_fixture(&release("0.8.1"), &current)
             .unwrap()
             .is_none());
         assert_eq!(
-            select_candidate(&release("1.0.0"), &current)
+            select_fixture(&release("1.0.0"), &current)
                 .unwrap()
                 .unwrap()
                 .version,
@@ -1078,7 +1087,7 @@ mod tests {
 
         let mut prerelease = release("0.9.0-beta.1");
         prerelease.prerelease = true;
-        assert!(select_candidate(&prerelease, &current).is_err());
+        assert!(select_fixture(&prerelease, &current).is_err());
     }
 
     #[test]
@@ -1086,11 +1095,11 @@ mod tests {
         let current = Version::parse("0.8.1").unwrap();
         let mut missing = release("0.8.2");
         missing.assets.pop();
-        assert!(select_candidate(&missing, &current).is_err());
+        assert!(select_fixture(&missing, &current).is_err());
 
         let mut duplicate = release("0.8.2");
         duplicate.assets.push(duplicate.assets[0].clone());
-        assert!(select_candidate(&duplicate, &current).is_err());
+        assert!(select_fixture(&duplicate, &current).is_err());
     }
 
     #[test]

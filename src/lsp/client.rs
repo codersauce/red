@@ -2046,8 +2046,8 @@ mod test {
 
     #[tokio::test]
     async fn test_parse_publish_diagnostics() {
-        let msg = std::fs::read_to_string("src/lsp/fixtures/publish-diagnostics.json").unwrap();
-        let msg: Value = serde_json::from_str(&msg).unwrap();
+        let msg: Value =
+            serde_json::from_str(include_str!("fixtures/publish-diagnostics.json")).unwrap();
         let params = &msg["params"];
         let msg: ParsedNotification = serde_json::from_value(params.clone()).unwrap();
 
@@ -2064,9 +2064,9 @@ mod test {
 
     #[tokio::test]
     async fn test_parse_publish_diagnostics_with_uri() {
-        let msg =
-            std::fs::read_to_string("src/lsp/fixtures/publish-diagnostics-with-uri.json").unwrap();
-        let msg: Value = serde_json::from_str(&msg).unwrap();
+        let msg: Value =
+            serde_json::from_str(include_str!("fixtures/publish-diagnostics-with-uri.json"))
+                .unwrap();
         let params = &msg["params"];
         let msg: ParsedNotification = serde_json::from_value(params.clone()).unwrap();
 
