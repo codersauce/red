@@ -1443,66 +1443,23 @@ impl TypeChecker {
     }
 
     fn process_item_import(&mut self, path: &[Ident], kind: &husk_ast::UseKind) {
-        match kind {
-            husk_ast::UseKind::Item => self.import_module_function(path),
-            husk_ast::UseKind::Variants(items) => {
-                let mut item_path = path.to_vec();
-                for item in items {
-                    item_path.push(item.clone());
-                    self.import_module_function(&item_path);
-                    item_path.pop();
-                }
+        for (prefix, alias) in kind.items(path) {
+            let path = prefix.iter().chain(std::iter::once(alias));
+            if let Some(function) = self.resolve_module_function(path).cloned() {
+                self.env.functions.insert(alias.name.clone(), function);
             }
-            husk_ast::UseKind::Glob => {}
         }
     }
 
-    fn import_module_function(&mut self, path: &[Ident]) {
-        let Some(alias) = path.last() else {
-            return;
-        };
-        if let Some(function) = self.resolve_module_function(path).cloned() {
-            self.env.functions.insert(alias.name.clone(), function);
-        }
-    }
-
-    fn normalized_module_path(&self, path: &[Ident]) -> Vec<String> {
-        let mut segments = path
-            .iter()
-            .map(|segment| segment.name.clone())
-            .collect::<Vec<_>>();
-        match segments.first().map(String::as_str) {
-            Some("crate") => {
-                segments.remove(0);
-            }
-            Some("self") => {
-                segments.remove(0);
-                let mut resolved = self.module_path.clone();
-                resolved.extend(segments);
-                segments = resolved;
-            }
-            Some("super") => {
-                let mut resolved = self.module_path.clone();
-                while segments.first().is_some_and(|segment| segment == "super") {
-                    segments.remove(0);
-                    resolved.pop();
-                }
-                resolved.extend(segments);
-                segments = resolved;
-            }
-            Some(root) if self.env.modules.contains_key(root) => {}
-            Some(_) if !self.module_path.is_empty() => {
-                let mut resolved = self.module_path.clone();
-                resolved.extend(segments);
-                segments = resolved;
-            }
-            _ => {}
-        }
-        segments
-    }
-
-    fn resolve_module_function(&self, path: &[Ident]) -> Option<&FnDef> {
-        let segments = self.normalized_module_path(path);
+    fn resolve_module_function<'a>(
+        &self,
+        path: impl IntoIterator<Item = &'a Ident>,
+    ) -> Option<&FnDef> {
+        let segments = husk_ast::resolve_module_path(
+            path.into_iter().map(|id| id.name.as_str()),
+            &self.module_path,
+            |name| !self.env.modules.contains_key(name),
+        );
         let module = segments.first()?;
         let function = segments.last()?;
         if module == function {

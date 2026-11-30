@@ -174,6 +174,7 @@ struct Compiler<'a> {
     name: String,
     options: &'a CompileOptions,
     declarations: Cow<'a, [File]>,
+    registered_roots: HashSet<String>,
     source_modules: Vec<ModuleDescriptor>,
     sources: Vec<SourceFile>,
     diagnostics: Vec<Diagnostic>,
@@ -197,6 +198,11 @@ impl<'a> Compiler<'a> {
             name,
             options,
             source_modules,
+            registered_roots: declarations
+                .iter()
+                .flat_map(extern_roots)
+                .map(str::to_owned)
+                .collect(),
             declarations,
             sources: Vec::new(),
             diagnostics: Vec::new(),
@@ -222,7 +228,7 @@ impl<'a> Compiler<'a> {
         }
         let scope = Arc::new(ModuleScope {
             path: path.to_vec(),
-            imports: collect_function_imports(&file, path),
+            imports: collect_function_imports(&file, path, &self.registered_roots),
         });
         let empty = SemanticResult::default();
         insert_file_functions(
@@ -361,8 +367,13 @@ impl ModuleScope {
 
     pub(super) fn resolve(&self, spelling: &str) -> String {
         self.imports.get(spelling).cloned().unwrap_or_else(|| {
-            let segments = spelling.split("::").map(str::to_owned).collect::<Vec<_>>();
-            normalize_source_path(&segments, &self.path).unwrap_or_else(|| spelling.to_owned())
+            let segments =
+                husk_ast::resolve_module_path(spelling.split("::"), &self.path, |_| false);
+            if segments.is_empty() {
+                spelling.to_owned()
+            } else {
+                segments.join("::")
+            }
         })
     }
 
@@ -537,70 +548,58 @@ fn runtime_type_name(ty: &TypeExpr) -> anyhow::Result<String> {
     }
 }
 
-fn collect_function_imports(file: &File, module_path: &[String]) -> HashMap<String, String> {
-    let mut imports = HashMap::new();
+fn extern_roots(file: &File) -> impl Iterator<Item = &str> {
+    file.items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::ExternBlock { items, .. } => Some(items),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|item| match &item.kind {
+            husk_ast::ExternItemKind::Mod { binding, .. } => Some(binding.name.as_str()),
+            _ => None,
+        })
+}
 
+fn collect_function_imports(
+    file: &File,
+    module_path: &[String],
+    registered: &HashSet<String>,
+) -> HashMap<String, String> {
+    // Preserve unanchored host imports in unchecked scripts. Only qualify
+    // declared local children when no registered root owns the spelling.
+    let mut children = file
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ItemKind::Mod { name } if !registered.contains(&name.name) => Some(name.name.as_str()),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    for name in extern_roots(file) {
+        children.remove(name);
+    }
+    let mut imports = HashMap::new();
     for item in &file.items {
         let ItemKind::Use { path, kind } = &item.kind else {
             continue;
         };
-
-        let mut segments = path
-            .iter()
-            .map(|segment| segment.name.clone())
-            .collect::<Vec<_>>();
-
-        match kind {
-            husk_ast::UseKind::Item => {
-                if let (Some(alias), Some(path)) =
-                    (path.last(), normalize_source_path(&segments, module_path))
-                {
-                    imports.insert(alias.name.clone(), path);
-                }
+        for (prefix, alias) in kind.items(path) {
+            let path = husk_ast::resolve_module_path(
+                prefix
+                    .iter()
+                    .chain(std::iter::once(alias))
+                    .map(|i| i.name.as_str()),
+                module_path,
+                |name| children.contains(name),
+            );
+            if !path.is_empty() {
+                imports.insert(alias.name.clone(), path.join("::"));
             }
-            husk_ast::UseKind::Variants(items) => {
-                for item in items {
-                    segments.push(item.name.clone());
-                    if let Some(path) = normalize_source_path(&segments, module_path) {
-                        imports.insert(item.name.clone(), path);
-                    }
-                    segments.pop();
-                }
-            }
-            husk_ast::UseKind::Glob => {}
         }
     }
-
     imports
-}
-
-fn normalize_source_path(segments: &[String], module_path: &[String]) -> Option<String> {
-    if segments.is_empty() {
-        return None;
-    }
-    let mut segments = segments.to_vec();
-    match segments.first().map(String::as_str) {
-        Some("crate") => {
-            segments.remove(0);
-        }
-        Some("self") => {
-            segments.remove(0);
-            let mut resolved = module_path.to_vec();
-            resolved.extend(segments);
-            segments = resolved;
-        }
-        Some("super") => {
-            let mut resolved = module_path.to_vec();
-            while segments.first().is_some_and(|segment| segment == "super") {
-                segments.remove(0);
-                resolved.pop();
-            }
-            resolved.extend(segments);
-            segments = resolved;
-        }
-        _ => {}
-    }
-    (!segments.is_empty()).then(|| segments.join("::"))
 }
 
 fn stable_callable_id(namespace: &str, name: &str) -> u64 {

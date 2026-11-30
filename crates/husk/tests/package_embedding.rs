@@ -33,6 +33,39 @@ fn resolve(directory: &Path) -> ResolvedPackage {
 }
 
 #[test]
+fn unanchored_imports_prefer_registered_roots_and_anchors_select_children() {
+    let directory = write_package(
+        "mod util; mod shared;",
+        &[
+            ("shared.hk", "pub fn value() -> i32 { 10 }"),
+            (
+                "util.hk",
+                r#"
+                mod shared;
+                mod nested;
+                use shared::value;
+                use self::shared::child;
+                use nested::offset;
+                pub fn total() -> i32 { value() + child() + offset() }
+            "#,
+            ),
+            (
+                "util/shared.hk",
+                "pub fn value() -> i32 { 90 } pub fn child() -> i32 { 20 }",
+            ),
+            ("util/nested.hk", "pub fn offset() -> i32 { 3 }"),
+        ],
+    );
+    let package = resolve(directory.path());
+    for checked in [true, false] {
+        let engine = Engine::<()>::builder().typecheck(checked).build().unwrap();
+        let compiled = engine.compile_package(&package).unwrap();
+        let mut vm = engine.instantiate(compiled, ()).unwrap();
+        assert_eq!(vm.call("util::total", &[]).unwrap(), OwnedValue::I64(33));
+    }
+}
+
+#[test]
 fn package_compiles_once_and_dispatches_across_relative_and_absolute_modules() {
     let directory = write_package(
         r#"
@@ -48,13 +81,18 @@ fn package_compiles_once_and_dispatches_across_relative_and_absolute_modules() {
                 "util.hk",
                 r#"
                     mod nested;
+                    use nested::{value, offset};
 
+                    pub fn imported() -> i32 { value() + offset() }
                     fn private_helper() -> i32 { 40 }
                     pub fn answer() -> i32 { private_helper() + 2 }
                     pub fn relative() -> i32 { nested::value() }
                 "#,
             ),
-            ("util/nested.hk", "pub fn value() -> i32 { 7 }"),
+            (
+                "util/nested.hk",
+                "pub fn value() -> i32 { 7 } pub fn offset() -> i32 { 8 }",
+            ),
         ],
     );
     let package = resolve(directory.path());
@@ -68,6 +106,10 @@ fn package_compiles_once_and_dispatches_across_relative_and_absolute_modules() {
     let mut instance = engine.instantiate(compiled, ()).unwrap();
     assert_eq!(instance.call("main", &[]).unwrap(), OwnedValue::I64(42));
     assert_eq!(instance.call("direct", &[]).unwrap(), OwnedValue::I64(42));
+    assert_eq!(
+        instance.call("util::imported", &[]).unwrap(),
+        OwnedValue::I64(15)
+    );
     assert_eq!(instance.call("deep", &[]).unwrap(), OwnedValue::I64(7));
     assert_eq!(
         instance.call("util::relative", &[]).unwrap(),

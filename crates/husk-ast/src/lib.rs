@@ -609,6 +609,53 @@ pub enum UseKind {
     Variants(Vec<Ident>),
 }
 
+impl UseKind {
+    /// Explicit import leaves paired with their shared prefix. A glob has no named leaves.
+    pub fn items<'a>(
+        &'a self,
+        path: &'a [Ident],
+    ) -> impl Iterator<Item = (&'a [Ident], &'a Ident)> {
+        let (prefix, leaves) = match self {
+            Self::Item => path.split_at(path.len().saturating_sub(1)),
+            Self::Variants(leaves) => (path, leaves.as_slice()),
+            Self::Glob => (path, &[][..]),
+        };
+        leaves.iter().map(move |leaf| (prefix, leaf))
+    }
+}
+
+/// Resolve explicit crate, self and super anchors. The caller's symbol
+/// environment determines whether an unanchored head is a local module.
+pub fn resolve_module_path<'a>(
+    segments: impl IntoIterator<Item = &'a str>,
+    current: &[String],
+    is_local: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut parts = segments.into_iter().peekable();
+    let prefix = match parts.peek().copied() {
+        Some("crate") => {
+            parts.next();
+            &[][..]
+        }
+        Some("self") => {
+            parts.next();
+            current
+        }
+        Some("super") => {
+            let mut depth = current.len();
+            while parts.next_if_eq(&"super").is_some() {
+                depth = depth.saturating_sub(1);
+            }
+            &current[..depth]
+        }
+        Some(head) if is_local(head) => current,
+        _ => &[],
+    };
+    let mut path = prefix.to_vec();
+    path.extend(parts.map(str::to_owned));
+    path
+}
+
 /// Item-level definitions.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ItemKind {
