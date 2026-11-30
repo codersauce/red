@@ -26417,7 +26417,7 @@ impl Editor {
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
             kind,
-            kind_name: symbol_kind_name(kind).to_string(),
+            kind_name: crate::lsp::types::SymbolKind::label(kind).to_string(),
             file: self.uri_to_file(uri),
             range: range.clone(),
             selection_range: range,
@@ -31247,7 +31247,7 @@ fn normalized_document_symbol(
             .and_then(Value::as_str)
             .map(ToString::to_string),
         kind,
-        kind_name: symbol_kind_name(kind).to_string(),
+        kind_name: crate::lsp::types::SymbolKind::label(kind).to_string(),
         file: file.to_string(),
         range,
         selection_range,
@@ -31284,38 +31284,6 @@ fn required_kind(value: &Value) -> anyhow::Result<i32> {
 fn required_range(value: Option<&Value>, label: &str) -> anyhow::Result<Range> {
     let value = value.ok_or_else(|| anyhow::anyhow!("missing range field `{label}`"))?;
     Ok(serde_json::from_value(value.clone())?)
-}
-
-fn symbol_kind_name(kind: i32) -> &'static str {
-    match kind {
-        1 => "File",
-        2 => "Module",
-        3 => "Namespace",
-        4 => "Package",
-        5 => "Class",
-        6 => "Method",
-        7 => "Property",
-        8 => "Field",
-        9 => "Constructor",
-        10 => "Enum",
-        11 => "Interface",
-        12 => "Function",
-        13 => "Variable",
-        14 => "Constant",
-        15 => "String",
-        16 => "Number",
-        17 => "Boolean",
-        18 => "Array",
-        19 => "Object",
-        20 => "Key",
-        21 => "Null",
-        22 => "EnumMember",
-        23 => "Struct",
-        24 => "Event",
-        25 => "Operator",
-        26 => "TypeParameter",
-        _ => "Unknown",
-    }
 }
 
 fn compare_text_positions_desc(a: TextPosition, b: TextPosition) -> Ordering {
