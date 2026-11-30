@@ -62,3 +62,7 @@ Common constructors consume a surface or picker view. Editor supplies these borr
 ### Grammar loading and package inventory
 
 Each configuration pass now loads one sorted inventory of validated active manifests for languages, keymaps and plugin entries. By-ID trust and companion operations consume the manifest from the same record validation. An explicit reload reads a fresh inventory. Grammar trust and target selection are independent of installation and UI. The highlighter owns query validation and incremental tree edits shared with indentation. Review checked 253 trust lines and 74 query lines against their original implementations, then identified four by-ID rereads. The real-source highlight fixture now anchors on its target import. The combined UI and language run passed 854 tests with two ignored. The source graph has one remaining cycle group of three modules.
+
+### Detach protocol and startup
+
+Session IPC owns the wire vocabulary, framing, bounds, endpoint and liveness checks. The updater checks for live owners without linking to editor startup. The headless server and client use that contract, and native and detached editors share runtime construction and ordered plugin initialization. Independent review compared definitions, codec and endpoint logic and verified the public imports. Documentation now describes IPC version 5. The focused run passed 123 tests and 40 more through detach, mouse, self-check and agent integration targets. The explicit library path scan reached zero cyclic groups.

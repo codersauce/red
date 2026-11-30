@@ -667,7 +667,7 @@ mod tests {
 
     #[tokio::test]
     async fn detached_theme_browser_forgets_appearance_when_the_attachment_ends() {
-        use crate::headless::InputEvent;
+        use crate::session_ipc::InputEvent;
         let mut test = ThemeTest::new("red.json");
         test.editor.toggle_theme_switching().unwrap();
         let mut core = super::super::DetachedEditorCore::new(test.editor)

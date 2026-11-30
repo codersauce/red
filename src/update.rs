@@ -839,7 +839,7 @@ fn replace_binary(installed: &Path, staged: &Path) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 fn ensure_no_detached_owner(directory: &Path) -> anyhow::Result<()> {
-    if crate::headless::any_session_active(directory)? {
+    if crate::session_ipc::any_session_active(directory)? {
         return Err(
             Deferred("a detached Red session is active; save and stop it before updating").into(),
         );

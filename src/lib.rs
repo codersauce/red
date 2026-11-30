@@ -57,6 +57,7 @@ pub mod preferences;
 mod private_storage;
 mod self_check;
 pub mod session;
+mod session_ipc;
 pub mod splash;
 pub mod sync;
 pub mod syntax_indent;

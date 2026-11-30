@@ -2295,7 +2295,7 @@ pub struct DetachedEditorCore {
     render_buffer: RenderBuffer,
     revision: u64,
     rows: Vec<String>,
-    row_spans: Vec<Vec<crate::headless::StyledSpan>>,
+    row_spans: Vec<Vec<crate::session_ipc::StyledSpan>>,
     serialized_render_generation: u64,
     serialized_width: usize,
     cursor: (usize, usize),
@@ -2314,25 +2314,8 @@ impl DetachedEditorCore {
         let client_clipboard = crate::clipboard::ClientClipboard::default();
         editor.clipboard = Box::new(client_clipboard.clone());
         editor.notification_exposure = None;
-        let mut runtime =
-            Runtime::try_new_with_permissions(editor.config.plugin_permissions.clone())?;
-        runtime.set_typecheck_enabled(!editor.config.disable_plugin_typecheck);
-        editor.refresh_plugin_snapshots(&mut runtime, true, true, true)?;
-        for (name, path) in &editor.config.plugins {
-            let path = Config::resolve_plugin_path(path);
-            editor.plugin_registry.add(name, path.as_str());
-        }
-        for (name, path) in &editor.config.disabled_plugin_paths {
-            let path = Config::resolve_plugin_path(path);
-            editor.plugin_registry.add_disabled(name, path.as_str());
-        }
-        editor.plugin_registry.initialize(&mut runtime).await?;
-        editor
-            .plugin_registry
-            .notify(&mut runtime, "editor:ready", json!({}))
-            .await?;
-        editor.restore_agent_plugin_state(&mut runtime).await?;
-        editor.notify_pane_restore_intents(&mut runtime).await?;
+        let mut runtime = editor.create_plugin_runtime()?;
+        editor.initialize_plugins(&mut runtime).await?;
         editor.ensure_current_buffer_lsp_opened().await?;
         let mut render_buffer = RenderBuffer::new(
             editor.size.0 as usize,
@@ -2374,8 +2357,8 @@ impl DetachedEditorCore {
     }
 
     #[must_use]
-    pub fn snapshot(&self, last_revision: Option<u64>) -> crate::headless::RenderDelta {
-        crate::headless::RenderDelta {
+    pub fn snapshot(&self, last_revision: Option<u64>) -> crate::session_ipc::RenderDelta {
+        crate::session_ipc::RenderDelta {
             revision: self.revision,
             lines: if last_revision == Some(self.revision) {
                 Vec::new()
@@ -2383,7 +2366,7 @@ impl DetachedEditorCore {
                 self.rows
                     .iter()
                     .enumerate()
-                    .map(|(row, text)| crate::headless::LinePatch {
+                    .map(|(row, text)| crate::session_ipc::LinePatch {
                         row,
                         text: text.clone(),
                         spans: self.row_spans.get(row).cloned().unwrap_or_default(),
@@ -2397,17 +2380,17 @@ impl DetachedEditorCore {
 
     pub async fn input(
         &mut self,
-        event: crate::headless::InputEvent,
-    ) -> anyhow::Result<crate::headless::RenderDelta> {
+        event: crate::session_ipc::InputEvent,
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         self.input_with_clipboard(event, None).await
     }
 
     /// Scope client clipboard reads to this input; writes remain transient attachment effects.
     pub async fn input_with_clipboard(
         &mut self,
-        event: crate::headless::InputEvent,
+        event: crate::session_ipc::InputEvent,
         clipboard: Option<String>,
-    ) -> anyhow::Result<crate::headless::RenderDelta> {
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         self.client_clipboard.begin_input(clipboard);
         let result = self.process_input(event).await;
         self.client_clipboard.finish_input();
@@ -2424,9 +2407,9 @@ impl DetachedEditorCore {
     #[cfg(unix)]
     pub(crate) async fn input_with_clipboard_reader(
         &mut self,
-        event: crate::headless::InputEvent,
+        event: crate::session_ipc::InputEvent,
         reader: tokio::sync::mpsc::UnboundedSender<crate::clipboard::ClipboardReadRequest>,
-    ) -> anyhow::Result<crate::headless::RenderDelta> {
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         self.client_clipboard.set_reader(reader);
         self.input_with_clipboard(event, None).await
     }
@@ -2438,7 +2421,7 @@ impl DetachedEditorCore {
     pub fn clipboard_result(
         &mut self,
         message: String,
-    ) -> anyhow::Result<crate::headless::RenderDelta> {
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         self.editor.set_quiet_message(Some(message));
         self.editor.render(&mut self.render_buffer)?;
         self.finish_render()
@@ -2448,17 +2431,17 @@ impl DetachedEditorCore {
     #[inline(never)]
     fn process_input(
         &mut self,
-        event: crate::headless::InputEvent,
-    ) -> futures::future::LocalBoxFuture<'_, anyhow::Result<crate::headless::RenderDelta>> {
+        event: crate::session_ipc::InputEvent,
+    ) -> futures::future::LocalBoxFuture<'_, anyhow::Result<crate::session_ipc::RenderDelta>> {
         Box::pin(async move {
             let event = match event {
-                crate::headless::InputEvent::PasteChunk { text, final_chunk } => {
+                crate::session_ipc::InputEvent::PasteChunk { text, final_chunk } => {
                     let next_size = self.pending_paste.len().saturating_add(text.len());
-                    if next_size > crate::headless::MAX_PENDING_PASTE_BYTES {
+                    if next_size > crate::session_ipc::MAX_PENDING_PASTE_BYTES {
                         self.pending_paste.clear();
                         anyhow::bail!(
                             "detach paste exceeds {} bytes before completion",
-                            crate::headless::MAX_PENDING_PASTE_BYTES
+                            crate::session_ipc::MAX_PENDING_PASTE_BYTES
                         );
                     }
                     self.pending_paste.push_str(&text);
@@ -2470,7 +2453,7 @@ impl DetachedEditorCore {
                 event => {
                     if !matches!(
                         event,
-                        crate::headless::InputEvent::TerminalAppearance { .. }
+                        crate::session_ipc::InputEvent::TerminalAppearance { .. }
                     ) {
                         self.pending_paste.clear();
                     }
@@ -2506,7 +2489,7 @@ impl DetachedEditorCore {
         &mut self,
         columns: u16,
         rows: u16,
-    ) -> anyhow::Result<crate::headless::RenderDelta> {
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         self.editor
             .process_editor_event(
                 Event::Resize(columns, rows),
@@ -2519,7 +2502,10 @@ impl DetachedEditorCore {
         self.finish_render()
     }
 
-    pub async fn focus(&mut self, focused: bool) -> anyhow::Result<crate::headless::RenderDelta> {
+    pub async fn focus(
+        &mut self,
+        focused: bool,
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         let event = if focused {
             Event::FocusGained
         } else {
@@ -2541,7 +2527,7 @@ impl DetachedEditorCore {
     ///
     /// This is the ownership guarantee behind detach: plugin processes, LSP messages,
     /// timers, directory watches, and agent events keep flowing in the core process.
-    pub async fn tick(&mut self) -> anyhow::Result<Option<crate::headless::RenderDelta>> {
+    pub async fn tick(&mut self) -> anyhow::Result<Option<crate::session_ipc::RenderDelta>> {
         let render_generation = self.editor.render_generation;
         self.service_background().await?;
         if self.editor.persist_session_snapshot(/*force*/ false) {
@@ -2582,7 +2568,7 @@ impl DetachedEditorCore {
     pub fn benchmark_incremental_frame(
         &mut self,
         iteration: usize,
-    ) -> anyhow::Result<crate::headless::RenderDelta> {
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         let row = self.render_buffer.height / 2;
         let text = if iteration.is_multiple_of(2) {
             "a"
@@ -2656,7 +2642,7 @@ impl DetachedEditorCore {
         self.editor.shutdown_services(&mut self.runtime).await;
     }
 
-    fn finish_render(&mut self) -> anyhow::Result<crate::headless::RenderDelta> {
+    fn finish_render(&mut self) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         let _span = perf::PerfSpan::start("detach:serialize_frame");
         let next_cursor = self
             .editor
@@ -2688,7 +2674,7 @@ impl DetachedEditorCore {
         self.serialized_width = self.render_buffer.width;
         self.cursor = next_cursor;
         self.cursor_state = next_cursor_state;
-        Ok(crate::headless::RenderDelta {
+        Ok(crate::session_ipc::RenderDelta {
             revision: self.revision,
             lines,
             cursor: self.cursor,
@@ -2696,7 +2682,7 @@ impl DetachedEditorCore {
         })
     }
 
-    fn serialize_changed_rows(&mut self) -> Vec<crate::headless::LinePatch> {
+    fn serialize_changed_rows(&mut self) -> Vec<crate::session_ipc::LinePatch> {
         let mut lines = Vec::with_capacity(self.editor.last_detached_changed_rows.len());
         for &row in &self.editor.last_detached_changed_rows {
             let start = row.saturating_mul(self.render_buffer.width);
@@ -2711,12 +2697,12 @@ impl DetachedEditorCore {
             }
             self.rows[row].clone_from(&text);
             self.row_spans[row].clone_from(&spans);
-            lines.push(crate::headless::LinePatch { row, text, spans });
+            lines.push(crate::session_ipc::LinePatch { row, text, spans });
         }
         lines
     }
 
-    fn serialize_full_frame(&mut self) -> Vec<crate::headless::LinePatch> {
+    fn serialize_full_frame(&mut self) -> Vec<crate::session_ipc::LinePatch> {
         let next_rows = render_text_rows(&self.render_buffer);
         let next_row_spans = render_styled_rows(&self.render_buffer, &self.editor.theme.style);
         let lines = next_rows
@@ -2726,7 +2712,7 @@ impl DetachedEditorCore {
                 self.rows.get(*row) != Some(*text)
                     || self.row_spans.get(*row) != next_row_spans.get(*row)
             })
-            .map(|(row, text)| crate::headless::LinePatch {
+            .map(|(row, text)| crate::session_ipc::LinePatch {
                 row,
                 text: text.clone(),
                 spans: next_row_spans.get(row).cloned().unwrap_or_default(),
@@ -2759,7 +2745,7 @@ fn render_text_row(row: &[render_buffer::Cell]) -> String {
 fn render_styled_rows(
     buffer: &RenderBuffer,
     theme_style: &Style,
-) -> Vec<Vec<crate::headless::StyledSpan>> {
+) -> Vec<Vec<crate::session_ipc::StyledSpan>> {
     buffer
         .cells
         .chunks(buffer.width.max(1))
@@ -2770,8 +2756,8 @@ fn render_styled_rows(
 fn render_styled_row(
     row: &[render_buffer::Cell],
     theme_style: &Style,
-) -> Vec<crate::headless::StyledSpan> {
-    let mut spans: Vec<crate::headless::StyledSpan> = Vec::new();
+) -> Vec<crate::session_ipc::StyledSpan> {
+    let mut spans: Vec<crate::session_ipc::StyledSpan> = Vec::new();
     let mut column = 0;
     while let Some(cell) = row.get(column) {
         let (fg, bg) = rendering::resolve_cell_colors(&cell.style, theme_style);
@@ -2785,7 +2771,7 @@ fn render_styled_row(
         if let Some(span) = spans.last_mut().filter(|span| span.style == style) {
             span.text.push_str(&cell.text);
         } else {
-            spans.push(crate::headless::StyledSpan {
+            spans.push(crate::session_ipc::StyledSpan {
                 text: cell.text.clone(),
                 style,
             });
@@ -2795,48 +2781,48 @@ fn render_styled_row(
     spans
 }
 
-fn detached_input_to_crossterm(event: crate::headless::InputEvent) -> Event {
+fn detached_input_to_crossterm(event: crate::session_ipc::InputEvent) -> Event {
     match event {
-        crate::headless::InputEvent::Paste { text }
-        | crate::headless::InputEvent::PasteChunk { text, .. } => Event::Paste(text),
-        crate::headless::InputEvent::Mouse { event } => Event::Mouse(event),
-        crate::headless::InputEvent::TerminalAppearance { appearance } => {
+        crate::session_ipc::InputEvent::Paste { text }
+        | crate::session_ipc::InputEvent::PasteChunk { text, .. } => Event::Paste(text),
+        crate::session_ipc::InputEvent::Mouse { event } => Event::Mouse(event),
+        crate::session_ipc::InputEvent::TerminalAppearance { appearance } => {
             Event::TerminalAppearance(appearance)
         }
-        crate::headless::InputEvent::Key {
+        crate::session_ipc::InputEvent::Key {
             code,
             modifiers,
             key_kind,
         } => {
             let code = match code {
-                crate::headless::KeyCode::Character(character) => KeyCode::Char(character),
-                crate::headless::KeyCode::Enter => KeyCode::Enter,
-                crate::headless::KeyCode::Backspace => KeyCode::Backspace,
-                crate::headless::KeyCode::Escape => KeyCode::Esc,
-                crate::headless::KeyCode::Tab => KeyCode::Tab,
-                crate::headless::KeyCode::BackTab => KeyCode::BackTab,
-                crate::headless::KeyCode::Function(number) => KeyCode::F(number),
-                crate::headless::KeyCode::Delete => KeyCode::Delete,
-                crate::headless::KeyCode::Left => KeyCode::Left,
-                crate::headless::KeyCode::Right => KeyCode::Right,
-                crate::headless::KeyCode::Up => KeyCode::Up,
-                crate::headless::KeyCode::Down => KeyCode::Down,
-                crate::headless::KeyCode::Home => KeyCode::Home,
-                crate::headless::KeyCode::End => KeyCode::End,
-                crate::headless::KeyCode::PageUp => KeyCode::PageUp,
-                crate::headless::KeyCode::PageDown => KeyCode::PageDown,
+                crate::session_ipc::KeyCode::Character(character) => KeyCode::Char(character),
+                crate::session_ipc::KeyCode::Enter => KeyCode::Enter,
+                crate::session_ipc::KeyCode::Backspace => KeyCode::Backspace,
+                crate::session_ipc::KeyCode::Escape => KeyCode::Esc,
+                crate::session_ipc::KeyCode::Tab => KeyCode::Tab,
+                crate::session_ipc::KeyCode::BackTab => KeyCode::BackTab,
+                crate::session_ipc::KeyCode::Function(number) => KeyCode::F(number),
+                crate::session_ipc::KeyCode::Delete => KeyCode::Delete,
+                crate::session_ipc::KeyCode::Left => KeyCode::Left,
+                crate::session_ipc::KeyCode::Right => KeyCode::Right,
+                crate::session_ipc::KeyCode::Up => KeyCode::Up,
+                crate::session_ipc::KeyCode::Down => KeyCode::Down,
+                crate::session_ipc::KeyCode::Home => KeyCode::Home,
+                crate::session_ipc::KeyCode::End => KeyCode::End,
+                crate::session_ipc::KeyCode::PageUp => KeyCode::PageUp,
+                crate::session_ipc::KeyCode::PageDown => KeyCode::PageDown,
             };
             let mut key_modifiers = KeyModifiers::NONE;
             for modifier in modifiers {
                 key_modifiers |= match modifier {
-                    crate::headless::KeyModifier::Control => KeyModifiers::CONTROL,
-                    crate::headless::KeyModifier::Alt => KeyModifiers::ALT,
-                    crate::headless::KeyModifier::Shift => KeyModifiers::SHIFT,
+                    crate::session_ipc::KeyModifier::Control => KeyModifiers::CONTROL,
+                    crate::session_ipc::KeyModifier::Alt => KeyModifiers::ALT,
+                    crate::session_ipc::KeyModifier::Shift => KeyModifiers::SHIFT,
                 };
             }
             let kind = match key_kind {
-                crate::headless::KeyKind::Press => KeyEventKind::Press,
-                crate::headless::KeyKind::Repeat => KeyEventKind::Repeat,
+                crate::session_ipc::KeyKind::Press => KeyEventKind::Press,
+                crate::session_ipc::KeyKind::Repeat => KeyEventKind::Repeat,
             };
             Event::Key(KeyEvent::new_with_kind(code, key_modifiers, kind))
         }
@@ -9445,12 +9431,36 @@ impl Editor {
     /// A Result indicating success or failure of the editor session
     pub async fn run(&mut self) -> anyhow::Result<()> {
         let _perf_session = perf::PerfSession::start();
-        let mut runtime =
-            Runtime::try_new_with_permissions(self.config.plugin_permissions.clone())?;
-        runtime.set_typecheck_enabled(!self.config.disable_plugin_typecheck);
+        let mut runtime = self.create_plugin_runtime()?;
         let result = self.run_interactive(&mut runtime).await;
         self.finish_interactive(&mut runtime).await?;
         result
+    }
+
+    fn create_plugin_runtime(&self) -> anyhow::Result<Runtime> {
+        let mut runtime =
+            Runtime::try_new_with_permissions(self.config.plugin_permissions.clone())?;
+        runtime.set_typecheck_enabled(!self.config.disable_plugin_typecheck);
+        Ok(runtime)
+    }
+
+    async fn initialize_plugins(&mut self, runtime: &mut Runtime) -> anyhow::Result<()> {
+        self.refresh_plugin_snapshots(runtime, true, true, true)?;
+        for (name, path) in &self.config.plugins {
+            let path = Config::resolve_plugin_path(path);
+            self.plugin_registry.add(name, path.as_str());
+        }
+        for (name, path) in &self.config.disabled_plugin_paths {
+            let path = Config::resolve_plugin_path(path);
+            self.plugin_registry.add_disabled(name, path.as_str());
+        }
+        self.plugin_registry.initialize(runtime).await?;
+        self.plugin_registry
+            .notify(runtime, "editor:ready", json!({}))
+            .await?;
+        self.restore_agent_plugin_state(runtime).await?;
+        self.notify_pane_restore_intents(runtime).await?;
+        Ok(())
     }
 
     async fn run_interactive(&mut self, runtime: &mut Runtime) -> anyhow::Result<()> {
@@ -9505,21 +9515,7 @@ impl Editor {
 
         {
             let plugin_startup = perf::PerfSpan::start("startup:plugins");
-            self.refresh_plugin_snapshots(runtime, true, true, true)?;
-            for (name, path) in &self.config.plugins {
-                let path = Config::resolve_plugin_path(path);
-                self.plugin_registry.add(name, path.as_str());
-            }
-            for (name, path) in &self.config.disabled_plugin_paths {
-                let path = Config::resolve_plugin_path(path);
-                self.plugin_registry.add_disabled(name, path.as_str());
-            }
-            self.plugin_registry.initialize(runtime).await?;
-            self.plugin_registry
-                .notify(runtime, "editor:ready", json!({}))
-                .await?;
-            self.restore_agent_plugin_state(runtime).await?;
-            self.notify_pane_restore_intents(runtime).await?;
+            self.initialize_plugins(runtime).await?;
             drop(plugin_startup);
         }
 
@@ -36980,7 +36976,7 @@ builtin = "rust"
         };
 
         assert_eq!(
-            detached_input_to_crossterm(crate::headless::InputEvent::Mouse { event: mouse }),
+            detached_input_to_crossterm(crate::session_ipc::InputEvent::Mouse { event: mouse }),
             Event::Mouse(mouse)
         );
     }
@@ -37111,7 +37107,7 @@ builtin = "rust"
             assert_eq!(inactive.c, ' ');
 
             let pressed = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Down(MouseButton::Left),
                         column: start.0,
@@ -37140,7 +37136,7 @@ builtin = "rust"
             }));
 
             let dragged = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Drag(MouseButton::Left),
                         column: end.0,
@@ -37157,7 +37153,7 @@ builtin = "rust"
             assert!(dragged.revision > pressed.revision);
 
             let released = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Up(MouseButton::Left),
                         column: end.0,
@@ -37222,7 +37218,7 @@ builtin = "rust"
             assert_eq!(inactive.c, expected_glyph);
 
             let pressed = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Down(MouseButton::Left),
                         column: start.0,
@@ -37244,7 +37240,7 @@ builtin = "rust"
             }));
 
             let dragged = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Drag(MouseButton::Left),
                         column: end.0,
@@ -37260,7 +37256,7 @@ builtin = "rust"
             assert_eq!(moved.style.fg, Some(accent));
 
             let released = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Up(MouseButton::Left),
                         column: end.0,
@@ -37310,7 +37306,7 @@ builtin = "rust"
             let mut core = DetachedEditorCore::new(editor).await.unwrap();
 
             let pressed = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Down(MouseButton::Left),
                         column: 20,
@@ -37365,7 +37361,7 @@ builtin = "rust"
         assert!(resized.cursor.1 < 14);
 
         let pasted = core
-            .input(crate::headless::InputEvent::Paste {
+            .input(crate::session_ipc::InputEvent::Paste {
                 text: "\r\ninclude 漢字 and 👨‍👩‍👧\r\nTAIL".to_string(),
             })
             .await
@@ -37378,7 +37374,7 @@ builtin = "rust"
 
     #[tokio::test]
     async fn detached_composer_preserves_newline_modifiers_and_does_not_resubmit_repeats() {
-        use crate::headless::{InputEvent, KeyCode as DetachedKey, KeyKind, KeyModifier};
+        use crate::session_ipc::{InputEvent, KeyCode as DetachedKey, KeyKind, KeyModifier};
 
         drain_plugin_requests();
         let mut core = DetachedEditorCore::new(test_editor(/*width*/ 80, /*height*/ 24))
@@ -37802,10 +37798,10 @@ builtin = "rust"
         }
         core.editor.agent_manager.set_bridge(bridge);
 
-        core.input(crate::headless::InputEvent::Key {
-            code: crate::headless::KeyCode::Character('l'),
+        core.input(crate::session_ipc::InputEvent::Key {
+            code: crate::session_ipc::KeyCode::Character('l'),
             modifiers: Vec::new(),
-            key_kind: crate::headless::KeyKind::Press,
+            key_kind: crate::session_ipc::KeyKind::Press,
         })
         .await
         .unwrap();
@@ -38094,10 +38090,10 @@ builtin = "rust"
 
         tokio::time::timeout(
             Duration::from_secs(1),
-            core.input(crate::headless::InputEvent::Key {
-                code: crate::headless::KeyCode::Character('h'),
+            core.input(crate::session_ipc::InputEvent::Key {
+                code: crate::session_ipc::KeyCode::Character('h'),
                 modifiers: Vec::new(),
-                key_kind: crate::headless::KeyKind::Press,
+                key_kind: crate::session_ipc::KeyKind::Press,
             }),
         )
         .await
@@ -38128,7 +38124,7 @@ builtin = "rust"
         let revision = core.revision;
 
         let first = core
-            .input(crate::headless::InputEvent::PasteChunk {
+            .input(crate::session_ipc::InputEvent::PasteChunk {
                 text: "large ".to_string(),
                 final_chunk: false,
             })
@@ -38138,7 +38134,7 @@ builtin = "rust"
         assert!(first.lines.is_empty());
 
         let completed = core
-            .input(crate::headless::InputEvent::PasteChunk {
+            .input(crate::session_ipc::InputEvent::PasteChunk {
                 text: "paste".to_string(),
                 final_chunk: true,
             })
