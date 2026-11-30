@@ -184,7 +184,7 @@
     "file:reloaded": {},
     "file:saved": {"document_id": "integer"},
     "filesystem:changed:<id>": {},
-    "lsp:progress": {"kind": "string?", "lsp_client": "table?", "message": "string?", "percentage": "table?", "title": "string?", "token": "any", "value": "table"},
+    "lsp:progress": {"kind": "string?", "lsp_client": "table?", "message": "string?", "percentage": "table?", "title": "string?", "token": "any", "value": "any"},
     "mode:changed": {"to": "string"},
     "panel:event:<id>": {"action": "string", "row": "table?", "text": "string?"},
     "process:<id>": {"code": "integer?", "line": "string?", "message": "string?", "plugin_name": "string", "process_id": "string", "type": "\"stdout\"|\"stderr\"|\"exit\"|\"error\""},

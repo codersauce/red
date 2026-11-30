@@ -208,6 +208,9 @@ function util.extend(t, other)
 end
 
 function util.kind(event)
+    if type(event) ~= "table" then
+        return nil
+    end
     return event.type or event.session_update or event.kind or event["$case"]
 end
 
