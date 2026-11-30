@@ -38,6 +38,9 @@ plugins that omit the field retain `legacyJavaScript` semantics. A plugin
 using legacy `package.json` metadata can set the same field at the top level.
 The `red_api` requirement describes which editor operations the plugin uses.
 
+With `--no-typecheck`, native compilation still resolves enum constructors
+and methods. The setting disables rejection based on semantic diagnostics.
+
 A single script can keep its TOML manifest alongside the source, using the
 same base name. Set `entry` to the script’s filename. Each script has one
 owning manifest. From a Red checkout, run

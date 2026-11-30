@@ -12,11 +12,11 @@ const MANIFEST_LIMIT: u64 = 1024 * 1024;
 pub(crate) struct Manifest {
     pub path: PathBuf,
     pub source: String,
-    pub single_file: bool,
+    pub script: Option<PathBuf>,
 }
 
 pub(crate) fn find(entry: &Path, observe: &mut dyn FnMut(&Path)) -> Result<Option<Manifest>> {
-    let mut found = None;
+    let mut found: Option<Manifest> = None;
     let canonical = entry.canonicalize().ok();
     let matches = |path: &Path| {
         path == entry
@@ -25,23 +25,48 @@ pub(crate) fn find(entry: &Path, observe: &mut dyn FnMut(&Path)) -> Result<Optio
                 .zip(path.canonicalize().ok().as_ref())
                 .is_some_and(|(a, b)| a == b)
     };
-    let adjacent = entry
-        .extension()
-        .filter(|ext| *ext == "hk")
-        .map(|_| (script_manifest(entry), true));
-    let directories = entry
-        .ancestors()
-        .skip(1)
-        .map(|root| (root.join(PLUGIN_MANIFEST_FILE), false));
-    for (path, single_file) in adjacent.into_iter().chain(directories) {
+    let candidates = canonical
+        .as_deref()
+        .filter(|p| *p != entry)
+        .into_iter()
+        .chain(std::iter::once(entry))
+        .flat_map(|entry| {
+            let adjacent = entry
+                .extension()
+                .filter(|ext| *ext == "hk")
+                .map(|_| (script_manifest(entry), Some(entry)));
+            let directories = entry
+                .ancestors()
+                .skip(1)
+                .map(|root| (root.join(PLUGIN_MANIFEST_FILE), None));
+            adjacent.into_iter().chain(directories)
+        });
+    for (path, script) in candidates {
         observe(&path);
         if !path.is_file() {
             continue;
         }
+        if found.as_ref().is_some_and(|m| {
+            m.path == path
+                || m.path
+                    .canonicalize()
+                    .ok()
+                    .zip(path.canonicalize().ok())
+                    .is_some_and(|(a, b)| a == b)
+        }) {
+            continue;
+        }
         let source = read(&path)?;
-        if !single_file {
-            let doc: Value = toml::from_str(&source)
-                .with_context(|| format!("failed to parse plugin manifest {}", path.display()))?;
+        if script.is_none() {
+            let doc: Value = match toml::from_str(&source) {
+                Ok(doc) => doc,
+                Err(_) if found.is_some() => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to parse plugin manifest {}", path.display())
+                    })
+                }
+            };
             let target = doc
                 .get("plugin")
                 .and_then(|p| p.get("husk_manifest").or_else(|| p.get("entry")))
@@ -61,10 +86,25 @@ pub(crate) fn find(entry: &Path, observe: &mut dyn FnMut(&Path)) -> Result<Optio
         found = Some(Manifest {
             path,
             source,
-            single_file,
+            script: script.map(Path::to_owned),
         });
     }
     Ok(found)
+}
+
+/// Existing directory metadata follows the spelling the user configured.
+pub(crate) fn json_metadata(entry: &Path, observe: &mut dyn FnMut(&Path)) -> Option<PathBuf> {
+    let configured = entry.with_file_name("package.json");
+    observe(&configured);
+    if configured.is_file() {
+        return Some(configured);
+    }
+    let real = entry.canonicalize().ok()?.with_file_name("package.json");
+    if real == configured {
+        return None;
+    }
+    observe(&real);
+    real.is_file().then_some(real)
 }
 
 pub(crate) fn read(path: &Path) -> Result<String> {
@@ -81,7 +121,11 @@ fn portable(path: &Path) -> Result<Option<String>> {
         .and_then(|p| p.to_str())
         .context("script name")?;
     if let Some(manifest) = find(path, &mut |_| {})? {
-        if manifest.single_file {
+        if manifest
+            .script
+            .as_deref()
+            .is_some_and(|s| s.file_name() == path.file_name())
+        {
             return Ok(Some(manifest.source));
         }
         let mut doc: Value = toml::from_str(&manifest.source)?;
@@ -89,18 +133,19 @@ fn portable(path: &Path) -> Result<Option<String>> {
             .get_mut("plugin")
             .and_then(Value::as_table_mut)
             .context("missing plugin table")?;
-        if !plugin.contains_key("semantic_profile") {
-            return Ok(None);
-        }
         plugin.insert("entry".into(), Value::String(name.into()));
         let mut result = toml::Table::new();
         result.insert("plugin".into(), Value::Table(std::mem::take(plugin)));
+        for key in ["activation", "keymaps"] {
+            if let Some(value) = doc.get(key) {
+                result.insert(key.into(), value.clone());
+            }
+        }
         return Ok(Some(toml::to_string(&result)?));
     }
-    let metadata = path.with_file_name("package.json");
-    if !metadata.is_file() {
+    let Some(metadata) = json_metadata(path, &mut |_| {}) else {
         return Ok(None);
-    }
+    };
     let json: serde_json::Value = serde_json::from_str(&read(&metadata)?)?;
     let Some(profile) = json
         .get("semantic_profile")
@@ -112,11 +157,28 @@ fn portable(path: &Path) -> Result<Option<String>> {
         .file_stem()
         .and_then(|s| s.to_str())
         .context("script stem")?;
+    let id = match crate::plugin_contract::catalog::PluginId::parse(id) {
+        Ok(id) => id.to_string(),
+        Err(_) => format!(
+            "script-{}",
+            &husk_package::publication::hex_digest(name.as_bytes())[..12]
+        ),
+    };
+    let version = semver::Version::parse(json["version"].as_str().unwrap_or("0.0.0"))?;
+    let current = format!("^{}", crate::plugin_contract::RED_HOST_API_VERSION);
+    let requirement =
+        semver::VersionReq::parse(json["red_api_version"].as_str().unwrap_or(&current))?;
+    let events: Vec<String> = json
+        .get("activation_events")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
     let converted = serde_json::json!({"plugin":{
         "id":id,"entry":name,"semantic_profile":profile,
-        "name":json["name"].as_str().unwrap_or(id),"version":json["version"].as_str().unwrap_or("0.0.0"),
-        "red_api":json["red_api_version"].as_str().unwrap_or("*"),
-    }});
+        "name":json["name"].as_str().unwrap_or(&id),"version":version,
+        "red_api":requirement,
+    },"activation":{"events":events}});
     Ok(Some(toml::to_string(&converted)?))
 }
 
@@ -156,6 +218,41 @@ pub(super) fn eject(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn linked_json_package_keeps_its_profile_and_activation_on_ejection() {
+        let source = tempfile::tempdir().unwrap();
+        let script = source.path().join("script.hk");
+        let destination = tempfile::tempdir().unwrap();
+        let alias = destination.path().join("Alias.hk");
+        fs::write(&script, "").unwrap();
+        fs::write(source.path().join("package.json"),r#"{"name":"sample","semantic_profile":"native","activation_events":["onCommand:Sample"]}"#).unwrap();
+        std::os::unix::fs::symlink(script, &alias).unwrap();
+        let copy = portable(&alias).unwrap().unwrap();
+        let m: crate::plugin::package::PluginPackageManifest = toml::from_str(&copy).unwrap();
+        assert_eq!(m.plugin.semantic_profile, husk::SemanticProfile::Native);
+        assert_eq!(m.activation.events, ["onCommand:Sample"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_script_uses_its_targets_manifest_and_ejects_a_matching_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("source.hk");
+        let link = dir.path().join("alias.hk");
+        fs::write(&script, "").unwrap();
+        fs::write(script_manifest(&script),"[plugin]\nentry='source.hk'\nsemantic_profile='native'\n[activation]\ncommands=['Hello']\n").unwrap();
+        std::os::unix::fs::symlink(&script, &link).unwrap();
+        let entry = find(&link, &mut |_| {}).unwrap().unwrap();
+        assert_eq!(entry.script.unwrap(), script.canonicalize().unwrap());
+        let portable: Value = toml::from_str(&portable(&link).unwrap().unwrap()).unwrap();
+        assert_eq!(portable["plugin"]["entry"].as_str(), Some("alias.hk"));
+        assert_eq!(
+            portable["activation"]["commands"][0].as_str(),
+            Some("Hello")
+        );
+    }
+
     #[test]
     fn a_script_has_one_manifest_even_across_nested_package_roots() {
         let tree = tempfile::tempdir().unwrap();

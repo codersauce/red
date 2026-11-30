@@ -3,6 +3,9 @@
 //! The registry manages resource lifetimes. These values identify a resource or
 //! describe an operation independently of the live registry and its transports.
 
+/// Host API version used for plugin compatibility checks.
+pub const RED_HOST_API_VERSION: &str = "0.23.0";
+
 pub(crate) mod catalog;
 pub(crate) mod dialogs;
 pub(crate) mod fixture;

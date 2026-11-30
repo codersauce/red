@@ -52,6 +52,11 @@ Existing Red plugins use the legacy profile until their authors explicitly selec
 
 The buffer picker selected native first. Its adjacent manifest travels with the script during ejection and local installation. The registry and embedded language server use the same manifest discovery rules. A directory package can set the same field. A script belonging to multiple manifests produces a diagnostic. [Verification](../ARCHITECTURE_PROGRESS.md#native-picker)
 
+Both Husk templates and all bundled scripts now select native. Host payload
+records can carry dynamic editor data while ordinary script declarations
+use native type rules. The self-check exercises the same activation path
+with and without diagnostic rejection. [Migration results](../ARCHITECTURE_PROGRESS.md#bundled-profile-migration)
+
 ## Decisions applied during migration
 
 | Boundary | Chosen design | Tradeoff |

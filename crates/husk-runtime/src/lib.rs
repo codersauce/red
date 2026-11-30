@@ -2452,8 +2452,9 @@ impl Vm {
                         case,
                         vec![Value::Object(Arc::new(object))],
                     ))
-                } else if frame.scope.module.legacy()
-                    && !host.preserves_nominal_record(&frame.plugin, &type_path)
+                } else if frame.scope.module.host_payloads.contains(&type_path)
+                    || (frame.scope.module.legacy()
+                        && !host.preserves_nominal_record(&frame.plugin, &type_path))
                 {
                     Ok(Value::Object(Arc::new(object)))
                 } else {

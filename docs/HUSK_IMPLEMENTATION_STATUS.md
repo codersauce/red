@@ -45,11 +45,11 @@ adapter. No Red source or Red root package is copied.
 
 Red application policy is now physically outside the Husk crates. Commands,
 listeners, requests, plugin state, lifecycle effect staging, request IDs, and
-all `red::*` dispatch live in `src/plugin/runtime.rs`. Red owns one compatibility
-VM per plugin, and host-retained named callbacks carry a stable compiled
-function ID plus a loaded-program generation. A callback retained across a
-successful replacement is rejected as stale instead of silently resolving to a
-same-named function in the new program.
+all Red host dispatch live in the editor. Red registers a public native module
+and prepares one instance per plugin generation. Retained functions carry
+their originating generation. Replacing the instance invalidates those
+references after a successful transaction. All bundled plugins select native
+semantics. [Host migration](ARCHITECTURE_PROGRESS.md#public-host-migration) · [Profile selection](EXTERNAL_PLUGINS.md#husk-language-profile)
 
 Native HIR calls no longer perform ordinary name lookup while executing.
 Script functions, module functions, intrinsic functions, and methods carry
@@ -72,7 +72,7 @@ This is not yet a release-complete extraction. The main remaining work is:
 | --- | --- |
 | `husk` | Small documented facade that re-exports the public embedding API. |
 | `husk-analysis` | Recovered document analysis, UTF-16 positions, workspace symbols, references, and formatting. |
-| `husk-runtime` | Compiler orchestration, resolved HIR interpreter, heap, embedding ownership, limits, and an internal compatibility VM used by Red during migration. |
+| `husk-runtime` | Compiler orchestration, resolved HIR interpreter, heap, embedding ownership, limits, and the lower-level interpreter exercised by compiler and conformance tests. |
 | `husk-value` | Detached, backend-neutral host boundary values. |
 | `husk-stdlib` | Backend-neutral native-prelude declarations and strict, reusable standard-library primitives. |
 | `husk-types` | Validated module/type/function descriptors and stable hashes. |
@@ -93,11 +93,11 @@ husk-extension ──> husk-package         └──> husk-wasm (optional featu
        │                  │
        └────────> husk-types <──────── husk-value
 
-husk-analysis ──> frontend/package/runtime crates
-husk-lsp ──> husk-analysis + package/extension/runtime crates
+husk-analysis ──> frontend/package crates
+husk-lsp ──> husk-analysis + package/extension crates
 husk-cli ──> husk facade + husk-lsp
 husk-stdlib ──> husk-hir + husk-semantic + husk-runtime
-Red ──────> husk-runtime compatibility API (one VM per plugin)
+Red ──────> husk facade (one instance per plugin generation)
 ```
 
 No Husk crate depends on the Red root package.
@@ -132,13 +132,13 @@ No Husk crate depends on the Red root package.
 | P3-01 descriptors | Complete | `husk-types` validates names and signatures, models interfaces and nominal types, computes deterministic hashes, and feeds generated declarations into semantics. |
 | P3-02 native module dispatch | Complete | Typed module registration, semantic checking, host-call budgets, boundary limits, source-context errors, deterministic `ModuleFunctionId`s, and ID-indexed dispatch work. Native execution does not route module calls by evaluator-specific name branches. |
 | P3-03 Red as a native module | Mostly complete | All `red::*` execution and Red policy/state types moved to `RedHost`; Husk crates contain no Red dispatch or Red policy types. Red still uses a hand-written compatibility declaration and `Host::call_module` rather than one typed `NativeModule<RedPluginState>` builder as descriptor/handler source of truth. |
-| P3-04 one runtime instance per Red plugin | Mostly complete | Red owns one VM, heap, limits, and unique instance generation per plugin. Reload is staged and transactional. Named callbacks carry stable function IDs and program generations, so replaced callbacks fail stale. Red still needs to migrate to public `Instance` values and retained closure-capable `FunctionHandle`s. |
+| P3-04 one runtime instance per Red plugin | Complete | Each loaded generation owns its heap and limits. Named and closure callbacks belong to that generation. The Red host stages lifecycle effects and retains the live instance after a rejected replacement. |
 
 ### Phase 4 — embedding and static Rust crates
 
 | Card | Status | Evidence and remaining work |
 | --- | --- | --- |
-| P4-01 runtime/facade crates | Complete | `husk` explicitly re-exports the supported compile/embed/package/extension API and does not expose `Vm`, `Host`, `Callback`, dynamic `Value`, or `Program`. `husk-runtime` has no Red dependency or Red-named public type; Red temporarily depends on its internal compatibility API directly. |
+| P4-01 runtime/facade crates | Complete | Red uses the public compile and embedding facade. The workspace dependency test enforces separation from the lower-level runtime. |
 | P4-02 ownership API | Complete | Immutable engines and compiled modules, isolated mutable instances, detached values, generation IDs, reusable compilation, and rustdoc/integration examples exist. |
 | P4-03 typed adapters | Complete | `HuskType`, `FromHusk`, `IntoHusk`, `NativeError`, `ScriptResult`, typed builder handlers, and contextual conversion failures are implemented. |
 | P4-04 static `regex` example | Complete | `crates/husk/examples/regex_embed.rs` and the independent smoke fixture expose `regex::Regex` through a typed adapter, including script-level invalid-pattern errors. |

@@ -30,6 +30,13 @@ Host API `0.23.0` retains the complete `0.4.0`, `0.6.0`, `0.7.0`,
 `0.20.0`, `0.21.0`, and `0.22.0` contracts, so existing packages that declare those minors
 continue to load. Packages using the theme browser action should target `"red_api_version": "^0.23.0"`.
 
+## Host API 0.23.0
+
+This pending release adds the [theme browser](#theme-browser) and [Lua packages](#lua-plugins), along with explicit
+[native Husk plugin profiles](EXTERNAL_PLUGINS.md#husk-language-profile).
+A native plugin can use `HostValue {}` to create a dictionary for arbitrary
+host data. A script-defined record keeps its nominal identity.
+
 ## Lua plugins
 
 Host API 0.23.0 includes Lua source entrypoints in external packages.

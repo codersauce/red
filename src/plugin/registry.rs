@@ -10,8 +10,9 @@
 //! callbacks, commands, and state active and records a reload error. Callers should
 //! inspect status rather than assuming a changed source file became live.
 
+use super::source::PluginInputs;
 use super::source::{is_husk_package, plugin_display_path, plugin_source};
-use super::source::{plugin_metadata_path, PluginInputs};
+use crate::assets::plugin_manifest::json_metadata;
 #[cfg(test)]
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -274,8 +275,7 @@ struct RpcCommandResult {
     message: Option<String>,
 }
 
-/// Host API version used for plugin compatibility checks.
-pub const RED_HOST_API_VERSION: &str = "0.23.0";
+pub use crate::plugin_contract::RED_HOST_API_VERSION;
 pub(crate) const SUPPORTED_HOST_API_VERSIONS: &[&str] = &[
     "0.4.0",
     "0.6.0",
@@ -655,7 +655,7 @@ impl PluginRegistry {
                     name.to_string(),
                     PluginStatus::Quarantined {
                         stage: "metadata".to_string(),
-                        path: plugin_metadata_path(path)
+                        path: json_metadata(Path::new(path), &mut |_| {})
                             .map_or_else(|| path.to_string(), |path| path.display().to_string()),
                         diagnostic,
                     },
@@ -2777,7 +2777,7 @@ pub(super) fn declared_profile(path: &Path) -> anyhow::Result<Option<husk::Seman
     if is_husk_package(&*path) {
         return Ok(None);
     }
-    if let Some(p) = plugin_metadata_path(&path).filter(|p| p.is_file()) {
+    if let Some(p) = json_metadata(Path::new(&*path), &mut |_| {}) {
         let Ok(raw) = husk_package::read_document_text(&p, 1024 * 1024) else {
             return Ok(None);
         };
@@ -2826,9 +2826,7 @@ fn plugin_metadata(
             husk::ResolvedPackage::open_observing(plugin, husk::PackageLimits::default(), observe);
         return Ok((PluginMetadata::minimal(name.to_string()), None));
     }
-    let path = plugin_metadata_path(plugin)
-        .inspect(|p| observe(p))
-        .filter(|p| p.exists());
+    let path = json_metadata(Path::new(plugin), observe);
     let metadata = match path {
         Some(path) => PluginMetadata::from_file(&path)?,
         None => PluginMetadata::minimal(name.to_string()),

@@ -84,10 +84,10 @@ fn legacy_declarations() -> String {
                 let ModItemKind::Fn { name, ret_type, .. } = function.kind;
                 write!(legacy, "fn {}()", name.name).unwrap();
                 if let Some(ty) = ret_type {
-                    let ty = if name.name == "blend_color" {
-                        "String".to_owned()
-                    } else {
-                        ty.to_string().replace("HostValue", "JsValue")
+                    let ty = match name.name.as_str() {
+                        "blend_color" => "String".to_owned(),
+                        "request" => "JsValue".to_owned(),
+                        _ => ty.to_string().replace("HostValue", "JsValue"),
                     };
                     write!(legacy, " -> {ty}").unwrap();
                 }

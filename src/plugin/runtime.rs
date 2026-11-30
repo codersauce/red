@@ -4474,7 +4474,7 @@ fn compile_options(profile: SemanticProfile, typecheck: bool) -> CompileOptions 
     let options = CompileOptions::default()
         .with_profile(profile)
         .with_typecheck(typecheck);
-    if typecheck {
+    if typecheck || profile == SemanticProfile::Native {
         options.with_declaration(red_host_ast(profile).clone())
     } else {
         options

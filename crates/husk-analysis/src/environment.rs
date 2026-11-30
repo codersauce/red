@@ -132,8 +132,7 @@ impl Document {
             return;
         };
         let script = env.script(&self.path);
-        let own_manifest = matches!(script, Ok(Some(_)));
-        let package = member && !own_manifest;
+        let package = member && matches!(script, Ok(None));
         if package && inactive {
             self.clear_analysis();
             return;

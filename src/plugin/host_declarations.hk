@@ -75,7 +75,7 @@ extern "red" {
         fn add_command(command: String, callback: HostValue, #[optional] metadata: HostValue);
         fn on(event: String, callback: HostValue);
         fn execute(action: String, #[rest] arguments: HostValue) -> HostValue;
-        fn request(action: String, callback: HostValue, #[rest] arguments: HostValue) -> HostValue;
+        fn request(action: String, callback: HostValue, #[rest] arguments: HostValue) -> i64;
         fn viewport_layout() -> HostValue;
         fn windows() -> HostValue;
         fn editor_info() -> HostValue;

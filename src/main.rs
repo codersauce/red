@@ -46,7 +46,7 @@ use red::preferences::PreferencesStore;
 use red::session::{SessionStore, WorkspaceSession};
 use red::theme::{parse_vscode_theme_contents, Theme};
 use red::utils::expand_user_path;
-use red::{log, run_self_check, LOGGER};
+use red::{log, run_self_check_with_typecheck, LOGGER};
 
 #[cfg(unix)]
 const DETACHED_PASTE_CHUNK_BYTES: usize = 128 * 1024;
@@ -161,7 +161,7 @@ async fn run() -> anyhow::Result<()> {
     }
 
     if args.self_check {
-        let report = Box::pin(run_self_check()).await?;
+        let report = Box::pin(run_self_check_with_typecheck(!args.no_typecheck)).await?;
         let color = cli_style::stdout_color_enabled();
         cli_style::print_line(&report.render(color));
         cli_style::print_line(&cli_style::paint(

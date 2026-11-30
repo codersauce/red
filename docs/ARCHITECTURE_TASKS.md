@@ -46,6 +46,4 @@ Implemented. [Ownership decision](adr/0010-subsystem-dependencies.md#husk-plugin
 
 ### Native plugin profiles
 
-The installer, public host, reload and embedded language server support explicit profiles. The native picker has passed the installation, callback and diagnostics checks. [Verification](ARCHITECTURE_PROGRESS.md#native-picker)
-
-Make new plugin templates select native mode. Migrate bundled plugins individually against their behavioral fixtures. [Profile decision](adr/0010-subsystem-dependencies.md#plugin-language-profile)
+Implemented for both plugin templates and all 13 bundled scripts. [Profile decision](adr/0010-subsystem-dependencies.md#plugin-language-profile) · [Picker](ARCHITECTURE_PROGRESS.md#native-picker) · [Bundled profiles](ARCHITECTURE_PROGRESS.md#bundled-profile-migration)

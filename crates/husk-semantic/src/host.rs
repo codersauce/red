@@ -61,6 +61,19 @@ impl Arity {
     }
 }
 
+impl MethodContext {
+    /// Opaque host records whose literals construct dictionaries in this module.
+    pub fn host_payload_types(&self) -> Vec<String> {
+        self.0
+            .env
+            .structs
+            .keys()
+            .filter(|name| self.0.is_payload_name(name))
+            .cloned()
+            .collect()
+    }
+}
+
 impl TypeChecker {
     pub(super) fn host_arity(&self, module: &str, name: &str, params: &[Param]) -> Option<Arity> {
         Arity::from_parameters(params).or_else(|| {
@@ -78,8 +91,12 @@ impl TypeChecker {
     }
 
     pub(super) fn is_host_payload(&self, ty: &Type) -> bool {
-        matches!(ty,Type::Named{name,args} if args.is_empty() && self.env.structs.get(name).is_some_and(|d|d.host_payload)
-            && !self.env.enums.contains_key(name) && !self.env.type_aliases.contains_key(name))
+        matches!(ty,Type::Named{name,args} if args.is_empty() && self.is_payload_name(name))
+    }
+    fn is_payload_name(&self, name: &str) -> bool {
+        self.env.structs.get(name).is_some_and(|v| v.host_payload)
+            && !self.env.enums.contains_key(name)
+            && !self.env.type_aliases.contains_key(name)
     }
 }
 

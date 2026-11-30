@@ -68,16 +68,6 @@ pub(super) fn plugin_display_path(plugin: &str) -> String {
         .to_string()
 }
 
-pub(super) fn plugin_metadata_path(plugin: &str) -> Option<std::path::PathBuf> {
-    (!crate::assets::is_bundled_plugin_specifier(plugin))
-        .then(|| {
-            Path::new(plugin)
-                .parent()
-                .map(|directory| directory.join("package.json"))
-        })
-        .flatten()
-}
-
 /// Paths that can affect the current plugin, including failed module probes.
 /// Only a changed input triggers parsing the manifest and discovering a new graph.
 #[derive(Default)]

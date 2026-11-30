@@ -249,6 +249,10 @@ impl<'a> Compiler<'a> {
             self.finish_diagnostics()?;
         }
         let scope = Arc::new(ModuleScope {
+            host_payloads: context
+                .as_ref()
+                .map(husk_semantic::MethodContext::host_payload_types)
+                .unwrap_or_default(),
             profile: self.options.semantic_profile,
             path: path.to_vec(),
             imports: collect_function_imports(&file, path, &self.registered_roots),
@@ -262,6 +266,7 @@ impl<'a> Compiler<'a> {
             context,
             module.is_some(),
         )?;
+        let semantic = semantic.filter(|_| self.options.typecheck);
         self.sources.push(source.clone());
         if let (Some(name), Some(checked)) = (module_name, semantic.as_ref()) {
             self.semantics.insert(name, Arc::clone(checked));
@@ -287,7 +292,7 @@ impl<'a> Compiler<'a> {
         Option<husk_semantic::MethodContext>,
     ) {
         let options = self.options;
-        if !options.typecheck {
+        if !options.typecheck && options.semantic_profile == SemanticProfile::LegacyJavaScript {
             return (None, None);
         }
         let (result, context) = husk_semantic::analyze_for_compilation(
@@ -300,6 +305,11 @@ impl<'a> Compiler<'a> {
                 module_path: path.to_vec(),
             },
         );
+        // Native lowering needs resolved variant constructors and receiver types
+        // even when the caller opts out of rejecting semantic diagnostics.
+        if !options.typecheck {
+            return (Some(Arc::new(result)), Some(context));
+        }
         let mut errors = result
             .symbols
             .errors
@@ -373,6 +383,7 @@ impl FunctionScope {
 
 #[derive(Debug, Default)]
 pub(super) struct ModuleScope {
+    pub(super) host_payloads: Vec<String>,
     profile: SemanticProfile,
     path: Vec<String>,
     imports: HashMap<String, String>,
@@ -395,6 +406,7 @@ impl ModuleScope {
     pub(super) fn size_bytes(&self) -> usize {
         self.path
             .iter()
+            .chain(self.host_payloads.iter())
             .map(String::len)
             .sum::<usize>()
             .saturating_add(

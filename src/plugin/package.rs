@@ -278,8 +278,8 @@ pub(super) fn find_entry_manifest(
     };
     let manifest: PluginPackageManifest = toml::from_str(&file.source)
         .with_context(|| format!("failed to parse plugin manifest {}", file.path.display()))?;
-    if file.single_file {
-        manifest.validate_script(path)?;
+    if let Some(script) = file.script {
+        manifest.validate_script(&script)?;
     }
     Ok(Some((file.path.parent().unwrap().to_owned(), manifest)))
 }

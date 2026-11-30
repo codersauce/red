@@ -442,3 +442,23 @@ Independent review identified equal-geometry focus changes, preferred columns, m
 ## RPC fixture publication
 
 The document watch-cap test observed a completion file during a write and tried to deserialize empty JSON. The fixture now publishes each payload through the existing sibling-file writer. Observing the final pathname also observes the complete value. The two panel checks can use the same readiness signal as the other readers. Independent source review inspected the remaining writes and the harness-free RPC suite passed. [Fixture producer](../tests/rpc_connection.rs)
+
+## Bundled profile migration
+
+- Both Husk plugin templates and all 13 bundled scripts now select native explicitly. Their behavior fixtures load the manifest selected by the registry. The Git scheduler harness supplies a substitute process with the shipped profile. Each script can travel with its sibling manifest. The pending host API entry includes the language setting and opaque host payload in 0.23.0. [Author guide](EXTERNAL_PLUGINS.md#husk-language-profile)
+- Five scripts worked with the new native host declarations immediately. Migration of the remaining eight made dynamic host fields explicit, added typed array boundaries and preserved wide identifiers and elapsed times. The initial storage conversion exposed an extra redraw in the breadcrumb cache. A trusted `HostValue {}` literal now constructs a shared dictionary that preserves its typed elements and callbacks. Script-defined records retain nominal identity.
+- A probe found 11 native plugins failed with validation disabled. Ten were missing a resolved `Some` constructor and one a resolved method. Native compilation now infers these targets before lowering and discards unchecked diagnostics. The self-check verifies both settings with production host snapshots. Manifest discovery supports linked scripts and rejects competing directory and script declarations. Ejection carries activation rules as well as the language selection.
+- Independent source reviews covered the compiler and host, editor and language server, and package and release integration. The architecture test found 67 library owners with 268 edges and 20 workspace packages with 55 edges. Both graph checks passed. The task pool records the remaining product-dependent work. [Task pool](ARCHITECTURE_TASKS.md)
+
+### Profile verification
+
+| Run | Result |
+| --- | --- |
+| macOS arm64 | 4,633 workspace tests passed with all targets and features enabled. Three manual benchmarks were ignored. The harness-free RPC target and one doctest passed. Strict workspace Clippy and formatting passed. |
+| Linux x86-64 GNU | 3,592 tests passed across 26 binaries. Three benchmarks were ignored and five fixtures requiring the original checkout were filtered. Self-check passed. |
+| Windows x86-64 GNU LLVM | 3,405 tests passed across 26 binaries. Three benchmarks were ignored and six tests were filtered, including the five checkout fixtures and one symlink-privilege case. Self-check passed. |
+| CLI and LSP | Release self-check activated all 13 plugins in both validation modes. The picker completed eject, install, list, update and remove in an isolated config. The stdio server accepted all 13 sources, diagnosed an invalid argument in an overlay and responded to profile changes for both a script and a nested package. |
+| Toolchain | The standalone Husk smoke workspace and 102 Python tests passed. The API check compared pending 0.23.0 with the released 0.22.0 in Red v0.12.0. |
+| Release workloads | The cursor callback measured 1.520 ms at p95 across 2,000 iterations against its 4 ms budget. Five navigation scenarios each verified the final document and view after 64 inputs. |
+
+The platform runs used disposable desktops and checksum-verified cross-compiled artifacts. All 26 guest result logs were inspected after the transport timed out. During concurrent builds, the macOS Git fixture exceeded its process deadline and the release cursor check measured 11.28 ms at p95. The eight scheduler tests, complete workspace and benchmark passed after the builds finished.
