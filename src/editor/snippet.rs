@@ -296,12 +296,7 @@ impl Editor {
         }
 
         let transform = |anchor: &mut EditAnchor| {
-            Self::transform_anchor_for_edit(
-                anchor,
-                edit.start_char,
-                edit.end_char,
-                edit.new_char_len,
-            );
+            (anchor).apply(edit);
         };
         for stop in &mut session.stops {
             transform(&mut stop.start);

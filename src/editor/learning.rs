@@ -14,7 +14,6 @@ pub(super) struct LearnSession {
     original_buffer_id: BufferId,
     original_windows: WindowManager,
     original_zoom: Option<FocusTarget>,
-    original_wrap: bool,
     original_panel_focus: Option<String>,
     original_repeat: Option<SemanticChange>,
     original_vim: Box<file_vim::FileVim>,
@@ -162,14 +161,13 @@ impl Editor {
         }
         self.release_current_dialog_callbacks(runtime).await;
         self.current_dialog = None;
-        self.sync_to_window();
         // The temporary lesson must never replace the user's recovery layout.
         self.persist_session_snapshot(true);
         let original_buffer_id = self.current_buffer().id();
         let original_panel_focus = self.panel_manager.focused_panel_id().map(str::to_string);
         self.panel_manager.focus_editor();
         let original_zoom = self.zoomed_pane.take();
-        let original_wrap = self.wrap;
+        let original_wrap = self.window().wrap;
         let original_repeat = self.last_semantic_change.take();
         let original_vim = std::mem::take(&mut self.file_vim);
         let original_registers = self.registers.clone();
@@ -184,6 +182,7 @@ impl Editor {
         let practice_buffer_id = practice.id();
         let practice_index = self.buffer_manager.len();
         self.buffer_manager.push_buffer(practice);
+        self.remember_window_positions();
         let original_windows = std::mem::replace(
             &mut self.window_manager,
             WindowManager::new(
@@ -199,16 +198,13 @@ impl Editor {
             original_buffer_id,
             original_windows,
             original_zoom,
-            original_wrap,
             original_panel_focus,
             original_repeat,
             original_vim,
             original_registers,
         });
         self.mode = Mode::Normal;
-        if lesson == Lesson::FindACommand {
-            self.wrap = true;
-        }
+        self.window_mut().wrap = original_wrap || lesson == Lesson::FindACommand;
         self.splash_dismissed = true;
         self.force_full_redraw = true;
         if let Err(error) = self.set_current_buffer(buffer, practice_index).await {
@@ -256,8 +252,7 @@ impl Editor {
             .retain(|(id, _), _| *id != session.practice_buffer_id);
         self.last_visual_selections
             .remove(&session.practice_buffer_id);
-        self.sync_with_window();
-        self.wrap = session.original_wrap;
+        self.select_window_buffer();
         self.keyboard_shortcuts = None;
         self.mode = Mode::Normal;
         self.waiting_key_action = None;
@@ -362,7 +357,7 @@ impl Editor {
                 .current_dialog
                 .as_ref()
                 .is_some_and(|dialog| dialog.shortcut_context() == "Commands"),
-            wrapping: self.wrap,
+            wrapping: self.window().wrap,
             shortcuts_open: self.keyboard_shortcuts.is_some(),
             file_matches_buffer: session.workspace.as_ref().is_some_and(|workspace| {
                 self.current_buffer().file.as_deref().is_some_and(|file| {
@@ -397,7 +392,6 @@ impl Editor {
             return false;
         }
         let layout = CoachLayout::new(size.0, size.1);
-        self.sync_to_window();
         self.window_manager
             .set_presentation(WindowPresentation::All);
         self.panel_manager
@@ -409,7 +403,6 @@ impl Editor {
                 size.1.saturating_sub(layout.top + layout.bottom),
             ),
         );
-        self.sync_with_window();
         true
     }
 

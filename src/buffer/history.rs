@@ -23,6 +23,16 @@ impl Buffer {
         range: TextRange,
         replacement: &str,
     ) -> Option<AppliedTextEdit> {
+        self.replace_observing(range, replacement, |_, _, _| {})
+    }
+
+    /// Let another view track the exact preimage and replacement in mutation order.
+    pub(crate) fn replace_observing(
+        &mut self,
+        range: TextRange,
+        replacement: &str,
+        observe: impl FnOnce(AppliedTextEdit, &str, &str),
+    ) -> Option<AppliedTextEdit> {
         let start_char = self.position_to_char_idx(range.start);
         let end_char = self.position_to_char_idx(range.end);
         let previous = self.text_in_char_range(start_char, end_char);
@@ -35,16 +45,25 @@ impl Buffer {
         );
 
         let edit = self.apply_replacement(start_char, end_char, replacement);
+        observe(edit, &previous, replacement);
         self.undo_history
             .record_replace(range, edit.start_char, previous, replacement.to_string());
         Some(edit)
     }
 
     pub(crate) fn replay(&mut self, direction: HistoryDirection) -> Option<ReplayedTransaction> {
+        self.replay_observing(direction, |_, _, _| {})
+    }
+
+    pub(crate) fn replay_observing(
+        &mut self,
+        direction: HistoryDirection,
+        mut observe: impl FnMut(AppliedTextEdit, &str, &str),
+    ) -> Option<ReplayedTransaction> {
         // Replay borrows the transaction's text while mutating the same document.
         let mut history = std::mem::take(&mut self.undo_history);
         let result = history.replay_with(direction, |transaction| {
-            let (cursor, edits) = self.replay_edits(transaction, direction);
+            let (cursor, edits) = self.replay_edits(transaction, direction, &mut observe);
             ReplayedTransaction {
                 transaction_id: transaction.id.clone(),
                 cursor,
@@ -60,18 +79,19 @@ impl Buffer {
         &mut self,
         transaction: &EditTransaction,
         direction: HistoryDirection,
+        observe: &mut impl FnMut(AppliedTextEdit, &str, &str),
     ) -> (CursorSnapshot, Vec<AppliedTextEdit>) {
         let mut edits = Vec::with_capacity(transaction.edits.len());
         let cursor = match direction {
             HistoryDirection::Undo => {
                 for edit in transaction.edits.iter().rev() {
-                    edits.push(self.replay_replacement(edit, direction));
+                    edits.push(self.replay_replacement(edit, direction, observe));
                 }
                 transaction.before_cursor
             }
             HistoryDirection::Redo => {
                 for edit in &transaction.edits {
-                    edits.push(self.replay_replacement(edit, direction));
+                    edits.push(self.replay_replacement(edit, direction, observe));
                 }
                 transaction.after_cursor
             }
@@ -83,6 +103,7 @@ impl Buffer {
         &mut self,
         edit: &TextEdit,
         direction: HistoryDirection,
+        observe: &mut impl FnMut(AppliedTextEdit, &str, &str),
     ) -> AppliedTextEdit {
         let TextEdit::Replace {
             start_char,
@@ -100,7 +121,9 @@ impl Buffer {
         let end = start
             .saturating_add(removed.chars().count())
             .min(self.content.len_chars());
-        self.apply_replacement(start, end, inserted)
+        let applied = self.apply_replacement(start, end, inserted);
+        observe(applied, removed, inserted);
+        applied
     }
 
     fn apply_replacement(&mut self, start: usize, end: usize, text: &str) -> AppliedTextEdit {
@@ -133,7 +156,7 @@ impl UndoHistory {
     /// External notifications and rendering remain the editor's responsibility.
     pub fn undo(&mut self, buffer: &mut Buffer) -> Option<(CursorSnapshot, Vec<AppliedTextEdit>)> {
         self.replay_with(HistoryDirection::Undo, |transaction| {
-            buffer.replay_edits(transaction, HistoryDirection::Undo)
+            buffer.replay_edits(transaction, HistoryDirection::Undo, &mut |_, _, _| {})
         })
     }
 
@@ -143,7 +166,7 @@ impl UndoHistory {
     /// External notifications and rendering remain the editor's responsibility.
     pub fn redo(&mut self, buffer: &mut Buffer) -> Option<(CursorSnapshot, Vec<AppliedTextEdit>)> {
         self.replay_with(HistoryDirection::Redo, |transaction| {
-            buffer.replay_edits(transaction, HistoryDirection::Redo)
+            buffer.replay_edits(transaction, HistoryDirection::Redo, &mut |_, _, _| {})
         })
     }
 }

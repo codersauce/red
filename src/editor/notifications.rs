@@ -980,7 +980,7 @@ mod tests {
             recovered.notifications.inbox_counts(Instant::now()).total,
             2
         );
-        recovered.buffer_manager.set_active_index(1);
+        recovered.select_buffer(1);
         recovered
             .test_execute_production_action(Action::DeleteBuffer(true))
             .await

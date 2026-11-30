@@ -535,7 +535,6 @@ impl Editor {
         self.resume_insert_transaction(resume_insert_transaction);
 
         self.restore_active_view(original_view);
-        self.sync_to_window();
         self.notify_buffer_change(index, runtime).await?;
         self.plugin_registry
             .notify(
@@ -616,7 +615,7 @@ mod tests {
             .test_execute_production_action(Action::MoveRight)
             .await
             .unwrap();
-        assert_eq!(editor.cx, 1);
+        assert_eq!(editor.window().cx, 1);
         std::fs::write(&path, "outside\n").unwrap();
         poll_editor(&mut editor).await;
         assert_eq!(editor.current_buffer().contents(), "outside\n");
@@ -840,14 +839,14 @@ mod tests {
             ),
         ]);
         let active_id = editor.current_buffer().id();
-        editor.cx = 2;
+        editor.window_mut().cx = 2;
 
         poll_editor(&mut editor).await;
         std::fs::write(&second, "outside\n").unwrap();
         poll_editor(&mut editor).await;
 
         assert_eq!(editor.current_buffer().id(), active_id);
-        assert_eq!(editor.cx, 2);
+        assert_eq!(editor.window().cx, 2);
         assert_eq!(editor.buffer_manager[1].contents(), "outside\n");
         assert!(!editor.buffer_manager[1].is_dirty());
     }

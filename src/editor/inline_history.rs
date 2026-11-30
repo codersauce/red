@@ -305,7 +305,11 @@ impl Editor {
             let now = Instant::now();
             self.inline_history_browser = Some(HistoryBrowser {
                 origin: self.current_jump_entry(),
-                viewport: (self.vtop, self.vleft, self.skipcol),
+                viewport: (
+                    self.window().vtop,
+                    self.window().vleft,
+                    self.window().skipcol,
+                ),
                 active_comments: self.inline_comment_selections.clone(),
                 file: self.current_buffer().file.clone(),
                 workspace: true,
@@ -559,10 +563,10 @@ impl Editor {
             self.set_current_buffer(buffer, index).await?;
         }
         self.move_to_text_position(range.start);
-        self.vtop = range.start.line.saturating_sub(1);
-        self.cy = range.start.line.saturating_sub(self.vtop);
-        self.skipcol = 0;
-        self.sync_to_window();
+        let focused = self.window_mut();
+        focused.vtop = range.start.line.saturating_sub(1);
+        focused.cy = range.start.line.saturating_sub(focused.vtop);
+        focused.skipcol = 0;
         Ok(())
     }
 
@@ -581,11 +585,11 @@ impl Editor {
         if !jump {
             self.jump_to_entry(&browser.origin, buffer, runtime).await?;
             let line = self.buffer_line();
-            self.vtop = browser.viewport.0.min(line);
-            self.cy = line.saturating_sub(self.vtop);
-            self.vleft = browser.viewport.1;
-            self.skipcol = browser.viewport.2;
-            self.sync_to_window();
+            let focused = self.window_mut();
+            focused.vtop = browser.viewport.0.min(line);
+            focused.cy = line.saturating_sub(focused.vtop);
+            focused.vleft = browser.viewport.1;
+            focused.skipcol = browser.viewport.2;
         }
         self.render(buffer)
     }
@@ -1782,7 +1786,6 @@ impl Editor {
                 location.detached = state == InlineSourceState::Detached;
             }
         }
-        let active = self.buffer_manager.active_index();
         let records = self
             .inline_history
             .conversations
@@ -1833,11 +1836,11 @@ impl Editor {
                 if state == InlineSourceState::Detached {
                     continue;
                 }
-                self.buffer_manager.set_active_index(index);
                 let last = range.end.line.saturating_sub(usize::from(
                     range.end.character == 0 && range.end.line > range.start.line,
                 ));
-                let mut value = self.make_inline_comment(
+                let mut value = Self::make_inline_comment_in_buffer(
+                    &self.buffer_manager[index],
                     range.start.line,
                     last,
                     comment.message.clone(),
@@ -1855,7 +1858,6 @@ impl Editor {
                 self.inline_comments.push(value);
             }
         }
-        self.buffer_manager.set_active_index(active);
         self.sync_inline_change_summaries();
         self.layout_cache.borrow_mut().clear();
     }

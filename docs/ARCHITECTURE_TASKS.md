@@ -38,9 +38,7 @@ The [progress log](ARCHITECTURE_PROGRESS.md) records the migrations, deleted imp
 
 ### Window cursor and viewport
 
-1. Open the same buffer in two splits. Move and scroll each split, switch focus, and assert both positions before a redraw. Check that plugin queries and session snapshots see those positions.
-2. Route motion and scrolling to the focused window. Have rendering, plugins and snapshot writers read each window’s view directly. Preserve the buffer’s fallback for reopening and the existing snapshot format.
-3. Remove the editor’s duplicate live fields after migrating their readers and writers. Verify edits and undo across splits, resize, wrapped lines and detach/reattach. [Ownership decision](adr/0010-subsystem-dependencies.md#window-ownership)
+Implemented. [Ownership decision](adr/0010-subsystem-dependencies.md#window-ownership) · [Window migration](ARCHITECTURE_PROGRESS.md#window-migration)
 
 ### Husk plugin host
 

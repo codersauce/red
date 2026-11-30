@@ -135,6 +135,31 @@ pub struct AppliedTextEdit {
     pub new_char_len: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnchorAffinity {
+    Left,
+    Right,
+}
+
+impl AppliedTextEdit {
+    /// Move an old scalar offset through this replacement. Affinity selects
+    /// the edge for insertions at the anchor and replacements covering it.
+    pub(crate) fn transform(self, index: usize, affinity: AnchorAffinity) -> usize {
+        if index < self.start_char {
+            index
+        } else if index >= self.end_char && index != self.start_char {
+            index
+                .saturating_sub(self.end_char.saturating_sub(self.start_char))
+                .saturating_add(self.new_char_len)
+        } else {
+            match affinity {
+                AnchorAffinity::Left => self.start_char,
+                AnchorAffinity::Right => self.start_char.saturating_add(self.new_char_len),
+            }
+        }
+    }
+}
+
 /// Cursor and viewport state restored around an undo-tree transaction.
 ///
 /// `x` is an editor grapheme index, unlike [`TextPosition::character`].

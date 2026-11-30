@@ -710,3 +710,23 @@ impl ActionDispatcher {
         self.with_dispatcher(Dispatcher::try_recv_request)
     }
 }
+
+/// Cursor coordinates published by the editor in window and viewport snapshots.
+#[derive(serde::Serialize)]
+pub(crate) struct PluginCursor {
+    pub x: usize,
+    pub y: usize,
+    pub lsp_character: usize,
+}
+
+impl PluginCursor {
+    pub fn viewport(&self, row: usize) -> serde_json::Value {
+        let mut cursor = serde_json::json!(self);
+        cursor["screen_row"] = row.into();
+        cursor
+    }
+
+    pub fn lsp_position(&self) -> serde_json::Value {
+        serde_json::json!({"line":self.y,"character":self.lsp_character})
+    }
+}

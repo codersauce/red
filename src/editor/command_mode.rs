@@ -181,7 +181,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(editor.mode, Mode::Normal);
-        assert_eq!(editor.cx, 3);
+        assert_eq!(editor.window().cx, 3);
         editor.mode = Mode::Command;
         assert_eq!(dispatch(&mut editor, KeyCode::Char(';')), None);
         assert_eq!(editor.command, ";");

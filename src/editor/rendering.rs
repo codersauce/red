@@ -1420,7 +1420,6 @@ impl Editor {
         }
         self.fix_cursor_pos();
         self.check_bounds();
-        self.sync_to_window();
         if let Some(layout) = self
             .current_dialog
             .as_ref()
@@ -1644,7 +1643,6 @@ impl Editor {
         buffer.overlay_rects.clear();
         self.update_gutter_width();
         self.fix_cursor_pos();
-        self.sync_to_window();
         if all_windows {
             for window_id in 0..self.window_manager.window_count() {
                 self.render_window(buffer, window_id)?;
@@ -1719,7 +1717,6 @@ impl Editor {
         let _span = crate::perf::PerfSpan::start("render:motion_delta");
         self.update_gutter_width();
         self.fix_cursor_pos();
-        self.sync_to_window();
 
         if self.last_rendered_viewport != self.rendered_viewport() {
             return self.render_motion_frame(buffer);
@@ -3202,7 +3199,7 @@ impl Editor {
         let current_start = current_match.map(|match_| (match_.start_x, match_.start_y));
         let cursor_start = (!self.is_search()).then(|| {
             (
-                self.grapheme_to_char_on_line(self.cx, self.buffer_line()),
+                self.grapheme_to_char_on_line(self.window().cx, self.buffer_line()),
                 self.buffer_line(),
             )
         });
@@ -3749,9 +3746,13 @@ impl Editor {
                 current.file.clone(),
                 current.is_dirty(),
                 current.external_file_change(),
-                format!(" {}:{} ", self.vtop + self.cy + 1, self.cx + 1),
+                format!(
+                    " {}:{} ",
+                    self.window().vtop + self.window().cy + 1,
+                    self.window().cx + 1
+                ),
                 self.buffer_manager.active_index(),
-                self.vtop + self.cy,
+                self.window().vtop + self.window().cy,
                 current.byte_len(),
                 if configured(StatuslineSection::LineEndings)
                     && current.get(0).is_some_and(|line| line.ends_with("\r\n"))
@@ -4090,7 +4091,7 @@ impl Editor {
             .map(|preview| (preview.start_y, preview.start_x))
             .unwrap_or((
                 self.buffer_line(),
-                self.grapheme_to_char_on_line(self.cx, self.buffer_line()),
+                self.grapheme_to_char_on_line(self.window().cx, self.buffer_line()),
             ));
         let index = matches
             .partition_point(|match_| (match_.start_y, match_.start_x) < current)
@@ -4328,7 +4329,6 @@ impl Editor {
             self.refresh_cursor_goal();
         }
         self.fix_cursor_pos();
-        self.sync_to_window();
 
         if self.render_is_deferred() {
             self.request_motion_render(super::MotionRender::Cursor);
@@ -4376,39 +4376,28 @@ impl Editor {
                 (self.size.1 as usize).saturating_sub(1),
             ))
         } else {
-            // Get the active window to calculate cursor position
-            if let Some(window) = self.window_manager.active_window() {
-                let buffer_y = window.vtop + window.cy;
+            let window = self.window();
+            let buffer_y = window.vtop + window.cy;
 
-                // Calculate the actual display column for the cursor
-                let display_col =
-                    if let Some(line) = self.buffer_manager[window.buffer_index].get(buffer_y) {
-                        let line = trim_line_ending(&line);
-                        self.display_col_for_cursor_goal(line, window.cursor_goal)
-                    } else {
-                        window.cx
-                    };
-
-                let layout = self.layout_for_window(window);
-                let segment = layout.segment_for_cursor(buffer_y, display_col)?;
-                let gutter_width = self.gutter_width_for_window(window);
-                let term_x = window.position.x
-                    + gutter_width
-                    + 1
-                    + segment
-                        .screen_col_for_display_col(display_col, self.window_content_width(window));
-                let term_y = self.window_to_terminal_y(window, segment.row);
-                Some((term_x, term_y))
-            } else {
-                // Fallback to old behavior if no active window
-                let display_col = if let Some(line) = self.viewport_line(self.cy) {
+            // Calculate the actual display column for the cursor
+            let display_col =
+                if let Some(line) = self.buffer_manager[window.buffer_index].get(buffer_y) {
                     let line = trim_line_ending(&line);
-                    self.display_col_for_cursor_goal(line, self.cursor_goal)
+                    self.display_col_for_cursor_goal(line, window.cursor_goal)
                 } else {
-                    self.cx
+                    window.cx
                 };
-                Some(((self.vx + display_col), self.cy))
-            }
+
+            let layout = self.layout_for_window(window);
+            let segment = layout.segment_for_cursor(buffer_y, display_col)?;
+            let gutter_width = self.gutter_width_for_window(window);
+            let term_x = window.position.x
+                + gutter_width
+                + 1
+                + segment
+                    .screen_col_for_display_col(display_col, self.window_content_width(window));
+            let term_y = self.window_to_terminal_y(window, segment.row);
+            Some((term_x, term_y))
         }
     }
 
@@ -4465,7 +4454,7 @@ impl Editor {
     }
 
     fn update_gutter_width(&mut self) {
-        self.vx = self.gutter_width() + 1;
+        self.window_mut().vx = self.gutter_width() + 1;
     }
 }
 
@@ -4512,7 +4501,7 @@ mod tests {
         editor.apply_theme("red.json").unwrap();
         let mut frame = RenderBuffer::new(60, 12, &editor.theme.style);
         editor.render(&mut frame).unwrap();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let start = editor.gutter_width_for_window(&window) + 1;
         let code_background = frame.cells[start + 7].style.bg;
         let line_background = editor.theme.line_highlight_style.as_ref().unwrap().bg;
@@ -4642,12 +4631,11 @@ mod tests {
     #[test]
     fn partial_inline_comment_repaint_fills_only_the_padded_block() {
         let mut editor = rendering_test_editor(Buffer::new(None, "alpha\nbeta\n".to_string()));
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         editor.add_sample_inline_comment();
         editor.inline_comments[0].message = "note".to_string();
         editor.layout_cache.borrow_mut().clear();
-        editor.sync_to_window();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let rows = layout
             .inline_comments
@@ -5204,7 +5192,7 @@ mod tests {
 
         editor.render(&mut buffer).unwrap();
 
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let continuation = layout
             .rows
@@ -5246,7 +5234,7 @@ mod tests {
 
         editor.render(&mut buffer).unwrap();
 
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let continuation = layout
             .rows
@@ -5410,7 +5398,7 @@ mod tests {
         let source = Buffer::new(None, "outer(value)\nsecond line\n".to_string());
         let mut editor = rendering_test_editor(source);
         editor.mode = crate::editor::Mode::Insert;
-        editor.cx = "outer(".len();
+        editor.window_mut().cx = "outer(".len();
         editor.signature_help.show_for_test(
             serde_json::from_value(serde_json::json!({
                 "signatures": [{
@@ -6299,7 +6287,7 @@ mod tests {
         editor.test_disable_terminal_output();
         editor.window_manager.split_vertical(1).unwrap();
         editor.window_manager.set_active(0);
-        editor.sync_with_window();
+        editor.select_window_buffer();
         editor.toggle_pane_zoom();
         let mut buffer = RenderBuffer::new(80, 24, &Style::default());
         editor.render(&mut buffer).unwrap();

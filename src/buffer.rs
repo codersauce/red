@@ -828,6 +828,14 @@ impl Buffer {
         self.content.len_bytes() <= 1 && self.content.chars().all(|c| c == '\n')
     }
 
+    pub(crate) fn byte_column(&self, line: usize, grapheme: usize) -> usize {
+        self.get(line)
+            .map(|text| {
+                crate::unicode_utils::grapheme_to_byte(text.trim_end_matches('\n'), grapheme)
+            })
+            .unwrap_or_default()
+    }
+
     /// Gets a line from the buffer by line number
     pub fn get(&self, line: usize) -> Option<String> {
         if line > self.len() {

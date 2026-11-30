@@ -1460,9 +1460,9 @@ fn review(owned: bool) -> bool {
     fn sidebar_names_the_function_and_the_symbol() {
         let mut editor = editor_with(SOURCE);
         editor.explore.enabled = true;
-        editor.cx = 8;
-        editor.cy = 3;
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cx = 8;
+        focused.cy = 3;
         let mut screen = RenderBuffer::new(120, 36, &editor.theme.style);
         editor.render(&mut screen).unwrap();
         let text = screen_text(&screen);
@@ -1581,9 +1581,9 @@ fn review(owned: bool) -> bool {
             .definition_jump(position.line, position.character)
             .expect("definition");
         editor.explore.record_jump(from, to.clone());
-        editor.cy = to.line;
-        editor.cx = to.column;
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cy = to.line;
+        focused.cx = to.column;
         editor.render(&mut screen).unwrap();
         let jumped = screen_text(&screen);
         assert!(jumped.contains("struct › LaunchSpec"), "{jumped}");
@@ -1592,9 +1592,9 @@ fn review(owned: bool) -> bool {
         assert!(jumped.contains("top of the file"), "{jumped}");
 
         let back = editor.explore.back().expect("trail back");
-        editor.cy = back.line;
-        editor.cx = back.column;
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cy = back.line;
+        focused.cx = back.column;
         editor.render(&mut screen).unwrap();
         let returned = screen_text(&screen);
         assert!(returned.contains("1/2"), "{returned}");
@@ -1603,18 +1603,18 @@ fn review(owned: bool) -> bool {
 
     fn place(editor: &mut Editor, line: usize, needle: &str) {
         let text = editor.current_buffer().get(line).unwrap_or_default();
-        editor.cy = line;
-        editor.cx = text.find(needle).unwrap_or(0);
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cy = line;
+        focused.cx = text.find(needle).unwrap_or(0);
     }
 
     #[test]
     fn follow_and_skeleton_change_the_painted_cells() {
         let mut editor = editor_with(SOURCE);
         editor.explore.enabled = true;
-        editor.cx = 8;
-        editor.cy = 3;
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cx = 8;
+        focused.cy = 3;
         let mut screen = RenderBuffer::new(120, 36, &editor.theme.style);
         editor.render(&mut screen).unwrap();
         let position = editor.cursor_text_position();

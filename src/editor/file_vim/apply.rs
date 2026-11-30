@@ -328,7 +328,8 @@ impl Editor {
                     self.move_to_insert_text_position(pos);
                 } else {
                     self.move_to_text_position(pos);
-                    self.cx = self.cx.min(self.line_length().saturating_sub(1));
+                    self.window_mut().cx =
+                        self.window().cx.min(self.line_length().saturating_sub(1));
                 }
             }
             if *transaction == Transaction::Begin && !self.is_insert() {

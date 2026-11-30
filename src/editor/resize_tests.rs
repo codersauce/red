@@ -177,15 +177,16 @@ async fn resize_experience_preserves_logical_cursor_through_shrink_and_grow() {
     for wrap in [false, true] {
         for scrolloff in [0, 3] {
             let (mut editor, mut buffer) = resize_editor(100, 40);
-            editor.wrap = wrap;
+            editor.window_mut().wrap = wrap;
             editor.config.scrolloff = Some(scrolloff);
-            editor.vtop = 40;
-            editor.cy = 25;
-            editor.cx = 18;
+            let focused = editor.window_mut();
+            focused.vtop = 40;
+            focused.cy = 25;
+            focused.cx = 18;
             editor.refresh_cursor_goal();
             editor.render(&mut buffer).unwrap();
-            let logical_cursor = (editor.cx, editor.buffer_line());
-            let cursor_goal = editor.cursor_goal;
+            let logical_cursor = (editor.window().cx, editor.buffer_line());
+            let cursor_goal = editor.window().cursor_goal;
             let mut runtime = Runtime::new();
 
             for (width, height) in [(25, 10), (12, 4), (0, 0), (1, 2), (100, 40)] {
@@ -200,11 +201,11 @@ async fn resize_experience_preserves_logical_cursor_through_shrink_and_grow() {
                     .unwrap();
 
                 assert_eq!(
-                    (editor.cx, editor.buffer_line()),
+                    (editor.window().cx, editor.buffer_line()),
                     logical_cursor,
                     "wrap={wrap}, scrolloff={scrolloff}, size={width}x{height}"
                 );
-                assert_eq!(editor.cursor_goal, cursor_goal);
+                assert_eq!(editor.window().cursor_goal, cursor_goal);
                 assert_eq!(
                     (buffer.width, buffer.height),
                     (width as usize, height as usize)
@@ -212,6 +213,135 @@ async fn resize_experience_preserves_logical_cursor_through_shrink_and_grow() {
             }
         }
     }
+}
+
+#[test]
+fn split_views_are_visible_to_plugins_and_snapshots_before_a_redraw() {
+    let (mut editor, _) = resize_editor(80, 32);
+    editor.window_manager.split_horizontal(0).unwrap();
+    for window in editor.window_manager.windows_mut() {
+        window.wrap = false;
+    }
+    editor.set_active_window(0);
+    editor.scroll_half_page(true, 7);
+    editor.move_to_display_col_on_current_line(3);
+    editor.set_active_window(1);
+    editor.scroll_half_page(true, 11);
+    editor.move_to_display_col_on_current_line(5);
+
+    let views = editor.plugin_windows_payload();
+    for (i, (top, column)) in [(7, 3), (11, 5)].into_iter().enumerate() {
+        assert_eq!(views["windows"][i]["viewport"]["top"], top);
+        assert_eq!(views["windows"][i]["cursor"]["y"], top);
+        assert_eq!(views["windows"][i]["cursor"]["x"], column);
+    }
+    let layout = editor.window_manager.snapshot();
+    assert_eq!(editor.test_session_snapshot().window_layout, layout);
+    editor.set_active_window(0);
+    assert_eq!(editor.cursor_text_position(), TextPosition::new(7, 3));
+}
+
+#[tokio::test]
+async fn plugin_queries_follow_focus_and_cursor_without_redraw() {
+    let (mut editor, _) = resize_editor(80, 33);
+    let mut runtime = Runtime::new();
+    editor.window_manager.split_horizontal(0).unwrap();
+    editor
+        .refresh_plugin_snapshots(&mut runtime, true, true, true)
+        .unwrap();
+    runtime
+        .load_plugin(
+            "probe",
+            r#"
+        pub fn activate() { red::add_command("ProbeViews", probe); }
+        fn probe() {
+            let w = red::windows().windows[0];
+            let viewport = red::viewport_layout();
+            let info = red::editor_info();
+            let synced = w.active && w.id == viewport.window_id &&
+                w.cursor.x == info.cx && w.cursor.x == viewport.cursor.x &&
+                w.cursor.y == info.buffers[0].line && w.cursor.y == viewport.cursor.y;
+            red::execute("Print", if synced { "true" } else { "false" });
+        }
+    "#,
+        )
+        .await
+        .unwrap();
+    for step in 0..3 {
+        let before = editor.event_snapshot();
+        match step {
+            0 => {
+                editor.set_active_window(0);
+            }
+            1 => editor.move_to_display_col_on_current_line(3),
+            _ => editor.scroll_half_page(true, 7),
+        }
+        editor
+            .notify_editor_event_changes(before, &mut runtime, "test")
+            .await
+            .unwrap();
+        runtime.execute_command("ProbeViews").await.unwrap();
+        assert!(
+            matches!(runtime.try_recv_request(), Some(PluginRequest::Action(Action::Print(msg))) if msg=="true"),
+            "step {step}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn edits_and_history_keep_a_sibling_view_on_the_same_text() {
+    let (mut editor, mut screen) = resize_editor(80, 32);
+    let mut runtime = Runtime::new();
+    editor.window_manager.split_horizontal(0).unwrap();
+    editor.scroll_half_page(true, 7);
+    editor.move_to_display_col_on_current_line(3);
+    let sibling = editor.window().id;
+    editor.set_active_window(0);
+    let position = |editor: &Editor| {
+        editor
+            .window_manager
+            .window(sibling)
+            .unwrap()
+            .position_in_buffer()
+    };
+    let before = (3, 7, 7);
+    let after = (5, 8, 8);
+    assert_eq!(position(&editor), before);
+    editor.begin_transaction("insert before the other window");
+    for (line, text) in [(0, "head\r\n"), (8, "a\u{301}👋")] {
+        let at = TextPosition::new(line, 0);
+        editor.replace_range(TextRange::new(at, at), text);
+    }
+    editor.commit_transaction(editor.cursor_snapshot());
+    assert_eq!(position(&editor), after);
+    for (action, expected) in [(Action::Undo, before), (Action::Redo, after)] {
+        editor
+            .execute(&action, &mut screen, &mut runtime)
+            .await
+            .unwrap();
+        assert_eq!(position(&editor), expected);
+    }
+}
+
+#[tokio::test]
+async fn changing_focus_keeps_the_preferred_column_of_each_split() {
+    let (mut editor, mut screen) = resize_editor(80, 32);
+    let mut runtime = Runtime::new();
+    editor.add_test_buffer(Buffer::new(None, "longer\nx\nalso long\n".into()));
+    for action in [
+        Action::SplitVertical,
+        Action::MoveToLineEnd,
+        Action::MoveDown,
+        Action::NextWindow,
+        Action::NextWindow,
+        Action::MoveDown,
+    ] {
+        editor
+            .execute(&action, &mut screen, &mut runtime)
+            .await
+            .unwrap();
+    }
+    assert_eq!(editor.cursor_text_position(), TextPosition::new(2, 8));
 }
 
 #[tokio::test]
@@ -224,7 +354,7 @@ async fn resize_experience_preserves_inactive_split_cursor_lines() {
         window.cy = 20;
         window.cx = 5;
     }
-    editor.sync_with_window();
+    editor.select_window_buffer();
     editor.refresh_cursor_goal();
     editor.render(&mut buffer).unwrap();
     let positions = |editor: &Editor| {
@@ -256,7 +386,7 @@ async fn resize_experience_preserves_inactive_split_cursor_lines() {
 fn resizing_a_bottom_split_keeps_its_diagnostic_popup_on_screen() {
     let (mut editor, mut buffer) = resize_editor(80, 60);
     editor.window_manager.split_horizontal(0).unwrap();
-    editor.sync_with_window();
+    editor.select_window_buffer();
     let diagnostic = serde_json::from_value(serde_json::json!({
         "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},
         "message":"visible popup"
@@ -276,12 +406,13 @@ fn resizing_a_bottom_split_keeps_its_diagnostic_popup_on_screen() {
 #[test]
 fn wrapped_cursor_rows_do_not_enlarge_the_popup_viewport() {
     let (mut editor, mut buffer) = resize_editor(18, 12);
-    editor.wrap = true;
-    editor.cy = 2;
+    let focused = editor.window_mut();
+    focused.wrap = true;
+    focused.cy = 2;
     editor.render(&mut buffer).unwrap();
     let layout = editor.cursor_dialog_layout(None);
     let window = editor.window_manager.active_window().unwrap();
-    assert!(layout.anchor.1 > editor.window_to_terminal_y(window, 0) + editor.cy);
+    assert!(layout.anchor.1 > editor.window_to_terminal_y(window, 0) + editor.window().cy);
     assert_eq!(
         layout.viewport.height,
         editor.window_to_terminal_y(window, 0) + editor.vheight()

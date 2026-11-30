@@ -763,6 +763,72 @@ impl RedHost {
         true
     }
 
+    /// Patch coordinates without cloning viewport rows or serializing the theme.
+    fn patch_focus(
+        &mut self,
+        window: &crate::window::Window,
+        cursor: &super::host::PluginCursor,
+        byte_column: usize,
+    ) -> bool {
+        let active_record = |value: &Value| matches!(value, Value::Object(m) if matches!(m.get("active"),Some(Value::Bool(true))));
+        let Some(Value::Object(payload)) = self.snapshots.get_mut("windows") else {
+            return false;
+        };
+        let Some(Value::Array(windows)) = Arc::make_mut(payload).get_mut("windows") else {
+            return false;
+        };
+        let Some(Value::Object(record)) =
+            Arc::make_mut(windows).iter_mut().find(|v| active_record(v))
+        else {
+            return false;
+        };
+        if record.get("window_id") != Some(&Value::Int(window.id.0 as i64))
+            || record.get("buffer_index") != Some(&Value::Int(window.buffer_index as i64))
+        {
+            return false;
+        }
+        let record = Arc::make_mut(record);
+        record.insert("cursor".into(), Value::from_json(serde_json::json!(cursor)));
+        record.insert(
+            "lsp_position".into(),
+            Value::from_json(cursor.lsp_position()),
+        );
+        record.insert("vtop".into(), Value::Int(window.vtop as i64));
+        record.insert("vleft".into(), Value::Int(window.vleft as i64));
+        record.insert(
+            "viewport".into(),
+            Value::from_json(serde_json::json!({"top":window.vtop,"left":window.vleft})),
+        );
+
+        let Some(Value::Object(info)) = self.snapshots.get_mut("editor_info") else {
+            return false;
+        };
+        let info = Arc::make_mut(info);
+        for (field, number) in [
+            ("cx", window.cx),
+            ("cy", window.cy),
+            ("vtop", window.vtop),
+            ("vleft", window.vleft),
+            ("skipcol", window.skipcol),
+            ("vx", window.vx),
+        ] {
+            info.insert(field.into(), Value::Int(number as i64));
+        }
+        info.insert("wrap".into(), Value::Bool(window.wrap));
+        let Some(Value::Array(buffers)) = info.get_mut("buffers") else {
+            return false;
+        };
+        let Some(Value::Object(buffer)) =
+            Arc::make_mut(buffers).iter_mut().find(|v| active_record(v))
+        else {
+            return false;
+        };
+        let buffer = Arc::make_mut(buffer);
+        buffer.insert("line".into(), Value::Int(cursor.y as i64));
+        buffer.insert("column".into(), Value::Int(byte_column as i64));
+        true
+    }
+
     fn poll_process_events(&mut self) -> Vec<serde_json::Value> {
         self.process_manager
             .poll_events()
@@ -4157,6 +4223,19 @@ impl Runtime {
             .unwrap()
             .host
             .update_viewport_cursor(cursor)
+    }
+
+    pub(crate) fn patch_focused_view(
+        &mut self,
+        window: &crate::window::Window,
+        cursor: &super::host::PluginCursor,
+        byte_column: usize,
+    ) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner.host.patch_focus(window, cursor, byte_column)
+            && inner
+                .host
+                .update_viewport_cursor(cursor.viewport(window.cy))
     }
 
     pub fn poll_process_events(&mut self) -> Vec<serde_json::Value> {

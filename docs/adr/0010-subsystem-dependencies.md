@@ -36,9 +36,9 @@ Revisit extracting a specific capability into a private workspace crate when a s
 
 ## Window ownership
 
-The agreed design gives each window sole ownership of its live cursor and viewport, including the cursor’s preferred column for vertical motion and the scroll offset within a wrapped line. The editor routes input to the focused window. Splits showing the same buffer share text and undo history. Each split has its own position, and edits adjust affected positions in every view. A buffer can remember a position for when a window next opens it.
+Each window owns its live cursor and viewport, including the preferred column for vertical motion and the scroll offset within a wrapped line. The editor routes input to the focused window. Splits showing the same buffer share text and undo history. A buffer remembers its position when its view closes. Snapshots preserve each split and use the focused position for the document fallback.
 
-Rendering, plugin queries, detached frames and session snapshots should read the window’s current position even before a redraw. The current editor copies view state in both directions on focus changes and during rendering. The [approved migration](../ARCHITECTURE_TASKS.md#approved-migrations) tracks removal of that copy.
+Rendering, plugin queries, detached frames and session snapshots read the window’s position. An edit moves sibling views through the same ordered scalar replacements as history. The view tracker refines large replacements around unchanged text and uses a bounded diff for smaller changed lines. [Window behavior](../../almanac/architecture/editor/buffers-and-windows.md)
 
 ## Husk plugin hosting
 

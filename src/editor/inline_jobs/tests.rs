@@ -503,14 +503,13 @@ async fn inline_activity_marker_reopens_with_the_mouse_and_survives_comment_clea
         editor.inline_job_on_comment_line(1).as_deref(),
         Some("first")
     );
-    editor.sync_to_window();
-    let window = editor.active_window_with_editor_view().unwrap();
-    let row = editor.layout_for_window(&window).inline_comments[0].row;
+    let window = editor.window_manager.active_window().unwrap();
+    let row = editor.layout_for_window(window).inline_comments[0].row;
     editor
         .test_execute_event(Event::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: (window.position.x + editor.gutter_width_for_window(&window) + 2) as u16,
-            row: editor.window_to_terminal_y(&window, row) as u16,
+            column: (window.position.x + editor.gutter_width_for_window(window) + 2) as u16,
+            row: editor.window_to_terminal_y(window, row) as u16,
             modifiers: KeyModifiers::NONE,
         }))
         .await
@@ -529,7 +528,7 @@ async fn inline_background_explanation_publishes_in_its_own_buffer_without_takin
     let original_id = editor.current_buffer().id();
     start(&mut editor, "first", Some("one"), range(0, 1));
     editor.park_inline_assist();
-    let other = editor.buffer_manager.add_buffer(Buffer::new(
+    let other = editor.add_test_buffer(Buffer::new(
         Some("/workspace/other.c".into()),
         "other\n".into(),
     ));
@@ -722,9 +721,9 @@ fn inline_spinner_does_not_request_repaints_for_offscreen_or_collapsed_markers()
     let interval = Duration::from_millis(SPINNER_FRAME_INTERVAL_MS);
     let activity_id = editor.active_inline_comment();
     assert!(!editor.poll_inline_activity_animation(since + interval));
-    editor.vtop = 60;
-    editor.cy = 0;
-    editor.sync_to_window();
+    let focused = editor.window_mut();
+    focused.vtop = 60;
+    focused.cy = 0;
     assert!(editor.poll_inline_activity_animation(since + interval * 2));
     let comment = editor.make_inline_comment(
         60,

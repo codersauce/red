@@ -9,7 +9,14 @@
 //! columns. Buffer mutation and cursor validity remain editor responsibilities; this
 //! module only owns per-window presentation and split topology.
 
-use crate::{buffer::BufferId, undo::TextPosition};
+use crate::{
+    buffer::{Buffer, BufferId},
+    undo::{AnchorAffinity, AppliedTextEdit, TextPosition},
+    unicode_utils::{
+        char_to_grapheme, column_to_grapheme_with_tabs, grapheme_to_char,
+        grapheme_to_column_with_tabs, trim_line_ending,
+    },
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -264,6 +271,70 @@ impl JumpList {
         self.entries
             .iter_mut()
             .chain(self.previous_context.iter_mut())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WindowView {
+    cx: usize,
+    vx: usize,
+    cursor_goal: CursorGoal,
+    vtop: usize,
+    vleft: usize,
+    skipcol: usize,
+    cy: usize,
+    wrap: bool,
+}
+
+impl WindowView {
+    pub(crate) fn restore(&self, window: &mut Window) {
+        window.vtop = self.vtop;
+        window.vleft = self.vleft;
+        window.skipcol = self.skipcol;
+        window.wrap = self.wrap;
+        window.cx = self.cx;
+        window.cy = self.cy;
+        window.cursor_goal = self.cursor_goal;
+        window.vx = self.vx;
+    }
+}
+
+impl Window {
+    pub(crate) fn cursor_line(&self) -> usize {
+        self.vtop.saturating_add(self.cy)
+    }
+
+    pub(crate) fn position_in_buffer(&self) -> (usize, usize, usize) {
+        (self.cx, self.cursor_line(), self.vtop)
+    }
+
+    pub(crate) fn show_buffer(
+        &mut self,
+        index: usize,
+        pos: (usize, usize),
+        vtop: usize,
+        vx: usize,
+    ) {
+        self.buffer_index = index;
+        (self.cx, self.cy) = pos;
+        self.cursor_goal = CursorGoal::default();
+        self.vtop = vtop;
+        self.vleft = 0;
+        self.skipcol = 0;
+        self.vx = vx;
+    }
+
+    pub(crate) fn view(&self) -> WindowView {
+        WindowView {
+            cx: self.cx,
+            vx: self.vx,
+            cursor_goal: self.cursor_goal,
+            vtop: self.vtop,
+            vleft: self.vleft,
+            skipcol: self.skipcol,
+            cy: self.cy,
+            wrap: self.wrap,
+        }
     }
 }
 
@@ -1339,6 +1410,162 @@ pub struct WindowManager {
     /// Currently active window ID (index in the windows list)
     active_window_id: usize,
     presentation: WindowPresentation,
+}
+
+/// Track a document's ordered replacements against the view each sibling
+/// still displays. The rope snapshot shares its storage until text is changed.
+pub(crate) struct SiblingViews {
+    before: ropey::Rope,
+    edits: Vec<AppliedTextEdit>,
+    tabs: usize,
+    heights: Vec<usize>,
+}
+
+impl SiblingViews {
+    pub(crate) fn observe(&mut self, edit: AppliedTextEdit, before: &str, after: &str) {
+        if before.is_empty()
+            || after.is_empty()
+            || edit.end_char - edit.start_char == 1 && edit.new_char_len == 1
+        {
+            self.edits.push(edit);
+        } else {
+            self.edits
+                .extend(crate::editing::anchor_edits(edit.start_char, before, after));
+        }
+    }
+
+    fn offset(&self, start: usize) -> usize {
+        self.edits
+            .iter()
+            .fold(start, |n, edit| edit.transform(n, AnchorAffinity::Right))
+    }
+
+    /// Shift an unaffected line by offset alone. Typing in one window should
+    /// never require segmenting a huge Unicode line elsewhere in the document.
+    fn shifted_line(&self, row: usize, buffer: &Buffer) -> Option<usize> {
+        let line = self.before.get_line(row)?;
+        let mut start = self.before.line_to_char(row);
+        let mut end = start + line.len_chars();
+        for edit in &self.edits {
+            if edit.end_char >= start && edit.start_char <= end {
+                return None;
+            }
+            start = edit.transform(start, AnchorAffinity::Right);
+            end = edit.transform(end, AnchorAffinity::Right);
+        }
+        Some(buffer.contents_snapshot().char_to_line(start))
+    }
+
+    fn map(&self, row: usize, column: impl FnOnce(&str) -> usize, buffer: &Buffer) -> TextPosition {
+        let row = row.min(self.before.len_lines() - 1);
+        let text = self.before.line(row).to_string();
+        let line = trim_line_ending(&text);
+        let at = self.before.line_to_char(row) + grapheme_to_char(line, column(line));
+        buffer.char_idx_to_position(self.offset(at))
+    }
+}
+
+impl Window {
+    pub(crate) fn fit_height(&mut self, height: usize) {
+        let new_row = self.cy.min(height.saturating_sub(1));
+        if self.cy != new_row {
+            self.vtop = self.cursor_line() - new_row;
+            self.cy = new_row;
+            self.skipcol = 0;
+        }
+    }
+
+    fn follow_edits(&mut self, views: &SiblingViews, buffer: &Buffer, height: usize) {
+        let original = self.cursor_line();
+        let last_row = buffer.navigable_line_count().saturating_sub(1);
+        let row = if let Some(row) = views
+            .shifted_line(original, buffer)
+            .filter(|row| *row <= last_row)
+        {
+            row
+        } else {
+            let pos = views.map(original, |_| self.cx, buffer);
+            let row = pos.line.min(last_row);
+            let text = buffer.get(row).unwrap_or_default();
+            let line = trim_line_ending(&text);
+            let last = crate::unicode_utils::grapheme_len(line).saturating_sub(1);
+            self.cx = char_to_grapheme(line, pos.character).min(last);
+            if self.cursor_goal == CursorGoal::LineEnd {
+                self.cx = last;
+            } else if !views
+                .before
+                .get_line(original)
+                .is_some_and(|old| old == text.as_str())
+            {
+                self.cursor_goal =
+                    CursorGoal::DisplayCol(grapheme_to_column_with_tabs(line, self.cx, views.tabs));
+            }
+            row
+        };
+        let top = if self.skipcol == 0 {
+            let index = views
+                .before
+                .line_to_char(self.vtop.min(views.before.len_lines() - 1));
+            buffer.contents_snapshot().char_to_line(views.offset(index))
+        } else if let Some(top) = views.shifted_line(self.vtop, buffer) {
+            top
+        } else {
+            let pos = views.map(
+                self.vtop,
+                |line| column_to_grapheme_with_tabs(line, self.skipcol, views.tabs),
+                buffer,
+            );
+            let text = buffer.get(pos.line).unwrap_or_default();
+            let line = trim_line_ending(&text);
+            self.skipcol = grapheme_to_column_with_tabs(
+                line,
+                char_to_grapheme(line, pos.character),
+                views.tabs,
+            );
+            pos.line
+        };
+        self.vtop = top.min(row);
+        self.cy = row - self.vtop;
+        self.fit_height(height);
+    }
+}
+
+impl WindowManager {
+    pub(crate) fn track_siblings(
+        &self,
+        buffer: &Buffer,
+        tab_width: impl FnOnce() -> usize,
+        height: impl Fn(&Window) -> usize,
+    ) -> Option<SiblingViews> {
+        if matches!(self.root, Split::Window(_)) {
+            return None;
+        }
+        let index = self.active_window()?.buffer_index;
+        let heights = self
+            .windows()
+            .into_iter()
+            .filter(|w| !w.active && w.buffer_index == index)
+            .map(height)
+            .collect::<Vec<_>>();
+        (!heights.is_empty()).then(|| SiblingViews {
+            before: buffer.contents_snapshot(),
+            edits: Vec::new(),
+            tabs: tab_width(),
+            heights,
+        })
+    }
+
+    pub(crate) fn adjust_siblings(&mut self, buffer: &Buffer, views: SiblingViews) {
+        let index = self.active_window().expect("focused window").buffer_index;
+        for (window, &height) in self
+            .windows_mut()
+            .into_iter()
+            .filter(|w| !w.active && w.buffer_index == index)
+            .zip(&views.heights)
+        {
+            window.follow_edits(&views, buffer, height);
+        }
+    }
 }
 
 impl WindowManager {

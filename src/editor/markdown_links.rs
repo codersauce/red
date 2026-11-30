@@ -566,11 +566,11 @@ mod tests {
         let byte = editor.current_buffer().contents().find(needle).unwrap();
         let position = editor.current_buffer().byte_idx_to_position(byte).unwrap();
         let line = editor.current_buffer().get(position.line).unwrap();
-        editor.cx = char_to_grapheme(&line, position.character);
-        editor.vtop = 0;
-        editor.cy = position.line;
+        let focused = editor.window_mut();
+        focused.cx = char_to_grapheme(&line, position.character);
+        focused.vtop = 0;
+        focused.cy = position.line;
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
     }
 
     async fn key(editor: &mut Editor, code: KeyCode, modifiers: KeyModifiers) {
@@ -872,7 +872,7 @@ mod tests {
         let buffers = HashMap::from([(0, 0)]);
         editor.window_manager =
             crate::window::WindowManager::from_snapshot(&snapshot, (80, 25), &buffers).unwrap();
-        editor.sync_with_window();
+        editor.select_window_buffer();
         assert_eq!(editor.window_manager.window_count(), 2);
         assert!(editor.markdown_link_destinations.is_empty());
         follow(&mut editor).await;
@@ -1157,9 +1157,9 @@ mod tests {
         cursor_at(&mut editor, "Read");
         let mut screen = RenderBuffer::new(80, 25, &crate::theme::Style::default());
         editor.render(&mut screen).unwrap();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap();
         assert!(editor
-            .layout_for_window(&window)
+            .layout_for_window(window)
             .rows
             .iter()
             .any(|row| row.line == 2 && row.projection.is_some()));
@@ -1179,7 +1179,7 @@ mod tests {
         for (needle, column) in [("emoji", 0), ("combining", 1), ("end", 5)] {
             cursor_at(&mut editor, needle);
             follow(&mut editor).await;
-            assert_eq!(editor.cx, column);
+            assert_eq!(editor.window().cx, column);
             assert_eq!(editor.buffer_line(), 1);
             key(&mut editor, KeyCode::Char('o'), KeyModifiers::CONTROL).await;
         }

@@ -218,8 +218,8 @@ use crate::{
         WhatsNewPanel,
     },
     undo::{
-        AppliedTextEdit, CursorSnapshot, EditOrigin, HistoryDirection, RevertEdit, TextPosition,
-        TextRange,
+        AnchorAffinity, AppliedTextEdit, CursorSnapshot, EditOrigin, HistoryDirection, RevertEdit,
+        TextPosition, TextRange,
     },
     utils::{
         expand_user_path, get_workspace_path, git_checkout_root, normalized_file_path,
@@ -912,36 +912,10 @@ fn substitute_replacement_with_line_ending<'a>(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct EditorViewState {
-    cx: usize,
-    vx: usize,
-    cursor_goal: CursorGoal,
-    vtop: usize,
-    vleft: usize,
-    skipcol: usize,
-    cy: usize,
-    wrap: bool,
-}
-
-impl EditorViewState {
-    fn project(&self, window: &mut crate::window::Window, index: usize) {
-        window.buffer_index = index;
-        window.vtop = self.vtop;
-        window.vleft = self.vleft;
-        window.skipcol = self.skipcol;
-        window.wrap = self.wrap;
-        window.cx = self.cx;
-        window.cy = self.cy;
-        window.cursor_goal = self.cursor_goal;
-        window.vx = self.vx;
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct ActiveBufferView {
     id: BufferId,
-    view: EditorViewState,
+    view: crate::window::WindowView,
 }
 
 /// Geometry and document identity represented by the last committed editor frame.
@@ -1032,12 +1006,6 @@ enum PendingMarkAction {
     JumpLine,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnchorAffinity {
-    Left,
-    Right,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EditAnchor {
     buffer_id: BufferId,
@@ -1045,6 +1013,12 @@ struct EditAnchor {
     char_index: usize,
     fallback: TextPosition,
     affinity: AnchorAffinity,
+}
+
+impl EditAnchor {
+    fn apply(&mut self, edit: AppliedTextEdit) {
+        self.char_index = edit.transform(self.char_index, self.affinity);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2046,36 +2020,12 @@ pub struct Editor {
     /// Terminal size (width, height)
     size: (u16, u16),
 
-    /// Top line of viewport (for vertical scrolling)
-    vtop: usize,
-
-    /// Left column of viewport (for horizontal scrolling)
-    vleft: usize,
-
-    /// First skipped display column for wrapped long-line scrolling.
-    skipcol: usize,
-
-    /// Whether the active window wraps long lines.
-    wrap: bool,
-
-    /// Cursor x position (column)
-    cx: usize,
-
-    /// Cursor y position (line)
-    cy: usize,
-
     /// `Ctrl-D`/`Ctrl-U` already placed the cursor. Skip the scrolloff pull so
     /// the cursor keeps its screen row through the post-action bounds check.
     half_page_keeps_screen_row: bool,
 
-    /// Display-column goal used when moving vertically.
-    cursor_goal: CursorGoal,
-
     /// Previous cursor y position (for line highlighting)
     prev_highlight_y: Option<usize>,
-
-    /// Visual x position (includes gutter width)
-    vx: usize,
 
     /// Current editor mode (normal, insert, visual, etc)
     mode: Mode,
@@ -2356,7 +2306,7 @@ impl DetachedEditorCore {
         let row_spans = render_styled_rows(&render_buffer, &editor.theme.style);
         let cursor = editor
             .render_cursor_position()
-            .unwrap_or((editor.cx, editor.cy));
+            .unwrap_or((editor.window().cx, editor.window().cy));
         let cursor_state = editor.terminal_cursor_state();
         let serialized_render_generation = editor.render_generation;
         let serialized_width = render_buffer.width;
@@ -2676,7 +2626,7 @@ impl DetachedEditorCore {
         let next_cursor = self
             .editor
             .render_cursor_position()
-            .unwrap_or((self.editor.cx, self.editor.cy));
+            .unwrap_or((self.editor.window().cx, self.editor.window().cy));
         let next_cursor_state = self.editor.terminal_cursor_state();
         let generation_delta = self
             .editor
@@ -2996,25 +2946,8 @@ impl PendingLspEdit {
 }
 
 fn changed_char_range(before: &str, after: &str) -> Option<(usize, usize)> {
-    if before == after {
-        return None;
-    }
-    let prefix = before
-        .chars()
-        .zip(after.chars())
-        .take_while(|(before, after)| before == after)
-        .count();
-    let before_len = before.chars().count();
-    let after_len = after.chars().count();
-    let suffix_limit = before_len.min(after_len).saturating_sub(prefix);
-    let suffix = before
-        .chars()
-        .rev()
-        .zip(after.chars().rev())
-        .take(suffix_limit)
-        .take_while(|(before, after)| before == after)
-        .count();
-    Some((prefix, after_len.saturating_sub(suffix)))
+    crate::editing::changed_span(before, after)
+        .map(|edit| (edit.start_char, edit.start_char + edit.new_char_len))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3904,6 +3837,7 @@ impl Editor {
         let mut window_manager = WindowManager::new(0, (width, height));
         let wrap = config.wrap.unwrap_or(true);
         for window in window_manager.windows_mut() {
+            window.vx = vx;
             window.wrap = wrap;
         }
         let lsp_coordinator = lsp_coordinator::LspCoordinator::with_buffers(&buffers);
@@ -4013,16 +3947,8 @@ impl Editor {
             block_replay_depth: 0,
             block_replay_change_deferred: false,
             size,
-            vtop: 0,
-            vleft: 0,
-            skipcol: 0,
-            wrap,
-            cx: 0,
-            cy: 0,
             half_page_keeps_screen_row: false,
-            cursor_goal: CursorGoal::default(),
             prev_highlight_y: None,
-            vx,
             mode: Mode::Normal,
             multi_cursor: None,
             pane_resize_mode: None,
@@ -4276,7 +4202,6 @@ impl Editor {
         self.finish_welcome();
         self.release_current_dialog_callbacks(runtime).await;
         self.current_dialog = None;
-        self.sync_to_window();
         let original_window_layout = self.window_manager.snapshot();
         let original_buffer_index = self.buffer_manager.active_index();
         let practice = Buffer::new(/*file*/ None, PRACTICE_CONTENTS.to_string());
@@ -4291,9 +4216,6 @@ impl Editor {
         ));
         self.mode = Mode::Normal;
         self.splash_dismissed = true;
-        if let Some(window) = self.window_manager.active_window_mut() {
-            window.buffer_index = practice_index;
-        }
         self.set_current_buffer(buffer, practice_index).await?;
         self.persist_tutorial_progress();
         self.render(buffer)
@@ -4342,7 +4264,7 @@ impl Editor {
         }
         self.buffer_manager
             .set_active_index(tutorial.original_buffer_index);
-        self.sync_with_window();
+        self.select_window_buffer();
         self.mode = Mode::Normal;
         self.highlight_cache.clear();
         self.layout_cache.borrow_mut().clear();
@@ -4428,9 +4350,6 @@ impl Editor {
             return Ok(());
         };
         if index != self.buffer_manager.active_index() {
-            if let Some(window) = self.window_manager.active_window_mut() {
-                window.buffer_index = index;
-            }
             self.set_current_buffer(buffer, index).await?;
         }
         let contents = self.current_buffer().contents();
@@ -4454,35 +4373,28 @@ impl Editor {
         Ok(())
     }
 
-    /// Synchronizes the editor's state with the active window
-    fn sync_with_window(&mut self) {
-        if let Some(window) = self.window_manager.active_window() {
-            self.buffer_manager.set_active_index(window.buffer_index);
-            self.vtop = window.vtop;
-            self.vleft = window.vleft;
-            self.skipcol = window.skipcol;
-            self.wrap = window.wrap;
-            self.cx = window.cx;
-            self.cy = window.cy;
-            self.cursor_goal = window.cursor_goal;
-            self.vx = window.vx;
-        }
-        self.reconcile_markdown_link_destinations();
+    fn window(&self) -> &crate::window::Window {
+        self.window_manager
+            .active_window()
+            .expect("editor has a focused window")
     }
 
-    /// Synchronizes the active window with the editor's state
-    fn sync_to_window(&mut self) {
-        let view = self.editor_view_state();
-        if let Some(window) = self.window_manager.active_window_mut() {
-            view.project(window, self.buffer_manager.active_index());
-        }
+    fn window_mut(&mut self) -> &mut crate::window::Window {
+        self.window_manager
+            .active_window_mut()
+            .expect("editor has a focused window")
+    }
+
+    fn select_window_buffer(&mut self) {
+        self.buffer_manager
+            .set_active_index(self.window().buffer_index);
         self.reconcile_markdown_link_destinations();
     }
 
     fn active_buffer_view(&self) -> ActiveBufferView {
         ActiveBufferView {
             id: self.current_buffer().id(),
-            view: self.editor_view_state(),
+            view: self.window().view(),
         }
     }
 
@@ -4493,29 +4405,8 @@ impl Editor {
             };
             self.select_buffer_for_edit(index);
         }
-        let view = saved.view;
-        self.vtop = view.vtop;
-        self.vleft = view.vleft;
-        self.skipcol = view.skipcol;
-        self.cy = view.cy;
-        self.cx = view.cx;
-        self.vx = view.vx;
-        self.cursor_goal = view.cursor_goal;
-        self.wrap = view.wrap;
+        saved.view.restore(self.window_mut());
         self.check_bounds();
-    }
-
-    fn editor_view_state(&self) -> EditorViewState {
-        EditorViewState {
-            cx: self.cx,
-            vx: self.vx,
-            cursor_goal: self.cursor_goal,
-            vtop: self.vtop,
-            vleft: self.vleft,
-            skipcol: self.skipcol,
-            cy: self.cy,
-            wrap: self.wrap,
-        }
     }
 
     fn rendered_viewport(&self) -> Option<RenderedViewport> {
@@ -4523,10 +4414,10 @@ impl Editor {
         Some(RenderedViewport {
             buffer_id: self.current_buffer().id(),
             revision: self.current_buffer().revision(),
-            vtop: self.vtop,
-            vleft: self.vleft,
-            skipcol: self.skipcol,
-            wrap: self.wrap,
+            vtop: self.window().vtop,
+            vleft: self.window().vleft,
+            skipcol: self.window().skipcol,
+            wrap: self.window().wrap,
             terminal_size: self.size,
             bounds: (
                 window.position.x,
@@ -4552,13 +4443,6 @@ impl Editor {
         })
     }
 
-    fn active_window_with_editor_view(&self) -> Option<crate::window::Window> {
-        let mut window = self.window_manager.active_window()?.clone();
-        self.editor_view_state()
-            .project(&mut window, self.buffer_manager.active_index());
-        Some(window)
-    }
-
     fn finish_cursor_motion(
         &mut self,
         buffer: &mut RenderBuffer,
@@ -4572,7 +4456,6 @@ impl Editor {
         // instead of drawing a pre-scroll frame that check_bounds immediately
         // invalidates.
         self.check_bounds();
-        self.sync_to_window();
         let viewport_changed = self.last_rendered_viewport != self.rendered_viewport();
 
         if self.render_is_deferred() {
@@ -4608,9 +4491,10 @@ impl Editor {
         self.stdout.flush()?;
         if let Some(trace) = &mut self.input_trace {
             let buffer = self.buffer_manager.active_buffer().expect("active buffer");
+            let window = self.window_manager.active_window().expect("focused window");
             trace.flushed(
-                (self.cx, self.vtop + self.cy),
-                (self.vleft, self.vtop),
+                (window.cx, window.vtop + window.cy),
+                (window.vleft, window.vtop),
                 buffer.id().as_u64(),
                 buffer.revision(),
             );
@@ -4629,9 +4513,8 @@ impl Editor {
         }
 
         self.clear_pane_zoom();
-        self.sync_to_window();
         self.window_manager.set_active(window_id);
-        self.sync_with_window();
+        self.select_window_buffer();
         true
     }
 
@@ -4929,7 +4812,6 @@ impl Editor {
         }
         self.persist_panel_layout(id);
         self.apply_panel_layout();
-        self.sync_with_window();
         true
     }
 
@@ -5011,7 +4893,6 @@ impl Editor {
         }
         if live_changed {
             self.apply_panel_layout();
-            self.sync_with_window();
         }
         live_changed || preference_changed
     }
@@ -5132,18 +5013,13 @@ impl Editor {
                 self.set_panel_size(id, *side, current_size.saturating_add_signed(size_delta))
             }
             DividerResizeTarget::Window { divider } => {
-                self.sync_to_window();
                 let Some(span) = self.window_manager.divider_span(divider) else {
                     return false;
                 };
                 let position = span.moved_by(delta);
-                let resized = self
-                    .window_manager
-                    .resize_divider(divider, position.x, position.y);
-                if resized {
-                    self.sync_with_window();
-                }
-                resized
+
+                self.window_manager
+                    .resize_divider(divider, position.x, position.y)
             }
         }
     }
@@ -5224,7 +5100,7 @@ impl Editor {
         update: impl FnOnce(&mut WindowManager) -> Option<()>,
     ) -> bool {
         self.clear_pane_zoom();
-        self.sync_to_window();
+        self.remember_window_positions();
         let previous_windows = self
             .window_manager
             .windows()
@@ -5234,7 +5110,12 @@ impl Editor {
         let previous_buffer = self.current_buffer().id();
         let previous_inline = self.active_inline_comment();
         if update(&mut self.window_manager).is_some() {
-            self.sync_with_window();
+            self.select_window_buffer();
+            if !previous_windows.contains(&self.window().id)
+                && self.current_buffer().id() != previous_buffer
+            {
+                self.show_buffer_in_window();
+            }
             self.inline_comment_selections
                 .retain(|(window, buffer), _| {
                     self.window_manager.window(*window).is_some()
@@ -5376,7 +5257,6 @@ impl Editor {
         if self.resize_learn_layout(terminal_size) {
             return;
         }
-        self.sync_to_window();
         self.configure_pane_presentation(terminal_size);
         let (reserved_left, reserved_right) = self.reserved_panel_widths(terminal_size.0);
         let (reserved_top, reserved_bottom) = self.reserved_panel_heights(terminal_size.1);
@@ -5393,7 +5273,6 @@ impl Editor {
                     .saturating_sub(reserved_bottom),
             ),
         );
-        self.sync_with_window();
     }
 
     fn resize_terminal_surface(&mut self, width: u16, height: u16, buffer: &mut RenderBuffer) {
@@ -5407,21 +5286,14 @@ impl Editor {
         // A smaller viewport must scroll to the cursor, not move the cursor
         // to an earlier buffer line. Preserve inactive split positions too.
         for window in self.window_manager.windows_mut() {
-            let cursor_line = window.vtop.saturating_add(window.cy);
             let top = if self.buffer_manager[window.buffer_index].directory.is_some() {
                 crate::buffer::directory::Directory::header_height(window.inner_height())
             } else {
                 self.window_bar_manager.reserved_top_height(window.id)
             };
             let height = window.inner_height().saturating_sub(top);
-            let cursor_row = window.cy.min(height.saturating_sub(1));
-            if cursor_row != window.cy {
-                window.vtop = cursor_line.saturating_sub(cursor_row);
-                window.cy = cursor_row;
-                window.skipcol = 0;
-            }
+            window.fit_height(height);
         }
-        self.sync_with_window();
         self.invalidate_terminal_render_state(buffer);
 
         let viewport_width = self.vwidth();
@@ -5785,18 +5657,18 @@ impl Editor {
     }
 
     fn plugin_viewport_layout_payload(&self) -> Value {
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return json!({
                 "buffer_index": self.buffer_manager.active_index(),
                 "window_id": self.window_manager.active_stable_window_id().map(|id| id.0),
                 "rows": [],
             });
         };
-        let layout = self.layout_for_window(&window);
+        let layout = self.layout_for_window(window);
         let buffer = &self.buffer_manager[window.buffer_index];
-        let gutter_width = self.gutter_width_for_window(&window);
+        let gutter_width = self.gutter_width_for_window(window);
         let content_start = gutter_width + 1;
-        let content_width = self.window_content_width(&window);
+        let content_width = self.window_content_width(window);
         let indentation = self.indentation();
         let mut indentation_key = String::with_capacity(layout.rows.len() * 8);
         let rows = layout
@@ -5842,20 +5714,15 @@ impl Editor {
             "buffer_index": window.buffer_index,
             "window_id": window.id.0,
             "width": window.inner_width(),
-            "height": self.window_content_height(&window),
-            "content_top": self.window_content_top(&window),
+            "height": self.window_content_height(window),
+            "content_top": self.window_content_top(window),
             "content_start": content_start,
             "content_width": content_width,
             "vtop": window.vtop,
             "vleft": window.vleft,
             "skipcol": window.skipcol,
             "wrap": window.wrap,
-            "cursor": {
-                "x": window.cx,
-                "y": window.vtop + window.cy,
-                "lsp_character": self.lsp_character_for_cursor(window.buffer_index, window.vtop + window.cy, window.cx),
-                "screen_row": window.cy,
-            },
+            "cursor":self.plugin_cursor(window).viewport(window.cy),
             "indentation": {
                 "shift_width": indentation.shift_width,
                 "tab_width": indentation.tab_width,
@@ -5887,6 +5754,15 @@ impl Editor {
         Ok(())
     }
 
+    fn plugin_cursor(&self, window: &crate::window::Window) -> plugin::host::PluginCursor {
+        let y = window.cursor_line();
+        plugin::host::PluginCursor {
+            x: window.cx,
+            y,
+            lsp_character: self.lsp_character_for_cursor(window.buffer_index, y, window.cx),
+        }
+    }
+
     fn plugin_windows_payload(&self) -> Value {
         let active_id = self.window_manager.active_stable_window_id();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -5897,9 +5773,7 @@ impl Editor {
             .into_iter()
             .filter_map(|window| {
                 let buffer = self.buffer_manager.get(window.buffer_index)?;
-                let cursor_y = window.vtop + window.cy;
-                let lsp_character =
-                    self.lsp_character_for_cursor(window.buffer_index, cursor_y, window.cx);
+                let cursor=self.plugin_cursor(window);
                 let content_top = self.window_content_top(window);
                 let content_width = self.window_content_width(window);
                 let content_height = self.window_content_height(window);
@@ -5946,15 +5820,8 @@ impl Editor {
                         "top": window.vtop,
                         "left": window.vleft,
                     },
-                    "cursor": {
-                        "x": window.cx,
-                        "y": cursor_y,
-                        "lsp_character": lsp_character,
-                    },
-                    "lsp_position": {
-                        "line": cursor_y,
-                        "character": lsp_character,
-                    },
+                    "cursor":cursor,
+                    "lsp_position":cursor.lsp_position(),
                 }))
             })
             .collect::<Vec<_>>();
@@ -6016,7 +5883,7 @@ impl Editor {
     }
 
     pub fn cursor_position(&self) -> (usize, usize) {
-        (self.vx + self.cx, self.cy)
+        (self.window().vx + self.window().cx, self.window().cy)
     }
 
     /// Returns the display width of the current line
@@ -6092,7 +5959,7 @@ impl Editor {
     /// Returns the display width of the current line in columns
     #[allow(dead_code)]
     fn line_display_width(&self) -> usize {
-        if let Some(line) = self.viewport_line(self.cy) {
+        if let Some(line) = self.viewport_line(self.window().cy) {
             let line = line.trim_end_matches('\n');
             return display_width_with_tabs(line, self.active_tab_width());
         }
@@ -6125,7 +5992,7 @@ impl Editor {
 
     /// Returns the current buffer y position
     fn buffer_line(&self) -> usize {
-        self.vtop + self.cy
+        self.window().cursor_line()
     }
 
     /// Returns the buffer URI
@@ -6134,7 +6001,7 @@ impl Editor {
     }
 
     fn viewport_line(&self, n: usize) -> Option<String> {
-        let buffer_line = self.vtop + n;
+        let buffer_line = self.window().vtop + n;
         self.current_buffer().get(buffer_line)
     }
 
@@ -6402,21 +6269,21 @@ impl Editor {
 
         // otherwise, clear the line
         let text = " ".repeat(self.vwidth().saturating_sub(x));
-        buffer.set_text(x, line_num - self.vtop, &text, &self.theme.style);
+        buffer.set_text(x, line_num - self.window().vtop, &text, &self.theme.style);
 
         let prefix = "■".repeat(diagnostics.len());
         let msg = diagnostics[0].message.replace("\n", " ");
         let msg = format!("{} {}", prefix, msg);
-        buffer.set_text(x, line_num - self.vtop, &msg, &hint_style);
+        buffer.set_text(x, line_num - self.window().vtop, &msg, &hint_style);
     }
 
     // pub fn draw_viewport(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-    //     let vbuffer = self.current_buffer().viewport(self.vtop, self.vheight());
+    //     let vbuffer = self.current_buffer().viewport(self.window().vtop, self.vheight());
     //     let style_info = self.highlight(&vbuffer)?;
     //     let vheight = self.vheight();
     //     let default_style = self.theme.style.clone();
     //
-    //     let mut x = self.vx;
+    //     let mut x = self.window().vx;
     //     let mut y = 0;
     //     let mut iter = vbuffer.chars().enumerate().peekable();
     //
@@ -6427,7 +6294,7 @@ impl Editor {
     //                 x += 1;
     //             }
     //             self.fill_line(buffer, x, y, &default_style);
-    //             x = self.vx;
+    //             x = self.window().vx;
     //             y += 1;
     //             if y > vheight {
     //                 break;
@@ -6446,7 +6313,7 @@ impl Editor {
     //     }
     //
     //     while y < vheight {
-    //         self.fill_line(buffer, self.vx, y, &default_style);
+    //         self.fill_line(buffer, self.window().vx, y, &default_style);
     //         y += 1;
     //     }
     //
@@ -6463,7 +6330,7 @@ impl Editor {
             if self.is_within_viewport(*l) {
                 let line = self.current_buffer().get(*l);
                 let len = line.clone().map(|l| l.len()).unwrap_or(0);
-                let y = l - self.vtop;
+                let y = l - self.window().vtop;
                 let x = self.gutter_width() + len + 5;
                 // fill the rest of the line with spaces:
                 let msg = " ".repeat(self.size.0 as usize - x);
@@ -6477,8 +6344,8 @@ impl Editor {
         //     return;
         // }
 
-        for line in self.vtop..=self.vtop + self.vheight() {
-            self.draw_line_diagnostics(buffer, self.vtop + line);
+        for line in self.window().vtop..=self.window().vtop + self.vheight() {
+            self.draw_line_diagnostics(buffer, self.window().vtop + line);
         }
     }
 
@@ -6530,7 +6397,7 @@ impl Editor {
         if buffer.is_ascii() {
             let contents = buffer.contents_snapshot();
             let Some(line) = contents.get_line(self.buffer_line()) else {
-                return self.cx;
+                return self.window().cx;
             };
             let mut length = line.len_chars();
             if line.get_char(length.saturating_sub(1)) == Some('\n') {
@@ -6539,7 +6406,7 @@ impl Editor {
             if line.get_char(length.saturating_sub(1)) == Some('\r') {
                 length -= 1;
             }
-            let cursor = self.cx.min(length);
+            let cursor = self.window().cx.min(length);
             if line
                 .slice(..cursor)
                 .chunks()
@@ -6551,16 +6418,16 @@ impl Editor {
         if let Some(line) = self.current_line_contents() {
             return grapheme_to_column_with_tabs(
                 trim_line_ending(&line),
-                self.cx,
+                self.window().cx,
                 self.active_tab_width(),
             );
         }
 
-        self.cx
+        self.window().cx
     }
 
     fn refresh_cursor_goal(&mut self) {
-        self.cursor_goal = CursorGoal::DisplayCol(self.current_cursor_display_col());
+        self.window_mut().cursor_goal = CursorGoal::DisplayCol(self.current_cursor_display_col());
     }
 
     fn line_goal_limit(&self, line: &str) -> usize {
@@ -6611,12 +6478,12 @@ impl Editor {
     }
 
     fn apply_cursor_goal_to_current_line(&mut self) {
-        if let CursorGoal::ScreenCol { display_col, .. } = self.cursor_goal {
-            self.cursor_goal = CursorGoal::DisplayCol(display_col);
+        if let CursorGoal::ScreenCol { display_col, .. } = self.window().cursor_goal {
+            self.window_mut().cursor_goal = CursorGoal::DisplayCol(display_col);
         }
         if let Some(line) = self.current_line_contents() {
             let line = trim_line_ending(&line);
-            self.cx = self.grapheme_for_cursor_goal(line, self.cursor_goal);
+            self.window_mut().cx = self.grapheme_for_cursor_goal(line, self.window().cursor_goal);
         }
     }
 
@@ -6624,7 +6491,8 @@ impl Editor {
         let line_index = self.buffer_line();
         let line = self.current_line_contents()?;
         let line = trim_line_ending(&line);
-        let display_col = grapheme_to_column_with_tabs(line, self.cx, self.active_tab_width());
+        let display_col =
+            grapheme_to_column_with_tabs(line, self.window().cx, self.active_tab_width());
         let window = self.window_manager.active_window()?;
         let layout = self.layout_for_window(window);
         layout.segment_for_cursor(line_index, display_col).cloned()
@@ -6644,7 +6512,7 @@ impl Editor {
         let Some(line) = self.current_buffer().get(line_index) else {
             return Vec::new();
         };
-        if !self.wrap {
+        if !self.window().wrap {
             return display_layout::nowrap_line_segment(
                 trim_line_ending(&line),
                 line_index,
@@ -6700,7 +6568,7 @@ impl Editor {
             return Vec::new();
         };
         let line = trim_line_ending(&line);
-        if !self.wrap {
+        if !self.window().wrap {
             return display_layout::nowrap_line_segment(
                 line,
                 line_index,
@@ -6717,10 +6585,10 @@ impl Editor {
     }
 
     fn visible_cursor_segment(&self, line_index: usize, display_col: usize) -> bool {
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return false;
         };
-        self.layout_for_window(&window)
+        self.layout_for_window(window)
             .rows
             .iter()
             .any(|segment| segment.line == line_index && segment.contains_cursor_col(display_col))
@@ -6731,8 +6599,8 @@ impl Editor {
         line_index: usize,
         display_col: usize,
     ) -> Option<(usize, std::ops::RangeInclusive<usize>)> {
-        let window = self.active_window_with_editor_view()?;
-        let layout = self.layout_for_window(&window);
+        let window = self.window_manager.active_window()?;
+        let layout = self.layout_for_window(window);
         let segment = layout.rows.iter().find(|segment| {
             segment.line == line_index && segment.contains_cursor_col(display_col)
         })?;
@@ -6763,16 +6631,16 @@ impl Editor {
     /// A wheel gesture owns the viewport. Move an offscreen cursor onto the
     /// nearest visible source segment instead of scrolling back to find it.
     fn clamp_cursor_to_scrolled_viewport(&mut self) {
-        if !self.wrap
+        if !self.window().wrap
             && !self.has_inline_comments(self.current_buffer().id())
             && !(self.active_has_markdown_tables() || self.active_has_markdown_images())
         {
             return;
         }
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return;
         };
-        let layout = self.layout_for_window(&window);
+        let layout = self.layout_for_window(window);
         let Some(bounds) = self.viewport_cursor_row_bounds(&layout) else {
             return;
         };
@@ -6797,7 +6665,7 @@ impl Editor {
         else {
             return;
         };
-        self.cy = target.line.saturating_sub(self.vtop);
+        self.window_mut().cy = target.line.saturating_sub(self.window().vtop);
         let end_col = if target.last_segment && self.is_insert() {
             target.end_col
         } else {
@@ -6813,7 +6681,7 @@ impl Editor {
     /// Soft-wrapped continuations are screen rows. Red does not fold, so a
     /// count never skips a closed fold; every buffer line still participates.
     fn viewport_uses_screen_lines(&self) -> bool {
-        self.wrap
+        self.window().wrap
             || self.has_inline_comments(self.current_buffer().id())
             || self.active_has_markdown_tables()
     }
@@ -6849,10 +6717,10 @@ impl Editor {
     }
 
     fn half_page_can_scroll_down(&self) -> bool {
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return false;
         };
-        let layout = self.layout_for_window(&window);
+        let layout = self.layout_for_window(window);
         let height = self.vheight().max(1);
         if layout.screen_height() < height {
             return false;
@@ -6879,14 +6747,16 @@ impl Editor {
         if down {
             let target_line = self.buffer_line().saturating_add(distance).min(last_line);
             let max_vtop = last_line.saturating_sub(self.vheight().saturating_sub(1));
-            self.vtop = self.vtop.saturating_add(distance).min(max_vtop);
-            self.cy = target_line.saturating_sub(self.vtop);
+            let focused = self.window_mut();
+            focused.vtop = focused.vtop.saturating_add(distance).min(max_vtop);
+            focused.cy = target_line.saturating_sub(focused.vtop);
         } else {
             let target_line = self.buffer_line().saturating_sub(distance);
-            self.vtop = self.vtop.saturating_sub(distance);
-            self.cy = target_line.saturating_sub(self.vtop);
+            let focused = self.window_mut();
+            focused.vtop = focused.vtop.saturating_sub(distance);
+            focused.cy = target_line.saturating_sub(focused.vtop);
         }
-        self.skipcol = 0;
+        self.window_mut().skipcol = 0;
     }
 
     fn scroll_half_page_screen_lines(&mut self, down: bool, distance: usize) {
@@ -6918,9 +6788,9 @@ impl Editor {
             }
         }
 
-        self.cy = target.line.saturating_sub(self.vtop);
+        self.window_mut().cy = target.line.saturating_sub(self.window().vtop);
         self.move_to_display_col_on_current_line(target.display_col);
-        self.cursor_goal = CursorGoal::ScreenCol {
+        self.window_mut().cursor_goal = CursorGoal::ScreenCol {
             screen_col: target.screen_col,
             display_col: self.current_cursor_display_col(),
         };
@@ -6932,10 +6802,10 @@ impl Editor {
         let column = self.current_cursor_display_col();
         for _ in 0..self.vheight().saturating_add(4).max(1) {
             if self.visible_cursor_segment(line, column) {
-                self.cy = line.saturating_sub(self.vtop);
+                self.window_mut().cy = line.saturating_sub(self.window().vtop);
                 return;
             }
-            let moved = if line < self.vtop {
+            let moved = if line < self.window().vtop {
                 self.scroll_wrapped_viewport_up_one_screen_line()
             } else if !self.half_page_can_scroll_down() {
                 false
@@ -6945,7 +6815,7 @@ impl Editor {
             if !moved {
                 break;
             }
-            self.cy = line.saturating_sub(self.vtop);
+            self.window_mut().cy = line.saturating_sub(self.window().vtop);
         }
     }
 
@@ -6961,7 +6831,7 @@ impl Editor {
                 } else {
                     self.scroll_wrapped_viewport_up_one_screen_line()
                 };
-                self.cy = cursor_line.saturating_sub(self.vtop);
+                self.window_mut().cy = cursor_line.saturating_sub(self.window().vtop);
                 if !moved {
                     break;
                 }
@@ -6979,60 +6849,69 @@ impl Editor {
         if down {
             let last_line = self.last_navigable_line();
             let max_vtop = last_line.saturating_sub(viewport_height.saturating_sub(1));
-            let old_vtop = self.vtop;
-            let new_vtop = self.vtop.saturating_add(lines).min(max_vtop);
+            let old_vtop = self.window().vtop;
+            let new_vtop = self.window().vtop.saturating_add(lines).min(max_vtop);
             let scrolled_lines = new_vtop.saturating_sub(old_vtop);
             if scrolled_lines > 0 {
-                self.vtop = new_vtop;
-                self.cy = self.cy.saturating_sub(scrolled_lines).max(scrolloff);
-                self.skipcol = 0;
+                self.window_mut().vtop = new_vtop;
+                self.window_mut().cy = self
+                    .window()
+                    .cy
+                    .saturating_sub(scrolled_lines)
+                    .max(scrolloff);
+                self.window_mut().skipcol = 0;
             }
         } else {
-            let old_vtop = self.vtop;
-            self.vtop = self.vtop.saturating_sub(lines);
-            let scrolled_lines = old_vtop - self.vtop;
+            let old_vtop = self.window().vtop;
+            self.window_mut().vtop = self.window().vtop.saturating_sub(lines);
+            let scrolled_lines = old_vtop - self.window().vtop;
             if scrolled_lines > 0 {
                 let max_cy = viewport_height.saturating_sub(scrolloff).saturating_sub(1);
-                self.cy = self.cy.saturating_add(scrolled_lines).min(max_cy);
-                self.skipcol = 0;
+                let focused = self.window_mut();
+                focused.cy = focused.cy.saturating_add(scrolled_lines).min(max_cy);
+                focused.skipcol = 0;
             }
         }
     }
 
     fn scroll_wrapped_viewport_down_one_screen_line(&mut self) -> bool {
-        if !self.wrap
+        if !self.window().wrap
             && !self.has_inline_comments(self.current_buffer().id())
             && !(self.active_has_markdown_tables() || self.active_has_markdown_images())
         {
             return false;
         }
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return false;
         };
-        let layout = self.layout_for_window(&window);
+        let layout = self.layout_for_window(window);
         let Some(next_top) = layout.rows.get(1).cloned() else {
             return false;
         };
 
-        self.vtop = next_top.line;
-        self.skipcol = next_top.start_col;
+        let focused = self.window_mut();
+        focused.vtop = next_top.line;
+        focused.skipcol = next_top.start_col;
         true
     }
 
     fn scroll_wrapped_viewport_up_one_screen_line(&mut self) -> bool {
-        if !self.wrap
+        if !self.window().wrap
             && !self.has_inline_comments(self.current_buffer().id())
             && !(self.active_has_markdown_tables() || self.active_has_markdown_images())
         {
             return false;
         }
 
-        if !self.wrap && !(self.active_has_markdown_tables() || self.active_has_markdown_images()) {
-            let Some(previous_line) = self.vtop.checked_sub(1) else {
+        if !self.window().wrap
+            && !(self.active_has_markdown_tables() || self.active_has_markdown_images())
+        {
+            let Some(previous_line) = self.window().vtop.checked_sub(1) else {
                 return false;
             };
-            self.vtop = previous_line;
-            self.skipcol = 0;
+            let focused = self.window_mut();
+            focused.vtop = previous_line;
+            focused.skipcol = 0;
             return true;
         }
 
@@ -7041,24 +6920,24 @@ impl Editor {
             return false;
         }
 
-        if self.skipcol > 0 {
-            let segments = self.wrapped_line_segments_for_width(self.vtop, width);
+        if self.window().skipcol > 0 {
+            let segments = self.wrapped_line_segments_for_width(self.window().vtop, width);
             let current_index = segments
                 .iter()
-                .position(|segment| segment.start_col >= self.skipcol)
+                .position(|segment| segment.start_col >= self.window().skipcol)
                 .unwrap_or(segments.len());
             let Some(previous) = current_index
                 .checked_sub(1)
                 .and_then(|index| segments.get(index))
             else {
-                self.skipcol = 0;
+                self.window_mut().skipcol = 0;
                 return true;
             };
-            self.skipcol = previous.start_col;
+            self.window_mut().skipcol = previous.start_col;
             return true;
         }
 
-        let Some(previous_line) = self.vtop.checked_sub(1) else {
+        let Some(previous_line) = self.window().vtop.checked_sub(1) else {
             return false;
         };
         let segments = self.wrapped_line_segments_for_width(previous_line, width);
@@ -7066,8 +6945,9 @@ impl Editor {
             return false;
         };
 
-        self.vtop = previous_top.line;
-        self.skipcol = previous_top.start_col;
+        let focused = self.window_mut();
+        focused.vtop = previous_top.line;
+        focused.skipcol = previous_top.start_col;
         true
     }
 
@@ -7084,7 +6964,7 @@ impl Editor {
             self.last_navigable_line()
         };
 
-        if !self.wrap
+        if !self.window().wrap
             && !self.has_inline_comments(self.current_buffer().id())
             && !(self.active_has_markdown_tables() || self.active_has_markdown_images())
         {
@@ -7095,25 +6975,26 @@ impl Editor {
                 .min(height.saturating_sub(1) / 2);
             let top_margin = scrolloff.min(line_index);
             let bottom_margin = scrolloff.min(last_line.saturating_sub(line_index));
-            let safe_start = self.vtop.saturating_add(top_margin);
+            let safe_start = self.window().vtop.saturating_add(top_margin);
             let safe_end = self
+                .window()
                 .vtop
                 .saturating_add(height.saturating_sub(1))
                 .saturating_sub(bottom_margin);
             if (safe_start..=safe_end).contains(&line_index) {
-                self.cy = line_index.saturating_sub(self.vtop);
+                self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
                 return;
             }
 
-            let viewport_start = self.vtop;
-            let viewport_end = self.vtop.saturating_add(height.saturating_sub(1));
+            let viewport_start = self.window().vtop;
+            let viewport_end = self.window().vtop.saturating_add(height.saturating_sub(1));
             let distance = if line_index < viewport_start {
                 viewport_start - line_index
             } else {
                 line_index.saturating_sub(viewport_end)
             };
             let max_vtop = last_line.saturating_sub(height.saturating_sub(1));
-            self.vtop = if distance >= height {
+            self.window_mut().vtop = if distance >= height {
                 line_index
                     .saturating_sub(height.saturating_sub(1) / 2)
                     .min(max_vtop)
@@ -7126,7 +7007,7 @@ impl Editor {
                     .saturating_sub(height)
                     .min(max_vtop)
             };
-            self.cy = line_index.saturating_sub(self.vtop);
+            self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
             return;
         }
 
@@ -7136,22 +7017,23 @@ impl Editor {
             .map(|line| {
                 grapheme_to_column_with_tabs(
                     trim_line_ending(&line),
-                    self.cx,
+                    self.window().cx,
                     self.active_tab_width(),
                 )
             })
-            .unwrap_or(self.cx);
+            .unwrap_or(self.window().cx);
         let target_is_below =
             if let Some((row, margin)) = self.cursor_row_and_margin(line_index, display_col) {
                 if margin.contains(&row) {
-                    self.cy = line_index.saturating_sub(self.vtop);
+                    self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
                     return;
                 }
                 // A visible cursor in the top margin needs an earlier viewport,
                 // even when its source line is below vtop.
                 row > *margin.end()
             } else {
-                line_index > self.vtop || (line_index == self.vtop && display_col >= self.skipcol)
+                line_index > self.window().vtop
+                    || (line_index == self.window().vtop && display_col >= self.window().skipcol)
             };
         for _ in 0..height {
             let scrolled = if target_is_below {
@@ -7162,7 +7044,7 @@ impl Editor {
             if !scrolled {
                 break;
             }
-            self.cy = line_index.saturating_sub(self.vtop);
+            self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
             if self
                 .cursor_row_and_margin(line_index, display_col)
                 .is_some_and(|(row, margin)| margin.contains(&row))
@@ -7171,8 +7053,8 @@ impl Editor {
             }
         }
 
-        self.vtop = line_index;
-        self.skipcol = if self.wrap {
+        self.window_mut().vtop = line_index;
+        self.window_mut().skipcol = if self.window().wrap {
             let width = self.active_content_width();
             self.wrapped_line_segments_for_width(line_index, width)
                 .into_iter()
@@ -7190,8 +7072,9 @@ impl Editor {
 
         for _ in 0..height {
             let needs_backfill = self
-                .active_window_with_editor_view()
-                .is_some_and(|window| self.layout_for_window(&window).screen_height() < height);
+                .window_manager
+                .active_window()
+                .is_some_and(|window| self.layout_for_window(window).screen_height() < height);
             if !needs_backfill {
                 break;
             }
@@ -7199,7 +7082,7 @@ impl Editor {
                 break;
             }
         }
-        self.cy = line_index.saturating_sub(self.vtop);
+        self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
     }
 
     fn ensure_wrapped_cursor_segment_visible(&mut self, delta: isize) {
@@ -7223,7 +7106,7 @@ impl Editor {
             if !scroll_once(self) {
                 break;
             }
-            self.cy = line_index.saturating_sub(self.vtop);
+            self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
         }
     }
 
@@ -7243,7 +7126,7 @@ impl Editor {
         let current = &segments[current_index];
         // Preserve the screen column across rows: with break-indent the same
         // screen x maps to different line columns on different rows.
-        let screen_col = match self.cursor_goal {
+        let screen_col = match self.window().cursor_goal {
             CursorGoal::ScreenCol { screen_col, .. } => screen_col,
             _ => current.screen_col_for_display_col(display_col, width),
         };
@@ -7339,13 +7222,14 @@ impl Editor {
     fn move_to_display_col_on_current_line(&mut self, display_col: usize) {
         if let Some(line) = self.current_line_contents() {
             let line = line.trim_end_matches('\n');
-            self.cx = self.grapheme_for_cursor_goal(line, CursorGoal::DisplayCol(display_col));
+            self.window_mut().cx =
+                self.grapheme_for_cursor_goal(line, CursorGoal::DisplayCol(display_col));
         }
     }
 
     fn move_to_screen_line_start(&mut self) {
-        if !self.wrap {
-            self.cx = 0;
+        if !self.window().wrap {
+            self.window_mut().cx = 0;
             return;
         }
 
@@ -7355,8 +7239,8 @@ impl Editor {
     }
 
     fn move_to_screen_line_end(&mut self) {
-        if !self.wrap {
-            self.cx = self.line_length().saturating_sub(1);
+        if !self.window().wrap {
+            self.window_mut().cx = self.line_length().saturating_sub(1);
             return;
         }
 
@@ -7366,9 +7250,9 @@ impl Editor {
     }
 
     fn move_to_screen_line_first_non_blank(&mut self) {
-        if !self.wrap {
+        if !self.window().wrap {
             if let Some(line) = self.current_line_contents() {
-                self.cx = line
+                self.window_mut().cx = line
                     .trim_end_matches('\n')
                     .graphemes(true)
                     .position(|grapheme| !grapheme.chars().all(char::is_whitespace))
@@ -7403,17 +7287,18 @@ impl Editor {
         let line_index = self.buffer_line();
         let display_col = self.current_cursor_display_col();
         let width = self.active_content_width();
-        if self.wrap {
+        if self.window().wrap {
             if let Some(target) =
                 self.wrapped_screen_line_target(line_index, display_col, delta, width, false)
             {
-                if target.line < self.vtop {
-                    self.vtop = target.line;
-                    self.skipcol = 0;
+                if target.line < self.window().vtop {
+                    let focused = self.window_mut();
+                    focused.vtop = target.line;
+                    focused.skipcol = 0;
                 }
-                self.cy = target.line.saturating_sub(self.vtop);
+                self.window_mut().cy = target.line.saturating_sub(self.window().vtop);
                 self.move_to_display_col_on_current_line(target.display_col);
-                self.cursor_goal = CursorGoal::ScreenCol {
+                self.window_mut().cursor_goal = CursorGoal::ScreenCol {
                     screen_col: target.screen_col,
                     display_col: self.current_cursor_display_col(),
                 };
@@ -7501,6 +7386,27 @@ impl Editor {
                 | Action::ViewLogs
                 | Action::SetCursor(_, _)
                 | Action::SetWaitingKey(_)
+                | Action::NextWindow
+                | Action::PreviousWindow
+                | Action::MoveWindowUp
+                | Action::MoveWindowDown
+                | Action::MoveWindowLeft
+                | Action::MoveWindowRight
+                | Action::MoveWindowToLeft
+                | Action::MoveWindowToBottom
+                | Action::MoveWindowToTop
+                | Action::MoveWindowToRight
+                | Action::SplitHorizontal
+                | Action::SplitVertical
+                | Action::CloseWindow
+                | Action::OnlyWindow
+                | Action::BalanceWindows
+                | Action::MaximizeWindow
+                | Action::TogglePaneZoom
+                | Action::ResizeWindowLeft(_)
+                | Action::ResizeWindowRight(_)
+                | Action::ResizeWindowUp(_)
+                | Action::ResizeWindowDown(_)
         )
     }
 
@@ -7513,12 +7419,12 @@ impl Editor {
 
         EditorEventSnapshot {
             mode: self.mode,
-            cx: self.cx,
-            y: self.cy + self.vtop,
-            vtop: self.vtop,
-            vleft: self.vleft,
-            skipcol: self.skipcol,
-            wrap: self.wrap,
+            cx: self.window().cx,
+            y: self.window().cursor_line(),
+            vtop: self.window().vtop,
+            vleft: self.window().vleft,
+            skipcol: self.window().skipcol,
+            wrap: self.window().wrap,
             width,
             height,
             buffer_index: self.buffer_manager.active_index(),
@@ -7580,29 +7486,16 @@ impl Editor {
             || before.width != after.width
             || before.height != after.height;
         let windows_changed = layout_changed || buffer_changed;
-        let updated_cursor_only = cursor_changed
-            && !viewport_changed
-            && !windows_changed
-            && before.buffer_revision == after.buffer_revision
-            && self.active_window_with_editor_view().is_some_and(|window| {
-                runtime.update_viewport_cursor(json!({
-                    "x": window.cx,
-                    "y": window.vtop + window.cy,
-                    "lsp_character": self.lsp_character_for_cursor(
-                        window.buffer_index,
-                        window.vtop + window.cy,
-                        window.cx,
-                    ),
-                    "screen_row": window.cy,
-                }))
-            });
-        if !updated_cursor_only {
-            self.refresh_plugin_snapshots(
-                runtime,
-                cursor_changed || viewport_changed,
-                windows_changed,
-                false,
-            )?;
+        if windows_changed || before.buffer_revision != after.buffer_revision {
+            self.refresh_plugin_snapshots(runtime, true, true, true)?;
+        } else if cursor_changed || viewport_changed {
+            let window = self.window();
+            let cursor = self.plugin_cursor(window);
+            let byte_column = self.current_buffer().byte_column(cursor.y, cursor.x);
+            let patched = runtime.patch_focused_view(window, &cursor, byte_column);
+            if viewport_changed || !patched {
+                self.refresh_plugin_snapshots(runtime, true, !patched, !patched)?;
+            }
         }
 
         if before.windows != after.windows {
@@ -7745,7 +7638,9 @@ impl Editor {
     }
 
     fn check_bounds(&mut self) -> bool {
-        let old_position = (self.cx, self.cy, self.vtop);
+        let old_position = (self.window().cx, self.window().cy, self.window().vtop);
+        let height = self.vheight();
+        self.window_mut().fit_height(height);
         let has_comments = self.has_inline_comments(self.current_buffer().id())
             || (self.active_has_markdown_tables() || self.active_has_markdown_images());
         let last_line = if self.is_insert() {
@@ -7754,16 +7649,16 @@ impl Editor {
             self.last_navigable_line()
         };
         let viewport_height = self.vheight().max(1);
-        let max_vtop = if self.wrap || has_comments {
+        let max_vtop = if self.window().wrap || has_comments {
             last_line
         } else {
             last_line.saturating_sub(viewport_height.saturating_sub(1))
         };
 
-        let buffer_line = (self.vtop + self.cy).min(last_line);
-        self.vtop = self.vtop.min(max_vtop);
-        self.cy = buffer_line
-            .saturating_sub(self.vtop)
+        let buffer_line = (self.window().cursor_line()).min(last_line);
+        self.window_mut().vtop = self.window().vtop.min(max_vtop);
+        self.window_mut().cy = buffer_line
+            .saturating_sub(self.window().vtop)
             .min(viewport_height.saturating_sub(1));
 
         let scrolloff = self
@@ -7772,17 +7667,17 @@ impl Editor {
             .unwrap_or(0)
             .min(viewport_height.saturating_sub(1));
         let has_display_row_margin = scrolloff > 0
-            && (self.wrap || has_comments)
-            && self.active_window_with_editor_view().is_some_and(|window| {
+            && (self.window().wrap || has_comments)
+            && self.window_manager.active_window().is_some_and(|window| {
                 if self.edit_batch.is_active()
-                    && self.wrap
+                    && self.window().wrap
                     && !has_comments
                     && buffer_line == 0
-                    && self.vtop == 0
-                    && self.skipcol == 0
+                    && self.window().vtop == 0
+                    && self.window().skipcol == 0
                     && self.visible_inline_suggestion().is_none()
                 {
-                    let width = self.window_content_width(&window);
+                    let width = self.window_content_width(window);
                     let rows = viewport_height.saturating_sub(scrolloff);
                     // Break-indent always retains at least 20 text cells. Reserve
                     // another cell per row for a clipped wide grapheme, so this
@@ -7797,7 +7692,7 @@ impl Editor {
                     }
                 }
 
-                let layout = self.layout_for_window(&window);
+                let layout = self.layout_for_window(window);
                 let display_col = self.current_cursor_display_col();
                 self.viewport_cursor_row_bounds(&layout)
                     .is_some_and(|bounds| {
@@ -7811,7 +7706,7 @@ impl Editor {
         if !self.half_page_keeps_screen_row && scrolloff > 0 && !has_display_row_margin {
             let top_scrolloff = scrolloff.min(buffer_line);
             let bottom_scrolloff = scrolloff.min(last_line.saturating_sub(buffer_line));
-            let mut scrolloff_vtop = self.vtop;
+            let mut scrolloff_vtop = self.window().vtop;
             if buffer_line < scrolloff_vtop + top_scrolloff {
                 scrolloff_vtop = buffer_line.saturating_sub(top_scrolloff);
             } else if buffer_line
@@ -7824,11 +7719,12 @@ impl Editor {
             }
 
             scrolloff_vtop = scrolloff_vtop.min(max_vtop);
-            if (!self.wrap && !has_comments)
+            if (!self.window().wrap && !has_comments)
                 || self.buffer_line_visible_from(scrolloff_vtop, buffer_line)
             {
-                self.vtop = scrolloff_vtop;
-                self.cy = buffer_line.saturating_sub(self.vtop);
+                let focused = self.window_mut();
+                focused.vtop = scrolloff_vtop;
+                focused.cy = buffer_line.saturating_sub(focused.vtop);
             }
         }
 
@@ -7836,11 +7732,11 @@ impl Editor {
         if has_comments {
             self.ensure_inline_comment_cursor_visible();
         }
-        old_position != (self.cx, self.cy, self.vtop)
+        old_position != (self.window().cx, self.window().cy, self.window().vtop)
     }
 
     fn buffer_line_visible_from(&self, vtop: usize, buffer_line: usize) -> bool {
-        let Some(mut window) = self.active_window_with_editor_view() else {
+        let Some(mut window) = self.window_manager.active_window().cloned() else {
             return (vtop..vtop + self.vheight()).contains(&buffer_line);
         };
         window.vtop = vtop;
@@ -7920,7 +7816,7 @@ impl Editor {
                 "included": false,
                 "summary": format!("context omitted ({reason})"),
                 "file": file,
-                "cursor": { "line": line + 1, "column": self.cx + 1 },
+                "cursor": { "line": line + 1, "column": self.window().cx + 1 },
             });
         }
 
@@ -7933,7 +7829,7 @@ impl Editor {
                 "included": false,
                 "summary": "context omitted (binary data)",
                 "file": file,
-                "cursor": { "line": line + 1, "column": self.cx + 1 },
+                "cursor": { "line": line + 1, "column": self.window().cx + 1 },
             });
         }
         let truncated = source.chars().count() > MAX_CONTEXT_CHARS;
@@ -7958,7 +7854,7 @@ impl Editor {
         let mut text = format!(
             "Active file: {file}\nCursor: line {}, column {}\nContext: {kind} lines {}-{}{}\n",
             line + 1,
-            self.cx + 1,
+            self.window().cx + 1,
             start + 1,
             end + 1,
             if buffer.is_dirty() { " (unsaved)" } else { "" },
@@ -7987,7 +7883,7 @@ impl Editor {
             "summary": format!("{file}:{}-{} ({kind})", start + 1, end + 1),
             "file": file,
             "dirty": buffer.is_dirty(),
-            "cursor": { "line": line + 1, "column": self.cx + 1 },
+            "cursor": { "line": line + 1, "column": self.window().cx + 1 },
             "range": { "start_line": start + 1, "end_line": end + 1 },
             "diagnostics": diagnostics,
             "truncated": truncated,
@@ -8494,8 +8390,11 @@ impl Editor {
             })
         });
         let line = self.buffer_line();
-        let character =
-            self.lsp_character_for_cursor(self.buffer_manager.active_index(), line, self.cx);
+        let character = self.lsp_character_for_cursor(
+            self.buffer_manager.active_index(),
+            line,
+            self.window().cx,
+        );
         let buffer = self.current_buffer();
         let mut windows = self.plugin_windows_payload()["windows"]
             .as_array()
@@ -11378,8 +11277,8 @@ impl Editor {
                 }
                 PluginRequest::GetCursorPosition { request_id } => {
                     let pos = serde_json::json!({
-                        "x": self.cx,
-                        "y": self.cy + self.vtop
+                        "x": self.window().cx,
+                        "y": self.window().cursor_line()
                     });
                     self.plugin_registry
                         .resolve_request(runtime, request_id, pos)
@@ -11388,13 +11287,17 @@ impl Editor {
                 PluginRequest::GetCursorDisplayColumn { request_id } => {
                     let display_col = if let Some(line) = self.current_line_contents() {
                         let line = line.trim_end_matches('\n');
-                        grapheme_to_column_with_tabs(line, self.cx, self.active_tab_width())
+                        grapheme_to_column_with_tabs(
+                            line,
+                            self.window().cx,
+                            self.active_tab_width(),
+                        )
                     } else {
-                        self.cx
+                        self.window().cx
                     };
                     let pos = serde_json::json!({
                         "column": display_col,
-                        "y": self.cy + self.vtop
+                        "y": self.window().cursor_line()
                     });
                     self.plugin_registry
                         .resolve_request(runtime, request_id, pos)
@@ -11407,38 +11310,42 @@ impl Editor {
                         needs_motion_render = true;
                         continue;
                     }
-                    self.cx = x;
+                    self.window_mut().cx = x;
                     let viewport_height = self.vheight().max(1);
                     // Adjust viewport if needed
-                    if y < self.vtop {
-                        self.vtop = y;
-                        self.cy = 0;
-                    } else if y >= self.vtop + viewport_height {
-                        self.vtop = y.saturating_sub(viewport_height - 1);
-                        self.cy = viewport_height - 1;
+                    if y < self.window().vtop {
+                        let focused = self.window_mut();
+                        focused.vtop = y;
+                        focused.cy = 0;
+                    } else if y >= self.window().vtop + viewport_height {
+                        let focused = self.window_mut();
+                        focused.vtop = y.saturating_sub(viewport_height - 1);
+                        focused.cy = viewport_height - 1;
                     } else {
-                        self.cy = y - self.vtop;
+                        self.window_mut().cy = y - self.window().vtop;
                     }
                     self.draw_cursor()?;
                     needs_motion_render = true;
                 }
                 PluginRequest::SetCursorDisplayColumn { column, y } => {
                     // Convert display column to character index
-                    if let Some(line) = self.viewport_line(y.saturating_sub(self.vtop)) {
+                    if let Some(line) = self.viewport_line(y.saturating_sub(self.window().vtop)) {
                         let line = line.trim_end_matches('\n');
-                        self.cx =
+                        self.window_mut().cx =
                             column_to_grapheme_with_tabs(line, column, self.active_tab_width());
                     }
                     let viewport_height = self.vheight().max(1);
                     // Adjust viewport if needed
-                    if y < self.vtop {
-                        self.vtop = y;
-                        self.cy = 0;
-                    } else if y >= self.vtop + viewport_height {
-                        self.vtop = y.saturating_sub(viewport_height - 1);
-                        self.cy = viewport_height - 1;
+                    if y < self.window().vtop {
+                        let focused = self.window_mut();
+                        focused.vtop = y;
+                        focused.cy = 0;
+                    } else if y >= self.window().vtop + viewport_height {
+                        let focused = self.window_mut();
+                        focused.vtop = y.saturating_sub(viewport_height - 1);
+                        focused.cy = viewport_height - 1;
                     } else {
-                        self.cy = y - self.vtop;
+                        self.window_mut().cy = y - self.window().vtop;
                     }
                     self.draw_cursor()?;
                     needs_motion_render = true;
@@ -13876,7 +13783,7 @@ impl Editor {
         let line = self.current_buffer().get(request_line)?;
         let line = line.trim_end_matches(['\r', '\n']);
         let request = husk_ast::source::utf16_boundary(line, request_character).ok()?;
-        let scalar = self.grapheme_to_char_on_line(self.cx, self.buffer_line());
+        let scalar = self.grapheme_to_char_on_line(self.window().cx, self.buffer_line());
         let current = line
             .char_indices()
             .map(|(byte, _)| byte)
@@ -17055,16 +16962,16 @@ impl Editor {
         direction: SearchDirection,
         wrap: bool,
     ) -> anyhow::Result<Option<SearchMatch>> {
-        let viewport_end = self.vtop.saturating_add(self.vheight());
+        let viewport_end = self.window().vtop.saturating_add(self.vheight());
         let has_oversized_line = self
             .current_buffer()
             .line_range_byte_len(origin.y, origin.y.saturating_add(1))
             > MAX_HIGHLIGHT_SLICE_BYTES
             || (self
                 .current_buffer()
-                .line_range_byte_len(self.vtop, viewport_end)
+                .line_range_byte_len(self.window().vtop, viewport_end)
                 > MAX_HIGHLIGHT_SLICE_BYTES
-                && (self.vtop..viewport_end).any(|line| {
+                && (self.window().vtop..viewport_end).any(|line| {
                     self.current_buffer()
                         .line_range_byte_len(line, line.saturating_add(1))
                         > MAX_HIGHLIGHT_SLICE_BYTES
@@ -17088,29 +16995,28 @@ impl Editor {
     fn move_to_search_match(&mut self, match_: SearchMatch) {
         let y = match_.start_y.min(self.last_navigable_line());
         let viewport_height = self.vheight().max(1);
-        self.vtop = y.saturating_sub(viewport_height / 2);
-        self.cy = y.saturating_sub(self.vtop);
-        self.cx = self.char_to_grapheme_on_line(match_.start_x, y);
+        self.window_mut().vtop = y.saturating_sub(viewport_height / 2);
+        self.window_mut().cy = y.saturating_sub(self.window().vtop);
+        self.window_mut().cx = self.char_to_grapheme_on_line(match_.start_x, y);
         self.check_bounds();
         self.refresh_cursor_goal();
-        self.sync_to_window();
     }
 
     fn restore_search_origin(&mut self, origin: &HistoryEntry, vtop: usize) {
-        self.vtop = vtop.min(self.last_navigable_line());
+        self.window_mut().vtop = vtop.min(self.last_navigable_line());
         let y = origin.y.min(self.last_navigable_line());
-        self.cy = y.saturating_sub(self.vtop);
-        self.cx = origin.x;
+        let focused = self.window_mut();
+        focused.cy = y.saturating_sub(focused.vtop);
+        focused.cx = origin.x;
         self.check_bounds();
         self.refresh_cursor_goal();
-        self.sync_to_window();
     }
 
     fn begin_search(&mut self, direction: SearchDirection) {
         self.active_search = Some(SearchSession {
             origin: self.current_history_entry(),
             jump_origin: self.current_jump_entry(),
-            origin_vtop: self.vtop,
+            origin_vtop: self.window().vtop,
             direction,
             draft: String::new(),
             history_navigation: None,
@@ -17953,7 +17859,7 @@ impl Editor {
 
     fn cursor_text_position(&self) -> TextPosition {
         let line = self.buffer_line();
-        TextPosition::new(line, self.grapheme_to_char_on_line(self.cx, line))
+        TextPosition::new(line, self.grapheme_to_char_on_line(self.window().cx, line))
     }
 
     fn cursor_lsp_position(&self) -> crate::lsp::Position {
@@ -18351,7 +18257,7 @@ impl Editor {
         }
 
         let cursor = self
-            .grapheme_to_char_on_line(self.cx, line_index)
+            .grapheme_to_char_on_line(self.window().cx, line_index)
             .min(chars.len().saturating_sub(1));
         if !is_keyword_char(chars[cursor]) {
             return None;
@@ -18538,7 +18444,7 @@ impl Editor {
         let new_indentation = self.indentation().whitespace_for_columns(columns);
         let old_graphemes = grapheme_len(&old_indentation);
         let cursor_offset =
-            (self.buffer_line() == line).then(|| self.cx.saturating_sub(old_graphemes));
+            (self.buffer_line() == line).then(|| self.window().cx.saturating_sub(old_graphemes));
 
         if old_indentation != new_indentation {
             self.replace_range(
@@ -18551,7 +18457,7 @@ impl Editor {
         }
 
         if let Some(cursor_offset) = cursor_offset {
-            self.cx = grapheme_len(&new_indentation) + cursor_offset;
+            self.window_mut().cx = grapheme_len(&new_indentation) + cursor_offset;
         }
         columns
     }
@@ -18684,7 +18590,7 @@ impl Editor {
             "",
         );
         if self.buffer_line() == generated.line {
-            self.cx = 0;
+            self.window_mut().cx = 0;
         }
         true
     }
@@ -18847,11 +18753,11 @@ impl Editor {
                 let cleaned_generated_indent = self.cleanup_generated_indent();
                 if self.insert_entry_cursor.is_some_and(|entry| {
                     let y = self.buffer_line();
-                    y > entry.y || (y == entry.y && self.cx > entry.x)
+                    y > entry.y || (y == entry.y && self.window().cx > entry.x)
                 }) {
-                    self.cx = self.cx.saturating_sub(1);
+                    self.window_mut().cx = self.window().cx.saturating_sub(1);
                 }
-                self.cx = self.cx.min(self.line_length().saturating_sub(1));
+                self.window_mut().cx = self.window().cx.min(self.line_length().saturating_sub(1));
                 // EnterMode renders before the generic post-action cursor-goal refresh.
                 self.refresh_cursor_goal();
                 self.insert_entry_cursor = None;
@@ -18906,9 +18812,10 @@ impl Editor {
                 // Normal-mode rendering clamps the virtual line-ending cell. The
                 // resumed insertion and its undo transaction retain the mouse's
                 // actual endpoint, including insertion immediately after the line.
-                self.vtop = cursor.vtop;
-                self.cy = cursor.y.saturating_sub(cursor.vtop);
-                self.cx = cursor.x;
+                let focused = self.window_mut();
+                focused.vtop = cursor.vtop;
+                focused.cy = cursor.y.saturating_sub(cursor.vtop);
+                focused.cx = cursor.x;
                 self.refresh_cursor_goal();
                 return self.execute_enter_mode(Mode::Insert, buffer, runtime).await;
             }
@@ -19023,15 +18930,15 @@ impl Editor {
                     // are not stops on the way.
                     self.move_screen_line(-1);
                     self.finish_cursor_motion(buffer, true)?;
-                } else if self.cy == 0 {
+                } else if self.window().cy == 0 {
                     // scroll up
-                    if self.vtop > 0 {
-                        self.vtop -= 1;
+                    if self.window().vtop > 0 {
+                        self.window_mut().vtop -= 1;
                         self.apply_cursor_goal_to_current_line();
                         self.finish_cursor_motion(buffer, true)?;
                     }
                 } else {
-                    self.cy = self.cy.saturating_sub(1);
+                    self.window_mut().cy = self.window().cy.saturating_sub(1);
                     self.apply_cursor_goal_to_current_line();
                     self.finish_cursor_motion(buffer, true)?;
                 }
@@ -19040,12 +18947,13 @@ impl Editor {
                 if self.buffer_line_has_markdown_image(self.buffer_line()) {
                     self.move_screen_line(1);
                     self.finish_cursor_motion(buffer, true)?;
-                } else if self.vtop + self.cy < self.last_navigable_line() {
-                    self.cy += 1;
-                    if self.cy >= self.vheight() {
+                } else if self.window().cursor_line() < self.last_navigable_line() {
+                    self.window_mut().cy += 1;
+                    if self.window().cy >= self.vheight() {
                         // scroll if possible
-                        self.vtop += 1;
-                        self.cy -= 1;
+                        let focused = self.window_mut();
+                        focused.vtop += 1;
+                        focused.cy -= 1;
                         self.apply_cursor_goal_to_current_line();
                         self.finish_cursor_motion(buffer, true)?;
                     } else {
@@ -19057,12 +18965,12 @@ impl Editor {
                 }
             }
             Action::MoveLeft => {
-                self.cx = self.cx.saturating_sub(1);
+                self.window_mut().cx = self.window().cx.saturating_sub(1);
                 self.finish_cursor_motion(buffer, false)?;
             }
             Action::MoveRight => {
                 let max_cursor_x = self.max_cursor_x_for_line_length(self.line_length());
-                self.cx = self.cx.saturating_add(1).min(max_cursor_x);
+                self.window_mut().cx = self.window().cx.saturating_add(1).min(max_cursor_x);
                 self.finish_cursor_motion(buffer, false)?;
             }
             Action::FindCharForward { target, count } => {
@@ -19118,15 +19026,15 @@ impl Editor {
                 self.move_to_forward_character(target, *count, kind, buffer)?;
             }
             Action::MoveToLineStart => {
-                self.cx = 0;
+                self.window_mut().cx = 0;
             }
             Action::MoveToLineEnd => {
-                self.cx = self.line_length().saturating_sub(1);
-                self.cursor_goal = CursorGoal::LineEnd;
+                self.window_mut().cx = self.line_length().saturating_sub(1);
+                self.window_mut().cursor_goal = CursorGoal::LineEnd;
             }
             Action::MoveToFirstLineChar => {
                 if let Some(line) = self.current_line_contents() {
-                    self.cx = line
+                    self.window_mut().cx = line
                         .trim_end_matches('\n')
                         .graphemes(true)
                         .position(|g| !g.chars().all(char::is_whitespace))
@@ -19141,14 +19049,14 @@ impl Editor {
                         .rev()
                         .position(|g| !g.chars().all(char::is_whitespace))
                         .unwrap_or(0);
-                    self.cx = grapheme_len(line).saturating_sub(trailing + 1);
+                    self.window_mut().cx = grapheme_len(line).saturating_sub(trailing + 1);
                 }
             }
             Action::MoveToViewportTop(count) | Action::MoveToViewportBottom(count) => {
-                let Some(window) = self.active_window_with_editor_view() else {
+                let Some(window) = self.window_manager.active_window() else {
                     return Ok(Some((true, false)));
                 };
-                let layout = self.layout_for_window(&window);
+                let layout = self.layout_for_window(window);
                 let mut visible_lines = Vec::new();
                 for segment in &layout.rows {
                     if visible_lines.last().copied() != Some(segment.line) {
@@ -19168,10 +19076,10 @@ impl Editor {
                 }
             }
             Action::MoveToViewportMiddle => {
-                let Some(window) = self.active_window_with_editor_view() else {
+                let Some(window) = self.window_manager.active_window() else {
                     return Ok(Some((true, false)));
                 };
-                let layout = self.layout_for_window(&window);
+                let layout = self.layout_for_window(window);
                 let middle = layout.screen_height().saturating_sub(1) / 2;
                 if let Some(segment) = layout
                     .rows
@@ -19208,16 +19116,18 @@ impl Editor {
                     .buffer_line()
                     .saturating_sub(self.vheight())
                     .min(self.last_navigable_line());
-                self.vtop = target_line.saturating_sub(self.vheight().saturating_sub(1));
-                self.cy = target_line.saturating_sub(self.vtop);
+                self.window_mut().vtop =
+                    target_line.saturating_sub(self.vheight().saturating_sub(1));
+                self.window_mut().cy = target_line.saturating_sub(self.window().vtop);
                 self.apply_cursor_goal_to_current_line();
                 self.render(buffer)?;
             }
             Action::PageDown => {
                 let target_line =
                     (self.buffer_line() + self.vheight()).min(self.last_navigable_line());
-                self.vtop = target_line.saturating_sub(self.vheight().saturating_sub(1));
-                self.cy = target_line.saturating_sub(self.vtop);
+                self.window_mut().vtop =
+                    target_line.saturating_sub(self.vheight().saturating_sub(1));
+                self.window_mut().cy = target_line.saturating_sub(self.window().vtop);
                 self.apply_cursor_goal_to_current_line();
                 self.render(buffer)?;
             }
@@ -19231,7 +19141,6 @@ impl Editor {
                 let down = matches!(action, Action::ScrollLineDown(_));
                 let lines = if *count == 0 { 1 } else { usize::from(*count) };
                 self.scroll_view_lines(down, lines);
-                self.sync_to_window();
                 self.render_motion_frame(buffer)?;
             }
             Action::EnterSearch(direction) => {
@@ -19321,7 +19230,7 @@ impl Editor {
                     self.begin_transaction("insert char");
                 }
                 let line = self.buffer_line();
-                let cx = self.cx;
+                let cx = self.window().cx;
                 let char_cx = self.grapheme_to_char_on_line(cx, line);
                 self.generated_indent = None;
 
@@ -19332,7 +19241,7 @@ impl Editor {
                 drop(replace_span);
 
                 // Move cursor by one character position (not display width)
-                self.cx += grapheme_len(&c.to_string());
+                self.window_mut().cx += grapheme_len(&c.to_string());
                 let language =
                     self.highlight_language_id_for_buffer_index(self.buffer_manager.active_index());
                 let should_reindent = self.current_line_contents().is_some_and(|contents| {
@@ -19513,7 +19422,7 @@ impl Editor {
             }
             Action::DeletePreviousChars(count) => {
                 let line = self.buffer_line();
-                let start_x = self.cx.saturating_sub(usize::from(*count));
+                let start_x = self.window().cx.saturating_sub(usize::from(*count));
                 let range = TextRange::new(
                     TextPosition::new(line, self.grapheme_to_char_on_line(start_x, line)),
                     self.cursor_text_position(),
@@ -19526,6 +19435,7 @@ impl Editor {
             Action::ChangeCharsAtCursor(count) => {
                 let line = self.buffer_line();
                 let end_x = self
+                    .window()
                     .cx
                     .saturating_add(usize::from(*count))
                     .min(self.length_for_line(line));
@@ -19566,6 +19476,7 @@ impl Editor {
             Action::ToggleCharCase(count) => {
                 let line = self.buffer_line();
                 let end_x = self
+                    .window()
                     .cx
                     .saturating_add(usize::from(*count))
                     .min(self.length_for_line(line));
@@ -19574,7 +19485,7 @@ impl Editor {
                     TextPosition::new(line, self.grapheme_to_char_on_line(end_x, line)),
                 );
                 if self.transform_text_range(range, CaseTransform::Toggle, "toggle case") {
-                    self.cx = end_x.min(self.last_cell_for_line(line));
+                    self.window_mut().cx = end_x.min(self.last_cell_for_line(line));
                     self.notify_change(runtime).await?;
                 }
                 self.render(buffer)?;
@@ -19689,7 +19600,7 @@ impl Editor {
                 self.render(buffer)?;
             }
             Action::DeleteCharAtCursorPos => {
-                let cx = self.cx;
+                let cx = self.window().cx;
                 let line = self.buffer_line();
 
                 let deleted = self.current_buffer().get(line).and_then(|line_content| {
@@ -19725,13 +19636,13 @@ impl Editor {
             Action::ReplaceCharsAtCursor { character, count } => {
                 let line = self.buffer_line();
                 let line_length = self.length_for_line(line);
-                let available = line_length.saturating_sub(self.cx);
+                let available = line_length.saturating_sub(self.window().cx);
                 let count = usize::from(*count);
                 if count == 0 || count > available {
                     self.set_legacy_message(Some("not enough characters to replace".to_string()));
                 } else {
-                    let start = self.grapheme_to_char_on_line(self.cx, line);
-                    let end = self.grapheme_to_char_on_line(self.cx + count, line);
+                    let start = self.grapheme_to_char_on_line(self.window().cx, line);
+                    let end = self.grapheme_to_char_on_line(self.window().cx + count, line);
                     self.begin_transaction("replace chars");
                     self.replace_range(
                         TextRange::new(
@@ -19774,10 +19685,10 @@ impl Editor {
                         current_line_without_ending.trim_end()
                     };
                 let current_line_len = grapheme_len(current_line_for_split);
-                if self.cx > current_line_len {
-                    self.cx = current_line_len;
+                if self.window().cx > current_line_len {
+                    self.window_mut().cx = current_line_len;
                 }
-                let cursor_char = grapheme_to_char(current_line_for_split, self.cx);
+                let cursor_char = grapheme_to_char(current_line_for_split, self.window().cx);
                 let before_cursor = char_prefix(current_line_for_split, cursor_char).to_string();
                 let after_cursor = char_suffix(current_line_for_split, cursor_char).to_string();
                 let comment_prefix = self
@@ -19842,8 +19753,9 @@ impl Editor {
                     &replacement,
                 );
 
-                self.cx = grapheme_len(inserted_prefix);
-                self.cy += 1;
+                let focused = self.window_mut();
+                focused.cx = grapheme_len(inserted_prefix);
+                focused.cy += 1;
 
                 let target_line = line + 1;
                 let decision = self.indentation_decision_for_line(target_line);
@@ -19855,9 +19767,10 @@ impl Editor {
                 self.mark_generated_indent(target_line, target_columns);
                 self.notify_change(runtime).await?;
 
-                if self.cy >= self.vheight() {
-                    self.vtop += 1;
-                    self.cy -= 1;
+                if self.window().cy >= self.vheight() {
+                    let focused = self.window_mut();
+                    focused.vtop += 1;
+                    focused.cy -= 1;
                 }
 
                 if started_transaction {
@@ -19882,9 +19795,10 @@ impl Editor {
                 self.replace_range(range, "");
                 self.notify_change(runtime).await?;
                 let target_line = line.min(self.current_buffer().len());
-                self.vtop = self.vtop.min(target_line);
-                self.cy = target_line.saturating_sub(self.vtop);
-                self.cx = 0;
+                let focused = self.window_mut();
+                focused.vtop = focused.vtop.min(target_line);
+                focused.cy = target_line.saturating_sub(focused.vtop);
+                focused.cx = 0;
                 self.commit_transaction(self.cursor_snapshot());
                 self.render(buffer)?;
             }
@@ -19893,7 +19807,7 @@ impl Editor {
                 if self.delete_linewise_range(range, "delete lines") {
                     self.notify_change(runtime).await?;
                 }
-                self.cx = 0;
+                self.window_mut().cx = 0;
                 self.render(buffer)?;
             }
             Action::Undo => {
@@ -20149,8 +20063,9 @@ impl Editor {
                 let max_vtop = self
                     .last_navigable_line()
                     .saturating_sub(viewport_height.saturating_sub(1));
-                self.vtop = line.saturating_sub(viewport_center).min(max_vtop);
-                self.cy = line.saturating_sub(self.vtop);
+                let focused = self.window_mut();
+                focused.vtop = line.saturating_sub(viewport_center).min(max_vtop);
+                focused.cy = line.saturating_sub(focused.vtop);
                 self.render(buffer)?;
             }
             Action::InsertLineBelowCursor => {
@@ -20173,8 +20088,8 @@ impl Editor {
                     "InsertLineBelowCursor - line: {}, leading_columns: {}, current cx: {}, cy: {}",
                     line,
                     leading_columns,
-                    self.cx,
-                    self.cy
+                    self.window().cx,
+                    self.window().cy
                 );
 
                 let started_transaction = !self.transaction_active();
@@ -20191,8 +20106,9 @@ impl Editor {
                     format!("{inserted_prefix}\n")
                 };
                 self.replace_range(TextRange::insertion(start), &text);
-                self.cy += 1;
-                self.cx = grapheme_len(inserted_prefix);
+                let focused = self.window_mut();
+                focused.cy += 1;
+                focused.cx = grapheme_len(inserted_prefix);
                 self.mode = Mode::Insert;
                 self.insert_entry_cursor = Some(self.cursor_snapshot());
                 let target_line = line + 1;
@@ -20202,9 +20118,10 @@ impl Editor {
                 self.notify_change(runtime).await?;
                 self.refresh_cursor_goal();
 
-                if self.cy >= self.vheight() {
-                    self.vtop += 1;
-                    self.cy -= 1;
+                if self.window().cy >= self.vheight() {
+                    let focused = self.window_mut();
+                    focused.vtop += 1;
+                    focused.cy -= 1;
                 }
 
                 self.render(buffer)?;
@@ -20244,7 +20161,7 @@ impl Editor {
                     TextRange::insertion(TextPosition::new(line, 0)),
                     &format!("{inserted_prefix}\n"),
                 );
-                self.cx = grapheme_len(inserted_prefix);
+                self.window_mut().cx = grapheme_len(inserted_prefix);
                 self.mode = Mode::Insert;
                 self.insert_entry_cursor = Some(self.cursor_snapshot());
                 let decision = self.indentation_decision_for_line(line);
@@ -20255,9 +20172,10 @@ impl Editor {
                 self.render(buffer)?;
             }
             Action::MoveToTop => {
-                self.vtop = 0;
-                self.cy = 0;
-                self.skipcol = 0;
+                let focused = self.window_mut();
+                focused.vtop = 0;
+                focused.cy = 0;
+                focused.skipcol = 0;
                 self.render(buffer)?;
             }
             Action::MoveToBottom => {
@@ -20265,11 +20183,12 @@ impl Editor {
                 let line_count = last_line + 1;
                 let viewport_height = self.vheight().max(1);
                 if line_count > viewport_height {
-                    self.cy = viewport_height - 1;
-                    self.vtop = line_count - viewport_height;
+                    let focused = self.window_mut();
+                    focused.cy = viewport_height - 1;
+                    focused.vtop = line_count - viewport_height;
                     self.render(buffer)?;
                 } else {
-                    self.cy = last_line;
+                    self.window_mut().cy = last_line;
                 }
             }
             Action::DeleteLineAt(y) => {
@@ -20293,7 +20212,7 @@ impl Editor {
                     .current_dialog
                     .as_ref()
                     .is_some_and(|dialog| dialog.allows_event_passthrough());
-                if self.cx == 0 && self.buffer_line() == 0 {
+                if self.window().cx == 0 && self.buffer_line() == 0 {
                     return Ok(Some((true, false)));
                 }
 
@@ -20302,10 +20221,13 @@ impl Editor {
                     self.begin_transaction("delete previous char");
                 }
 
-                if self.cx > 0 {
+                if self.window().cx > 0 {
                     if let Some(line) = self.current_line_contents() {
                         let line = line.trim_end_matches('\n');
-                        let prefix = line.graphemes(true).take(self.cx).collect::<String>();
+                        let prefix = line
+                            .graphemes(true)
+                            .take(self.window().cx)
+                            .collect::<String>();
                         let line_num = self.buffer_line();
                         if prefix.chars().all(char::is_whitespace) {
                             let indentation = self.indentation();
@@ -20321,9 +20243,9 @@ impl Editor {
                                 ),
                                 &replacement,
                             );
-                            self.cx = grapheme_len(&replacement);
+                            self.window_mut().cx = grapheme_len(&replacement);
                         } else {
-                            let prev_grapheme_idx = self.cx - 1;
+                            let prev_grapheme_idx = self.window().cx - 1;
                             if let Some((start_char, end_char)) =
                                 grapheme_char_range(line, prev_grapheme_idx)
                             {
@@ -20334,7 +20256,7 @@ impl Editor {
                                     ),
                                     "",
                                 );
-                                self.cx = prev_grapheme_idx;
+                                self.window_mut().cx = prev_grapheme_idx;
                             }
                         }
 
@@ -20355,11 +20277,11 @@ impl Editor {
                         ),
                         "",
                     );
-                    self.cx = previous_grapheme_len;
-                    if self.cy > 0 {
-                        self.cy -= 1;
+                    self.window_mut().cx = previous_grapheme_len;
+                    if self.window().cy > 0 {
+                        self.window_mut().cy -= 1;
                     } else {
-                        self.vtop = self.vtop.saturating_sub(1);
+                        self.window_mut().vtop = self.window().vtop.saturating_sub(1);
                     }
 
                     self.notify_change(runtime).await?;
@@ -20962,7 +20884,7 @@ impl Editor {
                 Action::MoveTo(x, y) => {
                     self.go_to_line(*y, buffer, runtime, GoToLinePosition::Center)
                         .await?;
-                    self.cx = std::cmp::min(*x, self.line_length().saturating_sub(1));
+                    self.window_mut().cx = std::cmp::min(*x, self.line_length().saturating_sub(1));
                     self.check_bounds();
                     self.render(buffer)?;
                 }
@@ -20981,7 +20903,6 @@ impl Editor {
                         .await?;
                 }
                 Action::FollowLink | Action::FollowLinkInSplit => {
-                    self.sync_to_window();
                     let opening = if matches!(action, Action::FollowLinkInSplit) {
                         markdown_links::LinkOpening::Split
                     } else {
@@ -21094,17 +21015,18 @@ impl Editor {
                 Action::SetCursor(x, y) => {
                     let target_y = (*y).min(self.last_navigable_line());
 
-                    if target_y < self.vtop {
-                        self.vtop = target_y;
-                    } else if target_y >= self.vtop + self.vheight().max(1) {
-                        self.vtop = target_y.saturating_sub(self.vheight().saturating_sub(1));
+                    if target_y < self.window().vtop {
+                        self.window_mut().vtop = target_y;
+                    } else if target_y >= self.window().vtop + self.vheight().max(1) {
+                        self.window_mut().vtop =
+                            target_y.saturating_sub(self.vheight().saturating_sub(1));
                     }
 
-                    self.cy = target_y.saturating_sub(self.vtop);
-                    self.cx = *x;
+                    let focused = self.window_mut();
+                    focused.cy = target_y.saturating_sub(focused.vtop);
+                    focused.cx = *x;
                     self.check_bounds();
                     self.refresh_cursor_goal();
-                    self.sync_to_window();
                     self.ensure_current_buffer_lsp_opened().await?;
                     self.render(buffer)?;
                 }
@@ -21112,12 +21034,11 @@ impl Editor {
                     let scroll_lines = self.config.mouse_scroll_lines.unwrap_or(3);
                     if self.active_has_markdown_tables() || self.active_has_markdown_images() {
                         self.scroll_markdown_viewport(false, scroll_lines);
-                        self.sync_to_window();
                         self.render_motion_frame(buffer)?;
                     } else {
-                        let old_vtop = self.vtop;
-                        self.vtop = self.vtop.saturating_sub(scroll_lines);
-                        let scrolled_lines = old_vtop - self.vtop;
+                        let old_vtop = self.window().vtop;
+                        self.window_mut().vtop = self.window().vtop.saturating_sub(scroll_lines);
+                        let scrolled_lines = old_vtop - self.window().vtop;
                         if scrolled_lines > 0 {
                             let viewport_height = self.vheight().max(1);
                             let scrolloff = self
@@ -21127,10 +21048,10 @@ impl Editor {
                                 .min(viewport_height.saturating_sub(1));
                             let max_cy =
                                 viewport_height.saturating_sub(scrolloff).saturating_sub(1);
-                            self.cy = self.cy.saturating_add(scrolled_lines).min(max_cy);
-                            self.skipcol = 0;
+                            self.window_mut().cy =
+                                self.window().cy.saturating_add(scrolled_lines).min(max_cy);
+                            self.window_mut().skipcol = 0;
                             self.clamp_cursor_to_scrolled_viewport();
-                            self.sync_to_window();
                             self.render_motion_frame(buffer)?;
                         }
                     }
@@ -21139,78 +21060,94 @@ impl Editor {
                     let scroll_lines = self.config.mouse_scroll_lines.unwrap_or(3);
                     if self.active_has_markdown_tables() || self.active_has_markdown_images() {
                         self.scroll_markdown_viewport(true, scroll_lines);
-                        self.sync_to_window();
                         self.render_motion_frame(buffer)?;
                     } else {
                         let viewport_height = self.vheight().max(1);
                         let last_line = self.last_navigable_line();
-                        let max_vtop =
-                            if self.wrap || self.has_inline_comments(self.current_buffer().id()) {
-                                last_line
-                            } else {
-                                last_line.saturating_sub(viewport_height.saturating_sub(1))
-                            };
-                        let old_vtop = self.vtop;
-                        let new_vtop = self.vtop.saturating_add(scroll_lines).min(max_vtop);
+                        let max_vtop = if self.window().wrap
+                            || self.has_inline_comments(self.current_buffer().id())
+                        {
+                            last_line
+                        } else {
+                            last_line.saturating_sub(viewport_height.saturating_sub(1))
+                        };
+                        let old_vtop = self.window().vtop;
+                        let new_vtop = self
+                            .window()
+                            .vtop
+                            .saturating_add(scroll_lines)
+                            .min(max_vtop);
                         let scrolled_lines = new_vtop.saturating_sub(old_vtop);
                         if scrolled_lines > 0 {
-                            self.vtop = new_vtop;
+                            self.window_mut().vtop = new_vtop;
                             let scrolloff = self
                                 .config
                                 .scrolloff
                                 .unwrap_or(0)
                                 .min(viewport_height.saturating_sub(1));
-                            self.cy = self.cy.saturating_sub(scrolled_lines).max(scrolloff);
-                            self.skipcol = 0;
+                            self.window_mut().cy = self
+                                .window()
+                                .cy
+                                .saturating_sub(scrolled_lines)
+                                .max(scrolloff);
+                            self.window_mut().skipcol = 0;
                             self.clamp_cursor_to_scrolled_viewport();
-                            self.sync_to_window();
                             self.render_motion_frame(buffer)?;
                         }
                     }
                 }
                 Action::ScrollViewLeft => {
-                    if !self.wrap {
-                        self.vleft = self.vleft.saturating_sub(self.sidescroll());
+                    if !self.window().wrap {
+                        self.window_mut().vleft =
+                            self.window().vleft.saturating_sub(self.sidescroll());
                         self.render(buffer)?;
                     }
                 }
                 Action::ScrollViewRight => {
-                    if !self.wrap {
-                        self.vleft = self.vleft.saturating_add(self.sidescroll());
+                    if !self.window().wrap {
+                        self.window_mut().vleft =
+                            self.window().vleft.saturating_add(self.sidescroll());
                         self.render(buffer)?;
                     }
                 }
                 Action::ScrollViewHalfPageLeft => {
-                    if !self.wrap {
-                        self.vleft = self.vleft.saturating_sub(self.active_content_width() / 2);
+                    if !self.window().wrap {
+                        self.window_mut().vleft = self
+                            .window()
+                            .vleft
+                            .saturating_sub(self.active_content_width() / 2);
                         self.render(buffer)?;
                     }
                 }
                 Action::ScrollViewHalfPageRight => {
-                    if !self.wrap {
-                        self.vleft = self.vleft.saturating_add(self.active_content_width() / 2);
+                    if !self.window().wrap {
+                        self.window_mut().vleft = self
+                            .window()
+                            .vleft
+                            .saturating_add(self.active_content_width() / 2);
                         self.render(buffer)?;
                     }
                 }
                 Action::ScrollCursorToViewStart => {
-                    if !self.wrap {
+                    if !self.window().wrap {
                         let display_col = self.current_cursor_display_col();
-                        self.vleft = display_col;
+                        self.window_mut().vleft = display_col;
                         self.render(buffer)?;
                     }
                 }
                 Action::ScrollCursorToViewEnd => {
-                    if !self.wrap {
+                    if !self.window().wrap {
                         let display_col = self.current_cursor_display_col();
-                        self.vleft = display_col
+                        self.window_mut().vleft = display_col
                             .saturating_sub(self.active_content_width().saturating_sub(1));
                         self.render(buffer)?;
                     }
                 }
                 Action::ToggleWrap => {
-                    self.wrap = !self.wrap;
-                    self.vleft = 0;
-                    self.skipcol = 0;
+                    let focused = self.window_mut();
+                    focused.wrap = !focused.wrap;
+                    focused.vleft = 0;
+                    focused.skipcol = 0;
                     self.render(buffer)?;
                 }
                 Action::ToggleMarkdownTables => {
@@ -21221,8 +21158,9 @@ impl Editor {
                     if let Some(window) = self.window_manager.active_window_mut() {
                         window.markdown_tables = Some(!enabled);
                     }
-                    self.vleft = 0;
-                    self.skipcol = 0;
+                    let focused = self.window_mut();
+                    focused.vleft = 0;
+                    focused.skipcol = 0;
                     self.render(buffer)?;
                 }
                 Action::ToggleMarkdownConceal => {
@@ -21232,9 +21170,10 @@ impl Editor {
                     self.render(buffer)?;
                 }
                 Action::SetWrap(wrap) => {
-                    self.wrap = *wrap;
-                    self.vleft = 0;
-                    self.skipcol = 0;
+                    let focused = self.window_mut();
+                    focused.wrap = *wrap;
+                    focused.vleft = 0;
+                    focused.skipcol = 0;
                     self.render(buffer)?;
                 }
                 Action::SetRelativeLineNumbers(enabled) => {
@@ -21344,15 +21283,16 @@ impl Editor {
                 Action::MoveLineToViewportBottom => {
                     let line = self.buffer_line();
                     let viewport_height = self.vheight().max(1);
-                    if line > self.vtop + viewport_height {
-                        self.vtop = line.saturating_sub(viewport_height - 1);
-                        self.cy = viewport_height - 1;
+                    if line > self.window().vtop + viewport_height {
+                        let focused = self.window_mut();
+                        focused.vtop = line.saturating_sub(viewport_height - 1);
+                        focused.cy = viewport_height - 1;
                         self.render(buffer)?;
                     }
                 }
                 Action::InsertTab => {
                     let indentation = self.indentation();
-                    let cx = self.cx;
+                    let cx = self.window().cx;
                     let line = self.buffer_line();
                     let contents = self.current_line_contents().unwrap_or_default();
                     let contents = contents.trim_end_matches(&['\r', '\n'][..]);
@@ -21377,7 +21317,7 @@ impl Editor {
                     );
                     self.generated_indent = None;
                     self.notify_change(runtime).await?;
-                    self.cx += grapheme_len(&inserted);
+                    self.window_mut().cx += grapheme_len(&inserted);
                     self.refresh_cursor_goal();
                     if started_transaction {
                         self.commit_transaction(self.cursor_snapshot());
@@ -21632,7 +21572,6 @@ impl Editor {
                             )));
                         }
                         self.check_bounds();
-                        self.sync_to_window();
                         self.render(buffer)?;
                         return Ok(false);
                     }
@@ -21655,7 +21594,6 @@ impl Editor {
                             );
                             self.current_buffer_mut().file = Some(file.clone());
                             self.check_bounds();
-                            self.sync_to_window();
                             self.commit_transaction(self.cursor_snapshot());
                             self.current_buffer_mut().mark_saved();
                             let id = self.current_buffer().id();
@@ -22367,10 +22305,11 @@ impl Editor {
                         if let Some((x0, y0)) = self.delete_selection() {
                             let y0 = y0.min(self.last_navigable_line());
                             if !self.is_within_viewport(y0) {
-                                self.vtop = y0;
+                                self.window_mut().vtop = y0;
                             }
-                            self.cx = x0;
-                            self.cy = y0.saturating_sub(self.vtop);
+                            let focused = self.window_mut();
+                            focused.cx = x0;
+                            focused.cy = y0.saturating_sub(focused.vtop);
                             self.fix_cursor_pos();
                         }
                         self.commit_transaction(self.cursor_snapshot());
@@ -22422,7 +22361,7 @@ impl Editor {
                 }
                 Action::InsertString(text) => {
                     let line = self.buffer_line();
-                    let cx = self.cx;
+                    let cx = self.window().cx;
                     let char_cx = self.grapheme_to_char_on_line(cx, line);
                     let started_transaction = !self.transaction_active();
                     if started_transaction {
@@ -22433,7 +22372,7 @@ impl Editor {
                         .unwrap_or_else(|| TextRange::insertion(TextPosition::new(line, char_cx)));
                     self.replace_range(range, text);
                     self.notify_change(runtime).await?;
-                    self.cx += grapheme_len(text);
+                    self.window_mut().cx += grapheme_len(text);
                     if started_transaction {
                         self.commit_transaction(self.cursor_snapshot());
                     }
@@ -22447,7 +22386,7 @@ impl Editor {
                         return Ok(false);
                     }
                     let line = self.buffer_line();
-                    let char_cx = self.grapheme_to_char_on_line(self.cx, line);
+                    let char_cx = self.grapheme_to_char_on_line(self.window().cx, line);
                     let start = TextPosition::new(line, char_cx);
                     let end = self.current_buffer().range_for_text(start, text).end;
                     let started_transaction = !self.transaction_active();
@@ -22908,7 +22847,6 @@ impl Editor {
                     let windows_changed = self.update_window_layout(WindowManager::only_window);
                     if windows_changed || !panel_ids.is_empty() {
                         self.apply_panel_layout();
-                        self.sync_with_window();
                         self.render(buffer)?;
                     }
                 }
@@ -22987,7 +22925,6 @@ impl Editor {
 
         // Sync editor state back to the active window after executing actions
         // This ensures window state is updated even for actions that don't trigger a full render
-        self.sync_to_window();
 
         // Navigation repaints its active window; other actions may affect shared
         // buffers, layout, focus, or chrome in any editor window.
@@ -23075,7 +23012,11 @@ impl Editor {
     }
 
     fn current_history_entry(&self) -> HistoryEntry {
-        HistoryEntry::new(self.current_file_name(), self.cx, self.buffer_line())
+        HistoryEntry::new(
+            self.current_file_name(),
+            self.window().cx,
+            self.buffer_line(),
+        )
     }
 
     fn records_jump(action: &Action) -> bool {
@@ -23395,10 +23336,11 @@ impl Editor {
         let (x0, y0, x1, y1) = (*selection).into();
         let (x, y) = if y0 <= y1 { (x0, y0) } else { (x1, y1) };
         if !self.is_within_viewport(y) {
-            self.vtop = y;
+            self.window_mut().vtop = y;
         }
-        self.cx = x;
-        self.cy = y.saturating_sub(self.vtop);
+        let focused = self.window_mut();
+        focused.cx = x;
+        focused.cy = y.saturating_sub(focused.vtop);
     }
 
     // Visual-block completion can recursively dispatch actions while replaying
@@ -23488,10 +23430,10 @@ impl Editor {
 
         let insertion_y = y0.min(self.current_buffer().len());
         if !self.is_within_viewport(insertion_y) {
-            self.vtop = insertion_y;
+            self.window_mut().vtop = insertion_y;
         }
-        self.cy = insertion_y.saturating_sub(self.vtop);
-        self.cx = insertion_x.min(self.length_for_line(insertion_y));
+        self.window_mut().cy = insertion_y.saturating_sub(self.window().vtop);
+        self.window_mut().cx = insertion_x.min(self.length_for_line(insertion_y));
         self.refresh_cursor_goal();
         self.selection = None;
         self.notify_change(runtime).await?;
@@ -23624,10 +23566,11 @@ impl Editor {
         let mut replay_result = Ok(());
         for y in y0 + 1..=y1 {
             if !self.is_within_viewport(y) {
-                self.vtop = y;
+                self.window_mut().vtop = y;
             }
-            self.cy = y.saturating_sub(self.vtop);
-            self.cx = selection.x0;
+            let focused = self.window_mut();
+            focused.cy = y.saturating_sub(focused.vtop);
+            focused.cx = selection.x0;
             let batch = batched_action
                 .as_ref()
                 .filter(|_| self.can_batch_block_replay());
@@ -24077,7 +24020,7 @@ impl Editor {
         }
         let first_line =
             self.buffer_line() + usize::from(content.kind == ContentKind::Linewise && !before);
-        self.insert_content(self.cx, self.buffer_line(), content, before);
+        self.insert_content(self.window().cx, self.buffer_line(), content, before);
         if content.kind == ContentKind::Linewise
             || (content.kind == ContentKind::Charwise && content.text.contains('\n'))
         {
@@ -24261,10 +24204,10 @@ impl Editor {
             }
         }
         let source = &self.buffer_manager[index];
-        let (column, line) = if index == self.buffer_manager.active_index() {
-            (self.cx, self.cy + self.vtop)
+        let (column, line, _) = if index == self.window().buffer_index {
+            self.window().position_in_buffer()
         } else {
-            (source.pos.0, source.pos.1 + source.vtop)
+            session_buffer_position(source, index, &self.visible_buffer_positions())
         };
         let buffer_info = serde_json::json!({
             "buffer_id": index,
@@ -24276,6 +24219,7 @@ impl Editor {
         });
         self.plugin_registry
             .queue_rpc_document_changed(id.as_u64(), revision);
+        self.refresh_plugin_snapshots(runtime, true, true, true)?;
         self.plugin_registry
             .notify(runtime, "buffer:changed", buffer_info)
             .await?;
@@ -24315,31 +24259,7 @@ impl Editor {
         render_buffer: &mut RenderBuffer,
         index: usize,
     ) -> anyhow::Result<()> {
-        let vtop = self.vtop;
-        let pos = (self.cx, self.cy);
-
-        let buffer = self.current_buffer_mut();
-        buffer.vtop = vtop;
-        buffer.pos = pos;
-
-        self.buffer_manager.set_active_index(index);
-
-        let (cx, cy) = self.current_buffer().pos;
-        let vtop = self.current_buffer().vtop;
-
-        log!(
-            "new vtop = {vtop}, new pos = ({cx}, {cy})",
-            vtop = vtop,
-            cx = cx,
-            cy = cy
-        );
-        self.cx = cx;
-        self.cy = cy;
-        self.vtop = vtop;
-        self.vleft = 0;
-        self.skipcol = 0;
-        self.vx = self.gutter_width() + 1;
-
+        self.select_buffer(index);
         self.prev_highlight_y = None;
 
         self.request_diagnostics().await?;
@@ -24359,7 +24279,6 @@ impl Editor {
             return Ok(());
         }
 
-        self.sync_to_window();
         let removed_id = self.current_buffer().id();
         self.resolve_external_file_notification(removed_id);
         self.resolve_buffer_issues(removed_id);
@@ -24395,26 +24314,12 @@ impl Editor {
         if self.buffer_manager.len() == 1 {
             self.buffer_manager
                 .replace_buffers(vec![Buffer::new(None, String::new())]);
-            self.cx = 0;
-            self.cy = 0;
-            self.vtop = 0;
-            self.vleft = 0;
-            self.skipcol = 0;
-            self.vx = self.gutter_width() + 1;
+            let vx = self.gutter_width() + 1;
             self.prev_highlight_y = None;
-
             for window in self.window_manager.windows_mut() {
-                window.buffer_index = 0;
-                window.cx = 0;
-                window.cy = 0;
-                window.cursor_goal = CursorGoal::default();
-                window.vtop = 0;
-                window.vleft = 0;
-                window.skipcol = 0;
-                window.wrap = self.wrap;
-                window.vx = self.vx;
+                window.show_buffer(0, (0, 0), 0, vx);
             }
-
+            self.reconcile_markdown_link_destinations();
             self.sync_diagnostic_gutter_signs();
             self.request_diagnostics().await?;
             return self.render(render_buffer);
@@ -24442,22 +24347,14 @@ impl Editor {
 
         for window in self.window_manager.windows_mut() {
             if window.buffer_index == removed_index {
-                window.buffer_index = target_index;
-                window.cx = target_cx;
-                window.cy = target_cy;
-                window.cursor_goal = CursorGoal::default();
-                window.vtop = target_vtop;
-                window.vleft = 0;
-                window.skipcol = 0;
-                window.wrap = self.wrap;
-                window.vx = target_vx;
+                window.show_buffer(target_index, (target_cx, target_cy), target_vtop, target_vx);
             } else if window.buffer_index > removed_index {
                 window.buffer_index -= 1;
             }
         }
 
         self.sync_diagnostic_gutter_signs();
-        self.sync_with_window();
+        self.select_window_buffer();
         self.prev_highlight_y = None;
         self.request_diagnostics().await?;
         self.render(render_buffer)
@@ -25911,9 +25808,10 @@ impl Editor {
         pos: GoToLinePosition,
     ) -> anyhow::Result<()> {
         if line == 0 {
-            self.vtop = 0;
-            self.cy = 0;
-            self.skipcol = 0;
+            let focused = self.window_mut();
+            focused.vtop = 0;
+            focused.cy = 0;
+            focused.skipcol = 0;
             self.render(buffer)?;
             return Ok(());
         }
@@ -25921,12 +25819,12 @@ impl Editor {
         let y = line.saturating_sub(1).min(self.last_navigable_line());
         let viewport_height = self.vheight().max(1);
 
-        self.vtop = match pos {
+        self.window_mut().vtop = match pos {
             GoToLinePosition::Top => y,
             GoToLinePosition::Center => y.saturating_sub(viewport_height / 2),
             GoToLinePosition::Bottom => y.saturating_sub(viewport_height.saturating_sub(1)),
         };
-        self.cy = y.saturating_sub(self.vtop);
+        self.window_mut().cy = y.saturating_sub(self.window().vtop);
         self.check_bounds();
         self.render(buffer)?;
 
@@ -26193,7 +26091,7 @@ impl Editor {
     }
 
     fn is_within_viewport(&self, y: usize) -> bool {
-        (self.vtop..self.vtop + self.vheight()).contains(&y)
+        (self.window().vtop..self.window().vtop + self.vheight()).contains(&y)
     }
 
     fn event_to_key_action(
@@ -26395,13 +26293,14 @@ impl Editor {
     }
 
     fn cursor_snapshot(&self) -> CursorSnapshot {
-        CursorSnapshot::new(self.cx, self.buffer_line(), self.vtop)
+        CursorSnapshot::new(self.window().cx, self.buffer_line(), self.window().vtop)
     }
 
     fn restore_cursor_snapshot(&mut self, snapshot: CursorSnapshot) {
-        self.vtop = snapshot.vtop;
-        self.cy = snapshot.y.saturating_sub(self.vtop);
-        self.cx = snapshot.x;
+        let focused = self.window_mut();
+        focused.vtop = snapshot.vtop;
+        focused.cy = snapshot.y.saturating_sub(focused.vtop);
+        focused.cx = snapshot.x;
         self.check_bounds();
         self.refresh_cursor_goal();
     }
@@ -26567,31 +26466,19 @@ impl Editor {
         true
     }
 
-    fn transform_anchor_for_edit(
-        anchor: &mut EditAnchor,
-        start_char: usize,
-        end_char: usize,
-        new_char_len: usize,
-    ) {
-        let replaced_len = end_char.saturating_sub(start_char);
-        anchor.char_index = if anchor.char_index < start_char {
-            anchor.char_index
-        } else if replaced_len == 0 && anchor.char_index == start_char {
-            match anchor.affinity {
-                AnchorAffinity::Left => start_char,
-                AnchorAffinity::Right => start_char.saturating_add(new_char_len),
-            }
-        } else if anchor.char_index >= end_char {
-            anchor
-                .char_index
-                .saturating_sub(replaced_len)
-                .saturating_add(new_char_len)
-        } else {
-            match anchor.affinity {
-                AnchorAffinity::Left => start_char,
-                AnchorAffinity::Right => start_char.saturating_add(new_char_len),
-            }
-        };
+    fn sibling_views(&self) -> Option<crate::window::SiblingViews> {
+        self.window_manager.track_siblings(
+            self.current_buffer(),
+            || self.active_tab_width(),
+            |w| self.window_content_height(w),
+        )
+    }
+
+    fn adjust_sibling_views(&mut self, views: Option<crate::window::SiblingViews>) {
+        if let Some(views) = views {
+            let buffer = self.buffer_manager.active_buffer().unwrap();
+            self.window_manager.adjust_siblings(buffer, views);
+        }
     }
 
     fn update_anchors_for_edit(&mut self, edit: AppliedTextEdit) {
@@ -26642,32 +26529,17 @@ impl Editor {
 
         if let Some(marks) = self.local_marks.get_mut(&buffer_id) {
             for anchor in marks.values_mut() {
-                Self::transform_anchor_for_edit(
-                    anchor,
-                    edit.start_char,
-                    edit.end_char,
-                    edit.new_char_len,
-                );
+                (anchor).apply(edit);
             }
         }
         for anchor in self.global_marks.values_mut() {
             if anchor.buffer_id == buffer_id {
-                Self::transform_anchor_for_edit(
-                    anchor,
-                    edit.start_char,
-                    edit.end_char,
-                    edit.new_char_len,
-                );
+                (anchor).apply(edit);
             }
         }
         for ((anchor_buffer_id, mark), anchor) in &mut self.special_marks {
             if *anchor_buffer_id == buffer_id && *mark != '.' {
-                Self::transform_anchor_for_edit(
-                    anchor,
-                    edit.start_char,
-                    edit.end_char,
-                    edit.new_char_len,
-                );
+                (anchor).apply(edit);
             }
         }
         for window in self.window_manager.windows_mut() {
@@ -26680,12 +26552,7 @@ impl Editor {
                         fallback: entry.fallback,
                         affinity: AnchorAffinity::Right,
                     };
-                    Self::transform_anchor_for_edit(
-                        &mut anchor,
-                        edit.start_char,
-                        edit.end_char,
-                        edit.new_char_len,
-                    );
+                    anchor.apply(edit);
                     entry.char_index = anchor.char_index;
                 }
             }
@@ -26798,12 +26665,18 @@ impl Editor {
         } else {
             None
         };
-        let Some(edit) = self
-            .current_buffer_mut()
-            .apply_transactional_replacement(range, new_text)
+        let mut siblings = self.sibling_views();
+        let Some(edit) =
+            self.current_buffer_mut()
+                .replace_observing(range, new_text, |edit, before, after| {
+                    if let Some(views) = &mut siblings {
+                        views.observe(edit, before, after);
+                    }
+                })
         else {
             return;
         };
+        self.adjust_sibling_views(siblings);
         if let Some((id, revision, before, lsp_range)) = pending {
             self.lsp_coordinator.record_edit(
                 id,
@@ -26954,7 +26827,7 @@ impl Editor {
             return false;
         };
         let source = trim_line_ending(&original_line);
-        if self.cx != grapheme_len(source)
+        if self.window().cx != grapheme_len(source)
             || syntax.continuation_prefix(source).is_none()
             || display_width_with_tabs(source, self.active_tab_width()) <= width
         {
@@ -27328,7 +27201,7 @@ impl Editor {
     fn move_to_text_position(&mut self, position: TextPosition) {
         let y = position.line.min(self.last_navigable_line());
         let char_x = position.character.min(self.line_character_len(y));
-        self.cx = self.char_to_grapheme_on_line(char_x, y);
+        self.window_mut().cx = self.char_to_grapheme_on_line(char_x, y);
         self.reveal_cursor_destination(y);
     }
 
@@ -27337,7 +27210,7 @@ impl Editor {
     fn move_to_insert_text_position(&mut self, position: TextPosition) {
         let y = position.line.min(self.current_buffer().len());
         let char_x = position.character.min(self.line_character_len(y));
-        self.cx = self.char_to_grapheme_on_line(char_x, y);
+        self.window_mut().cx = self.char_to_grapheme_on_line(char_x, y);
         self.reveal_cursor_destination(y);
     }
 
@@ -27396,7 +27269,7 @@ impl Editor {
 
     fn move_to_first_non_blank_on_current_line(&mut self) {
         if let Some(line) = self.current_line_contents() {
-            self.cx = line
+            self.window_mut().cx = line
                 .trim_end_matches('\n')
                 .graphemes(true)
                 .position(|grapheme| !grapheme.chars().all(char::is_whitespace))
@@ -27470,7 +27343,15 @@ impl Editor {
         render_buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
-        let Some(replayed) = self.current_buffer_mut().replay(direction) else {
+        let mut siblings = self.sibling_views();
+        let Some(replayed) =
+            self.current_buffer_mut()
+                .replay_observing(direction, |edit, before, after| {
+                    if let Some(views) = &mut siblings {
+                        views.observe(edit, before, after);
+                    }
+                })
+        else {
             let warning = match direction {
                 HistoryDirection::Undo => "already at oldest change",
                 HistoryDirection::Redo => "already at newest change",
@@ -27484,6 +27365,7 @@ impl Editor {
             &replayed.transaction_id,
             direction == HistoryDirection::Redo,
         );
+        self.adjust_sibling_views(siblings);
         for edit in replayed.edits {
             self.update_anchors_for_edit(edit);
             self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
@@ -27957,7 +27839,7 @@ impl Editor {
             );
         }
         self.recompute_window_cursor_goals();
-        self.sync_with_window();
+        self.select_window_buffer();
         self.check_bounds();
         Ok(divergences)
     }
@@ -28046,12 +27928,11 @@ impl Editor {
     ) -> (SessionSnapshot, Vec<Option<SessionDiskFingerprint>>) {
         self.refresh_inline_history_paths();
         self.sync_agent_annotation_records();
-        self.sync_to_window();
         let cwd = std::env::current_dir()
             .ok()
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_default();
-        let visible_buffer_positions = self.session_buffer_positions();
+        let visible_buffer_positions = self.visible_buffer_positions();
         let (buffers, disk_fingerprints) = self
             .buffer_manager
             .iter()
@@ -28224,15 +28105,23 @@ impl Editor {
         )
     }
 
-    fn session_buffer_positions(&self) -> HashMap<usize, (usize, usize, usize)> {
-        let mut positions = HashMap::new();
-        for window in self.window_manager.windows() {
-            positions.insert(
-                window.buffer_index,
-                (window.cx, window.vtop + window.cy, window.vtop),
-            );
-        }
+    fn visible_buffer_positions(&self) -> HashMap<usize, (usize, usize, usize)> {
+        let mut positions: HashMap<_, _> = self
+            .window_manager
+            .windows()
+            .into_iter()
+            .map(|window| (window.buffer_index, window.position_in_buffer()))
+            .collect();
+        let active = self.window();
+        positions.insert(active.buffer_index, active.position_in_buffer());
         positions
+    }
+
+    fn remember_window_positions(&mut self) {
+        for (index, (x, line, top)) in self.visible_buffer_positions() {
+            self.buffer_manager[index].pos = (x, line.saturating_sub(top));
+            self.buffer_manager[index].vtop = top;
+        }
     }
 
     fn snapshot_mark(
@@ -28384,7 +28273,6 @@ impl Editor {
     }
 
     fn editor_state_snapshot(&mut self) -> EditorStateSnapshot {
-        self.sync_to_window();
         let cwd = std::env::current_dir()
             .ok()
             .map(|path| path.to_string_lossy().to_string())
@@ -28394,19 +28282,7 @@ impl Editor {
             .map(|duration| duration.as_secs())
             .unwrap_or_default();
 
-        let mut visible_buffer_positions = HashMap::new();
-        for window in self.window_manager.windows() {
-            visible_buffer_positions.insert(
-                window.buffer_index,
-                (window.cx, window.vtop + window.cy, window.vtop),
-            );
-        }
-        if let Some(window) = self.window_manager.active_window() {
-            visible_buffer_positions.insert(
-                window.buffer_index,
-                (window.cx, window.vtop + window.cy, window.vtop),
-            );
-        }
+        let visible_buffer_positions = self.visible_buffer_positions();
 
         let buffers = self
             .buffer_manager
@@ -28579,7 +28455,6 @@ impl Editor {
 
         if buffer_map.is_empty() {
             self.apply_panel_layout();
-            self.sync_with_window();
             self.render(render_buffer)?;
             return Ok(RestoreResult {
                 restored: true,
@@ -28619,7 +28494,7 @@ impl Editor {
             self.buffer_manager
                 .set_active_index(active_window.buffer_index);
         }
-        self.sync_with_window();
+        self.select_window_buffer();
         self.check_bounds();
         self.request_diagnostics().await?;
         self.render(render_buffer)?;
@@ -28716,14 +28591,14 @@ impl Editor {
             // The final grapheme in a truncated prefix can absorb combining
             // characters from the suffix. One extra complete grapheme proves
             // the cursor is in bounds without counting a multi-megabyte line.
-            let prefix = buffer.line_prefix_contents(line, self.cx.saturating_add(4096));
-            if grapheme_len(trim_line_ending(&prefix)) > self.cx.saturating_add(1) {
+            let prefix = buffer.line_prefix_contents(line, self.window().cx.saturating_add(4096));
+            if grapheme_len(trim_line_ending(&prefix)) > self.window().cx.saturating_add(1) {
                 return;
             }
         }
 
         let max_cursor_x = self.max_cursor_x_for_line_length(self.line_length());
-        self.cx = self.cx.min(max_cursor_x);
+        self.window_mut().cx = self.window().cx.min(max_cursor_x);
     }
 
     /// Reveal wrapped EOF continuations without scrolling the cursor offscreen.
@@ -28737,10 +28612,10 @@ impl Editor {
         }
 
         for _ in 0..height {
-            let Some(window) = self.active_window_with_editor_view() else {
+            let Some(window) = self.window_manager.active_window() else {
                 break;
             };
-            let layout = self.layout_for_window(&window);
+            let layout = self.layout_for_window(window);
             let Some(cursor_segment) = layout.rows.iter().find(|segment| {
                 segment.line == line_index && segment.contains_cursor_col(display_col)
             }) else {
@@ -28756,7 +28631,7 @@ impl Editor {
             if !self.scroll_wrapped_viewport_down_one_screen_line() {
                 break;
             }
-            self.cy = line_index.saturating_sub(self.vtop);
+            self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
         }
     }
 
@@ -28769,12 +28644,13 @@ impl Editor {
         let buffer_line = self.buffer_line();
         let line = self.current_line_contents().unwrap_or_default();
         let line = line.trim_end_matches('\n');
-        let display_col = grapheme_to_column_with_tabs(line, self.cx, self.active_tab_width());
+        let display_col =
+            grapheme_to_column_with_tabs(line, self.window().cx, self.active_tab_width());
 
         // Image scrolling stores the visible image row in skipcol. Showing the
         // source again must not treat that row index as a horizontal offset.
         if self.image_line_is_raw(buffer_line) {
-            self.skipcol = 0;
+            self.window_mut().skipcol = 0;
         }
 
         if self.active_has_markdown_tables() || self.active_has_markdown_images() {
@@ -28782,14 +28658,15 @@ impl Editor {
             return;
         }
 
-        if !self.wrap {
-            self.skipcol = 0;
+        if !self.window().wrap {
+            self.window_mut().skipcol = 0;
             let off = self.sidescrolloff(width);
-            let right_edge = self.vleft + width;
-            if display_col < self.vleft + off {
-                self.vleft = display_col.saturating_sub(off + self.sidescroll().saturating_sub(1));
+            let right_edge = self.window().vleft + width;
+            if display_col < self.window().vleft + off {
+                self.window_mut().vleft =
+                    display_col.saturating_sub(off + self.sidescroll().saturating_sub(1));
             } else if display_col >= right_edge.saturating_sub(off) {
-                self.vleft = display_col
+                self.window_mut().vleft = display_col
                     .saturating_add(off)
                     .saturating_add(self.sidescroll())
                     .saturating_sub(width);
@@ -28797,27 +28674,28 @@ impl Editor {
             return;
         }
 
-        self.vleft = 0;
+        self.window_mut().vleft = 0;
         let height = self.vheight().max(1);
-        if buffer_line < self.vtop {
-            self.vtop = buffer_line;
-            self.skipcol = 0;
+        if buffer_line < self.window().vtop {
+            let focused = self.window_mut();
+            focused.vtop = buffer_line;
+            focused.skipcol = 0;
         }
 
-        if buffer_line == self.vtop {
+        if buffer_line == self.window().vtop {
             let target_segment = display_col / width;
-            let first_segment = self.skipcol / width;
+            let first_segment = self.window().skipcol / width;
             if target_segment < first_segment {
-                self.skipcol = target_segment * width;
+                self.window_mut().skipcol = target_segment * width;
             } else if target_segment >= first_segment + height {
-                self.skipcol = target_segment
+                self.window_mut().skipcol = target_segment
                     .saturating_sub(height.saturating_sub(1))
                     .saturating_mul(width);
             }
         } else {
             let mut visible = false;
-            if let Some(window) = self.active_window_with_editor_view() {
-                let layout = self.layout_for_window(&window);
+            if let Some(window) = self.window_manager.active_window() {
+                let layout = self.layout_for_window(window);
                 visible = layout
                     .rows
                     .iter()
@@ -28827,21 +28705,21 @@ impl Editor {
             if !visible {
                 self.ensure_wrapped_cursor_segment_visible(1);
                 if !self.visible_cursor_segment(buffer_line, display_col) {
-                    self.vtop = buffer_line;
+                    self.window_mut().vtop = buffer_line;
                     let target_segment = display_col / width;
-                    self.skipcol = target_segment
+                    self.window_mut().skipcol = target_segment
                         .saturating_sub(height.saturating_sub(1))
                         .saturating_mul(width);
                 }
             }
         }
 
-        self.cy = buffer_line.saturating_sub(self.vtop);
+        self.window_mut().cy = buffer_line.saturating_sub(self.window().vtop);
         self.reveal_last_wrapped_line(buffer_line, display_col, height);
     }
 
     fn start_selection(&mut self) {
-        let (x, y) = (self.cx, self.buffer_line());
+        let (x, y) = (self.window().cx, self.buffer_line());
         self.selection_start = Some(Point::new(x, y));
         self.update_selection();
     }
@@ -28852,7 +28730,7 @@ impl Editor {
 
     fn update_selection(&mut self) {
         self.fix_cursor_pos();
-        let point = Point::new(self.cx, self.buffer_line());
+        let point = Point::new(self.window().cx, self.buffer_line());
 
         if self.selection.is_none() {
             self.set_selection(point, point);
@@ -28936,7 +28814,7 @@ impl Editor {
         let line_index = self.buffer_line();
         let line = self.current_buffer().get(line_index)?;
         let line = line.trim_end_matches(['\r', '\n']);
-        let cursor = self.grapheme_to_char_on_line(self.cx, line_index);
+        let cursor = self.grapheme_to_char_on_line(self.window().cx, line_index);
         let mut start_byte = 0;
         let mut end_byte = 0;
         let mut start_utf16 = 0;
@@ -29152,8 +29030,9 @@ impl Editor {
             return true;
         }
 
-        let (completion_x, completion_y) =
-            self.render_cursor_position().unwrap_or((self.cx, self.cy));
+        let (completion_x, completion_y) = self
+            .render_cursor_position()
+            .unwrap_or((self.window().cx, self.window().cy));
         let mut completion = CompletionUI::with_theme(&self.theme);
         completion.show_filtered_with_bounds(
             items,
@@ -29399,7 +29278,7 @@ impl Editor {
                 self.move_to_insert_text_position(final_position);
             }
             let line = self.buffer_line();
-            let character = self.grapheme_to_char_on_line(self.cx, line);
+            let character = self.grapheme_to_char_on_line(self.window().cx, line);
             self.replace_range(
                 TextRange::insertion(TextPosition::new(line, character)),
                 &c.to_string(),
@@ -29812,15 +29691,40 @@ impl Editor {
         self.resume_insert_transaction(resume);
     }
 
+    fn select_buffer(&mut self, index: usize) {
+        self.remember_active_position();
+        self.buffer_manager.set_active_index(index);
+        self.show_buffer_in_window();
+        self.reconcile_markdown_link_destinations();
+    }
+
+    #[cfg(test)]
+    fn add_test_buffer(&mut self, buffer: Buffer) -> usize {
+        let index = self.buffer_manager.len();
+        self.buffer_manager.push_buffer(buffer);
+        self.select_buffer(index);
+        index
+    }
+
+    fn remember_active_position(&mut self) {
+        let window = self.window();
+        let (index, pos, top) = (window.buffer_index, (window.cx, window.cy), window.vtop);
+        self.buffer_manager[index].pos = pos;
+        self.buffer_manager[index].vtop = top;
+    }
+
+    fn show_buffer_in_window(&mut self) {
+        let index = self.buffer_manager.active_index();
+        let buffer = self.current_buffer();
+        let (pos, top, vx) = (buffer.pos, buffer.vtop, self.gutter_width() + 1);
+        self.window_mut().show_buffer(index, pos, top, vx);
+        self.refresh_cursor_goal();
+    }
+
     fn select_buffer_for_edit(&mut self, index: usize) {
-        let previous = self.buffer_manager.active_index();
-        self.buffer_manager[previous].pos = (self.cx, self.cy);
-        self.buffer_manager[previous].vtop = self.vtop;
+        self.remember_window_positions();
         self.buffer_manager.set_active_index_without_history(index);
-        (self.cx, self.cy) = self.buffer_manager[index].pos;
-        self.vtop = self.buffer_manager[index].vtop;
-        self.vleft = 0;
-        self.skipcol = 0;
+        self.show_buffer_in_window();
     }
 }
 
@@ -30291,21 +30195,15 @@ impl From<&Editor> for EditorInfo {
             .map(|(rank, id)| (id, rank))
             .collect::<HashMap<_, _>>();
         let cwd = std::env::current_dir().ok();
+        let positions = editor.visible_buffer_positions();
         let mut buffers = editor
             .buffer_manager
             .iter()
-            .map(|buffer| {
+            .enumerate()
+            .map(|(index, buffer)| {
                 let active = Some(buffer.id()) == active_id;
-                let line = if active {
-                    editor.buffer_line()
-                } else {
-                    buffer.vtop.saturating_add(buffer.pos.1)
-                };
-                let grapheme_column = if active { editor.cx } else { buffer.pos.0 };
-                let column = buffer
-                    .get(line)
-                    .map(|text| grapheme_to_byte(text.trim_end_matches('\n'), grapheme_column))
-                    .unwrap_or_default();
+                let (grapheme_column, line, _) = session_buffer_position(buffer, index, &positions);
+                let column = buffer.byte_column(line, grapheme_column);
                 let display_path = buffer.path().map(|path| {
                     let path = Path::new(path);
                     let relative = cwd
@@ -30338,13 +30236,13 @@ impl From<&Editor> for EditorInfo {
             buffers,
             theme,
             size: editor.size,
-            vtop: editor.vtop,
-            vleft: editor.vleft,
-            skipcol: editor.skipcol,
-            wrap: editor.wrap,
-            cx: editor.cx,
-            cy: editor.cy,
-            vx: editor.vx,
+            vtop: editor.window().vtop,
+            vleft: editor.window().vleft,
+            skipcol: editor.window().skipcol,
+            wrap: editor.window().wrap,
+            cx: editor.window().cx,
+            cy: editor.window().cy,
+            vx: editor.window().vx,
         }
     }
 }
@@ -30950,7 +30848,7 @@ impl Editor {
             self.lsp_character_for_cursor(
                 self.buffer_manager.active_index(),
                 self.buffer_line(),
-                self.cx,
+                self.window().cx,
             )
         } else {
             self.cursor_lsp_position().character
@@ -30987,7 +30885,7 @@ impl Editor {
 
     #[doc(hidden)]
     pub fn test_cx(&self) -> usize {
-        self.cx
+        self.window().cx
     }
 
     #[doc(hidden)]
@@ -31170,7 +31068,7 @@ impl Editor {
 
     #[doc(hidden)]
     pub fn test_vtop(&self) -> usize {
-        self.vtop
+        self.window().vtop
     }
 
     #[doc(hidden)]
@@ -31182,26 +31080,26 @@ impl Editor {
 
     #[doc(hidden)]
     pub fn test_vleft(&self) -> usize {
-        self.vleft
+        self.window().vleft
     }
 
     #[doc(hidden)]
     pub fn test_skipcol(&self) -> usize {
-        self.skipcol
+        self.window().skipcol
     }
 
     #[doc(hidden)]
     pub fn test_wrap(&self) -> bool {
-        self.wrap
+        self.window().wrap
     }
 
     #[doc(hidden)]
     pub fn test_set_viewport_cursor(&mut self, vtop: usize, cx: usize, cy: usize) {
-        self.vtop = vtop;
-        self.cx = cx;
-        self.cy = cy;
+        let focused = self.window_mut();
+        focused.vtop = vtop;
+        focused.cx = cx;
+        focused.cy = cy;
         self.refresh_cursor_goal();
-        self.sync_to_window();
     }
 
     #[doc(hidden)]
@@ -31227,7 +31125,6 @@ impl Editor {
         self.panel_manager.create_panel(id.to_string(), config);
         self.restore_panel_layout(id);
         self.apply_panel_layout();
-        self.sync_with_window();
     }
 
     #[doc(hidden)]
@@ -31236,7 +31133,6 @@ impl Editor {
         self.panel_manager.create_text_panel(id.to_string(), config);
         self.restore_panel_layout(id);
         self.apply_panel_layout();
-        self.sync_with_window();
     }
 
     #[doc(hidden)]
@@ -31288,7 +31184,6 @@ impl Editor {
     pub fn test_close_panel(&mut self, id: &str) {
         self.panel_manager.close_panel(id);
         self.apply_panel_layout();
-        self.sync_with_window();
     }
 
     #[doc(hidden)]
@@ -31297,7 +31192,6 @@ impl Editor {
             return false;
         }
         self.apply_panel_layout();
-        self.sync_with_window();
         true
     }
 
@@ -31417,7 +31311,7 @@ impl Editor {
 
     #[doc(hidden)]
     pub fn test_cursor_x(&self) -> usize {
-        self.cx
+        self.window().cx
     }
 
     #[doc(hidden)]
@@ -31629,10 +31523,11 @@ mod test {
                 "guide\n".to_string(),
             ),
         ]);
-        editor.buffer_manager.set_active_index(1);
-        editor.buffer_manager.set_active_index(0);
-        editor.cx = 2;
-        editor.cy = 0;
+        editor.select_buffer(1);
+        editor.select_buffer(0);
+        let focused = editor.window_mut();
+        focused.cx = 2;
+        focused.cy = 0;
 
         let info = editor.info();
 
@@ -31990,7 +31885,7 @@ mod test {
     #[test]
     fn inline_assist_targets_the_current_line_or_exact_visual_selection() {
         let mut editor = inline_test_editor("alpha\nβeta\nomega\n");
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         let (line, scope) = editor.inline_assist_target().unwrap();
         assert_eq!(
             line,
@@ -32032,18 +31927,18 @@ mod test {
         editor
             .current_buffer_mut()
             .set_syntax_selection(SyntaxSelection::Language("rust".into()));
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         let (range, scope) = editor.inline_assist_target().unwrap();
         assert_eq!(
             editor.current_buffer().text_in_range(range),
             "fn first() {\n    work();\n}\n"
         );
         assert_eq!(scope, "function · lines 1–3");
-        editor.cy = 3;
+        editor.window_mut().cy = 3;
         let (range, scope) = editor.inline_assist_target().unwrap();
         assert_eq!(editor.current_buffer().text_in_range(range), "\n");
         assert_eq!(scope, "line 4");
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         editor.mode = Mode::VisualLine;
         editor.selection = Some(Rect::new(0, 1, 0, 1));
         let (range, _) = editor.inline_assist_target().unwrap();
@@ -32068,7 +31963,7 @@ mod test {
         let mut editor = inline_test_editor("alpha\nbeta\n");
         editor.window_manager.split_vertical(0).unwrap();
         editor.window_manager.set_active(1);
-        editor.sync_with_window();
+        editor.select_window_buffer();
         let right_window = editor.window_manager.active_window().unwrap().clone();
         let range = TextRange::new(TextPosition::new(0, 0), TextPosition::new(1, 0));
         editor.inline_assist = Some(InlineAssistSession {
@@ -32089,7 +31984,7 @@ mod test {
         });
 
         editor.window_manager.set_active(0);
-        editor.sync_with_window();
+        editor.select_window_buffer();
         let layout = editor.inline_assist_overlay_layout().unwrap();
 
         assert_eq!(layout.viewport.x, right_window.position.x);
@@ -32899,8 +32794,9 @@ mod test {
         editor.selection = Some(Rect::new(
             /*x0*/ 0, /*y0*/ 1, /*x1*/ 7, /*y1*/ 1,
         ));
-        editor.cx = 7;
-        editor.cy = 1;
+        let focused = editor.window_mut();
+        focused.cx = 7;
+        focused.cy = 1;
         let uri = editor.current_buffer().uri().unwrap().unwrap();
         editor.diagnostics.insert(
             uri.clone(),
@@ -33657,7 +33553,7 @@ mod test {
             original.replace("line 10\n", "line ten\n")
         );
         // Unfollowed tool calls hand focus back; this helper calls the tool directly.
-        editor.buffer_manager.set_active_index(0);
+        editor.select_buffer(0);
         let active = editor.current_buffer().id();
         assert_eq!(editor.current_buffer().file.as_deref(), other.to_str());
 
@@ -34544,10 +34440,10 @@ builtin = "rust"
         );
         assert!(render_text_rows(&buffer)[9].contains("hello from colon plugin"));
 
-        editor.wrap = false;
+        editor.window_mut().wrap = false;
         enter_colon_command(&mut editor, &mut buffer, &mut runtime, "wrap").await;
 
-        assert!(editor.wrap);
+        assert!(editor.window().wrap);
         assert_ne!(
             editor.last_error.as_deref(),
             Some("plugin shadowed built-in")
@@ -34572,8 +34468,9 @@ builtin = "rust"
         )
         .unwrap();
         editor.test_disable_terminal_output();
-        editor.vtop = 28;
-        editor.cy = 3;
+        let focused = editor.window_mut();
+        focused.vtop = 28;
+        focused.cy = 3;
         let mut buffer = RenderBuffer::new(40, 10, &Style::default());
         let mut runtime = Runtime::new();
 
@@ -36988,7 +36885,7 @@ builtin = "rust"
     fn rpc_document_identity_survives_reindexing_and_rejects_conflicts() {
         let mut editor = test_editor(/*width*/ 80, /*height*/ 24);
         let first_id = editor.current_buffer().id().as_u64().to_string();
-        editor.buffer_manager.add_buffer(Buffer::new(
+        editor.add_test_buffer(Buffer::new(
             Some("second.txt".to_string()),
             "second".to_string(),
         ));
@@ -37062,7 +36959,7 @@ builtin = "rust"
             )
             .unwrap();
         assert_eq!(inactive["selection"], Value::Null);
-        editor.buffer_manager.set_active_index(0);
+        editor.select_buffer(0);
 
         editor.capture_last_visual_selection();
         editor.mode = Mode::Normal;
@@ -37320,13 +37217,13 @@ builtin = "rust"
             .unwrap()
             .buffer_index = 1;
         editor.mode = Mode::Insert;
-        editor.cx = 1;
-        editor.cy = 1;
-        editor.vtop = 5;
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cx = 1;
+        focused.cy = 1;
+        focused.vtop = 5;
         editor.begin_transaction("insert");
         let active_id = editor.current_buffer().id();
-        let active_view = (editor.cx, editor.cy, editor.vtop);
+        let active_view = (editor.window().cx, editor.window().cy, editor.window().vtop);
         assert_eq!(editor.current_buffer().revision(), revision);
         let rejected = request!(plugin::rpc::DOCUMENT_APPLY_METHOD, apply.clone())
             .await
@@ -37349,7 +37246,10 @@ builtin = "rust"
             1
         );
         assert_eq!(editor.current_buffer().id(), active_id);
-        assert_eq!((editor.cx, editor.cy, editor.vtop), active_view);
+        assert_eq!(
+            (editor.window().cx, editor.window().cy, editor.window().vtop),
+            active_view
+        );
         assert!(editor.transaction_active());
         assert_eq!(editor.buffer_manager[0].contents(), "world");
 
@@ -37370,7 +37270,10 @@ builtin = "rust"
             1
         );
         assert_eq!(editor.current_buffer().id(), active_id);
-        assert_eq!((editor.cx, editor.cy, editor.vtop), active_view);
+        assert_eq!(
+            (editor.window().cx, editor.window().cy, editor.window().vtop),
+            active_view
+        );
         assert!(editor.transaction_active());
         assert_eq!(editor.buffer_manager[0].contents(), "hello");
     }
@@ -38247,10 +38150,10 @@ builtin = "rust"
             )
             .unwrap();
             editor.splash_dismissed = true;
-            editor.cx = cursor.0;
-            editor.cy = cursor.1;
+            let focused = editor.window_mut();
+            focused.cx = cursor.0;
+            focused.cy = cursor.1;
             editor.refresh_cursor_goal();
-            editor.sync_to_window();
             let mut buffer =
                 RenderBuffer::new(/*width*/ 60, /*height*/ 12, &Style::default());
             editor.render(&mut buffer).unwrap();
@@ -38268,7 +38171,7 @@ builtin = "rust"
             let window = self.editor.window_manager.active_window().unwrap();
             CursorObservation {
                 mode: self.editor.mode,
-                logical: (self.editor.cx, self.editor.buffer_line()),
+                logical: (self.editor.window().cx, self.editor.buffer_line()),
                 window: (
                     window.cx,
                     window.cy,
@@ -38286,11 +38189,11 @@ builtin = "rust"
         fn assert_synchronized(&self, label: &str) {
             let observation = self.observation();
             let expected_window = (
-                self.editor.cx,
-                self.editor.cy,
-                self.editor.vtop,
-                self.editor.vleft,
-                self.editor.skipcol,
+                self.editor.window().cx,
+                self.editor.window().cy,
+                self.editor.window().vtop,
+                self.editor.window().vleft,
+                self.editor.window().skipcol,
             );
             assert_eq!(
                 observation.window, expected_window,
@@ -38380,7 +38283,7 @@ builtin = "rust"
 
         fn assert_cursor(&self, expected: (usize, usize), label: &str) {
             assert_eq!(
-                (self.editor.cx, self.editor.buffer_line()),
+                (self.editor.window().cx, self.editor.buffer_line()),
                 expected,
                 "logical cursor mismatch after {label}: {:?}",
                 self.observation()
@@ -39814,8 +39717,9 @@ builtin = "rust"
         let mut editor = Editor::with_size(lsp, 100, 30, config, theme, vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
 
-        editor.vtop = 7;
-        editor.cy = 13;
+        let focused = editor.window_mut();
+        focused.vtop = 7;
+        focused.cy = 13;
         let mut render_buffer = RenderBuffer::new(100, 30, &Style::default());
         editor.render(&mut render_buffer).unwrap();
 
@@ -39848,7 +39752,7 @@ builtin = "rust"
         let mut editor =
             Editor::with_size(lsp, 40, 8, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
-        editor.cx = 1;
+        editor.window_mut().cx = 1;
 
         let mut render_buffer = RenderBuffer::new(40, 8, &Style::default());
         editor.render(&mut render_buffer).unwrap();
@@ -39966,7 +39870,7 @@ builtin = "rust"
         let mut editor = rust_test_editor(40, 120, 20);
 
         let mut render_buffer = RenderBuffer::new(120, 20, &Style::default());
-        editor.cy = 5;
+        editor.window_mut().cy = 5;
         editor.render(&mut render_buffer).unwrap();
         let layout = editor.plugin_viewport_layout_payload();
         let content_start = layout["content_start"].as_u64().unwrap() as usize;
@@ -39979,7 +39883,7 @@ builtin = "rust"
         // Same-row motion (`w` within a line): the row appears twice in the
         // delta row list and must keep its styles.
         editor.last_rendered_cursor_position = Some((content_start, 5));
-        editor.cx = 3;
+        editor.window_mut().cx = 3;
         editor
             .render_cursor_motion_delta(&mut render_buffer)
             .unwrap();
@@ -39991,8 +39895,9 @@ builtin = "rust"
         // Upward motion (`k`/`b`): the delta rows arrive in decreasing order;
         // the upper row must still be styled.
         editor.last_rendered_cursor_position = Some((content_start, 10));
-        editor.cy = 5;
-        editor.cx = 0;
+        let focused = editor.window_mut();
+        focused.cy = 5;
+        focused.cx = 0;
         editor
             .render_cursor_motion_delta(&mut render_buffer)
             .unwrap();
@@ -40109,7 +40014,7 @@ builtin = "rust"
         );
         let mut editor = Editor::with_size(lsp, 30, 8, config, theme, vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         let mut render_buffer = RenderBuffer::new(30, 8, &Style::default());
 
         editor.render(&mut render_buffer).unwrap();
@@ -40241,7 +40146,7 @@ builtin = "rust"
     #[test]
     fn bracket_matching_highlights_multiline_partner_in_active_window() {
         let mut editor = bracket_test_editor("if ready {\n    work();\n}", 40, 8);
-        editor.cx = 9;
+        editor.window_mut().cx = 9;
         let mut render_buffer = RenderBuffer::new(40, 8, &Style::default());
 
         editor.render(&mut render_buffer).unwrap();
@@ -40276,8 +40181,9 @@ builtin = "rust"
             let surface_bg = editor.last_rendered_cursor_surface.as_ref().unwrap().bg;
 
             for column in [1, 2, 3] {
-                editor.cx = column;
-                editor.cursor_goal = CursorGoal::DisplayCol(column);
+                let focused = editor.window_mut();
+                focused.cx = column;
+                focused.cursor_goal = CursorGoal::DisplayCol(column);
                 editor
                     .render_cursor_motion_delta(&mut render_buffer)
                     .unwrap();
@@ -40362,7 +40268,7 @@ builtin = "rust"
     async fn insert_mode_bracket_matching_tracks_the_delimiter_before_the_cursor() {
         let mut editor = bracket_test_editor("(", 30, 8);
         editor.mode = Mode::Insert;
-        editor.cx = 1;
+        editor.window_mut().cx = 1;
         let mut render_buffer = RenderBuffer::new(30, 8, &Style::default());
         let mut runtime = Runtime::new();
 
@@ -40420,7 +40326,7 @@ builtin = "rust"
     fn insert_mode_bracket_matching_prefers_the_delimiter_under_the_cursor() {
         let mut editor = bracket_test_editor("([])", 30, 8);
         editor.mode = Mode::Insert;
-        editor.cx = 1;
+        editor.window_mut().cx = 1;
 
         assert_eq!(
             editor.matching_bracket_positions(),
@@ -40429,7 +40335,7 @@ builtin = "rust"
 
         let mut editor = bracket_test_editor("()[", 30, 8);
         editor.mode = Mode::Insert;
-        editor.cx = 2;
+        editor.window_mut().cx = 2;
 
         assert_eq!(
             editor.matching_bracket_positions(),
@@ -40442,8 +40348,9 @@ builtin = "rust"
     fn insert_mode_bracket_matching_does_not_cross_a_line_boundary() {
         let mut editor = bracket_test_editor("()\ntext", 30, 8);
         editor.mode = Mode::Insert;
-        editor.cy = 1;
-        editor.cx = 0;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 0;
 
         assert_eq!(editor.matching_bracket_positions(), None);
     }
@@ -40451,7 +40358,7 @@ builtin = "rust"
     #[test]
     fn bracket_matching_respects_tabs_and_wrapped_lines() {
         let mut editor = bracket_test_editor("\t[abcdefghijklmnopqrstuvwxyz0123456789]", 18, 8);
-        editor.cx = 1;
+        editor.window_mut().cx = 1;
         let mut render_buffer = RenderBuffer::new(18, 8, &Style::default());
 
         editor.render(&mut render_buffer).unwrap();
@@ -40485,8 +40392,9 @@ builtin = "rust"
         let highlighted = render_buffer.cells[partner_index].style.bg;
         assert_ne!(highlighted, editor.theme.style.bg);
 
-        editor.cy = 1;
-        editor.cx = 4;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 4;
         editor
             .render_cursor_motion_delta(&mut render_buffer)
             .unwrap();
@@ -40513,8 +40421,9 @@ builtin = "rust"
         let second_index = editor.window_to_terminal_y(window, second.1) * render_buffer.width
             + editor.window_to_terminal_x(window, second.0);
 
-        editor.cy = 2;
-        editor.cx = 0;
+        let focused = editor.window_mut();
+        focused.cy = 2;
+        focused.cx = 0;
         editor
             .render_cursor_motion_delta(&mut render_buffer)
             .unwrap();
@@ -40540,7 +40449,7 @@ builtin = "rust"
             render_buffer.cells
         );
 
-        editor.cx = 1;
+        editor.window_mut().cx = 1;
         editor
             .render_cursor_motion_delta(&mut render_buffer)
             .unwrap();
@@ -40675,8 +40584,9 @@ builtin = "rust"
 
         // Select the wrapped line line-wise; render_overlays derives the
         // selection rect from selection_start and the cursor.
-        editor.cy = 1;
-        editor.cx = 0;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 0;
         editor.mode = Mode::VisualLine;
         editor.selection_start = Some(Point::new(0, 1));
 
@@ -41685,8 +41595,9 @@ builtin = "rust"
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
         editor.mode = Mode::Insert;
-        editor.cy = 1;
-        editor.cx = "print(\"vocab_size:\", v".chars().count();
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = "print(\"vocab_size:\", v".chars().count();
 
         let items = editor.buffer_completion_items();
         let item = items
@@ -41708,8 +41619,9 @@ builtin = "rust"
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
         editor.mode = Mode::Insert;
-        editor.cy = 1;
-        editor.cx = 2;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 2;
 
         let labels = editor
             .buffer_completion_items()
@@ -41729,7 +41641,7 @@ builtin = "rust"
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
         editor.mode = Mode::Insert;
-        editor.cx = "🙂 value".chars().count();
+        editor.window_mut().cx = "🙂 value".chars().count();
 
         let (prefix, range) = editor.completion_prefix().unwrap();
 
@@ -41748,7 +41660,7 @@ builtin = "rust"
         ];
         let mut editor = Editor::with_size(lsp, 60, 12, config, Theme::default(), buffers).unwrap();
         editor.mode = Mode::Insert;
-        editor.cx = 3;
+        editor.window_mut().cx = 3;
 
         let items = editor.buffer_completion_items();
 
@@ -41763,8 +41675,9 @@ builtin = "rust"
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
         editor.mode = Mode::Insert;
-        editor.cy = 1;
-        editor.cx = "🙂 vo".chars().count();
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = "🙂 vo".chars().count();
 
         let items = editor.buffer_completion_items();
         let edit = items
@@ -41802,7 +41715,7 @@ builtin = "rust"
                 source_uri.clone(),
             ),
         );
-        editor.buffer_manager.set_active_index(1);
+        editor.select_buffer(1);
         let response = InboundMessage::Message(ResponseMessage {
             id: 41,
             result: serde_json::json!([{ "label": "value" }]),
@@ -41940,9 +41853,8 @@ builtin = "rust"
             Editor::with_size(lsp, 80, 24, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
         editor.mode = Mode::Insert;
-        editor.cx = "torch.man".chars().count();
+        editor.window_mut().cx = "torch.man".chars().count();
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
         editor
     }
 
@@ -42266,9 +42178,8 @@ builtin = "rust"
             Editor::with_size(lsp, 80, 24, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
         editor.mode = Mode::Insert;
-        editor.cx = "torch.man".chars().count();
+        editor.window_mut().cx = "torch.man".chars().count();
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
 
         let mut stale_item = completion_item("manual_seed");
         stale_item.source = Some(LspRequestSource {
@@ -42693,9 +42604,8 @@ builtin = "rust"
             Editor::with_size(lsp, 40, 10, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
         editor.mode = Mode::Insert;
-        editor.cx = 3;
+        editor.window_mut().cx = 3;
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
 
         let mut completion = CompletionUI::new();
         completion.show(vec![completion_item("getattr")], 0, 0);
@@ -42729,7 +42639,7 @@ builtin = "rust"
 
         assert!(editor.current_dialog.is_none());
         assert_eq!(editor.current_buffer().contents(), "get(\"something\")\n");
-        assert_eq!((editor.cx, editor.buffer_line()), (0, 1));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (0, 1));
     }
 
     #[tokio::test]
@@ -42744,9 +42654,8 @@ builtin = "rust"
             Editor::with_size(lsp, 40, 10, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
         editor.mode = Mode::Insert;
-        editor.cx = "torch.manual_seed(1337".chars().count();
+        editor.window_mut().cx = "torch.manual_seed(1337".chars().count();
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
 
         let mut completion = CompletionUI::new();
         completion.show(vec![completion_item("manual_seed")], 0, 0);
@@ -42814,8 +42723,7 @@ builtin = "rust"
             )
             .await
             .unwrap();
-        editor.cx += 1;
-        editor.sync_to_window();
+        editor.window_mut().cx += 1;
         let (completion_x, completion_y) = editor.render_cursor_position().unwrap();
         let mut completion = CompletionUI::new();
         completion.show(vec![completion_item("alpha")], completion_x, completion_y);
@@ -42850,7 +42758,7 @@ builtin = "rust"
         let buffer = Buffer::new(None, "config_file.as".to_string());
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
-        editor.cx = "config_file.as".chars().count();
+        editor.window_mut().cx = "config_file.as".chars().count();
 
         let request = crate::lsp::Request {
             id: 1,
@@ -42883,7 +42791,7 @@ builtin = "rust"
         let buffer = Buffer::new(None, "print(\"x shape:\", xb".to_string());
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
-        editor.cx = "print(\"x shape:\", xb".chars().count();
+        editor.window_mut().cx = "print(\"x shape:\", xb".chars().count();
         let response = ResponseMessage {
             id: 1,
             result: serde_json::Value::Null,
@@ -42912,7 +42820,7 @@ builtin = "rust"
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
         editor.mode = Mode::Insert;
-        editor.cx = 2;
+        editor.window_mut().cx = 2;
         let response = InboundMessage::Message(ResponseMessage {
             id: 1,
             result: serde_json::json!([
@@ -42945,7 +42853,7 @@ builtin = "rust"
         let buffer = Buffer::new(None, "😀 config.as".to_string());
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
-        editor.cx = "😀 config.as".graphemes(true).count();
+        editor.window_mut().cx = "😀 config.as".graphemes(true).count();
         let response = ResponseMessage {
             id: 1,
             result: serde_json::Value::Null,
@@ -43068,8 +42976,7 @@ builtin = "rust"
             Some(file.to_string_lossy().into_owned()),
             "impl App {\n    fn render() {\n        work();\n    }\n}\n".into(),
         )]);
-        editor.cy = 2;
-        editor.sync_to_window();
+        editor.window_mut().cy = 2;
         let windows = editor.plugin_windows_payload();
         let pending = pending_document_symbols(&editor, 0);
         let response = ResponseMessage {
@@ -43915,7 +43822,7 @@ builtin = "rust"
             "first\nsecond\nthird".to_string(),
         )]);
         let uri = crate::lsp::file_uri(&file).unwrap();
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         editor.add_diagnostics(
             Some(&uri),
             &[
@@ -43967,7 +43874,7 @@ builtin = "rust"
             "first\nsecond\nthird".to_string(),
         )]);
         let uri = crate::lsp::file_uri(&file).unwrap();
-        editor.cy = 2;
+        editor.window_mut().cy = 2;
         editor.add_diagnostics(
             Some(&uri),
             &[line_diagnostic(
@@ -44042,25 +43949,25 @@ builtin = "rust"
             .execute(&Action::NextDiagnostic, &mut buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.buffer_line()), (1, 1));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (1, 1));
 
         editor
             .execute(&Action::NextDiagnostic, &mut buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.buffer_line()), (7, 1));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (7, 1));
 
         editor
             .execute(&Action::NextDiagnostic, &mut buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.buffer_line()), (0, 3));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (0, 3));
 
         editor
             .execute(&Action::NextDiagnostic, &mut buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.buffer_line()), (0, 3));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (0, 3));
         assert_eq!(
             editor.last_error.as_deref(),
             Some("No more valid diagnostics to move to")
@@ -44073,15 +43980,16 @@ builtin = "rust"
             .execute(&Action::PreviousDiagnostic, &mut buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.buffer_line()), (7, 1));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (7, 1));
     }
 
     #[tokio::test]
     async fn diagnostic_navigation_warns_without_diagnostics() {
         let mut editor =
             lsp_test_editor(vec![Buffer::new(None, "first\nsecond\nthird".to_string())]);
-        editor.cy = 1;
-        editor.cx = 2;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 2;
         let mut buffer = RenderBuffer::new(60, 12, &Style::default());
         let mut runtime = Runtime::new();
 
@@ -44094,7 +44002,7 @@ builtin = "rust"
             .await
             .unwrap();
 
-        assert_eq!((editor.cx, editor.buffer_line()), (2, 1));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (2, 1));
         assert_eq!(
             editor.last_error.as_deref(),
             Some("No more valid diagnostics to move to")
@@ -46937,7 +46845,7 @@ while True:
             Buffer::new(Some(target_file.clone()), "open target\n".to_string()),
             Buffer::new(Some(source_file.clone()), "unsaved source\n".to_string()),
         ]);
-        editor.buffer_manager.set_active_index(1);
+        editor.select_buffer(1);
         editor.mode = Mode::Insert;
         editor.begin_transaction("insert");
 
@@ -47054,9 +46962,7 @@ while True:
                 (!save_as).then(|| target.to_string_lossy().into_owned()),
                 "value   \n".to_string(),
             ));
-            editor
-                .buffer_manager
-                .set_active_index(editor.buffer_manager.len() - 1);
+            editor.select_buffer(editor.buffer_manager.len() - 1);
 
             let action = if save_as {
                 Action::SaveAs(target.to_string_lossy().into_owned())
@@ -48344,7 +48250,7 @@ while True:
             .to_string()
             .contains("multiple open files"));
 
-        editor.buffer_manager.set_active_index(1);
+        editor.select_buffer(1);
         assert_eq!(
             editor
                 .resolve_text_panel_file_path("app_server_session.rs")
@@ -48392,15 +48298,16 @@ while True:
             .execute(&bare, &mut render_buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.cy), (4, 1));
+        assert_eq!((editor.window().cx, editor.window().cy), (4, 1));
 
-        editor.cx = 1;
-        editor.cy = 2;
+        let focused = editor.window_mut();
+        focused.cx = 1;
+        focused.cy = 2;
         editor
             .execute(&bare, &mut render_buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.cy), (1, 2));
+        assert_eq!((editor.window().cx, editor.window().cy), (1, 2));
 
         let explicit = editor.follow_text_panel_link(crate::ui::TextPanelLinkTarget::File {
             path: existing_path.to_string_lossy().into_owned(),
@@ -48413,7 +48320,7 @@ while True:
             .execute(&explicit, &mut render_buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.cy), (0, 0));
+        assert_eq!((editor.window().cx, editor.window().cy), (0, 0));
 
         let unopened = editor.follow_text_panel_link(crate::ui::TextPanelLinkTarget::File {
             path: new_path.to_string_lossy().into_owned(),
@@ -48426,7 +48333,7 @@ while True:
             .execute(&unopened, &mut render_buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.cy), (0, 0));
+        assert_eq!((editor.window().cx, editor.window().cy), (0, 0));
     }
 
     #[tokio::test]
@@ -48456,7 +48363,7 @@ while True:
             .unwrap();
 
         assert_eq!(editor.buffer_line(), 1);
-        assert_eq!(editor.cx, 2);
+        assert_eq!(editor.window().cx, 2);
         assert_eq!(editor.buffer_manager.len(), 2);
         assert!(!editor.active_jump_list().entries.is_empty());
 
@@ -48478,7 +48385,7 @@ while True:
             .unwrap();
 
         assert_eq!(editor.buffer_line(), 2);
-        assert_eq!(editor.cx, 2);
+        assert_eq!(editor.window().cx, 2);
 
         editor
             .execute(
@@ -48502,7 +48409,7 @@ while True:
         let buffer = Buffer::new(None, "😀 target".to_string());
         let mut editor =
             Editor::with_size(lsp, 40, 10, config, Theme::default(), vec![buffer]).unwrap();
-        editor.cx = 2;
+        editor.window_mut().cx = 2;
 
         assert_eq!(
             editor.cursor_lsp_position(),
@@ -49224,8 +49131,9 @@ while True:
             ) >= crate::theme::MINIMUM_CURSOR_TEXT_CONTRAST
         );
 
-        editor.cx = 1;
-        editor.cursor_goal = CursorGoal::DisplayCol(1);
+        let focused = editor.window_mut();
+        focused.cx = 1;
+        focused.cursor_goal = CursorGoal::DisplayCol(1);
         editor
             .render_cursor_motion_delta(&mut render_buffer)
             .unwrap();
@@ -49254,7 +49162,7 @@ while True:
         editor.render(&mut render_buffer).unwrap();
         let start = editor.render_cursor_position().unwrap();
 
-        editor.cx = 1;
+        editor.window_mut().cx = 1;
         editor.draw_cursor().unwrap();
 
         assert_eq!(
@@ -49282,9 +49190,8 @@ while True:
             let mut editor =
                 Editor::with_size(lsp, 20, 5, config, Theme::default(), vec![buffer]).unwrap();
             editor.mode = Mode::Insert;
-            editor.cx = initial_x;
+            editor.window_mut().cx = initial_x;
             editor.refresh_cursor_goal();
-            editor.sync_to_window();
             let (initial_screen_x, expected_screen_y) = editor.render_cursor_position().unwrap();
             let initial_display_col =
                 grapheme_to_column_with_tabs(contents, initial_x, editor.active_tab_width());
@@ -49304,7 +49211,7 @@ while True:
                 .unwrap();
 
             assert_eq!(
-                editor.cx,
+                editor.window().cx,
                 initial_x + 1,
                 "insert {inserted:?} in {contents:?}"
             );
@@ -49334,7 +49241,6 @@ while True:
             Editor::with_size(lsp, 20, 5, config, Theme::default(), vec![buffer]).unwrap();
         editor.mode = Mode::Insert;
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
         let (initial_screen_x, expected_screen_y) = editor.render_cursor_position().unwrap();
         let mut render_buffer = RenderBuffer::new(20, 5, &Style::default());
         let mut runtime = Runtime::new();
@@ -49351,7 +49257,7 @@ while True:
 
         let expected_position = (initial_screen_x + 4, expected_screen_y);
         assert_eq!(editor.current_buffer().contents(), "    \n");
-        assert_eq!(editor.cx, 4);
+        assert_eq!(editor.window().cx, 4);
         assert_eq!(editor.render_cursor_position(), Some(expected_position));
         assert_eq!(
             editor.last_rendered_cursor_position,
@@ -49389,9 +49295,8 @@ while True:
             let buffer = Buffer::new(None, contents.to_string());
             let mut editor =
                 Editor::with_size(lsp, 20, 5, config, Theme::default(), vec![buffer]).unwrap();
-            editor.cx = initial_x;
+            editor.window_mut().cx = initial_x;
             editor.refresh_cursor_goal();
-            editor.sync_to_window();
             let (initial_screen_x, expected_screen_y) = editor.render_cursor_position().unwrap();
             let initial_display_col =
                 grapheme_to_column_with_tabs(contents, initial_x, editor.active_tab_width());
@@ -49410,7 +49315,7 @@ while True:
                 .unwrap();
 
             assert_eq!(editor.mode, Mode::Insert, "key {key} in {contents:?}");
-            assert_eq!(editor.cx, expected_x, "key {key} in {contents:?}");
+            assert_eq!(editor.window().cx, expected_x, "key {key} in {contents:?}");
             assert_eq!(
                 editor.render_cursor_position(),
                 Some((content_screen_x + expected_display_col, expected_screen_y)),
@@ -49432,12 +49337,11 @@ while True:
         let mut editor =
             Editor::with_size(lsp, 20, 5, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
-        editor.cx = 8;
+        editor.window_mut().cx = 8;
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
         let (initial_screen_x, expected_screen_y) = editor.render_cursor_position().unwrap();
         let initial_display_col =
-            grapheme_to_column_with_tabs(contents, editor.cx, editor.active_tab_width());
+            grapheme_to_column_with_tabs(contents, editor.window().cx, editor.active_tab_width());
         let content_screen_x = initial_screen_x - initial_display_col;
         let expected_position = (content_screen_x + 4, expected_screen_y);
         let mut render_buffer = RenderBuffer::new(20, 5, &Style::default());
@@ -49454,7 +49358,7 @@ while True:
             .unwrap();
 
         assert_eq!(editor.mode, Mode::Insert);
-        assert_eq!(editor.cx, 4);
+        assert_eq!(editor.window().cx, 4);
         assert_eq!(
             editor.insert_entry_cursor.as_ref().map(|cursor| cursor.x),
             Some(4)
@@ -49506,7 +49410,7 @@ while True:
         }
 
         assert_eq!(editor.mode, Mode::Normal);
-        assert_eq!(editor.cx, 0);
+        assert_eq!(editor.window().cx, 0);
         assert_eq!(editor.render_cursor_position(), Some(start));
         assert_eq!(editor.last_rendered_cursor_position, Some(start));
         assert_eq!(
@@ -49591,7 +49495,7 @@ while True:
         *ratio = 0.675;
         editor.window_manager =
             WindowManager::from_snapshot(&layout, (80, 24), &HashMap::from([(0, 0)])).unwrap();
-        editor.sync_with_window();
+        editor.select_window_buffer();
         install_test_window_bar(&mut editor);
 
         let mut runtime = Runtime::new();
@@ -49936,7 +49840,7 @@ while True:
             .unwrap();
 
         let deadline = editor.keymap_hint_deadline;
-        let position = (editor.cx, editor.cy, editor.vtop);
+        let position = (editor.window().cx, editor.window().cy, editor.window().vtop);
         for kind in [
             MouseEventKind::Moved,
             MouseEventKind::Down(MouseButton::Left),
@@ -49965,7 +49869,10 @@ while True:
             assert_eq!(editor.waiting_command.as_deref(), Some("g"));
             assert_eq!(editor.keymap_hint_prefix, ["g"]);
             assert_eq!(editor.keymap_hint_deadline, deadline);
-            assert_eq!((editor.cx, editor.cy, editor.vtop), position);
+            assert_eq!(
+                (editor.window().cx, editor.window().cy, editor.window().vtop),
+                position
+            );
         }
 
         editor.keymap_hint_deadline = Some(Instant::now() - Duration::from_millis(1));
@@ -50003,7 +49910,10 @@ while True:
             ));
             assert!(editor.keymap_hints_visible);
             assert!(render_text_rows(&buffer).join("\n").contains("g · keymaps"));
-            assert_eq!((editor.cx, editor.cy, editor.vtop), position);
+            assert_eq!(
+                (editor.window().cx, editor.window().cy, editor.window().vtop),
+                position
+            );
         }
 
         editor
@@ -50092,16 +50002,16 @@ while True:
             Editor::with_size(lsp, 40, 10, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
 
-        editor.cy = 1;
-        editor.cx = 11;
-        editor.cursor_goal = CursorGoal::LineEnd;
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 11;
+        focused.cursor_goal = CursorGoal::LineEnd;
 
         editor.render_diff(&[]).unwrap();
-        editor.cy = 2;
+        editor.window_mut().cy = 2;
         editor.apply_cursor_goal_to_current_line();
 
-        assert_eq!(editor.cx, 15);
+        assert_eq!(editor.window().cx, 15);
     }
 
     #[test]
