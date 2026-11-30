@@ -23,7 +23,7 @@ use crate::workspace_access::validate_workspace_root;
 
 pub use crate::agent_tools::CodexToolHost;
 use anyhow::{Context, Result};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use async_trait::async_trait;
 use ignore::WalkBuilder;
 use serde_json::{json, Value};

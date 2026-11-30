@@ -670,28 +670,26 @@ impl<'src> Parser<'src> {
             let is_global = self.matches_keyword(Keyword::Global);
 
             // Parse package name (identifier or string literal)
-            let (package, default_binding) =
-                if let TokenKind::StringLiteral(ref s) = self.current().kind {
-                    let pkg = s.clone();
-                    let binding_name = derive_binding_from_package(&pkg);
-                    let tok = self.advance().clone();
-                    (
-                        pkg,
-                        Ident {
-                            name: binding_name,
-                            span: Span {
-                                range: tok.span.range.clone(),
-                                file: None,
-                            },
+            let (package, default_binding) = if let TokenKind::StringLiteral(ref s) =
+                self.current().kind
+            {
+                let pkg = s.clone();
+                let binding_name = derive_binding_from_package(&pkg);
+                let tok = self.advance().clone();
+                (
+                    pkg,
+                    Ident {
+                        name: binding_name,
+                        span: Span {
+                            range: tok.span.range.clone(),
+                            file: None,
                         },
-                    )
-                } else if let Some(id) =
-                    self.parse_ident("expected module name or string literal after `mod`")
-                {
-                    (id.name.clone(), id)
-                } else {
-                    return None;
-                };
+                    },
+                )
+            } else {
+                let id = self.parse_ident("expected module name or string literal after `mod`")?;
+                (id.name.clone(), id)
+            };
 
             // Check for optional `as alias`
             let binding = if self.matches_keyword(Keyword::As) {

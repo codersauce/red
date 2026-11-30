@@ -772,7 +772,7 @@ fn process_snapshots() -> anyhow::Result<Vec<ProcessSnapshot>> {
     Ok(snapshots)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 fn linux_process_identity(stat: &str) -> Option<(u32, u32)> {
     // Linux permits spaces and parentheses in `comm`, so split after the last
     // closing parenthesis before reading state, parent PID, and process group.

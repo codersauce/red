@@ -308,3 +308,7 @@ Delete and trash validate the selection before mutation, and reconcile confirmed
 The installer and updater use the self-check exit status. Its original condition caught quarantines while the release smoke test required every bundled plugin to be active. The registry now supports explicitly eager validation through the normal dependency-ordered activation path. Self-check requires a nonempty active set and reports the failing plugin and diagnostic. Ordinary startup keeps its lazy policy. A fixture confirms the same plugin is pending after normal startup and active after eager validation. Build and smoke jobs reference one release matrix and read the selected tag from a job environment variable. The external checks also support artifacts built from earlier tags.
 
 Independent review checked the activation path, existing command output and platform matrices. The 162 release/filesystem cases passed. Actionlint 1.7.12 caught an empty environment block while migrating the tag. It was removed.
+
+### Target-specific compilation
+
+Workspace Clippy identified an unnecessary parser branch after the declaration migration. The Windows cross-build identified Unix-only test helpers and an import, a Linux process decoder used by macOS tests, and deprecated integer constants in the patched terminal dependency. The items now carry their actual target conditions, and the vendor uses the current equivalent associated constants. Strict local workspace lint passed. Cross-target verification is recorded with the final checks.
