@@ -372,19 +372,19 @@ pub(super) fn call_into(call: &StdCall<'_>) -> anyhow::Result<Value> {
     cast_value(call.receiver.clone(), target, true)
 }
 
-pub(super) fn call_try_into(call: &StdCall<'_>) -> anyhow::Result<Value> {
+pub(super) fn convert_fallible(call: &StdCall<'_>, method: &str) -> anyhow::Result<Value> {
     let target = call
         .target_type()
-        .ok_or_else(|| anyhow::anyhow!("conversion has no resolved target type"))?;
-    let value = call.integer_receiver()?;
-    let converted = match target {
-        "i32" => i32::try_from(value)
-            .map(|value| Value::Int(i64::from(value)))
-            .map_err(|_| "number is outside the target range".to_string()),
-        "f64" => exact_f64(value).map(Value::Float).map_err(str::to_owned),
-        target => anyhow::bail!("integer::try_into does not support target `{target}`"),
+        .ok_or_else(|| anyhow::anyhow!("{method} has no resolved target type"))?;
+    let source = if matches!(call.receiver, Value::String(_)) {
+        "String"
+    } else {
+        call.integer_receiver()?;
+        "i64"
     };
-    Ok(result_value(converted))
+    let function = FunctionIntrinsic::try_from_method(source, target)
+        .ok_or_else(|| anyhow::anyhow!("{method} does not support target `{target}`"))?;
+    call_function(function, std::slice::from_ref(call.receiver))
 }
 
 fn string(value: &Value) -> anyhow::Result<&str> {

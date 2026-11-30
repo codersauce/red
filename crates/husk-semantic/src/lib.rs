@@ -849,6 +849,40 @@ struct TypeChecker {
     references: ReferenceMap,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Conversion {
+    Into,
+    TryInto,
+    Parse,
+}
+
+impl Conversion {
+    fn method(name: &str, args: &[Expr]) -> Option<Self> {
+        if !args.is_empty() {
+            return None;
+        }
+        use husk_stdlib::{StdIntrinsic, StringIntrinsic};
+        // String exposes both general conversions and the parse spelling.
+        match StdIntrinsic::resolve_method("String", name)? {
+            StdIntrinsic::Into => Some(Self::Into),
+            StdIntrinsic::TryInto => Some(Self::TryInto),
+            StdIntrinsic::String(StringIntrinsic::Parse) => Some(Self::Parse),
+            _ => None,
+        }
+    }
+
+    fn inference_error(self) -> String {
+        let (method, ty) = match self {
+            Self::Parse => ("parse", "i32"),
+            Self::Into => ("into", "TargetType"),
+            Self::TryInto => ("try_into", "TargetType"),
+        };
+        format!(
+            "type annotations needed: cannot infer type for `.{method}()`\nhelp: consider using turbofish syntax: `.{method}::<{ty}>()`"
+        )
+    }
+}
+
 struct IteratorMethodArgs<'a> {
     elem_ty: &'a Type,
     receiver_ty: &'a Type,
@@ -3527,150 +3561,20 @@ impl<'a> FnContext<'a> {
                     }
                 }
 
-                // Type-check receiver
-                let receiver_ty = self.check_expr(receiver);
-
-                // Record receiver type for codegen (used for js_name resolution)
-                // This allows codegen to know when a method is called on a known stdlib type
-                let receiver_type_name = format_type(&receiver_ty);
-                self.tcx.type_resolution.insert(
-                    (receiver.span.range.start, receiver.span.range.end),
-                    receiver_type_name,
-                );
-
-                if args.is_empty() {
-                    match method_name.as_str() {
-                        "into" => {
-                            return self.check_into_method(receiver, type_args, None, &expr.span);
-                        }
-                        "parse" => {
-                            return self.check_parse_method(receiver, type_args, None, &expr.span);
-                        }
-                        "try_into" => {
-                            return self
-                                .check_try_into_method(receiver, type_args, None, &expr.span);
-                        }
-                        _ => {}
-                    }
+                let receiver_ty = self.check_receiver(receiver);
+                if let Some(conversion) = Conversion::method(method_name, args) {
+                    return self.check_conversion(
+                        conversion,
+                        &receiver_ty,
+                        type_args,
+                        None,
+                        &expr.span,
+                    );
                 }
-
-                // Handle closure-taking array methods that require special type inference.
-                // These methods need the element type to construct expected closure types,
-                // enabling parameter inference for closures like `|x| x * 2`.
-                if let Type::Array(elem_ty) = &receiver_ty {
-                    match method_name.as_str() {
-                        "some" | "every" => {
-                            // Closure type: Fn(T) -> bool
-                            if let Some(closure_arg) = args.first() {
-                                let expected_closure = Type::Function {
-                                    params: vec![(**elem_ty).clone()],
-                                    ret: Box::new(Type::Primitive(PrimitiveType::Bool)),
-                                };
-                                let _ = self
-                                    .check_expr_with_expected(closure_arg, Some(&expected_closure));
-                            }
-                            return Type::Primitive(PrimitiveType::Bool);
-                        }
-                        "filter" => {
-                            // Closure type: Fn(T) -> bool
-                            if let Some(closure_arg) = args.first() {
-                                let expected_closure = Type::Function {
-                                    params: vec![(**elem_ty).clone()],
-                                    ret: Box::new(Type::Primitive(PrimitiveType::Bool)),
-                                };
-                                let _ = self
-                                    .check_expr_with_expected(closure_arg, Some(&expected_closure));
-                            }
-                            return receiver_ty.clone();
-                        }
-                        "map" => {
-                            // Closure type: Fn(T) -> U, infer return type from closure
-                            if let Some(closure_arg) = args.first() {
-                                // Create expected type with known param, unknown return
-                                // We pass a function type so params can be inferred
-                                let expected_closure = Type::Function {
-                                    params: vec![(**elem_ty).clone()],
-                                    ret: Box::new(Type::Primitive(PrimitiveType::Unit)), // placeholder
-                                };
-                                let closure_ty = self
-                                    .check_expr_with_expected(closure_arg, Some(&expected_closure));
-                                if let Type::Function { ret, .. } = closure_ty {
-                                    return Type::Array(ret);
-                                }
-                            }
-                            return receiver_ty.clone(); // fallback
-                        }
-                        "reduce" => {
-                            // Closure type: Fn(T, T) -> T for simple reduce
-                            if let Some(closure_arg) = args.first() {
-                                let expected_closure = Type::Function {
-                                    params: vec![(**elem_ty).clone(), (**elem_ty).clone()],
-                                    ret: Box::new((**elem_ty).clone()),
-                                };
-                                let _ = self
-                                    .check_expr_with_expected(closure_arg, Some(&expected_closure));
-                            }
-                            return (**elem_ty).clone();
-                        }
-                        "forEach" => {
-                            // Closure type: Fn(T) -> ()
-                            if let Some(closure_arg) = args.first() {
-                                let expected_closure = Type::Function {
-                                    params: vec![(**elem_ty).clone()],
-                                    ret: Box::new(Type::Primitive(PrimitiveType::Unit)),
-                                };
-                                let _ = self
-                                    .check_expr_with_expected(closure_arg, Some(&expected_closure));
-                            }
-                            return Type::Primitive(PrimitiveType::Unit);
-                        }
-                        "find" => {
-                            // Closure type: Fn(T) -> bool, returns Option<T>
-                            if let Some(closure_arg) = args.first() {
-                                let expected_closure = Type::Function {
-                                    params: vec![(**elem_ty).clone()],
-                                    ret: Box::new(Type::Primitive(PrimitiveType::Bool)),
-                                };
-                                let _ = self
-                                    .check_expr_with_expected(closure_arg, Some(&expected_closure));
-                            }
-                            return Type::Named {
-                                name: "Option".to_string(),
-                                args: vec![(**elem_ty).clone()],
-                            };
-                        }
-                        "findIndex" | "findLastIndex" => {
-                            // Closure type: Fn(T) -> bool, returns i32
-                            if let Some(closure_arg) = args.first() {
-                                let expected_closure = Type::Function {
-                                    params: vec![(**elem_ty).clone()],
-                                    ret: Box::new(Type::Primitive(PrimitiveType::Bool)),
-                                };
-                                let _ = self
-                                    .check_expr_with_expected(closure_arg, Some(&expected_closure));
-                            }
-                            return Type::Primitive(PrimitiveType::I32);
-                        }
-                        "sort" | "sortBy" => {
-                            // sort takes Fn(T, T) -> i32
-                            if let Some(closure_arg) = args.first() {
-                                let expected_closure = Type::Function {
-                                    params: vec![(**elem_ty).clone(), (**elem_ty).clone()],
-                                    ret: Box::new(Type::Primitive(PrimitiveType::I32)),
-                                };
-                                let _ = self
-                                    .check_expr_with_expected(closure_arg, Some(&expected_closure));
-                            }
-                            return if method_name == "sort"
-                                && self.tcx.profile == SemanticProfile::Native
-                            {
-                                Type::Primitive(PrimitiveType::Unit)
-                            } else {
-                                receiver_ty.clone()
-                            };
-                        }
-                        _ => {}
-                    }
+                if let Type::Array(element) = &receiver_ty
+                    && let Some(ty) = self.array_callback(element, method_name, args, &expr.span)
+                {
+                    return ty;
                 }
 
                 // Handle iterator methods that require closure type inference.
@@ -4594,19 +4498,10 @@ impl<'a> FnContext<'a> {
             } => {
                 let method_name = method.name.as_str();
 
-                // Handle .into() - infer target type from context or turbofish
-                if method_name == "into" && args.is_empty() {
-                    return self.check_into_method(receiver, type_args, expected, &expr.span);
-                }
-
-                // Handle .parse() - String.parse::<T>() -> Result<T, String>
-                if method_name == "parse" && args.is_empty() {
-                    return self.check_parse_method(receiver, type_args, expected, &expr.span);
-                }
-
-                // Handle .try_into() - infer target type from context
-                if method_name == "try_into" && args.is_empty() {
-                    return self.check_try_into_method(receiver, type_args, expected, &expr.span);
+                if let Some(conversion) = Conversion::method(method_name, args) {
+                    let receiver = self.check_receiver(receiver);
+                    return self
+                        .check_conversion(conversion, &receiver, type_args, expected, &expr.span);
                 }
 
                 // Handle .collect() on iterators - infer collection type from context or turbofish
@@ -4654,182 +4549,167 @@ impl<'a> FnContext<'a> {
         }
     }
 
-    /// Handle .into() method call: value.into() where the target type is inferred
-    fn check_into_method(
-        &mut self,
-        receiver: &Expr,
-        type_args: &[TypeExpr],
-        expected: Option<&Type>,
-        span: &husk_ast::Span,
-    ) -> Type {
-        let receiver_ty = self.check_expr(receiver);
-
-        // Resolve target type from turbofish or expected type
-        let target_ty = if !type_args.is_empty() {
-            // Turbofish: .into::<TargetType>()
-            Some(self.tcx.resolve_type_expr(&type_args[0], &[]))
-        } else {
-            expected.cloned()
-        };
-
-        match target_ty {
-            Some(target) => {
-                // Verify that From<ReceiverType> is implemented for TargetType
-                if !self.type_implements_from(&target, &receiver_ty) {
-                    self.tcx.errors.push(SemanticError {
-                        message: format!(
-                            "the trait `From<{}>` is not implemented for `{}`",
-                            format_type(&receiver_ty),
-                            format_type(&target)
-                        ),
-                        span: span.clone(),
-                    });
-                }
-                // Record the resolved type for codegen
-                self.tcx
-                    .type_resolution
-                    .insert((span.range.start, span.range.end), format_type(&target));
-                target
-            }
-            None => {
-                self.tcx.errors.push(SemanticError {
-                    message: "type annotations needed: cannot infer type for `.into()`\n\
-                              help: consider using turbofish syntax: `.into::<TargetType>()`"
-                        .to_string(),
-                    span: span.clone(),
-                });
-                Type::Primitive(PrimitiveType::Unit)
-            }
-        }
+    fn check_receiver(&mut self, receiver: &Expr) -> Type {
+        let ty = self.check_expr(receiver);
+        self.tcx.type_resolution.insert(
+            (receiver.span.range.start, receiver.span.range.end),
+            format_type(&ty),
+        );
+        ty
     }
 
-    /// Handle `.parse()` method calls: `"str".parse::<i32>() -> Result<i32, String>`.
-    fn check_parse_method(
+    /// Derive the callback shape from the same operation as runtime dispatch.
+    fn array_callback(
         &mut self,
-        receiver: &Expr,
-        type_args: &[TypeExpr],
-        expected: Option<&Type>,
-        span: &husk_ast::Span,
-    ) -> Type {
-        let receiver_ty = self.check_expr(receiver);
+        element: &Type,
+        method: &str,
+        args: &[Expr],
+        span: &Span,
+    ) -> Option<Type> {
+        use husk_stdlib::{ArrayHigherOrderIntrinsic as Op, ArrayIntrinsic, StdIntrinsic};
+        let intrinsic = StdIntrinsic::resolve_method("[T]", method)?;
+        let native = self.tcx.profile == SemanticProfile::Native;
+        let op = match intrinsic {
+            StdIntrinsic::ArrayHigherOrder(op) => op,
+            StdIntrinsic::Array(ArrayIntrinsic::Sort) if native => {
+                self.check_intrinsic_arity(intrinsic, method, args, span);
+                return Some(Type::unit());
+            }
+            StdIntrinsic::Array(ArrayIntrinsic::Sort) => Op::SortBy,
+            _ => return None,
+        };
+        if native {
+            self.check_intrinsic_arity(intrinsic, method, args, span);
+        }
+        let mut inferred = None;
+        if let Some(callback) = args.first() {
+            let params = match op {
+                Op::Reduce | Op::SortBy => vec![element.clone(), element.clone()],
+                _ => vec![element.clone()],
+            };
+            let result = match op {
+                Op::SortBy => Type::Primitive(PrimitiveType::I32),
+                Op::Reduce => element.clone(),
+                Op::Map | Op::ForEach => Type::unit(),
+                _ => Type::Primitive(PrimitiveType::Bool),
+            };
+            let expected = Type::Function {
+                params,
+                ret: Box::new(result),
+            };
+            if let Type::Function { ret, .. } =
+                self.check_expr_with_expected(callback, Some(&expected))
+            {
+                inferred = Some(ret);
+            }
+        }
+        Some(match op {
+            Op::Some | Op::Every => Type::Primitive(PrimitiveType::Bool),
+            Op::Reduce => element.clone(),
+            Op::Filter | Op::SortBy => Type::Array(Box::new(element.clone())),
+            Op::Map => Type::Array(inferred.unwrap_or_else(|| Box::new(element.clone()))),
+            Op::ForEach => Type::unit(),
+            Op::Find => Type::Named {
+                name: "Option".into(),
+                args: vec![element.clone()],
+            },
+            Op::FindIndex | Op::FindLastIndex => Type::Primitive(PrimitiveType::I32),
+        })
+    }
 
-        // parse() is only valid on String
-        if !matches!(receiver_ty, Type::Primitive(PrimitiveType::String)) {
+    fn check_intrinsic_arity(
+        &mut self,
+        intrinsic: husk_stdlib::StdIntrinsic,
+        method: &str,
+        args: &[Expr],
+        span: &Span,
+    ) {
+        let expected = intrinsic
+            .descriptor()
+            .expect("resolved method descriptor")
+            .parameters
+            .len();
+        if args.len() != expected {
             self.tcx.errors.push(SemanticError {
                 message: format!(
-                    "`.parse()` is only available on `String`, found `{}`",
-                    format_type(&receiver_ty)
+                    "method `{method}` expects {expected} argument(s), got {}",
+                    args.len()
                 ),
                 span: span.clone(),
             });
-            return Type::Primitive(PrimitiveType::Unit);
-        }
-
-        // Resolve target type from turbofish or expected type
-        let target_ty = if !type_args.is_empty() {
-            // Turbofish: .parse::<i32>()
-            Some(self.tcx.resolve_type_expr(&type_args[0], &[]))
-        } else if let Some(Type::Named { name, args }) = expected {
-            // Expected Result<T, E> - extract T
-            if name == "Result" && !args.is_empty() {
-                Some(args[0].clone())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        match target_ty {
-            Some(target) => {
-                // Verify TryFrom<String> is implemented for target type
-                if !self.type_implements_try_from(&target, &Type::Primitive(PrimitiveType::String))
-                {
-                    self.tcx.errors.push(SemanticError {
-                        message: format!(
-                            "the trait `TryFrom<String>` is not implemented for `{}`",
-                            format_type(&target)
-                        ),
-                        span: span.clone(),
-                    });
-                }
-                // Record the resolved type for codegen
-                self.tcx
-                    .type_resolution
-                    .insert((span.range.start, span.range.end), format_type(&target));
-                // parse() returns Result<TargetType, String>
-                Type::Named {
-                    name: "Result".to_string(),
-                    args: vec![target, Type::Primitive(PrimitiveType::String)],
-                }
-            }
-            None => {
-                self.tcx.errors.push(SemanticError {
-                    message: "type annotations needed: cannot infer type for `.parse()`\n\
-                              help: consider using turbofish syntax: `.parse::<i32>()`"
-                        .to_string(),
-                    span: span.clone(),
-                });
-                Type::Primitive(PrimitiveType::Unit)
-            }
         }
     }
 
-    /// Handle .try_into() method call: value.try_into() -> Result<TargetType, Error>
-    fn check_try_into_method(
+    fn check_conversion(
         &mut self,
-        receiver: &Expr,
+        conversion: Conversion,
+        receiver: &Type,
         type_args: &[TypeExpr],
         expected: Option<&Type>,
-        span: &husk_ast::Span,
+        span: &Span,
     ) -> Type {
-        let receiver_ty = self.check_expr(receiver);
-
-        // Resolve target type from turbofish or expected type
-        let target_ty = if !type_args.is_empty() {
-            Some(self.tcx.resolve_type_expr(&type_args[0], &[]))
-        } else if let Some(Type::Named { name, args }) = expected {
-            if name == "Result" && !args.is_empty() {
-                Some(args[0].clone())
-            } else {
-                None
+        if conversion == Conversion::Parse
+            && !matches!(receiver, Type::Primitive(PrimitiveType::String))
+        {
+            self.tcx.errors.push(SemanticError {
+                message: format!(
+                    "`.parse()` is only available on `String`, found `{}`",
+                    format_type(receiver)
+                ),
+                span: span.clone(),
+            });
+            return Type::unit();
+        }
+        let fallible = conversion != Conversion::Into;
+        let inferred = match expected {
+            Some(Type::Named { name, args }) if fallible && name == "Result" => args.first(),
+            ty if !fallible => ty,
+            _ => None,
+        };
+        let Some(target) = self.type_argument(type_args, inferred) else {
+            self.tcx.errors.push(SemanticError {
+                message: conversion.inference_error(),
+                span: span.clone(),
+            });
+            return Type::unit();
+        };
+        let prefix = if fallible { "TryFrom<" } else { "From<" };
+        let source = trait_key(receiver);
+        let destination = trait_key(&target);
+        let implemented = self.tcx.env.impls.iter().any(|implementation| {
+            implementation.self_ty_name == destination
+                && implementation
+                    .trait_name
+                    .as_deref()
+                    .and_then(|name| extract_trait_type_arg(name, prefix))
+                    .is_some_and(|inner| inner == source || is_generic_type_param(inner))
+        });
+        if !implemented {
+            self.tcx.errors.push(SemanticError {
+                message: format!(
+                    "the trait `{prefix}{source}>` is not implemented for `{destination}`"
+                ),
+                span: span.clone(),
+            });
+        }
+        self.tcx
+            .type_resolution
+            .insert((span.range.start, span.range.end), format_type(&target));
+        if fallible {
+            Type::Named {
+                name: "Result".into(),
+                args: vec![target, Type::Primitive(PrimitiveType::String)],
             }
         } else {
-            None
-        };
-
-        match target_ty {
-            Some(target) => {
-                // Verify TryFrom<ReceiverType> is implemented for TargetType
-                if !self.type_implements_try_from(&target, &receiver_ty) {
-                    self.tcx.errors.push(SemanticError {
-                        message: format!(
-                            "the trait `TryFrom<{}>` is not implemented for `{}`",
-                            format_type(&receiver_ty),
-                            format_type(&target)
-                        ),
-                        span: span.clone(),
-                    });
-                }
-                // Record the resolved type for codegen
-                self.tcx
-                    .type_resolution
-                    .insert((span.range.start, span.range.end), format_type(&target));
-                Type::Named {
-                    name: "Result".to_string(),
-                    args: vec![target, Type::Primitive(PrimitiveType::String)],
-                }
-            }
-            None => {
-                self.tcx.errors.push(SemanticError {
-                    message: "type annotations needed: cannot infer type for `.try_into()`\n\
-                              help: consider using turbofish syntax: `.try_into::<TargetType>()`"
-                        .to_string(),
-                    span: span.clone(),
-                });
-                Type::Primitive(PrimitiveType::Unit)
-            }
+            target
         }
+    }
+
+    fn type_argument(&mut self, explicit: &[TypeExpr], expected: Option<&Type>) -> Option<Type> {
+        explicit
+            .first()
+            .map(|arg| self.tcx.resolve_type_expr(arg, &[]))
+            .or_else(|| expected.cloned())
     }
 
     /// Handle `.collect()` method calls: `iter.collect::<[T]>() -> [T]`.
@@ -4842,41 +4722,13 @@ impl<'a> FnContext<'a> {
         span: &husk_ast::Span,
         elem_ty: &Type,
     ) -> Type {
-        // Resolve collection type from turbofish or expected type
-        let collection_ty = if !type_args.is_empty() {
-            // Turbofish: .collect::<[T]>()
-            Some(self.tcx.resolve_type_expr(&type_args[0], &[]))
-        } else if let Some(expected) = expected {
-            // Infer from let binding or function argument
-            // For arrays, we can infer directly
-            if let Type::Array(_) = expected {
-                Some(expected.clone())
-            } else {
-                // Try to infer array type from expected
-                Some(expected.clone())
-            }
-        } else {
-            None
-        };
-
-        match collection_ty {
-            Some(collection) => {
-                // Record the resolved type for codegen
-                self.tcx
-                    .type_resolution
-                    .insert((span.range.start, span.range.end), format_type(&collection));
-                collection
-            }
-            None => {
-                // Default to array if no type annotation
-                // This allows iter.collect() to work without explicit type
-                let array_ty = Type::Array(Box::new(elem_ty.clone()));
-                self.tcx
-                    .type_resolution
-                    .insert((span.range.start, span.range.end), format_type(&array_ty));
-                array_ty
-            }
-        }
+        let ty = self
+            .type_argument(type_args, expected)
+            .unwrap_or_else(|| Type::Array(Box::new(elem_ty.clone())));
+        self.tcx
+            .type_resolution
+            .insert((span.range.start, span.range.end), format_type(&ty));
+        ty
     }
 
     /// Infer return type for iterator methods using StdlibIndex strategy.
@@ -5068,55 +4920,6 @@ impl<'a> FnContext<'a> {
                 None
             }
         }
-    }
-
-    /// Check whether `TargetType` implements `From<SourceType>`.
-    fn type_implements_from(&self, target: &Type, source: &Type) -> bool {
-        let target_name = format_type(target);
-        let source_name = format_type(source);
-
-        for impl_info in &self.tcx.env.impls {
-            if impl_info.self_ty_name == target_name
-                && let Some(trait_name) = &impl_info.trait_name
-            {
-                // Check if this is impl From<source> for target
-                let expected_trait = format!("From<{}>", source_name);
-                if trait_name == &expected_trait {
-                    return true;
-                }
-                // Also check for generic From<T> implementations
-                if let Some(inner) = extract_trait_type_arg(trait_name, "From<")
-                    && (is_generic_type_param(inner) || inner == source_name)
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Check whether `TargetType` implements `TryFrom<SourceType>`.
-    fn type_implements_try_from(&self, target: &Type, source: &Type) -> bool {
-        let target_name = format_type(target);
-        let source_name = format_type(source);
-
-        for impl_info in &self.tcx.env.impls {
-            if impl_info.self_ty_name == target_name
-                && let Some(trait_name) = &impl_info.trait_name
-            {
-                let expected_trait = format!("TryFrom<{}>", source_name);
-                if trait_name == &expected_trait {
-                    return true;
-                }
-                // Check for generic TryFrom<T> implementations
-                if let Some(inner) = extract_trait_type_arg(trait_name, "TryFrom<")
-                    && (is_generic_type_param(inner) || inner == source_name)
-                {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     /// Check a closure expression and return its function type.

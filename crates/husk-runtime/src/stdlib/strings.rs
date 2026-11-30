@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
-use husk_stdlib::{StringIntrinsic, number::parse_f64, number::parse_i32, number::parse_i64};
+use husk_stdlib::StringIntrinsic;
 
-use super::{StdCall, result_value};
+use super::StdCall;
 use crate::{Value, char_at, saturating_i64, slice_string};
 
 pub(super) fn call(operation: StringIntrinsic, call: &StdCall<'_>) -> anyhow::Result<Value> {
@@ -96,7 +96,7 @@ pub(super) fn call(operation: StringIntrinsic, call: &StdCall<'_>) -> anyhow::Re
                 .map(|character| Value::String(character.to_string()))
                 .collect(),
         ))),
-        StringIntrinsic::Parse => parse(value, call),
+        StringIntrinsic::Parse => super::numbers::convert_fallible(call, "String::parse"),
     }
 }
 
@@ -143,17 +143,4 @@ fn repeat(value: &str, call: &StdCall<'_>) -> anyhow::Result<Value> {
         .ok_or_else(|| anyhow::anyhow!("String::repeat output size overflowed"))?;
     call.ensure_output_size(output)?;
     Ok(Value::String(value.repeat(count)))
-}
-
-fn parse(value: &str, call: &StdCall<'_>) -> anyhow::Result<Value> {
-    let target = call
-        .target_type()
-        .ok_or_else(|| anyhow::anyhow!("String::parse has no resolved target type"))?;
-    let parsed = match target {
-        "i32" => parse_i32(value).map(|value| Value::Int(i64::from(value))),
-        "i64" => parse_i64(value).map(Value::Int),
-        "f64" => parse_f64(value).map(Value::Float),
-        target => anyhow::bail!("String::parse does not support target `{target}`"),
-    };
-    Ok(result_value(parsed.map_err(|error| error.to_string())))
 }
