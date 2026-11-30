@@ -23,7 +23,7 @@ sources:
     path: src/editor.rs
   - id: fidget
     type: file
-    path: plugins/fidget.hk
+    path: plugins/fidget.lua
   - id: vscode-fixture
     type: file
     path: src/lsp/fixtures/vscode-capabilities.json

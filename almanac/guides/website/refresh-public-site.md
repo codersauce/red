@@ -23,7 +23,7 @@ sources:
     path: default_config.toml
   - id: git-plugin
     type: file
-    path: plugins/git.hk
+    path: plugins/git.lua
   - id: keyboard-doc
     type: file
     path: docs/KEYBOARD.md

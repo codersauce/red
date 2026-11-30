@@ -29,13 +29,13 @@ sources:
     path: src/plugin/host_api.json
   - id: agent-plugin
     type: file
-    path: plugins/agent.hk
+    path: plugins/agent.lua
   - id: neotree-plugin
     type: file
-    path: plugins/neotree.hk
+    path: plugins/neotree.lua
   - id: project-search-plugin
     type: file
-    path: plugins/project_search.hk
+    path: plugins/project_search.lua
 ---
 
 Plugin resource ownership is the editor-side contract behind Red's plugin UI surfaces. Husk plugins call the [Red host API](red-host-api) with stable IDs, models, namespaces, callbacks, or segments, and the runtime turns those calls into [plugin host requests](../editor/plugin-host-requests) [@runtime] [@schema]. The editor-side managers then own focus, layout, hit testing, rendering, replacement semantics, and stale-resource cleanup. This shape lets plugins describe UI intent without letting plugin VMs mutate editor buffers, windows, render buffers, or long-lived UI state directly.
