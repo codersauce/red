@@ -473,6 +473,10 @@ fn printable_ascii_coordinate(line: &str, position: usize, reverse: bool) -> Opt
     is_printable_ascii(prefix).then_some(cursor)
 }
 
+pub(crate) fn is_keyword_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

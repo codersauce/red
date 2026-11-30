@@ -147,6 +147,7 @@ pub use render_buffer::RenderBuffer;
 
 #[cfg(test)]
 use crate::theme::parse_vscode_theme;
+use crate::unicode_utils::is_keyword_char;
 use crate::{
     action::KeyAction,
     agent_tools::{
@@ -3403,10 +3404,6 @@ fn structural_motion_label(key: char) -> &'static str {
         'c' => "classes",
         _ => unreachable!("validated structural motion key"),
     }
-}
-
-fn is_keyword_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
 }
 
 struct VisualPastePlan {
