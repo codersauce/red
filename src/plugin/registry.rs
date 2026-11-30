@@ -2207,30 +2207,14 @@ impl PluginRegistry {
             return self.notify_rpc_picker(runtime, handle, event).await;
         }
         let owner = runtime.picker_plugin(handle);
-        match runtime.notify_picker(handle, event) {
-            Ok(resolved) => Ok(resolved),
-            Err(error) => {
-                crate::log!(
-                    "{}",
-                    serde_json::json!({
-                        "event": "plugin_picker_callback_failed",
-                        "plugin": owner.as_deref(),
-                        "picker_handle": handle.get(),
-                        "error": error.to_string(),
-                    })
-                );
-                if let Some(owner) = owner {
-                    let path = self
-                        .plugins
-                        .iter()
-                        .find(|(name, _)| name == &owner)
-                        .map(|(_, path)| path.clone())
-                        .unwrap_or_default();
-                    self.quarantine(runtime, &owner, &path, "runtime", error.to_string());
-                }
-                Ok(true)
-            }
-        }
+        let result = runtime.notify_picker(handle, event);
+        Ok(self.settle_callback(
+            runtime,
+            owner,
+            "plugin_picker_callback_failed",
+            ("picker_handle", i64::from(handle.get())),
+            result,
+        ))
     }
 
     /// Delivers a terminal composer result only to the plugin that opened it.
@@ -2244,30 +2228,14 @@ impl PluginRegistry {
         event: crate::plugin_contract::dialogs::ComposerCallback,
     ) -> anyhow::Result<bool> {
         let owner = runtime.composer_plugin(handle);
-        match runtime.notify_composer(handle, event) {
-            Ok(resolved) => Ok(resolved),
-            Err(error) => {
-                crate::log!(
-                    "{}",
-                    serde_json::json!({
-                        "event": "plugin_composer_callback_failed",
-                        "plugin": owner.as_deref(),
-                        "composer_handle": handle.get(),
-                        "error": error.to_string(),
-                    })
-                );
-                if let Some(owner) = owner {
-                    let path = self
-                        .plugins
-                        .iter()
-                        .find(|(name, _)| name == &owner)
-                        .map(|(_, path)| path.clone())
-                        .unwrap_or_default();
-                    self.quarantine(runtime, &owner, &path, "runtime", error.to_string());
-                }
-                Ok(true)
-            }
-        }
+        let result = runtime.notify_composer(handle, event);
+        Ok(self.settle_callback(
+            runtime,
+            owner,
+            "plugin_composer_callback_failed",
+            ("composer_handle", i64::from(handle.get())),
+            result,
+        ))
     }
 
     /// Resolves a one-shot plugin request and quarantines a failing callback.
@@ -2281,17 +2249,31 @@ impl PluginRegistry {
         payload: serde_json::Value,
     ) -> anyhow::Result<bool> {
         let owner = runtime.request_plugin(request_id);
-        match runtime.resolve_request(request_id, payload).await {
-            Ok(resolved) => Ok(resolved),
+        let result = runtime.resolve_request(request_id, payload).await;
+        Ok(self.settle_callback(
+            runtime,
+            owner,
+            "plugin_request_callback_failed",
+            ("request_id", request_id.get()),
+            result,
+        ))
+    }
+
+    fn settle_callback(
+        &mut self,
+        runtime: &mut Runtime,
+        owner: Option<String>,
+        event: &str,
+        (key, id): (&str, i64),
+        result: anyhow::Result<bool>,
+    ) -> bool {
+        match result {
+            Ok(resolved) => resolved,
             Err(error) => {
+                let error = error.to_string();
                 crate::log!(
                     "{}",
-                    serde_json::json!({
-                        "event": "plugin_request_callback_failed",
-                        "plugin": owner.as_deref(),
-                        "request_id": request_id.get(),
-                        "error": error.to_string(),
-                    })
+                    serde_json::json!({"event":event,"plugin":owner,(key):id,"error":error})
                 );
                 if let Some(owner) = owner {
                     let path = self
@@ -2300,9 +2282,9 @@ impl PluginRegistry {
                         .find(|(name, _)| name == &owner)
                         .map(|(_, path)| path.clone())
                         .unwrap_or_default();
-                    self.quarantine(runtime, &owner, &path, "runtime", error.to_string());
+                    self.quarantine(runtime, &owner, &path, "runtime", error);
                 }
-                Ok(true)
+                true
             }
         }
     }

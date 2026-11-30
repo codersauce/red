@@ -1529,7 +1529,7 @@ fn try_merge_valid_user_config(base: &toml::Value, user: &toml::Value) -> Option
     }
 
     let mut candidate = base.clone();
-    merge_config_values(&mut candidate, user.clone(), &[]);
+    Merge::Root.apply(&mut candidate, user.clone());
     deserialize_config(candidate).ok()
 }
 
@@ -1971,38 +1971,12 @@ fn merge_key_action_at_path(
     match (existing_action, action) {
         (Some(KeyAction::Nested(_)), KeyAction::Nested(_)) => {
             let mut merged = existing;
-            merge_key_action_values(&mut merged, value);
+            Merge::Actions.apply(&mut merged, value);
             merge_at_path(base, path, merged);
         }
         _ => merge_at_path(base, path, value),
     }
     true
-}
-
-fn merge_key_action_values(base: &mut toml::Value, value: toml::Value) {
-    match (base, value) {
-        (toml::Value::Table(base), toml::Value::Table(value)) => {
-            for (key, child) in value {
-                match base.get_mut(&key) {
-                    Some(existing) => {
-                        let old = existing.clone().try_into::<KeyAction>().ok();
-                        let new = child.clone().try_into::<KeyAction>().ok();
-                        if matches!(old, Some(KeyAction::Nested(_)))
-                            && matches!(new, Some(KeyAction::Nested(_)))
-                        {
-                            merge_key_action_values(existing, child);
-                        } else {
-                            *existing = child;
-                        }
-                    }
-                    None => {
-                        base.insert(key, child);
-                    }
-                }
-            }
-        }
-        (base, value) => *base = value,
-    }
 }
 
 fn merge_at_path(base: &mut toml::Value, path: &[String], value: toml::Value) {
@@ -2085,7 +2059,7 @@ fn apply_strict_overrides(config: &mut Config, overrides: &[String]) -> anyhow::
             allowed_servers.extend(servers.keys().cloned());
         }
         normalize_format_on_save_alias(&mut override_value);
-        merge_config_values(&mut value, override_value, &[]);
+        Merge::Root.apply(&mut value, override_value);
         *config = deserialize_config(value.clone()).map_err(|error| {
             anyhow::anyhow!(
                 "invalid config override #{} (-c/--config {}): value does not match the expected type for {key_label}: {}",
@@ -2128,34 +2102,53 @@ fn first_unknown_path(value: &toml::Value, path: &[String]) -> Option<Vec<String
     })
 }
 
-fn merge_config_values(base: &mut toml::Value, value: toml::Value, path: &[String]) {
-    match (base, value) {
-        (toml::Value::Table(base), toml::Value::Table(value)) => {
-            for (key, child) in value {
-                let mut child_path = path.to_vec();
-                child_path.push(key.clone());
-                match base.get_mut(&key) {
-                    Some(existing) if child_path.first().is_some_and(|part| part == "keys") => {
-                        let old = existing.clone().try_into::<KeyAction>().ok();
-                        let new = child.clone().try_into::<KeyAction>().ok();
-                        if matches!(old, Some(KeyAction::Nested(_)))
-                            && matches!(new, Some(KeyAction::Nested(_)))
-                        {
-                            merge_key_action_values(existing, child);
-                        } else if new.is_some() {
-                            *existing = child;
+#[derive(Clone, Copy)]
+enum Merge {
+    Root,
+    Settings,
+    Bindings,
+    Actions,
+}
+
+impl Merge {
+    fn apply(self, base: &mut toml::Value, value: toml::Value) {
+        match (base, value) {
+            (toml::Value::Table(base), toml::Value::Table(table)) => {
+                for (key, child) in table {
+                    if let Some(existing) = base.get_mut(&key) {
+                        if let Some(mode) = self.descend(&key, existing, &child) {
+                            mode.apply(existing, child);
                         } else {
-                            merge_config_values(existing, child, &child_path);
+                            *existing = child;
                         }
-                    }
-                    Some(existing) => merge_config_values(existing, child, &child_path),
-                    None => {
+                    } else {
                         base.insert(key, child);
                     }
                 }
             }
+            (base, value) => *base = value,
         }
-        (base, value) => *base = value,
+    }
+
+    /// A binding is replaced as a unit except when both sides are
+    /// nested maps. Settings above a binding still merge as TOML tables.
+    fn descend(self, key: &str, old: &toml::Value, new: &toml::Value) -> Option<Self> {
+        match self {
+            Self::Root if key == "keys" => Self::Bindings.descend(key, old, new),
+            Self::Root | Self::Settings => Some(Self::Settings),
+            Self::Bindings | Self::Actions => match new.clone().try_into::<KeyAction>() {
+                Ok(KeyAction::Nested(_))
+                    if matches!(
+                        old.clone().try_into::<KeyAction>(),
+                        Ok(KeyAction::Nested(_))
+                    ) =>
+                {
+                    Some(Self::Actions)
+                }
+                Err(_) if matches!(self, Self::Bindings) => Some(Self::Bindings),
+                _ => None,
+            },
+        }
     }
 }
 

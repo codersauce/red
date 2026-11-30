@@ -316,3 +316,9 @@ Workspace Clippy identified an unnecessary parser branch after the declaration m
 ### Source provenance
 
 The final clone scan identified repeated path stamping in ordinary and external methods. Lists, parameter bounds and implementation members now recurse through their own SetFilePath implementations. A grouped import leaf, supertrait, trait definition and external property receive the declaring file path alongside their children. The parser fixture checks the imported leaf, trait and bound, and method parameter. Independent review traced parameter attributes, bodies and inherited locations.
+
+### Remaining domain policies
+
+The final source scan identified equivalent traversals within five owners. One table merger encodes ordinary settings, recovered bindings and nested actions, preserving invalid-key recovery and replacing complete actions. Notification counts share the six state predicates across all, inbox and task filters. Both public line setters use the buffer’s scalar replacement and retain their individual newline policies. LSP document publication shares route lookup, open fallback, ordered delivery and first-error propagation for full and incremental changes. The plugin registry settles failed callbacks through one structured diagnostic and owner-specific quarantine path. The RPC picker retains its transport lifecycle.
+
+Independent review traced each original branch and payload and checked the malformed-value and failure cases. The focused domain suites passed 341 tests.

@@ -847,9 +847,7 @@ impl Buffer {
         } else {
             self.content.len_chars()
         };
-        self.content.remove(start_char..end_char);
-        self.content.insert(start_char, &content);
-        self.mark_changed();
+        self.replace_char_range_raw(start_char, end_char, &content);
     }
 
     /// Gets the number of lines in the buffer
@@ -1116,19 +1114,9 @@ impl Buffer {
     }
 
     /// Replaces a line with new content
-    pub fn replace_line(&mut self, line: usize, new_line: String) {
-        if line > self.len() {
-            return;
-        }
-        let start_char = self.content.line_to_char(line);
-        let end_char = if line + 1 < self.content.len_lines() {
-            self.content.line_to_char(line + 1)
-        } else {
-            self.content.len_chars()
-        };
-        self.content.remove(start_char..end_char);
-        self.content.insert(start_char, &format!("{}\n", new_line));
-        self.mark_changed();
+    pub fn replace_line(&mut self, line: usize, mut new_line: String) {
+        new_line.push('\n');
+        self.set(line, new_line);
     }
 
     /// Gets a portion of the buffer for viewport rendering
