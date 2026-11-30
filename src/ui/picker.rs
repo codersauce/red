@@ -3403,16 +3403,8 @@ fn preview_lines(text: &str, start_line: usize, max_lines: usize) -> Vec<Preview
 }
 
 fn preview_line_starts(text: &str) -> Vec<usize> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-
-    std::iter::once(0)
-        .chain(
-            text.match_indices('\n')
-                .map(|(index, _)| index + 1)
-                .filter(|index| *index < text.len()),
-        )
+    husk_ast::source::line_starts(text)
+        .filter(|&offset| offset < text.len())
         .collect()
 }
 

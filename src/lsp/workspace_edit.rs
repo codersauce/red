@@ -34,9 +34,7 @@ use {
     std::os::fd::{AsRawFd, FromRawFd},
 };
 
-use super::{
-    apply_text_edits, file_path, file_uri, text_edit_char_range, LspError, WorkspaceEditOperation,
-};
+use super::{file_path, file_uri, LspError, WorkspaceEditOperation};
 
 const MAX_WORKSPACE_EDIT_OPERATIONS: usize = 1024;
 #[cfg(unix)]
@@ -287,31 +285,19 @@ pub fn prepare_workspace_edit(
                     }
                 }
 
-                let updated = apply_text_edits(&document.contents, &edit.edits)?;
+                let batch = super::edit::prepare_text_edits(&document.contents, &edit.edits)?;
+                let updated = batch.apply();
                 if updated != document.contents {
-                    let mut prepared = edit
-                        .edits
-                        .iter()
-                        .enumerate()
-                        .map(|(index, edit)| {
-                            let (start, end) =
-                                text_edit_char_range(&document.contents, &edit.range)?;
-                            Ok((
-                                start,
-                                end,
-                                index,
-                                PreparedWorkspaceTextEdit {
-                                    start,
-                                    end,
-                                    new_text: edit.new_text.clone(),
-                                },
-                            ))
-                        })
-                        .collect::<Result<Vec<_>, LspError>>()?;
-                    prepared.sort_by_key(|(start, end, index, _)| (*start, *end, *index));
-                    document
-                        .edit_batches
-                        .push(prepared.into_iter().map(|(_, _, _, edit)| edit).collect());
+                    document.edit_batches.push(
+                        batch
+                            .scalar_edits()
+                            .map(|(range, text)| PreparedWorkspaceTextEdit {
+                                start: range.start,
+                                end: range.end,
+                                new_text: text.to_owned(),
+                            })
+                            .collect(),
+                    );
                     document.text_changed = true;
                 }
                 document.contents = updated;

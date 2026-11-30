@@ -103,7 +103,7 @@ Clients can update `husk.semanticProfile` and `husk.cfgFlags` through
 - External dependency names are derived from verified component exports, not
   from generated Rust source or Cargo metadata at edit time.
 
-The implementation is split between `husk-analysis`, which owns recovered
-syntax, semantics, overlays, UTF-16 indexing, symbols, and formatting, and
-`husk-lsp`, which owns bounded JSON-RPC transport, protocol capabilities,
-locked dependency indexing, and editor request handling.
+The source model in `husk-ast` owns UTF-16 indexing and file URI encoding.
+`husk-analysis` owns recovered syntax, semantics, overlays, symbols and
+formatting. `husk-lsp` owns bounded JSON-RPC transport, protocol capabilities,
+locked dependency indexing and editor request handling.

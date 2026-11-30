@@ -15,6 +15,7 @@ use super::source::{plugin_metadata_path, PluginInputs};
 #[cfg(test)]
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Weak};

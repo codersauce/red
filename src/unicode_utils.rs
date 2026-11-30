@@ -11,6 +11,8 @@
 //! fail only for combining marks, CJK text, or emoji, so callers should never rely on
 //! coincident numeric values.
 
+pub(crate) mod edits;
+
 use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 

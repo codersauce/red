@@ -1,5 +1,7 @@
 //! Strict editor-tool contract shared by Red and Codex dynamic tools.
 
+use crate::unicode_utils::edits::{CoincidentInsertions, Replacement, ResolvedTextEdits};
+use husk_ast::source::{utf16_byte_ranges, PositionError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
@@ -707,64 +709,45 @@ pub fn apply_text_edits(contents: &str, edits: &[EditorTextEdit]) -> anyhow::Res
         "editor edit list exceeds {MAX_EDITOR_EDITS} entries"
     );
 
-    let mut resolved = edits
-        .iter()
-        .map(|edit| {
-            anyhow::ensure!(
-                !edit.new_text.contains('\0'),
-                "editor edit text cannot contain NUL bytes"
-            );
-            let start = utf16_byte_offset(contents, edit.start)?;
-            let end = utf16_byte_offset(contents, edit.end)?;
-            anyhow::ensure!(start <= end, "editor edit end precedes its start");
-            Ok((start, end, edit.new_text.as_str()))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    resolved.sort_by_key(|(start, end, _)| (*start, *end));
-    for pair in resolved.windows(2) {
+    let ranges = utf16_byte_ranges(
+        contents,
+        edits
+            .iter()
+            .map(|edit| [edit.start, edit.end].map(|p| (p.line, p.character))),
+    );
+    let mut replacements = Vec::with_capacity(edits.len());
+    for (edit, [start, end]) in edits.iter().zip(ranges) {
         anyhow::ensure!(
-            pair[0].1 <= pair[1].0 && (pair[0].0 != pair[1].0 || pair[0].1 != pair[1].1),
-            "editor edits overlap or share an ambiguous insertion point"
+            !edit.new_text.contains('\0'),
+            "editor edit text cannot contain NUL bytes"
         );
+        let start = start.map_err(position_error)?;
+        let end = end.map_err(position_error)?;
+        anyhow::ensure!(start <= end, "editor edit end precedes its start");
+        replacements.push(Replacement {
+            bytes: start..end,
+            text: &edit.new_text,
+        });
     }
-
-    let mut output = contents.to_string();
-    for (start, end, replacement) in resolved.into_iter().rev() {
-        output.replace_range(start..end, replacement);
-    }
-    Ok(output)
+    let batch = ResolvedTextEdits::prepare(contents, replacements, CoincidentInsertions::Reject)
+        .ok_or_else(|| {
+            anyhow::anyhow!("editor edits overlap or share an ambiguous insertion point")
+        })?;
+    Ok(batch.apply())
 }
 
 /// Convert a zero-based UTF-16 position to a byte offset and reject split surrogates.
 pub fn utf16_byte_offset(contents: &str, position: EditorPosition) -> anyhow::Result<usize> {
-    let mut line_start = 0usize;
-    let mut lines = contents.split('\n');
-    for _ in 0..position.line {
-        let line = lines
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("editor position line is out of bounds"))?;
-        line_start = line_start.saturating_add(line.len() + 1);
-    }
-    let line = lines
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("editor position line is out of bounds"))?;
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    let mut utf16 = 0usize;
-    for (byte, character) in line.char_indices() {
-        if utf16 == position.character {
-            return Ok(line_start + byte);
-        }
-        utf16 += character.len_utf16();
-        anyhow::ensure!(
-            utf16 <= position.character,
-            "editor position splits a UTF-16 surrogate pair"
-        );
-    }
-    anyhow::ensure!(
-        utf16 == position.character,
-        "editor position character is out of bounds"
-    );
-    Ok(line_start + line.len())
+    husk_ast::source::utf16_byte_offset(contents, position.line, position.character)
+        .map_err(position_error)
+}
+
+fn position_error(error: PositionError) -> anyhow::Error {
+    anyhow::anyhow!(match error {
+        PositionError::MissingLine => "editor position line is out of bounds",
+        PositionError::OutsideLine => "editor position character is out of bounds",
+        PositionError::SplitSurrogate => "editor position splits a UTF-16 surrogate pair",
+    })
 }
 
 #[cfg(test)]

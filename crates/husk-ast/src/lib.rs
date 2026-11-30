@@ -1,5 +1,7 @@
 //! Core AST definitions for the language.
 
+pub mod source;
+
 use std::ops::Range;
 use std::sync::Arc;
 

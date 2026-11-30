@@ -13907,32 +13907,18 @@ impl Editor {
 
         let line = self.current_buffer().get(request_line)?;
         let line = line.trim_end_matches(['\r', '\n']);
-        let characters = line.chars().collect::<Vec<_>>();
-        let mut units = 0usize;
-        let mut request_char_index = None;
-        for (index, character) in characters.iter().enumerate() {
-            if units == request_character {
-                request_char_index = Some(index);
-                break;
-            }
-            units += character.len_utf16();
-            if units > request_character {
-                return None;
-            }
-        }
-        let request_character = request_char_index
-            .or_else(|| (units == request_character).then_some(characters.len()))?;
-        let current_character = self.grapheme_to_char_on_line(self.cx, self.buffer_line());
-        if current_character < request_character || current_character > characters.len() {
+        let request = husk_ast::source::utf16_boundary(line, request_character).ok()?;
+        let scalar = self.grapheme_to_char_on_line(self.cx, self.buffer_line());
+        let current = line
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(line.len()))
+            .nth(scalar)?;
+        if current < request {
             return None;
         }
-
-        let mut filter_start = request_character;
-        while filter_start > 0 && is_keyword_char(characters[filter_start - 1]) {
-            filter_start -= 1;
-        }
-
-        Some(characters[filter_start..current_character].iter().collect())
+        let start = line[..request].trim_end_matches(is_keyword_char).len();
+        Some(line[start..current].to_owned())
     }
 
     fn take_pending_plugin_request(&mut self, method: &str, id: i64) -> Option<RequestId> {

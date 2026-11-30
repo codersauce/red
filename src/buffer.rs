@@ -833,17 +833,6 @@ impl Buffer {
         self.content.len_bytes() <= 1 && self.content.chars().all(|c| c == '\n')
     }
 
-    /// Returns a file URI for named buffers and `None` for unnamed buffers.
-    ///
-    /// Invalid or non-absolute file paths are reported as conversion errors.
-    pub fn uri(&self) -> anyhow::Result<Option<String>> {
-        let Some(file) = &self.file else {
-            return Ok(None);
-        };
-        let file = expand_user_path(file)?;
-        Ok(Some(crate::lsp::file_uri(&file)?))
-    }
-
     /// Gets a line from the buffer by line number
     pub fn get(&self, line: usize) -> Option<String> {
         if line > self.len() {
@@ -1036,7 +1025,7 @@ impl Buffer {
 
     /// Converts a canonical position to an LSP UTF-16 position without flattening
     /// the document. Canonical ranges cannot split a Unicode scalar or CRLF.
-    pub(crate) fn position_to_lsp(&self, position: TextPosition) -> crate::lsp::Position {
+    pub(crate) fn position_to_utf16(&self, position: TextPosition) -> (usize, usize) {
         let line_count = self.content.len_lines();
         let line = position.line.min(line_count.saturating_sub(1));
         let contents = self.content.line(line);
@@ -1053,7 +1042,7 @@ impl Buffer {
         } else {
             prefix.chars().map(char::len_utf16).sum()
         };
-        crate::lsp::Position { line, character }
+        (line, character)
     }
 
     /// Converts a canonical line and scalar position to its UTF-8 byte offset.

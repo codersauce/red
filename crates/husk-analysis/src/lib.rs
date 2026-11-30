@@ -5,7 +5,6 @@
 //! navigation data for protocol adapters such as `husk-lsp`.
 
 mod formatter;
-mod line_index;
 mod symbols;
 
 use std::collections::{BTreeMap, HashSet};
@@ -26,7 +25,7 @@ use husk_semantic::{
 use husk_types::ModuleDescriptor;
 
 pub use formatter::format_source;
-pub use line_index::{LineIndex, Position, PositionRange};
+pub use husk_ast::source::{LineIndex, Position, PositionRange};
 pub use symbols::{Symbol, SymbolId, SymbolKind, SymbolOccurrence};
 
 const MAX_WORKSPACE_DOCUMENTS: usize = 256;
