@@ -341,38 +341,69 @@ fn reject_symlink(path: &Path) -> Result<(), BundleError> {
     }
 }
 
-fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, BundleError> {
-    let metadata = fs::metadata(path).map_err(|source| BundleError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if metadata.len() > maximum {
-        return Err(BundleError::TooLarge {
-            path: path.to_path_buf(),
-            actual: metadata.len(),
-            maximum,
-        });
-    }
+/// Failure while reading a size-limited package input or artifact.
+#[derive(Debug)]
+pub enum FileReadError {
+    Io(io::Error),
+    TooLarge { actual: u64, maximum: u64 },
+}
 
-    let file = File::open(path).map_err(|source| BundleError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+impl From<io::Error> for FileReadError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl fmt::Display for FileReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::TooLarge { actual, maximum } => {
+                write!(f, "{actual} bytes exceeds the {maximum} byte limit")
+            }
+        }
+    }
+}
+impl std::error::Error for FileReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => e.source(),
+            _ => None,
+        }
+    }
+}
+
+/// Check both metadata and the bytes actually read from one file descriptor.
+/// Path and symlink policy belongs to the caller that selects the artifact.
+pub fn read_bounded_file(path: &Path, maximum: u64) -> Result<Vec<u8>, FileReadError> {
+    let check = |actual| {
+        if actual > maximum {
+            Err(FileReadError::TooLarge { actual, maximum })
+        } else {
+            Ok(())
+        }
+    };
+    let file = File::open(path)?;
+    check(file.metadata()?.len())?;
     let mut bytes = Vec::new();
     file.take(maximum.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| BundleError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > maximum {
-        return Err(BundleError::TooLarge {
-            path: path.to_path_buf(),
-            actual: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            maximum,
-        });
-    }
+        .read_to_end(&mut bytes)?;
+    check(bytes.len() as u64)?;
     Ok(bytes)
+}
+
+fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, BundleError> {
+    read_bounded_file(path, maximum).map_err(|error| match error {
+        FileReadError::Io(source) => BundleError::Io {
+            path: path.to_owned(),
+            source,
+        },
+        FileReadError::TooLarge { actual, maximum } => BundleError::TooLarge {
+            path: path.to_owned(),
+            actual,
+            maximum,
+        },
+    })
 }
 
 /// SHA-256 identity of the exact component bytes.

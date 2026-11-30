@@ -2,7 +2,6 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File},
-    io::Read,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     thread,
@@ -21,7 +20,7 @@ use nix::{
 #[cfg(unix)]
 use std::os::unix::process::CommandExt as _;
 
-const TARGET: &str = "wasm32-unknown-unknown";
+pub(crate) const TARGET: &str = "wasm32-unknown-unknown";
 
 pub(crate) struct BuildOptions {
     pub(crate) allow_network: bool,
@@ -31,178 +30,114 @@ pub(crate) struct BuildOptions {
     pub(crate) max_processes: u64,
 }
 
-pub(crate) struct BuildOutput {
-    pub(crate) core_module: Vec<u8>,
+pub(crate) struct VerifiedBuild {
+    pub(crate) component: Vec<u8>,
+    pub(crate) selection: serde_json::Value,
     pub(crate) lockfile: Vec<u8>,
     pub(crate) report: Vec<u8>,
 }
 
-pub(crate) fn build(adapter: &Path, options: &BuildOptions) -> anyhow::Result<BuildOutput> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    {
-        let _ = (adapter, options);
-        anyhow::bail!(
-            "no adapter build sandbox is available for this operating system; \
-             Husk refuses to compile the crate"
-        );
-    }
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub(crate) fn build_verified(_: &Path, _: &BuildOptions) -> anyhow::Result<VerifiedBuild> {
+    anyhow::bail!(
+        "no adapter build sandbox is available for this operating system; Husk refuses to compile the crate"
+    )
+}
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(crate) fn build_verified(
+    adapter: &Path,
+    options: &BuildOptions,
+) -> anyhow::Result<VerifiedBuild> {
+    let adapter = adapter
+        .canonicalize()
+        .with_context(|| format!("resolve adapter directory `{}`", adapter.display()))?;
+    anyhow::ensure!(
+        adapter.is_dir(),
+        "adapter path `{}` is not a directory",
+        adapter.display()
+    );
+    let build = tempfile::tempdir().context("create isolated adapter build directory")?;
+    let build_root = build
+        .path()
+        .canonicalize()
+        .context("resolve isolated adapter build directory")?;
+    copy_adapter_source(&adapter, &build_root)?;
+    fs::create_dir(build_root.join("home")).context("create isolated build home")?;
+    fs::create_dir(build_root.join("tmp")).context("create isolated build temp directory")?;
+
+    let toolchain = toolchain()?;
+    let cargo_home = cargo_home()?;
+    let manifest = build_root.join("Cargo.toml");
+
+    let report = read_artifact(&build_root, Path::new("husk-adapter.json"), u64::MAX)?;
+    let selection = serde_json::from_slice(&report).context("parse generated adapter report")?;
+    let crate_name = crate::adapter_crate_name(&selection)?;
+    let artifact_name = format!("husk_adapter_{}.wasm", crate_name.replace('-', "_"));
+    let artifact = Path::new("target")
+        .join(TARGET)
+        .join("release")
+        .join(artifact_name);
+
+    let cargo = |args: &[&str], description: &str| {
+        let mut command = Command::new(&toolchain.cargo);
+        command.args(args).arg("--manifest-path").arg(&manifest);
+        if !options.allow_network {
+            command.arg("--offline");
+        }
+        configure_environment(
+            &mut command,
+            &build_root,
+            &cargo_home,
+            &toolchain,
+            options.allow_network,
+        );
+        run_bounded(&mut command, &build_root, options, description)
+    };
+    if !build_root.join("Cargo.lock").exists() {
+        cargo(&["generate-lockfile"], "resolve adapter dependencies")?;
+    }
+    cargo(
+        &["fetch", "--locked", "--target", TARGET],
+        "fetch adapter dependencies",
+    )?;
+    let lockfile = read_artifact(&build_root, Path::new("Cargo.lock"), u64::MAX)?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        build_sandboxed(adapter, options)
-    }
-
-    #[cfg(windows)]
-    {
-        build_windows(adapter, options)
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn build_sandboxed(adapter: &Path, options: &BuildOptions) -> anyhow::Result<BuildOutput> {
-    let adapter = adapter
-        .canonicalize()
-        .with_context(|| format!("resolve adapter directory `{}`", adapter.display()))?;
-    anyhow::ensure!(
-        adapter.is_dir(),
-        "adapter path `{}` is not a directory",
-        adapter.display()
-    );
-    let build = tempfile::tempdir().context("create isolated adapter build directory")?;
-    let build_root = build
-        .path()
-        .canonicalize()
-        .context("resolve isolated adapter build directory")?;
-    copy_adapter_source(&adapter, &build_root)?;
-    fs::create_dir(build_root.join("home")).context("create isolated build home")?;
-    fs::create_dir(build_root.join("tmp")).context("create isolated build temp directory")?;
-
-    let toolchain = toolchain()?;
-    let cargo_home = cargo_home()?;
-    let manifest = build_root.join("Cargo.toml");
-    if !build_root.join("Cargo.lock").exists() {
-        let mut resolve = Command::new(&toolchain.cargo);
-        resolve
-            .args(["generate-lockfile", "--manifest-path"])
+        let mut compile = sandboxed_compile_command(&build_root, &cargo_home, &toolchain)?;
+        compile
+            .args([
+                "build",
+                "--release",
+                "--locked",
+                "--offline",
+                "--target",
+                TARGET,
+                "--manifest-path",
+            ])
             .arg(&manifest);
-        if !options.allow_network {
-            resolve.arg("--offline");
-        }
-        configure_environment(
-            &mut resolve,
-            &build_root,
-            &cargo_home,
-            &toolchain,
-            options.allow_network,
-        );
+        configure_environment(&mut compile, &build_root, &cargo_home, &toolchain, false);
         run_bounded(
-            &mut resolve,
+            &mut compile,
             &build_root,
             options,
-            "resolve adapter dependencies",
+            "compile adapter in sandbox",
         )?;
     }
-
-    let mut fetch = Command::new(&toolchain.cargo);
-    fetch
-        .args(["fetch", "--locked", "--target", TARGET, "--manifest-path"])
-        .arg(&manifest);
-    if !options.allow_network {
-        fetch.arg("--offline");
-    }
-    configure_environment(
-        &mut fetch,
-        &build_root,
-        &cargo_home,
-        &toolchain,
-        options.allow_network,
-    );
-    run_bounded(
-        &mut fetch,
-        &build_root,
-        options,
-        "fetch adapter dependencies",
-    )?;
-
-    let mut compile = sandboxed_compile_command(&build_root, &cargo_home, &toolchain, &manifest)?;
-    configure_environment(&mut compile, &build_root, &cargo_home, &toolchain, false);
-    run_bounded(
-        &mut compile,
-        &build_root,
-        options,
-        "compile adapter in sandbox",
-    )?;
-
-    collect_build_output(&build_root)
-}
-
-#[cfg(windows)]
-fn build_windows(adapter: &Path, options: &BuildOptions) -> anyhow::Result<BuildOutput> {
-    let adapter = adapter
-        .canonicalize()
-        .with_context(|| format!("resolve adapter directory `{}`", adapter.display()))?;
-    anyhow::ensure!(
-        adapter.is_dir(),
-        "adapter path `{}` is not a directory",
-        adapter.display()
-    );
-    let build = tempfile::tempdir().context("create isolated adapter build directory")?;
-    let build_root = build
-        .path()
-        .canonicalize()
-        .context("resolve isolated adapter build directory")?;
-    copy_adapter_source(&adapter, &build_root)?;
-    fs::create_dir(build_root.join("home")).context("create isolated build home")?;
-    fs::create_dir(build_root.join("tmp")).context("create isolated build temp directory")?;
-
-    let toolchain = toolchain()?;
-    let cargo_home = cargo_home()?;
-    let manifest = build_root.join("Cargo.toml");
-    if !build_root.join("Cargo.lock").exists() {
-        let mut resolve = Command::new(&toolchain.cargo);
-        resolve
-            .args(["generate-lockfile", "--manifest-path"])
-            .arg(&manifest);
-        if !options.allow_network {
-            resolve.arg("--offline");
-        }
-        configure_environment(
-            &mut resolve,
-            &build_root,
-            &cargo_home,
-            &toolchain,
-            options.allow_network,
-        );
-        run_bounded_windows(
-            &mut resolve,
-            &build_root,
-            options,
-            "resolve adapter dependencies",
-        )?;
-    }
-
-    let mut fetch = Command::new(&toolchain.cargo);
-    fetch
-        .args(["fetch", "--locked", "--target", TARGET, "--manifest-path"])
-        .arg(&manifest);
-    if !options.allow_network {
-        fetch.arg("--offline");
-    }
-    configure_environment(
-        &mut fetch,
-        &build_root,
-        &cargo_home,
-        &toolchain,
-        options.allow_network,
-    );
-    run_bounded_windows(
-        &mut fetch,
-        &build_root,
-        options,
-        "fetch adapter dependencies",
-    )?;
+    #[cfg(windows)]
     run_windows_sandbox(&build_root, &cargo_home, &toolchain, options)?;
-    collect_build_output(&build_root)
+
+    check_input(&build_root, "husk-adapter.json", &report)?;
+    check_input(&build_root, "Cargo.lock", &lockfile)?;
+    let core = read_artifact(&build_root, &artifact, crate::MAX_COMPONENT_BYTES)?;
+    let component = crate::componentize_core_bytes(&core)?;
+    crate::verify_adapter_component(&selection, &component)?;
+    Ok(VerifiedBuild {
+        component,
+        report,
+        selection,
+        lockfile,
+    })
 }
 
 #[cfg(windows)]
@@ -271,16 +206,18 @@ fn run_windows_sandbox(
     let status_path = build.join("sandbox.status");
     let stdout_path = build.join("compile.stdout");
     let stderr_path = build.join("compile.stderr");
-    let mut child = Command::new(launcher)
+    let child = Command::new(launcher)
         .arg(&configuration_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .context("launch Windows Sandbox")?;
+    let description = "compile adapter in Windows Sandbox";
+    let mut child = MonitoredChild::new(child);
     let started = Instant::now();
     loop {
-        if status_path.is_file() {
+        if optional_file_len(&status_path)? > 0 {
             break;
         }
         if let Some(status) = child.try_wait().context("poll Windows Sandbox")? {
@@ -290,34 +227,12 @@ fn run_windows_sandbox(
             );
         }
         let output_bytes = optional_file_len(&stdout_path)? + optional_file_len(&stderr_path)?;
-        if output_bytes > options.max_output_bytes {
-            child.kill().ok();
-            child.wait().ok();
-            anyhow::bail!(
-                "compile adapter in Windows Sandbox exceeded the {} byte output limit",
-                options.max_output_bytes
-            );
-        }
-        if started.elapsed() > options.timeout {
-            child.kill().ok();
-            child.wait().ok();
-            anyhow::bail!(
-                "compile adapter in Windows Sandbox exceeded the {} second timeout",
-                options.timeout.as_secs()
-            );
-        }
+        check_limits(output_bytes, started, options, description)?;
         thread::sleep(Duration::from_millis(100));
     }
-    child.kill().ok();
-    child.wait().ok();
-    let status = fs::read_to_string(&status_path).context("read Windows Sandbox build status")?;
-    let stdout = read_bounded(&stdout_path, options.max_output_bytes)?;
-    let stderr = read_bounded(&stderr_path, options.max_output_bytes)?;
-    anyhow::ensure!(
-        stdout.len() as u64 + stderr.len() as u64 <= options.max_output_bytes,
-        "compile adapter in Windows Sandbox exceeded the {} byte combined output limit",
-        options.max_output_bytes
-    );
+    drop(child);
+    let status = String::from_utf8(read_artifact(build, Path::new("sandbox.status"), 1024)?)?;
+    let (stdout, stderr) = collect_logs(&stdout_path, &stderr_path, options, description)?;
     anyhow::ensure!(
         status.trim() == "0",
         "compile adapter in Windows Sandbox failed ({status}):\n{}{}",
@@ -381,29 +296,27 @@ fn xml_escape(path: &Path) -> String {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn collect_build_output(build_root: &Path) -> anyhow::Result<BuildOutput> {
-    let report_bytes =
-        fs::read(build_root.join("husk-adapter.json")).context("read generated adapter report")?;
-    let report: serde_json::Value =
-        serde_json::from_slice(&report_bytes).context("parse generated adapter report")?;
-    let crate_name = report
-        .get("crate")
-        .and_then(serde_json::Value::as_str)
-        .context("generated adapter report omitted its crate name")?;
-    let artifact_name = format!("husk_adapter_{}.wasm", crate_name.replace('-', "_"));
-    let artifact = build_root
-        .join("target")
-        .join(TARGET)
-        .join("release")
-        .join(artifact_name);
-    let core_module = read_bounded(&artifact, 64 * 1024 * 1024)
-        .with_context(|| format!("read built adapter `{}`", artifact.display()))?;
-    let lockfile = fs::read(build_root.join("Cargo.lock")).context("read generated Cargo.lock")?;
-    Ok(BuildOutput {
-        core_module,
-        lockfile,
-        report: report_bytes,
-    })
+fn check_input(root: &Path, path: &str, expected: &[u8]) -> anyhow::Result<()> {
+    let actual = read_artifact(root, Path::new(path), expected.len() as u64)?;
+    anyhow::ensure!(
+        actual == expected,
+        "{path} changed during the sandboxed build"
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn read_artifact(root: &Path, relative: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
+    let path = root.join(relative);
+    let resolved = path
+        .canonicalize()
+        .with_context(|| format!("resolve build artifact `{}`", path.display()))?;
+    anyhow::ensure!(
+        resolved.starts_with(root) && fs::symlink_metadata(&path)?.is_file(),
+        "invalid build artifact `{}`",
+        path.display()
+    );
+    read_bounded(&resolved, limit)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -573,24 +486,10 @@ fn sandboxed_compile_command(
     build: &Path,
     cargo_home: &Path,
     toolchain: &Toolchain,
-    manifest: &Path,
 ) -> anyhow::Result<Command> {
     let profile = sandbox_profile(build, cargo_home, &toolchain.sysroot)?;
     let mut command = Command::new("/usr/bin/sandbox-exec");
-    command
-        .arg("-p")
-        .arg(profile)
-        .arg(&toolchain.cargo)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--offline",
-            "--target",
-            TARGET,
-            "--manifest-path",
-        ])
-        .arg(manifest);
+    command.arg("-p").arg(profile).arg(&toolchain.cargo);
     Ok(command)
 }
 
@@ -599,7 +498,6 @@ fn sandboxed_compile_command(
     build: &Path,
     cargo_home: &Path,
     toolchain: &Toolchain,
-    manifest: &Path,
 ) -> anyhow::Result<Command> {
     let bubblewrap = ["/usr/bin/bwrap", "/bin/bwrap"]
         .into_iter()
@@ -642,17 +540,7 @@ fn sandboxed_compile_command(
         .arg(build)
         .arg("--chdir")
         .arg(build)
-        .arg(&toolchain.cargo)
-        .args([
-            "build",
-            "--release",
-            "--locked",
-            "--offline",
-            "--target",
-            TARGET,
-            "--manifest-path",
-        ])
-        .arg(manifest);
+        .arg(&toolchain.cargo);
     Ok(command)
 }
 
@@ -693,7 +581,7 @@ fn sandbox_profile(build: &Path, cargo_home: &Path, sysroot: &Path) -> anyhow::R
     ))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn run_bounded(
     command: &mut Command,
     directory: &Path,
@@ -704,13 +592,15 @@ fn run_bounded(
     let stderr_path = directory.join("command.stderr");
     let stdout = File::create(&stdout_path).context("create bounded command stdout")?;
     let stderr = File::create(&stderr_path).context("create bounded command stderr")?;
+    #[cfg(unix)]
+    command.process_group(0);
     command
-        .process_group(0)
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
-    let mut child = command
+    let child = command
         .spawn()
         .with_context(|| format!("{description}: launch process"))?;
+    let mut child = MonitoredChild::new(child);
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child
@@ -720,51 +610,12 @@ fn run_bounded(
             break status;
         }
         let output_bytes = file_len(&stdout_path)? + file_len(&stderr_path)?;
-        if output_bytes > options.max_output_bytes {
-            terminate(&mut child);
-            anyhow::bail!(
-                "{description} exceeded the {} byte output limit",
-                options.max_output_bytes
-            );
-        }
-        let usage = match process_tree_resource_usage(child.id()) {
-            Ok(usage) => usage,
-            Err(error) => {
-                terminate(&mut child);
-                return Err(error)
-                    .with_context(|| format!("{description}: inspect build process tree"));
-            }
-        };
-        if usage.resident_bytes > options.max_memory_bytes {
-            terminate(&mut child);
-            anyhow::bail!(
-                "{description} exceeded the {} byte aggregate resident memory limit",
-                options.max_memory_bytes
-            );
-        }
-        if usage.processes > options.max_processes {
-            terminate(&mut child);
-            anyhow::bail!(
-                "{description} exceeded the {} process limit",
-                options.max_processes
-            );
-        }
-        if started.elapsed() > options.timeout {
-            terminate(&mut child);
-            anyhow::bail!(
-                "{description} exceeded the {} second timeout",
-                options.timeout.as_secs()
-            );
-        }
+        check_limits(output_bytes, started, options, description)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        check_usage(child.child.id(), options, description)?;
         thread::sleep(Duration::from_millis(25));
     };
-    let stdout = read_bounded(&stdout_path, options.max_output_bytes)?;
-    let stderr = read_bounded(&stderr_path, options.max_output_bytes)?;
-    anyhow::ensure!(
-        stdout.len() as u64 + stderr.len() as u64 <= options.max_output_bytes,
-        "{description} exceeded the {} byte combined output limit",
-        options.max_output_bytes
-    );
+    let (stdout, stderr) = collect_logs(&stdout_path, &stderr_path, options, description)?;
     if !status.success() {
         anyhow::bail!(
             "{description} failed with {}:\n{}{}",
@@ -776,63 +627,59 @@ fn run_bounded(
     Ok(())
 }
 
-#[cfg(windows)]
-fn run_bounded_windows(
-    command: &mut Command,
-    directory: &Path,
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_usage(pid: u32, options: &BuildOptions, description: &str) -> anyhow::Result<()> {
+    let usage = process_tree_resource_usage(pid)
+        .with_context(|| format!("{description}: inspect build process tree"))?;
+    if usage.resident_bytes > options.max_memory_bytes {
+        anyhow::bail!(
+            "{description} exceeded the {} byte aggregate resident memory limit",
+            options.max_memory_bytes
+        );
+    }
+    if usage.processes > options.max_processes {
+        anyhow::bail!(
+            "{description} exceeded the {} process limit",
+            options.max_processes
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn collect_logs(
+    stdout_path: &Path,
+    stderr_path: &Path,
     options: &BuildOptions,
     description: &str,
-) -> anyhow::Result<()> {
-    let stdout_path = directory.join("command.stdout");
-    let stderr_path = directory.join("command.stderr");
-    let stdout = File::create(&stdout_path).context("create bounded command stdout")?;
-    let stderr = File::create(&stderr_path).context("create bounded command stderr")?;
-    command
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("{description}: launch process"))?;
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .with_context(|| format!("{description}: poll process"))?
-        {
-            break status;
-        }
-        let output_bytes = file_len(&stdout_path)? + file_len(&stderr_path)?;
-        if output_bytes > options.max_output_bytes {
-            child.kill().ok();
-            child.wait().ok();
-            anyhow::bail!(
-                "{description} exceeded the {} byte output limit",
-                options.max_output_bytes
-            );
-        }
-        if started.elapsed() > options.timeout {
-            child.kill().ok();
-            child.wait().ok();
-            anyhow::bail!(
-                "{description} exceeded the {} second timeout",
-                options.timeout.as_secs()
-            );
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
-    let stdout = read_bounded(&stdout_path, options.max_output_bytes)?;
-    let stderr = read_bounded(&stderr_path, options.max_output_bytes)?;
+) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    let stdout = read_bounded(stdout_path, options.max_output_bytes)?;
+    let stderr = read_bounded(stderr_path, options.max_output_bytes)?;
     anyhow::ensure!(
         stdout.len() as u64 + stderr.len() as u64 <= options.max_output_bytes,
         "{description} exceeded the {} byte combined output limit",
         options.max_output_bytes
     );
-    if !status.success() {
+    Ok((stdout, stderr))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn check_limits(
+    output_bytes: u64,
+    started: Instant,
+    options: &BuildOptions,
+    description: &str,
+) -> anyhow::Result<()> {
+    if output_bytes > options.max_output_bytes {
         anyhow::bail!(
-            "{description} failed with {}:\n{}{}",
-            display_status(status),
-            String::from_utf8_lossy(&stdout),
-            String::from_utf8_lossy(&stderr)
+            "{description} exceeded the {} byte output limit",
+            options.max_output_bytes
+        );
+    }
+    if started.elapsed() > options.timeout {
+        anyhow::bail!(
+            "{description} exceeded the {} second timeout",
+            options.timeout.as_secs()
         );
     }
     Ok(())
@@ -987,13 +834,39 @@ fn process_snapshots() -> anyhow::Result<Vec<ProcessSnapshot>> {
     Ok(snapshots)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn terminate(child: &mut std::process::Child) {
-    if let Ok(pid) = i32::try_from(child.id()) {
-        killpg(Pid::from_raw(pid), Signal::SIGKILL).ok();
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+struct MonitoredChild {
+    child: std::process::Child,
+    running: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+impl MonitoredChild {
+    fn new(child: std::process::Child) -> Self {
+        Self {
+            child,
+            running: true,
+        }
     }
-    child.kill().ok();
-    child.wait().ok();
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        self.running = status.is_none();
+        Ok(status)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+impl Drop for MonitoredChild {
+    fn drop(&mut self) {
+        if self.running {
+            #[cfg(unix)]
+            if let Ok(pid) = i32::try_from(self.child.id()) {
+                let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -1016,17 +889,8 @@ fn optional_file_len(path: &Path) -> anyhow::Result<u64> {
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn read_bounded(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
-    let file = File::open(path).with_context(|| format!("open `{}`", path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("read `{}`", path.display()))?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= limit,
-        "`{}` exceeds the {limit} byte limit",
-        path.display()
-    );
-    Ok(bytes)
+    husk_extension::read_bounded_file(path, limit)
+        .with_context(|| format!("read `{}`", path.display()))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -1065,23 +929,26 @@ mod tests {
         }
     }
 
-    struct BackgroundProcess(std::process::Child);
-
-    impl BackgroundProcess {
-        fn spawn() -> Self {
-            let child = Command::new("/bin/sleep")
-                .arg("5")
-                .process_group(0)
-                .spawn()
-                .expect("start isolated background process");
-            Self(child)
-        }
+    fn background_process() -> MonitoredChild {
+        let child = Command::new("/bin/sleep")
+            .arg("5")
+            .process_group(0)
+            .spawn()
+            .expect("start isolated background process");
+        MonitoredChild::new(child)
     }
 
-    impl Drop for BackgroundProcess {
-        fn drop(&mut self) {
-            terminate(&mut self.0);
-        }
+    #[test]
+    fn validates_the_selection_captured_before_compilation() {
+        let build = tempfile::tempdir().unwrap();
+        let root = build.path().canonicalize().unwrap();
+        let name = "husk-adapter.json";
+        fs::write(root.join(name), b"initial").unwrap();
+        check_input(&root, name, b"initial").unwrap();
+        fs::write(root.join(name), b"changed").unwrap();
+        assert!(check_input(&root, name, b"initial").is_err());
+        fs::write(root.join(name), b"changed and grown").unwrap();
+        assert!(check_input(&root, name, b"initial").is_err());
     }
 
     #[test]
@@ -1135,8 +1002,8 @@ mod tests {
 
     #[test]
     fn bounded_build_ignores_unrelated_processes_owned_by_the_same_user() {
-        let _first_unrelated_process = BackgroundProcess::spawn();
-        let _second_unrelated_process = BackgroundProcess::spawn();
+        let _first_unrelated_process = background_process();
+        let _second_unrelated_process = background_process();
         let directory = tempfile::tempdir().unwrap();
         let mut command = Command::new("/bin/sleep");
         command.arg("0.1");

@@ -668,8 +668,8 @@ fn componentize_core_module(path: &Path) -> anyhow::Result<Vec<u8>> {
         path.display(),
         MAX_COMPONENT_BYTES
     );
-    let module =
-        fs::read(path).with_context(|| format!("read core module `{}`", path.display()))?;
+    let module = husk_extension::read_bounded_file(path, MAX_COMPONENT_BYTES)
+        .with_context(|| format!("read core module `{}`", path.display()))?;
     componentize_core_bytes(&module)
 }
 
@@ -682,13 +682,17 @@ fn componentize_core_bytes(module: &[u8]) -> anyhow::Result<Vec<u8>> {
         .context("encode WebAssembly component")
 }
 
-fn verify_adapter_component(report: &[u8], bytes: &[u8]) -> anyhow::Result<()> {
-    let report: serde_json::Value =
-        serde_json::from_slice(report).context("parse copied adapter report")?;
-    let crate_name = report
+fn adapter_crate_name(report: &serde_json::Value) -> anyhow::Result<&str> {
+    let name = report
         .get("crate")
         .and_then(serde_json::Value::as_str)
         .context("adapter report omitted its crate name")?;
+    validate_crate_name(name)?;
+    Ok(name)
+}
+
+fn verify_adapter_component(report: &serde_json::Value, bytes: &[u8]) -> anyhow::Result<()> {
+    let crate_name = adapter_crate_name(report)?;
     let component = WasmComponent::compile_bytes(
         crate_name,
         Version::new(0, 0, 0),
@@ -789,7 +793,7 @@ fn publish_adapter_build(
     );
     report_object.insert(
         "build_target".to_string(),
-        serde_json::Value::String("wasm32-unknown-unknown".to_string()),
+        serde_json::Value::String(adapter_build::TARGET.to_string()),
     );
     report_object.insert(
         "artifact".to_string(),
@@ -1009,24 +1013,13 @@ fn execute_add(
     let generated = tempfile::tempdir().context("create temporary adapter workspace")?;
     let adapter = generated.path().join("adapter");
     write_adapter_package(&report, includes, &adapter)?;
-    let output = adapter_build::build(
-        &adapter,
-        &adapter_build::BuildOptions {
-            allow_network: !offline,
-            timeout: Duration::from_secs(limits.timeout_seconds),
-            max_output_bytes: limits.max_output_bytes,
-            max_memory_bytes: limits.max_memory_bytes,
-            max_processes: limits.max_processes,
-        },
-    )?;
-    let component = componentize_core_bytes(&output.core_module)?;
-    verify_adapter_component(&output.report, &component)?;
-    let identity = adapter_identity(&output.report)?;
+    let output = adapter_build::build_verified(&adapter, &limits.options(!offline))?;
+    let identity = adapter_identity(&output.selection)?;
     let checksum = cargo_package_checksum(&output.lockfile, &identity.name, &identity.version)?;
     let installed = adapter_install::install(
         &manifest,
         &identity,
-        &component,
+        &output.component,
         &output.report,
         &adapter_install::AdapterSource {
             declaration: source,
@@ -1075,6 +1068,18 @@ fn cargo_package_checksum(
         .map(str::to_string))
 }
 
+impl AdapterBuildLimits {
+    fn options(&self, allow_network: bool) -> adapter_build::BuildOptions {
+        adapter_build::BuildOptions {
+            allow_network,
+            timeout: Duration::from_secs(self.timeout_seconds),
+            max_output_bytes: self.max_output_bytes,
+            max_memory_bytes: self.max_memory_bytes,
+            max_processes: self.max_processes,
+        }
+    }
+}
+
 fn validate_build_limits(limits: &AdapterBuildLimits) -> anyhow::Result<()> {
     anyhow::ensure!(
         limits.timeout_seconds > 0,
@@ -1095,14 +1100,10 @@ fn validate_build_limits(limits: &AdapterBuildLimits) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn adapter_identity(report: &[u8]) -> anyhow::Result<adapter_install::AdapterIdentity> {
-    let report: serde_json::Value =
-        serde_json::from_slice(report).context("parse adapter identity report")?;
-    let name = report
-        .get("crate")
-        .and_then(serde_json::Value::as_str)
-        .context("adapter report omitted its crate name")?
-        .to_string();
+fn adapter_identity(
+    report: &serde_json::Value,
+) -> anyhow::Result<adapter_install::AdapterIdentity> {
+    let name = adapter_crate_name(report)?.to_owned();
     let version = report
         .get("version")
         .and_then(serde_json::Value::as_str)
@@ -1158,19 +1159,13 @@ fn execute_crate(command: CrateCommand) -> anyhow::Result<ExitCode> {
                 "adapter component `{}` already exists",
                 component_path.display()
             );
-            let output = adapter_build::build(
+            let output = adapter_build::build_verified(&adapter, &limits.options(allow_network))?;
+            publish_adapter_build(
                 &adapter,
-                &adapter_build::BuildOptions {
-                    allow_network,
-                    timeout: Duration::from_secs(limits.timeout_seconds),
-                    max_output_bytes: limits.max_output_bytes,
-                    max_memory_bytes: limits.max_memory_bytes,
-                    max_processes: limits.max_processes,
-                },
+                &output.report,
+                &output.lockfile,
+                &output.component,
             )?;
-            let component = componentize_core_bytes(&output.core_module)?;
-            verify_adapter_component(&output.report, &component)?;
-            publish_adapter_build(&adapter, &output.report, &output.lockfile, &component)?;
             println!(
                 "built and verified adapter component at {}",
                 component_path.display()
@@ -1449,20 +1444,17 @@ fn rustdoc_cache_path(crate_name: &str, version: &str) -> anyhow::Result<PathBuf
 
 fn read_cached_rustdoc_json(crate_name: &str, version: &str) -> anyhow::Result<serde_json::Value> {
     let path = rustdoc_cache_path(crate_name, version)?;
-    let file = fs::File::open(&path).with_context(|| {
-        format!(
-            "offline mode requires cached Rustdoc JSON at `{}`",
-            path.display()
-        )
-    })?;
-    let mut bytes = Vec::new();
-    file.take(MAX_RUSTDOC_JSON_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("read cached Rustdoc JSON `{}`", path.display()))?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_RUSTDOC_JSON_BYTES,
-        "cached Rustdoc JSON exceeds the safety limit"
-    );
+    let bytes = match husk_extension::read_bounded_file(&path, MAX_RUSTDOC_JSON_BYTES) {
+        Err(husk_extension::FileReadError::TooLarge { .. }) => {
+            anyhow::bail!("cached Rustdoc JSON exceeds the safety limit")
+        }
+        result => result.with_context(|| {
+            format!(
+                "offline mode requires cached Rustdoc JSON at `{}`",
+                path.display()
+            )
+        })?,
+    };
     serde_json::from_slice(&bytes)
         .with_context(|| format!("parse cached Rustdoc JSON `{}`", path.display()))
 }
@@ -3261,15 +3253,12 @@ fn compile_input(engine: &Engine<CliState>, input: &Input) -> anyhow::Result<Com
 }
 
 fn compile_path(engine: &Engine<CliState>, path: &Path) -> anyhow::Result<CompiledModule> {
-    let bytes =
-        std::fs::read(path).with_context(|| format!("failed to read `{}`", path.display()))?;
-    if bytes.len() > MAX_SOURCE_BYTES {
-        anyhow::bail!(
-            "Husk source is {} bytes; the CLI limit is {} bytes",
-            bytes.len(),
-            MAX_SOURCE_BYTES
-        );
-    }
+    let bytes = match husk_extension::read_bounded_file(path, MAX_SOURCE_BYTES as u64) {
+        Err(husk_extension::FileReadError::TooLarge { actual, maximum }) => {
+            anyhow::bail!("Husk source is {actual} bytes; the CLI limit is {maximum} bytes")
+        }
+        result => result.with_context(|| format!("failed to read `{}`", path.display()))?,
+    };
     let source = String::from_utf8(bytes)
         .with_context(|| format!("Husk source `{}` must be UTF-8", path.display()))?;
     let source = strip_shebang_preserving_locations(source);

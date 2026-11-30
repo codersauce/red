@@ -9,9 +9,7 @@ use resolver::{ModuleFiles, ModuleResolver};
 
 use std::{
     collections::BTreeMap,
-    fmt,
-    fs::{self, File},
-    io::{self, Read},
+    fmt, fs, io,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -727,6 +725,21 @@ fn validate_local_path(path: &Path, kind: &str) -> Result<(), PackageError> {
     Ok(())
 }
 
+fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, PackageError> {
+    use husk_extension::{FileReadError, read_bounded_file};
+    read_bounded_file(path, maximum).map_err(|error| match error {
+        FileReadError::Io(source) => PackageError::Io {
+            path: path.to_owned(),
+            source,
+        },
+        FileReadError::TooLarge { actual, maximum } => PackageError::TooLarge {
+            path: path.to_owned(),
+            actual,
+            maximum,
+        },
+    })
+}
+
 fn reject_symlink(path: &Path) -> Result<(), PackageError> {
     let metadata = fs::symlink_metadata(path).map_err(|source| PackageError::Io {
         path: path.to_path_buf(),
@@ -737,40 +750,6 @@ fn reject_symlink(path: &Path) -> Result<(), PackageError> {
     } else {
         Ok(())
     }
-}
-
-fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, PackageError> {
-    let metadata = fs::metadata(path).map_err(|source| PackageError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if metadata.len() > maximum {
-        return Err(PackageError::TooLarge {
-            path: path.to_path_buf(),
-            actual: metadata.len(),
-            maximum,
-        });
-    }
-    let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(|source| PackageError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?
-        .take(maximum.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| PackageError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > maximum {
-        return Err(PackageError::TooLarge {
-            path: path.to_path_buf(),
-            actual: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            maximum,
-        });
-    }
-    Ok(bytes)
 }
 
 #[derive(Debug)]

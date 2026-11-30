@@ -113,12 +113,8 @@ fn verify_adapter_report(bundle: &Path, name: &str, expected: &str) -> anyhow::R
         metadata.len() <= MAX_ADAPTER_REPORT_BYTES,
         "extension `{name}` adapter selection report exceeds the 16 MiB install limit"
     );
-    let report = fs::read(&report_path)
+    let report = husk_extension::read_bounded_file(&report_path, MAX_ADAPTER_REPORT_BYTES)
         .with_context(|| format!("read extension `{name}` adapter selection report"))?;
-    anyhow::ensure!(
-        report.len() as u64 <= MAX_ADAPTER_REPORT_BYTES,
-        "extension `{name}` adapter selection report exceeds the 16 MiB install limit"
-    );
     let actual = crate::adapter_install::hex_digest(&report);
     anyhow::ensure!(
         actual == expected,
