@@ -114,7 +114,7 @@ pub async fn run() -> anyhow::Result<SelfCheckReport> {
 
 #[cfg(test)]
 mod tests {
-    use crate::editor::ACTION_DISPATCHER;
+    use crate::plugin::host::ACTION_DISPATCHER;
 
     #[tokio::test]
     async fn bundled_runtime_initializes_with_production_snapshots() {

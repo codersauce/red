@@ -2050,8 +2050,9 @@ mod tests {
         use crate::{
             buffer::Buffer,
             config::Config,
-            editor::{DetachedEditorCore, Editor, ACTION_DISPATCHER},
+            editor::{DetachedEditorCore, Editor},
             lsp::LspManager,
+            plugin::host::ACTION_DISPATCHER,
             theme::Theme,
         };
         while ACTION_DISPATCHER.try_recv_request().is_some() {}
@@ -2165,8 +2166,9 @@ mod tests {
         use crate::{
             buffer::Buffer,
             config::Config,
-            editor::{DetachedEditorCore, Editor, ACTION_DISPATCHER},
+            editor::{DetachedEditorCore, Editor},
             lsp::LspManager,
+            plugin::host::ACTION_DISPATCHER,
             theme::Theme,
         };
         while ACTION_DISPATCHER.try_recv_request().is_some() {}

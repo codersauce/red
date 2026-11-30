@@ -50,3 +50,7 @@ A picker item, a callback handle and a release descriptor travel between produce
 ### Actions and bindings
 
 The action module owns the mutually recursive action and mapping types. Key bindings own visual inheritance and recursive classification. Selection motions extend the pure-motion set. Editing owns modes and persisted register contents. Theme layout and clipboard own their settings. Config, tutorial and editor re-export existing names. Review compared all 414 variants and 41 serialization exclusions, verified the disjoint 40 + 18 motion sets, and found two stale function pointers during the mapping move. After correction 508 focused tests passed. The top-level strongly connected group fell to 13 modules.
+
+### Plugin requests and snapshots
+
+The plugin host owns the typed effect queue, request vocabulary, search parameters and editor snapshots. The editor retains execution and live state capture. One request declaration now generates its allocation-free performance label. Public re-exports preserve the external injection harness. Independent comparison checked all 133 old labels against variant names and traced the dispatcher and snapshot schemas. The runtime has shed its production editor dependency. The inventory still reports 414 actions and 133 requests. The final focused run passed 680 tests.

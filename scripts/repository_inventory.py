@@ -65,13 +65,13 @@ def line_count(path: Path) -> int:
 
 
 def main() -> None:
-    editor = ROOT / "src" / "editor.rs"
+    host = ROOT / "src" / "plugin" / "host.rs"
     plugins = sorted((ROOT / "plugins").glob("*.lua"))
     git_modules = [ROOT / "plugins/git.lua", *(ROOT / "plugins/git").glob("*.lua")]
 
     facts = (
         ("Action variants", enum_variant_count(ROOT / "src" / "action.rs", "Action")),
-        ("PluginRequest variants", enum_variant_count(editor, "PluginRequest")),
+        ("PluginRequest variants", enum_variant_count(host, "PluginRequest")),
         ("Bundled Lua plugins", len(plugins)),
         ("Git plugin lines", sum(line_count(path) for path in git_modules)),
         ("Git plugin bytes", sum(path.stat().st_size for path in git_modules)),

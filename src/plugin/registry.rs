@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::{
     action::Action,
-    editor::{EditorStateSnapshot, PluginRequest},
+    plugin::host::{EditorStateSnapshot, PluginRequest},
 };
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -2962,7 +2962,7 @@ mod tests {
     use super::*;
     use crate::{
         action::Action,
-        editor::{PluginRequest, ACTION_DISPATCHER},
+        plugin::host::{PluginRequest, ACTION_DISPATCHER},
     };
     use std::time::Duration;
 

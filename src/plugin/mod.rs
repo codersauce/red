@@ -19,6 +19,7 @@ pub mod document;
 mod document_symbols;
 pub(crate) mod filesystem;
 pub mod gutter;
+pub(crate) mod host;
 pub use crate::plugin_contract::location;
 mod metadata;
 pub mod overlay;

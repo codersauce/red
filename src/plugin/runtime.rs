@@ -41,9 +41,11 @@ use crate::{
     assets::RuntimeAssetKind,
     config::{Config, PluginPermissions},
     dispatcher::Dispatcher,
-    editor::{PluginRequest, PluginResponse, ACTION_DISPATCHER},
     log,
-    plugin::process::{ProcessManager, ProcessSpawnOptions},
+    plugin::{
+        host::{PluginRequest, PluginResponse, ACTION_DISPATCHER},
+        process::{ProcessManager, ProcessSpawnOptions},
+    },
     plugin_contract::dialogs::{
         ComposerCallback, ComposerCallbackKind, PickerCallback, PickerCallbackKind,
     },
@@ -4745,7 +4747,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::{color::Color, editor::PluginRequest};
+    use crate::{color::Color, plugin::host::PluginRequest};
 
     pub(super) fn drain_requests() {
         while ACTION_DISPATCHER.try_recv_request().is_some() {}
