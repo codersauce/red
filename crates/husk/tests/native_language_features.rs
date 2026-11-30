@@ -422,6 +422,114 @@ fn mutable_array_methods_update_the_receiver_cell() {
 }
 
 #[test]
+fn else_if_let_binding_is_local_to_the_closure() {
+    let mut vm = instance(
+        r#"
+        fn pick(input: Option<i32>) -> i32 {
+            let get = || -> i32 {
+                if false { return 0; } else if let Some(n) = input { return n; }
+                0
+            };
+            get()
+        }
+        fn run() -> i32 { pick(Some(42)) }
+    "#,
+    );
+    assert_eq!(vm.call("run", &[]).unwrap(), OwnedValue::I64(42));
+}
+
+#[test]
+fn unchecked_if_let_shadow_does_not_mask_an_outer_capture() {
+    let engine = Engine::<()>::builder()
+        .semantic_profile(husk::SemanticProfile::LegacyJavaScript)
+        .typecheck(false)
+        .build()
+        .unwrap();
+    let source = r#"
+        fn pick(n: i32, input: Option<i32>) -> i32 {
+            let get = || -> i32 {
+                if true { return n; } else if let Some(n) = input { return n; }
+                0
+            };
+            get()
+        }
+        fn run() -> i32 { pick(7, Some(42)) }
+    "#;
+    let compiled = engine
+        .compile_source("features", "features.hk", source)
+        .unwrap();
+    let mut vm = engine.instantiate(compiled, ()).unwrap();
+    assert_eq!(vm.call("run", &[]).unwrap(), OwnedValue::I64(7));
+}
+
+#[test]
+fn an_arm_local_does_not_turn_a_global_function_into_a_capture() {
+    for checked in [false, true] {
+        let engine = Engine::<()>::builder()
+            .semantic_profile(husk::SemanticProfile::LegacyJavaScript)
+            .typecheck(checked)
+            .build()
+            .unwrap();
+        let source = r#"
+            fn next() -> i32 { 7 }
+            fn pick(input: Option<i32>) -> i32 {
+                let get = || -> i32 {
+                    if let Some(next) = input { return next; }
+                    next()
+                };
+                get()
+            }
+            fn run() -> i32 { pick(None) }
+        "#;
+        let compiled = engine
+            .compile_source("features", "features.hk", source)
+            .unwrap();
+        let mut vm = engine.instantiate(compiled, ()).unwrap();
+        assert_eq!(vm.call("run", &[]).unwrap(), OwnedValue::I64(7));
+    }
+}
+
+#[test]
+fn a_closure_local_cannot_overwrite_its_outer_capture() {
+    let engine = Engine::<()>::builder().typecheck(false).build().unwrap();
+    let source = r#"
+        fn run() -> i32 {
+            let x = 7;
+            let change = || { let before = x; let x = 42; before };
+            change() + x
+        }
+    "#;
+    let compiled = engine
+        .compile_source("features", "features.hk", source)
+        .unwrap();
+    let mut vm = engine.instantiate(compiled, ()).unwrap();
+    assert_eq!(vm.call("run", &[]).unwrap(), OwnedValue::I64(14));
+}
+
+#[test]
+fn unchecked_recursive_closure_captures_its_reserved_cell() {
+    let engine = Engine::<()>::builder()
+        .semantic_profile(husk::SemanticProfile::LegacyJavaScript)
+        .typecheck(false)
+        .build()
+        .unwrap();
+    let source = r#"
+        fn run() -> i32 {
+            let sum = |n: i32| -> i32 {
+                if n <= 0 { return 0; }
+                sum(n-1) + n
+            };
+            sum(3)
+        }
+    "#;
+    let compiled = engine
+        .compile_source("features", "features.hk", source)
+        .unwrap();
+    let mut vm = engine.instantiate(compiled, ()).unwrap();
+    assert_eq!(vm.call("run", &[]).unwrap(), OwnedValue::I64(6));
+}
+
+#[test]
 fn closures_capture_shared_cells_and_nest() {
     let mut instance = instance(
         r#"
