@@ -5,7 +5,7 @@
 //! outside the workspace by a symlink.
 
 use std::{
-    fs,
+    fs, io,
     path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -24,30 +24,33 @@ pub struct FileOperationOutcome {
     pub removals: Vec<PathBuf>,
 }
 
-pub fn apply_file_operation(operation: &Value) -> FileOperationOutcome {
-    match apply_file_operation_inner(operation) {
-        Ok(outcome) => outcome,
-        Err(error) => FileOperationOutcome {
-            payload: json!({
-                "ok": false,
-                "error": error.to_string(),
-            }),
-            ..FileOperationOutcome::default()
-        },
+pub(crate) fn apply_file_operation<'a>(
+    operation: &Value,
+    documents: impl Iterator<Item = &'a str>,
+) -> FileOperationOutcome {
+    apply_file_operation_inner(operation, documents).unwrap_or_else(failed)
+}
+
+fn failed(error: anyhow::Error) -> FileOperationOutcome {
+    FileOperationOutcome {
+        payload: json!({"ok":false,"error":error.to_string()}),
+        ..Default::default()
     }
 }
 
-fn apply_file_operation_inner(operation: &Value) -> anyhow::Result<FileOperationOutcome> {
+fn apply_file_operation_inner<'a>(
+    operation: &Value,
+    documents: impl Iterator<Item = &'a str>,
+) -> anyhow::Result<FileOperationOutcome> {
     let root = get_workspace_path()
         .canonicalize()
         .context("workspace root is unavailable")?;
     let kind = required_string(operation, "kind")?;
     match kind {
         "create" | "create_file" | "create_directory" => create(&root, kind, operation),
-        "rename" | "move" => rename_or_move(&root, operation),
-        "copy" => copy(&root, operation),
-        "delete" => delete(&root, operation),
-        "trash" => trash_paths(&root, operation),
+        "rename" | "move" => transfer(&root, operation, false, &open_entries(documents)),
+        "copy" => transfer(&root, operation, true, &[]),
+        "trash" | "delete" => remove(&root, operation, kind == "trash", &open_entries(documents)),
         "restore" | "undo_trash" => restore_paths(&root, operation),
         "stat" => stat_path(&root, operation),
         _ => bail!("unsupported file operation `{kind}`"),
@@ -62,23 +65,19 @@ fn create(root: &Path, kind: &str, operation: &Value) -> anyhow::Result<FileOper
     }
 
     let mut destinations = Vec::with_capacity(expanded.len());
+    let mut names = std::collections::HashSet::new();
     for path in expanded {
         let trailing_separator = path.ends_with('/') || path.ends_with('\\');
         let path = path.trim_end_matches(['/', '\\']);
-        let destination = resolve_workspace_path(root, path)?;
-        refuse_root(root, &destination)?;
-        if destinations
-            .iter()
-            .any(|(existing, _)| existing == &destination)
-        {
-            bail!(
-                "{} appears more than once in the expanded path",
-                display_relative(root, &destination)
-            );
-        }
-        if fs::symlink_metadata(&destination).is_ok() {
-            bail!("{} already exists", display_relative(root, &destination));
-        }
+        let entry = workspace_entry(root, path)?;
+        refuse_root(root, &entry.path)?;
+        anyhow::ensure!(
+            names.insert(entry.resolved),
+            "{} appears more than once in the expanded path",
+            display_relative(root, &entry.path)
+        );
+        let destination = entry.path;
+        require_unused(&destination)?;
         let is_directory = kind == "create_directory" || (kind == "create" && trailing_separator);
         destinations.push((destination, is_directory));
     }
@@ -113,110 +112,178 @@ fn create(root: &Path, kind: &str, operation: &Value) -> anyhow::Result<FileOper
     })
 }
 
-fn rename_or_move(root: &Path, operation: &Value) -> anyhow::Result<FileOperationOutcome> {
-    let source = resolve_workspace_path(root, required_string(operation, "source")?)?;
-    let destination = resolve_workspace_path(root, required_string(operation, "destination")?)?;
-    refuse_root(root, &source)?;
-    refuse_root(root, &destination)?;
-    require_existing(&source)?;
-    require_unused(&destination)?;
-    refuse_descendant_destination(&source, &destination)?;
+/// Directory-entry identity is different from buffer identity. Hard links
+/// are distinct names and a final symlink is itself the mutation target.
+struct Entry {
+    path: PathBuf,
+    resolved: PathBuf,
+}
 
+impl Entry {
+    fn new(path: PathBuf) -> anyhow::Result<Self> {
+        let mut parent = path.parent().context("entry has no parent")?;
+        while absent(parent) {
+            parent = parent.parent().context("path has no existing ancestor")?;
+        }
+        let real = parent
+            .canonicalize()
+            .with_context(|| format!("could not resolve {}", parent.display()))?;
+        anyhow::ensure!(real.is_dir(), "{} is not a directory", parent.display());
+        let mut resolved = real.join(path.strip_prefix(parent)?);
+        if fs::symlink_metadata(&resolved).is_ok_and(|m| !m.file_type().is_symlink()) {
+            resolved = resolved.canonicalize()?;
+        }
+        Ok(Self { path, resolved })
+    }
+
+    fn within<'a>(&'a self, parent: &Entry) -> Option<&'a Path> {
+        self.path
+            .strip_prefix(&parent.path)
+            .ok()
+            .or_else(|| self.resolved.strip_prefix(&parent.resolved).ok())
+    }
+}
+
+fn absent(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+fn open_entries<'a>(documents: impl Iterator<Item = &'a str>) -> Vec<Entry> {
+    use path_absolutize::Absolutize;
+    documents
+        .filter_map(|file| Entry::new(Path::new(file).absolutize().ok()?.into_owned()).ok())
+        .collect()
+}
+
+fn transfer(
+    root: &Path,
+    operation: &Value,
+    copy: bool,
+    open: &[Entry],
+) -> anyhow::Result<FileOperationOutcome> {
+    let source = workspace_entry(root, required_string(operation, "source")?)?;
+    let destination = workspace_entry(root, required_string(operation, "destination")?)?;
+    refuse_root(root, &source.path)?;
+    refuse_root(root, &destination.path)?;
+    require_existing(&source.resolved)?;
+    require_unused(&destination.resolved)?;
+    anyhow::ensure!(
+        destination.within(&source).is_none(),
+        "cannot copy or move an item into itself"
+    );
     let parent = destination
+        .resolved
         .parent()
-        .ok_or_else(|| anyhow!("destination has no parent"))?;
+        .context("destination has no parent")?;
+    if fs::symlink_metadata(&source.resolved)?.is_dir() {
+        anyhow::ensure!(
+            !parent
+                .ancestors()
+                .any(|ancestor| crate::utils::same_file_path(&source.resolved, ancestor)),
+            "cannot copy or move an item into itself"
+        );
+    }
     fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
-    fs::rename(&source, &destination).with_context(|| {
-        format!(
-            "could not move {} to {}",
-            display_relative(root, &source),
-            display_relative(root, &destination)
-        )
-    })?;
-
+    let from = display_relative(root, &source.path);
+    let to = display_relative(root, &destination.path);
+    let mut renames = Vec::new();
+    if copy {
+        let staging = tempfile::tempdir_in(parent)?;
+        let staged = staging.path().join("entry");
+        copy_path(&source.resolved, &staged)
+            .and_then(|()| Ok(crate::file_io::rename_new(&staged, &destination.resolved)?))
+            .with_context(|| format!("could not copy {from} to {to}"))?;
+    } else {
+        crate::file_io::rename_new(&source.resolved, &destination.resolved)
+            .with_context(|| format!("could not move {from} to {to}"))?;
+        renames.push((source.path.clone(), destination.path.clone()));
+        for doc in open {
+            if doc.path.starts_with(&source.path) {
+                continue;
+            }
+            if let Some(suffix) = doc.within(&source) {
+                let target = if suffix.as_os_str().is_empty() {
+                    destination.path.clone()
+                } else {
+                    destination.path.join(suffix)
+                };
+                renames.push((doc.path.clone(), target));
+            }
+        }
+    }
     Ok(FileOperationOutcome {
-        payload: json!({
-            "ok": true,
-            "error": null,
-            "source": display_relative(root, &source),
-            "destination": display_relative(root, &destination),
-        }),
-        renames: vec![(source, destination)],
+        payload: json!({"ok":true,"error":null,"source":from,"destination":to}),
+        renames,
         removals: Vec::new(),
     })
 }
 
-fn copy(root: &Path, operation: &Value) -> anyhow::Result<FileOperationOutcome> {
-    let source = resolve_workspace_path(root, required_string(operation, "source")?)?;
-    let destination = resolve_workspace_path(root, required_string(operation, "destination")?)?;
-    refuse_root(root, &destination)?;
-    require_existing(&source)?;
-    require_unused(&destination)?;
-    refuse_descendant_destination(&source, &destination)?;
-    if let Err(error) = copy_path(&source, &destination) {
-        if fs::symlink_metadata(&destination).is_ok() {
-            let _ = remove_path(&destination);
+fn remove(
+    root: &Path,
+    operation: &Value,
+    to_trash: bool,
+    open: &[Entry],
+) -> anyhow::Result<FileOperationOutcome> {
+    let mut outcome = remove_selection(root, operation, open, |paths| {
+        if to_trash {
+            trash::delete_all(paths).map_err(|e| anyhow!("could not move item to trash: {e}"))
+        } else {
+            paths.iter().try_for_each(|path| remove_path(path))
         }
-        return Err(error).with_context(|| {
-            format!(
-                "could not copy {} to {}",
-                display_relative(root, &source),
-                display_relative(root, &destination)
+    })?;
+    if to_trash && outcome.payload["ok"] == true {
+        outcome.payload["undo_supported"] = json!(cfg!(any(
+            windows,
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
             )
-        });
+        )));
     }
-
-    Ok(FileOperationOutcome {
-        payload: json!({
-            "ok": true,
-            "error": null,
-            "source": display_relative(root, &source),
-            "destination": display_relative(root, &destination),
-        }),
-        ..FileOperationOutcome::default()
-    })
+    Ok(outcome)
 }
 
-fn delete(root: &Path, operation: &Value) -> anyhow::Result<FileOperationOutcome> {
-    let paths = resolve_targets(root, operation)?;
-    for path in &paths {
-        refuse_root(root, path)?;
-        require_existing(path)?;
+fn remove_selection(
+    root: &Path,
+    operation: &Value,
+    open: &[Entry],
+    apply: impl FnOnce(&[PathBuf]) -> anyhow::Result<()>,
+) -> anyhow::Result<FileOperationOutcome> {
+    let targets = resolve_targets(root, operation)?;
+    let mut paths = Vec::with_capacity(targets.len());
+    for entry in &targets {
+        refuse_root(root, &entry.path)?;
+        require_existing(&entry.resolved)?;
+        paths.push(entry.resolved.clone());
     }
-    for path in &paths {
-        remove_path(path)?;
+    let affected = open
+        .iter()
+        .filter(|doc| targets.iter().any(|target| doc.within(target).is_some()))
+        .map(|doc| (doc, fs::symlink_metadata(&doc.path).is_ok()))
+        .collect::<Vec<_>>();
+    let result = apply(&paths);
+    let complete = result.is_ok();
+    let mut removals = targets
+        .into_iter()
+        .filter(|entry| complete || absent(&entry.resolved))
+        .map(|entry| entry.path)
+        .collect::<Vec<_>>();
+    let payload = match result {
+        Ok(()) => json!({"ok":true,"error":null,"removed":relative_paths(root,&removals)}),
+        Err(error) => failed(error).payload,
+    };
+    for (doc, existed) in affected {
+        if (complete || (existed && absent(&doc.path)))
+            && !removals.iter().any(|p| doc.path.starts_with(p))
+        {
+            removals.push(doc.path.clone());
+        }
     }
-
     Ok(FileOperationOutcome {
-        payload: json!({
-            "ok": true,
-            "error": null,
-            "removed": relative_paths(root, &paths),
-        }),
-        removals: paths,
-        renames: Vec::new(),
-    })
-}
-
-fn trash_paths(root: &Path, operation: &Value) -> anyhow::Result<FileOperationOutcome> {
-    let paths = resolve_targets(root, operation)?;
-    for path in &paths {
-        refuse_root(root, path)?;
-        require_existing(path)?;
-    }
-    trash::delete_all(&paths).map_err(|error| anyhow!("could not move item to trash: {error}"))?;
-
-    Ok(FileOperationOutcome {
-        payload: json!({
-            "ok": true,
-            "error": null,
-            "removed": relative_paths(root, &paths),
-            "undo_supported": cfg!(any(
-                windows,
-                all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
-            )),
-        }),
-        removals: paths,
+        payload,
+        removals,
         renames: Vec::new(),
     })
 }
@@ -232,28 +299,41 @@ fn trash_paths(root: &Path, operation: &Value) -> anyhow::Result<FileOperationOu
 ))]
 fn restore_paths(root: &Path, operation: &Value) -> anyhow::Result<FileOperationOutcome> {
     let wanted = resolve_targets(root, operation)?;
-    let wanted = wanted.into_iter().collect::<std::collections::HashSet<_>>();
-    let mut candidates = trash::os_limited::list()
-        .map_err(|error| anyhow!("could not inspect trash: {error}"))?
+    let wanted = wanted
         .into_iter()
-        .filter(|item| wanted.contains(&item.original_path()))
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|item| item.time_deleted);
-
+        .map(|e| (e.resolved, e.path))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let names = wanted
+        .keys()
+        .filter_map(|p| p.file_name())
+        .collect::<std::collections::HashSet<_>>();
+    let mut listed =
+        trash::os_limited::list().map_err(|e| anyhow!("could not inspect trash: {e}"))?;
+    listed.sort_by_key(|item| item.time_deleted);
+    let mut latest = std::collections::HashMap::new();
+    for item in listed {
+        let original = item.original_path();
+        if !original
+            .file_name()
+            .is_some_and(|name| names.contains(name))
+        {
+            continue;
+        }
+        let Ok(entry) = Entry::new(original) else {
+            continue;
+        };
+        if wanted.contains_key(&entry.resolved) {
+            latest.insert(entry.resolved, item);
+        }
+    }
     let mut selected = Vec::new();
-    for path in &wanted {
-        let item = candidates
-            .iter()
-            .rev()
-            .find(|item| item.original_path() == *path)
-            .cloned()
-            .ok_or_else(|| {
-                anyhow!(
-                    "no matching trash item for {}",
-                    display_relative(root, path)
-                )
-            })?;
-        selected.push(item);
+    for (key, path) in &wanted {
+        selected.push(latest.remove(key).ok_or_else(|| {
+            anyhow!(
+                "no matching trash item for {}",
+                display_relative(root, path)
+            )
+        })?);
     }
     trash::os_limited::restore_all(selected)
         .map_err(|error| anyhow!("could not restore trash item: {error}"))?;
@@ -262,7 +342,7 @@ fn restore_paths(root: &Path, operation: &Value) -> anyhow::Result<FileOperation
         payload: json!({
             "ok": true,
             "error": null,
-            "restored": relative_paths(root, &wanted.into_iter().collect::<Vec<_>>()),
+            "restored": relative_paths(root, &wanted.into_values().collect::<Vec<_>>()),
         }),
         ..FileOperationOutcome::default()
     })
@@ -326,7 +406,7 @@ fn required_string<'a>(value: &'a Value, key: &str) -> anyhow::Result<&'a str> {
         .ok_or_else(|| anyhow!("file operation requires `{key}`"))
 }
 
-fn resolve_targets(root: &Path, operation: &Value) -> anyhow::Result<Vec<PathBuf>> {
+fn resolve_targets(root: &Path, operation: &Value) -> anyhow::Result<Vec<Entry>> {
     let raw = operation
         .get("paths")
         .and_then(Value::as_array)
@@ -340,21 +420,24 @@ fn resolve_targets(root: &Path, operation: &Value) -> anyhow::Result<Vec<PathBuf
             value
                 .as_str()
                 .ok_or_else(|| anyhow!("file operation paths must be strings"))
-                .and_then(|path| resolve_workspace_path(root, path))
+                .and_then(|path| workspace_entry(root, path))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    paths.sort();
-    paths.dedup();
-    let selected = paths.clone();
-    paths.retain(|path| {
-        !selected
-            .iter()
-            .any(|other| other != path && path.starts_with(other))
-    });
+    // Collapse requested descendants before resolving aliases. Selecting a
+    // symlink and its child acts on the link alone.
+    paths.sort_by(|a, b| a.path.cmp(&b.path));
+    paths.dedup_by(|later, earlier| later.path.starts_with(&earlier.path));
+    paths.sort_by(|a, b| a.resolved.cmp(&b.resolved));
+    paths.dedup_by(|later, earlier| later.resolved.starts_with(&earlier.resolved));
+    paths.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(paths)
 }
 
 fn resolve_workspace_path(root: &Path, raw: &str) -> anyhow::Result<PathBuf> {
+    Ok(workspace_entry(root, raw)?.path)
+}
+
+fn workspace_entry(root: &Path, raw: &str) -> anyhow::Result<Entry> {
     let raw_path = Path::new(raw);
     if raw_path.is_absolute() {
         bail!("absolute paths are not allowed");
@@ -370,24 +453,25 @@ fn resolve_workspace_path(root: &Path, raw: &str) -> anyhow::Result<PathBuf> {
         }
     }
     if relative.as_os_str().is_empty() {
-        return Ok(root.to_path_buf());
+        return Ok(Entry {
+            path: root.into(),
+            resolved: root.into(),
+        });
     }
-
-    let candidate = root.join(&relative);
-    let parent = candidate.parent().unwrap_or(root);
-    let mut existing = parent;
-    while !existing.exists() {
-        existing = existing
-            .parent()
-            .ok_or_else(|| anyhow!("path has no existing workspace ancestor"))?;
+    let entry = Entry::new(root.join(relative))?;
+    anyhow::ensure!(
+        entry.resolved.starts_with(root),
+        "path resolves outside the workspace"
+    );
+    // A nonempty spelling may resolve back to the root through an alias.
+    // A final symlink is a separate entry even when it points to the root.
+    if fs::symlink_metadata(&entry.resolved).is_ok_and(|m| m.is_dir())
+        && crate::utils::same_file_path(root, &entry.resolved)
+    {
+        bail!("the workspace root cannot be modified");
     }
-    let canonical_parent = existing
-        .canonicalize()
-        .with_context(|| format!("could not resolve {}", existing.display()))?;
-    if !canonical_parent.starts_with(root) {
-        bail!("path resolves outside the workspace");
-    }
-    Ok(candidate)
+    refuse_root(root, &entry.resolved)?;
+    Ok(entry)
 }
 
 fn refuse_root(root: &Path, path: &Path) -> anyhow::Result<()> {
@@ -404,21 +488,20 @@ fn require_existing(path: &Path) -> anyhow::Result<()> {
 }
 
 fn require_unused(path: &Path) -> anyhow::Result<()> {
-    if fs::symlink_metadata(path).is_ok() {
-        bail!("{} already exists", path.display());
+    match fs::symlink_metadata(path) {
+        Ok(_) => bail!("{} already exists", path.display()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    Ok(())
-}
-
-fn refuse_descendant_destination(source: &Path, destination: &Path) -> anyhow::Result<()> {
-    if destination == source || destination.starts_with(source) {
-        bail!("cannot copy or move an item into itself");
-    }
-    Ok(())
 }
 
 fn remove_path(path: &Path) -> anyhow::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&metadata.file_type()) {
+        fs::remove_dir(path)?;
+        return Ok(());
+    }
     if metadata.is_dir() && !metadata.file_type().is_symlink() {
         fs::remove_dir_all(path)?;
     } else {
@@ -431,7 +514,11 @@ fn copy_path(source: &Path, destination: &Path) -> anyhow::Result<()> {
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() {
         let target = fs::read_link(source)?;
-        create_symlink(&target, destination, source.is_dir())?;
+        #[cfg(windows)]
+        let directory = std::os::windows::fs::FileTypeExt::is_symlink_dir(&metadata.file_type());
+        #[cfg(unix)]
+        let directory = false;
+        create_symlink(&target, destination, directory)?;
         return Ok(());
     }
     if metadata.is_file() {
@@ -550,51 +637,50 @@ fn brace_choices(contents: &str) -> anyhow::Result<Vec<String>> {
         .collect::<Vec<_>>();
     if range.len() == 2 || range.len() == 3 {
         if let (Ok(start), Ok(end)) = (range[0].parse::<i64>(), range[1].parse::<i64>()) {
-            let step = range
-                .get(2)
-                .map(|value| value.parse::<i64>())
-                .transpose()?
-                .unwrap_or(if start <= end { 1 } else { -1 });
-            if step == 0 {
-                bail!("brace expansion step cannot be zero");
-            }
             let width = range[0].len().max(range[1].len());
-            let mut values = Vec::new();
-            let mut current = start;
-            while (step > 0 && current <= end) || (step < 0 && current >= end) {
-                values.push(format!("{current:0width$}"));
-                current += step;
-                if values.len() > MAX_BRACE_EXPANSIONS {
-                    bail!("brace expansion exceeds {MAX_BRACE_EXPANSIONS} paths");
-                }
-            }
-            return Ok(values);
+            return expand_range(start, end, range.get(2), |v| Ok(format!("{v:0width$}")));
         }
-        let start = range[0].chars().collect::<Vec<_>>();
-        let end = range[1].chars().collect::<Vec<_>>();
-        if start.len() == 1 && end.len() == 1 {
-            let start = start[0] as i64;
-            let end = end[0] as i64;
-            let step = range
-                .get(2)
-                .map(|value| value.parse::<i64>())
-                .transpose()?
-                .unwrap_or(if start <= end { 1 } else { -1 });
-            if step == 0 {
-                bail!("brace expansion step cannot be zero");
-            }
-            let mut values = Vec::new();
-            let mut current = start;
-            while (step > 0 && current <= end) || (step < 0 && current >= end) {
-                let character = char::from_u32(current as u32)
-                    .ok_or_else(|| anyhow!("invalid character range"))?;
-                values.push(character.to_string());
-                current += step;
-            }
-            return Ok(values);
+        let single = |s: &str| {
+            let mut chars = s.chars();
+            let c = chars.next()?;
+            chars.next().is_none().then_some(i64::from(u32::from(c)))
+        };
+        if let (Some(a), Some(b)) = (single(&range[0]), single(&range[1])) {
+            return expand_range(a, b, range.get(2), |v| {
+                char::from_u32(v as u32)
+                    .map(|c| c.to_string())
+                    .context("invalid character range")
+            });
         }
     }
     Ok(vec![contents.to_string()])
+}
+
+fn expand_range(
+    start: i64,
+    end: i64,
+    step: Option<&String>,
+    format: impl Fn(i64) -> anyhow::Result<String>,
+) -> anyhow::Result<Vec<String>> {
+    let step = step
+        .map(|step| step.parse::<i64>())
+        .transpose()?
+        .unwrap_or(if start <= end { 1 } else { -1 });
+    anyhow::ensure!(step != 0, "brace expansion step cannot be zero");
+    let mut values = Vec::new();
+    let mut current = start;
+    while (step > 0 && current <= end) || (step < 0 && current >= end) {
+        anyhow::ensure!(
+            values.len() < MAX_BRACE_EXPANSIONS,
+            "brace expansion exceeds {MAX_BRACE_EXPANSIONS} paths"
+        );
+        values.push(format(current)?);
+        let Some(next) = current.checked_add(step) else {
+            break;
+        };
+        current = next;
+    }
+    Ok(values)
 }
 
 fn split_top_level(value: &str, separator: char) -> Vec<String> {
@@ -628,6 +714,82 @@ mod tests {
             ["a/00.rs", "a/01.rs", "a/02.rs", "b/00.rs", "b/01.rs", "b/02.rs"]
         );
         assert_eq!(expand_braces("x{a..e..2}").unwrap(), ["xa", "xc", "xe"]);
+    }
+
+    #[test]
+    fn removal_reports_only_completed_paths_after_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let a = root.join("a");
+        let folder = root.join("folder");
+        fs::create_dir(&folder).unwrap();
+        let deleted = folder.join("deleted");
+        let kept = folder.join("kept");
+        for path in [&a, &deleted, &kept] {
+            fs::write(path, "content").unwrap()
+        }
+        let unsaved = folder.join("unsaved");
+        let docs = [&deleted, &kept, &unsaved].map(|p| Entry::new(p.clone()).unwrap());
+        let result = remove_selection(&root, &json!({"paths":["a","folder"]}), &docs, |_| {
+            fs::remove_file(&a)?;
+            fs::remove_file(&deleted)?;
+            bail!("stop")
+        })
+        .unwrap();
+        assert_eq!(result.payload, json!({"ok":false,"error":"stop"}));
+        assert_eq!(result.removals, vec![a, deleted]);
+        assert!(kept.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transfers_track_parent_aliases_but_preserve_leaf_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let folder = root.join("folder");
+        fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(root.parent().unwrap(), root.join("parent")).unwrap();
+        let alias = Path::new("parent").join(root.file_name().unwrap());
+        assert!(workspace_entry(&root, alias.to_str().unwrap()).is_err());
+        let old = folder.join("a");
+        fs::write(&old, "original").unwrap();
+        std::os::unix::fs::symlink("folder", root.join("shortcut")).unwrap();
+        assert!(transfer(
+            &root,
+            &json!({"source":"folder","destination":"shortcut/nested"}),
+            true,
+            &[]
+        )
+        .is_err());
+        let docs = [Entry::new(old.clone()).unwrap()];
+        let result = transfer(
+            &root,
+            &json!({"source":"shortcut/a","destination":"folder/b"}),
+            false,
+            &docs,
+        )
+        .unwrap();
+        assert!(result.renames.contains(&(old, folder.join("b"))));
+        remove(
+            &root,
+            &json!({"paths":["shortcut","shortcut/b"]}),
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(folder.join("b").exists());
+    }
+
+    #[test]
+    fn range_expansion_stops_at_integer_boundaries() {
+        for n in [i64::MAX, i64::MIN] {
+            let step = if n > 0 { 1 } else { -1 };
+            assert_eq!(
+                brace_choices(&format!("{n}..{n}..{step}")).unwrap(),
+                [n.to_string()]
+            );
+        }
+        assert!(brace_choices("a..界").is_err());
     }
 
     #[test]
@@ -675,12 +837,14 @@ mod tests {
         .unwrap();
         fs::write(root.join("src/one.rs"), "fn one() {}").unwrap();
 
-        copy(
+        transfer(
             &root,
             &json!({
                 "source": "src",
                 "destination": "src-copy",
             }),
+            true,
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -688,12 +852,14 @@ mod tests {
             "fn one() {}"
         );
 
-        let moved = rename_or_move(
+        let moved = transfer(
             &root,
             &json!({
                 "source": "src/two.rs",
                 "destination": "src/renamed.rs",
             }),
+            false,
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -706,11 +872,13 @@ mod tests {
         assert_eq!(stat.payload["kind"], "file");
         assert_eq!(stat.payload["size"], 11);
 
-        let removed = delete(
+        let removed = remove(
             &root,
             &json!({
                 "paths": ["src-copy/one.rs", "src-copy"],
             }),
+            false,
+            &[],
         )
         .unwrap();
         assert_eq!(removed.payload["removed"], json!(["src-copy"]));

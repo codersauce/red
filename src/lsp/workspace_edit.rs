@@ -881,33 +881,14 @@ fn secure_rename_no_replace(
         .map_err(|_| protocol_error("LSP rename source contains a NUL byte".to_string()))?;
     let new_leaf = CString::new(new_leaf.as_bytes())
         .map_err(|_| protocol_error("LSP rename target contains a NUL byte".to_string()))?;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    // SAFETY: both directory descriptors are open and both paths are valid, NUL-terminated strings.
-    let result = unsafe {
-        nix::libc::syscall(
-            nix::libc::SYS_renameat2,
-            old_parent.as_raw_fd(),
-            old_leaf.as_ptr(),
-            new_parent.as_raw_fd(),
-            new_leaf.as_ptr(),
-            nix::libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_vendor = "apple")]
-    // SAFETY: both directory descriptors are open and both paths are valid, NUL-terminated strings.
-    let result = unsafe {
-        nix::libc::renameatx_np(
-            old_parent.as_raw_fd(),
-            old_leaf.as_ptr(),
-            new_parent.as_raw_fd(),
-            new_leaf.as_ptr(),
-            nix::libc::RENAME_EXCL,
-        )
-    };
-    if result == 0 {
+    let Err(error) = crate::file_io::unix::rename_exclusive(
+        old_parent.as_raw_fd(),
+        &old_leaf,
+        new_parent.as_raw_fd(),
+        &new_leaf,
+    ) else {
         return Ok(());
-    }
-    let error = Errno::last();
+    };
     if error == Errno::EEXIST {
         return Err(protocol_error(format!(
             "LSP rename target already exists: {}",

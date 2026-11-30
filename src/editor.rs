@@ -9226,11 +9226,7 @@ impl Editor {
                     replacement,
                 } in edits.into_iter().rev()
                 {
-                    let range = TextRange::new(
-                        self.current_buffer().char_idx_to_position(start_char),
-                        self.current_buffer().char_idx_to_position(end_char),
-                    );
-                    self.replace_range(range, &replacement);
+                    self.replace_scalars(start_char, end_char, &replacement);
                 }
                 self.commit_transaction(self.cursor_snapshot());
                 self.notify_change(runtime).await?;
@@ -12392,7 +12388,10 @@ impl Editor {
                     operation,
                     request_id,
                 } => {
-                    let outcome = plugin::filesystem::apply_file_operation(&operation);
+                    let outcome = plugin::filesystem::apply_file_operation(
+                        &operation,
+                        self.buffer_manager.iter().filter_map(|b| b.file.as_deref()),
+                    );
                     // A compound operation may change paths before returning an error.
                     if operation.get("kind").and_then(Value::as_str) != Some("stat") {
                         self.invalidate_workspace_paths(Path::new("."));
@@ -26748,6 +26747,11 @@ impl Editor {
         }
     }
 
+    fn replace_scalars(&mut self, start: usize, end: usize, text: &str) {
+        let (range, text) = self.current_buffer().scalar_replacement(start, end, text);
+        self.replace_range(range, &text);
+    }
+
     fn replace_range(&mut self, range: TextRange, new_text: &str) {
         if self.current_buffer().directory.is_some() {
             self.set_legacy_message(Some("Directory buffers are read-only".to_string()));
@@ -29796,10 +29800,7 @@ impl Editor {
         for batch in &document.edit_batches {
             // Ranges in a protocol batch refer to the same pre-edit snapshot.
             for edit in batch.iter().rev() {
-                let (range, text) =
-                    self.current_buffer()
-                        .scalar_replacement(edit.start, edit.end, &edit.new_text);
-                self.replace_range(range, &text);
+                self.replace_scalars(edit.start, edit.end, &edit.new_text);
             }
         }
         debug_assert_eq!(self.current_buffer().contents(), document.contents);
@@ -33408,6 +33409,7 @@ mod test {
     }
 
     /// Sends an `apply_edits` replacing `line` of document.rs through the tool channel.
+    #[cfg(unix)]
     async fn send_agent_line_edit(
         editor: &Editor,
         sender: &tokio::sync::mpsc::Sender<crate::agent_tools::PendingEditorTool>,
@@ -33438,6 +33440,7 @@ mod test {
         result
     }
 
+    #[cfg(unix)]
     async fn unsaved_document_editor(
         root: &Path,
     ) -> (

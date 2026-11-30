@@ -39,6 +39,60 @@ pub(crate) fn read_bounded_text(
         .transpose()
 }
 
+/// Publish a workspace entry without replacing a concurrently created destination.
+pub(crate) fn rename_new(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use nix::libc::AT_FDCWD;
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let from = CString::new(source.as_os_str().as_bytes())?;
+        let to = CString::new(destination.as_os_str().as_bytes())?;
+        unix::rename_exclusive(AT_FDCWD, &from, AT_FDCWD, &to).map_err(Into::into)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let wide = |path: &std::path::Path| -> io::Result<Vec<u16>> {
+            let mut s = path.as_os_str().encode_wide().collect::<Vec<_>>();
+            if s.contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "NUL in file name",
+                ));
+            }
+            s.push(0);
+            Ok(s)
+        };
+        let from = wide(source)?;
+        let to = wide(destination)?;
+        // SAFETY: both buffers are NUL-terminated and outlive the call.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple"
+    )))]
+    {
+        // Other targets retain the best-effort preflight.
+        match std::fs::symlink_metadata(destination) {
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        std::fs::rename(source, destination)
+    }
+}
+
 #[cfg(unix)]
 pub(crate) mod unix {
     use nix::{
@@ -51,6 +105,42 @@ pub(crate) mod unix {
         fs::{File, Metadata},
         os::fd::{AsRawFd, FromRawFd},
     };
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    pub(crate) fn rename_exclusive(
+        old_parent: std::os::fd::RawFd,
+        old_leaf: &std::ffi::CStr,
+        new_parent: std::os::fd::RawFd,
+        new_leaf: &std::ffi::CStr,
+    ) -> Result<(), Errno> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        // SAFETY: parents are valid descriptors or AT_FDCWD and both paths are valid, NUL-terminated strings.
+        let result = unsafe {
+            nix::libc::syscall(
+                nix::libc::SYS_renameat2,
+                old_parent,
+                old_leaf.as_ptr(),
+                new_parent,
+                new_leaf.as_ptr(),
+                nix::libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_vendor = "apple")]
+        // SAFETY: parents are valid descriptors or AT_FDCWD and both paths are valid, NUL-terminated strings.
+        let result = unsafe {
+            nix::libc::renameatx_np(
+                old_parent,
+                old_leaf.as_ptr(),
+                new_parent,
+                new_leaf.as_ptr(),
+                nix::libc::RENAME_EXCL,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        Err(Errno::last())
+    }
 
     pub(crate) enum Open {
         Read,
