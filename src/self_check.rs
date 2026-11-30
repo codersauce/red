@@ -97,17 +97,28 @@ pub async fn run() -> anyhow::Result<SelfCheckReport> {
 
     let mut runtime = Runtime::try_new_with_permissions(permissions)?;
     editor.refresh_plugin_snapshots(&mut runtime, true, true, true)?;
-    registry.initialize(&mut runtime).await?;
+    registry.initialize_all(&mut runtime).await?;
     let plugins = registry
         .statuses()
         .iter()
         .map(|(name, status)| (name.clone(), status.clone()))
         .collect::<BTreeMap<_, _>>();
+    let inactive = plugins
+        .iter()
+        .filter(|(_, status)| !matches!(status, PluginStatus::Active))
+        .map(|(name, status)| match status {
+            PluginStatus::Quarantined { diagnostic, .. }
+            | PluginStatus::ActiveWithReloadError { diagnostic, .. } => {
+                format!("{name} ({}: {diagnostic})", status_label(status))
+            }
+            _ => format!("{name} ({})", status_label(status)),
+        })
+        .collect::<Vec<_>>();
+    anyhow::ensure!(!plugins.is_empty(), "no bundled plugins were found");
     anyhow::ensure!(
-        !plugins
-            .values()
-            .any(|status| matches!(status, PluginStatus::Quarantined { .. })),
-        "one or more bundled plugins were quarantined"
+        inactive.is_empty(),
+        "bundled plugins failed activation: {}",
+        inactive.join(", ")
     );
     Ok(SelfCheckReport { plugins })
 }

@@ -749,6 +749,18 @@ impl PluginRegistry {
 
     /// Activates plugins in dependency order and quarantines independent failures.
     pub async fn initialize(&mut self, runtime: &mut Runtime) -> anyhow::Result<()> {
+        self.initialize_pending(runtime, false).await
+    }
+
+    pub(crate) async fn initialize_all(&mut self, runtime: &mut Runtime) -> anyhow::Result<()> {
+        self.initialize_pending(runtime, true).await
+    }
+
+    async fn initialize_pending(
+        &mut self,
+        runtime: &mut Runtime,
+        eager: bool,
+    ) -> anyhow::Result<()> {
         if !self.initialized {
             self.report_metadata_quarantines(runtime);
         }
@@ -767,7 +779,7 @@ impl PluginRegistry {
                         && self
                             .metadata
                             .get(name)
-                            .is_none_or(|metadata| !is_lazy(metadata))
+                            .is_none_or(|metadata| eager || !is_lazy(metadata))
                 })
                 .map(|(name, path)| {
                     let source = plugin_source(path).and_then(|source| {
@@ -811,7 +823,7 @@ impl PluginRegistry {
                     progressed = true;
                     continue;
                 }
-                if is_lazy(&metadata) {
+                if !eager && is_lazy(&metadata) {
                     progressed = true;
                     continue;
                 }
@@ -3095,6 +3107,25 @@ mod tests {
             registry.pending_command_plugin("RpcHello"),
             Some(("z-lazy-husk".to_string(), husk.display().to_string()))
         );
+    }
+
+    #[tokio::test]
+    async fn release_validation_activates_lazy_plugins_without_a_trigger_event() {
+        let mut registry = PluginRegistry::new();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/example-plugin/index.lua");
+        registry.add("example-plugin", fixture.to_str().unwrap());
+        let mut runtime = Runtime::new();
+        registry.initialize(&mut runtime).await.unwrap();
+        assert!(matches!(
+            registry.statuses()["example-plugin"],
+            PluginStatus::Pending
+        ));
+        registry.initialize_all(&mut runtime).await.unwrap();
+        assert!(matches!(
+            registry.statuses()["example-plugin"],
+            PluginStatus::Active
+        ));
     }
 
     #[tokio::test]
