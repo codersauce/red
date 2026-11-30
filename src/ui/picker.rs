@@ -9,6 +9,7 @@
 //! owner and never applied directly by this module.
 
 use super::picker_items::PickerItems;
+use crate::ui::PickerSource;
 
 pub use crate::plugin_contract::dialogs::{
     LegacyPickerOptions, PickerIcon, PickerItem, PickerItemLayout, PickerKeyAction, PickerOptions,
@@ -37,7 +38,6 @@ use crate::{
     action::{Action, KeyAction},
     color::Color,
     config::{PickerIconStyle, PickerIconsConfig, PickerInputPosition},
-    editor::Editor,
     highlighter::{style_info_to_highlight_spans, HighlightSpan, Highlighter, LanguageRegistry},
     keyboard::is_word_backspace,
     plugin_contract::dialogs::{PickerCallback, PickerHandle},
@@ -421,19 +421,27 @@ impl Picker {
         }
     }
 
-    pub fn new(title: Option<String>, editor: &Editor, items: &[String], id: Option<i32>) -> Self {
-        let presentation = PickerPresentation::Default;
-        let geometry = Self::geometry_for_viewport(editor.vwidth(), editor.vheight(), presentation);
+    pub fn new(
+        title: Option<String>,
+        host: &(impl PickerSource + ?Sized),
+        items: &[String],
+        id: Option<i32>,
+    ) -> Self {
+        let view = host.picker_view();
 
-        let style = editor.theme.ui_style.popup.clone();
-        let item_style = editor.theme.ui_style.picker_item.clone();
-        let selected_style = editor.theme.selected_style(
+        let presentation = PickerPresentation::Default;
+        let geometry =
+            Self::geometry_for_viewport(view.surface.width, view.surface.height, presentation);
+
+        let style = view.surface.theme.ui_style.popup.clone();
+        let item_style = view.surface.theme.ui_style.picker_item.clone();
+        let selected_style = view.surface.theme.selected_style(
             &item_style,
-            &editor.theme.ui_style.picker_selected_item,
+            &view.surface.theme.ui_style.picker_selected_item,
             SelectionForegroundPriority::Selection,
         );
-        let border_style = editor.theme.ui_style.popup_border.clone();
-        let title_style = editor.theme.ui_style.popup_title.clone();
+        let border_style = view.surface.theme.ui_style.popup_border.clone();
+        let title_style = view.surface.theme.ui_style.popup_title.clone();
 
         let dialog = Dialog::new(
             title,
@@ -443,7 +451,7 @@ impl Picker {
             geometry.height.saturating_sub(1),
             &style,
             BorderStyle::Single,
-            &editor.theme,
+            view.surface.theme,
         )
         .with_border_draw_style(&border_style)
         .with_title_style(&title_style);
@@ -479,7 +487,7 @@ impl Picker {
             filter_highlight_action: None,
             search: String::new(),
             empty_message: None,
-            theme: editor.theme.clone(),
+            theme: view.surface.theme.clone(),
             live: false,
             dynamic_items: None,
             background_filter: false,
@@ -501,20 +509,20 @@ impl Picker {
             item_preview_root: None,
             placeholder: None,
             preview_scroll: 0,
-            preview_highlighter: PreviewHighlighter::new(&editor.theme, editor.language_registry()),
+            preview_highlighter: PreviewHighlighter::new(view.surface.theme, view.registry.clone()),
             preview_highlight_cache: RefCell::new(None),
             preview_text_cache: RefCell::new(VecDeque::new()),
             location_preview_overrides: HashMap::new(),
             history_key: None,
             history: Vec::new(),
             history_navigation: None,
-            input_position: editor.picker_input_position(),
-            icons: editor.picker_icons(),
-            tree_guides: editor.picker_tree_guides(),
+            input_position: view.config.input_position,
+            icons: view.config.icons,
+            tree_guides: view.config.tree_guides,
             item_layout: PickerItemLayout::Default,
             presentation,
-            viewport_width: editor.vwidth(),
-            viewport_height: editor.vheight(),
+            viewport_width: view.surface.width,
+            viewport_height: view.surface.height,
             content_sizing: None,
             status_on_query_line: false,
         }
@@ -646,12 +654,14 @@ impl Picker {
 
     pub fn new_dynamic(
         title: Option<String>,
-        editor: &Editor,
+        host: &(impl PickerSource + ?Sized),
         items: Vec<PickerItem>,
         id: i32,
         options: PickerOptions,
     ) -> Self {
-        let mut picker = Self::new(title, editor, &[], Some(id));
+        let view = host.picker_view();
+
+        let mut picker = Self::new(title, &view, &[], Some(id));
         picker.live = true;
         picker.visible_dynamic_items = (0..items.len()).collect();
         picker.list.set_item_count(items.len());
@@ -668,8 +678,8 @@ impl Picker {
         picker.search = options.initial_query;
         picker.set_presentation_for_viewport(
             options.presentation,
-            editor.vwidth(),
-            editor.vheight(),
+            view.surface.width,
+            view.surface.height,
         );
         if !picker.external_filter {
             let query = picker.search.clone();
@@ -683,12 +693,12 @@ impl Picker {
 
     pub fn new_callback(
         title: Option<String>,
-        editor: &Editor,
+        host: &(impl PickerSource + ?Sized),
         items: Vec<PickerItem>,
         handle: PickerHandle,
         options: PickerOptions,
     ) -> Self {
-        let mut picker = Self::new_dynamic(title, editor, items, handle.get(), options);
+        let mut picker = Self::new_dynamic(title, host, items, handle.get(), options);
         picker.callback_handle = Some(handle);
         picker
     }
@@ -701,12 +711,12 @@ impl Picker {
 
     pub fn new_live(
         title: Option<String>,
-        editor: &Editor,
+        host: &(impl PickerSource + ?Sized),
         items: &[String],
         id: Option<i32>,
         initial_selection: Option<&str>,
     ) -> Self {
-        let mut picker = Self::new(title, editor, items, id);
+        let mut picker = Self::new(title, host, items, id);
         picker.live = true;
         if let Some(initial_selection) = initial_selection {
             picker.list.set_selected_item(initial_selection);
@@ -716,22 +726,24 @@ impl Picker {
 
     pub fn new_live_with_options(
         title: Option<String>,
-        editor: &Editor,
+        host: &(impl PickerSource + ?Sized),
         items: &[String],
         id: Option<i32>,
         options: LegacyPickerOptions,
     ) -> Self {
+        let view = host.picker_view();
+
         let mut picker = Self::new_live(
             title,
-            editor,
+            &view,
             items,
             id,
             options.initial_selection.as_deref(),
         );
         picker.set_presentation_for_viewport(
             options.presentation,
-            editor.vwidth(),
-            editor.vheight(),
+            view.surface.width,
+            view.surface.height,
         );
         picker
     }
@@ -4286,7 +4298,9 @@ impl PickerBuilder {
         self
     }
 
-    pub fn build(self, editor: &Editor) -> Picker {
+    pub fn build(self, host: &(impl PickerSource + ?Sized)) -> Picker {
+        let view = host.picker_view();
+
         let title = self.title;
         let structured_items = self.structured_items;
         let items = if structured_items.is_some() {
@@ -4309,7 +4323,7 @@ impl PickerBuilder {
         let status_on_query_line = self.status_on_query_line;
         let item_layout = self.item_layout;
 
-        let mut picker = Picker::new(title, editor, &items, id);
+        let mut picker = Picker::new(title, &view, &items, id);
         if let Some(structured_items) = structured_items {
             picker.visible_dynamic_items = (0..structured_items.len()).collect();
             picker.list.set_item_count(structured_items.len());
@@ -4327,14 +4341,14 @@ impl PickerBuilder {
         picker.status = status;
         picker.set_busy(busy);
         if let Some(history_key) = history_key {
-            let history = editor.picker_history(&history_key).to_vec();
+            let history = view.preferences.picker_history(&history_key).to_vec();
             picker.set_history(history_key, history);
         }
         picker.location_preview_overrides = location_preview_contents;
         picker.content_sizing = content_sizing;
         picker.status_on_query_line = status_on_query_line;
         picker.item_layout = item_layout;
-        picker.resize_to_viewport(editor.vwidth(), editor.vheight());
+        picker.resize_to_viewport(view.surface.width, view.surface.height);
 
         picker
     }

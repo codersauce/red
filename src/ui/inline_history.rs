@@ -1,5 +1,8 @@
 //! Bottom-docked, read-only browser for retained inline conversations.
 
+#[cfg(test)]
+use crate::editor::Editor;
+use crate::ui::SurfaceView;
 use std::{sync::Arc, time::Instant};
 
 mod detail;
@@ -13,7 +16,6 @@ use super::{
 };
 use crate::{
     action::{Action, KeyAction},
-    editor::Editor,
     highlighter::LanguageRegistry,
     inline_history::HistoryAction,
     keyboard::is_word_backspace,
@@ -50,8 +52,9 @@ pub(crate) struct InlineHistoryPanel {
 
 impl InlineHistoryPanel {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        editor: &Editor,
+    pub(crate) fn for_view(
+        view: SurfaceView<'_>,
+        registry: Arc<LanguageRegistry>,
         rows: Vec<InlineHistoryRow>,
         selected: usize,
         detail: HistoryDetail,
@@ -70,7 +73,7 @@ impl InlineHistoryPanel {
             detail,
             rendered: Arc::from([]),
             render_cache,
-            registry: editor.language_registry(),
+            registry,
             scroll,
             searching,
             query,
@@ -80,9 +83,9 @@ impl InlineHistoryPanel {
             animation_frame: animation_started.elapsed().as_millis() as u64
                 / SPINNER_FRAME_INTERVAL_MS,
             title,
-            width: editor.vwidth(),
-            height: editor.inline_history_viewport_height(),
-            theme: editor.theme.clone(),
+            width: view.width,
+            height: view.height,
+            theme: view.theme.clone(),
         };
         panel.reflow();
         panel
@@ -483,8 +486,9 @@ mod tests {
             vec![Buffer::new(None, String::new())],
         )
         .unwrap();
-        InlineHistoryPanel::new(
-            &editor,
+        InlineHistoryPanel::for_view(
+            editor.full_view(),
+            editor.language_registry(),
             vec![InlineHistoryRow {
                 text: "Explain this\nmetadata".into(),
                 running: false,
@@ -878,8 +882,9 @@ mod tests {
             vec![Buffer::new(None, "alpha\n".into())],
         )
         .unwrap();
-        let mut panel = InlineHistoryPanel::new(
-            &editor,
+        let mut panel = InlineHistoryPanel::for_view(
+            editor.full_view(),
+            editor.language_registry(),
             vec![
                 InlineHistoryRow {
                     text: "First\nfile.c:1 · running".into(),

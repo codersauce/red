@@ -1,12 +1,14 @@
 //! Three-bucket terminal panel for arranging status-line sections with live preview.
 
+#[cfg(test)]
+use crate::editor::Editor;
+use crate::ui::SurfaceView;
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 
 use crate::color::{blend_color, ensure_minimum_contrast, Color};
 use crate::{
     action::{Action, KeyAction},
     config::{PickerIconStyle, StatuslineConfig, StatuslineSection},
-    editor::Editor,
     theme::{SelectionForegroundPriority, Style, Theme},
     ui::RenderBuffer,
     unicode_utils::truncate_display_width,
@@ -73,11 +75,11 @@ pub struct StatuslineLayoutPanel {
 }
 
 impl StatuslineLayoutPanel {
-    pub fn new(editor: &Editor) -> Self {
-        let (width, height) = panel_size(editor.vwidth(), editor.vheight());
-        let x = editor.vwidth().saturating_sub(width + 2) / 2;
-        let y = editor.vheight().saturating_sub(height + 2) / 2;
-        let style = editor.theme.ui_style.dialog.clone();
+    pub(crate) fn for_view(view: SurfaceView<'_>, config: &StatuslineConfig) -> Self {
+        let (width, height) = panel_size(view.width, view.height);
+        let x = view.width.saturating_sub(width + 2) / 2;
+        let y = view.height.saturating_sub(height + 2) / 2;
+        let style = view.theme.ui_style.dialog.clone();
         let mut dialog = Dialog::new(
             Some("Statusline Layout · live preview below".to_string()),
             x,
@@ -86,12 +88,12 @@ impl StatuslineLayoutPanel {
             height,
             &style,
             BorderStyle::Rounded,
-            &editor.theme,
+            view.theme,
         )
-        .with_surface_theme(&editor.theme, SurfaceRole::Dialog);
+        .with_surface_theme(view.theme, SurfaceRole::Dialog);
         dialog.set_actions(statusline_actions());
 
-        let original = editor.statusline_config().clone();
+        let original = config.clone();
         let has_available = StatuslineSection::ALL
             .into_iter()
             .any(|section| !original.left.contains(&section) && !original.right.contains(&section));
@@ -106,7 +108,7 @@ impl StatuslineLayoutPanel {
             },
             selected: [0; 3],
             scroll: [0; 3],
-            theme: editor.theme.clone(),
+            theme: view.theme.clone(),
         }
     }
 

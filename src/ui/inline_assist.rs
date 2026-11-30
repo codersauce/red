@@ -1,5 +1,7 @@
 //! Cursor-anchored prompt and result controls for bounded inline code edits.
 
+#[cfg(test)]
+use crate::editor::Editor;
 use std::time::Instant;
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
@@ -7,7 +9,6 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, 
 use crate::{
     action::{Action, KeyAction},
     editing::Mode,
-    editor::Editor,
     keyboard::is_word_backspace,
     text_layout::{LayoutOptions, TextLayout},
     theme::{Style, Theme},
@@ -18,7 +19,7 @@ use crate::{
 use super::{
     dialog::{BorderStyle, Dialog, SurfaceRole},
     first_prompt_line, spinner_frame, wrap_text, ActionBar, ActionPriority, Component,
-    OverlayLayout, PromptBuffer, ScreenRect, UiAction, SPINNER_FRAME_INTERVAL_MS,
+    OverlayLayout, PromptBuffer, UiAction, SPINNER_FRAME_INTERVAL_MS,
 };
 
 const MAX_WIDTH: usize = 72;
@@ -65,58 +66,12 @@ impl InlineAssistPopup {
             &self.style,
         );
     }
-    pub fn new(editor: &Editor, scope: impl Into<String>, state: InlineAssistPopupState) -> Self {
-        let local_anchor = editor.cursor_position();
-        let anchor = editor.render_cursor_position().unwrap_or(local_anchor);
-        let viewport_y_offset = anchor.1.saturating_sub(local_anchor.1);
-        Self::new_in_layout(
-            editor,
-            scope,
-            state,
-            OverlayLayout {
-                viewport: ScreenRect {
-                    x: 0,
-                    y: 0,
-                    width: editor.vwidth(),
-                    height: editor.vheight().saturating_add(viewport_y_offset),
-                },
-                anchor,
-                avoid_rows: None,
-                protected_rows: None,
-            },
-        )
-    }
 
-    #[cfg(test)]
-    pub(crate) fn new_avoiding_rows(
-        editor: &Editor,
-        scope: impl Into<String>,
-        state: InlineAssistPopupState,
-        avoid_rows: Option<(usize, usize)>,
-    ) -> Self {
-        let local_anchor = editor.cursor_position();
-        let anchor = editor.render_cursor_position().unwrap_or(local_anchor);
-        let viewport_y_offset = anchor.1.saturating_sub(local_anchor.1);
-        Self::new_in_layout(
-            editor,
-            scope,
-            state,
-            OverlayLayout {
-                viewport: ScreenRect {
-                    x: 0,
-                    y: 0,
-                    width: editor.vwidth(),
-                    height: editor.vheight().saturating_add(viewport_y_offset),
-                },
-                anchor,
-                avoid_rows,
-                protected_rows: None,
-            },
-        )
-    }
-
-    pub(crate) fn new_in_layout(
-        editor: &Editor,
+    pub(crate) fn for_layout(
+        theme: &Theme,
+        history: Vec<String>,
+        navigation: Option<(uuid::Uuid, usize, usize)>,
+        context_label: Option<String>,
         scope: impl Into<String>,
         state: InlineAssistPopupState,
         layout: OverlayLayout,
@@ -126,18 +81,12 @@ impl InlineAssistPopup {
             InlineAssistPopupState::Prompt { initial, .. } => initial.clone(),
             _ => String::new(),
         };
-        let prompt = PromptBuffer::with_history(&initial, editor.inline_prompt_history());
-        let navigation = (!matches!(state, InlineAssistPopupState::Prompt { .. }))
-            .then(|| editor.current_inline_navigation())
-            .flatten();
+        let prompt = PromptBuffer::with_history(&initial, history);
         let width = Self::content_width(layout.viewport.width);
-        let context_label = matches!(state, InlineAssistPopupState::Prompt { .. })
-            .then(|| editor.inline_comment_context_label())
-            .flatten();
         let desired_height =
             Self::content_height(&state, &prompt, width) + usize::from(context_label.is_some());
         let (x, y, height) = Self::geometry(layout, width, desired_height);
-        let style = editor.theme.ui_style.dialog.clone();
+        let style = theme.ui_style.dialog.clone();
         let title = navigation.map_or_else(
             || format!("Inline assist · {scope}"),
             |(_, ordinal, count)| format!("Inline assist · {scope} · inline {ordinal} of {count}"),
@@ -150,9 +99,9 @@ impl InlineAssistPopup {
             height,
             &style,
             BorderStyle::Rounded,
-            &editor.theme,
+            theme,
         )
-        .with_surface_theme(&editor.theme, SurfaceRole::Dialog);
+        .with_surface_theme(theme, SurfaceRole::Dialog);
         Self {
             state,
             prompt,
@@ -163,7 +112,7 @@ impl InlineAssistPopup {
             layout,
             dialog,
             style,
-            theme: editor.theme.clone(),
+            theme: theme.clone(),
             spinner_started: Instant::now(),
             spinner_frame: 0,
         }
@@ -968,6 +917,7 @@ impl Component for InlineAssistPopup {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::ScreenRect;
     use crossterm::event::{KeyEvent, KeyModifiers};
 
     use super::*;

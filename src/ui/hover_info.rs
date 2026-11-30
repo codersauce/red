@@ -1,9 +1,11 @@
+#[cfg(test)]
+use crate::editor::Editor;
+use crate::ui::AnchoredView;
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind};
 use std::sync::Arc;
 
 use crate::{
     action::{Action, KeyAction},
-    editor::Editor,
     highlighter::{Highlighter, LanguageRegistry},
     lsp::{Command as LspCommand, CommandLinkGroup},
     theme::{SelectionForegroundPriority, Style, Theme},
@@ -75,18 +77,18 @@ struct HoverAction {
 }
 
 impl HoverInfo {
-    pub fn new(
-        editor: &Editor,
+    pub(crate) fn for_view(
+        anchored: AnchoredView<'_>,
+        registry: Arc<LanguageRegistry>,
         source: String,
         format: HoverInfoFormat,
         action_groups: Vec<CommandLinkGroup>,
     ) -> Self {
-        let theme = editor.theme.clone();
-        let local_anchor = editor.cursor_position();
-        let anchor = editor.render_cursor_position().unwrap_or(local_anchor);
-        let viewport_y_offset = anchor.1.saturating_sub(local_anchor.1);
-        let viewport_width = editor.vwidth();
-        let viewport_height = editor.vheight().saturating_add(viewport_y_offset);
+        let theme = anchored.surface.theme.clone();
+        let anchor = anchored.anchor;
+        let viewport_y_offset = anchored.offset;
+        let viewport_width = anchored.surface.width;
+        let viewport_height = anchored.surface.height;
         let actions = hover_actions(action_groups);
         let (lines, line_actions, width) = render_lines(
             &source,
@@ -94,7 +96,7 @@ impl HoverInfo {
             None,
             hover_width_limit(&source, format, viewport_width),
             &theme,
-            &editor.language_registry(),
+            &registry,
             &actions,
         );
         let (x, y, height) = anchored_popup_geometry(
@@ -142,7 +144,7 @@ impl HoverInfo {
             .with_surface_theme(&theme, SurfaceRole::Dialog)
             .with_footer_style(&theme.ui_style.muted),
             theme,
-            registry: editor.language_registry(),
+            registry,
         };
         info.update_chrome();
         info

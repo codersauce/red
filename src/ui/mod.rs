@@ -41,6 +41,9 @@ mod shortcut_catalog;
 pub(crate) mod signature_help;
 mod spinner;
 mod statusline_layout;
+mod view;
+pub(crate) use view::AnchoredView;
+pub use view::{PickerSource, PickerView, SurfaceSource, SurfaceView};
 mod welcome;
 mod whats_new;
 

@@ -82,6 +82,7 @@ mod session_manager;
 mod shell_command;
 mod signature_help;
 mod snippet;
+mod surfaces;
 mod theme_browser;
 mod update;
 mod workspace_search;
@@ -162,7 +163,7 @@ use crate::{
     comment::CommentSyntax,
     config::{
         Config, ConfigDiagnostic, ConfigDiagnosticSource, ConfigRecovery, FormattingProvider,
-        LanguageFormatterConfig, MarkdownImagesMode, PickerIconStyle, StatuslineConfig,
+        LanguageFormatterConfig, MarkdownImagesMode, PickerIconStyle,
     },
     editing::{
         plain_line, reflow_text, CharacterMotion as ForwardCharacterMotion, MotionResolver,
@@ -4188,7 +4189,12 @@ impl Editor {
             None
         };
 
-        self.current_dialog = Some(Box::new(WhatsNewPanel::new(self, notes, refresh)));
+        self.current_dialog = Some(Box::new(WhatsNewPanel::for_view(
+            crate::ui::SurfaceSource::surface_view(self),
+            self.language_registry(),
+            notes,
+            refresh,
+        )));
         self.whats_new_startup_pending = false;
         self.whats_new_needs_persistence = true;
         true
@@ -5561,10 +5567,6 @@ impl Editor {
         usize::from(self.size.1).saturating_sub(2)
     }
 
-    pub(crate) fn picker_input_position(&self) -> crate::config::PickerInputPosition {
-        self.config.picker.input_position
-    }
-
     /// Returns the immutable language snapshot shared by editor-owned render surfaces.
     pub(crate) fn language_registry(&self) -> Arc<LanguageRegistry> {
         self.highlighter.registry()
@@ -5572,14 +5574,6 @@ impl Editor {
 
     pub(crate) fn picker_icons(&self) -> crate::config::PickerIconsConfig {
         self.config.picker.icons
-    }
-
-    pub(crate) fn picker_tree_guides(&self) -> bool {
-        self.config.picker.tree_guides
-    }
-
-    pub(crate) fn statusline_config(&self) -> &StatuslineConfig {
-        &self.config.statusline
     }
 
     /// Window-aware coordinate transformation methods
@@ -17611,11 +17605,6 @@ impl Editor {
 
     pub(crate) fn picker_history(&self, key: &str) -> &[String] {
         self.preferences.picker_history(key)
-    }
-
-    pub(crate) fn file_picker_filter_slot(&self, search_dir: &Path) -> PickerFilterSlot {
-        self.preferences
-            .picker_filter_slot(search_dir, PickerFilterKind::Files)
     }
 
     fn project_search_filter_slot(&self, plugin: &str, key: &str) -> Option<PickerFilterSlot> {

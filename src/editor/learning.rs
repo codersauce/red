@@ -63,8 +63,8 @@ impl Editor {
             return;
         }
         self.release_current_dialog_callbacks(runtime).await;
-        self.current_dialog = Some(Box::new(LearnHub::new(
-            self,
+        self.current_dialog = Some(Box::new(LearnHub::for_view(
+            self.full_view(),
             Lesson::AVAILABLE.map(|lesson| self.preferences.learn_lesson_completed(lesson.id())),
         )));
     }

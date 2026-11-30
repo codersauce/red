@@ -3,8 +3,8 @@
 //! [`Info`] is immutable apart from viewport sizing and returns ordinary close actions
 //! through the [`Component`] contract.
 
+use crate::ui::SurfaceView;
 use crate::{
-    editor::Editor,
     theme::{Style, Theme},
     ui::RenderBuffer,
     unicode_utils::{display_width, fit_display_width},
@@ -52,18 +52,13 @@ fn fit_info_geometry(
 }
 
 impl Info {
-    pub fn new(editor: &Editor, text: String) -> Self {
-        let style = editor.theme.ui_style.dialog.clone();
+    pub(crate) fn for_view(view: SurfaceView<'_>, cursor: (usize, usize), text: String) -> Self {
+        let style = view.theme.ui_style.dialog.clone();
 
         let width = text.lines().map(display_width).max().unwrap_or(0);
         let height = text.lines().count();
-        let (x, y, width, height) = fit_info_geometry(
-            editor.cursor_position(),
-            editor.vwidth(),
-            editor.vheight(),
-            width,
-            height,
-        );
+        let (x, y, width, height) =
+            fit_info_geometry(cursor, view.width, view.height, width, height);
 
         Self {
             x,
@@ -80,10 +75,10 @@ impl Info {
                 height,
                 &style,
                 BorderStyle::Single,
-                &editor.theme,
+                view.theme,
             )
-            .with_surface_theme(&editor.theme, SurfaceRole::Dialog),
-            theme: editor.theme.clone(),
+            .with_surface_theme(view.theme, SurfaceRole::Dialog),
+            theme: view.theme.clone(),
         }
     }
 }

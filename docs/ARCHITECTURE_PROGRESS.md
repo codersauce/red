@@ -54,3 +54,7 @@ The action module owns the mutually recursive action and mapping types. Key bind
 ### Plugin requests and snapshots
 
 The plugin host owns the typed effect queue, request vocabulary, search parameters and editor snapshots. The editor retains execution and live state capture. One request declaration now generates its allocation-free performance label. Public re-exports preserve the external injection harness. Independent comparison checked all 133 old labels against variant names and traced the dispatcher and snapshot schemas. The runtime has shed its production editor dependency. The inventory still reports 414 actions and 133 requests. The final focused run passed 680 tests.
+
+### UI construction
+
+Common constructors consume a surface or picker view. Editor supplies these borrowed inputs and owns adapters for context-sensitive dialogs. Cursor anchoring has one projection. Whole-terminal panels retain their separate height. Five UI test modules can now construct surfaces without a live editor or LSP. Independent review checked anchor offsets, lazy navigation, picker history and config. An external compile probe exercised the original typed constructor pointers, Box, Rc and nested reference calls. The combined UI and language verification passed 854 tests including the probe, with two ignored. The common constructors are generic over read-only sources. The specialized public constructors retain their exact signatures.

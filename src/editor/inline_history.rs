@@ -521,8 +521,9 @@ impl Editor {
             browser.animation_started,
             Arc::clone(&browser.render_cache),
         );
-        let panel = crate::ui::InlineHistoryPanel::new(
-            self,
+        let panel = crate::ui::InlineHistoryPanel::for_view(
+            self.full_view(),
+            self.language_registry(),
             rows.into_iter()
                 .map(|row| crate::ui::InlineHistoryRow {
                     text: row.label,

@@ -730,7 +730,11 @@ impl Highlighter {
     /// Returns the immutable language snapshot used by this rendering surface.
     #[must_use]
     pub fn registry(&self) -> Arc<LanguageRegistry> {
-        Arc::clone(&self.registry)
+        self.registry_ref().clone()
+    }
+
+    pub(crate) fn registry_ref(&self) -> &Arc<LanguageRegistry> {
+        &self.registry
     }
 
     /// Identifies a bounded set of configured fenced languages before the

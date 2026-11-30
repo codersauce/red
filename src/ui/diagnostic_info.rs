@@ -1,5 +1,8 @@
 //! Cursor-anchored, severity-aware diagnostics for the active buffer line.
 
+#[cfg(test)]
+use crate::editor::Editor;
+use crate::ui::AnchoredView;
 use std::path::Path;
 
 use crossterm::event::{Event, KeyCode, MouseEventKind};
@@ -7,7 +10,6 @@ use textwrap::Options;
 
 use crate::{
     action::{Action, KeyAction},
-    editor::Editor,
     lsp::{normalized_file_path, Diagnostic, DiagnosticSeverity},
     theme::{Style, Theme},
     ui::RenderBuffer,
@@ -59,13 +61,12 @@ pub struct DiagnosticInfo {
 }
 
 impl DiagnosticInfo {
-    pub fn new(editor: &Editor, diagnostics: Vec<Diagnostic>) -> Self {
-        let theme = editor.theme.clone();
-        let local_anchor = editor.cursor_position();
-        let anchor = editor.render_cursor_position().unwrap_or(local_anchor);
-        let viewport_y_offset = anchor.1.saturating_sub(local_anchor.1);
-        let viewport_width = editor.vwidth();
-        let viewport_height = editor.vheight().saturating_add(viewport_y_offset);
+    pub(crate) fn for_view(anchored: AnchoredView<'_>, diagnostics: Vec<Diagnostic>) -> Self {
+        let theme = anchored.surface.theme.clone();
+        let anchor = anchored.anchor;
+        let viewport_y_offset = anchored.offset;
+        let viewport_width = anchored.surface.width;
+        let viewport_height = anchored.surface.height;
         let width = diagnostic_width(&diagnostics).min(viewport_width.saturating_sub(2));
         let lines = diagnostic_lines(&diagnostics, width, &theme);
         let (x, y, height) =

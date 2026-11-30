@@ -1,5 +1,6 @@
 //! Compact, reusable confirmation dialog: Accept/Cancel, or a short list of choices.
 
+use crate::ui::SurfaceSource;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyModifiers};
@@ -8,7 +9,6 @@ use serde_json::Value;
 
 use crate::{
     action::{Action, KeyAction},
-    editor::Editor,
     plugin_contract::dialogs::{PickerCallback, PickerHandle},
     theme::{Style, Theme},
     ui::RenderBuffer,
@@ -94,13 +94,13 @@ pub struct Confirmation {
 
 impl Confirmation {
     pub fn new_callback(
-        editor: &Editor,
+        host: &(impl SurfaceSource + ?Sized),
         title: impl Into<String>,
         message: impl Into<String>,
         callback_handle: PickerHandle,
     ) -> Self {
         Self::new_callback_with_options(
-            editor,
+            host,
             title,
             message,
             callback_handle,
@@ -109,7 +109,7 @@ impl Confirmation {
     }
 
     pub fn new_callback_with_options(
-        editor: &Editor,
+        host: &(impl SurfaceSource + ?Sized),
         title: impl Into<String>,
         message: impl Into<String>,
         callback_handle: PickerHandle,
@@ -119,7 +119,7 @@ impl Confirmation {
         let cancel_label = options.cancel_label.as_deref().unwrap_or("Cancel");
         let multiline = !options.rows.is_empty();
         Self::with_target(
-            editor,
+            host,
             title.into(),
             message.into(),
             vec![accept_label.to_string(), cancel_label.to_string()],
@@ -132,7 +132,7 @@ impl Confirmation {
 
     /// Creates an editor-owned, multiline confirmation with explicit terminal actions.
     pub fn new_actions(
-        editor: &Editor,
+        host: &(impl SurfaceSource + ?Sized),
         title: impl Into<String>,
         message: impl Into<String>,
         accept_label: impl Into<String>,
@@ -141,7 +141,7 @@ impl Confirmation {
         cancel: Action,
     ) -> Self {
         Self::with_target(
-            editor,
+            host,
             title.into(),
             message.into(),
             vec![accept_label.into(), cancel_label.into()],
@@ -159,7 +159,7 @@ impl Confirmation {
     /// should be the safe one; `cancel` is taken by Esc. The dialog ignores keys for a
     /// moment after it opens, because it may appear while the user is typing.
     pub fn new_choices(
-        editor: &Editor,
+        host: &(impl SurfaceSource + ?Sized),
         title: impl Into<String>,
         message: impl Into<String>,
         choices: Vec<ConfirmationChoice>,
@@ -180,7 +180,7 @@ impl Confirmation {
         let hotkeys = choices.iter().map(|choice| choice.hotkey).collect();
         let actions = choices.into_iter().map(|choice| choice.action).collect();
         let mut confirmation = Self::with_target(
-            editor,
+            host,
             title.into(),
             message.into(),
             labels,
@@ -199,7 +199,7 @@ impl Confirmation {
 
     #[allow(clippy::too_many_arguments)]
     fn with_target(
-        editor: &Editor,
+        host: &(impl SurfaceSource + ?Sized),
         title: String,
         message: String,
         labels: Vec<String>,
@@ -208,21 +208,17 @@ impl Confirmation {
         rows: Vec<Vec<ConfirmationSegment>>,
         target: ConfirmationTarget,
     ) -> Self {
-        let style = editor.theme.ui_style.dialog.clone();
+        let view = host.surface_view();
+
+        let style = view.theme.ui_style.dialog.clone();
         let labels: Vec<String> = labels
             .into_iter()
             .map(|label| format!("[ {label} ]"))
             .collect();
-        let (width, height) = confirmation_size(
-            editor.vwidth(),
-            editor.vheight(),
-            &message,
-            &labels,
-            multiline,
-            &rows,
-        );
-        let x = editor.vwidth().saturating_sub(width + 2) / 2;
-        let y = editor.vheight().saturating_sub(height + 2) / 2;
+        let (width, height) =
+            confirmation_size(view.width, view.height, &message, &labels, multiline, &rows);
+        let x = view.width.saturating_sub(width + 2) / 2;
+        let y = view.height.saturating_sub(height + 2) / 2;
         Self {
             dialog: Dialog::new(
                 Some(title),
@@ -232,9 +228,9 @@ impl Confirmation {
                 height,
                 &style,
                 BorderStyle::Single,
-                &editor.theme,
+                view.theme,
             )
-            .with_surface_theme(&editor.theme, SurfaceRole::Dialog),
+            .with_surface_theme(view.theme, SurfaceRole::Dialog),
             message,
             rows,
             selected,
@@ -243,7 +239,7 @@ impl Confirmation {
             multiline,
             scroll: 0,
             style,
-            theme: editor.theme.clone(),
+            theme: view.theme.clone(),
             armed_at: None,
         }
     }
@@ -548,20 +544,8 @@ mod tests {
     use crossterm::event::{KeyEvent, KeyModifiers};
 
     use super::*;
-    use crate::{buffer::Buffer, color::Color, config::Config, lsp::LspManager};
-
-    fn editor() -> Editor {
-        let config = Config::default();
-        Editor::with_size(
-            Box::new(LspManager::new(config.lsp.clone())),
-            80,
-            20,
-            config,
-            Theme::default(),
-            vec![Buffer::new(None, String::new())],
-        )
-        .unwrap()
-    }
+    use crate::color::Color;
+    use crate::ui::SurfaceView;
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -569,10 +553,10 @@ mod tests {
 
     #[test]
     fn confirmation_defaults_to_cancel_and_can_accept_from_the_keyboard() {
-        let editor = editor();
+        let view = SurfaceView::test_terminal(80, 20);
         let handle = PickerHandle::from_raw(7);
         let mut confirmation =
-            Confirmation::new_callback(&editor, "Delete file?", "This cannot be undone.", handle);
+            Confirmation::new_callback(&view, "Delete file?", "This cannot be undone.", handle);
 
         assert_eq!(
             confirmation.handle_event(&key(KeyCode::Enter)),
@@ -599,9 +583,9 @@ mod tests {
 
     #[test]
     fn confirmation_buttons_support_vim_navigation() {
-        let editor = editor();
+        let view = SurfaceView::test_terminal(80, 20);
         let mut confirmation = Confirmation::new_callback(
-            &editor,
+            &view,
             "Delete file?",
             "This cannot be undone.",
             PickerHandle::from_raw(7),
@@ -628,12 +612,12 @@ mod tests {
 
     #[test]
     fn choice_dialogs_ignore_early_keys_and_need_a_deliberate_pick_for_unhotkeyed_options() {
-        let editor = editor();
+        let view = SurfaceView::test_terminal(80, 20);
         let choice = |label: &str, hotkey, print: &str| {
             ConfirmationChoice::new(label, hotkey, Action::Print(print.to_string()))
         };
         let mut confirmation = Confirmation::new_choices(
-            &editor,
+            &view,
             "Unsaved changes",
             "The agent wants to edit a file you have not saved.",
             vec![
@@ -694,9 +678,9 @@ mod tests {
 
     #[test]
     fn confirmation_stays_compact_and_clips_long_messages() {
-        let editor = editor();
+        let view = SurfaceView::test_terminal(80, 20);
         let confirmation = Confirmation::new_callback(
-            &editor,
+            &view,
             "Delete?",
             "A very long explanation that should stay inside a compact dialog instead of becoming a picker.",
             PickerHandle::from_raw(1),
@@ -711,10 +695,10 @@ mod tests {
 
     #[test]
     fn editor_confirmation_wraps_multiline_details_and_defaults_to_the_safe_action() {
-        let editor = editor();
+        let view = SurfaceView::test_terminal(80, 20);
         let digest = "a".repeat(64);
         let mut confirmation = Confirmation::new_actions(
-            &editor,
+            &view,
             "Approve native grammar",
             format!(
                 "Native grammars execute inside Red.\n\ngo: {digest}\n\nApproval is limited to these exact bytes."
@@ -750,9 +734,9 @@ mod tests {
 
     #[test]
     fn multiline_confirmation_scrolls_inside_a_small_viewport() {
-        let editor = editor();
+        let view = SurfaceView::test_terminal(80, 20);
         let mut confirmation = Confirmation::new_actions(
-            &editor,
+            &view,
             "Approve native grammars",
             (0..12)
                 .map(|index| format!("language-{index}: {}", "a".repeat(64)))
@@ -776,14 +760,14 @@ mod tests {
 
     #[test]
     fn callback_confirmation_renders_structured_rows_and_custom_labels() {
-        let editor = editor();
+        let view = SurfaceView::test_terminal(80, 20);
         let accent = Color::Rgb {
             r: 24,
             g: 180,
             b: 90,
         };
         let confirmation = Confirmation::new_callback_with_options(
-            &editor,
+            &view,
             "Push changes",
             "Review outgoing commits.",
             PickerHandle::from_raw(3),
