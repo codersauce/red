@@ -18779,7 +18779,7 @@ mod tests {
         runtime
             .notify(
                 "panel:event:neotree",
-                serde_json::json!({ "action": "/", "row": { "path": ".", "kind": "directory" } }),
+                serde_json::json!({ "action": "D", "row": { "path": ".", "kind": "directory" } }),
             )
             .await
             .unwrap();
@@ -18791,7 +18791,7 @@ mod tests {
             } => {
                 assert_eq!(id, "neotree");
                 assert_eq!(initial, "");
-                assert_eq!(prefix, "/");
+                assert_eq!(prefix, "D");
             }
             _ => panic!("expected inline Neo-tree search"),
         }
@@ -18819,6 +18819,23 @@ mod tests {
                     .unwrap();
             }
         }
+        let PluginRequest::SearchWorkspacePaths {
+            directories_only: true,
+            request_id: directory_request,
+            ..
+        } = ACTION_DISPATCHER.recv_request()
+        else {
+            panic!("expected a directory search");
+        };
+        runtime
+            .notify("panel:event:neotree", json!({ "action": "/" }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            ACTION_DISPATCHER.recv_request(),
+            PluginRequest::OpenPanelSearch { prefix, initial, .. }
+                if prefix == "/" && initial == "ui pick"
+        ));
         let request_id = match ACTION_DISPATCHER.recv_request() {
             PluginRequest::SearchWorkspacePaths {
                 path,
@@ -18871,6 +18888,17 @@ mod tests {
             PluginRequest::SelectPanelRow { row_id, .. }
                 if row_id == "./src/ui/file_picker.rs"
         ));
+
+        let root = tempfile::tempdir().unwrap();
+        let stale = crate::workspace_paths::search_workspace_paths(root.path(), "ui pick", true);
+        runtime
+            .resolve_request(directory_request, json!(stale))
+            .await
+            .unwrap();
+        assert!(
+            ACTION_DISPATCHER.try_recv_request().is_none(),
+            "late directory results must leave the selected file and match count intact"
+        );
     }
 
     #[tokio::test]

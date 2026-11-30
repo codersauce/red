@@ -62,7 +62,7 @@ function M.tree_search_loaded(result)
     if
         red.state.search_mode == ""
         or result.query ~= red.text.trim(red.state.search_query)
-        or result.directories_only ~= red.state.search_mode == "D"
+        or result.directories_only ~= (red.state.search_mode == "D")
     then
         return
     end
