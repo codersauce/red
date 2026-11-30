@@ -46,3 +46,7 @@ Window owns point and cursor-goal types. Layout, separator hit testing and drag 
 ### UI and plugin contracts
 
 A picker item, a callback handle and a release descriptor travel between producers and consumers independently of the plugin runtime. The plugin contract owns these serializable values. UI owns the shared terminal buffer, Markdown layout, link parser, keymap hint and statusline styles. The UI graph has shed its plugin and command-palette dependencies. Independent review compared 37 definitions plus the moved renderer files, and checked public re-exports. The focused run passed 1,198 tests with two ignored manual benchmarks. A further 142 tests passed after making draft revision capture atomic at construction. CI filters and live documentation reference the new files.
+
+### Actions and bindings
+
+The action module owns the mutually recursive action and mapping types. Key bindings own visual inheritance and recursive classification. Selection motions extend the pure-motion set. Editing owns modes and persisted register contents. Theme layout and clipboard own their settings. Config, tutorial and editor re-export existing names. Review compared all 414 variants and 41 serialization exclusions, verified the disjoint 40 + 18 motion sets, and found two stale function pointers during the mapping move. After correction 508 focused tests passed. The top-level strongly connected group fell to 13 modules.

@@ -10,7 +10,7 @@ use vimlet::{Capabilities, EditingState, Lifecycle, Session};
 
 use crate::{
     buffer::Buffer,
-    editor::Mode,
+    editing::Mode,
     text_layout::LayoutOptions,
     undo::{CursorSnapshot, HistoryDirection, TextPosition, TextRange},
     unicode_utils::{char_to_grapheme, grapheme_len, grapheme_to_byte, previous_word_start},
@@ -807,7 +807,7 @@ mod tests {
 
         for sample in samples {
             let mut area = TextArea::new(sample);
-            area.set_mode(crate::editor::Mode::Normal);
+            area.set_mode(crate::editing::Mode::Normal);
             let text = area.text();
             let chars = text.chars().collect::<Vec<_>>();
             for offset in 0..=crate::unicode_utils::grapheme_len(&text) {
@@ -892,7 +892,7 @@ mod tests {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     use super::{TextArea, TextAreaOutcome};
-    use crate::editor::Mode;
+    use crate::editing::Mode;
 
     fn keys(area: &mut TextArea, input: &str) {
         for character in input.chars() {

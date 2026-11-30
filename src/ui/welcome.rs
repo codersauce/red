@@ -3,8 +3,8 @@
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind};
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor},
+    action::{Action, KeyAction},
+    editor::Editor,
     splash::{self, Role},
     theme::{SelectionForegroundPriority, Style, Theme},
     tutorial::{TutorialController, TutorialTrack},

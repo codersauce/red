@@ -37,10 +37,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    action::Action,
     assets::RuntimeAssetKind,
     config::{Config, PluginPermissions},
     dispatcher::Dispatcher,
-    editor::{Action, PluginRequest, PluginResponse, ACTION_DISPATCHER},
+    editor::{PluginRequest, PluginResponse, ACTION_DISPATCHER},
     log,
     plugin::process::{ProcessManager, ProcessSpawnOptions},
     plugin_contract::dialogs::{
@@ -1136,7 +1137,7 @@ impl RedHost {
                     },
                 );
                 self.send_request(PluginRequest::Action(Action::ThemeBrowser(
-                    crate::editor::ThemeBrowserAction::Open(Some(handle)),
+                    crate::action::ThemeBrowserAction::Open(Some(handle)),
                 )));
                 return Ok(Value::Int(i64::from(handle.get())));
             }
@@ -19669,7 +19670,7 @@ mod tests {
         runtime.load_bundled_plugin("theme_browser").await.unwrap();
 
         runtime.execute_command("ThemeBrowser").await.unwrap();
-        let PluginRequest::Action(Action::ThemeBrowser(crate::editor::ThemeBrowserAction::Open(
+        let PluginRequest::Action(Action::ThemeBrowser(crate::action::ThemeBrowserAction::Open(
             Some(handle),
         ))) = ACTION_DISPATCHER.recv_request()
         else {

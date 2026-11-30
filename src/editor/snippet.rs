@@ -394,7 +394,7 @@ impl Editor {
             || cursor > session.region_end.char_index
         {
             self.snippet_session = None;
-        } else if Self::action_is_pure_motion(action)
+        } else if action.is_pure_motion()
             || matches!(action, Action::SetCursor(..) | Action::MoveTo(..))
         {
             if let Some(session) = self.snippet_session.as_mut() {

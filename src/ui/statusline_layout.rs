@@ -4,8 +4,9 @@ use crossterm::event::{Event, KeyCode, KeyModifiers};
 
 use crate::color::{blend_color, ensure_minimum_contrast, Color};
 use crate::{
-    config::{KeyAction, PickerIconStyle, StatuslineConfig, StatuslineSection},
-    editor::{Action, Editor},
+    action::{Action, KeyAction},
+    config::{PickerIconStyle, StatuslineConfig, StatuslineSection},
+    editor::Editor,
     theme::{SelectionForegroundPriority, Style, Theme},
     ui::RenderBuffer,
     unicode_utils::truncate_display_width,

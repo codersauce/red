@@ -110,8 +110,8 @@ pub use welcome::{TutorialDemoKind, TutorialDemoPanel, WelcomePanel};
 pub use whats_new::WhatsNewPanel;
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Mode},
+    action::{Action, KeyAction},
+    editing::Mode,
     lsp::types::CompletionResponseItem,
     plugin_contract::dialogs::{ComposerHandle, PickerHandle},
     theme::Theme,
@@ -227,7 +227,7 @@ pub trait Component: Send {
 
     fn set_terminal_appearance(&mut self, _appearance: Option<crate::theme::ThemeMode>) {}
 
-    fn handle_event(&mut self, ev: &Event) -> Option<crate::config::KeyAction> {
+    fn handle_event(&mut self, ev: &Event) -> Option<crate::action::KeyAction> {
         match ev {
             Event::Key(event) => match event.code {
                 KeyCode::Esc => Some(KeyAction::Single(Action::CloseDialog)),

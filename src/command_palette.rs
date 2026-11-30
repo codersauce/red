@@ -7,9 +7,9 @@ use serde_json::json;
 
 use crate::ui::KeymapHint;
 use crate::{
+    action::{Action, KeyAction, Keys, SearchDirection},
     command::{self, CommandSpec},
-    config::{KeyAction, Keys},
-    editor::{Action, Mode, SearchDirection},
+    editing::Mode,
     plugin::RegisteredPluginCommand,
     ui::{PickerIcon, PickerItem},
     unicode_utils::{display_width, truncate_display_width},

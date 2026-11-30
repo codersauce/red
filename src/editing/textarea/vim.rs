@@ -2,8 +2,7 @@
 
 use super::{normalize_newlines, TextArea, TextAreaOutcome};
 use crate::{
-    editing::{plain_line, reflow_text},
-    editor::Mode,
+    editing::{plain_line, reflow_text, Mode},
     keyboard::is_word_backspace,
     text_layout::{LayoutOptions, TextLayout},
     undo::{CursorSnapshot, TextRange},

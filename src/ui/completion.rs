@@ -11,8 +11,8 @@ use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
 use rayon::prelude::*;
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Mode},
+    action::{Action, KeyAction},
+    editing::Mode,
     lsp::types::{CompletionItemKind, CompletionResponseItem},
     theme::{SelectionForegroundPriority, Style, Theme, UiStyle},
     ui::RenderBuffer,

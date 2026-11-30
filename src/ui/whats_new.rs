@@ -6,8 +6,8 @@ use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind};
 use tokio::sync::oneshot;
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor},
+    action::{Action, KeyAction},
+    editor::Editor,
     highlighter::{Highlighter, LanguageRegistry},
     log,
     splash::{self, Role},

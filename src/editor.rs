@@ -19,7 +19,10 @@ mod agent_annotations;
 mod agent_continuity;
 mod agent_edit_decision;
 mod agent_lsp;
-pub use agent_edit_decision::AgentUnsavedChoice;
+pub use crate::action::{
+    Action, AgentUnsavedChoice, CaseTransform, GoToLinePosition, SearchDirection,
+    SubstituteCommand, SubstituteDecision, ThemeBrowserAction,
+};
 mod agent_manager;
 mod agent_models;
 pub(crate) mod agent_pane;
@@ -125,6 +128,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::editing::ContentKind;
+pub use crate::editing::{Content, Mode};
 use crate::highlighter::style_info_to_highlight_spans;
 pub use crate::highlighter::{HighlightSpan, StyleInfo};
 pub use crate::plugin_contract::dialogs::{
@@ -135,6 +140,7 @@ pub use crate::window::Point;
 pub use render_buffer::RenderBuffer;
 
 use crate::{
+    action::KeyAction,
     agent_tools::{
         apply_text_edits, editor_tool_channel, utf16_byte_offset, EditorActionName,
         EditorOpenTarget, EditorSelectionKind, EditorToolCall, EditorToolHost, EditorToolRequest,
@@ -152,7 +158,7 @@ use crate::{
     comment::CommentSyntax,
     config::{
         Config, ConfigDiagnostic, ConfigDiagnosticSource, ConfigRecovery, FormattingProvider,
-        KeyAction, LanguageFormatterConfig, MarkdownImagesMode, PickerIconStyle, StatuslineConfig,
+        LanguageFormatterConfig, MarkdownImagesMode, PickerIconStyle, StatuslineConfig,
     },
     dispatcher::Dispatcher,
     editing::{
@@ -178,8 +184,8 @@ use crate::{
     },
     matchit::{self, MatchDirection, MatchMotion},
     notification::{
-        MessageAction, Notice, NotificationCenter, NotificationError, NotificationId,
-        NotificationSource, NotificationTime, Severity,
+        Notice, NotificationCenter, NotificationError, NotificationId, NotificationSource,
+        NotificationTime, Severity,
     },
     plugin::{self, PluginRegistry, RequestId, Runtime},
     plugin_contract::dialogs::{ComposerHandle, PickerHandle},
@@ -1061,39 +1067,10 @@ struct EditAnchor {
     affinity: AnchorAffinity,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// Parsed and line-resolved substitute command awaiting execution.
-pub struct SubstituteCommand {
-    start_line: usize,
-    end_line: usize,
-    pattern: String,
-    replacement: String,
-    replace_all: bool,
-    case_insensitive: bool,
-    confirm: bool,
-    #[serde(default)]
-    suppress_errors: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ExLineRange {
     start_line: usize,
     end_line: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-/// User response while confirming individual substitute matches.
-pub enum SubstituteDecision {
-    /// Replace this match.
-    Yes,
-    /// Skip this match.
-    No,
-    /// Replace this and every remaining match without prompting.
-    All,
-    /// Stop without replacing this or later matches.
-    Quit,
-    /// Replace this match and then stop.
-    Last,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2360,782 +2337,10 @@ struct DirectoryWatcher {
     interval: Duration,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-/// Direction in which an editor search traverses the buffer.
-pub enum SearchDirection {
-    /// Search toward the end of the buffer.
-    Forward,
-    /// Search toward the beginning of the buffer.
-    Backward,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-/// Case transformation applied by an editor action.
-pub enum CaseTransform {
-    /// Convert cased characters to lowercase.
-    Lower,
-    /// Convert cased characters to uppercase.
-    Upper,
-    /// Invert the case of each cased character.
-    Toggle,
-}
-
-impl SearchDirection {
-    fn opposite(self) -> Self {
-        match self {
-            Self::Forward => Self::Backward,
-            Self::Backward => Self::Forward,
-        }
-    }
-}
-
-/// Actions from the built-in theme browser and its appearance settings.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-pub enum ThemeBrowserAction {
-    Open(Option<PickerHandle>),
-    BackToList,
-    Settings,
-    Choose(crate::theme::ThemeMode),
-    ToggleAutomatic,
-    Preview(Option<String>),
-    Save {
-        name: String,
-        slot: Option<crate::theme::ThemeMode>,
-        return_to_settings: bool,
-    },
-    Cancel {
-        return_to_settings: bool,
-    },
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-/// Semantic editor operation produced by keymaps, commands, UI, or plugins.
-///
-/// Actions describe intent but do not mutate state themselves. [`Editor`]
-/// serializes their execution through its event loop and canonical edit
-/// transaction boundary.
-pub enum Action {
-    /// A resolved modal command from file input. The host executes it against the active revision.
-    #[serde(skip)]
-    VimletInput(vimlet::Input),
-    /// Starts an editor-owned pointer gesture in terminal-cell coordinates.
-    MousePress {
-        column: u16,
-        row: u16,
-        modifiers: KeyModifiers,
-    },
-    /// Extends or releases the editor's captured pointer gesture.
-    MouseDrag {
-        column: u16,
-        row: u16,
-        finish: bool,
-    },
-    Quit(bool),
-    Save,
-    /// Overwrites the backing file after an explicit `:w!` or conflict confirmation.
-    ForceSave,
-    SaveAll,
-    /// Writes every modified buffer, overwriting changed files, after `:wqa!` or `:xa!`.
-    ForceSaveAll,
-    SaveAs(String),
-    /// Overwrites an explicitly selected destination after `:w! {file}`.
-    ForceSaveAs(String),
-    /// Shows the backing file beside the current buffer as a unified conflict diff.
-    CompareFileOnDisk,
-    EnterMode(Mode),
-    RestoreLastVisualSelection,
-    /// Opens a bounded inline edit for the enclosing function or exact selection.
-    InlineAssist,
-    /// Adds a temporary sample annotation for the current line or visual range.
-    AddSampleInlineComment,
-    /// Clears the current buffer's session-local inline annotations.
-    ClearInlineComments,
-    /// Shows the full annotation at the cursor.
-    ShowInlineComment,
-    /// Dismisses the selected annotation without changing source text.
-    DismissInlineComment,
-    NextInlineComment,
-    PreviousInlineComment,
-    NextOverlappingInlineComment,
-    PreviousOverlappingInlineComment,
-    /// Opens a live Agent-owned source annotation selected from transcript prose.
-    #[serde(skip)]
-    OpenAgentAnnotation(uuid::Uuid),
-    #[serde(skip)]
-    OpenInlineComment(uuid::Uuid),
-    #[serde(skip)]
-    FocusInlineComment(uuid::Uuid),
-    #[serde(skip)]
-    ChooseInlineComment(uuid::Uuid),
-    #[serde(skip)]
-    NavigateInlineCommentCard {
-        id: uuid::Uuid,
-        backwards: bool,
-    },
-    #[serde(skip)]
-    RefineInlineComment(uuid::Uuid),
-    #[serde(skip)]
-    ResolveInlineComment(uuid::Uuid),
-    #[serde(skip)]
-    DismissInlineCommentById(uuid::Uuid),
-    /// Starts a new discussion about the exact opened annotation.
-    #[serde(skip)]
-    AskInlineComment {
-        id: uuid::Uuid,
-        in_agent: bool,
-    },
-    #[serde(skip)]
-    NavigateOverlappingInlineComment {
-        id: uuid::Uuid,
-        backwards: bool,
-        open: bool,
-    },
-    /// Submits the current inline instruction.
-    SubmitInlineAssist(String),
-    /// Closes an empty prompt, confirms an unsent draft, or hides a running request.
-    HideInlineAssist,
-    SaveInlineAssistDraft,
-    DiscardInlineAssistDraft,
-    /// Compatibility alias for the unified InlineHistory surface.
-    OpenInlineActivity,
-    RestoreInlineAssistAnnotations,
-    OpenInlineJob(String),
-    /// Reopens the most recent background completion, even after its notice expires.
-    OpenLatestInlineCompletion,
-    OpenInlineCompletion(String),
-    ApplyPendingInlineAssist,
-    /// Approval emitted only by a request-bound code-edit review.
-    #[serde(skip)]
-    ApplyReviewedInlineAssist(String),
-    #[serde(skip)]
-    ViewInlineChanges {
-        request_id: String,
-        hunk: usize,
-    },
-    #[serde(skip)]
-    UndoInlineChange(String),
-    RejectPendingInlineAssist,
-    /// Cancels and destroys the ephemeral inline session.
-    CancelInlineAssist,
-    /// Leaves refinement and returns to the applied-result controls.
-    CancelInlineAssistRefine,
-    /// Keeps the unsaved inline edit and closes its ephemeral session.
-    KeepInlineAssist,
-    /// Undoes the latest inline-assist transaction.
-    UndoInlineAssist,
-    /// Opens a follow-up prompt scoped to the current inline result.
-    RefineInlineAssist,
-    /// Reads the full retained answer without closing its inline session.
-    ViewInlineAssistAnswer,
-    /// Hands the edited range and discussion to the full Agent workflow.
-    EscalateInlineAssist,
-    StageInlineAssistHandoff {
-        request_id: Option<String>,
-        #[serde(default)]
-        comment_followup: Option<Box<crate::inline_history::InlineCommentContext>>,
-        prompt: String,
-        expected_draft: Option<plugin::panel::TextPanelDraftRevision>,
-    },
-    ViewInlineAgentChanges {
-        request_id: String,
-        outcome: usize,
-        change: usize,
-    },
-    EnterSearch(SearchDirection),
-
-    Undo,
-    Redo,
-    SelectPreviousUndoBranch,
-    SelectNextUndoBranch,
-    RevertTransaction(String),
-    /// The user's answer about an agent edit to a buffer with unsaved changes.
-    AgentUnsavedEditChoice(AgentUnsavedChoice),
-    RepeatLastChange,
-    PlayMacro(char),
-    SetMark(char),
-    JumpToMark {
-        mark: char,
-        linewise: bool,
-    },
-    Substitute(SubstituteCommand),
-    ConfirmSubstitute(SubstituteDecision),
-    SetMacroRegister {
-        register: char,
-        keys: String,
-    },
-    PrintRegisters,
-    InsertString(String),
-    InsertPastedText(String),
-
-    FindNext,
-    FindPrevious,
-    FindCharForward {
-        target: char,
-        count: u16,
-    },
-    TillCharForward {
-        target: char,
-        count: u16,
-    },
-    FindCharBackward {
-        target: char,
-        count: u16,
-    },
-    TillCharBackward {
-        target: char,
-        count: u16,
-    },
-    RepeatCharSearch(u16),
-    RepeatCharSearchOpposite(u16),
-    RepeatSearch,
-    RepeatSearchOpposite,
-    CommitSearch,
-    CancelSearch,
-    ClearSearchHighlight,
-    SearchWordUnderCursor,
-    SelectNextOccurrence,
-    AddCursorUp,
-    AddCursorDown,
-    #[serde(skip)]
-    ToggleMultiCursorExtendMode,
-    #[serde(skip)]
-    ExtendMultiSelectionLeft,
-    #[serde(skip)]
-    ExtendMultiSelectionRight,
-    #[serde(skip)]
-    ExtendMultiSelectionWordForward,
-    #[serde(skip)]
-    ExtendMultiSelectionWordEnd,
-    #[serde(skip)]
-    ExtendMultiSelectionLineStart,
-    #[serde(skip)]
-    ExtendMultiSelectionLineEnd,
-    #[serde(skip)]
-    InvertMultiSelection,
-    #[serde(skip)]
-    SelectPreviousOccurrence,
-    #[serde(skip)]
-    SkipMultiSelection,
-    #[serde(skip)]
-    RemoveActiveMultiSelection,
-    #[serde(skip)]
-    ChangeMultiSelection,
-    #[serde(skip)]
-    InsertAtMultiSelectionStart,
-    #[serde(skip)]
-    AppendAtMultiSelectionEnd,
-    #[serde(skip)]
-    DeleteMultiSelection,
-    #[serde(skip)]
-    DeleteMultiSelectionBlackHole,
-    #[serde(skip)]
-    PasteAfterMultiSelection,
-    #[serde(skip)]
-    PasteBeforeMultiSelection,
-    #[serde(skip)]
-    YankMultiSelection,
-    #[serde(skip)]
-    ClearMultiSelection,
-
-    MoveUp,
-    MoveDown,
-    MoveLeft,
-    MoveRight,
-    MoveToLineEnd,
-    MoveToLineStart,
-    MoveToFirstLineChar,
-    MoveToLastLineChar,
-    MoveToViewportTop(u16),
-    MoveToViewportMiddle,
-    MoveToViewportBottom(u16),
-    MoveScreenLineUp,
-    MoveScreenLineDown,
-    MoveToScreenLineEnd,
-    MoveToScreenLineStart,
-    MoveToScreenLineFirstNonBlank,
-    MoveLineToViewportCenter,
-    MoveLineToViewportBottom,
-    MoveToBottom,
-    MoveToTop,
-    MoveTo(usize, usize),
-    MoveToFilePos(String, usize, usize),
-    OpenLocation(plugin::PluginLocation, plugin::OpenLocationTarget),
-    OpenExternalUrl(String),
-    /// Follows the Markdown link at the source cursor without requiring an LSP.
-    FollowLink,
-    /// Opens a Markdown link in a dedicated, reusable destination split.
-    FollowLinkInSplit,
-    /// Releases the current Markdown pane's destination without closing it.
-    ClearLinkDestination,
-    /// Toggles the Markdown task marker on the current source line.
-    ToggleMarkdownTask,
-    MoveToNextWord,
-    MoveToPreviousWord,
-    MoveToNextBigWord,
-    MoveToNextWordEnd,
-    MoveToPreviousWordEnd,
-    MoveToNextBigWordEnd,
-    MoveToPreviousBigWord,
-    MoveToPreviousBigWordEnd,
-    MoveToNextParagraph,
-    MoveToPreviousParagraph,
-    MoveToNextSentence,
-    MoveToPreviousSentence,
-    MoveToNextCall,
-    MoveToPreviousCall,
-    MoveToNextFunction,
-    MoveToPreviousFunction,
-    MoveToNextClass,
-    MoveToPreviousClass,
-    MoveToFilePercent(usize),
-    MatchitForward,
-    MatchitBackward,
-    MatchitPreviousUnmatched,
-    MatchitNextUnmatched,
-    MatchitSelectAround,
-
-    PageDown,
-    PageUp,
-    HalfPageDown(u16),
-    HalfPageUp(u16),
-    /// Scrolls the view up by `[count]` lines (default 1) and leaves the cursor
-    /// in place until it would leave the screen.
-    ScrollLineUp(u16),
-    /// Scrolls the view down by `[count]` lines (default 1). `Ctrl-E` stays the
-    /// file tree; the default binding is `Alt-e`.
-    ScrollLineDown(u16),
-    ScrollUp,
-    ScrollDown,
-    ScrollViewLeft,
-    ScrollViewRight,
-    ScrollViewHalfPageLeft,
-    ScrollViewHalfPageRight,
-    ScrollCursorToViewStart,
-    ScrollCursorToViewEnd,
-    ToggleWrap,
-    SetWrap(bool),
-    ToggleMarkdownTables,
-    /// Shows or hides inline Markdown syntax when measuring wrapped lines.
-    ToggleMarkdownConceal,
-    SetRelativeLineNumbers(bool),
-
-    DeletePreviousChar,
-    DeleteCharAtCursorPos,
-    DeleteCurrentLine,
-    DeleteCurrentLines(u16),
-    DeleteLineAt(usize),
-    DeleteCharAt(usize, usize),
-    DeleteRange(usize, usize, usize, usize),
-    DeleteTextRange(TextRange),
-    ChangeTextRange(TextRange),
-    YankTextRange(TextRange),
-    DeleteLinewiseRange(TextRange),
-    ChangeLinewiseRange(TextRange),
-    YankLinewiseRange(TextRange),
-    ChangeCurrentLine,
-    ChangeCurrentLines(u16),
-    DeleteWord,
-    DeleteToLineEnd(u16),
-    ChangeToLineEnd(u16),
-    YankToLineEnd(u16),
-    DeletePreviousChars(u16),
-    ChangeCharsAtCursor(u16),
-    JoinLines(u16),
-    JoinLinesKeepSpaces(u16),
-    JoinLinesInRange {
-        start_line: usize,
-        end_line: usize,
-        keep_spaces: bool,
-    },
-    ToggleCharCase(u16),
-    SwapNextParameter,
-    SwapPreviousParameter,
-    SwapNextFunction,
-    SwapPreviousFunction,
-    StartCommentOperator(u16),
-    ToggleCommentLines(u16),
-    ToggleCommentRange(TextRange),
-    ToggleCommentSelection,
-    StartFormatOperator(u16),
-    FormatTextRange(TextRange),
-    FormatSelection,
-    StartLowercaseOperator(u16),
-    StartUppercaseOperator(u16),
-    StartToggleCaseOperator(u16),
-    TransformTextRange {
-        range: TextRange,
-        transform: CaseTransform,
-    },
-    TransformSelection(CaseTransform),
-    ReplaceSelection(char),
-
-    InsertNewLine,
-    InsertCharAtCursorPos(char),
-    InsertLineAt(usize, Option<String>),
-    InsertLineBelowCursor,
-    InsertLineAtCursor,
-    InsertTab,
-
-    ReplaceCharsAtCursor {
-        character: char,
-        count: u16,
-    },
-
-    ReplaceLineAt(usize, String),
-
-    IndentLine,
-    IndentSelection(u16),
-    UnindentLine,
-    UnindentSelection(u16),
-
-    GoToLine(usize),
-    GoToDefinition,
-    /// Code-reading command. The string is a small verb such as `toggle` or `follow`.
-    ExploreCommand(String),
-
-    JumpBack,
-    JumpForward,
-
-    DumpHistory,
-    DumpBuffer,
-    DumpDiagnostics,
-    DumpCapabilities,
-    DumpTimers,
-    DoPing,
-    Command(String),
-    /// Executes one non-interactive built-in Ex command over a stable buffer-ID snapshot.
-    BufferDo {
-        command: String,
-        start: Option<u64>,
-        end: Option<u64>,
-    },
-    PluginCommand(String),
-    SetCursor(usize, usize),
-    SetWaitingKey(Box<KeyAction>),
-    /// Opens an empty, unnamed buffer in the active editor window.
-    NewBuffer,
-    /// Switches to the existing buffer selected by its stable process-local identity.
-    OpenBufferById(u64),
-    OpenBuffer(String),
-    /// Assigns a file path to the current buffer without writing it to disk.
-    SetBufferName(String),
-    OpenFile(String),
-    ReloadFile(bool),
-
-    NextBuffer,
-    PreviousBuffer,
-    /// Displays open buffers, stable numbers, active state, and unsaved markers.
-    ListBuffers,
-    /// Switches to the most recently used other buffer.
-    AlternateBuffer,
-    DeleteBuffer(bool),
-    FilePicker,
-    CommandPalette,
-    /// Opens contextual, searchable keyboard help without replacing the active surface.
-    KeyboardShortcuts,
-    OpenSyntaxPicker,
-    ThemeBrowser(ThemeBrowserAction),
-    SetSyntax(String),
-    OpenWhatsNew,
-    UpdateRed,
-    OpenLearn,
-    StartLearnLesson,
-    StartLearnLessonAt(String),
-    ExitLearnLesson,
-    RestartLearnLesson,
-    FinishLearnLesson,
-    OpenWelcome,
-    DismissWelcome,
-    StartTutorial(TutorialTrack),
-    ResumeTutorial,
-    AdvanceTutorial,
-    ExitTutorial,
-    DismissTutorialDemo,
-    AcceptTutorialProposal,
-    RejectTutorialProposal,
-    CreateStarterConfig,
-    OpenStatuslineManager,
-    OpenDiagnosticsPicker,
-    OpenErrorDiagnosticsPicker,
-    PreviewStatuslineLayout(StatuslineConfig),
-    SaveStatuslineLayout(StatuslineConfig),
-    CancelStatuslineLayout(StatuslineConfig),
-    ConfigDiagnostics,
-    PluginStatus,
-    ReloadLanguages,
-    ShowDialog,
-    CloseDialog,
-    OpenInlineHistory,
-    InlineHistoryAction(crate::inline_history::HistoryAction),
-    ClearDiagnostics(String, Vec<usize>),
-    RefreshDiagnostics,
-    Refresh,
-    ShowLineDiagnostics,
-    NextDiagnostic,
-    PreviousDiagnostic,
-    Hover,
-    ExecuteLspCommand(Box<LspCommand>),
-    FormatDocument,
-    CodeAction,
-    SignatureHelp,
-    StartRename,
-    RenameSymbol(String),
-    ApplyLspWorkspaceEdit {
-        documents: Vec<LspDocumentEdit>,
-        expected_revisions: Vec<(String, u64)>,
-        command: Option<Box<LspCommand>>,
-        label: String,
-        source: Option<LspRequestSource>,
-    },
-    ApplyLspWorkspaceEditOperations {
-        operations: Vec<LspWorkspaceEditOperation>,
-        expected_revisions: Vec<(String, u64)>,
-        command: Option<Box<LspCommand>>,
-        label: String,
-        response: Option<Box<LspServerRequest>>,
-        save_after_uri: Option<String>,
-        save_as: Option<String>,
-        save_previous_file: Option<String>,
-        source: Option<LspRequestSource>,
-    },
-    CompleteLspFormatSave {
-        buffer_id: BufferId,
-        uri: String,
-        save_as: Option<String>,
-        previous_file: Option<String>,
-        warning: Option<String>,
-    },
-    RetryLspFormatSave {
-        buffer_id: BufferId,
-        uri: String,
-        save_as: Option<String>,
-        previous_file: Option<String>,
-    },
-    RestoreLspFormatSave {
-        buffer_id: BufferId,
-        uri: String,
-        previous_file: Option<String>,
-        warning: String,
-    },
-    RespondLspWorkspaceEdit {
-        request: Box<LspServerRequest>,
-        applied: bool,
-        failure_reason: Option<String>,
-    },
-    Print(String),
-    PrintWarning(String),
-    OpenMessages,
-    OpenTasks,
-    PublishIssue {
-        owner: String,
-        key: String,
-        message: String,
-        remedy: String,
-    },
-    ResolveIssue {
-        owner: String,
-        key: String,
-    },
-    MessageHistory(MessageAction),
-    /// Executes an explicit user-entered Ex shell command outside plugin APIs.
-    #[serde(skip)]
-    RunShell(String),
-    /// Filters an explicitly selected Ex line range through the user's shell.
-    #[serde(skip)]
-    RunShellFilter {
-        command: String,
-        start_line: usize,
-        end_line: usize,
-    },
-    /// Interrupts the shell command currently selected in message history.
-    #[serde(skip)]
-    CancelShellCommand,
-
-    OpenTextPanelTurnActions,
-    CopyTextPanelTurn {
-        panel_id: String,
-        prompt_id: String,
-        part: plugin::panel::TextPanelTurnPart,
-    },
-    ReuseTextPanelPrompt {
-        panel_id: String,
-        prompt_id: String,
-        expected_draft: Option<plugin::panel::TextPanelDraftRevision>,
-    },
-    OpenPicker(Option<String>, Vec<String>, Option<i32>),
-    OpenLivePicker(
-        Option<String>,
-        Vec<String>,
-        Option<i32>,
-        LegacyPickerOptions,
-    ),
-    Picked(String, Option<i32>),
-    RecordPickerHistory {
-        key: String,
-        query: String,
-    },
-    PreviewTheme(String),
-    SetTheme(String),
-    Suspend,
-
-    Yank,
-    YankCurrentLine,
-    YankCurrentLines(u16),
-    Delete,
-    ChangeSelection,
-    Paste,
-    PasteBefore,
-    InsertBlock,
-    AppendBlock,
-
-    InsertText {
-        x: usize,
-        y: usize,
-        content: Content,
-    },
-    BufferText(Value),
-
-    RequestCompletion,
-    Copilot(String),
-    CopilotEnableAndSignIn,
-    RequestInlineCompletion,
-    AcceptInlineCompletion,
-    DismissInlineCompletion,
-    CopilotFinishSignIn(Value),
-    CopilotCopySignInCode(String),
-    CopilotRetrySignIn,
-    CopilotDismissSignIn,
-    CopilotRespond {
-        id: Value,
-        result: Value,
-    },
-    RequestCompletionWithTrigger(char),
-    ApplyCompletion {
-        item: Box<CompletionResponseItem>,
-        commit_character: Option<char>,
-    },
-    /// Applies a selected item after its deferred language-server fields arrive.
-    #[serde(skip)]
-    ApplyResolvedCompletion {
-        item: Box<CompletionResponseItem>,
-        commit_character: Option<char>,
-    },
-    /// Advances to the next editable language-server snippet placeholder.
-    #[serde(skip)]
-    NextSnippetPlaceholder,
-    /// Returns to the preceding editable language-server snippet placeholder.
-    #[serde(skip)]
-    PreviousSnippetPlaceholder,
-    /// Removes the currently selected snippet placeholder without leaving insert mode.
-    #[serde(skip)]
-    DeleteSnippetPlaceholder,
-    ShowProgress(ProgressParams),
-    NotifyPlugins(String, Value),
-    NotifyPlugin(String, String, Value),
-    NotifyPicker(PickerHandle, Box<PickerCallback>),
-    NotifyComposer(ComposerHandle, Box<ComposerCallback>),
-    ResolvePluginRequest(i64, Value),
-    ViewLogs,
-    ListPlugins,
-    PluginManagerSelect(String),
-    PluginManagerCatalogLoaded {
-        catalog_url: String,
-        packages: Vec<plugin::catalog::CatalogPackage>,
-        error: Option<String>,
-    },
-    PluginManagerCatalogConsent {
-        catalog_url: String,
-        package: Box<plugin::catalog::CatalogPackage>,
-    },
-    PluginManagerTrustConsent(String),
-    PluginManagerTrustConfirmed {
-        package: String,
-        digests: BTreeMap<String, String>,
-    },
-    PluginManagerCatalogInstall {
-        catalog_url: String,
-        package: Box<plugin::catalog::CatalogPackage>,
-        trust_native_grammars: bool,
-    },
-    PluginManagerInstall(String),
-    PluginManagerAction(String),
-    PluginManagerFinished {
-        message: String,
-        reload_languages: bool,
-        restart_plugins: bool,
-    },
-
-    // Window management actions
-    SplitHorizontal,
-    SplitVertical,
-    /// Creates a horizontal split containing a fresh unnamed buffer.
-    SplitHorizontalNewBuffer,
-    /// Creates a vertical split containing a fresh unnamed buffer.
-    SplitVerticalNewBuffer,
-    SplitHorizontalWithFile(String),
-    SplitVerticalWithFile(String),
-    CloseWindow,
-    NextWindow,
-    PreviousWindow,
-    MoveWindowUp,
-    MoveWindowDown,
-    MoveWindowLeft,
-    MoveWindowRight,
-    MoveWindowToLeft,
-    MoveWindowToBottom,
-    MoveWindowToTop,
-    MoveWindowToRight,
-    EnterPaneResizeMode,
-    ExitPaneResizeMode,
-    MovePaneDividerUp(usize),
-    MovePaneDividerDown(usize),
-    MovePaneDividerLeft(usize),
-    MovePaneDividerRight(usize),
-    ResizeWindowUp(usize),
-    ResizeWindowDown(usize),
-    ResizeWindowLeft(usize),
-    ResizeWindowRight(usize),
-    BalanceWindows,
-    ResetPanelLayout(Option<String>),
-    MaximizeWindow,
-    TogglePaneZoom,
-    OnlyWindow,
-}
-
-#[allow(unused)]
-/// Viewport placement requested after jumping to a line.
-pub enum GoToLinePosition {
-    /// Place the target at the top of the viewport.
-    Top,
-    /// Place the target near the viewport center.
-    Center,
-    /// Place the target at the bottom of the viewport.
-    Bottom,
-}
-
 struct ScreenLineTarget {
     line: usize,
     display_col: usize,
     screen_col: usize,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-/// Editor interaction mode used by keymaps, cursor styling, and selection.
-pub enum Mode {
-    /// Command-oriented navigation mode.
-    Normal,
-    /// Direct text insertion mode.
-    Insert,
-    /// Colon-command prompt.
-    Command,
-    /// Incremental search prompt.
-    Search,
-    /// Characterwise selection.
-    Visual,
-    /// Linewise selection.
-    VisualLine,
-    /// Rectangular selection.
-    VisualBlock,
 }
 
 /// Highlight spans for a parsed slice of a buffer (the viewport plus a
@@ -4943,24 +4148,6 @@ impl ServerCapabilities {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-enum ContentKind {
-    Charwise,  // from Visual mode
-    Linewise,  // from Visual Line mode
-    Blockwise, // from Visual Block mode
-}
-
-impl From<Mode> for ContentKind {
-    fn from(mode: Mode) -> Self {
-        match mode {
-            Mode::Visual => ContentKind::Charwise,
-            Mode::VisualLine => ContentKind::Linewise,
-            Mode::VisualBlock => ContentKind::Blockwise,
-            _ => ContentKind::Charwise,
-        }
-    }
-}
-
 fn structural_motion_kind(key: char) -> Option<SyntaxObjectKind> {
     match key {
         'm' => Some(SyntaxObjectKind::Call),
@@ -4983,51 +4170,9 @@ fn is_keyword_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Content {
-    kind: ContentKind,
-    text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    multi_cursor_segments: Vec<String>,
-}
-
 struct VisualPastePlan {
     text: String,
     cursor: TextPosition,
-}
-
-impl Content {
-    pub fn charwise(text: String) -> Self {
-        Self {
-            kind: ContentKind::Charwise,
-            text,
-            multi_cursor_segments: Vec::new(),
-        }
-    }
-
-    pub fn linewise(text: String) -> Self {
-        Self {
-            kind: ContentKind::Linewise,
-            text,
-            multi_cursor_segments: Vec::new(),
-        }
-    }
-
-    pub fn blockwise(text: String) -> Self {
-        Self {
-            kind: ContentKind::Blockwise,
-            text,
-            multi_cursor_segments: Vec::new(),
-        }
-    }
-
-    fn multi_cursor_blockwise(segments: Vec<String>) -> Self {
-        Self {
-            kind: ContentKind::Blockwise,
-            text: segments.join("\n"),
-            multi_cursor_segments: segments,
-        }
-    }
 }
 
 impl Editor {
@@ -14378,7 +13523,7 @@ impl Editor {
             );
         }
         drop(resolve_span);
-        let navigation_action = action.as_ref().is_some_and(Self::key_action_is_navigation);
+        let navigation_action = action.as_ref().is_some_and(KeyAction::is_navigation);
         if let Some(action) = action {
             drain_repeated_motion = !from_waiting_key_action
                 && !had_repeater
@@ -14701,7 +13846,7 @@ impl Editor {
                 && self.current_dialog.is_none()
                 && !self.panel_manager.has_focused_panel()
                 && !self.workspace_manager.is_active()
-                && Self::key_action_is_navigation(action))
+                && action.is_navigation())
         {
             self.handle_key_action_with_deferred_motion(ev, action, buffer, runtime)
                 .await
@@ -14738,7 +13883,7 @@ impl Editor {
             return;
         }
 
-        if started_in_normal && action.is_some_and(Self::key_action_repeats_last_change) {
+        if started_in_normal && action.is_some_and(KeyAction::repeats_last_change) {
             self.pending_semantic_change = None;
             return;
         }
@@ -14758,25 +13903,6 @@ impl Editor {
 
         if let Some(change) = &mut self.pending_semantic_change {
             change.events.push(event.clone());
-        }
-    }
-
-    fn key_action_repeats_last_change(action: &KeyAction) -> bool {
-        match action {
-            KeyAction::Single(Action::RepeatLastChange)
-            | KeyAction::Single(Action::VimletInput(vimlet::Input {
-                binding:
-                    vimlet::Binding::Command(vimlet::Command {
-                        action: vimlet::Action::History(_),
-                        ..
-                    }),
-                ..
-            })) => true,
-            KeyAction::Multiple(actions) => actions
-                .iter()
-                .any(|action| matches!(action, Action::RepeatLastChange)),
-            KeyAction::Repeating(_, action) => Self::key_action_repeats_last_change(action),
-            KeyAction::None | KeyAction::Single(_) | KeyAction::Nested(_) => false,
         }
     }
 
@@ -14954,231 +14080,12 @@ impl Editor {
             && self.macro_playback.is_none()
             && !self.replaying_semantic_change
             && !matches!(action, KeyAction::Repeating(_, _))
-            && Self::key_action_is_pure_motion(action)
+            && action.is_pure_motion()
     }
 
     fn should_defer_counted_relative_motion(&self, action: &KeyAction) -> bool {
         self.relative_line_numbers_enabled()
-            && matches!(action, KeyAction::Repeating(_, repeated) if Self::key_action_is_pure_motion(repeated))
-    }
-
-    fn key_action_is_pure_motion(action: &KeyAction) -> bool {
-        match action {
-            KeyAction::Single(action) => Self::action_is_pure_motion(action),
-            KeyAction::Multiple(actions) => actions.iter().all(Self::action_is_pure_motion),
-            KeyAction::Repeating(_, action) => Self::key_action_is_pure_motion(action),
-            KeyAction::None | KeyAction::Nested(_) => false,
-        }
-    }
-
-    fn key_action_is_navigation(action: &KeyAction) -> bool {
-        match action {
-            KeyAction::Single(action) => Self::action_is_navigation(action),
-            KeyAction::Multiple(actions) => {
-                !actions.is_empty() && actions.iter().all(Self::action_is_navigation)
-            }
-            KeyAction::Repeating(_, action) => Self::key_action_is_navigation(action),
-            KeyAction::None | KeyAction::Nested(_) => false,
-        }
-    }
-
-    fn action_is_navigation(action: &Action) -> bool {
-        Self::action_is_pure_motion(action)
-            || matches!(
-                action,
-                Action::ScrollUp
-                    | Action::ScrollDown
-                    | Action::ScrollLineUp(_)
-                    | Action::ScrollLineDown(_)
-            )
-    }
-
-    fn action_is_pure_motion(action: &Action) -> bool {
-        matches!(
-            action,
-            Action::MoveUp
-                | Action::MoveDown
-                | Action::MoveLeft
-                | Action::MoveRight
-                | Action::MoveToViewportTop(_)
-                | Action::MoveToViewportMiddle
-                | Action::MoveToViewportBottom(_)
-                | Action::MoveScreenLineUp
-                | Action::MoveScreenLineDown
-                | Action::MoveToScreenLineEnd
-                | Action::MoveToScreenLineStart
-                | Action::MoveToScreenLineFirstNonBlank
-                | Action::MoveToNextWord
-                | Action::MoveToPreviousWord
-                | Action::MoveToNextBigWord
-                | Action::MoveToNextWordEnd
-                | Action::MoveToPreviousWordEnd
-                | Action::MoveToNextBigWordEnd
-                | Action::MoveToPreviousBigWord
-                | Action::MoveToPreviousBigWordEnd
-                | Action::MoveToNextParagraph
-                | Action::MoveToPreviousParagraph
-                | Action::MoveToNextSentence
-                | Action::MoveToPreviousSentence
-                | Action::MoveToNextCall
-                | Action::MoveToPreviousCall
-                | Action::MoveToNextFunction
-                | Action::MoveToPreviousFunction
-                | Action::MoveToNextClass
-                | Action::MoveToPreviousClass
-                | Action::FindCharForward { .. }
-                | Action::TillCharForward { .. }
-                | Action::FindCharBackward { .. }
-                | Action::TillCharBackward { .. }
-                | Action::RepeatCharSearch(_)
-                | Action::RepeatCharSearchOpposite(_)
-                | Action::MatchitForward
-                | Action::MatchitBackward
-                | Action::MatchitPreviousUnmatched
-                | Action::MatchitNextUnmatched
-        )
-    }
-
-    fn action_is_selection_motion(action: &Action) -> bool {
-        matches!(
-            action,
-            Action::FindNext
-                | Action::FindPrevious
-                | Action::RepeatSearch
-                | Action::RepeatSearchOpposite
-                | Action::SearchWordUnderCursor
-                | Action::MoveUp
-                | Action::MoveDown
-                | Action::MoveLeft
-                | Action::MoveRight
-                | Action::MoveToLineEnd
-                | Action::MoveToLineStart
-                | Action::MoveToFirstLineChar
-                | Action::MoveToLastLineChar
-                | Action::MoveToViewportTop(_)
-                | Action::MoveToViewportMiddle
-                | Action::MoveToViewportBottom(_)
-                | Action::MoveScreenLineUp
-                | Action::MoveScreenLineDown
-                | Action::MoveToScreenLineEnd
-                | Action::MoveToScreenLineStart
-                | Action::MoveToScreenLineFirstNonBlank
-                | Action::MoveToBottom
-                | Action::MoveToTop
-                | Action::MoveTo(_, _)
-                | Action::MoveToNextWord
-                | Action::MoveToPreviousWord
-                | Action::MoveToNextBigWord
-                | Action::MoveToNextWordEnd
-                | Action::MoveToPreviousWordEnd
-                | Action::MoveToNextBigWordEnd
-                | Action::MoveToPreviousBigWord
-                | Action::MoveToPreviousBigWordEnd
-                | Action::MoveToNextParagraph
-                | Action::MoveToPreviousParagraph
-                | Action::MoveToNextSentence
-                | Action::MoveToPreviousSentence
-                | Action::MoveToNextCall
-                | Action::MoveToPreviousCall
-                | Action::MoveToNextFunction
-                | Action::MoveToPreviousFunction
-                | Action::MoveToNextClass
-                | Action::MoveToPreviousClass
-                | Action::FindCharForward { .. }
-                | Action::TillCharForward { .. }
-                | Action::FindCharBackward { .. }
-                | Action::TillCharBackward { .. }
-                | Action::RepeatCharSearch(_)
-                | Action::RepeatCharSearchOpposite(_)
-                | Action::MoveToFilePercent(_)
-                | Action::MatchitForward
-                | Action::MatchitBackward
-                | Action::MatchitPreviousUnmatched
-                | Action::MatchitNextUnmatched
-                | Action::PageDown
-                | Action::PageUp
-                | Action::HalfPageDown(_)
-                | Action::HalfPageUp(_)
-                | Action::GoToLine(_)
-        )
-    }
-
-    fn action_is_visual_inherited(action: &Action, mode: Mode) -> bool {
-        Self::action_is_selection_motion(action)
-            || matches!(action, Action::EnterMode(Mode::Command))
-            || matches!((mode, action), (Mode::Visual, Action::SelectNextOccurrence))
-    }
-
-    fn visual_inherited_subset(action: &KeyAction, mode: Mode) -> Option<KeyAction> {
-        match action {
-            KeyAction::Single(action) if Self::action_is_visual_inherited(action, mode) => {
-                Some(KeyAction::Single(action.clone()))
-            }
-            KeyAction::Multiple(actions)
-                if !actions.is_empty()
-                    && actions
-                        .iter()
-                        .all(|action| Self::action_is_visual_inherited(action, mode)) =>
-            {
-                Some(KeyAction::Multiple(actions.clone()))
-            }
-            KeyAction::Nested(mappings) => {
-                let mappings = mappings
-                    .iter()
-                    .filter_map(|(key, action)| {
-                        Self::visual_inherited_subset(action, mode)
-                            .map(|action| (key.clone(), action))
-                    })
-                    .collect::<HashMap<_, _>>();
-                (!mappings.is_empty()).then_some(KeyAction::Nested(mappings))
-            }
-            KeyAction::Repeating(times, action) => Self::visual_inherited_subset(action, mode)
-                .map(|action| KeyAction::Repeating(*times, Box::new(action))),
-            KeyAction::None | KeyAction::Single(_) | KeyAction::Multiple(_) => None,
-        }
-    }
-
-    fn merge_key_mappings(
-        mappings: &mut HashMap<String, KeyAction>,
-        overrides: &HashMap<String, KeyAction>,
-    ) {
-        for (key, action) in overrides {
-            if let (Some(KeyAction::Nested(mappings)), KeyAction::Nested(overrides)) =
-                (mappings.get_mut(key), action)
-            {
-                Self::merge_key_mappings(mappings, overrides);
-            } else {
-                mappings.insert(key.clone(), action.clone());
-            }
-        }
-    }
-
-    fn visual_key_mappings(&self) -> HashMap<String, KeyAction> {
-        self.visual_key_mappings_for_mode(self.mode)
-    }
-
-    fn visual_key_mappings_for_mode(&self, mode: Mode) -> HashMap<String, KeyAction> {
-        let mut mappings = self
-            .config
-            .keys
-            .normal
-            .iter()
-            .filter_map(|(key, action)| {
-                Self::visual_inherited_subset(action, mode).map(|action| (key.clone(), action))
-            })
-            .collect::<HashMap<_, _>>();
-
-        Self::merge_key_mappings(&mut mappings, &self.config.keys.visual);
-        match mode {
-            Mode::VisualLine => {
-                Self::merge_key_mappings(&mut mappings, &self.config.keys.visual_line)
-            }
-            Mode::VisualBlock => {
-                Self::merge_key_mappings(&mut mappings, &self.config.keys.visual_block)
-            }
-            Mode::Visual | Mode::Normal | Mode::Insert | Mode::Command | Mode::Search => {}
-        }
-        mappings
+            && matches!(action, KeyAction::Repeating(_, repeated) if repeated.is_pure_motion())
     }
 
     #[allow(clippy::double_must_use)]
@@ -19657,7 +18564,7 @@ impl Editor {
         if let Some(input) = self.file_prefix_input(ev) {
             return Some(input);
         }
-        let visual = self.visual_key_mappings();
+        let visual = self.config.keys.visual_mappings(self.mode);
         let mapping = self.event_to_key_action(&visual, ev)?;
         Some(self.file_binding(ev, mapping))
     }
@@ -25096,14 +24003,14 @@ impl Editor {
         drop(bounds_span);
 
         if bounds_changed {
-            if Self::action_is_navigation(action) {
+            if action.is_navigation() {
                 self.render_motion_frame(buffer)?;
             } else {
                 self.render(buffer)?;
             }
         }
 
-        if self.is_visual() && Self::action_is_selection_motion(action) {
+        if self.is_visual() && action.is_selection_motion() {
             self.update_selection();
             self.render(buffer)?;
         }
@@ -25130,7 +24037,7 @@ impl Editor {
 
         // Navigation repaints its active window; other actions may affect shared
         // buffers, layout, focus, or chrome in any editor window.
-        if self.window_manager.window_count() > 1 && !Self::action_is_navigation(action) {
+        if self.window_manager.window_count() > 1 && !action.is_navigation() {
             if self.current_buffer().id() == action_buffer_id
                 && self.current_buffer().revision() != action_buffer_revision
                 && Self::action_is_batch_local(action)

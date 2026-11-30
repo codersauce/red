@@ -5,6 +5,30 @@
 //! unnamed [`crate::buffer::Buffer`] and surface-local interaction state; application
 //! commands, filesystem access, LSP notifications, and rendering remain host concerns.
 
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+/// Editor interaction mode used by keymaps, cursor styling, and selection.
+pub enum Mode {
+    /// Command-oriented navigation mode.
+    Normal,
+    /// Direct text insertion mode.
+    Insert,
+    /// Colon-command prompt.
+    Command,
+    /// Incremental search prompt.
+    Search,
+    /// Characterwise selection.
+    Visual,
+    /// Linewise selection.
+    VisualLine,
+    /// Rectangular selection.
+    VisualBlock,
+}
+
+mod register;
+pub use register::Content;
+pub(crate) use register::ContentKind;
 mod line_hunks;
 mod motion;
 mod multi_selection;

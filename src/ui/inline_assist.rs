@@ -5,8 +5,9 @@ use std::time::Instant;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor, Mode},
+    action::{Action, KeyAction},
+    editing::Mode,
+    editor::Editor,
     keyboard::is_word_backspace,
     text_layout::{LayoutOptions, TextLayout},
     theme::{Style, Theme},

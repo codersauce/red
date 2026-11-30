@@ -70,7 +70,7 @@ def main() -> None:
     git_modules = [ROOT / "plugins/git.lua", *(ROOT / "plugins/git").glob("*.lua")]
 
     facts = (
-        ("Action variants", enum_variant_count(editor, "Action")),
+        ("Action variants", enum_variant_count(ROOT / "src" / "action.rs", "Action")),
         ("PluginRequest variants", enum_variant_count(editor, "PluginRequest")),
         ("Bundled Lua plugins", len(plugins)),
         ("Git plugin lines", sum(line_count(path) for path in git_modules)),

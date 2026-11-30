@@ -8,8 +8,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::{
     buffer::Buffer,
-    editing::{TextArea, TextAreaOutcome},
-    editor::Mode,
+    editing::{Mode, TextArea, TextAreaOutcome},
     text_layout::{LayoutOptions, TextLayout},
     unicode_utils::{byte_to_grapheme, grapheme_len, grapheme_to_byte},
 };

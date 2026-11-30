@@ -4,7 +4,7 @@ use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    config::KeyAction,
+    action::KeyAction,
     theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
     ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},

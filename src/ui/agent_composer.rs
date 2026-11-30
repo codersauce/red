@@ -4,8 +4,9 @@ use crossterm::event::Event;
 use serde_json::json;
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor, Mode},
+    action::{Action, KeyAction},
+    editing::Mode,
+    editor::Editor,
     plugin_contract::dialogs::{ComposerCallback, ComposerHandle},
     text_layout::{LayoutOptions, TextLayout},
     theme::{Style, Theme},

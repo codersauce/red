@@ -34,9 +34,10 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
+    action::{Action, KeyAction},
     color::Color,
-    config::{KeyAction, PickerIconStyle, PickerIconsConfig, PickerInputPosition},
-    editor::{Action, Editor},
+    config::{PickerIconStyle, PickerIconsConfig, PickerInputPosition},
+    editor::Editor,
     highlighter::{style_info_to_highlight_spans, HighlightSpan, Highlighter, LanguageRegistry},
     keyboard::is_word_backspace,
     plugin_contract::dialogs::{PickerCallback, PickerHandle},
@@ -4358,10 +4359,11 @@ mod tests {
         PICKER_ICON_WIDTH,
     };
     use crate::{
+        action::{Action, KeyAction},
         buffer::Buffer,
         color::{contrast_ratio, Color},
-        config::{Config, KeyAction, PickerIconStyle, PickerInputPosition},
-        editor::{Action, Editor},
+        config::{Config, PickerIconStyle, PickerInputPosition},
+        editor::Editor,
         lsp::LspManager,
         plugin_contract::dialogs::{PickerCallback, PickerHandle},
         theme::{SelectionForegroundPriority, Style, Theme, TokenStyle},

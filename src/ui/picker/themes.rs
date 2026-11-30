@@ -4,7 +4,7 @@ use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 
 use super::*;
 use crate::{
-    config::AppearanceConfig, editor::ThemeBrowserAction as ThemeAction, theme::ThemeMode,
+    action::ThemeBrowserAction as ThemeAction, config::AppearanceConfig, theme::ThemeMode,
     ui::ActionBarRole,
 };
 

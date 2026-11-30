@@ -6,8 +6,8 @@ use crossterm::event::{Event, KeyCode, MouseEventKind};
 use textwrap::Options;
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor},
+    action::{Action, KeyAction},
+    editor::Editor,
     lsp::{normalized_file_path, Diagnostic, DiagnosticSeverity},
     theme::{Style, Theme},
     ui::RenderBuffer,

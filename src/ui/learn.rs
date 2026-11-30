@@ -3,8 +3,8 @@
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor},
+    action::{Action, KeyAction},
+    editor::Editor,
     learn::{Lesson, PracticeStep, TRACKS},
     theme::{Style, SurfaceCardColors, SurfaceCardPalette, SurfacePalette, Theme},
     ui::RenderBuffer,

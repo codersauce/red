@@ -20,11 +20,15 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::action::{KeyAction, Keys};
 use crate::assets;
-use crate::editor::Action;
+pub use crate::clipboard::ClipboardConfig;
 pub use crate::lsp::config::{
     default_language_servers, rust_analyzer_initialization_options, LanguageDocumentConfig,
     LanguageServerConfig, LspConfig,
+};
+pub use crate::theme::layout::{
+    PickerIconStyle, PickerIconsConfig, StatuslineConfig, StatuslineSection,
 };
 
 #[path = "config_override.rs"]
@@ -525,34 +529,6 @@ pub struct PickerConfig {
     pub icons: PickerIconsConfig,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct PickerIconsConfig {
-    #[serde(default)]
-    pub style: PickerIconStyle,
-    #[serde(default = "default_true")]
-    pub color: bool,
-}
-
-impl Default for PickerIconsConfig {
-    fn default() -> Self {
-        Self {
-            style: PickerIconStyle::NerdFont,
-            color: true,
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum PickerIconStyle {
-    Unicode,
-    #[default]
-    NerdFont,
-    Ascii,
-    None,
-}
-
 /// Configuration for the delayed keymap-prefix guide.
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub struct KeyHintsConfig {
@@ -583,171 +559,6 @@ impl Default for PickerConfig {
             input_position: PickerInputPosition::Bottom,
             tree_guides: true,
             icons: PickerIconsConfig::default(),
-        }
-    }
-}
-
-/// Configurable status-line layout.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct StatuslineConfig {
-    /// Sections rendered from the left edge toward the center.
-    #[serde(default = "default_statusline_left")]
-    pub left: Vec<StatuslineSection>,
-    /// Sections rendered from the right edge toward the center.
-    #[serde(default = "default_statusline_right")]
-    pub right: Vec<StatuslineSection>,
-    /// Icon style shared by Git and syntax sections.
-    #[serde(default)]
-    pub icons: PickerIconsConfig,
-}
-
-impl Default for StatuslineConfig {
-    fn default() -> Self {
-        Self {
-            left: default_statusline_left(),
-            right: default_statusline_right(),
-            icons: PickerIconsConfig::default(),
-        }
-    }
-}
-
-fn default_statusline_left() -> Vec<StatuslineSection> {
-    vec![
-        StatuslineSection::Mode,
-        StatuslineSection::Diagnostics,
-        StatuslineSection::GitBranch,
-        StatuslineSection::Filename,
-    ]
-}
-
-fn default_statusline_right() -> Vec<StatuslineSection> {
-    vec![
-        StatuslineSection::Position,
-        StatuslineSection::Syntax,
-        StatuslineSection::AgentActivity,
-    ]
-}
-
-/// A piece of editor context that can be placed on either status-line side.
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum StatuslineSection {
-    Mode,
-    GitBranch,
-    Filename,
-    Syntax,
-    Position,
-    Diagnostics,
-    GitChanges,
-    LspStatus,
-    CurrentSymbol,
-    Selection,
-    Recording,
-    SearchMatches,
-    Indentation,
-    Encoding,
-    LineEndings,
-    ReadOnly,
-    Modified,
-    Workspace,
-    RelativePath,
-    BufferIndex,
-    WindowIndex,
-    FileSize,
-    AgentActivity,
-    Formatter,
-    Clock,
-}
-
-impl StatuslineSection {
-    pub const ALL: [Self; 25] = [
-        Self::Mode,
-        Self::GitBranch,
-        Self::Filename,
-        Self::Syntax,
-        Self::Position,
-        Self::Diagnostics,
-        Self::GitChanges,
-        Self::LspStatus,
-        Self::CurrentSymbol,
-        Self::Selection,
-        Self::Recording,
-        Self::SearchMatches,
-        Self::Indentation,
-        Self::Encoding,
-        Self::LineEndings,
-        Self::ReadOnly,
-        Self::Modified,
-        Self::Workspace,
-        Self::RelativePath,
-        Self::BufferIndex,
-        Self::WindowIndex,
-        Self::FileSize,
-        Self::AgentActivity,
-        Self::Formatter,
-        Self::Clock,
-    ];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Mode => "mode",
-            Self::GitBranch => "git_branch",
-            Self::Filename => "filename",
-            Self::Syntax => "syntax",
-            Self::Position => "position",
-            Self::Diagnostics => "diagnostics",
-            Self::GitChanges => "git_changes",
-            Self::LspStatus => "lsp_status",
-            Self::CurrentSymbol => "current_symbol",
-            Self::Selection => "selection",
-            Self::Recording => "recording",
-            Self::SearchMatches => "search_matches",
-            Self::Indentation => "indentation",
-            Self::Encoding => "encoding",
-            Self::LineEndings => "line_endings",
-            Self::ReadOnly => "read_only",
-            Self::Modified => "modified",
-            Self::Workspace => "workspace",
-            Self::RelativePath => "relative_path",
-            Self::BufferIndex => "buffer_index",
-            Self::WindowIndex => "window_index",
-            Self::FileSize => "file_size",
-            Self::AgentActivity => "agent_activity",
-            Self::Formatter => "formatter",
-            Self::Clock => "clock",
-        }
-    }
-
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Mode => "Mode",
-            Self::GitBranch => "Git branch",
-            Self::Filename => "Filename",
-            Self::Syntax => "Syntax",
-            Self::Position => "Cursor position",
-            Self::Diagnostics => "Diagnostics",
-            Self::GitChanges => "Git changes",
-            Self::LspStatus => "LSP status",
-            Self::CurrentSymbol => "Current symbol",
-            Self::Selection => "Selection",
-            Self::Recording => "Macro recording",
-            Self::SearchMatches => "Search matches",
-            Self::Indentation => "Indentation",
-            Self::Encoding => "Encoding",
-            Self::LineEndings => "Line endings",
-            Self::ReadOnly => "Read-only",
-            Self::Modified => "Modified",
-            Self::Workspace => "Workspace",
-            Self::RelativePath => "Relative path",
-            Self::BufferIndex => "Buffer index",
-            Self::WindowIndex => "Window index",
-            Self::FileSize => "File size",
-            Self::AgentActivity => "Agent activity",
-            Self::Formatter => "Formatter",
-            Self::Clock => "Clock",
         }
     }
 }
@@ -795,41 +606,6 @@ pub enum MarkdownLinkSplitFocus {
     Source,
     /// Inspect the opened destination immediately.
     Target,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
-/// System clipboard synchronization policy.
-pub struct ClipboardConfig {
-    /// Master switch for system clipboard access.
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Copy yanked editor text to the system clipboard.
-    #[serde(default = "default_true")]
-    pub sync_on_yank: bool,
-    /// Prefer system clipboard text for paste operations.
-    #[serde(default = "default_true")]
-    pub sync_on_paste: bool,
-    /// Delivery transport, resolved again for each attached terminal.
-    #[serde(default)]
-    pub backend: crate::clipboard::ClipboardBackend,
-    /// Largest OSC 52 payload in UTF-8 bytes; native clipboard behavior is unchanged.
-    #[serde(
-        default = "crate::clipboard::default_max_bytes",
-        deserialize_with = "crate::clipboard::deserialize_max_bytes"
-    )]
-    pub max_bytes: usize,
-}
-
-impl Default for ClipboardConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            sync_on_yank: true,
-            sync_on_paste: true,
-            backend: crate::clipboard::ClipboardBackend::Auto,
-            max_bytes: crate::clipboard::default_max_bytes(),
-        }
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -2840,49 +2616,13 @@ pub fn default_false() -> bool {
     false
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-#[serde(untagged)]
-/// One configured key mapping, including prefixes and repeat counts.
-pub enum KeyAction {
-    /// Explicitly consume the mapping without an editor action.
-    None,
-    /// Execute one editor action.
-    Single(Action),
-    /// Execute actions in order.
-    Multiple(Vec<Action>),
-    /// Continue resolving a key-prefix map.
-    Nested(HashMap<String, KeyAction>),
-    /// Execute a mapping a fixed number of times.
-    Repeating(u16, Box<KeyAction>),
-}
-
-#[derive(Debug, Serialize, Deserialize, Default)]
-/// Key mappings grouped by editor mode.
-pub struct Keys {
-    /// Normal-mode mappings.
-    #[serde(default)]
-    pub normal: HashMap<String, KeyAction>,
-    /// Insert-mode mappings.
-    #[serde(default)]
-    pub insert: HashMap<String, KeyAction>,
-    /// Command-line-mode mappings.
-    #[serde(default)]
-    pub command: HashMap<String, KeyAction>,
-    /// Characterwise visual-mode mappings.
-    #[serde(default)]
-    pub visual: HashMap<String, KeyAction>,
-    /// Linewise visual-mode mappings.
-    #[serde(default)]
-    pub visual_line: HashMap<String, KeyAction>,
-    /// Blockwise visual-mode mappings.
-    #[serde(default)]
-    pub visual_block: HashMap<String, KeyAction>,
-}
-
 #[cfg(test)]
 mod test {
-    use crate::editor::{Action, Mode, SearchDirection};
     use crate::lsp::config::document;
+    use crate::{
+        action::{Action, SearchDirection},
+        editing::Mode,
+    };
     use serde_json::json;
 
     use super::*;
@@ -2922,7 +2662,7 @@ mod test {
         assert_eq!(
             loaded.config.keys.normal.get("/"),
             Some(&KeyAction::Single(Action::EnterMode(
-                crate::editor::Mode::Search
+                crate::editing::Mode::Search
             )))
         );
         let leader = loaded.config.keys.normal.get(" ").unwrap();
@@ -4033,7 +3773,10 @@ left = ["mode", "weather"]
         )
         .unwrap();
 
-        assert_eq!(loaded.config.statusline.left, default_statusline_left());
+        assert_eq!(
+            loaded.config.statusline.left,
+            StatuslineConfig::default().left
+        );
         assert!(loaded
             .diagnostics
             .iter()

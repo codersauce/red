@@ -9,8 +9,8 @@
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor},
+    action::{Action, KeyAction},
+    editor::Editor,
     keyboard::is_word_backspace,
     plugin_contract::dialogs::{ComposerCallback, ComposerHandle},
     theme::{Style, Theme},

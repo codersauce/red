@@ -10,8 +10,7 @@ use super::{
     wrap_text, ActionBar, ActionPriority, Component, UiAction,
 };
 use crate::{
-    config::KeyAction,
-    editor::Action,
+    action::{Action, KeyAction},
     keyboard::is_word_backspace,
     notification::{MessageAction, NotificationCounts, NotificationId},
     theme::Theme,

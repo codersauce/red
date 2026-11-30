@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor},
+    action::{Action, KeyAction},
+    editor::Editor,
     plugin_contract::dialogs::{PickerCallback, PickerHandle},
     theme::{Style, Theme},
     ui::RenderBuffer,

@@ -12,8 +12,8 @@ use super::{
     spinner_frame, ActionBar, ActionPriority, Component, UiAction, SPINNER_FRAME_INTERVAL_MS,
 };
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor},
+    action::{Action, KeyAction},
+    editor::Editor,
     highlighter::LanguageRegistry,
     inline_history::HistoryAction,
     keyboard::is_word_backspace,

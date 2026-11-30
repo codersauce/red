@@ -20,7 +20,7 @@ pub use workspace::WorkspaceSession;
 
 use crate::{
     agent_conversation::AgentConversationSnapshot,
-    editor::Content,
+    editing::Content,
     plugin::PanelManagerSnapshot,
     undo::{TextPosition, UndoHistory},
     window::WindowManagerSnapshot,

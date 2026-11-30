@@ -9,8 +9,8 @@ use crossterm::event::{Event, KeyCode, KeyModifiers};
 use serde_json::Value;
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor},
+    action::{Action, KeyAction},
+    editor::Editor,
     theme::{Style, Theme},
     ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},

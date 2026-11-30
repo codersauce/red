@@ -156,11 +156,11 @@ impl Component for List {
         Ok(())
     }
 
-    fn handle_event(&mut self, ev: &crossterm::event::Event) -> Option<crate::config::KeyAction> {
+    fn handle_event(&mut self, ev: &crossterm::event::Event) -> Option<crate::action::KeyAction> {
         match ev {
             crossterm::event::Event::Key(event) => match event.code {
-                crossterm::event::KeyCode::Esc => Some(crate::config::KeyAction::Single(
-                    crate::editor::Action::CloseDialog,
+                crossterm::event::KeyCode::Esc => Some(crate::action::KeyAction::Single(
+                    crate::action::Action::CloseDialog,
                 )),
                 _ => None,
             },
@@ -168,7 +168,7 @@ impl Component for List {
                 let crossterm::event::MouseEvent { kind, .. } = ev;
                 match kind {
                     crossterm::event::MouseEventKind::Down(_) => Some(
-                        crate::config::KeyAction::Single(crate::editor::Action::CloseDialog),
+                        crate::action::KeyAction::Single(crate::action::Action::CloseDialog),
                     ),
                     _ => None,
                 }

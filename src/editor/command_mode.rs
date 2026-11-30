@@ -25,7 +25,7 @@ impl Editor {
         let mappings = match mode {
             Mode::Normal => &self.config.keys.normal,
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
-                visual = self.visual_key_mappings_for_mode(mode);
+                visual = self.config.keys.visual_mappings(mode);
                 &visual
             }
             Mode::Insert | Mode::Command | Mode::Search => return None,

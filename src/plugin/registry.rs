@@ -17,7 +17,10 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::editor::{Action, EditorStateSnapshot, PluginRequest};
+use crate::{
+    action::Action,
+    editor::{EditorStateSnapshot, PluginRequest},
+};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use rayon::prelude::*;
@@ -2957,7 +2960,10 @@ fn quarantined_command_message(command: &str, plugin: &str, diagnostic: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::{Action, PluginRequest, ACTION_DISPATCHER};
+    use crate::{
+        action::Action,
+        editor::{PluginRequest, ACTION_DISPATCHER},
+    };
     use std::time::Duration;
 
     fn drain_requests() {

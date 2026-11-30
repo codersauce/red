@@ -61,7 +61,7 @@ impl Editor {
     /// particular, save, LSP, plugin, dialog and document-switch actions are
     /// deliberately absent. This list is conservative for new action variants.
     pub(super) fn action_is_batch_local(action: &Action) -> bool {
-        Self::action_is_navigation(action)
+        action.is_navigation()
             || matches!(
                 action,
                 Action::EnterMode(
@@ -382,7 +382,7 @@ impl Editor {
         // InsertBlock deliberately preserves the primary committed frame until
         // its enclosing mode transition. Its hidden row replay has its own guard.
         let owner = local
-            && !Self::action_is_navigation(action)
+            && !action.is_navigation()
             && !matches!(action, Action::InsertBlock)
             && self.edit_batch.suspended == 0
             && self.block_replay_depth == 0;
@@ -412,7 +412,7 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<bool> {
         let owner = matches!(action, KeyAction::Multiple(_) | KeyAction::Repeating(_, _))
-            && !Self::key_action_is_navigation(action)
+            && !action.is_navigation()
             && self.edit_batch.suspended == 0;
         if owner {
             self.begin_edit_batch();

@@ -24,8 +24,8 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor},
+    action::{Action, KeyAction},
+    editor::Editor,
     plugin_contract::location::{LocationColumnEncoding, OpenLocationTarget, PluginLocation},
     preferences::PickerFilterSlot,
     theme::Theme,
@@ -507,9 +507,10 @@ mod tests {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     use crate::{
+        action::KeyAction,
         buffer::Buffer,
         color::Color,
-        config::{Config, KeyAction},
+        config::Config,
         editor::Editor,
         lsp::LspManager,
         theme::{Style, Theme},
