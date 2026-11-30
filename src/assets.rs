@@ -48,7 +48,7 @@ pub(crate) const HUSK_HOST_DECLARATIONS: &str = include_str!("plugin/host_declar
 static THEMES: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/themes");
 static PLUGINS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/plugins");
 
-const BUNDLED_PLUGIN_SCHEME: &str = "red-bundled";
+pub(crate) const BUNDLED_ASSET_PREFIX: &str = "red-bundled:///";
 const STARTER_CONFIG_HEADER: &str = "# Red user config.\n# Defaults are built into this version of red.\n# Uncomment settings below to override them.\n# Uncomment the matching table header, such as [keys.normal], with any setting inside it.\n\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -283,7 +283,7 @@ pub fn bundled_plugin_specifier(name: &str) -> Option<String> {
     let path = safe_relative_path(name)?;
     PLUGINS
         .get_file(path)
-        .map(|_| format!("{BUNDLED_PLUGIN_SCHEME}:///plugins/{path}"))
+        .map(|_| format!("{BUNDLED_ASSET_PREFIX}plugins/{path}"))
 }
 
 pub(crate) fn lua_tests(id: &str) -> Vec<(String, String)> {
@@ -321,13 +321,19 @@ pub(crate) fn lua_sources() -> Vec<(&'static Path, &'static str)> {
 
 /// Resolves a private bundled plugin URI back to embedded source.
 pub fn bundled_plugin_contents(specifier: &str) -> Option<&'static str> {
-    let path = specifier.strip_prefix(&format!("{BUNDLED_PLUGIN_SCHEME}:///plugins/"))?;
+    let path = bundled_plugin_name(specifier)?;
     embedded_contents(RuntimeAssetKind::Plugin, path)
 }
 
 /// Returns whether a specifier uses Red's private embedded-plugin scheme.
 pub fn is_bundled_plugin_specifier(specifier: &str) -> bool {
-    specifier.starts_with(&format!("{BUNDLED_PLUGIN_SCHEME}:///plugins/"))
+    bundled_plugin_name(specifier).is_some()
+}
+
+fn bundled_plugin_name(specifier: &str) -> Option<&str> {
+    specifier
+        .strip_prefix(BUNDLED_ASSET_PREFIX)?
+        .strip_prefix("plugins/")
 }
 
 /// Lists effective assets and all lower-precedence shadowed sources.

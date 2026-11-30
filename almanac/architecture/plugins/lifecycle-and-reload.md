@@ -3,6 +3,9 @@ title: "Plugin Lifecycle And Reload"
 summary: "The plugin lifecycle is the registry-controlled path from discovery through activation, quarantine, callback delivery, and transactional reload."
 topics: [architecture, plugins, husk, runtime]
 sources:
+  - id: source
+    type: file
+    path: src/plugin/source.rs
   - id: registry
     type: file
     path: src/plugin/registry.rs
@@ -30,7 +33,7 @@ Activation checks are staged before Husk code runs. Dependencies must exist, req
 
 ## Activation Order And States
 
-Initialization sorts pending plugins by name and path, then defers a plugin until its declared dependencies are no longer pending [@registry]. If no progress is possible, the remaining dependency cycle is quarantined [@registry]. A plugin that passes metadata and dependency checks but declares lazy activation events or commands remains `Pending` until that trigger asks the registry to load it [@registry]. Eager plugins are read from embedded contents or the filesystem and loaded through `runtime.load_plugin_at`; success marks them `Active`, while source, compile, or activation failures produce a diagnostic `Quarantined` status [@registry].
+Initialization sorts pending plugins by name and path, then defers a plugin until its declared dependencies are no longer pending [@registry]. If no progress is possible, the remaining dependency cycle is quarantined [@registry]. A plugin that passes metadata and dependency checks but declares lazy activation events or commands remains `Pending` until that trigger asks the registry to load it [@registry]. Installation, activation and reload select a source or package by entrypoint. Bundled plugin URIs resolve to embedded source. A package manifest resolves its declared modules. Parallel startup prepares source programs ahead of ordered activation [@source] [@registry] [@runtime].
 
 The observable lifecycle states are `Pending`, `Active`, `ActiveWithReloadError`, `Disabled`, and `Quarantined` [@registry]. `ActiveWithReloadError` is used only when an already active plugin rejects a hot reload; the old VM, callbacks, commands, metadata, and state remain authoritative while the status records the failed replacement path and diagnostic [@registry].
 
@@ -44,7 +47,7 @@ Callback-scoped picker and composer delivery is intentionally consumed on termin
 
 Hot reload polls filesystem-backed plugin source and metadata with a 250 ms debounce and skips private bundled plugin specifiers [@registry]. When a changed plugin is found, the registry expands the reload set to include dependents and reloads the selected set in dependency order [@registry]. The compatibility guide states the operational contract: a replacement VM is parsed, typechecked, activated, and migrated before it replaces the live program; a bad save leaves the previous program active and records `active_with_reload_error` [@api-doc].
 
-The runtime makes that contract transactional. `load_plugin_at` compiles the replacement, calls `host.begin_reload()`, asks the Husk VM to reload the compiled plugin, then commits staged host effects only if reload succeeds; on failure it rolls back staged requests, logs, and timers, and removes the VM entry when the plugin was not previously loaded [@runtime]. During staging, process starts and kills are rejected, so a failed reload cannot leak or terminate a subprocess from `activate`, `state_import`, or `deactivate` [@runtime] [@api-doc].
+The runtime makes that contract transactional. After preparation, `activate_compiled_plugin` calls `host.begin_reload()`, asks the Husk VM to reload the compiled plugin, then commits staged host effects only if reload succeeds; on failure it rolls back staged requests, logs, and timers, and removes the VM entry when the plugin was not previously loaded [@runtime]. During staging, process starts and kills are rejected, so a failed reload cannot leak or terminate a subprocess from `activate`, `state_import`, or `deactivate` [@runtime] [@api-doc].
 
 ## Shutdown And Teardown
 

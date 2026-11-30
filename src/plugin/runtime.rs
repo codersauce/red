@@ -29,9 +29,11 @@ use std::{
 use husk_ast::{
     EnumVariantFields, File as HuskFile, ItemKind, StructField, TypeExpr, TypeExprKind,
 };
+#[cfg(test)]
+use husk_runtime::SemanticProfile;
 use husk_runtime::{
     heap_cell_size, heap_value_size, AnnotatedFunction, Callback, CompileOptions, CompiledProgram,
-    Host, PackageLimits, ResolvedPackage, SemanticProfile, Value,
+    Host, PackageLimits, ResolvedPackage, Value,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -39,7 +41,7 @@ use uuid::Uuid;
 use crate::{
     action::Action,
     assets::RuntimeAssetKind,
-    config::{Config, PluginPermissions},
+    config::PluginPermissions,
     dispatcher::Dispatcher,
     log,
     plugin::{
@@ -230,10 +232,10 @@ struct PluginPayloadSchema {
 
 pub(super) enum PreparedStartupPlugin {
     Lua(Box<lua::Plugin>),
-    Husk(Box<PreparedHuskPlugin>),
+    Husk(Box<PreparedPlugin>),
 }
 
-pub(super) struct PreparedHuskPlugin {
+pub(super) struct PreparedPlugin {
     program: CompiledProgram,
     payload_schema: PluginPayloadSchema,
 }
@@ -3925,18 +3927,9 @@ impl Runtime {
         }
         let _span = crate::perf::PerfSpan::with_detail("husk:load", name);
         let mut inner = self.inner.lock().unwrap();
-        let program = if inner.typecheck_enabled {
-            compile_plugin_source(name, &path, source)?
-        } else {
-            CompiledProgram::compile_at(
-                name,
-                &path,
-                source,
-                &CompileOptions::legacy_runtime_compatibility(),
-            )?
-        };
-        let payload_schema = PluginPayloadSchema::for_source(program.syntax());
-        Self::activate_compiled_plugin(&mut inner, name, program, payload_schema)
+        let path = super::source::plugin_display_path(&path);
+        let prepared = prepare_source(name, &path, source, inner.typecheck_enabled)?;
+        Self::activate_compiled_plugin(&mut inner, name, prepared)
     }
 
     pub(super) fn load_precompiled_plugin(
@@ -3945,20 +3938,23 @@ impl Runtime {
         prepared: PreparedStartupPlugin,
     ) -> anyhow::Result<()> {
         let prepared = match prepared {
-            PreparedStartupPlugin::Husk(p) => p,
+            PreparedStartupPlugin::Husk(p) => *p,
             PreparedStartupPlugin::Lua(p) => return self.activate_prepared_lua(name, *p),
         };
         let _span = crate::perf::PerfSpan::with_detail("husk:load", name);
         let mut inner = self.inner.lock().unwrap();
-        Self::activate_compiled_plugin(&mut inner, name, prepared.program, prepared.payload_schema)
+        Self::activate_compiled_plugin(&mut inner, name, prepared)
     }
 
     fn activate_compiled_plugin(
         inner: &mut RuntimeInner,
         name: &str,
-        program: CompiledProgram,
-        payload_schema: PluginPayloadSchema,
+        prepared: PreparedPlugin,
     ) -> anyhow::Result<()> {
+        let PreparedPlugin {
+            program,
+            payload_schema,
+        } = prepared;
         let RuntimeInner { plugins, host, .. } = inner;
         let was_loaded = plugins.contains_key(name);
         if was_loaded {
@@ -4006,16 +4002,8 @@ impl Runtime {
         let _span = crate::perf::PerfSpan::with_detail("husk:load_package", name);
         let package = ResolvedPackage::open(manifest_path, PackageLimits::default())?;
         let mut inner = self.inner.lock().unwrap();
-        let program = if inner.typecheck_enabled {
-            compile_plugin_package(name, &package)?
-        } else {
-            CompiledProgram::compile_package(
-                &package,
-                &CompileOptions::legacy_runtime_compatibility(),
-            )?
-        };
-        let payload_schema = PluginPayloadSchema::for_package(&package);
-        Self::activate_compiled_plugin(&mut inner, name, program, payload_schema)
+        let prepared = prepare_package(name, &package, inner.typecheck_enabled)?;
+        Self::activate_compiled_plugin(&mut inner, name, prepared)
     }
 
     pub fn unload_plugin(&mut self, name: &str) -> anyhow::Result<()> {
@@ -4665,74 +4653,76 @@ fn red_host_payload_schema() -> &'static PluginPayloadSchema {
     })
 }
 
-pub(super) fn compile_startup_plugin(
+fn compile_options(typecheck: bool) -> CompileOptions {
+    let options = CompileOptions::legacy_runtime_compatibility();
+    if typecheck {
+        options
+            .with_typecheck(true)
+            .with_declaration(red_host_ast().clone())
+    } else {
+        options
+    }
+}
+
+pub(super) fn prepare_startup(name:&str,path:&str,source:&str,typecheck:bool)->anyhow::Result<PreparedStartupPlugin> {
+    if lua::is_entry(path) {
+        Ok(PreparedStartupPlugin::Lua(Box::new(lua::Plugin::prepare(name,path,source)?)))
+    } else {
+        let path = super::source::plugin_display_path(path);
+        Ok(PreparedStartupPlugin::Husk(Box::new(prepare_source(name,&path,source,typecheck)?)))
+    }
+}
+
+pub(super) fn prepare_source(
     name: &str,
     path: &str,
     source: &str,
-    typecheck_enabled: bool,
-) -> anyhow::Result<PreparedStartupPlugin> {
-    if lua::is_entry(path) {
-        return Ok(PreparedStartupPlugin::Lua(Box::new(lua::Plugin::prepare(
-            name, path, source,
-        )?)));
+    typecheck: bool,
+) -> anyhow::Result<PreparedPlugin> {
+    let program = CompiledProgram::compile_at(name, path, source, &compile_options(typecheck))?;
+    if typecheck {
+        super::api::validate_parsed_source(name, path, source, program.syntax())?;
     }
-    let mut program = if typecheck_enabled {
-        compile_plugin_source(name, path, source)
-    } else {
-        CompiledProgram::compile_at(
-            name,
-            path,
-            source,
-            &CompileOptions::legacy_runtime_compatibility(),
-        )
-    }?;
     let payload_schema = PluginPayloadSchema::for_source(program.syntax());
-    program.discard_analysis();
-    Ok(PreparedStartupPlugin::Husk(Box::new(PreparedHuskPlugin {
-        program,
-        payload_schema,
-    })))
+    Ok(PreparedPlugin::new(program, payload_schema))
 }
 
-fn compile_plugin_source(name: &str, path: &str, source: &str) -> anyhow::Result<CompiledProgram> {
-    let host = red_host_ast();
-    let options = CompileOptions::legacy_runtime_compatibility()
-        .with_typecheck(true)
-        .with_profile(SemanticProfile::LegacyJavaScript)
-        .with_declaration(host.clone());
-    let program = CompiledProgram::compile_at(name, path, source, &options)?;
-    super::api::validate_parsed_source(name, path, source, program.syntax())?;
-    Ok(program)
-}
-
-fn compile_plugin_package(
+fn prepare_package(
     name: &str,
     package: &ResolvedPackage,
-) -> anyhow::Result<CompiledProgram> {
-    let host = red_host_ast();
-    let options = CompileOptions::legacy_runtime_compatibility()
-        .with_typecheck(true)
-        .with_profile(SemanticProfile::LegacyJavaScript)
-        .with_declaration(host.clone());
-    let program = CompiledProgram::compile_package(package, &options)?;
-    for module in &package.modules {
-        super::api::validate_parsed_source(
-            name,
-            &module.display_path.to_string_lossy(),
-            &module.source,
-            &module.syntax,
-        )?;
+    typecheck: bool,
+) -> anyhow::Result<PreparedPlugin> {
+    let program = CompiledProgram::compile_package(package, &compile_options(typecheck))?;
+    if typecheck {
+        for module in &package.modules {
+            super::api::validate_parsed_source(
+                name,
+                &module.display_path.to_string_lossy(),
+                &module.source,
+                &module.syntax,
+            )?;
+        }
     }
-    Ok(program)
+    Ok(PreparedPlugin::new(
+        program,
+        PluginPayloadSchema::for_package(package),
+    ))
+}
+
+impl PreparedPlugin {
+    fn new(mut program: CompiledProgram, payload_schema: PluginPayloadSchema) -> Self {
+        program.discard_analysis();
+        Self {
+            program,
+            payload_schema,
+        }
+    }
 }
 
 #[cfg(test)]
 fn validate_plugin_source(name: &str, path: &str, source: &str) -> anyhow::Result<()> {
-    compile_plugin_source(name, path, source).map(drop)
+    prepare_source(name, path, source, true).map(drop)
 }
-
-#[allow(dead_code)]
-fn _keep_config_used(_: &Config) {}
 
 #[cfg(test)]
 mod tests {

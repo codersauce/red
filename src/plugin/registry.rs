@@ -10,6 +10,8 @@
 //! callbacks, commands, and state active and records a reload error. Callers should
 //! inspect status rather than assuming a changed source file became live.
 
+use super::source::{is_husk_package, plugin_display_path, plugin_source};
+#[cfg(test)]
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -763,7 +765,7 @@ impl PluginRegistry {
                 })
                 .map(|(name, path)| {
                     let source = plugin_source(path).and_then(|source| {
-                        super::runtime::compile_startup_plugin(
+                        super::runtime::prepare_startup(
                             name,
                             path,
                             &source,
@@ -814,7 +816,7 @@ impl PluginRegistry {
                 let result = if let Some(program) = precompiled.remove(&name) {
                     program.and_then(|program| runtime.load_precompiled_plugin(&name, program))
                 } else {
-                    Box::pin(self.load_plugin(runtime, &name, &plugin)).await
+                    Box::pin(runtime.load_entry(&name, Path::new(&plugin))).await
                 };
                 match result {
                     Ok(()) => {
@@ -1064,15 +1066,6 @@ impl PluginRegistry {
             }
             _ => None,
         }
-    }
-
-    async fn load_plugin(
-        &mut self,
-        runtime: &mut Runtime,
-        name: &str,
-        path: &str,
-    ) -> anyhow::Result<()> {
-        load_script_plugin(runtime, name, path).await
     }
 
     fn prepare_rpc_plugin(
@@ -2141,7 +2134,7 @@ impl PluginRegistry {
                 return;
             }
         }
-        match Box::pin(self.load_plugin(runtime, name, path)).await {
+        match Box::pin(runtime.load_entry(name, Path::new(path))).await {
             Ok(()) => {
                 self.set_status(name.to_string(), PluginStatus::Active);
             }
@@ -2520,7 +2513,7 @@ impl PluginRegistry {
             }
             Ok(None) | Err(_) => {}
         }
-        let result = load_script_plugin(runtime, name, path).await;
+        let result = Box::pin(runtime.load_entry(name, Path::new(path))).await;
         match result {
             Ok(()) => {
                 self.set_status(name.to_string(), PluginStatus::Active);
@@ -2878,47 +2871,12 @@ fn diagnostic_stage(error: &anyhow::Error) -> &'static str {
     }
 }
 
-fn plugin_source(plugin: &str) -> anyhow::Result<Cow<'static, str>> {
-    if crate::assets::is_bundled_plugin_specifier(plugin) {
-        return crate::assets::bundled_plugin_contents(plugin)
-            .map(Cow::Borrowed)
-            .ok_or_else(|| anyhow::anyhow!("bundled plugin `{plugin}` was not found"));
-    }
-
-    if super::runtime::lua::is_entry(plugin) {
-        return Ok(Cow::Owned(super::runtime::lua::read_entry(Path::new(
-            plugin,
-        ))?));
-    }
-    Ok(Cow::Owned(fs::read_to_string(plugin)?))
-}
-
-async fn load_script_plugin(runtime: &mut Runtime, name: &str, plugin: &str) -> anyhow::Result<()> {
-    if is_husk_package(plugin) {
-        return runtime.load_plugin_package(name, Path::new(plugin)).await;
-    }
-    let source = plugin_source(plugin)?;
-    runtime.load_plugin_at(name, plugin, &source).await
-}
-
 fn is_rpc_package(plugin: &str) -> bool {
     external_rpc_package(plugin).ok().flatten().is_some()
 }
 
-fn is_husk_package(plugin: &str) -> bool {
-    !crate::assets::is_bundled_plugin_specifier(plugin)
-        && Path::new(plugin).file_name().and_then(|name| name.to_str()) == Some("Husk.toml")
-}
-
 fn is_lazy(metadata: &PluginMetadata) -> bool {
     !metadata.activation_events.is_empty()
-}
-
-fn plugin_display_path(plugin: &str) -> String {
-    plugin
-        .strip_prefix("red-bundled:///")
-        .unwrap_or(plugin)
-        .to_string()
 }
 
 /// One-line reason from a possibly multi-line quarantine diagnostic.

@@ -70,3 +70,7 @@ Session IPC owns the wire vocabulary, framing, bounds, endpoint and liveness che
 ### Architecture checks
 
 The ordinary integration suite prints package and subsystem dependencies and rejects cycles. It also checks domain-to-host edges and raw replacement calls, including qualified macro input. Production logging and its macros now have one owner. Independent review compared the explicit path graph with macOS compiler-resolved references. Both found 64 owners and zero cyclic groups after the protocol split, down from one group of 34. Moving logging into its owner also exposed logging edges to the source check. Four architecture tests passed, including synthetic cycle, conditional import and raw-mutation cases. The ADR describes the scanner’s scope and limitations.
+
+### Plugin activation
+
+Installation treated every entrypoint as a manifest, and explicit reload treated every manifest as a source file. Two end-to-end package fixtures reproduced the failures. Both now use the same entry dispatch as startup and lazy activation. Source and package preparation share compilation policy, payload schema capture and one staged activation transaction. Package validation derives command capabilities in one pass. The bundled URI has one prefix. Review checked rollback, unchecked mode, declaration lifetime and existing path semantics. The plugin and asset run passed 515 tests. Automatic child-module invalidation is a separate migration in the task pool.

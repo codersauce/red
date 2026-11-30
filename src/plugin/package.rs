@@ -312,13 +312,14 @@ impl PluginPackageManifest {
                 target.display()
             );
         }
-        if !self.uses_lua() && self.uses_command_arguments(package_root) {
+        let features = self.command_features(package_root);
+        if features.arguments {
             anyhow::ensure!(host_api_requirement_requires_at_least(
                 &self.plugin.red_api, COMMAND_ARGUMENTS_API_VERSION)?,
                 "plugin uses command arguments introduced in Red host API {COMMAND_ARGUMENTS_API_VERSION}, but manifest range `{}` includes an older supported API; declare `red_api = \"^{COMMAND_ARGUMENTS_API_VERSION}\"` or later",
                 self.plugin.red_api);
         }
-        if !self.uses_lua() && self.uses_command_scope(package_root) {
+        if features.scope {
             anyhow::ensure!(
                 host_api_requirement_requires_at_least(
                     &self.plugin.red_api,
@@ -420,40 +421,24 @@ impl PluginPackageManifest {
         validate_rpc_executables(&self.plugin.red_api, package_root, rpc)
     }
 
-    fn uses_command_arguments(&self, package_root: &Path) -> bool {
-        if let Some(manifest) = &self.plugin.husk_manifest {
-            return ResolvedPackage::open(package_root.join(manifest), PackageLimits::default())
-                .is_ok_and(|package| {
-                    package
-                        .modules
-                        .iter()
-                        .any(|module| super::api::source_uses_command_arguments(&module.syntax))
-                });
+    fn command_features(&self, package_root: &Path) -> super::api::CommandFeatures {
+        use super::api::CommandFeatures;
+        let mut features = CommandFeatures::default();
+        let Some(entry) = self.husk_entry(package_root) else {
+            return features;
+        };
+        if super::source::is_husk_package(&entry) {
+            if let Ok(package) = ResolvedPackage::open(entry, PackageLimits::default()) {
+                for module in &package.modules {
+                    features.include(&module.syntax);
+                }
+            }
+        } else if let Ok(source) = fs::read_to_string(entry) {
+            if let Some(file) = husk_parser::parse_str(&source).file {
+                features.include(&file);
+            }
         }
-        self.plugin.entry.as_ref().is_some_and(|entry| {
-            fs::read_to_string(package_root.join(entry))
-                .ok()
-                .and_then(|source| husk_parser::parse_str(&source).file)
-                .is_some_and(|file| super::api::source_uses_command_arguments(&file))
-        })
-    }
-
-    fn uses_command_scope(&self, package_root: &Path) -> bool {
-        if let Some(manifest) = &self.plugin.husk_manifest {
-            return ResolvedPackage::open(package_root.join(manifest), PackageLimits::default())
-                .is_ok_and(|package| {
-                    package
-                        .modules
-                        .iter()
-                        .any(|module| super::api::source_uses_command_scope(&module.syntax))
-                });
-        }
-        self.plugin.entry.as_ref().is_some_and(|entry| {
-            fs::read_to_string(package_root.join(entry))
-                .ok()
-                .and_then(|source| husk_parser::parse_str(&source).file)
-                .is_some_and(|file| super::api::source_uses_command_scope(&file))
-        })
+        features
     }
 
     /// Returns the absolute Husk source or package manifest used by the registry.
@@ -1198,8 +1183,17 @@ async fn validate_script_package(
     let Some(entry) = manifest.husk_entry(package_root) else {
         return Ok(());
     };
+    if manifest.plugin.husk_manifest.is_some() {
+        anyhow::ensure!(
+            super::source::is_husk_package(&entry),
+            "package manifest must be named `{}`",
+            husk_runtime::MANIFEST_FILE
+        );
+    } else if !super::source::is_husk_package(&entry) {
+        validate_package_file(package_root, entry.strip_prefix(package_root)?)?;
+    }
     Runtime::new()
-        .load_plugin_package(manifest.plugin.id.as_str(), &entry)
+        .load_entry(manifest.plugin.id.as_str(), &entry)
         .await
         .with_context(|| format!("failed to compile Husk package {}", entry.display()))
 }
@@ -2017,6 +2011,76 @@ entry = "src/main.hk"
         )
         .unwrap();
         fs::write(root.join("src/main.hk"), "pub fn activate() {}").unwrap();
+    }
+
+    #[tokio::test]
+    async fn single_file_husk_install_activates_and_reloads() {
+        assert_husk_lifecycle(false).await;
+    }
+
+    #[tokio::test]
+    async fn packaged_module_changes_activate_on_reload() {
+        assert_husk_lifecycle(true).await;
+    }
+
+    async fn assert_husk_lifecycle(packaged: bool) {
+        let config = tempfile::tempdir().unwrap();
+        let package = tempfile::tempdir().unwrap();
+        let root = package.path();
+        let entry = if packaged {
+            fs::write(
+                root.join("Husk.toml"),
+                r#"
+[package]
+name="lifecycle"
+version="0.1.0"
+entry="main.hk"
+"#,
+            )
+            .unwrap();
+            fs::write(root.join("main.hk"), "mod commands; pub fn activate() {}").unwrap();
+            r#"husk_manifest = "Husk.toml""#
+        } else {
+            r#"entry = "commands.hk""#
+        };
+        fs::write(
+            root.join(PLUGIN_MANIFEST_FILE),
+            format!(
+                r#"
+[plugin]
+id="lifecycle"
+name="Lifecycle"
+red_api="^{RED_HOST_API_VERSION}"
+version="0.1.0"
+{entry}
+"#
+            ),
+        )
+        .unwrap();
+        let commands = root.join("commands.hk");
+        let write = |name| {
+            fs::write(
+                &commands,
+                format!(r#"#[red::command(name = "{name}", title = "Test")] pub fn run() {{}}"#),
+            )
+            .unwrap()
+        };
+        write("Original");
+        let manager = PluginPackageManager::new(config.path());
+        manager.install_path(root).await.unwrap();
+        let (id, path) = manager.enabled_husk_plugins().unwrap().pop().unwrap();
+        let mut registry = crate::plugin::PluginRegistry::new();
+        registry.add(id.as_str(), path.to_str().unwrap());
+        let mut runtime = Runtime::new();
+        registry.initialize(&mut runtime).await.unwrap();
+        assert_eq!(runtime.registered_commands()[0].name, "Original");
+
+        write("Updated");
+        registry.reload(&mut runtime).await.unwrap();
+        assert_eq!(runtime.registered_commands()[0].name, "Updated");
+        fs::write(commands, "fn invalid(").unwrap();
+        registry.reload(&mut runtime).await.unwrap();
+        assert_eq!(runtime.registered_commands()[0].name, "Updated");
     }
 
     fn write_language_package(root: &Path, id: &str) {

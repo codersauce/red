@@ -30,6 +30,7 @@ mod registry;
 pub mod rpc;
 mod runtime;
 pub(crate) use runtime::lua::module_root as lua_module_root;
+mod source;
 pub mod timer_stats;
 mod tree;
 pub mod window_bar;
