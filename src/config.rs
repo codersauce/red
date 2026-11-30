@@ -1385,28 +1385,27 @@ impl Config {
 
     /// Persists the selected theme without rewriting unrelated user settings.
     pub fn persist_theme(theme_name: &str) -> anyhow::Result<()> {
-        let config_path = Self::path("config.toml");
-        let contents = fs::read_to_string(&config_path).unwrap_or_default();
-        fs::write(
-            config_path,
-            update_theme_config_contents(&contents, theme_name)?,
-        )?;
-        Ok(())
+        Self::persist_appearance(
+            &Self::path("config.toml"),
+            Some(theme_name),
+            None,
+            None,
+            None,
+        )
     }
 
     /// Persists the status-line table without rewriting unrelated user configuration.
     pub fn persist_statusline(statusline: &StatuslineConfig) -> anyhow::Result<()> {
-        let config_path = Self::path("config.toml");
-        let contents = match fs::read_to_string(&config_path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error.into()),
-        };
-        fs::write(
-            config_path,
-            update_statusline_config_contents(&contents, statusline)?,
-        )?;
-        Ok(())
+        Self::persist_statusline_at(&Self::path("config.toml"), statusline)
+    }
+
+    pub(crate) fn persist_statusline_at(
+        path: &Path,
+        statusline: &StatuslineConfig,
+    ) -> anyhow::Result<()> {
+        write_config_atomically(path, |contents| {
+            update_statusline_config_contents(contents, statusline)
+        })
     }
 
     /// Saves Copilot consent without replacing unrelated settings or a config symlink.
@@ -2389,72 +2388,23 @@ fn sanitize_deserialize_error(_error: &anyhow::Error) -> String {
     "value does not match the expected configuration type".to_string()
 }
 
-fn update_theme_config_contents(contents: &str, theme_name: &str) -> anyhow::Result<String> {
-    #[derive(Serialize)]
-    struct ThemeConfig<'a> {
-        theme: &'a str,
-    }
-
-    let replacement = toml::to_string(&ThemeConfig { theme: theme_name })?;
-    let mut updated = String::with_capacity(contents.len().max(replacement.len()));
-    let mut replaced = false;
-
-    let mut in_top_level = true;
-    for line in contents.split_inclusive('\n') {
-        if !replaced && in_top_level && is_theme_assignment(line) {
-            updated.push_str(&replacement);
-            replaced = true;
-        } else {
-            updated.push_str(line);
-        }
-
-        if starts_table_header(line) {
-            in_top_level = false;
-        }
-    }
-
-    if !replaced {
-        updated = format!("{replacement}{contents}");
-    }
-
-    Ok(updated)
+fn parse_config_for_update(contents: &str) -> anyhow::Result<toml_edit::DocumentMut> {
+    use anyhow::Context;
+    contents.parse().context("could not update config.toml")
 }
 
 fn update_statusline_config_contents(
     contents: &str,
     statusline: &StatuslineConfig,
 ) -> anyhow::Result<String> {
-    use toml_edit::{Array, DocumentMut, Item, Table, Value as EditValue};
-
-    let mut document = if contents.trim().is_empty() {
-        DocumentMut::new()
-    } else {
-        contents
-            .parse::<DocumentMut>()
-            .map_err(|error| anyhow::anyhow!("could not update config.toml: {error}"))?
-    };
-    let section_array = |sections: &[StatuslineSection]| {
-        let mut array = Array::new();
-        for section in sections {
-            array.push(section.as_str());
-        }
-        array
-    };
-
-    let mut table = Table::new();
-    table["left"] = Item::Value(EditValue::Array(section_array(&statusline.left)));
-    table["right"] = Item::Value(EditValue::Array(section_array(&statusline.right)));
-    let mut icons = Table::new();
-    icons["style"] = toml_edit::value(match statusline.icons.style {
-        PickerIconStyle::Unicode => "unicode",
-        PickerIconStyle::NerdFont => "nerd_font",
-        PickerIconStyle::Ascii => "ascii",
-        PickerIconStyle::None => "none",
-    });
-    icons["color"] = toml_edit::value(statusline.icons.color);
-    table["icons"] = Item::Table(icons);
-    document["statusline"] = Item::Table(table);
-
+    let mut document = parse_config_for_update(contents)?;
+    let mut layout = toml_edit::ser::to_document(statusline)?;
+    // Keep the editable [statusline.icons] subsection in the saved file.
+    let icons = std::mem::take(&mut layout["icons"])
+        .into_table()
+        .map_err(|_| anyhow::anyhow!("invalid statusline icons"))?;
+    layout["icons"] = toml_edit::Item::Table(icons);
+    document["statusline"] = layout.into_item();
     Ok(document.to_string())
 }
 
@@ -2465,32 +2415,76 @@ fn write_config_atomically(
     use std::io::Write;
 
     let target = match fs::symlink_metadata(path) {
+        Ok(_) if path.is_dir() => anyhow::bail!("config path is a directory"),
         Ok(_) => fs::canonicalize(path)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
         Err(error) => return Err(error.into()),
     };
-    let contents = match fs::read_to_string(&target) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error.into()),
-    };
-    let updated = update(&contents)?;
-    if updated == contents {
-        return Ok(());
-    }
     let parent = target
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    if let Ok(metadata) = fs::metadata(&target) {
-        temporary
-            .as_file()
-            .set_permissions(metadata.permissions())?;
+    // The lock name stays stable across atomic replacement. Holding a
+    // handle to the target through persist prevents replacement on Windows.
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(
+        target
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("missing config file name"))?,
+    );
+    lock_name.push(".red-lock");
+    let _lock = crate::private_storage::WorkspaceLock::try_acquire(&parent.join(lock_name))?
+        .ok_or_else(|| anyhow::anyhow!("config.toml is being updated, try again"))?;
+    let (contents, permissions) = match fs::File::open(&target) {
+        Ok(file) => {
+            let permissions = file.metadata()?.permissions();
+            (std::io::read_to_string(file)?, Some(permissions))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (String::new(), None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut updated = update(&contents)?;
+    if contents.contains("\r\n")
+        && contents
+            .split_inclusive('\n')
+            .all(|line| !line.ends_with('\n') || line.ends_with("\r\n"))
+    {
+        updated = updated.replace('\n', "\r\n");
     }
+    if updated == contents {
+        return Ok(());
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(updated.as_bytes())?;
-    temporary.persist(&target)?;
+    if let Some(permissions) = permissions {
+        // Honor write access to the file itself as well as its directory.
+        fs::OpenOptions::new().write(true).open(&target)?;
+        temporary.as_file().set_permissions(permissions)?;
+        temporary.persist(&target)?;
+    } else {
+        temporary.persist_noclobber(&target)?;
+    }
+    Ok(())
+}
+
+fn set_config_value(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    new_value: impl Into<toml_edit::Value>,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use toml_edit::Item;
+    let mut replacement = new_value.into();
+    if let Some(item) = table.get_mut(key) {
+        let value = item
+            .as_value_mut()
+            .with_context(|| format!("{key} is not a value"))?;
+        *replacement.decor_mut() = value.decor().clone();
+        *value = replacement;
+    } else {
+        table.insert(key, Item::Value(replacement));
+    }
     Ok(())
 }
 
@@ -2502,27 +2496,11 @@ fn update_appearance_config(
     dark_theme: Option<&str>,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
-    use toml_edit::{DocumentMut, Item, Table, Value};
+    use toml_edit::{Item, Table};
 
-    fn set(table: &mut dyn toml_edit::TableLike, key: &str, text: &str) -> anyhow::Result<()> {
-        let mut replacement = Value::from(text);
-        if let Some(item) = table.get_mut(key) {
-            let value = item
-                .as_value_mut()
-                .with_context(|| format!("{key} is not a value"))?;
-            *replacement.decor_mut() = value.decor().clone();
-            *value = replacement;
-        } else {
-            table.insert(key, Item::Value(replacement));
-        }
-        Ok(())
-    }
-
-    let mut document = contents
-        .parse::<DocumentMut>()
-        .context("could not update config.toml")?;
+    let mut document = parse_config_for_update(contents)?;
     if let Some(theme) = fixed_theme {
-        set(document.as_table_mut(), "theme", theme)?;
+        set_config_value(document.as_table_mut(), "theme", theme)?;
     }
     if mode.is_some() || light_theme.is_some() || dark_theme.is_some() {
         if !document.contains_key("appearance") {
@@ -2532,7 +2510,7 @@ fn update_appearance_config(
             .as_table_like_mut()
             .context("appearance is not a table")?;
         if let Some(mode) = mode {
-            set(
+            set_config_value(
                 appearance,
                 "mode",
                 match mode {
@@ -2542,10 +2520,10 @@ fn update_appearance_config(
             )?;
         }
         if let Some(theme) = light_theme {
-            set(appearance, "light_theme", theme)?;
+            set_config_value(appearance, "light_theme", theme)?;
         }
         if let Some(theme) = dark_theme {
-            set(appearance, "dark_theme", theme)?;
+            set_config_value(appearance, "dark_theme", theme)?;
         }
     }
     Ok(document.to_string())
@@ -2553,43 +2531,18 @@ fn update_appearance_config(
 
 fn update_copilot_config_contents(contents: &str, enabled: bool) -> anyhow::Result<String> {
     use anyhow::Context;
-    use toml_edit::{DocumentMut, Item, Table, Value};
+    use toml_edit::{Item, Table};
 
-    let mut document = contents
-        .parse::<DocumentMut>()
-        .context("could not update config.toml")?;
+    let mut document = parse_config_for_update(contents)?;
     if !document.contains_key("copilot") {
         document["copilot"] = Item::Table(Table::new());
     }
     let table = document["copilot"]
         .as_table_like_mut()
         .context("could not update config.toml: copilot is not a table")?;
-    if let Some(item) = table.get_mut("enabled") {
-        let value = item
-            .as_value_mut()
-            .context("could not update config.toml: copilot.enabled is not a value")?;
-        let mut replacement = Value::from(enabled);
-        *replacement.decor_mut() = value.decor().clone();
-        *value = replacement;
-    } else {
-        table.insert("enabled", toml_edit::value(enabled));
-    }
+    set_config_value(table, "enabled", enabled)
+        .context("could not update config.toml: copilot.enabled is not a value")?;
     Ok(document.to_string())
-}
-
-fn is_theme_assignment(line: &str) -> bool {
-    let line = line.trim_start();
-    if line.starts_with('#') {
-        return false;
-    }
-
-    line.strip_prefix("theme")
-        .is_some_and(|rest| rest.trim_start().starts_with('='))
-}
-
-fn starts_table_header(line: &str) -> bool {
-    let line = line.trim_start();
-    !line.starts_with('#') && line.starts_with('[')
 }
 
 /// Serde default helper for options that are enabled by default.
@@ -3093,7 +3046,8 @@ theme = "mocha.json"
 "t" = { PluginCommand = "ThemeBrowser" }
 "#;
 
-        let updated = update_theme_config_contents(contents, "kanso-zen.json").unwrap();
+        let updated =
+            update_appearance_config(contents, Some("kanso-zen.json"), None, None, None).unwrap();
 
         assert_eq!(
             updated,
@@ -3109,7 +3063,14 @@ theme = "kanso-zen.json"
 
     #[test]
     fn update_theme_config_appends_theme_when_missing() {
-        let updated = update_theme_config_contents("[keys.normal]\n", "kanso-pearl.json").unwrap();
+        let updated = update_appearance_config(
+            "[keys.normal]\n",
+            Some("kanso-pearl.json"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(updated, "theme = \"kanso-pearl.json\"\n[keys.normal]\n");
     }
@@ -3155,6 +3116,30 @@ color = false
         );
         assert_eq!(value["statusline"]["icons"]["color"].as_bool(), Some(true));
         assert_eq!(updated.matches("[statusline]").count(), 1);
+        assert!(updated.contains("[statusline.icons]"));
+    }
+
+    #[test]
+    fn config_updates_preserve_crlf_and_detect_competing_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let initial = "theme = 'red.json'\r\n# keep\r\n";
+        let first_write = write_config_atomically(&path, |_| {
+            fs::write(&path, initial)?;
+            Ok("stale".into())
+        });
+        assert!(first_write.is_err());
+        write_config_atomically(&path, |contents| {
+            assert_eq!(contents, initial);
+            assert!(Config::persist_copilot_enabled(&path, true).is_err());
+            update_appearance_config(contents, Some("latte.json"), None, None, None)
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "theme = \"latte.json\"\r\n# keep\r\n"
+        );
+        Config::persist_copilot_enabled(&path, true).unwrap();
     }
 
     #[test]

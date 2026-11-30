@@ -4509,7 +4509,7 @@ mod tests {
             Some("inline.md".to_string()),
             "plain `code` tail\n".to_string(),
         ));
-        editor.apply_theme("red.json", false).unwrap();
+        editor.apply_theme("red.json").unwrap();
         let mut frame = RenderBuffer::new(60, 12, &editor.theme.style);
         editor.render(&mut frame).unwrap();
         let window = editor.active_window_with_editor_view().unwrap();

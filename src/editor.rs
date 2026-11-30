@@ -144,6 +144,8 @@ use crate::window::CursorGoal;
 pub use crate::window::Point;
 pub use render_buffer::RenderBuffer;
 
+#[cfg(test)]
+use crate::theme::parse_vscode_theme;
 use crate::{
     action::KeyAction,
     agent_tools::{
@@ -200,7 +202,7 @@ use crate::{
         SessionVisualSelection, SessionWindowJumps, SESSION_SCHEMA_VERSION,
     },
     textobjects::{ResolvedTextObject, SyntaxObjectKind, SyntaxTextObjectService},
-    theme::{parse_vscode_theme, parse_vscode_theme_contents, Style, Theme},
+    theme::{Style, Theme},
     tutorial::{
         TutorialController, TutorialLesson, TutorialObservation, TutorialProgress, TutorialTrack,
         PRACTICE_CONTENTS,
@@ -17610,10 +17612,7 @@ impl Editor {
             let changed = self.apply_terminal_preference();
             if restored || changed {
                 let name = self.committed_theme.clone();
-                if let Err(error) = self
-                    .notify_theme_browser_change(runtime, &name, false)
-                    .await
-                {
+                if let Err(error) = self.notify_theme_change(runtime, &name, false).await {
                     log!("failed to notify plugins of restored theme: {error:#}");
                 }
             }
@@ -22148,7 +22147,7 @@ impl Editor {
                 }
                 Action::SaveStatuslineLayout(statusline) => {
                     add_to_history = false;
-                    match Config::persist_statusline(statusline) {
+                    match Config::persist_statusline_at(&self.config_path, statusline) {
                         Ok(()) => {
                             self.config.statusline = statusline.clone();
                             self.current_dialog = None;
@@ -22160,7 +22159,7 @@ impl Editor {
                         }
                         Err(error) => {
                             self.set_legacy_message(Some(format!(
-                                "could not save status-line layout: {error}"
+                                "could not save status-line layout: {error:#}"
                             )));
                         }
                     }
@@ -22538,34 +22537,15 @@ impl Editor {
                     self.handle_theme_browser_action(action, buffer, runtime)
                         .await?;
                 }
-                Action::PreviewTheme(theme_name) => {
-                    match self.apply_theme(theme_name, false) {
-                        Ok(()) => {
-                            self.refresh_plugin_snapshots(runtime, false, false, true)?;
-                            self.plugin_registry
-                                .notify(
-                                    runtime,
-                                    "theme:changed",
-                                    json!({ "name": theme_name, "persisted": false }),
-                                )
-                                .await?;
-                        }
-                        Err(err) => self.set_legacy_message(Some(err.to_string())),
-                    }
-                    self.render(buffer)?;
-                }
-                Action::SetTheme(theme_name) => {
-                    match self.apply_theme(theme_name, true) {
-                        Ok(()) => {
-                            self.refresh_plugin_snapshots(runtime, false, false, true)?;
-                            self.plugin_registry
-                                .notify(
-                                    runtime,
-                                    "theme:changed",
-                                    json!({ "name": theme_name, "persisted": true }),
-                                )
-                                .await?;
-                        }
+                Action::PreviewTheme(name) | Action::SetTheme(name) => {
+                    let persisted = matches!(action, Action::SetTheme(_));
+                    let result = if persisted {
+                        self.save_theme_choice(name, None).map(|_| ())
+                    } else {
+                        self.apply_theme(name)
+                    };
+                    match result {
+                        Ok(()) => self.notify_theme_change(runtime, name, persisted).await?,
                         Err(err) => self.set_legacy_message(Some(err.to_string())),
                     }
                     self.render(buffer)?;
@@ -26136,29 +26116,14 @@ impl Editor {
         Ok(())
     }
 
-    fn apply_theme(&mut self, theme_name: &str, update_config: bool) -> anyhow::Result<()> {
-        let (theme, highlighter) = self.prepare_theme(theme_name)?;
-        if update_config {
-            Config::persist_theme(theme_name)?;
-            self.config.theme = theme_name.to_string();
-            self.committed_theme = theme_name.to_string();
-            self.theme_preview_base = None;
-        }
-        self.install_theme(theme, highlighter);
-        Ok(())
+    fn load_theme(&self, theme_name: &str) -> anyhow::Result<Theme> {
+        crate::theme::load(theme_name, self.theme_config_dir())
     }
 
-    fn load_theme(&self, theme_name: &str) -> anyhow::Result<Theme> {
-        let Some(theme_asset) = crate::assets::resolve_theme(theme_name, self.theme_config_dir())
-        else {
-            anyhow::bail!("Theme file {} not found", theme_name);
-        };
-        let theme = if let Some(path) = theme_asset.path() {
-            parse_vscode_theme(&path.to_string_lossy())?
-        } else {
-            parse_vscode_theme_contents(&theme_asset.read_to_string()?)?
-        };
-        Ok(theme)
+    fn apply_theme(&mut self, theme_name: &str) -> anyhow::Result<()> {
+        let (theme, highlighter) = self.prepare_theme(theme_name)?;
+        self.install_theme(theme, highlighter);
+        Ok(())
     }
 
     fn prepare_theme(&self, theme_name: &str) -> anyhow::Result<(Theme, Highlighter)> {

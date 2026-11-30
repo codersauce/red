@@ -44,7 +44,7 @@ use red::logger::Logger;
 use red::lsp::{LspClient, LspManager};
 use red::preferences::PreferencesStore;
 use red::session::{SessionStore, WorkspaceSession};
-use red::theme::{parse_vscode_theme, parse_vscode_theme_contents, Theme};
+use red::theme::{parse_vscode_theme_contents, Theme};
 use red::utils::expand_user_path;
 use red::{log, run_self_check, LOGGER};
 
@@ -1345,18 +1345,6 @@ fn format_error(error: &anyhow::Error, color: bool) -> String {
     }
 }
 
-fn load_theme(theme_name: &str) -> anyhow::Result<Theme> {
-    let Some(theme_asset) = assets::resolve_theme(theme_name, &Config::config_dir()) else {
-        anyhow::bail!("Theme file {} not found", theme_name);
-    };
-
-    if let Some(path) = theme_asset.path() {
-        parse_vscode_theme(&path.to_string_lossy())
-    } else {
-        parse_vscode_theme_contents(&theme_asset.read_to_string()?)
-    }
-}
-
 fn finalize_runtime_config(
     mut loaded: LoadedConfig,
 ) -> anyhow::Result<(LoadedConfig, Theme, Option<Logger>)> {
@@ -1398,7 +1386,7 @@ fn finalize_runtime_config(
         );
     }
 
-    let theme = match load_theme(&loaded.config.theme) {
+    let theme = match red::theme::load(&loaded.config.theme, &config_dir) {
         Ok(theme) => theme,
         Err(error) => {
             loaded.add_runtime_diagnostic(
