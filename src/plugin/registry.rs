@@ -11,13 +11,14 @@
 //! inspect status rather than assuming a changed source file became live.
 
 use super::source::{is_husk_package, plugin_display_path, plugin_source};
+use super::source::{plugin_metadata_path, PluginInputs};
 #[cfg(test)]
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::{
     action::Action,
@@ -68,7 +69,7 @@ pub struct PluginRegistry {
     initialized: bool,
     statuses: HashMap<String, PluginStatus>,
     pending_plugins: usize,
-    modified_at: HashMap<String, PluginModification>,
+    inputs: HashMap<String, PluginInputs>,
     last_hot_reload_poll: Instant,
     rpc_plugins: HashMap<String, ActiveRpcPlugin>,
     rpc_activations: HashMap<String, PendingRpcPlugin>,
@@ -292,12 +293,6 @@ pub(crate) const SUPPORTED_HOST_API_VERSIONS: &[&str] = &[
     RED_HOST_API_VERSION,
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PluginModification {
-    source: Option<SystemTime>,
-    metadata: Option<SystemTime>,
-}
-
 /// One configured plugin's state, as the `:plugin-status` view shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PluginStatusRow {
@@ -376,7 +371,7 @@ impl PluginRegistry {
             initialized: false,
             statuses: HashMap::new(),
             pending_plugins: 0,
-            modified_at: HashMap::new(),
+            inputs: HashMap::new(),
             last_hot_reload_poll: Instant::now(),
             rpc_plugins: HashMap::new(),
             rpc_activations: HashMap::new(),
@@ -626,6 +621,18 @@ impl PluginRegistry {
         }
     }
 
+    fn inspect_plugin(
+        &mut self,
+        name: &str,
+        path: &str,
+    ) -> anyhow::Result<(PluginMetadata, Option<RpcPackage>)> {
+        let mut inputs = PluginInputs::default();
+        let result = plugin_metadata(name, path, &mut |path| inputs.observe(path));
+        // Probes preceding a metadata or source error are needed to detect a repair.
+        self.inputs.insert(name.to_owned(), inputs);
+        result
+    }
+
     /// Registers a plugin source and eagerly reads adjacent metadata.
     ///
     /// Metadata failures quarantine the plugin immediately but do not abort
@@ -633,11 +640,9 @@ impl PluginRegistry {
     pub fn add(&mut self, name: &str, path: &str) {
         self.plugins.push((name.to_string(), path.to_string()));
         self.set_status(name.to_string(), PluginStatus::Pending);
-        self.modified_at
-            .insert(name.to_string(), plugin_modification(path));
 
-        match plugin_metadata(name, path) {
-            Ok(metadata) => {
+        match self.inspect_plugin(name, path) {
+            Ok((metadata, _)) => {
                 self.metadata.insert(name.to_string(), metadata);
             }
             Err(error) => {
@@ -2334,12 +2339,17 @@ impl PluginRegistry {
             .filter(|(name, _)| !matches!(self.statuses.get(name), Some(PluginStatus::Disabled)))
             .map(|(name, _)| name.clone())
             .collect();
-        self.reload_selected(runtime, selected).await;
+        self.reload_selected(runtime, selected, ReloadTrigger::Explicit)
+            .await;
         Ok(())
     }
 
-    async fn reload_selected(&mut self, runtime: &mut Runtime, selected: HashSet<String>) {
-        let previous_metadata = self.metadata.clone();
+    async fn reload_selected(
+        &mut self,
+        runtime: &mut Runtime,
+        selected: HashSet<String>,
+        trigger: ReloadTrigger,
+    ) {
         let mut pending = Vec::new();
         for (name, path) in self.plugins.clone() {
             if !selected.contains(&name)
@@ -2347,48 +2357,62 @@ impl PluginRegistry {
             {
                 continue;
             }
-            if let Err(error) = self.refresh_metadata(&name, &path) {
-                let previous = self
-                    .cancel_rpc_activation(&name)
-                    .or_else(|| previous_metadata.get(&name).cloned());
-                if !self.retain_active_after_reload_error(&name, &path, previous, error.clone()) {
-                    self.quarantine(runtime, &name, &path, "metadata", error);
+            let (metadata, rpc) = match self.inspect_plugin(&name, &path) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    let error = format!("failed to load plugin metadata: {error}");
+                    let previous = self
+                        .cancel_rpc_activation(&name)
+                        .or_else(|| self.metadata.get(&name).cloned());
+                    if !self.retain_active_after_reload_error(
+                        &name,
+                        &path,
+                        previous,
+                        error.clone(),
+                    ) {
+                        self.quarantine(runtime, &name, &path, "metadata", error);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            pending.push((name, path));
+            };
+            let previous = self.metadata.insert(name.clone(), metadata);
+            pending.push(ReloadCandidate {
+                name,
+                path,
+                previous,
+                rpc,
+            });
         }
-        pending.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        pending.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.path.cmp(&right.path))
+        });
 
         while !pending.is_empty() {
             let pending_names = pending
                 .iter()
-                .map(|(name, _)| name.clone())
+                .map(|candidate| candidate.name.clone())
                 .collect::<HashSet<_>>();
             let mut deferred = Vec::new();
             let mut progressed = false;
-            for (name, path) in pending {
-                let waits_for_dependency = self.metadata.get(&name).is_some_and(|metadata| {
-                    metadata
-                        .dependencies
-                        .keys()
-                        .any(|dependency| pending_names.contains(dependency.as_str()))
-                });
+            for candidate in pending {
+                let waits_for_dependency =
+                    self.metadata.get(&candidate.name).is_some_and(|metadata| {
+                        metadata
+                            .dependencies
+                            .keys()
+                            .any(|dependency| pending_names.contains(dependency.as_str()))
+                    });
                 if waits_for_dependency {
-                    deferred.push((name, path));
+                    deferred.push(candidate);
                     continue;
                 }
-                self.reload_one_with_metadata(
-                    runtime,
-                    &name,
-                    &path,
-                    previous_metadata.get(&name).cloned(),
-                )
-                .await;
+                self.reload_one(runtime, candidate, trigger).await;
                 progressed = true;
             }
             if !progressed {
-                for (name, path) in deferred.drain(..) {
+                for ReloadCandidate { name, path, .. } in deferred.drain(..) {
                     self.quarantine(
                         runtime,
                         &name,
@@ -2411,19 +2435,15 @@ impl PluginRegistry {
         }
         self.last_hot_reload_poll = Instant::now();
         let mut affected = HashSet::new();
-        for (name, path) in self.plugins.clone() {
-            if crate::assets::is_bundled_plugin_specifier(&path) {
-                continue;
+        for (name, path) in &self.plugins {
+            if !crate::assets::is_bundled_plugin_specifier(path)
+                && (self.inputs.get(name).is_none_or(PluginInputs::changed) || runtime.modules_changed(name))
+            {
+                affected.insert(name.clone());
             }
-            let modified = plugin_modification(&path);
-            let changed = self
-                .modified_at
-                .get(&name)
-                .is_none_or(|previous| modified != *previous);
-            if changed || runtime.modules_changed(&name) {
-                self.modified_at.insert(name.clone(), modified);
-                affected.insert(name);
-            }
+        }
+        if affected.is_empty() {
+            return;
         }
 
         loop {
@@ -2447,32 +2467,23 @@ impl PluginRegistry {
             affected.extend(dependents);
         }
 
-        if !affected.is_empty() {
-            self.reload_selected(runtime, affected).await;
-        }
+        self.reload_selected(runtime, affected, ReloadTrigger::SourceChanged)
+            .await;
     }
 
-    async fn reload_one_with_metadata(
+    async fn reload_one(
         &mut self,
         runtime: &mut Runtime,
-        name: &str,
-        path: &str,
-        previous_metadata: Option<PluginMetadata>,
+        candidate: ReloadCandidate,
+        trigger: ReloadTrigger,
     ) {
-        if matches!(self.statuses.get(name), Some(PluginStatus::Disabled)) {
-            return;
-        }
+        let name = candidate.name.as_str();
+        let path = candidate.path.as_str();
+        let previous_metadata = candidate.previous;
         let was_active = matches!(
             self.statuses.get(name),
             Some(PluginStatus::Active | PluginStatus::ActiveWithReloadError { .. })
         );
-        if let Err(error) = self.refresh_metadata(name, path) {
-            if !self.retain_active_after_reload_error(name, path, previous_metadata, error.clone())
-            {
-                self.quarantine(runtime, name, path, "metadata", error);
-            }
-            return;
-        }
         let metadata = self
             .metadata
             .get(name)
@@ -2489,29 +2500,15 @@ impl PluginRegistry {
             }
             return;
         }
-        match external_rpc_package(path) {
-            Ok(Some((root, manifest))) => {
-                self.reload_rpc_plugin(
-                    runtime,
-                    name,
-                    path,
-                    &root,
-                    &manifest,
-                    previous_metadata.clone(),
-                );
-                return;
-            }
-            Err(error)
-                if self.retain_active_after_reload_error(
-                    name,
-                    path,
-                    previous_metadata.clone(),
-                    error.to_string(),
-                ) =>
-            {
-                return;
-            }
-            Ok(None) | Err(_) => {}
+        if let Some(rpc) = candidate.rpc {
+            self.reload_rpc_plugin(runtime, name, path, &rpc.0, &rpc.1, previous_metadata);
+            return;
+        }
+        if trigger == ReloadTrigger::SourceChanged
+            && is_lazy(&metadata)
+            && matches!(self.statuses.get(name), Some(PluginStatus::Pending))
+        {
+            return;
         }
         let result = Box::pin(runtime.load_entry(name, Path::new(path))).await;
         match result {
@@ -2544,13 +2541,6 @@ impl PluginRegistry {
                 }
             }
         }
-    }
-
-    fn refresh_metadata(&mut self, name: &str, path: &str) -> Result<(), String> {
-        let metadata = plugin_metadata(name, path)
-            .map_err(|error| format!("failed to load plugin metadata: {error}"))?;
-        self.metadata.insert(name.to_string(), metadata);
-        Ok(())
     }
 
     fn activation_error(&self, metadata: &PluginMetadata) -> Option<(&'static str, String)> {
@@ -2724,29 +2714,52 @@ fn decode_rpc_command_result(value: Value) -> anyhow::Result<Option<Action>> {
     Ok(result.message.map(Action::Print))
 }
 
-fn plugin_metadata_path(plugin: &str) -> Option<std::path::PathBuf> {
-    (!crate::assets::is_bundled_plugin_specifier(plugin))
-        .then(|| {
-            Path::new(plugin)
-                .parent()
-                .map(|directory| directory.join("package.json"))
-        })
-        .flatten()
+type RpcPackage = Box<(std::path::PathBuf, PluginPackageManifest)>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReloadTrigger {
+    Explicit,
+    SourceChanged,
 }
 
-fn plugin_metadata(name: &str, plugin: &str) -> anyhow::Result<PluginMetadata> {
-    if let Some((_, package)) = external_plugin_package(plugin)? {
-        return Ok(PluginMetadata::from_package(&package));
+struct ReloadCandidate {
+    name: String,
+    path: String,
+    previous: Option<PluginMetadata>,
+    rpc: Option<RpcPackage>,
+}
+
+fn plugin_metadata(
+    name: &str,
+    plugin: &str,
+    observe: &mut dyn FnMut(&Path),
+) -> anyhow::Result<(PluginMetadata, Option<RpcPackage>)> {
+    if crate::assets::is_bundled_plugin_specifier(plugin) {
+        return Ok((PluginMetadata::minimal(name.to_string()), None));
     }
+    observe(Path::new(plugin));
+    if let Some((root, package)) = external_plugin_package(plugin, observe)? {
+        let metadata = PluginMetadata::from_package(&package);
+        let rpc = package.rpc.is_some().then(|| Box::new((root, package)));
+        return Ok((metadata, rpc));
+    }
+    // Standalone Husk packages load eagerly without adjacent JSON metadata.
     if is_husk_package(plugin) {
-        // A standalone Husk package has no Red package metadata, so it loads
-        // eagerly with the same minimal metadata as a single-file plugin.
-        return Ok(PluginMetadata::minimal(name.to_string()));
+        let _ = husk_runtime::ResolvedPackage::open_observing(
+            plugin,
+            husk_runtime::PackageLimits::default(),
+            observe,
+        );
+        return Ok((PluginMetadata::minimal(name.to_string()), None));
     }
-    let Some(path) = plugin_metadata_path(plugin).filter(|path| path.exists()) else {
-        return Ok(PluginMetadata::minimal(name.to_string()));
+    let path = plugin_metadata_path(plugin)
+        .inspect(|p| observe(p))
+        .filter(|p| p.exists());
+    let metadata = match path {
+        Some(path) => PluginMetadata::from_file(&path)?,
+        None => PluginMetadata::minimal(name.to_string()),
     };
-    PluginMetadata::from_file(&path)
+    Ok((metadata, None))
 }
 
 fn is_rpc_plugin_path(path: &str) -> bool {
@@ -2755,6 +2768,7 @@ fn is_rpc_plugin_path(path: &str) -> bool {
 
 pub(super) fn external_plugin_package(
     plugin: &str,
+    observe: &mut dyn FnMut(&Path),
 ) -> anyhow::Result<Option<(std::path::PathBuf, PluginPackageManifest)>> {
     if crate::assets::is_bundled_plugin_specifier(plugin) {
         return Ok(None);
@@ -2762,11 +2776,12 @@ pub(super) fn external_plugin_package(
     let plugin_path = Path::new(plugin);
     let canonical_plugin = plugin_path.canonicalize().ok();
     for root in plugin_path.ancestors().skip(1) {
-        if !root.join(PLUGIN_MANIFEST_FILE).is_file() {
+        let manifest_path = root.join(PLUGIN_MANIFEST_FILE);
+        observe(&manifest_path);
+        if !manifest_path.is_file() {
             continue;
         }
-        let package = PluginPackageManifest::load(root)?;
-        let manifest_path = root.join(PLUGIN_MANIFEST_FILE);
+        let package = PluginPackageManifest::load_observing(root, observe)?;
         let matches_rpc = package.rpc.is_some()
             && plugin_paths_match(plugin_path, canonical_plugin.as_deref(), &manifest_path);
         if matches_rpc {
@@ -2792,30 +2807,10 @@ fn plugin_paths_match(plugin: &Path, canonical_plugin: Option<&Path>, candidate:
 fn external_rpc_package(
     plugin: &str,
 ) -> anyhow::Result<Option<(std::path::PathBuf, PluginPackageManifest)>> {
-    Ok(external_plugin_package(plugin)?.filter(|(_, manifest)| manifest.rpc.is_some()))
-}
-
-fn plugin_modification(plugin: &str) -> PluginModification {
-    if let Ok(Some((root, _))) = external_plugin_package(plugin) {
-        return PluginModification {
-            source: fs::metadata(plugin)
-                .and_then(|metadata| metadata.modified())
-                .ok(),
-            metadata: fs::metadata(root.join(PLUGIN_MANIFEST_FILE))
-                .and_then(|metadata| metadata.modified())
-                .ok(),
-        };
-    }
-    PluginModification {
-        source: fs::metadata(plugin)
-            .and_then(|metadata| metadata.modified())
-            .ok(),
-        metadata: plugin_metadata_path(plugin).and_then(|path| {
-            fs::metadata(path)
-                .and_then(|metadata| metadata.modified())
-                .ok()
-        }),
-    }
+    Ok(
+        external_plugin_package(plugin, &mut |_| {})?
+            .filter(|(_, manifest)| manifest.rpc.is_some()),
+    )
 }
 
 fn check_api_compatibility(metadata: &PluginMetadata) -> anyhow::Result<()> {
@@ -3369,6 +3364,17 @@ mod tests {
             Some(&PluginStatus::Pending)
         );
 
+        let source = husk_root.join("src/main.hk");
+        let updated = fs::read_to_string(&source)
+            .unwrap()
+            .replace("hello from external package", "revised greeting");
+        fs::write(source, updated).unwrap();
+        registry.last_hot_reload_poll = Instant::now() - Duration::from_millis(300);
+        registry.poll_hot_reload(&mut runtime).await;
+        assert_eq!(
+            registry.statuses().get("external-husk-package"),
+            Some(&PluginStatus::Pending)
+        );
         registry
             .execute(&mut runtime, "ExternalHello")
             .await
@@ -3381,7 +3387,7 @@ mod tests {
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
             PluginRequest::Action(Action::Print(message))
-                if message == "hello from external package"
+                if message == "revised greeting"
         ));
     }
 
@@ -4103,6 +4109,127 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn metadata_quarantine_watches_missing_rpc_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PLUGIN_MANIFEST_FILE);
+        fs::write(
+            &path,
+            format!(
+                r#"
+[plugin]
+id="probe"
+name="Probe"
+red_api="^{RED_HOST_API_VERSION}"
+version="0.1.0"
+[rpc]
+command="bin/tool"
+"#
+            ),
+        )
+        .unwrap();
+        let mut registry = PluginRegistry::new();
+        let path = path.to_str().unwrap();
+        assert!(registry.inspect_plugin("probe", path).is_err());
+        assert!(!registry.inputs["probe"].changed());
+        fs::create_dir(dir.path().join("bin")).unwrap();
+        fs::write(dir.path().join("bin/tool"), "").unwrap();
+        assert!(registry.inputs["probe"].changed());
+        assert!(registry.inspect_plugin("probe", path).is_ok());
+    }
+
+    #[tokio::test]
+    async fn single_file_husk_install_activates_and_reloads() {
+        assert_husk_lifecycle(false).await;
+    }
+
+    #[tokio::test]
+    async fn packaged_module_changes_activate_on_reload() {
+        assert_husk_lifecycle(true).await;
+    }
+
+    async fn assert_husk_lifecycle(packaged: bool) {
+        let config = tempfile::tempdir().unwrap();
+        let package = tempfile::tempdir().unwrap();
+        let root = package.path();
+        let entry = if packaged {
+            fs::write(
+                root.join("Husk.toml"),
+                r#"
+[package]
+name="lifecycle"
+version="0.1.0"
+entry="main.hk"
+"#,
+            )
+            .unwrap();
+            fs::write(root.join("main.hk"), "mod commands; pub fn activate() {}").unwrap();
+            r#"husk_manifest = "Husk.toml""#
+        } else {
+            r#"entry = "commands.hk""#
+        };
+        fs::write(
+            root.join(PLUGIN_MANIFEST_FILE),
+            format!(
+                r#"
+[plugin]
+id="lifecycle"
+name="Lifecycle"
+red_api="^{RED_HOST_API_VERSION}"
+version="0.1.0"
+{entry}
+"#
+            ),
+        )
+        .unwrap();
+        let commands = root.join("commands.hk");
+        let write = |name| {
+            fs::write(
+                &commands,
+                format!(r#"#[red::command(name = "{name}", title = "Test")] pub fn run() {{}}"#),
+            )
+            .unwrap()
+        };
+        write("Original");
+        let manager = crate::plugin::package::PluginPackageManager::new(config.path());
+        manager.install_path(root).await.unwrap();
+        let (id, path) = manager.enabled_husk_plugins().unwrap().pop().unwrap();
+        let mut registry = crate::plugin::PluginRegistry::new();
+        registry.add(id.as_str(), path.to_str().unwrap());
+        let mut runtime = Runtime::new();
+        registry.initialize(&mut runtime).await.unwrap();
+        assert_eq!(runtime.registered_commands()[0].name, "Original");
+
+        write("Updated");
+        poll(&mut registry, &mut runtime).await;
+        assert_eq!(runtime.registered_commands()[0].name, "Updated");
+        fs::write(&commands, "fn invalid(").unwrap();
+        poll(&mut registry, &mut runtime).await;
+        assert_eq!(runtime.registered_commands()[0].name, "Updated");
+        assert!(matches!(
+            registry.statuses().get("lifecycle"),
+            Some(PluginStatus::ActiveWithReloadError { .. })
+        ));
+        write("Repaired");
+        poll(&mut registry, &mut runtime).await;
+        assert_eq!(runtime.registered_commands()[0].name, "Repaired");
+        if packaged {
+            // A failed lookup must keep the missing source in the watch set.
+            fs::write(root.join("main.hk"), "mod missing; pub fn activate() {}").unwrap();
+            poll(&mut registry, &mut runtime).await;
+            assert_eq!(runtime.registered_commands()[0].name, "Repaired");
+            write("Discovered");
+            fs::rename(&commands, root.join("missing.hk")).unwrap();
+            poll(&mut registry, &mut runtime).await;
+            assert_eq!(runtime.registered_commands()[0].name, "Discovered");
+        }
+
+        async fn poll(registry: &mut PluginRegistry, runtime: &mut Runtime) {
+            registry.last_hot_reload_poll = Instant::now() - Duration::from_millis(300);
+            registry.poll_hot_reload(runtime).await;
+        }
+    }
+
     #[tokio::test]
     async fn broken_hot_reload_keeps_the_previous_plugin_active() {
         drain_requests();
@@ -4122,15 +4249,7 @@ mod tests {
         registry.initialize(&mut runtime).await.unwrap();
 
         fs::write(&plugin, "fn activate( {").unwrap();
-        let previous_metadata = registry.get_metadata("reload").cloned();
-        registry
-            .reload_one_with_metadata(
-                &mut runtime,
-                "reload",
-                plugin.to_str().unwrap(),
-                previous_metadata,
-            )
-            .await;
+        registry.reload(&mut runtime).await.unwrap();
         assert!(matches!(
             registry.statuses().get("reload"),
             Some(PluginStatus::ActiveWithReloadError { .. })
@@ -4373,7 +4492,7 @@ mod tests {
         );
 
         fs::write(&leaf_metadata, r#"{"name":"leaf","version":"2.0.0"}"#).unwrap();
-        registry.modified_at.remove("leaf");
+        registry.inputs.remove("leaf");
         registry.last_hot_reload_poll = Instant::now() - Duration::from_millis(300);
         registry.poll_hot_reload(&mut runtime).await;
 
@@ -4393,7 +4512,7 @@ mod tests {
         expect_quarantine_notice("root");
 
         fs::write(&leaf_metadata, r#"{"name":"leaf","version":"1.4.0"}"#).unwrap();
-        registry.modified_at.remove("leaf");
+        registry.inputs.remove("leaf");
         registry.last_hot_reload_poll = Instant::now() - Duration::from_millis(300);
         registry.poll_hot_reload(&mut runtime).await;
 
@@ -4440,7 +4559,7 @@ mod tests {
         .unwrap();
         // Avoid filesystem timestamp-resolution dependencies while still exercising the
         // production metadata/source change comparison.
-        registry.modified_at.remove("metadata");
+        registry.inputs.remove("metadata");
         registry.last_hot_reload_poll = Instant::now() - Duration::from_millis(300);
 
         registry.poll_hot_reload(&mut runtime).await;

@@ -166,6 +166,16 @@ pub struct ExtensionBundle {
 
 impl ExtensionBundle {
     pub fn open(path: impl AsRef<Path>, limits: BundleLimits) -> Result<Self, BundleError> {
+        Self::open_observing(path, limits, |_| {})
+    }
+
+    /// Resolve the bundle and observe each metadata or artifact path before accessing it.
+    pub fn open_observing(
+        path: impl AsRef<Path>,
+        limits: BundleLimits,
+        mut observe: impl FnMut(&Path),
+    ) -> Result<Self, BundleError> {
+        observe(path.as_ref());
         let unresolved_root = path.as_ref();
         reject_symlink(unresolved_root)?;
         let root = unresolved_root
@@ -179,6 +189,7 @@ impl ExtensionBundle {
         }
 
         let manifest_path = root.join(MANIFEST_FILE);
+        observe(&manifest_path);
         reject_symlink(&manifest_path)?;
         let manifest_bytes = read_bounded(&manifest_path, limits.max_manifest_bytes)?;
         let manifest_text =
@@ -189,6 +200,7 @@ impl ExtensionBundle {
         let module = manifest.validate()?;
 
         let unresolved_component = root.join(&manifest.artifact);
+        observe(&unresolved_component);
         reject_symlink(&unresolved_component)?;
         let component_path =
             unresolved_component

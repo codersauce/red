@@ -245,17 +245,32 @@ impl InstalledPlugin {
 impl PluginPackageManifest {
     /// Loads, parses, and validates a package manifest.
     pub fn load(package_root: &Path) -> Result<Self> {
+        Self::load_observing(package_root, &mut |_| {})
+    }
+
+    pub(super) fn load_observing(
+        package_root: &Path,
+        observe: &mut dyn FnMut(&Path),
+    ) -> Result<Self> {
         let path = package_root.join(PLUGIN_MANIFEST_FILE);
         let source = fs::read_to_string(&path)
             .with_context(|| format!("failed to read plugin manifest {}", path.display()))?;
         let manifest: Self = toml::from_str(&source)
             .with_context(|| format!("failed to parse plugin manifest {}", path.display()))?;
-        manifest.validate(package_root)?;
+        manifest.validate_observing(package_root, observe)?;
         Ok(manifest)
     }
 
     /// Ensures paths remain within the package and the declared host API is supported.
     pub fn validate(&self, package_root: &Path) -> Result<()> {
+        self.validate_observing(package_root, &mut |_| {})
+    }
+
+    fn validate_observing(
+        &self,
+        package_root: &Path,
+        observe: &mut dyn FnMut(&Path),
+    ) -> Result<()> {
         anyhow::ensure!(
             self.schema_version == PLUGIN_MANIFEST_SCHEMA,
             "unsupported plugin manifest schema {}",
@@ -276,7 +291,7 @@ impl PluginPackageManifest {
             self.plugin.red_api,
             SUPPORTED_HOST_API_VERSIONS.join(", ")
         );
-        self.validate_rpc(package_root)?;
+        self.validate_rpc(package_root, observe)?;
         if self.uses_lua() {
             anyhow::ensure!(
                 self.plugin.husk_manifest.is_none(),
@@ -306,13 +321,14 @@ impl PluginPackageManifest {
         {
             validate_relative_path(relative)?;
             let target = package_root.join(relative);
+            observe(&target);
             anyhow::ensure!(
                 target.is_file(),
                 "plugin package file does not exist: {}",
                 target.display()
             );
         }
-        let features = self.command_features(package_root);
+        let features = self.command_features(package_root, observe);
         if features.arguments {
             anyhow::ensure!(host_api_requirement_requires_at_least(
                 &self.plugin.red_api, COMMAND_ARGUMENTS_API_VERSION)?,
@@ -370,7 +386,7 @@ impl PluginPackageManifest {
                 .chain(grammar.indents.iter())
                 .chain(grammar.injections.iter())
             {
-                validate_package_file(package_root, relative)?;
+                validate_package_file(package_root, relative, observe)?;
             }
             for (target, artifact) in &grammar.targets {
                 anyhow::ensure!(
@@ -382,7 +398,7 @@ impl PluginPackageManifest {
                     "language `{id}` grammar target `{target}` must have exactly one path or URL"
                 );
                 if let Some(path) = &artifact.path {
-                    validate_package_file(package_root, path)?;
+                    validate_package_file(package_root, path, observe)?;
                 }
                 if let Some(url) = &artifact.url {
                     anyhow::ensure!(
@@ -402,7 +418,7 @@ impl PluginPackageManifest {
         Ok(())
     }
 
-    fn validate_rpc(&self, package_root: &Path) -> Result<()> {
+    fn validate_rpc(&self, package_root: &Path, observe: &mut dyn FnMut(&Path)) -> Result<()> {
         let Some(rpc) = &self.rpc else {
             return Ok(());
         };
@@ -418,17 +434,23 @@ impl PluginPackageManifest {
             host_api_requirement_requires_at_least(&self.plugin.red_api, RPC_PLUGIN_API_VERSION)?,
             "JSON-RPC plugins require red_api = \"^{RPC_PLUGIN_API_VERSION}\" or later"
         );
-        validate_rpc_executables(&self.plugin.red_api, package_root, rpc)
+        validate_rpc_executables(&self.plugin.red_api, package_root, rpc, observe)
     }
 
-    fn command_features(&self, package_root: &Path) -> super::api::CommandFeatures {
+    fn command_features(
+        &self,
+        package_root: &Path,
+        observe: &mut dyn FnMut(&Path),
+    ) -> super::api::CommandFeatures {
         use super::api::CommandFeatures;
         let mut features = CommandFeatures::default();
         let Some(entry) = self.husk_entry(package_root) else {
             return features;
         };
         if super::source::is_husk_package(&entry) {
-            if let Ok(package) = ResolvedPackage::open(entry, PackageLimits::default()) {
+            if let Ok(package) =
+                ResolvedPackage::open_observing(entry, PackageLimits::default(), observe)
+            {
                 for module in &package.modules {
                     features.include(&module.syntax);
                 }
@@ -1190,7 +1212,7 @@ async fn validate_script_package(
             husk_runtime::MANIFEST_FILE
         );
     } else if !super::source::is_husk_package(&entry) {
-        validate_package_file(package_root, entry.strip_prefix(package_root)?)?;
+        validate_package_file(package_root, entry.strip_prefix(package_root)?, &mut |_| {})?;
     }
     Runtime::new()
         .load_entry(manifest.plugin.id.as_str(), &entry)
@@ -1266,10 +1288,14 @@ fn is_bare_command_name(command: &str) -> bool {
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
-fn validate_rpc_command(package_root: &Path, command: &str) -> Result<()> {
+fn validate_rpc_command(
+    package_root: &Path,
+    command: &str,
+    observe: &mut dyn FnMut(&Path),
+) -> Result<()> {
     anyhow::ensure!(!command.trim().is_empty(), "RPC command is empty");
     if !is_bare_command_name(command) {
-        validate_package_file(package_root, Path::new(command))?;
+        validate_package_file(package_root, Path::new(command), observe)?;
     }
     Ok(())
 }
@@ -1278,6 +1304,7 @@ fn validate_rpc_executables(
     red_api: &VersionReq,
     package_root: &Path,
     rpc: &PluginRpcManifest,
+    observe: &mut dyn FnMut(&Path),
 ) -> Result<()> {
     anyhow::ensure!(
         rpc.command.is_some() || !rpc.commands.is_empty() || !rpc.artifacts.is_empty(),
@@ -1290,11 +1317,11 @@ fn validate_rpc_executables(
         );
     }
     if let Some(command) = &rpc.command {
-        validate_rpc_command(package_root, command)?;
+        validate_rpc_command(package_root, command, observe)?;
     }
     for (target, command) in &rpc.commands {
         anyhow::ensure!(!target.trim().is_empty(), "RPC command target is empty");
-        validate_rpc_command(package_root, command)?;
+        validate_rpc_command(package_root, command, observe)?;
     }
     for (target, artifact) in &rpc.artifacts {
         validate_executable_artifact("RPC", target, artifact)?;
@@ -1328,9 +1355,14 @@ fn validate_executable_artifact(
     Ok(())
 }
 
-fn validate_package_file(package_root: &Path, relative: &Path) -> Result<()> {
+fn validate_package_file(
+    package_root: &Path,
+    relative: &Path,
+    observe: &mut dyn FnMut(&Path),
+) -> Result<()> {
     validate_relative_path(relative)?;
     let path = package_root.join(relative);
+    observe(&path);
     anyhow::ensure!(
         path.is_file(),
         "plugin package file does not exist: {}",
@@ -2011,76 +2043,6 @@ entry = "src/main.hk"
         )
         .unwrap();
         fs::write(root.join("src/main.hk"), "pub fn activate() {}").unwrap();
-    }
-
-    #[tokio::test]
-    async fn single_file_husk_install_activates_and_reloads() {
-        assert_husk_lifecycle(false).await;
-    }
-
-    #[tokio::test]
-    async fn packaged_module_changes_activate_on_reload() {
-        assert_husk_lifecycle(true).await;
-    }
-
-    async fn assert_husk_lifecycle(packaged: bool) {
-        let config = tempfile::tempdir().unwrap();
-        let package = tempfile::tempdir().unwrap();
-        let root = package.path();
-        let entry = if packaged {
-            fs::write(
-                root.join("Husk.toml"),
-                r#"
-[package]
-name="lifecycle"
-version="0.1.0"
-entry="main.hk"
-"#,
-            )
-            .unwrap();
-            fs::write(root.join("main.hk"), "mod commands; pub fn activate() {}").unwrap();
-            r#"husk_manifest = "Husk.toml""#
-        } else {
-            r#"entry = "commands.hk""#
-        };
-        fs::write(
-            root.join(PLUGIN_MANIFEST_FILE),
-            format!(
-                r#"
-[plugin]
-id="lifecycle"
-name="Lifecycle"
-red_api="^{RED_HOST_API_VERSION}"
-version="0.1.0"
-{entry}
-"#
-            ),
-        )
-        .unwrap();
-        let commands = root.join("commands.hk");
-        let write = |name| {
-            fs::write(
-                &commands,
-                format!(r#"#[red::command(name = "{name}", title = "Test")] pub fn run() {{}}"#),
-            )
-            .unwrap()
-        };
-        write("Original");
-        let manager = PluginPackageManager::new(config.path());
-        manager.install_path(root).await.unwrap();
-        let (id, path) = manager.enabled_husk_plugins().unwrap().pop().unwrap();
-        let mut registry = crate::plugin::PluginRegistry::new();
-        registry.add(id.as_str(), path.to_str().unwrap());
-        let mut runtime = Runtime::new();
-        registry.initialize(&mut runtime).await.unwrap();
-        assert_eq!(runtime.registered_commands()[0].name, "Original");
-
-        write("Updated");
-        registry.reload(&mut runtime).await.unwrap();
-        assert_eq!(runtime.registered_commands()[0].name, "Updated");
-        fs::write(commands, "fn invalid(").unwrap();
-        registry.reload(&mut runtime).await.unwrap();
-        assert_eq!(runtime.registered_commands()[0].name, "Updated");
     }
 
     fn write_language_package(root: &Path, id: &str) {

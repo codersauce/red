@@ -29,71 +29,44 @@ fn package(manifest_extensions: &str) -> TempDir {
 }
 
 #[test]
-fn resolves_flat_and_nested_modules_in_stable_order() {
+fn resolves_flat_and_nested_modules_consistently_on_disk_and_in_embedded_packages() {
     let directory = package("");
-    fs::write(
-        directory.path().join("src/main.hk"),
-        "mod util;\nfn main() -> i32 { util::answer() }",
-    )
-    .unwrap();
-    fs::write(
-        directory.path().join("src/util.hk"),
-        "mod nested;\npub fn answer() -> i32 { nested::value() }",
-    )
-    .unwrap();
-    fs::create_dir(directory.path().join("src/util")).unwrap();
-    fs::create_dir(directory.path().join("src/util/nested")).unwrap();
-    fs::write(
-        directory.path().join("src/util/nested/mod.hk"),
-        "pub fn value() -> i32 { 42 }",
-    )
-    .unwrap();
-
-    let resolved =
-        ResolvedPackage::open(directory.path().join("Husk.toml"), PackageLimits::default())
-            .unwrap();
-    assert_eq!(
-        resolved
-            .modules
-            .iter()
-            .map(|module| module.module_path.join("::"))
-            .collect::<Vec<_>>(),
-        vec!["", "util", "util::nested"]
-    );
-    assert_eq!(
-        discover_manifest(directory.path().join("src/util/nested/mod.hk")).unwrap(),
-        directory.path().join("Husk.toml").canonicalize().unwrap()
-    );
-}
-
-#[test]
-fn resolves_embedded_modules_in_stable_order() {
-    let manifest = r#"
-        schema_version = 1
-
-        [package]
-        name = "embedded-example"
-        version = "0.1.0"
-        entry = "src/main.hk"
-    "#;
+    let manifest = directory.path().join("Husk.toml");
+    let files = [
+        (
+            "src/main.hk",
+            "mod util;\nfn main() -> i32 { util::answer() }",
+        ),
+        (
+            "src/util.hk",
+            "mod nested;\npub fn answer() -> i32 { nested::value() }",
+        ),
+        ("src/util/nested/mod.hk", "pub fn value() -> i32 { 42 }"),
+    ];
+    for (path, source) in files {
+        let path = directory.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+    let disk = ResolvedPackage::open(&manifest, PackageLimits::default()).unwrap();
     let resolved = ResolvedPackage::from_sources(
         "embedded/example",
-        manifest,
-        &[
-            (
-                "src/main.hk",
-                "mod util;\nfn main() -> i32 { util::answer() }",
-            ),
-            (
-                "src/util.hk",
-                "mod nested;\npub fn answer() -> i32 { nested::value() }",
-            ),
-            ("src/util/nested/mod.hk", "pub fn value() -> i32 { 42 }"),
-        ],
+        &fs::read_to_string(&manifest).unwrap(),
+        &files,
         PackageLimits::default(),
     )
     .unwrap();
-
+    assert_eq!(
+        discover_manifest(directory.path().join("src/util/nested/mod.hk")).unwrap(),
+        manifest.canonicalize().unwrap()
+    );
+    assert_eq!(disk.modules.len(), resolved.modules.len());
+    for (a, b) in disk.modules.iter().zip(&resolved.modules) {
+        assert_eq!(a.module_path, b.module_path);
+        assert_eq!(a.display_path, b.display_path);
+        assert_eq!(a.source, b.source);
+        assert_eq!(a.syntax, b.syntax);
+    }
     assert_eq!(
         resolved
             .modules

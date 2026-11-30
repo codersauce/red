@@ -665,7 +665,7 @@ impl Runtime {
             .lua_inputs
             .insert(name.into(), inputs);
         let candidate = candidate?;
-        if let Some((_, m)) = crate::plugin::registry::external_plugin_package(path)? {
+        if let Some((_, m)) = crate::plugin::registry::external_plugin_package(path,&mut |_|{})? {
             candidate.validate_manifest(&m)?;
         }
         self.activate_prepared_lua(name, candidate)

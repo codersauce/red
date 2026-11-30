@@ -1,12 +1,14 @@
 //! Deterministic resolution of filesystem and embedded Husk packages and their declarations.
 
 mod declarations;
+mod resolver;
 pub use declarations::{
     module_declaration_ast, module_declaration_source, source_module_descriptors,
 };
+use resolver::{ModuleFiles, ModuleResolver};
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     fmt,
     fs::{self, File},
     io::{self, Read},
@@ -14,7 +16,7 @@ use std::{
     sync::Arc,
 };
 
-use husk_ast::{File as AstFile, ItemKind, SetFilePath};
+use husk_ast::File as AstFile;
 use husk_extension::{BundleLimits, ExtensionBundle};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -203,7 +205,19 @@ impl ResolvedPackage {
         manifest_path: impl AsRef<Path>,
         limits: PackageLimits,
     ) -> Result<Self, PackageError> {
+        Self::open_observing(manifest_path, limits, |_| {})
+    }
+
+    /// Resolve from disk, visiting input paths before probing them. Missing
+    /// alternatives are included so a watcher can retry after an error or
+    /// detect a new ambiguous module. Observations survive failed resolution.
+    pub fn open_observing(
+        manifest_path: impl AsRef<Path>,
+        limits: PackageLimits,
+        mut observe: impl FnMut(&Path),
+    ) -> Result<Self, PackageError> {
         let unresolved_manifest = manifest_path.as_ref();
+        observe(unresolved_manifest);
         reject_symlink(unresolved_manifest)?;
         let manifest_path =
             unresolved_manifest
@@ -230,6 +244,7 @@ impl ResolvedPackage {
         let manifest = PackageManifest::parse(manifest_source)?;
 
         let entry_unresolved = root.join(&manifest.package.entry);
+        observe(&entry_unresolved);
         reject_symlink(&entry_unresolved)?;
         let entry = entry_unresolved
             .canonicalize()
@@ -251,7 +266,8 @@ impl ResolvedPackage {
                 path: entry.clone(),
                 source,
             })?;
-        let mut resolver = ModuleResolver::new(source_root.clone(), limits);
+        let mut resolver =
+            ModuleResolver::new(ModuleFiles::Disk(&mut observe), source_root.clone(), limits);
         resolver.resolve(Vec::new(), entry)?;
         let modules = resolver.finish();
 
@@ -260,6 +276,7 @@ impl ResolvedPackage {
             .values()
             .any(|source| matches!(source, ExtensionSource::Crate(_)))
         {
+            observe(&root.join(LOCK_FILE));
             Some(read_package_lock(
                 &root.join(LOCK_FILE),
                 limits.max_lock_bytes,
@@ -293,6 +310,7 @@ impl ResolvedPackage {
                 }
             };
             let unresolved = root.join(&source);
+            observe(&unresolved);
             reject_symlink(&unresolved)?;
             let canonical = unresolved
                 .canonicalize()
@@ -303,11 +321,10 @@ impl ResolvedPackage {
             if !canonical.starts_with(&root) {
                 return Err(PackageError::PathEscapesRoot(canonical));
             }
-            let bundle = ExtensionBundle::open(&canonical, limits.bundle).map_err(|source| {
-                PackageError::Extension {
-                    name: name.clone(),
-                    source,
-                }
+            let bundle = ExtensionBundle::open_observing(&canonical, limits.bundle, &mut observe)
+                .map_err(|source| PackageError::Extension {
+                name: name.clone(),
+                source,
             })?;
             if bundle.manifest().name != *name {
                 return Err(PackageError::InvalidManifest {
@@ -377,7 +394,7 @@ impl ResolvedPackage {
             let path = PathBuf::from(path);
             validate_local_path(&path, "embedded source")?;
             if sources
-                .insert(path.clone(), Arc::<str>::from(*source))
+                .insert(display_root.join(&path), Arc::<str>::from(*source))
                 .is_some()
             {
                 return Err(PackageError::InvalidManifest {
@@ -386,13 +403,14 @@ impl ResolvedPackage {
             }
         }
 
-        let entry = manifest.package.entry.clone();
+        let entry = display_root.join(&manifest.package.entry);
         if !sources.contains_key(&entry) {
-            return Err(PackageError::NotFile(display_root.join(entry)));
+            return Err(PackageError::NotFile(entry));
         }
-        let source_root = display_root.join(entry.parent().unwrap_or(Path::new("")));
+        let source_root =
+            display_root.join(manifest.package.entry.parent().unwrap_or(Path::new("")));
         let mut resolver =
-            EmbeddedModuleResolver::new(display_root.clone(), source_root.clone(), sources, limits);
+            ModuleResolver::new(ModuleFiles::Embedded(sources), source_root.clone(), limits);
         resolver.resolve(Vec::new(), entry)?;
         let modules = resolver.finish();
         let lock = PackageLock::empty(
@@ -414,12 +432,7 @@ impl ResolvedPackage {
 
     pub fn enforce_lock(&self) -> Result<(), PackageError> {
         let path = self.root.join(LOCK_FILE);
-        reject_symlink(&path)?;
-        let bytes = read_bounded(&path, self.limits.max_lock_bytes)?;
-        let source = std::str::from_utf8(&bytes).map_err(|error| PackageError::InvalidLock {
-            message: format!("lock file is not UTF-8: {error}"),
-        })?;
-        let actual = PackageLock::parse(source)?;
+        let actual = read_package_lock(&path, self.limits.max_lock_bytes)?;
         if actual != self.lock {
             return Err(PackageError::LockChanged {
                 path,
@@ -670,301 +683,6 @@ fn read_package_lock(path: &Path, maximum: u64) -> Result<PackageLock, PackageEr
         message: format!("lock file is not UTF-8: {error}"),
     })?;
     PackageLock::parse(source)
-}
-
-struct ModuleResolver {
-    source_root: PathBuf,
-    limits: PackageLimits,
-    modules: BTreeMap<Vec<String>, SourceModule>,
-    canonical_owners: HashMap<PathBuf, Vec<String>>,
-    stack: Vec<(Vec<String>, PathBuf)>,
-}
-
-struct EmbeddedModuleResolver {
-    display_root: PathBuf,
-    source_root: PathBuf,
-    sources: BTreeMap<PathBuf, Arc<str>>,
-    limits: PackageLimits,
-    modules: BTreeMap<Vec<String>, SourceModule>,
-}
-
-impl EmbeddedModuleResolver {
-    fn new(
-        display_root: PathBuf,
-        source_root: PathBuf,
-        sources: BTreeMap<PathBuf, Arc<str>>,
-        limits: PackageLimits,
-    ) -> Self {
-        Self {
-            display_root,
-            source_root,
-            sources,
-            limits,
-            modules: BTreeMap::new(),
-        }
-    }
-
-    fn resolve(
-        &mut self,
-        module_path: Vec<String>,
-        source_path: PathBuf,
-    ) -> Result<(), PackageError> {
-        if self.modules.len() >= self.limits.max_modules {
-            return Err(PackageError::TooManyModules {
-                maximum: self.limits.max_modules,
-            });
-        }
-        let canonical_path = self.display_root.join(&source_path);
-        if self.modules.contains_key(&module_path) {
-            let module = display_module(&module_path);
-            return Err(PackageError::DuplicateModuleFile {
-                path: canonical_path,
-                first: module.clone(),
-                second: module,
-            });
-        }
-        let source = self
-            .sources
-            .get(&source_path)
-            .cloned()
-            .ok_or_else(|| PackageError::NotFile(canonical_path.clone()))?;
-        let source_bytes = u64::try_from(source.len()).unwrap_or(u64::MAX);
-        if source_bytes > self.limits.max_source_bytes {
-            return Err(PackageError::TooLarge {
-                path: canonical_path,
-                actual: source_bytes,
-                maximum: self.limits.max_source_bytes,
-            });
-        }
-        let parsed = husk_parser::parse_str(&source);
-        if !parsed.errors.is_empty() {
-            return Err(PackageError::Parse {
-                path: canonical_path,
-                errors: parsed
-                    .errors
-                    .into_iter()
-                    .map(|error| {
-                        format!(
-                            "{} at {}..{}",
-                            error.message, error.span.range.start, error.span.range.end
-                        )
-                    })
-                    .collect(),
-            });
-        }
-        let mut syntax = parsed.file.expect("parser returns a file");
-        let display_path = canonical_path
-            .strip_prefix(&self.source_root)
-            .unwrap_or(&canonical_path)
-            .to_path_buf();
-        let ast_path = Arc::<str>::from(display_path.to_string_lossy().as_ref());
-        for item in &mut syntax.items {
-            item.set_file_path(Arc::clone(&ast_path));
-        }
-        let child_names = syntax
-            .items
-            .iter()
-            .filter_map(|item| match &item.kind {
-                ItemKind::Mod { name } => Some(name.name.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-
-        self.modules.insert(
-            module_path.clone(),
-            SourceModule {
-                module_path: module_path.clone(),
-                canonical_path,
-                display_path,
-                source,
-                syntax,
-            },
-        );
-
-        let child_base = module_child_base(&source_path, module_path.is_empty());
-        for child_name in child_names {
-            let flat = child_base.join(format!("{child_name}.hk"));
-            let nested = child_base.join(&child_name).join("mod.hk");
-            let selected = match (
-                self.sources.contains_key(&flat),
-                self.sources.contains_key(&nested),
-            ) {
-                (true, false) => flat,
-                (false, true) => nested,
-                (true, true) => {
-                    return Err(PackageError::AmbiguousModule {
-                        module: child_name,
-                        flat: self.display_root.join(flat),
-                        nested: self.display_root.join(nested),
-                    });
-                }
-                (false, false) => {
-                    return Err(PackageError::MissingModule {
-                        module: child_name,
-                        flat: self.display_root.join(flat),
-                        nested: self.display_root.join(nested),
-                    });
-                }
-            };
-            let mut child_path = module_path.clone();
-            child_path.push(child_name);
-            self.resolve(child_path, selected)?;
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> Vec<SourceModule> {
-        self.modules.into_values().collect()
-    }
-}
-
-impl ModuleResolver {
-    fn new(source_root: PathBuf, limits: PackageLimits) -> Self {
-        Self {
-            source_root,
-            limits,
-            modules: BTreeMap::new(),
-            canonical_owners: HashMap::new(),
-            stack: Vec::new(),
-        }
-    }
-
-    fn resolve(
-        &mut self,
-        module_path: Vec<String>,
-        source_path: PathBuf,
-    ) -> Result<(), PackageError> {
-        if self.modules.len() >= self.limits.max_modules {
-            return Err(PackageError::TooManyModules {
-                maximum: self.limits.max_modules,
-            });
-        }
-        let canonical = source_path
-            .canonicalize()
-            .map_err(|source| PackageError::Io {
-                path: source_path.clone(),
-                source,
-            })?;
-        if !canonical.starts_with(&self.source_root) {
-            return Err(PackageError::PathEscapesRoot(canonical));
-        }
-        if let Some(index) = self
-            .stack
-            .iter()
-            .position(|(_, active)| active == &canonical)
-        {
-            let mut cycle = self.stack[index..]
-                .iter()
-                .map(|(path, _)| display_module(path))
-                .collect::<Vec<_>>();
-            cycle.push(display_module(&module_path));
-            return Err(PackageError::ModuleCycle(cycle));
-        }
-        if let Some(first) = self.canonical_owners.get(&canonical) {
-            return Err(PackageError::DuplicateModuleFile {
-                path: canonical,
-                first: display_module(first),
-                second: display_module(&module_path),
-            });
-        }
-        reject_symlink(&source_path)?;
-        let bytes = read_bounded(&canonical, self.limits.max_source_bytes)?;
-        let source = String::from_utf8(bytes).map_err(|error| PackageError::InvalidSource {
-            path: canonical.clone(),
-            message: error.to_string(),
-        })?;
-        let parsed = husk_parser::parse_str(&source);
-        if !parsed.errors.is_empty() {
-            return Err(PackageError::Parse {
-                path: canonical,
-                errors: parsed
-                    .errors
-                    .into_iter()
-                    .map(|error| {
-                        format!(
-                            "{} at {}..{}",
-                            error.message, error.span.range.start, error.span.range.end
-                        )
-                    })
-                    .collect(),
-            });
-        }
-        let mut syntax = parsed.file.expect("parser returns a file");
-        let display_path = canonical
-            .strip_prefix(&self.source_root)
-            .unwrap_or(&canonical)
-            .to_path_buf();
-        let ast_path = Arc::<str>::from(display_path.to_string_lossy().as_ref());
-        for item in &mut syntax.items {
-            item.set_file_path(Arc::clone(&ast_path));
-        }
-        let child_names = syntax
-            .items
-            .iter()
-            .filter_map(|item| match &item.kind {
-                ItemKind::Mod { name } => Some(name.name.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-
-        self.canonical_owners
-            .insert(canonical.clone(), module_path.clone());
-        self.stack.push((module_path.clone(), canonical.clone()));
-        self.modules.insert(
-            module_path.clone(),
-            SourceModule {
-                module_path: module_path.clone(),
-                canonical_path: canonical.clone(),
-                display_path,
-                source: Arc::from(source),
-                syntax,
-            },
-        );
-
-        let child_base = module_child_base(&canonical, module_path.is_empty());
-        for child_name in child_names {
-            let flat = child_base.join(format!("{child_name}.hk"));
-            let nested = child_base.join(&child_name).join("mod.hk");
-            let flat_exists = flat.is_file();
-            let nested_exists = nested.is_file();
-            let selected = match (flat_exists, nested_exists) {
-                (true, false) => flat,
-                (false, true) => nested,
-                (true, true) => {
-                    return Err(PackageError::AmbiguousModule {
-                        module: child_name,
-                        flat,
-                        nested,
-                    });
-                }
-                (false, false) => {
-                    return Err(PackageError::MissingModule {
-                        module: child_name,
-                        flat,
-                        nested,
-                    });
-                }
-            };
-            let mut child_path = module_path.clone();
-            child_path.push(child_name);
-            self.resolve(child_path, selected)?;
-        }
-        self.stack.pop();
-        Ok(())
-    }
-
-    fn finish(self) -> Vec<SourceModule> {
-        self.modules.into_values().collect()
-    }
-}
-
-fn module_child_base(path: &Path, root: bool) -> PathBuf {
-    let parent = path.parent().expect("source file has a parent");
-    if root || path.file_name().and_then(|name| name.to_str()) == Some("mod.hk") {
-        parent.to_path_buf()
-    } else {
-        parent.join(path.file_stem().expect("source file has a stem"))
-    }
 }
 
 fn display_module(path: &[String]) -> String {
