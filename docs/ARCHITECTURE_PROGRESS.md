@@ -1,0 +1,12 @@
+# Architecture progress
+
+The [system map](../almanac/architecture/system-map.md) routes changes to owners. [ADR 0010](adr/0010-subsystem-dependencies.md) records the dependency policy. The [task pool](ARCHITECTURE_TASKS.md) holds pending work and product decisions.
+
+## Baseline at `8a53255d`
+
+- On macOS arm64 with rustc 1.99.1, `cargo test --locked --workspace --all-features --no-fail-fast` reported 4,541 passing tests and three ignored manual performance measurements. The command also ran the harness-free RPC target. The test profile used CI's `line-tables-only` debug setting.
+- `python3 scripts/repository_inventory.py` counted 414 actions, 133 plugin requests and 13 bundled Husk plugins. The workspace contained 20 packages. The separate vendor and standalone smoke workspaces have independent checks.
+- The initial Rust scan compared token sequences in 6,977 function bodies under `src/`, `crates/` and `tools/`, excluding test modules and test files. Reviewers traced callers in the editor, services and language/runtime before selecting candidates. Similar token sequences were leads for checking semantics.
+- The top-level production graph had one cycle group containing 34 modules. Important reverse edges included `editing → editor` for mode, `session → editor` for registers, `lsp → editor` for instrumentation, `config → editor` for actions, and `highlighter → editor` for captures. Package analysis reached the VM for declaration generation.
+
+## Completed batches
