@@ -108,3 +108,9 @@ Lexing café panicked at a continuation byte. Tokens now take their end from the
 ### Numeric protocol contracts
 
 The nine numeric LSP enums declared every wire number twice. One declaration now generates both conversions with the existing Serde behavior and error text. Capabilities that advertise every supported value use generated catalogs. The symbol catalog also provides the labels sent to plugins, with the established Unknown fallback. Independent review compared all 66 values and five capability lists in order. Tests round-trip each complete range and reject values just outside it. The focused symbol and contract run passed 33 tests.
+
+### Transport framing and connection ownership
+
+Detach, RPC, Codex, LSP and plugin companions now use one async bounded line reader. Each protocol retains its delimiter, final EOF and size policy. Codex drains an oversized response while retaining its request ID and full size. Four LSP senders use one byte-counted frame writer. Line-delimited JSON encoding and completed writes are shared. The independent synchronous Husk language server limits header reads before allocation. Fragmented and Unicode fixtures exercise the boundaries.
+
+Review found that draining an oversized companion progress line could leave an old terminal reply on a reusable stream. A companion call now owns its process until it receives a matching terminal response. The timeout covers writing and reading, and only a synchronized stream returns to the pool. A child-process fixture checks a structured application error, progress and success, oversized progress, a valid final unterminated response and cancellation. The revised focused run passed 117 tests.

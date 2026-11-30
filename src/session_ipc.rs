@@ -5,7 +5,7 @@ pub use endpoint::*;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufRead, AsyncWrite};
 
 /// Current wire version of Red's detachable-core IPC protocol.
 pub const IPC_PROTOCOL_VERSION: u32 = 5;
@@ -275,29 +275,14 @@ where
     R: AsyncBufRead + Unpin,
     T: DeserializeOwned,
 {
+    use crate::framing::{read_line, LineEnd};
     let mut bytes = Vec::new();
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            anyhow::ensure!(bytes.is_empty(), "detach IPC frame ended before newline");
-            return Ok(None);
-        }
-        let consumed = available
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(available.len(), |index| index + 1);
-        anyhow::ensure!(
-            bytes.len().saturating_add(consumed) <= MAX_FRAME_BYTES,
-            "detach IPC frame is too large"
-        );
-        let complete = available[consumed - 1] == b'\n';
-        bytes.extend_from_slice(&available[..consumed]);
-        reader.consume(consumed);
-        if complete {
-            break;
-        }
+    match read_line(reader, &mut bytes, MAX_FRAME_BYTES).await? {
+        LineEnd::Eof if bytes.is_empty() => Ok(None),
+        LineEnd::Eof => anyhow::bail!("detach IPC frame ended before newline"),
+        LineEnd::Limit => anyhow::bail!("detach IPC frame is too large"),
+        LineEnd::Newline => Ok(Some(serde_json::from_slice(&bytes)?)),
     }
-    Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
 pub(crate) async fn read_frame_with_timeout<R, T>(
@@ -333,16 +318,15 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let bytes = serde_json::to_vec(value)?;
+    let bytes = crate::framing::json_line(value)?;
     anyhow::ensure!(
-        bytes.len() < MAX_FRAME_BYTES,
+        bytes.len() <= MAX_FRAME_BYTES,
         "detach IPC frame is too large"
     );
-    tokio::time::timeout(CLIENT_WRITE_TIMEOUT, async {
-        writer.write_all(&bytes).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await
-    })
+    tokio::time::timeout(
+        CLIENT_WRITE_TIMEOUT,
+        crate::framing::write_frame(writer, &bytes),
+    )
     .await
     .map_err(|_| anyhow::anyhow!("detach IPC client write timed out"))??;
     Ok(())

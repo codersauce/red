@@ -35,6 +35,7 @@ pub mod editing;
 pub mod editor;
 pub mod explore;
 pub mod formatter;
+mod framing;
 mod grammar;
 pub mod headless;
 pub mod highlighter;

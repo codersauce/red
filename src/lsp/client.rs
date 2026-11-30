@@ -24,7 +24,7 @@ use std::{
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter},
+    io::{AsyncBufRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
     process::{ChildStdin, Command as TokioCommand},
     sync::mpsc::{self, error::TryRecvError},
 };
@@ -490,29 +490,14 @@ async fn read_bounded_line(
     reader: &mut (impl AsyncBufRead + Unpin),
     limit: usize,
 ) -> Result<Option<Vec<u8>>, LspError> {
+    use crate::framing::{read_line, LineEnd};
     let mut line = Vec::new();
-    loop {
-        let available = reader.fill_buf().await.map_err(LspError::IoError)?;
-        if available.is_empty() {
-            return if line.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(line))
-            };
-        }
-
-        let complete = available.iter().position(|byte| *byte == b'\n');
-        let consumed = complete.map_or(available.len(), |index| index + 1);
-        if line.len().saturating_add(consumed) > limit {
-            return Err(LspError::ProtocolError(format!(
-                "LSP line exceeds {limit} bytes"
-            )));
-        }
-        line.extend_from_slice(&available[..consumed]);
-        reader.consume(consumed);
-        if complete.is_some() {
-            return Ok(Some(line));
-        }
+    match read_line(reader, &mut line, limit).await? {
+        LineEnd::Newline => Ok(Some(line)),
+        LineEnd::Eof => Ok((!line.is_empty()).then_some(line)),
+        LineEnd::Limit => Err(LspError::ProtocolError(format!(
+            "LSP line exceeds {limit} bytes"
+        ))),
     }
 }
 
@@ -1842,6 +1827,15 @@ impl LspClient for RealLspClient {
     }
 }
 
+pub(crate) async fn write_lsp_frame(
+    writer: &mut (impl AsyncWrite + Unpin),
+    body: &[u8],
+) -> std::io::Result<()> {
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    writer.write_all(header.as_bytes()).await?;
+    crate::framing::write_frame(writer, body).await
+}
+
 pub async fn lsp_send_request(
     stdin: &mut BufWriter<ChildStdin>,
     req: &Request,
@@ -1853,11 +1847,7 @@ pub async fn lsp_send_request(
         "method": req.method,
         "params": req.params,
     });
-    let body = serde_json::to_string(&req)?;
-    let req = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
-    stdin.write_all(req.as_bytes()).await?;
-    stdin.flush().await?;
-
+    write_lsp_frame(stdin, &serde_json::to_vec(&req)?).await?;
     Ok(id)
 }
 
@@ -1865,12 +1855,7 @@ pub async fn lsp_send_notification(
     stdin: &mut BufWriter<ChildStdin>,
     req: &NotificationRequest,
 ) -> Result<(), LspError> {
-    let body = notification_body(req)?;
-    let header = format!("Content-Length: {}\r\n\r\n", body.len());
-    stdin.write_all(header.as_bytes()).await?;
-    stdin.write_all(&body).await?;
-    stdin.flush().await?;
-
+    write_lsp_frame(stdin, &notification_body(req)?).await?;
     Ok(())
 }
 
@@ -1883,10 +1868,7 @@ pub async fn lsp_send_response(
     } else {
         json!({ "jsonrpc": "2.0", "id": response.id, "result": response.result })
     };
-    let body = serde_json::to_string(&body)?;
-    let frame = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
-    stdin.write_all(frame.as_bytes()).await?;
-    stdin.flush().await?;
+    write_lsp_frame(stdin, &serde_json::to_vec(&body)?).await?;
     Ok(())
 }
 
@@ -1898,6 +1880,15 @@ mod test {
     use crate::lsp::{get_client_capabilities, ParsedNotification};
 
     use super::*;
+
+    #[tokio::test]
+    async fn unicode_frame_header_counts_body_bytes() {
+        let body = "café 🦀".as_bytes();
+        let mut wire = Vec::new();
+        write_lsp_frame(&mut wire, body).await.unwrap();
+        let mut reader = BufReader::with_capacity(2, wire.as_slice());
+        assert_eq!(read_lsp_frame(&mut reader).await.unwrap().unwrap(), body);
+    }
 
     #[tokio::test]
     async fn test_start_real_lsp() {

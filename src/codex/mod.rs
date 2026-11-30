@@ -28,9 +28,7 @@ use async_trait::async_trait;
 use ignore::WalkBuilder;
 use serde_json::{json, Value};
 use tokio::{
-    io::{
-        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter,
-    },
+    io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, BufReader, BufWriter},
     process::Command,
     sync::{mpsc, Mutex},
     task::JoinHandle,
@@ -2806,7 +2804,7 @@ async fn send_tool_error(
 
 async fn request(
     input: &mut (impl AsyncWrite + Unpin),
-    output: &mut (impl AsyncBufReadExt + Unpin),
+    output: &mut (impl AsyncBufRead + Unpin),
     message: Value,
     expected_id: &str,
 ) -> Result<Value> {
@@ -2844,7 +2842,7 @@ enum Frame {
     },
 }
 
-async fn read_message(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Result<Option<Value>> {
+async fn read_message(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Value>> {
     match read_frame(reader).await? {
         None => Ok(None),
         Some(Frame::Message(message)) => Ok(Some(message)),
@@ -2852,40 +2850,29 @@ async fn read_message(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Result<Opt
     }
 }
 
-async fn read_frame(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Result<Option<Frame>> {
+async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Frame>> {
+    use crate::framing::{read_line, LineEnd};
+    const TRUNCATED: &str = "Codex app-server stopped in the middle of a frame";
     let mut line = Vec::new();
-    let bytes = (&mut *reader)
-        .take((APP_FRAME_BYTES + 1) as u64)
-        .read_until(b'\n', &mut line)
-        .await?;
-    if bytes == 0 {
-        return Ok(None);
-    }
-    if line.last() == Some(&b'\n') {
-        line.pop();
-        return Ok(Some(Frame::Message(serde_json::from_slice(&line)?)));
-    }
-    anyhow::ensure!(
-        line.len() > APP_FRAME_BYTES,
-        "Codex app-server stopped in the middle of a frame"
-    );
-    let id = frame_id(&line);
-    let mut bytes = line.len();
-    drop(line);
-    loop {
-        let available = reader.fill_buf().await?;
-        anyhow::ensure!(
-            !available.is_empty(),
-            "Codex app-server stopped in the middle of a frame"
-        );
-        if let Some(end) = available.iter().position(|byte| *byte == b'\n') {
-            reader.consume(end + 1);
-            bytes += end;
-            return Ok(Some(Frame::Oversized { id, bytes }));
+    match read_line(reader, &mut line, APP_FRAME_BYTES + 1).await? {
+        LineEnd::Eof if line.is_empty() => Ok(None),
+        LineEnd::Eof => anyhow::bail!(TRUNCATED),
+        LineEnd::Newline => {
+            line.pop();
+            Ok(Some(Frame::Message(serde_json::from_slice(&line)?)))
         }
-        let length = available.len();
-        reader.consume(length);
-        bytes += length;
+        LineEnd::Limit => {
+            let id = frame_id(&line);
+            let bytes = line.len();
+            drop(line);
+            let tail = crate::framing::discard_line(reader)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!(TRUNCATED))?;
+            Ok(Some(Frame::Oversized {
+                id,
+                bytes: bytes.saturating_add(tail),
+            }))
+        }
     }
 }
 
@@ -2907,14 +2894,12 @@ fn frame_too_large_message(bytes: usize) -> String {
 }
 
 async fn write_message(writer: &mut (impl AsyncWrite + Unpin), message: &Value) -> Result<()> {
-    let mut bytes = serde_json::to_vec(message)?;
+    let bytes = crate::framing::json_line(message)?;
     anyhow::ensure!(
-        bytes.len().saturating_add(1) <= APP_FRAME_BYTES,
+        bytes.len() <= APP_FRAME_BYTES,
         "Codex app-server frame exceeds the limit"
     );
-    bytes.push(b'\n');
-    writer.write_all(&bytes).await?;
-    writer.flush().await?;
+    crate::framing::write_frame(writer, &bytes).await?;
     Ok(())
 }
 
