@@ -433,15 +433,12 @@ impl Picker {
         let geometry =
             Self::geometry_for_viewport(view.surface.width, view.surface.height, presentation);
 
-        let style = view.surface.theme.ui_style.popup.clone();
         let item_style = view.surface.theme.ui_style.picker_item.clone();
         let selected_style = view.surface.theme.selected_style(
             &item_style,
             &view.surface.theme.ui_style.picker_selected_item,
             SelectionForegroundPriority::Selection,
         );
-        let border_style = view.surface.theme.ui_style.popup_border.clone();
-        let title_style = view.surface.theme.ui_style.popup_title.clone();
 
         let dialog = Dialog::new(
             title,
@@ -449,12 +446,9 @@ impl Picker {
             geometry.y,
             geometry.width,
             geometry.height.saturating_sub(1),
-            &style,
             BorderStyle::Single,
-            view.surface.theme,
-        )
-        .with_border_draw_style(&border_style)
-        .with_title_style(&title_style);
+            super::dialog::SurfaceRole::Popup,
+        );
         let list = List::new(
             geometry.x + 1,
             geometry.y + 1,
@@ -632,10 +626,6 @@ impl Picker {
             SelectionForegroundPriority::Selection,
         );
         self.list.set_styles(&item_style, &selected_style);
-        self.dialog.style = theme.ui_style.popup.clone();
-        self.dialog.border_draw_style = theme.ui_style.popup_border.clone();
-        self.dialog.title_style = theme.ui_style.popup_title.clone();
-        self.dialog.theme = theme.clone();
         self.theme = theme.clone();
         self.preview_highlighter =
             PreviewHighlighter::new(theme, Arc::clone(&self.preview_highlighter.registry));
@@ -3975,7 +3965,7 @@ impl Component for Picker {
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
         let layout = self.layout();
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         if self.dynamic_items.is_some() {
             self.draw_dynamic_items(buffer, layout.results);
         } else {
@@ -6030,7 +6020,7 @@ mod tests {
         assert_eq!(picker.search, "lack");
         assert_eq!(border.style.fg, Some(border_fg));
         assert_eq!(prompt.style.fg, Some(prompt_fg));
-        assert_eq!(picker.dialog.style.bg, Some(popup_bg));
+        assert_eq!(picker.theme.ui_style.popup.bg, Some(popup_bg));
     }
 
     #[test]

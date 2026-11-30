@@ -11,7 +11,7 @@ use crate::lsp::Diagnostic;
 use crate::ui::{AnchoredView, Info, PickerSource, PickerView, SurfaceSource, SurfaceView};
 use crate::ui::{
     DiagnosticInfo, FilePicker, HoverInfo, HoverInfoFormat, InlineAssistPopup,
-    InlineAssistPopupState, OverlayLayout, ScreenRect, StatuslineLayoutPanel,
+    InlineAssistPopupState, OverlayLayout, StatuslineLayoutPanel,
 };
 
 impl SurfaceSource for Editor {
@@ -36,7 +36,10 @@ impl Editor {
     fn anchored_view(&self) -> AnchoredView<'_> {
         let local = self.cursor_position();
         let anchor = self.render_cursor_position().unwrap_or(local);
-        let offset = anchor.1.saturating_sub(local.1);
+        let offset = self
+            .window_manager
+            .active_window()
+            .map_or(0, |w| self.window_to_terminal_y(w, 0));
         let mut view = self.surface_view();
         view.height = view.height.saturating_add(offset);
         AnchoredView {
@@ -141,11 +144,11 @@ impl InlineAssistPopup {
             editor,
             scope,
             state,
-            editor.inline_dialog_layout(avoid_rows),
+            editor.cursor_dialog_layout(avoid_rows),
         )
     }
     pub fn new(editor: &Editor, scope: impl Into<String>, state: InlineAssistPopupState) -> Self {
-        Self::new_in_layout(editor, scope, state, editor.inline_dialog_layout(None))
+        Self::new_in_layout(editor, scope, state, editor.cursor_dialog_layout(None))
     }
 }
 
@@ -156,18 +159,10 @@ impl StatuslineLayoutPanel {
 }
 
 impl Editor {
-    fn inline_dialog_layout(&self, avoid_rows: Option<(usize, usize)>) -> OverlayLayout {
-        let anchored = self.anchored_view();
+    pub(super) fn cursor_dialog_layout(&self, avoid_rows: Option<(usize, usize)>) -> OverlayLayout {
         OverlayLayout {
-            viewport: ScreenRect {
-                x: 0,
-                y: 0,
-                width: anchored.surface.width,
-                height: anchored.surface.height,
-            },
-            anchor: anchored.anchor,
             avoid_rows,
-            protected_rows: None,
+            ..self.anchored_view().layout()
         }
     }
 }

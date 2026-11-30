@@ -34,7 +34,6 @@ pub struct InputPrompt {
     masked: bool,
     submit: SubmitAction,
     callback_handle: Option<ComposerHandle>,
-    style: Style,
     theme: Theme,
 }
 
@@ -54,7 +53,6 @@ impl InputPrompt {
         let width = view.width.saturating_sub(2).clamp(1, 60);
         let x = view.width.saturating_sub(width + 2) / 2;
         let y = view.height.saturating_sub(3) / 2;
-        let style = view.theme.ui_style.dialog.clone();
         Self {
             dialog: Dialog::new(
                 Some(title),
@@ -62,17 +60,14 @@ impl InputPrompt {
                 y,
                 width,
                 1,
-                &style,
                 BorderStyle::Single,
-                view.theme,
-            )
-            .with_surface_theme(view.theme, SurfaceRole::Dialog),
+                SurfaceRole::Dialog,
+            ),
             prompt,
             selected,
             masked: false,
             submit: Box::new(submit),
             callback_handle: None,
-            style,
             theme: view.theme.clone(),
         }
     }
@@ -140,8 +135,6 @@ impl Component for InputPrompt {
     }
 
     fn set_theme(&mut self, theme: &Theme) {
-        self.style = theme.ui_style.dialog.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
         self.theme = theme.clone();
     }
 
@@ -153,7 +146,7 @@ impl Component for InputPrompt {
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         let text = self.prompt.text();
         let visible = if self.masked {
             "*".repeat(grapheme_len(&text).min(self.dialog.width))
@@ -162,12 +155,12 @@ impl Component for InputPrompt {
         };
         let style = if self.selected {
             self.theme.selected_style(
-                &self.style,
+                &self.theme.ui_style.dialog,
                 &self.theme.ui_style.picker_selected_item,
                 crate::theme::SelectionForegroundPriority::Selection,
             )
         } else {
-            self.style.clone()
+            self.theme.ui_style.dialog.clone()
         };
         buffer.set_text(self.dialog.x + 1, self.dialog.y + 1, &visible, &style);
         Ok(())

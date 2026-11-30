@@ -252,6 +252,42 @@ async fn resize_experience_preserves_inactive_split_cursor_lines() {
     }
 }
 
+#[test]
+fn resizing_a_bottom_split_keeps_its_diagnostic_popup_on_screen() {
+    let (mut editor, mut buffer) = resize_editor(80, 60);
+    editor.window_manager.split_horizontal(0).unwrap();
+    editor.sync_with_window();
+    let diagnostic = serde_json::from_value(serde_json::json!({
+        "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},
+        "message":"visible popup"
+    }))
+    .unwrap();
+    editor.current_dialog = Some(Box::new(crate::ui::DiagnosticInfo::new(
+        &editor,
+        vec![diagnostic],
+    )));
+    editor.resize_terminal_surface(80, 16, &mut buffer);
+    editor.render(&mut buffer).unwrap();
+    assert!(render_text_rows(&buffer)
+        .iter()
+        .any(|line| line.contains("visible popup")));
+}
+
+#[test]
+fn wrapped_cursor_rows_do_not_enlarge_the_popup_viewport() {
+    let (mut editor, mut buffer) = resize_editor(18, 12);
+    editor.wrap = true;
+    editor.cy = 2;
+    editor.render(&mut buffer).unwrap();
+    let layout = editor.cursor_dialog_layout(None);
+    let window = editor.window_manager.active_window().unwrap();
+    assert!(layout.anchor.1 > editor.window_to_terminal_y(window, 0) + editor.cy);
+    assert_eq!(
+        layout.viewport.height,
+        editor.window_to_terminal_y(window, 0) + editor.vheight()
+    );
+}
+
 #[tokio::test]
 async fn resize_experience_detached_cursor_tracks_mode_and_focus() {
     let (editor, _) = resize_editor(80, 24);

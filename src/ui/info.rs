@@ -73,11 +73,9 @@ impl Info {
                 y,
                 width,
                 height,
-                &style,
                 BorderStyle::Single,
-                view.theme,
-            )
-            .with_surface_theme(view.theme, SurfaceRole::Dialog),
+                SurfaceRole::Dialog,
+            ),
             theme: view.theme.clone(),
         }
     }
@@ -86,12 +84,12 @@ impl Info {
 impl Component for Info {
     fn set_theme(&mut self, theme: &Theme) {
         self.style = theme.ui_style.dialog.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
+
         self.theme = theme.clone();
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
 
         for (row, line) in self.text.lines().take(self.height).enumerate() {
             buffer.set_text(
@@ -139,7 +137,7 @@ mod tests {
             style: style.clone(),
             text: "hello".to_string(),
             theme: theme.clone(),
-            dialog: Dialog::new(None, 3, 1, 5, 1, &style, BorderStyle::Single, &theme),
+            dialog: Dialog::new(None, 3, 1, 5, 1, BorderStyle::Single, SurfaceRole::Dialog),
         };
 
         info.draw(&mut buffer).unwrap();
@@ -163,7 +161,7 @@ mod tests {
             style: style.clone(),
             text: "👋ab".to_string(),
             theme: theme.clone(),
-            dialog: Dialog::new(None, 0, 1, 4, 1, &style, BorderStyle::Single, &theme),
+            dialog: Dialog::new(None, 0, 1, 4, 1, BorderStyle::Single, SurfaceRole::Dialog),
         };
 
         info.draw(&mut buffer).unwrap();

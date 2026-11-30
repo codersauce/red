@@ -18,7 +18,7 @@ use crate::{
 
 use super::{
     dialog::{BorderStyle, Dialog, SurfaceRole},
-    geometry::anchored_popup_geometry,
+    view::AnchoredViewport,
     Component,
 };
 
@@ -46,14 +46,7 @@ impl DiagnosticLine {
 
 pub struct DiagnosticInfo {
     diagnostics: Vec<Diagnostic>,
-    viewport_y_offset: usize,
-    anchor: (usize, usize),
-    viewport_width: usize,
-    viewport_height: usize,
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
+    viewport: AnchoredViewport,
     scroll: usize,
     lines: Vec<DiagnosticLine>,
     theme: Theme,
@@ -63,46 +56,20 @@ pub struct DiagnosticInfo {
 impl DiagnosticInfo {
     pub(crate) fn for_view(anchored: AnchoredView<'_>, diagnostics: Vec<Diagnostic>) -> Self {
         let theme = anchored.surface.theme.clone();
-        let anchor = anchored.anchor;
-        let viewport_y_offset = anchored.offset;
-        let viewport_width = anchored.surface.width;
-        let viewport_height = anchored.surface.height;
-        let width = diagnostic_width(&diagnostics).min(viewport_width.saturating_sub(2));
-        let lines = diagnostic_lines(&diagnostics, width, &theme);
-        let (x, y, height) =
-            anchored_popup_geometry(anchor, viewport_width, viewport_height, width, lines.len());
-        let style = theme.ui_style.dialog.clone();
-        let dialog = Dialog::new(
-            None,
-            x,
-            y,
-            width,
-            height,
-            &style,
-            BorderStyle::Rounded,
-            &theme,
-        )
-        .with_surface_theme(&theme, SurfaceRole::Dialog);
-
-        Self {
+        let mut info = Self {
             diagnostics,
-            viewport_y_offset,
-            anchor,
-            viewport_width,
-            viewport_height,
-            x,
-            y,
-            width,
-            height,
+            viewport: anchored.into(),
             scroll: 0,
-            lines,
+            lines: Vec::new(),
             theme,
-            dialog,
-        }
+            dialog: Dialog::new(None, 0, 0, 0, 0, BorderStyle::Rounded, SurfaceRole::Dialog),
+        };
+        info.reflow();
+        info
     }
 
     fn max_scroll(&self) -> usize {
-        self.lines.len().saturating_sub(self.height)
+        self.lines.len().saturating_sub(self.dialog.height)
     }
 
     fn scroll_by(&mut self, delta: isize) {
@@ -112,46 +79,30 @@ impl DiagnosticInfo {
             .min(self.max_scroll());
     }
 
-    fn reflow(&mut self, viewport_width: usize, viewport_height: usize) {
-        let viewport_height = viewport_height.saturating_add(self.viewport_y_offset);
+    fn reflow(&mut self) {
+        let viewport_width = self.viewport.width();
         let width = diagnostic_width(&self.diagnostics).min(viewport_width.saturating_sub(2));
         let lines = diagnostic_lines(&self.diagnostics, width, &self.theme);
-        let (x, y, height) = anchored_popup_geometry(
-            self.anchor,
-            viewport_width,
-            viewport_height,
-            width,
-            lines.len(),
-        );
-
-        self.viewport_width = viewport_width;
-        self.viewport_height = viewport_height;
-        self.x = x;
-        self.y = y;
-        self.width = width;
-        self.height = height;
+        let (x, y, height) = self.viewport.geometry(width, lines.len());
+        self.dialog.place(x, y, width, height);
         self.lines = lines;
         self.scroll = self.scroll.min(self.max_scroll());
-        self.dialog.x = x;
-        self.dialog.y = y;
-        self.dialog.width = width;
-        self.dialog.height = height;
     }
 }
 
 impl Component for DiagnosticInfo {
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         for (row, line) in self
             .lines
             .iter()
             .skip(self.scroll)
-            .take(self.height)
+            .take(self.dialog.height)
             .enumerate()
         {
-            let mut x = self.x.saturating_add(1);
-            let y = self.y.saturating_add(1).saturating_add(row);
-            let right = x.saturating_add(self.width);
+            let mut x = self.dialog.x.saturating_add(1);
+            let y = self.dialog.y.saturating_add(1).saturating_add(row);
+            let right = x.saturating_add(self.dialog.width);
             for span in &line.spans {
                 if x >= right {
                     break;
@@ -178,11 +129,11 @@ impl Component for DiagnosticInfo {
                     redraw()
                 }
                 KeyCode::PageUp => {
-                    self.scroll_by(-(self.height.max(1) as isize));
+                    self.scroll_by(-(self.dialog.height.max(1) as isize));
                     redraw()
                 }
                 KeyCode::PageDown => {
-                    self.scroll_by(self.height.max(1) as isize);
+                    self.scroll_by(self.dialog.height.max(1) as isize);
                     redraw()
                 }
                 KeyCode::Home | KeyCode::Char('g') => {
@@ -205,10 +156,10 @@ impl Component for DiagnosticInfo {
                     redraw()
                 }
                 MouseEventKind::Down(_) => {
-                    let inside = (self.x..self.x.saturating_add(self.width).saturating_add(2))
-                        .contains(&(mouse.column as usize))
-                        && (self.y..self.y.saturating_add(self.height).saturating_add(2))
-                            .contains(&(mouse.row as usize));
+                    let inside = self
+                        .dialog
+                        .bounds()
+                        .contains(mouse.column as usize, mouse.row as usize);
                     (!inside).then_some(KeyAction::Single(Action::CloseDialog))
                 }
                 _ => None,
@@ -217,15 +168,27 @@ impl Component for DiagnosticInfo {
         }
     }
 
+    fn anchors_to_cursor(&self) -> bool {
+        true
+    }
+
+    fn update_overlay_layout(&mut self, layout: super::OverlayLayout) -> bool {
+        if self.viewport.update(layout) {
+            self.reflow();
+        }
+        true
+    }
+
     fn resize(&mut self, viewport_width: usize, viewport_height: usize) -> bool {
-        self.reflow(viewport_width, viewport_height);
+        self.viewport.resize(viewport_width, viewport_height);
+        self.reflow();
         true
     }
 
     fn set_theme(&mut self, theme: &Theme) {
         self.theme = theme.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
-        self.reflow(self.viewport_width, self.viewport_height);
+
+        self.reflow();
     }
 }
 
@@ -476,6 +439,37 @@ mod tests {
     }
 
     #[test]
+    fn changing_theme_preserves_an_offset_popup_viewport() {
+        let theme = Theme::default();
+        let view = AnchoredView {
+            surface: super::super::SurfaceView {
+                theme: &theme,
+                width: 40,
+                height: 15,
+            },
+            anchor: (4, 5),
+            offset: 3,
+        };
+        let mut info = DiagnosticInfo::for_view(
+            view,
+            vec![diagnostic(
+                DiagnosticSeverity::Error,
+                &"line\n".repeat(32),
+                None,
+            )],
+        );
+        let height = info.dialog.height;
+        for _ in 0..2 {
+            info.set_theme(&theme);
+            assert_eq!(info.dialog.height, height);
+        }
+        info.resize(40, 12);
+        assert_eq!(info.dialog.height, height);
+        info.resize(40, 1);
+        assert!(info.dialog.y + info.dialog.height + 2 <= 4);
+    }
+
+    #[test]
     fn formats_numbered_diagnostics_codes_and_multiline_indentation() {
         let diagnostics = vec![
             diagnostic(
@@ -554,7 +548,10 @@ mod tests {
         let mut buffer = RenderBuffer::new(30, 8, &Style::default());
 
         popup.draw(&mut buffer).unwrap();
-        assert_eq!(buffer.cells[popup.y * buffer.width + popup.x].c, '╭');
+        assert_eq!(
+            buffer.cells[popup.dialog.y * buffer.width + popup.dialog.x].c,
+            '╭'
+        );
         assert!(popup.max_scroll() > 0);
         assert_eq!(
             popup.handle_event(&Event::Key(crossterm::event::KeyEvent::new(
@@ -572,6 +569,13 @@ mod tests {
             Some(KeyAction::Single(Action::CloseDialog))
         );
         assert!(popup.resize(16, 6));
-        assert!(popup.x.saturating_add(popup.width).saturating_add(2) <= 16);
+        assert!(
+            popup
+                .dialog
+                .x
+                .saturating_add(popup.dialog.width)
+                .saturating_add(2)
+                <= 16
+        );
     }
 }

@@ -87,7 +87,6 @@ pub struct Confirmation {
     labels: Vec<String>,
     multiline: bool,
     scroll: usize,
-    style: Style,
     theme: Theme,
     armed_at: Option<Instant>,
 }
@@ -210,7 +209,6 @@ impl Confirmation {
     ) -> Self {
         let view = host.surface_view();
 
-        let style = view.theme.ui_style.dialog.clone();
         let labels: Vec<String> = labels
             .into_iter()
             .map(|label| format!("[ {label} ]"))
@@ -226,11 +224,9 @@ impl Confirmation {
                 y,
                 width,
                 height,
-                &style,
                 BorderStyle::Single,
-                view.theme,
-            )
-            .with_surface_theme(view.theme, SurfaceRole::Dialog),
+                SurfaceRole::Dialog,
+            ),
             message,
             rows,
             selected,
@@ -238,7 +234,6 @@ impl Confirmation {
             labels,
             multiline,
             scroll: 0,
-            style,
             theme: view.theme.clone(),
             armed_at: None,
         }
@@ -303,14 +298,14 @@ impl Confirmation {
                 .map(|text| {
                     vec![ConfirmationSegment {
                         text,
-                        style: self.style.clone(),
+                        style: self.theme.ui_style.dialog.clone(),
                     }]
                 })
                 .collect()
         } else {
             vec![vec![ConfirmationSegment {
                 text: truncate_display_width(&self.message, self.dialog.width),
-                style: self.style.clone(),
+                style: self.theme.ui_style.dialog.clone(),
             }]]
         };
         rows.extend(self.rows.clone());
@@ -372,8 +367,6 @@ impl Component for Confirmation {
     }
 
     fn set_theme(&mut self, theme: &Theme) {
-        self.style = theme.ui_style.dialog.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
         self.theme = theme.clone();
     }
 
@@ -393,7 +386,7 @@ impl Component for Confirmation {
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         let rows = self.body_rows();
         for (offset, row) in rows
             .iter()
@@ -410,8 +403,8 @@ impl Component for Confirmation {
                 let text = truncate_display_width(&segment.text, remaining);
                 let width = display_width(&text);
                 let mut style = segment.style.clone();
-                style.fg = style.fg.or(self.style.fg);
-                style.bg = self.style.bg;
+                style.fg = style.fg.or(self.theme.ui_style.dialog.fg);
+                style.bg = self.theme.ui_style.dialog.bg;
                 buffer.set_text(x, self.dialog.y + 1 + offset, &text, &style);
                 x = x.saturating_add(width);
                 remaining = remaining.saturating_sub(width);
@@ -419,7 +412,7 @@ impl Component for Confirmation {
         }
 
         let selected = self.theme.selected_style(
-            &self.style,
+            &self.theme.ui_style.dialog,
             &self.theme.ui_style.picker_selected_item,
             crate::theme::SelectionForegroundPriority::Selection,
         );
@@ -443,7 +436,7 @@ impl Component for Confirmation {
                 if index == self.selected {
                     &selected
                 } else {
-                    &self.style
+                    &self.theme.ui_style.dialog
                 },
             );
             button_x += display_width(&label) + BUTTON_GAP;

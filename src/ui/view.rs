@@ -20,6 +20,57 @@ pub(crate) struct AnchoredView<'a> {
     pub offset: usize,
 }
 
+impl AnchoredView<'_> {
+    pub fn layout(&self) -> super::OverlayLayout {
+        super::OverlayLayout {
+            viewport: super::ScreenRect {
+                x: 0,
+                y: 0,
+                width: self.surface.width,
+                height: self.surface.height,
+            },
+            anchor: self.anchor,
+            avoid_rows: None,
+            protected_rows: None,
+        }
+    }
+}
+
+/// Surface extents already include the anchor offset. Only terminal resize
+/// supplies a raw height that needs the offset applied.
+pub(super) struct AnchoredViewport {
+    layout: super::OverlayLayout,
+    offset: usize,
+}
+
+impl From<AnchoredView<'_>> for AnchoredViewport {
+    fn from(view: AnchoredView<'_>) -> Self {
+        Self {
+            layout: view.layout(),
+            offset: view.offset,
+        }
+    }
+}
+
+impl AnchoredViewport {
+    pub fn width(&self) -> usize {
+        self.layout.viewport.width
+    }
+    pub fn resize(&mut self, width: usize, height: usize) {
+        self.layout.viewport.width = width;
+        self.layout.viewport.height = height.saturating_add(self.offset);
+    }
+
+    pub fn update(&mut self, layout: super::OverlayLayout) -> bool {
+        self.offset = 0;
+        std::mem::replace(&mut self.layout, layout) != layout
+    }
+
+    pub fn geometry(&self, width: usize, desired_height: usize) -> (usize, usize, usize) {
+        self.layout.popup_geometry(width, desired_height)
+    }
+}
+
 /// Inputs for a picker, including its preview grammar and saved history.
 #[derive(Clone, Copy)]
 pub struct PickerView<'a> {

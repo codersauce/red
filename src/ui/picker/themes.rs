@@ -374,7 +374,7 @@ impl Component for ThemeSettings {
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
         let picker = &self.picker;
         let layout = picker.layout();
-        picker.dialog.draw(buffer)?;
+        picker.dialog.draw(buffer, &picker.theme);
         let rows = [
             "Use different light and dark themes.".to_string(),
             format!(

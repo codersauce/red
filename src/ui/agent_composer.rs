@@ -43,8 +43,6 @@ pub struct AgentComposer {
     validation_status: Option<&'static str>,
     viewport_width: usize,
     viewport_height: usize,
-    style: Style,
-    muted_style: Style,
     theme: Theme,
 }
 
@@ -100,7 +98,6 @@ impl AgentComposer {
         let view = host.surface_view();
 
         let theme = view.theme.clone();
-        let style = theme.ui_style.popup.clone();
         let viewport_width = view.width;
         let viewport_height = view.height;
         let (x, y, width, height) = Self::geometry(viewport_width, viewport_height);
@@ -127,17 +124,13 @@ impl AgentComposer {
                 y,
                 width,
                 height,
-                &style,
                 BorderStyle::Single,
-                &theme,
-            )
-            .with_surface_theme(&theme, SurfaceRole::Popup),
+                SurfaceRole::Popup,
+            ),
             prompt,
             validation_status: (initial_too_large || history_too_large).then_some(OVERSIZED_STATUS),
             viewport_width,
             viewport_height,
-            style,
-            muted_style: theme.ui_style.muted.clone(),
             theme,
         }
     }
@@ -252,7 +245,7 @@ impl Component for AgentComposer {
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         let body_height = self.body_height();
         let content_x = self.dialog.x + 1;
         let content_y = self.dialog.y + 1;
@@ -263,13 +256,18 @@ impl Component for AgentComposer {
         if self.prompt.text().is_empty() {
             let placeholder =
                 truncate_display_width("What should the agent do?", self.dialog.width);
-            buffer.set_text(content_x, content_y, &placeholder, &self.muted_style);
+            buffer.set_text(
+                content_x,
+                content_y,
+                &placeholder,
+                &self.theme.ui_style.muted,
+            );
             // A first-time welcome in the empty space, kept clear of the
             // placeholder and the action bar; tips that do not fit are left out.
             let rows = empty_tip_rows(self.dialog.width, body_height.saturating_sub(3));
             let tips_y = content_y + body_height.saturating_sub(rows.len() + 1);
             for (offset, row) in rows.iter().enumerate() {
-                buffer.set_text(content_x, tips_y + offset, row, &self.muted_style);
+                buffer.set_text(content_x, tips_y + offset, row, &self.theme.ui_style.muted);
             }
         } else {
             let wrapped = self.wrapped_text();
@@ -284,7 +282,12 @@ impl Component for AgentComposer {
                 .take(body_height)
                 .enumerate()
             {
-                buffer.set_text(content_x, content_y + offset, &row.text, &self.style);
+                buffer.set_text(
+                    content_x,
+                    content_y + offset,
+                    &row.text,
+                    &self.theme.ui_style.popup,
+                );
             }
         }
 
@@ -306,7 +309,7 @@ impl Component for AgentComposer {
                     status_y,
                     self.dialog.width,
                     &self.theme,
-                    &self.style,
+                    &self.theme.ui_style.popup,
                 );
         }
         Ok(())
@@ -371,9 +374,6 @@ impl Component for AgentComposer {
     }
 
     fn set_theme(&mut self, theme: &Theme) {
-        self.style = theme.ui_style.popup.clone();
-        self.muted_style = theme.ui_style.muted.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Popup);
         self.theme = theme.clone();
     }
 

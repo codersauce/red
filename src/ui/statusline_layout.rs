@@ -79,18 +79,15 @@ impl StatuslineLayoutPanel {
         let (width, height) = panel_size(view.width, view.height);
         let x = view.width.saturating_sub(width + 2) / 2;
         let y = view.height.saturating_sub(height + 2) / 2;
-        let style = view.theme.ui_style.dialog.clone();
         let mut dialog = Dialog::new(
             Some("Statusline Layout · live preview below".to_string()),
             x,
             y,
             width,
             height,
-            &style,
             BorderStyle::Rounded,
-            view.theme,
-        )
-        .with_surface_theme(view.theme, SurfaceRole::Dialog);
+            SurfaceRole::Dialog,
+        );
         dialog.set_actions(statusline_actions());
 
         let original = config.clone();
@@ -397,7 +394,6 @@ impl Component for StatuslineLayoutPanel {
     }
     fn set_theme(&mut self, theme: &Theme) {
         self.theme = theme.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
     }
 
     fn resize(&mut self, viewport_width: usize, viewport_height: usize) -> bool {
@@ -413,7 +409,7 @@ impl Component for StatuslineLayoutPanel {
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         let x = self.dialog.x + 1;
         let y = self.dialog.y + 1;
         if self.dialog.width >= WIDE_LAYOUT_MIN_WIDTH {

@@ -247,12 +247,10 @@ impl Component for MessagesPanel {
             y,
             width,
             height,
-            &self.theme.ui_style.dialog,
             BorderStyle::Single,
-            &self.theme,
-        )
-        .with_surface_theme(&self.theme, SurfaceRole::Dialog);
-        dialog.draw(buffer)?;
+            SurfaceRole::Dialog,
+        );
+        dialog.draw(buffer, &self.theme);
 
         if self.view.rows.is_empty() {
             buffer.set_text(

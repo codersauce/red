@@ -5401,7 +5401,13 @@ impl Editor {
             .as_ref()
             .and_then(|dialog| dialog.inline_comment_id())
             .and_then(|id| self.inline_comment_overlay_layout(id))
-            .or_else(|| self.inline_assist_overlay_layout());
+            .or_else(|| self.inline_assist_overlay_layout())
+            .or_else(|| {
+                self.current_dialog
+                    .as_ref()?
+                    .anchors_to_cursor()
+                    .then(|| self.cursor_dialog_layout(None))
+            });
         let dialog_resized = if let Some(dialog) = &mut self.current_dialog {
             match overlay_layout {
                 Some(layout) => dialog.update_overlay_layout(layout),

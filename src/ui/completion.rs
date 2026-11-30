@@ -556,9 +556,8 @@ impl CompletionUI {
         }
 
         let mut output = Vec::new();
-        let [horizontal, _, top_left, top_right, bottom_left, bottom_right] = BorderStyle::Rounded
-            .glyphs()
-            .expect("rounded completion borders have frame glyphs");
+        let [horizontal, _, top_left, top_right, bottom_left, bottom_right] =
+            BorderStyle::Rounded.glyphs();
         let horizontal = horizontal.to_string().repeat(self.width.saturating_sub(2));
         output.push((
             self.x,

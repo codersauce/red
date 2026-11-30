@@ -264,12 +264,10 @@ impl Component for InlineHistoryPanel {
             y,
             width,
             height,
-            &self.theme.ui_style.dialog,
             BorderStyle::Single,
-            &self.theme,
-        )
-        .with_surface_theme(&self.theme, SurfaceRole::Dialog);
-        dialog.draw(buffer)?;
+            SurfaceRole::Dialog,
+        );
+        dialog.draw(buffer, &self.theme);
         let body = height.saturating_sub(1);
         let wide = width >= 70;
         let list_width = if wide { (width * 2 / 5).min(72) } else { width };

@@ -15,7 +15,7 @@ use crate::{
 use super::{
     dialog::{BorderStyle, Dialog, SurfaceRole},
     geometry::anchored_popup_geometry_avoiding_rows,
-    Component, OverlayLayout, ScreenRect,
+    OverlayLayout, ScreenRect,
 };
 
 pub(crate) fn active_parameter(help: &SignatureHelp) -> Option<(&SignatureHelpSignature, usize)> {
@@ -210,12 +210,10 @@ pub(crate) fn render(
         y,
         width,
         height,
-        &theme.ui_style.popup,
         BorderStyle::Rounded,
-        theme,
+        SurfaceRole::Popup,
     )
-    .with_surface_theme(theme, SurfaceRole::Popup)
-    .draw(buffer)?;
+    .draw(buffer, theme);
     let base = &theme.ui_style.popup;
     let mut selected = theme.selected_style(
         base,

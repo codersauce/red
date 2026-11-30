@@ -222,6 +222,11 @@ pub trait Component: Send {
         false
     }
 
+    /// Whether resizing needs a new terminal position from the active cursor.
+    fn anchors_to_cursor(&self) -> bool {
+        false
+    }
+
     fn update_overlay_layout(&mut self, _layout: OverlayLayout) -> bool {
         false
     }

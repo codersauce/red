@@ -46,7 +46,6 @@ pub(crate) struct CopilotSignInDialog {
     accept_selected: bool,
     spinner_started: Option<Instant>,
     spinner_frame: u64,
-    style: Style,
     theme: Theme,
     viewport_width: usize,
     viewport_height: usize,
@@ -59,7 +58,6 @@ impl CopilotSignInDialog {
     ) -> Self {
         let view = host.surface_view();
 
-        let style = view.theme.ui_style.dialog.clone();
         let snapshot = model
             .lock()
             .map(|model| model.clone())
@@ -81,16 +79,13 @@ impl CopilotSignInDialog {
                 y,
                 width,
                 height,
-                &style,
                 BorderStyle::Single,
-                view.theme,
-            )
-            .with_surface_theme(view.theme, SurfaceRole::Dialog),
+                SurfaceRole::Dialog,
+            ),
             model,
             accept_selected: true,
             spinner_started,
             spinner_frame: 0,
-            style,
             theme: view.theme.clone(),
             viewport_width: view.width,
             viewport_height: view.height,
@@ -182,8 +177,6 @@ impl CopilotSignInDialog {
 
 impl Component for CopilotSignInDialog {
     fn set_theme(&mut self, theme: &Theme) {
-        self.style = theme.ui_style.dialog.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
         self.theme = theme.clone();
     }
 
@@ -195,7 +188,7 @@ impl Component for CopilotSignInDialog {
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         let model = self.snapshot();
         let spinner = self
             .spinner_started
@@ -212,7 +205,7 @@ impl Component for CopilotSignInDialog {
                 self.dialog.x + 1,
                 self.dialog.y + 1 + offset,
                 &truncate_display_width(row, self.dialog.width),
-                &self.style,
+                &self.theme.ui_style.dialog,
             );
         }
 
@@ -223,7 +216,7 @@ impl Component for CopilotSignInDialog {
         let button_x = self.dialog.x + 1 + self.dialog.width.saturating_sub(buttons_width) / 2;
         let button_y = self.dialog.y + self.dialog.height;
         let selected = self.theme.selected_style(
-            &self.style,
+            &self.theme.ui_style.dialog,
             &self.theme.ui_style.picker_selected_item,
             crate::theme::SelectionForegroundPriority::Selection,
         );
@@ -234,7 +227,7 @@ impl Component for CopilotSignInDialog {
             if self.accept_selected {
                 &selected
             } else {
-                &self.style
+                &self.theme.ui_style.dialog
             },
         );
         buffer.set_text(
@@ -242,7 +235,7 @@ impl Component for CopilotSignInDialog {
             button_y,
             &cancel,
             if self.accept_selected {
-                &self.style
+                &self.theme.ui_style.dialog
             } else {
                 &selected
             },

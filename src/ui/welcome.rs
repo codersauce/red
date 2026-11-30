@@ -64,18 +64,15 @@ impl WelcomePanel {
 
         let (x, y, width, height) = geometry(view.width, view.height);
         let theme = view.theme.clone();
-        let style = theme.ui_style.dialog.clone();
         let dialog = Dialog::new(
             Some(format!("WELCOME TO RED · v{}", env!("CARGO_PKG_VERSION"))),
             x,
             y,
             width,
             height,
-            &style,
             BorderStyle::Rounded,
-            &theme,
-        )
-        .with_surface_theme(&theme, SurfaceRole::Dialog);
+            SurfaceRole::Dialog,
+        );
 
         let mut panel = Self {
             dialog,
@@ -378,7 +375,7 @@ impl Component for WelcomePanel {
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         match self.page {
             WelcomePage::Home => self.draw_home(buffer),
             WelcomePage::ReleaseHighlights => self.draw_release(buffer),
@@ -388,7 +385,6 @@ impl Component for WelcomePanel {
 
     fn set_theme(&mut self, theme: &Theme) {
         self.theme = theme.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
     }
 
     fn resize(&mut self, viewport_width: usize, viewport_height: usize) -> bool {
@@ -535,11 +531,9 @@ impl TutorialDemoPanel {
             y,
             width,
             height,
-            &theme.ui_style.dialog,
             BorderStyle::Rounded,
-            &theme,
-        )
-        .with_surface_theme(&theme, SurfaceRole::Dialog);
+            SurfaceRole::Dialog,
+        );
         let actions = match kind {
             TutorialDemoKind::Git => vec![UiAction::new("continue", "Esc", "Continue")
                 .with_priority(ActionPriority::Essential)],
@@ -560,7 +554,7 @@ impl TutorialDemoPanel {
 
 impl Component for TutorialDemoPanel {
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         let palette = splash::palette(&self.theme);
         let lines = match self.kind {
             TutorialDemoKind::Git => [
@@ -608,7 +602,6 @@ impl Component for TutorialDemoPanel {
 
     fn set_theme(&mut self, theme: &Theme) {
         self.theme = theme.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
     }
 
     fn resize(&mut self, viewport_width: usize, viewport_height: usize) -> bool {

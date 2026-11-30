@@ -21,8 +21,9 @@ use crate::{
 
 use super::{
     dialog::{BorderStyle, Dialog, SurfaceRole},
-    geometry::anchored_popup_geometry,
-    paint_rich_text, ActionPriority, Component, OverlayLayout, UiAction,
+    paint_rich_text,
+    view::AnchoredViewport,
+    ActionPriority, Component, OverlayLayout, UiAction,
 };
 
 const MAX_PROSE_HOVER_WIDTH: usize = 80;
@@ -40,7 +41,6 @@ pub struct HoverInfo {
     inline_navigation: Option<uuid::Uuid>,
     inline_card: Option<uuid::Uuid>,
     source_inline_comment: Option<uuid::Uuid>,
-    overlay_layout: Option<OverlayLayout>,
     shortcuts: Vec<(char, String, Action)>,
     source: String,
     diff: Option<HoverDiff>,
@@ -48,14 +48,7 @@ pub struct HoverInfo {
     actions: Vec<HoverAction>,
     line_actions: Vec<Option<usize>>,
     selected_action: Option<usize>,
-    viewport_y_offset: usize,
-    anchor: (usize, usize),
-    viewport_width: usize,
-    viewport_height: usize,
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
+    viewport: AnchoredViewport,
     scroll: usize,
     lines: Vec<RenderedTextLine>,
     theme: Theme,
@@ -85,68 +78,36 @@ impl HoverInfo {
         action_groups: Vec<CommandLinkGroup>,
     ) -> Self {
         let theme = anchored.surface.theme.clone();
-        let anchor = anchored.anchor;
-        let viewport_y_offset = anchored.offset;
-        let viewport_width = anchored.surface.width;
-        let viewport_height = anchored.surface.height;
         let actions = hover_actions(action_groups);
-        let (lines, line_actions, width) = render_lines(
-            &source,
-            format,
-            None,
-            hover_width_limit(&source, format, viewport_width),
-            &theme,
-            &registry,
-            &actions,
-        );
-        let (x, y, height) = anchored_popup_geometry(
-            anchor,
-            viewport_width,
-            viewport_height,
-            width,
-            lines.len().saturating_add(1),
-        );
-        let style = theme.ui_style.dialog.clone();
         let mut info = Self {
             label: "Hover".to_string(),
             close_action: Action::CloseDialog,
             inline_navigation: None,
             inline_card: None,
             source_inline_comment: None,
-            overlay_layout: None,
             shortcuts: Vec::new(),
             source,
             diff: None,
             format,
             selected_action: (!actions.is_empty()).then_some(0),
             actions,
-            line_actions,
-            viewport_y_offset,
-            anchor,
-            viewport_width,
-            viewport_height,
-            x,
-            y,
-            width,
-            height,
+            line_actions: Vec::new(),
+            viewport: anchored.into(),
             scroll: 0,
-            lines,
+            lines: Vec::new(),
             dialog: Dialog::new(
-                Some("Hover".to_string()),
-                x,
-                y,
-                width,
-                height,
-                &style,
+                Some("Hover".into()),
+                0,
+                0,
+                0,
+                0,
                 BorderStyle::Single,
-                &theme,
-            )
-            .with_surface_theme(&theme, SurfaceRole::Dialog)
-            .with_footer_style(&theme.ui_style.muted),
+                SurfaceRole::Dialog,
+            ),
             theme,
             registry,
         };
-        info.update_chrome();
+        info.reflow();
         info
     }
 
@@ -169,10 +130,7 @@ impl HoverInfo {
             after: after.into(),
             after_label: after_label.into(),
         });
-        self.reflow(
-            self.viewport_width,
-            self.viewport_height.saturating_sub(self.viewport_y_offset),
-        );
+        self.reflow();
         self
     }
 
@@ -212,7 +170,7 @@ impl HoverInfo {
     }
 
     fn content_height(&self) -> usize {
-        self.height.saturating_sub(1)
+        self.dialog.height.saturating_sub(1)
     }
 
     fn max_scroll(&self) -> usize {
@@ -277,8 +235,8 @@ impl HoverInfo {
         self.dialog.set_actions(actions);
     }
 
-    fn reflow(&mut self, viewport_width: usize, viewport_height: usize) {
-        let viewport_height = viewport_height.saturating_add(self.viewport_y_offset);
+    fn reflow(&mut self) {
+        let viewport_width = self.viewport.width();
         let (lines, line_actions, width) = render_lines(
             &self.source,
             self.format,
@@ -293,31 +251,11 @@ impl HoverInfo {
             &self.actions,
         );
         let desired_height = lines.len().saturating_add(1);
-        let (x, y, height) = self.overlay_layout.map_or_else(
-            || {
-                anchored_popup_geometry(
-                    self.anchor,
-                    viewport_width,
-                    viewport_height,
-                    width,
-                    desired_height,
-                )
-            },
-            |layout| layout.popup_geometry(width, desired_height),
-        );
-        self.viewport_width = viewport_width;
-        self.viewport_height = viewport_height;
-        self.x = x;
-        self.y = y;
-        self.width = width;
-        self.height = height;
+        let (x, y, height) = self.viewport.geometry(width, desired_height);
+        self.dialog.place(x, y, width, height);
         self.lines = lines;
         self.line_actions = line_actions;
         self.scroll = self.scroll.min(self.max_scroll());
-        self.dialog.x = x;
-        self.dialog.y = y;
-        self.dialog.width = width;
-        self.dialog.height = height;
         self.ensure_selected_action_visible();
         self.update_chrome();
     }
@@ -370,7 +308,7 @@ impl Component for HoverInfo {
         self.dialog.actions()
     }
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
 
         for (row, line) in self
             .lines
@@ -388,9 +326,9 @@ impl Component for HoverInfo {
                 .is_some_and(|action| Some(action) == self.selected_action);
             render_line(
                 buffer,
-                self.x + 1,
-                self.y + 1 + row,
-                self.width,
+                self.dialog.x + 1,
+                self.dialog.y + 1 + row,
+                self.dialog.width,
                 line,
                 selected,
                 &self.theme,
@@ -492,9 +430,9 @@ impl Component for HoverInfo {
                     redraw()
                 }
                 MouseEventKind::Down(_) => {
-                    let content_x = self.x.saturating_add(1);
-                    let content_y = self.y.saturating_add(1);
-                    if (content_x..content_x.saturating_add(self.width))
+                    let content_x = self.dialog.x.saturating_add(1);
+                    let content_y = self.dialog.y.saturating_add(1);
+                    if (content_x..content_x.saturating_add(self.dialog.width))
                         .contains(&(mouse.column as usize))
                         && (content_y..content_y.saturating_add(self.content_height()))
                             .contains(&(mouse.row as usize))
@@ -516,30 +454,26 @@ impl Component for HoverInfo {
     }
 
     fn resize(&mut self, viewport_width: usize, viewport_height: usize) -> bool {
-        if let Some(layout) = &mut self.overlay_layout {
-            layout.viewport.width = viewport_width;
-            layout.viewport.height = viewport_height;
-        }
-        self.reflow(viewport_width, viewport_height);
+        self.viewport.resize(viewport_width, viewport_height);
+        self.reflow();
+        true
+    }
+
+    fn anchors_to_cursor(&self) -> bool {
         true
     }
 
     fn update_overlay_layout(&mut self, layout: OverlayLayout) -> bool {
-        if self.overlay_layout != Some(layout) {
-            self.overlay_layout = Some(layout);
-            self.viewport_y_offset = 0;
-            self.reflow(layout.viewport.width, layout.viewport.height);
+        if self.viewport.update(layout) {
+            self.reflow();
         }
         true
     }
 
     fn set_theme(&mut self, theme: &Theme) {
         self.theme = theme.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
-        self.reflow(
-            self.viewport_width,
-            self.viewport_height.saturating_sub(self.viewport_y_offset),
-        );
+
+        self.reflow();
     }
 }
 
@@ -819,16 +753,29 @@ mod tests {
         )
         .with_inline_source(id, layout);
         assert_eq!(info.inline_comment_id(), Some(id));
-        assert!(info.x >= 47 && info.x + info.width + 2 <= 95);
-        assert!(info.y > 17 || info.y + info.height + 2 <= 12);
+        assert!(info.dialog.x >= 47 && info.dialog.x + info.dialog.width + 2 <= 95);
+        assert!(info.dialog.y > 17 || info.dialog.y + info.dialog.height + 2 <= 12);
         layout.viewport.x = 20;
         layout.viewport.width = 30;
         layout.anchor.0 = 25;
         assert!(info.update_overlay_layout(layout));
-        assert!(info.x >= 20 && info.x + info.width + 2 <= 50);
-        let position = (info.x, info.y, info.width, info.height);
+        assert!(info.dialog.x >= 20 && info.dialog.x + info.dialog.width + 2 <= 50);
+        let position = (
+            info.dialog.x,
+            info.dialog.y,
+            info.dialog.width,
+            info.dialog.height,
+        );
         assert!(info.update_overlay_layout(layout));
-        assert_eq!(position, (info.x, info.y, info.width, info.height));
+        assert_eq!(
+            position,
+            (
+                info.dialog.x,
+                info.dialog.y,
+                info.dialog.width,
+                info.dialog.height
+            )
+        );
     }
 
     #[test]
@@ -1037,19 +984,19 @@ mod tests {
 
         info.draw(&mut buffer).unwrap();
 
-        let first_start = (info.y + 1) * buffer.width + info.x + 1;
-        let last_start = (info.y + 2) * buffer.width + info.x + 1;
-        let footer_y = info.y + info.height;
-        let footer_start = footer_y * buffer.width + info.x + 1;
-        let first = buffer.cells[first_start..first_start + info.width]
+        let first_start = (info.dialog.y + 1) * buffer.width + info.dialog.x + 1;
+        let last_start = (info.dialog.y + 2) * buffer.width + info.dialog.x + 1;
+        let footer_y = info.dialog.y + info.dialog.height;
+        let footer_start = footer_y * buffer.width + info.dialog.x + 1;
+        let first = buffer.cells[first_start..first_start + info.dialog.width]
             .iter()
             .map(|cell| cell.c)
             .collect::<String>();
-        let last = buffer.cells[last_start..last_start + info.width]
+        let last = buffer.cells[last_start..last_start + info.dialog.width]
             .iter()
             .map(|cell| cell.c)
             .collect::<String>();
-        let footer = buffer.cells[footer_start..footer_start + info.width]
+        let footer = buffer.cells[footer_start..footer_start + info.dialog.width]
             .iter()
             .map(|cell| cell.c)
             .collect::<String>();
@@ -1057,9 +1004,12 @@ mod tests {
         assert!(first.contains("The first documentation line"), "{first:?}");
         assert!(last.contains("The final documentation line"), "{last:?}");
         assert!(footer.contains("Esc close"), "{footer:?}");
-        assert_eq!(buffer.cells[(footer_y + 1) * buffer.width + info.x].c, '└');
         assert_eq!(
-            buffer.cells[(footer_y + 1) * buffer.width + info.x + info.width + 1].c,
+            buffer.cells[(footer_y + 1) * buffer.width + info.dialog.x].c,
+            '└'
+        );
+        assert_eq!(
+            buffer.cells[(footer_y + 1) * buffer.width + info.dialog.x + info.dialog.width + 1].c,
             '┘'
         );
     }
@@ -1076,9 +1026,9 @@ mod tests {
             Vec::new(),
         );
 
-        assert_eq!(info.x, 1);
-        assert!(info.width > MAX_PROSE_HOVER_WIDTH);
-        assert!(info.width <= MAX_CODE_HOVER_WIDTH);
+        assert_eq!(info.dialog.x, 1);
+        assert!(info.dialog.width > MAX_PROSE_HOVER_WIDTH);
+        assert!(info.dialog.width <= MAX_CODE_HOVER_WIDTH);
     }
 
     #[test]
@@ -1091,13 +1041,13 @@ mod tests {
             Vec::new(),
         );
 
-        assert!(info.width < MAX_PROSE_HOVER_WIDTH);
+        assert!(info.dialog.width < MAX_PROSE_HOVER_WIDTH);
         let rule = info
             .lines
             .iter()
             .find(|line| markdown_rule_prefix_width(line).is_some())
             .unwrap();
-        assert_eq!(line_width(rule), info.width);
+        assert_eq!(line_width(rule), info.dialog.width);
     }
 
     #[test]
@@ -1115,11 +1065,11 @@ mod tests {
         );
 
         assert!(info.max_scroll() > 0);
-        assert_eq!(info.y, 0);
+        assert_eq!(info.dialog.y, 0);
         info.scroll_by(1);
         assert_eq!(info.scroll, 1);
-        assert!(info.x + info.width + 2 <= 40);
-        assert!(info.y + info.height + 2 <= editor.vheight());
+        assert!(info.dialog.x + info.dialog.width + 2 <= 40);
+        assert!(info.dialog.y + info.dialog.height + 2 <= editor.vheight());
     }
 
     #[test]
@@ -1135,6 +1085,6 @@ mod tests {
 
         assert!(info.resize(24, 12));
         assert!(info.lines.len() > wide_lines);
-        assert!(info.width <= 22);
+        assert!(info.dialog.width <= 22);
     }
 }

@@ -132,18 +132,16 @@ impl WhatsNewPanel {
         let viewport_height = view.height;
         let (x, y, width, height) = geometry(viewport_width, viewport_height, 0);
         let theme = view.theme.clone();
-        let style = theme.ui_style.dialog.clone();
         let mut dialog = Dialog::new(
             Some("RELEASE NOTES".to_string()),
             x,
             y,
             width,
             height,
-            &style,
             BorderStyle::Rounded,
-            &theme,
+            SurfaceRole::Dialog,
         )
-        .with_surface_theme(&theme, SurfaceRole::Dialog)
+        .with_uniform_background()
         .with_left_aligned_title();
         dialog.set_header_status(Some(format!("v{}", notes.version)));
 
@@ -161,7 +159,6 @@ impl WhatsNewPanel {
             viewport_height,
             refresh,
         };
-        panel.normalize_surface();
         panel.reflow();
         panel
     }
@@ -214,15 +211,8 @@ impl WhatsNewPanel {
         self.update_chrome();
     }
 
-    fn normalize_surface(&mut self) {
-        let background = self.dialog.style.bg;
-        self.dialog.border_draw_style = self.dialog.border_draw_style.with_bg(background);
-        self.dialog.title_style = self.dialog.title_style.with_bg(background);
-        self.dialog.footer_style = self.dialog.footer_style.with_bg(background);
-    }
-
     fn surface_style(&self, style: &Style) -> Style {
-        style.with_bg(self.dialog.style.bg)
+        style.with_bg(self.theme.ui_style.dialog.bg)
     }
 
     fn update_chrome(&mut self) {
@@ -490,7 +480,7 @@ impl Component for WhatsNewPanel {
         self.dialog.actions()
     }
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         self.draw_hero(buffer);
         self.draw_body(buffer);
         self.draw_scroll_indicator(buffer);
@@ -592,10 +582,10 @@ impl Component for WhatsNewPanel {
                     } else if let Some(link) = self.link_at(column, row) {
                         self.selected_link = Some(link);
                         self.open_selected_link()
-                    } else if !(self.dialog.x..self.dialog.x + self.dialog.width + 2)
-                        .contains(&(mouse.column as usize))
-                        || !(self.dialog.y..self.dialog.y + self.dialog.height + 2)
-                            .contains(&(mouse.row as usize))
+                    } else if !self
+                        .dialog
+                        .bounds()
+                        .contains(mouse.column as usize, mouse.row as usize)
                     {
                         Some(KeyAction::Single(Action::CloseDialog))
                     } else {
@@ -617,8 +607,7 @@ impl Component for WhatsNewPanel {
 
     fn set_theme(&mut self, theme: &Theme) {
         self.theme = theme.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
-        self.normalize_surface();
+
         self.reflow();
     }
 }
@@ -835,7 +824,7 @@ mod tests {
                 for x in panel.dialog.x..=panel.dialog.x + panel.dialog.width + 1 {
                     let cell = &buffer.cells[y * buffer.width + x];
                     assert_eq!(
-                        cell.style.bg, panel.dialog.style.bg,
+                        cell.style.bg, panel.theme.ui_style.dialog.bg,
                         "{theme_path} paints an inconsistent background at {x},{y}"
                     );
                 }
