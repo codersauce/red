@@ -390,3 +390,7 @@ The maintainer confirmed that the editor runtime and public library should ship 
 ### Window ownership
 
 The maintainer approved moving live cursor and viewport ownership into each window. At `91c2b6e7`, `sync_with_window` and `sync_to_window` copy the focused view between editor fields and the window. Implementation starts with the two-split regression described in the [task pool](ARCHITECTURE_TASKS.md#window-cursor-and-viewport). [Ownership decision](adr/0010-subsystem-dependencies.md#window-ownership)
+
+### Husk plugin host
+
+The maintainer approved migrating Red’s plugin host to the public Husk embedding API. At `67d1a18b`, Red stores a compatibility VM per plugin. The public instance can retain a closure returned by a script factory. Registering a command requires the host to retain a function passed as an argument, which the current native argument conversion rejects. The [first migration step](ARCHITECTURE_TASKS.md#husk-plugin-host) exercises that registration with a picker across successful and failed reloads.

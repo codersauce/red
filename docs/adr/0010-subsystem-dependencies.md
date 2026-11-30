@@ -40,6 +40,12 @@ The agreed design gives each window sole ownership of its live cursor and viewpo
 
 Rendering, plugin queries, detached frames and session snapshots should read the window’s current position even before a redraw. The current editor copies view state in both directions on focus changes and during rendering. The [approved migration](../ARCHITECTURE_TASKS.md#approved-migrations) tracks removal of that copy.
 
+## Husk plugin hosting
+
+Red will adopt the public embedding model in [ADR 0005](0005-husk-engine-ownership.md). The `Engine` registers the Red host module and compiles plugins. Each loaded plugin generation gets its own `Instance`. Red owns command registration, event routing and the transaction that publishes a replacement after activation and state import succeed.
+
+The [approved migration](../ARCHITECTURE_TASKS.md#husk-plugin-host) starts with a command that opens a picker and retains a callback. The migration preserves existing plugin syntax and language profiles. Adopting native language semantics for legacy plugins is a separate product decision.
+
 ## Decisions applied during migration
 
 | Boundary | Chosen design | Tradeoff |

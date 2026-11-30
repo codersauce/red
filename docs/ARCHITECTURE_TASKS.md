@@ -42,13 +42,18 @@ The [progress log](ARCHITECTURE_PROGRESS.md) records the migrations, deleted imp
 2. Route motion and scrolling to the focused window. Have rendering, plugins and snapshot writers read each window’s view directly. Preserve the buffer’s fallback for reopening and the existing snapshot format.
 3. Remove the editor’s duplicate live fields after migrating their readers and writers. Verify edits and undo across splits, resize, wrapped lines and detach/reattach. [Ownership decision](adr/0010-subsystem-dependencies.md#window-ownership)
 
+### Husk plugin host
+
+1. Exercise the existing command-and-picker fixture through a public `NativeModule` and `Instance`. Support retaining a function passed into a native call and releasing it when its registration ends. Keep the handle bound to the originating plugin generation.
+2. Reload with a picker open. A successful replacement must reject the old callback and accept the new one. A failed replacement must leave the original picker and command usable and discard the replacement’s staged effects.
+3. Migrate the remaining Red host calls and lifecycle hooks, verify bundled and external plugins, and retire the direct VM integration once its callers use the public API. [Ownership decision](adr/0010-subsystem-dependencies.md#husk-plugin-hosting) · [Husk migration details](HUSK_IMPLEMENTATION_STATUS.md#r1--finish-the-red-compatibility-layer-migration)
+
 ## Decisions requiring confirmation
 
 [ADR 0010](adr/0010-subsystem-dependencies.md) records confirmed decisions.
 
 | Question | Why it needs a decision |
 | --- | --- |
-| Should Red replace its Husk VM host integration with the public Engine/Instance API? | Callback handles, legacy language profiles, plugin generations and rollback need an explicit compatibility plan. [Husk status](HUSK_IMPLEMENTATION_STATUS.md) |
 | Should deprecated JavaScript examples, types and harness be retired? | Their historical status is documented and external links may depend on their paths. [Examples](../examples/README.md) |
 | Should escaped closures have distinct storage for bindings in separate sibling blocks? | Existing slots are interned by resolved name and executable frame depth. Per-declaration slots would change heap budgets and observable legacy aliasing. |
 | Should legacy language profiles adopt native validation, arithmetic and conditional-compilation rules? | Released plugin code can rely on loose typing and floating-point coercions. Native changes follow the accepted [value semantics](adr/0008-husk-value-semantics.md). |
