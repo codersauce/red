@@ -1,6 +1,6 @@
 //! Lazy, supervised native companion processes for trusted external plugins.
 //!
-//! A companion is started only after its owning Husk plugin issues its first RPC
+//! A companion is started only after its owning plugin issues its first RPC
 //! request. Messages are newline-delimited JSON with bounded frame sizes. Red supplies
 //! monotonically increasing request IDs, enforces timeouts, validates response
 //! ownership, and tears children down with the editor.

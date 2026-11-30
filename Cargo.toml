@@ -71,6 +71,8 @@ husk-value = { version = "0.1.0", path = "crates/husk-value" }
 husk-wasm = { version = "0.1.0", path = "crates/husk-wasm" }
 
 [dependencies]
+cap-std = "3"
+mlua = { version = "0.12.3", default-features = false, features = ["lua55", "vendored", "serde", "send"] }
 red-workspace-search = { path = "crates/red-workspace-search" }
 anyhow = "1.0.79"
 arboard = "3.4.1"

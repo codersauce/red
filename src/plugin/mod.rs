@@ -1,7 +1,7 @@
-//! Versioned Husk plugin platform and plugin-owned editor presentation resources.
+//! Versioned Lua and Husk plugin platform and plugin-owned editor presentation resources.
 //!
 //! The registry owns discovery, compatibility, status, activation, and hot reload.
-//! [`Runtime`] owns the Husk VM and implements the Rust side of the host boundary.
+//! [`Runtime`] owns plugin instances and implements the Rust side of the host boundary.
 //! Feature modules model resources such as panels, overlays, gutter signs, decorations,
 //! workspaces, window bars, and permitted child processes; the editor remains the sole
 //! authority that applies their requested effects.
@@ -11,6 +11,7 @@
 //! schema, but must not independently redefine its version.
 
 mod api;
+pub mod author;
 pub mod catalog;
 pub mod companion;
 pub mod decoration;
@@ -28,6 +29,7 @@ pub mod process;
 mod registry;
 pub mod rpc;
 mod runtime;
+pub(crate) use runtime::lua::module_root as lua_module_root;
 mod text_link;
 pub mod timer_stats;
 mod tree;

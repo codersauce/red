@@ -443,6 +443,9 @@ impl AgentCodexFeature {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
+    /// Explicitly granted read-only Lua commands, in plugin-id/Command form.
+    #[serde(default)]
+    pub plugin_commands: Vec<String>,
     /// Codex executable override. Red uses `codex` from PATH when absent.
     pub command: Option<String>,
     /// Additional arguments appended to the Codex command.
@@ -477,6 +480,7 @@ impl Default for AgentConfig {
             follow_tool_calls: false,
             auto_apply_inline_edits: true,
             allow_sensitive_paths: false,
+            plugin_commands: Vec::new(),
             enabled_mcp_servers: Vec::new(),
             enabled_codex_features: Vec::new(),
         }
@@ -1650,6 +1654,7 @@ pub fn default_language_servers() -> HashMap<String, LanguageServerConfig> {
                 &[],
                 &[document("lua", &["lua"])],
                 &[
+                    "red-plugin.toml",
                     ".luarc.json",
                     ".luarc.jsonc",
                     ".luacheckrc",
@@ -2345,6 +2350,7 @@ fn known_schema_path(path: &[String]) -> bool {
                 | "follow_tool_calls"
                 | "auto_apply_inline_edits"
                 | "allow_sensitive_paths"
+                | "plugin_commands"
                 | "enabled_mcp_servers"
                 | "enabled_codex_features"
         ),
@@ -3969,12 +3975,12 @@ mouse_scroll_lines = 3
 "Ctrl-p" = "FilePicker"
 
 [plugins]
-buffer_picker = "buffer_picker.hk"
+buffer_picker = "buffer_picker.lua"
 "#,
             &[
                 r#"theme = "nightfox.json""#.to_string(),
                 r#"keys.normal."Ctrl-t" = { PluginCommand = "LspDocumentSymbols" }"#.to_string(),
-                r#"plugins.lsp_symbols = "/tmp/lsp_symbols.hk""#.to_string(),
+                r#"plugins.lsp_symbols = "/tmp/lsp_symbols.lua""#.to_string(),
             ],
         )
         .unwrap();
@@ -3993,11 +3999,11 @@ buffer_picker = "buffer_picker.hk"
         );
         assert_eq!(
             config.plugins.get("buffer_picker").map(String::as_str),
-            Some("buffer_picker.hk")
+            Some("buffer_picker.lua")
         );
         assert_eq!(
             config.plugins.get("lsp_symbols").map(String::as_str),
-            Some("/tmp/lsp_symbols.hk")
+            Some("/tmp/lsp_symbols.lua")
         );
     }
 
@@ -4783,15 +4789,15 @@ groups = [["\\bif\\b", "\\belse\\b", "\\bendif\\b"]]
         );
         assert_eq!(
             config.plugins.get("lsp_symbols").map(String::as_str),
-            Some("lsp_symbols.hk")
+            Some("lsp_symbols.lua")
         );
         assert_eq!(
             config.plugins.get("cool_search").map(String::as_str),
-            Some("cool_search.hk")
+            Some("cool_search.lua")
         );
         assert_eq!(
             config.plugins.get("inlay_hints").map(String::as_str),
-            Some("inlay_hints.hk")
+            Some("inlay_hints.lua")
         );
 
         let Some(KeyAction::Nested(leader)) = config.keys.normal.get(" ") else {
@@ -5150,7 +5156,7 @@ max_buffer_words = 20
         );
         assert_eq!(
             config.plugins.get("project_search").map(String::as_str),
-            Some("project_search.hk")
+            Some("project_search.lua")
         );
         assert!(!config.plugin_permissions.contains_key("project_search"));
         assert_eq!(config.log_file.as_deref(), Some("red.log"));
@@ -5162,7 +5168,7 @@ max_buffer_words = 20
 
         assert_eq!(
             config.plugins.get("session_restore").map(String::as_str),
-            Some("session_restore.hk")
+            Some("session_restore.lua")
         );
     }
 

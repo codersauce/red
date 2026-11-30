@@ -565,10 +565,7 @@ mod tests {
         test.event(Event::TerminalAppearance(TerminalAppearance::Dark))
             .await;
         test.runtime
-            .load_plugin(
-                "theme_browser",
-                include_str!("../../plugins/theme_browser.hk"),
-            )
+            .load_bundled_plugin("theme_browser")
             .await
             .unwrap();
         test.runtime.execute_command("ThemeBrowser").await.unwrap();

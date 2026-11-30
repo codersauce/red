@@ -1,0 +1,75 @@
+use super::*;
+use serde_json::{json, Value};
+use std::fs;
+
+const GUIDES: &[(&str, &str)] = &[
+    (
+        "author",
+        include_str!("../../../.agents/skills/red-plugin-author/SKILL.md"),
+    ),
+    (
+        "port",
+        include_str!("../../../.agents/skills/red-plugin-port/SKILL.md"),
+    ),
+    (
+        "use",
+        include_str!("../../../.agents/skills/red-plugin-use/SKILL.md"),
+    ),
+];
+
+pub(super) fn show(name: &str) -> Result<&'static str> {
+    let name = name.trim_start_matches("red-plugin-");
+    GUIDES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|x| x.1)
+        .context("choose author, port or use")
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Operation {
+    Setup,
+    Status,
+    Remove,
+}
+
+pub(super) fn manage(op: Operation, root: &Option<PathBuf>) -> Result<Value> {
+    let dir = match root {
+        Some(root) => root.clone(),
+        None => std::env::home_dir()
+            .context("cannot find skill directory, pass --dir")?
+            .join(".agents/skills"),
+    };
+    let mut result = Vec::new();
+    for (name, guide) in GUIDES {
+        let front = guide.split_once("\n---\n").unwrap().0;
+        let stub=format!("{front}\n---\n\nRun \x60red plugin skill show {name}\x60 and follow the guide from the target Red binary.\n");
+        let path = dir.join(format!("red-plugin-{name}")).join("SKILL.md");
+        let state = if path.is_symlink() || path.parent().unwrap().is_symlink() {
+            "custom"
+        } else {
+            match fs::read_to_string(&path) {
+                Ok(contents) if contents == stub => "installed",
+                Ok(_) => "custom",
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent",
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let status = match (op, state) {
+            (Operation::Setup, "absent") => {
+                use std::io::Write;
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::File::create_new(&path)?.write_all(stub.as_bytes())?;
+                "installed"
+            }
+            (Operation::Remove, "installed") => {
+                fs::remove_file(&path)?;
+                let _ = fs::remove_dir(path.parent().unwrap());
+                "removed"
+            }
+            _ => state,
+        };
+        result.push(json!({"name":name,"status":status,"path":path}));
+    }
+    Ok(json!(result))
+}
