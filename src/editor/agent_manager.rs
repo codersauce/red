@@ -6,6 +6,7 @@ use std::{
     time::Instant,
 };
 
+use super::{CallbackKind, RequestId};
 use crate::{
     agent_conversation::{AgentAnnotationRecord, AgentConversationSnapshot},
     agent_tools::{PendingEditorTool, PendingEditorToolResponse},
@@ -27,10 +28,7 @@ pub struct AgentManager {
     turn_phases: HashMap<String, AgentTurnPhase>,
     active_turn_ids: HashMap<String, String>,
     turn_started_at: HashMap<String, Instant>,
-    pending_commit_messages: HashSet<i64>,
-    pending_model_requests: HashSet<i64>,
-    pending_session_requests: HashSet<i64>,
-    pending_session_preview_requests: HashSet<i64>,
+    callbacks: HashMap<RequestId, CallbackKind>,
     model_only_bridge: bool,
     next_model: Option<crate::codex::AgentModelSelection>,
     conversation: Option<AgentConversationSnapshot>,
@@ -301,52 +299,16 @@ impl AgentManager {
         self.turn_started_at.clear();
     }
 
-    pub fn mark_commit_message_pending(&mut self, request_id: i64) {
-        self.pending_commit_messages.insert(request_id);
+    pub(super) fn register_callback(&mut self, id: RequestId, kind: CallbackKind) {
+        self.callbacks.insert(id, kind);
     }
-
-    pub fn finish_commit_message(&mut self, request_id: i64) {
-        self.pending_commit_messages.remove(&request_id);
+    pub(super) fn take_callback(&mut self, id: RequestId) -> Option<CallbackKind> {
+        self.callbacks.remove(&id)
     }
-
-    pub fn take_pending_commit_messages(&mut self) -> Vec<i64> {
-        self.pending_commit_messages.drain().collect()
-    }
-
-    pub fn mark_model_request_pending(&mut self, request_id: i64) {
-        self.pending_model_requests.insert(request_id);
-    }
-
-    pub fn finish_model_request(&mut self, request_id: i64) {
-        self.pending_model_requests.remove(&request_id);
-    }
-
-    pub fn take_pending_model_requests(&mut self) -> Vec<i64> {
-        self.pending_model_requests.drain().collect()
-    }
-
-    pub fn mark_session_request_pending(&mut self, request_id: i64) {
-        self.pending_session_requests.insert(request_id);
-    }
-
-    pub fn finish_session_request(&mut self, request_id: i64) {
-        self.pending_session_requests.remove(&request_id);
-    }
-
-    pub fn take_pending_session_requests(&mut self) -> Vec<i64> {
-        self.pending_session_requests.drain().collect()
-    }
-
-    pub fn mark_session_preview_pending(&mut self, request_id: i64) {
-        self.pending_session_preview_requests.insert(request_id);
-    }
-
-    pub fn finish_session_preview(&mut self, request_id: i64) {
-        self.pending_session_preview_requests.remove(&request_id);
-    }
-
-    pub fn take_pending_session_previews(&mut self) -> Vec<i64> {
-        self.pending_session_preview_requests.drain().collect()
+    pub(super) fn drain_callbacks(&mut self) -> Vec<(RequestId, CallbackKind)> {
+        let mut callbacks = self.callbacks.drain().collect::<Vec<_>>();
+        callbacks.sort_unstable_by_key(|(id, kind)| (*kind, id.get()));
+        callbacks
     }
 
     pub fn mark_model_only_bridge(&mut self) {

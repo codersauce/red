@@ -1,22 +1,111 @@
-//! Editor ownership and callback routing for the Agent model picker.
+//! Dispatch and settlement of one-shot plugin requests to the agent bridge.
 
 use super::*;
 use crate::codex::ModelRequest;
 
-/// The catalog intentionally keeps Codex's camelCase field names. Other agent
-/// notifications use `plugin_json`, which would change this public API shape.
-pub(super) fn model_result_payload(result: &Result<Value, String>) -> Value {
-    match result {
-        Ok(value) => {
-            let mut value = value.clone();
-            value["error"] = json!("");
-            value
+/// Unknown or obsolete tool catalogs must be replaced by a fresh Red thread.
+pub(super) fn session_switch_command(
+    cwd: PathBuf,
+    session_id: String,
+    tool_contract_version: Option<u32>,
+) -> CodexCommand {
+    if tool_contract_version == Some(crate::agent_conversation::AGENT_TOOL_CONTRACT_VERSION) {
+        CodexCommand::ResumeSession { cwd, session_id }
+    } else {
+        CodexCommand::ContinueSession { cwd, session_id }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum CallbackKind {
+    Model,
+    SessionList,
+    SessionPreview,
+    CommitMessage,
+}
+
+impl CallbackKind {
+    /// Preserve the backend's protocol field names, including camelCase.
+    fn payload(self, result: Result<Value, String>) -> Value {
+        match result {
+            Ok(mut payload) => {
+                payload["error"] = json!("");
+                payload
+            }
+            Err(error) => match self {
+                Self::Model => json!({"error":error}),
+                Self::SessionList => json!({"sessions":[],"error":error}),
+                Self::SessionPreview => {
+                    json!({"session_id":"","prompt":"","response":"","error":error})
+                }
+                Self::CommitMessage => json!({"message":"","error":error}),
+            },
         }
-        Err(error) => json!({"error": error}),
     }
 }
 
 impl Editor {
+    pub(super) async fn submit_agent_callback(
+        &mut self,
+        runtime: &mut Runtime,
+        request_id: RequestId,
+        kind: CallbackKind,
+        root: PathBuf,
+        command: CodexCommand,
+    ) -> anyhow::Result<()> {
+        if self.agent_manager.is_task_finished() {
+            self.finish_agent_bridge(runtime, "Codex app-server stopped unexpectedly")
+                .await?;
+        }
+        let initial = !self.agent_manager.has_bridge();
+        let result = self.ensure_agent_bridge(&root).and_then(|()| {
+            if initial && kind != CallbackKind::CommitMessage {
+                self.agent_manager.mark_model_only_bridge();
+            }
+            self.agent_manager
+                .bridge()
+                .ok_or_else(|| anyhow::anyhow!("Codex app-server did not start"))?
+                .try_send(command)
+        });
+        match result {
+            Ok(()) => {
+                self.agent_manager.register_callback(request_id, kind);
+                Ok(())
+            }
+            Err(error) => {
+                self.resolve_agent_callback(runtime, request_id, kind, Err(error.to_string()))
+                    .await
+            }
+        }
+    }
+
+    pub(super) async fn resolve_agent_callback(
+        &mut self,
+        runtime: &mut Runtime,
+        id: RequestId,
+        kind: CallbackKind,
+        result: Result<Value, String>,
+    ) -> anyhow::Result<()> {
+        self.plugin_registry
+            .resolve_request(runtime, id, kind.payload(result))
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn complete_agent_callback(
+        &mut self,
+        runtime: &mut Runtime,
+        id: i64,
+        result: Result<Value, String>,
+    ) -> anyhow::Result<()> {
+        let id = RequestId::from_raw(id);
+        if let Some(kind) = self.agent_manager.take_callback(id) {
+            self.resolve_agent_callback(runtime, id, kind, result)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn handle_agent_model_request(
         &mut self,
         runtime: &mut Runtime,
@@ -56,35 +145,17 @@ impl Editor {
                 return Ok(());
             }
         }
-        if self.agent_manager.is_task_finished() {
-            let _ = self
-                .finish_agent_bridge(runtime, "Codex app-server stopped unexpectedly")
-                .await?;
-        }
-        let had_bridge = self.agent_manager.has_bridge();
-        let result = self
-            .ensure_agent_bridge(&get_workspace_path())
-            .and_then(|()| {
-                if !had_bridge {
-                    self.agent_manager.mark_model_only_bridge();
-                }
-                self.agent_manager
-                    .bridge()
-                    .ok_or_else(|| anyhow::anyhow!("Codex app-server did not start"))?
-                    .try_send(CodexCommand::ModelRequest {
-                        request_id: request_id.get(),
-                        request,
-                    })
-            });
-        if let Err(error) = result {
-            self.plugin_registry
-                .resolve_request(runtime, request_id, json!({"error": error.to_string()}))
-                .await?;
-        } else {
-            self.agent_manager
-                .mark_model_request_pending(request_id.get());
-        }
-        Ok(())
+        self.submit_agent_callback(
+            runtime,
+            request_id,
+            CallbackKind::Model,
+            get_workspace_path(),
+            CodexCommand::ModelRequest {
+                request_id: request_id.get(),
+                request,
+            },
+        )
+        .await
     }
 }
 
@@ -94,7 +165,7 @@ mod tests {
 
     #[test]
     fn model_catalog_callback_preserves_protocol_field_names() {
-        let payload = model_result_payload(&Ok(
+        let payload = CallbackKind::Model.payload(Ok(
             json!({"models":[{"model":"test","displayName":"Test","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}),
         ));
         assert_eq!(payload["models"][0]["displayName"], "Test");
@@ -105,8 +176,7 @@ mod tests {
         assert_eq!(payload["error"], "");
     }
 
-    #[tokio::test]
-    async fn metadata_only_bridge_failure_resolves_callback_without_session_loss() {
+    async fn callback_fixture() -> (tempfile::TempDir, Editor, Runtime) {
         while ACTION_DISPATCHER.try_recv_request().is_some() {}
         let plugin_root = tempfile::tempdir().unwrap();
         let plugin_path = plugin_root.path().join("model-preview.hk");
@@ -114,9 +184,14 @@ mod tests {
             pub fn activate() {
                 red::add_command("PreviewModel", preview);
                 red::on("agent:session_lost", lost);
+                red::add_command("DraftCommit", draft);
             }
             fn preview() { red::request("AgentReadDefaultModel", loaded); }
             fn loaded(result: Json) { red::execute("Print", "preview:" + red::string(result.error, "")); }
+            fn draft() { red::request("GenerateCommitMessage", drafted, ".", Json {
+                branch: "main", staged_diff:"diff", recent_commits:""
+            }); }
+            fn drafted(result:Json) { red::execute("Print", "draft:" + red::string(result.message, "missing") + ":" + red::string(result.error, "")); }
             fn lost(event: Json) { red::execute("Print", "unexpected conversation loss"); }
         "#).unwrap();
         let config = Config::default();
@@ -140,6 +215,39 @@ mod tests {
             .initialize(&mut runtime)
             .await
             .unwrap();
+        (plugin_root, editor, runtime)
+    }
+
+    #[tokio::test]
+    async fn an_early_bridge_shutdown_finishes_a_pending_commit_callback_once() {
+        let (_root, mut editor, mut runtime) = callback_fixture().await;
+        let (bridge, worker) = CodexBridge::channel(NonZeroUsize::new(1).unwrap());
+        editor.agent_manager.set_bridge(bridge);
+        let mut buffer = RenderBuffer::new(80, 24, &Style::default());
+        runtime.execute_command("DraftCommit").await.unwrap();
+        editor
+            .service_background(&mut buffer, &mut runtime)
+            .await
+            .unwrap();
+        drop(worker);
+        for _ in 0..2 {
+            editor
+                .finish_agent_bridge(&mut runtime, "bridge ended")
+                .await
+                .unwrap();
+        }
+        let Some(PluginRequest::Action(Action::Print(message))) =
+            ACTION_DISPATCHER.try_recv_request()
+        else {
+            panic!("missing commit callback")
+        };
+        assert_eq!(message, "draft::bridge ended");
+        assert!(ACTION_DISPATCHER.try_recv_request().is_none());
+    }
+
+    #[tokio::test]
+    async fn metadata_only_bridge_failure_resolves_callback_without_session_loss() {
+        let (_root, mut editor, mut runtime) = callback_fixture().await;
         runtime.execute_command("PreviewModel").await.unwrap();
         let request_id = match ACTION_DISPATCHER.recv_request() {
             PluginRequest::AgentModelRequest { request_id, .. } => request_id,
@@ -151,7 +259,7 @@ mod tests {
         editor.agent_manager.mark_model_only_bridge();
         editor
             .agent_manager
-            .mark_model_request_pending(request_id.get());
+            .register_callback(request_id, CallbackKind::Model);
         editor
             .agent_manager
             .set_task(tokio::spawn(async { anyhow::bail!("preview unavailable") }));
@@ -169,10 +277,7 @@ mod tests {
             .is_some_and(|message| message.starts_with("preview:")
                 && message.contains("preview unavailable")));
         assert!(!editor.agent_manager.has_bridge());
-        assert!(editor
-            .agent_manager
-            .take_pending_model_requests()
-            .is_empty());
+        assert!(editor.agent_manager.drain_callbacks().is_empty());
         assert!(ACTION_DISPATCHER.try_recv_request().is_none());
     }
 
@@ -321,5 +426,43 @@ mod tests {
             .panel_manager
             .header_shortcut_event("Alt-m")
             .is_none());
+    }
+
+    #[test]
+    fn browser_resumes_only_sessions_with_a_known_compatible_tool_catalog() {
+        for version in [None, Some(0)] {
+            assert!(matches!(
+                session_switch_command(PathBuf::from("/workspace"), "old".into(), version),
+                CodexCommand::ContinueSession { session_id, .. } if session_id == "old"
+            ));
+        }
+        assert!(matches!(
+            session_switch_command(
+                PathBuf::from("/workspace"),
+                "compatible".into(),
+                Some(crate::agent_conversation::AGENT_TOOL_CONTRACT_VERSION),
+            ),
+            CodexCommand::ResumeSession { session_id, .. } if session_id == "compatible"
+        ));
+    }
+
+    #[test]
+    fn session_callback_adds_empty_error_without_renaming_fields() {
+        let payload = CallbackKind::SessionList.payload(Ok(json!({
+            "sessions": [{"id": "one", "updated_at": 42, "is_red": true}]
+        })));
+        assert_eq!(payload["sessions"][0]["updated_at"], 42);
+        assert_eq!(payload["sessions"][0]["is_red"], true);
+        assert_eq!(payload["error"], "");
+    }
+
+    #[test]
+    fn preview_callback_preserves_the_latest_exchange() {
+        let payload = CallbackKind::SessionPreview.payload(Ok(json!({
+            "session_id":"one", "prompt":"Question", "response":"Answer"
+        })));
+        assert_eq!(payload["prompt"], "Question");
+        assert_eq!(payload["response"], "Answer");
+        assert_eq!(payload["error"], "");
     }
 }

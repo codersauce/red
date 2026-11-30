@@ -214,3 +214,9 @@ Installing a local directory into its own managed slot could delete its manifest
 Red and the standalone Husk installer now use the same package directory journal. It retains backups across validation, restores them on failure or unwinding, and reports cleanup errors after commit. Local grammar downloads stage separately with a claim on their shared destination across configuration roots. Executables and grammar downloads use prepared files and checked directories. A cancelled local preparation can leave empty cache directories. Contending publication returns a claim error. The claim covers cooperating publishers and the journal handles live-process failures.
 
 Read-only review checked marker ownership, stale updates, cleanup, filename semantics, trust ordering and multi-root publication. Tests cover retaining the local checkout, refusing unmanaged destinations, disable/remove between preparation and activation, invalid identifiers, and restoration after grammar rejection. Final focused runs passed 53 Red and 61 standalone tests.
+
+### Agent callbacks
+
+The Git commit-message plugin could remain waiting indefinitely if the bridge ended outside its polling branch. A real plugin callback on a bounded mock channel reproduced the missing reply. A typed request registry now owns model, session list, preview and commit callbacks, registers only after successful enqueue, and settles an ID once. Teardown drains all pending kinds with their protocol-specific error fields, even if another callback fails. Removed the four sets, per-kind submit/complete paths and second poll-only drain. The model catalog keeps its camelCase fields.
+
+Independent review checked bridge selection, metadata-only session behavior, late results and the exact error shapes. The early-stop test repeats cleanup and observes one reply. The focused agent and commit suites passed 61 tests.

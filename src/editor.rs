@@ -24,11 +24,11 @@ pub use crate::action::{
     Action, AgentUnsavedChoice, CaseTransform, GoToLinePosition, SearchDirection,
     SubstituteCommand, SubstituteDecision, ThemeBrowserAction,
 };
+mod agent_callbacks;
 mod agent_manager;
-mod agent_models;
+use agent_callbacks::CallbackKind;
 pub(crate) mod agent_pane;
 pub(crate) mod agent_pane_host;
-mod agent_sessions;
 mod buffer_actions;
 mod buffer_do;
 mod buffer_manager;
@@ -9824,15 +9824,20 @@ impl Editor {
         self.abandon_agent_edit_decision(None, "the Codex app-server stopped");
         drop(self.agent_manager.take_bridge());
         self.agent_manager.clear_active_sessions();
+        let mut failure = None;
         // Prompts held behind a stopping turn were never sent; return them to the
         // pane instead of letting a dead app-server swallow them.
         for (session_id, prompts) in self.agent_manager.take_all_queued_prompts() {
-            self.notify_agent(
-                runtime,
-                "agent:prompts_returned",
-                json!({ "session_id": session_id, "prompts": prompts }),
-            )
-            .await?;
+            if let Err(error) = self
+                .notify_agent(
+                    runtime,
+                    "agent:prompts_returned",
+                    json!({ "session_id": session_id, "prompts": prompts }),
+                )
+                .await
+            {
+                failure.get_or_insert(error);
+            }
         }
         self.agent_manager.clear_turns();
         self.agent_manager.clear_tool_requests();
@@ -9852,34 +9857,16 @@ impl Editor {
         };
         let message = bounded_agent_failure_message(&message);
         self.fail_running_inline_jobs(&message);
-        // Every shutdown path must resolve metadata callbacks, including a
-        // request that replaces a failed bridge before the background tick.
-        for request_id in self.agent_manager.take_pending_model_requests() {
-            self.plugin_registry
-                .resolve_request(
-                    runtime,
-                    RequestId::from_raw(request_id),
-                    json!({"error": message.clone()}),
-                )
-                .await?;
+        for (id, kind) in self.agent_manager.drain_callbacks() {
+            if let Err(error) = self
+                .resolve_agent_callback(runtime, id, kind, Err(message.clone()))
+                .await
+            {
+                failure.get_or_insert(error);
+            }
         }
-        for request_id in self.agent_manager.take_pending_session_requests() {
-            self.plugin_registry
-                .resolve_request(
-                    runtime,
-                    RequestId::from_raw(request_id),
-                    json!({"sessions": [], "error": message.clone()}),
-                )
-                .await?;
-        }
-        for request_id in self.agent_manager.take_pending_session_previews() {
-            self.plugin_registry
-                .resolve_request(
-                    runtime,
-                    RequestId::from_raw(request_id),
-                    agent_sessions::session_preview_payload(&Err(message.clone())),
-                )
-                .await?;
+        if let Some(error) = failure {
+            return Err(error);
         }
         Ok(message)
     }
@@ -10040,51 +10027,23 @@ impl Editor {
             else {
                 break;
             };
-            if let CodexEvent::ModelRequestCompleted { request_id, result } = &event {
-                self.agent_manager.finish_model_request(*request_id);
-                self.plugin_registry
-                    .resolve_request(
-                        runtime,
-                        RequestId::from_raw(*request_id),
-                        agent_models::model_result_payload(result),
-                    )
-                    .await?;
-                continue;
-            }
-            if let CodexEvent::SessionListCompleted { request_id, result } = &event {
-                self.agent_manager.finish_session_request(*request_id);
-                self.plugin_registry
-                    .resolve_request(
-                        runtime,
-                        RequestId::from_raw(*request_id),
-                        agent_sessions::session_result_payload(result),
-                    )
-                    .await?;
-                continue;
-            }
-            if let CodexEvent::SessionPreviewCompleted { request_id, result } = &event {
-                self.agent_manager.finish_session_preview(*request_id);
-                self.plugin_registry
-                    .resolve_request(
-                        runtime,
-                        RequestId::from_raw(*request_id),
-                        agent_sessions::session_preview_payload(result),
-                    )
-                    .await?;
-                continue;
-            }
-            if let CodexEvent::CommitMessageGenerated { request_id, result } = &event {
-                self.agent_manager.finish_commit_message(*request_id);
-                let payload = match result {
-                    Ok(message) => json!({ "message": message, "error": "" }),
-                    Err(error) => json!({ "message": "", "error": error }),
-                };
-                self.plugin_registry
-                    .resolve_request(runtime, RequestId::from_raw(*request_id), payload)
-                    .await?;
-                continue;
-            }
             let event = match event {
+                CodexEvent::ModelRequestCompleted { request_id, result }
+                | CodexEvent::SessionListCompleted { request_id, result }
+                | CodexEvent::SessionPreviewCompleted { request_id, result } => {
+                    self.complete_agent_callback(runtime, request_id, result)
+                        .await?;
+                    continue;
+                }
+                CodexEvent::CommitMessageGenerated { request_id, result } => {
+                    self.complete_agent_callback(
+                        runtime,
+                        request_id,
+                        result.map(|m| json!({"message":m})),
+                    )
+                    .await?;
+                    continue;
+                }
                 CodexEvent::InlineContextRead {
                     request_id,
                     description,
@@ -10433,7 +10392,6 @@ impl Editor {
                 .bridge()
                 .is_none_or(|bridge| !bridge.has_pending_events())
         {
-            let pending_commit_messages = self.agent_manager.take_pending_commit_messages();
             let model_only_bridge = self.agent_manager.is_model_only_bridge();
             let inline_scope = self
                 .current_dialog
@@ -10447,15 +10405,6 @@ impl Editor {
             let message = self
                 .finish_agent_bridge(runtime, "Codex app-server stopped unexpectedly")
                 .await?;
-            for request_id in pending_commit_messages {
-                self.plugin_registry
-                    .resolve_request(
-                        runtime,
-                        RequestId::from_raw(request_id),
-                        json!({ "message": "", "error": message.clone() }),
-                    )
-                    .await?;
-            }
             if let Some(scope) = inline_scope {
                 if let Some(assist) = self.inline_assist.as_mut() {
                     assist.session_id = None;
@@ -10685,15 +10634,33 @@ impl Editor {
                     request_id,
                     request,
                 } => {
-                    self.handle_agent_session_request(runtime, request_id, request)
-                        .await?;
+                    self.submit_agent_callback(
+                        runtime,
+                        request_id,
+                        CallbackKind::SessionList,
+                        request.cwd.clone(),
+                        CodexCommand::SessionList {
+                            request_id: request_id.get(),
+                            request,
+                        },
+                    )
+                    .await?;
                 }
                 PluginRequest::AgentSessionPreview {
                     request_id,
                     request,
                 } => {
-                    self.handle_agent_session_preview(runtime, request_id, request)
-                        .await?;
+                    self.submit_agent_callback(
+                        runtime,
+                        request_id,
+                        CallbackKind::SessionPreview,
+                        request.cwd,
+                        CodexCommand::SessionPreview {
+                            request_id: request_id.get(),
+                            session_id: request.session_id,
+                        },
+                    )
+                    .await?;
                 }
                 PluginRequest::SetTextPanelHeaderDetail { id, detail } => {
                     needs_render |= self.panel_manager.set_text_panel_header_detail(&id, detail);
@@ -10859,7 +10826,7 @@ impl Editor {
                     } else {
                         None
                     };
-                    let command = agent_sessions::session_switch_command(
+                    let command = agent_callbacks::session_switch_command(
                         cwd,
                         session_id.clone(),
                         tool_contract_version,
@@ -10990,42 +10957,31 @@ impl Editor {
                     staged_diff,
                     recent_commits,
                 } => {
-                    let prompt = commit_message_prompt(&branch, &staged_diff, &recent_commits);
-                    let result = match prompt {
-                        Err(error) => Err(error),
+                    let kind = CallbackKind::CommitMessage;
+                    match commit_message_prompt(&branch, &staged_diff, &recent_commits) {
                         Ok(prompt) => {
-                            if self.agent_manager.is_task_finished() {
-                                let _ = self
-                                    .finish_agent_bridge(
-                                        runtime,
-                                        "Codex app-server stopped unexpectedly",
-                                    )
-                                    .await?;
-                            }
-                            self.ensure_agent_bridge(&get_workspace_path())
-                                .and_then(|()| {
-                                    let bridge = self.agent_manager.bridge().ok_or_else(|| {
-                                        anyhow::anyhow!("Codex app-server did not start")
-                                    })?;
-                                    bridge.try_send(CodexCommand::GenerateCommitMessage {
-                                        request_id: request_id.get(),
-                                        cwd,
-                                        prompt,
-                                    })
-                                })
-                        }
-                    };
-                    if let Err(error) = result {
-                        self.plugin_registry
-                            .resolve_request(
+                            self.submit_agent_callback(
                                 runtime,
                                 request_id,
-                                json!({ "message": "", "error": error.to_string() }),
+                                kind,
+                                get_workspace_path(),
+                                CodexCommand::GenerateCommitMessage {
+                                    request_id: request_id.get(),
+                                    cwd,
+                                    prompt,
+                                },
                             )
-                            .await?;
-                    } else {
-                        self.agent_manager
-                            .mark_commit_message_pending(request_id.get());
+                            .await?
+                        }
+                        Err(error) => {
+                            self.resolve_agent_callback(
+                                runtime,
+                                request_id,
+                                kind,
+                                Err(error.to_string()),
+                            )
+                            .await?
+                        }
                     }
                 }
                 PluginRequest::AgentPermissionResponse {
