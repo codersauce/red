@@ -5,26 +5,26 @@
 //! implementation details while remaining independent from Red and the
 //! standalone CLI.
 
+mod compile;
+use compile::ModuleScope;
 mod embedding;
 mod stdlib;
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
     sync::Arc,
 };
 
 use husk_ast::{
-    File, FormatSegment, FormatSpec, Ident, ImplItemKind, ItemKind, Param, SelfReceiver, Span,
-    TypeExpr, TypeExprKind,
+    File, FormatSegment, FormatSpec, ItemKind, SelfReceiver, Span, TypeExpr, TypeExprKind,
 };
 use husk_diagnostics::{CallFrame, Diagnostic, Report, SourceFile, SourceMap};
 use husk_hir::{
     AssignOp, BinaryOp, Block, CallTarget, Expr, ExprKind, Function as HirFunction, LiteralKind,
-    MethodTarget, PatternKind, Stmt, StmtKind, UnaryOp, lower_function,
+    MethodTarget, PatternKind, Stmt, StmtKind, UnaryOp,
 };
-use husk_semantic::{SemanticOptions, SemanticResult};
+use husk_semantic::SemanticResult;
 use husk_stdlib::{
     ArrayHigherOrderIntrinsic, ArrayIntrinsic, FunctionIntrinsic, FunctionResolution, StdIntrinsic,
 };
@@ -454,448 +454,6 @@ pub struct TestDescriptor {
 }
 
 impl CompiledProgram {
-    /// Compile a Husk source file using explicit options.
-    ///
-    /// # Errors
-    ///
-    /// Returns one ordered, source-aware parser or semantic report.
-    pub fn compile(
-        name: impl Into<String>,
-        source: &str,
-        options: &CompileOptions,
-    ) -> anyhow::Result<Self> {
-        let name = name.into();
-        Self::compile_at(name.clone(), format!("plugins/{name}.hk"), source, options)
-    }
-
-    /// Compile a Husk source file with a specific diagnostic display path.
-    ///
-    /// # Errors
-    ///
-    /// Returns one ordered, source-aware parser or semantic report.
-    pub fn compile_at(
-        name: impl Into<String>,
-        path: impl Into<String>,
-        source: &str,
-        options: &CompileOptions,
-    ) -> anyhow::Result<Self> {
-        let name = name.into();
-        let path = path.into();
-        let source_file = SourceFile::new(path, source);
-        if source.len() > options.limits.max_source_bytes {
-            return Err(anyhow::Error::new(Report::new(
-                Diagnostic::new(
-                    "HUSK-C0001",
-                    format!(
-                        "Husk source is {} bytes; the compile limit is {} bytes",
-                        source.len(),
-                        options.limits.max_source_bytes
-                    ),
-                    source_file,
-                    Span {
-                        range: 0..source.len().min(1),
-                        file: None,
-                    },
-                    "source exceeds the configured compile limit",
-                )
-                .with_note(format!("while compiling `{name}`")),
-            )));
-        }
-
-        let parsed = husk_parser::parse_str(source);
-        if !parsed.errors.is_empty() {
-            let mut errors = parsed.errors;
-            errors.sort_by_key(|error| (error.span.range.start, error.span.range.end));
-            let diagnostics = errors
-                .into_iter()
-                .map(|error| {
-                    Diagnostic::new(
-                        "HUSK-P0001",
-                        error.message,
-                        source_file.clone(),
-                        error.span,
-                        "here",
-                    )
-                    .with_note(format!("while parsing plugin `{name}`"))
-                })
-                .collect::<Vec<_>>();
-            return Err(anyhow::Error::new(Report::from_diagnostics(diagnostics)));
-        }
-
-        let file = parsed
-            .file
-            .ok_or_else(|| anyhow::anyhow!("parser did not return a file for `{name}`"))?;
-        if file.items.len() > options.limits.max_top_level_items {
-            let span = file.items.get(options.limits.max_top_level_items).map_or(
-                Span {
-                    range: 0..source.len().min(1),
-                    file: None,
-                },
-                |item| item.span.clone(),
-            );
-            return Err(anyhow::Error::new(Report::new(
-                Diagnostic::new(
-                    "HUSK-C0002",
-                    format!(
-                        "Husk source has {} top-level items; the compile limit is {}",
-                        file.items.len(),
-                        options.limits.max_top_level_items
-                    ),
-                    source_file,
-                    span,
-                    "top-level item limit exceeded here",
-                )
-                .with_note(format!("while compiling `{name}`")),
-            )));
-        }
-
-        let mut declarations = Cow::Borrowed(options.declarations.as_slice());
-        for module in &options.modules {
-            module.validate()?;
-            declarations.to_mut().push(module_declaration_ast(module)?);
-        }
-
-        let semantic = if options.typecheck {
-            let result = husk_semantic::analyze_file_with_declarations_and_options(
-                &file,
-                &declarations,
-                SemanticOptions {
-                    prelude: options.prelude,
-                    cfg_flags: options.cfg_flags.clone(),
-                    profile: options.semantic_profile,
-                    module_path: Vec::new(),
-                },
-            );
-            let mut errors = result
-                .symbols
-                .errors
-                .iter()
-                .chain(&result.type_errors)
-                .cloned()
-                .collect::<Vec<_>>();
-            errors.sort_by(|left, right| {
-                (
-                    left.span.range.start,
-                    left.span.range.end,
-                    left.message.as_str(),
-                )
-                    .cmp(&(
-                        right.span.range.start,
-                        right.span.range.end,
-                        right.message.as_str(),
-                    ))
-            });
-            if !errors.is_empty() {
-                let diagnostics = errors
-                    .into_iter()
-                    .map(|error| {
-                        Diagnostic::new(
-                            "HUSK-T0001",
-                            error.message,
-                            source_file.clone(),
-                            error.span,
-                            "incompatible Husk expression",
-                        )
-                        .with_note(format!("while typechecking plugin `{name}`"))
-                    })
-                    .collect::<Vec<_>>();
-                return Err(anyhow::Error::new(Report::from_diagnostics(diagnostics)));
-            }
-            Some(Arc::new(result))
-        } else {
-            None
-        };
-
-        let mut functions = HashMap::new();
-        let empty_name_resolution = HashMap::new();
-        let name_resolution = semantic
-            .as_deref()
-            .map(|result| &result.name_resolution)
-            .unwrap_or(&empty_name_resolution);
-        let empty_type_resolution = HashMap::new();
-        let type_resolution = semantic
-            .as_deref()
-            .map(|result| &result.type_resolution)
-            .unwrap_or(&empty_type_resolution);
-        let empty_variant_calls = HashMap::new();
-        let variant_calls = semantic
-            .as_deref()
-            .map(|result| &result.variant_calls)
-            .unwrap_or(&empty_variant_calls);
-        let empty_variant_patterns = HashMap::new();
-        let variant_patterns = semantic
-            .as_deref()
-            .map(|result| &result.variant_patterns)
-            .unwrap_or(&empty_variant_patterns);
-        let imports = collect_function_imports(&file, &[]);
-        for item in &file.items {
-            if let ItemKind::Fn {
-                name,
-                params,
-                body,
-                ret_type,
-                ..
-            } = &item.kind
-            {
-                functions.insert(
-                    name.name.clone(),
-                    Function {
-                        qualified_name: name.name.clone(),
-                        hir: lower_function(
-                            params,
-                            body,
-                            name_resolution,
-                            type_resolution,
-                            variant_calls,
-                            variant_patterns,
-                        ),
-                        module_path: Vec::new(),
-                        imports: imports.clone(),
-                        test: test_descriptor(item, &name.name),
-                        receiver: None,
-                        attributes: item.attributes.clone(),
-                        return_type: ret_type.clone(),
-                        declaration_order: functions.len(),
-                    },
-                );
-            }
-        }
-        insert_impl_functions(&mut functions, &file, &[], &imports, semantic.as_deref())?;
-        let FinalizedCallTables {
-            functions,
-            module_functions,
-        } = finalize_function_table(functions, &options.modules, options.semantic_profile)?;
-        let source_map = SourceMap::single(source_file.clone());
-
-        Ok(Self {
-            name: name.into(),
-            functions: Arc::new(functions),
-            module_functions: module_functions.into(),
-            source: source_file,
-            source_map,
-            syntax: Arc::new(file),
-            semantic,
-            module_semantics: Arc::new(BTreeMap::new()),
-            semantic_profile: options.semantic_profile,
-            modules: options.modules.clone().into(),
-            source_modules: Arc::from([]),
-        })
-    }
-
-    /// Compile every source module in a deterministically resolved package.
-    ///
-    /// External native/Wasm modules come from `options.modules`; source-module
-    /// descriptors are derived from public declarations and are used only for
-    /// cross-file checking and local dispatch.
-    pub fn compile_package(
-        package: &ResolvedPackage,
-        options: &CompileOptions,
-    ) -> anyhow::Result<Self> {
-        let source_modules = source_module_descriptors(package)?;
-        let external_names = options
-            .modules
-            .iter()
-            .map(|module| module.name.as_str())
-            .collect::<HashSet<_>>();
-        for module in &source_modules {
-            if external_names.contains(module.name.as_str()) {
-                anyhow::bail!(
-                    "source module `{}` conflicts with a registered external module",
-                    module.name
-                );
-            }
-        }
-
-        let mut declarations = options.declarations.clone();
-        for module in options.modules.iter().chain(&source_modules) {
-            module.validate()?;
-            declarations.push(module_declaration_ast(module)?);
-        }
-
-        let mut functions = HashMap::new();
-        let mut sources = Vec::new();
-        let mut semantics = BTreeMap::new();
-        let mut root_source = None;
-        let mut root_syntax = None;
-        let mut root_semantic = None;
-        let mut diagnostics = Vec::new();
-
-        for module in &package.modules {
-            if module.source.len() > options.limits.max_source_bytes {
-                anyhow::bail!(
-                    "Husk module `{}` is {} bytes; the compile limit is {} bytes",
-                    module.display_path.display(),
-                    module.source.len(),
-                    options.limits.max_source_bytes
-                );
-            }
-            if module.syntax.items.len() > options.limits.max_top_level_items {
-                anyhow::bail!(
-                    "Husk module `{}` has {} top-level items; the compile limit is {}",
-                    module.display_path.display(),
-                    module.syntax.items.len(),
-                    options.limits.max_top_level_items
-                );
-            }
-            let source = SourceFile::new(
-                module.display_path.to_string_lossy().into_owned(),
-                Arc::clone(&module.source),
-            );
-            sources.push(source.clone());
-
-            let semantic = if options.typecheck {
-                let result = husk_semantic::analyze_file_with_declarations_and_options(
-                    &module.syntax,
-                    &declarations,
-                    SemanticOptions {
-                        prelude: options.prelude,
-                        cfg_flags: options.cfg_flags.clone(),
-                        profile: options.semantic_profile,
-                        module_path: module.module_path.clone(),
-                    },
-                );
-                let mut errors = result
-                    .symbols
-                    .errors
-                    .iter()
-                    .chain(&result.type_errors)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                errors.sort_by(|left, right| {
-                    (
-                        left.span.range.start,
-                        left.span.range.end,
-                        left.message.as_str(),
-                    )
-                        .cmp(&(
-                            right.span.range.start,
-                            right.span.range.end,
-                            right.message.as_str(),
-                        ))
-                });
-                diagnostics.extend(errors.into_iter().map(|error| {
-                    Diagnostic::new(
-                        "HUSK-T0001",
-                        error.message,
-                        source.clone(),
-                        error.span,
-                        "incompatible Husk expression",
-                    )
-                    .with_note(format!(
-                        "while typechecking module `{}`",
-                        module.qualified_name()
-                    ))
-                }));
-                Some(Arc::new(result))
-            } else {
-                None
-            };
-
-            let empty_name_resolution = HashMap::new();
-            let name_resolution = semantic
-                .as_deref()
-                .map(|result| &result.name_resolution)
-                .unwrap_or(&empty_name_resolution);
-            let empty_type_resolution = HashMap::new();
-            let type_resolution = semantic
-                .as_deref()
-                .map(|result| &result.type_resolution)
-                .unwrap_or(&empty_type_resolution);
-            let empty_variant_calls = HashMap::new();
-            let variant_calls = semantic
-                .as_deref()
-                .map(|result| &result.variant_calls)
-                .unwrap_or(&empty_variant_calls);
-            let empty_variant_patterns = HashMap::new();
-            let variant_patterns = semantic
-                .as_deref()
-                .map(|result| &result.variant_patterns)
-                .unwrap_or(&empty_variant_patterns);
-            let imports = collect_function_imports(&module.syntax, &module.module_path);
-            for item in &module.syntax.items {
-                let ItemKind::Fn {
-                    name,
-                    params,
-                    body,
-                    ret_type,
-                    ..
-                } = &item.kind
-                else {
-                    continue;
-                };
-                let key = if module.module_path.is_empty() {
-                    name.name.clone()
-                } else {
-                    format!("{}::{}", module.module_path.join("::"), name.name)
-                };
-                let function = Function {
-                    qualified_name: key.clone(),
-                    hir: lower_function(
-                        params,
-                        body,
-                        name_resolution,
-                        type_resolution,
-                        variant_calls,
-                        variant_patterns,
-                    ),
-                    module_path: module.module_path.clone(),
-                    imports: imports.clone(),
-                    test: test_descriptor(item, &key),
-                    receiver: None,
-                    attributes: item.attributes.clone(),
-                    return_type: ret_type.clone(),
-                    declaration_order: functions.len(),
-                };
-                if functions.insert(key.clone(), function).is_some() {
-                    anyhow::bail!("duplicate package function `{key}`");
-                }
-            }
-            insert_impl_functions(
-                &mut functions,
-                &module.syntax,
-                &module.module_path,
-                &imports,
-                semantic.as_deref(),
-            )?;
-
-            let module_name = module.qualified_name();
-            if let Some(semantic) = semantic {
-                if module.module_path.is_empty() {
-                    root_semantic = Some(Arc::clone(&semantic));
-                }
-                semantics.insert(module_name, semantic);
-            }
-            if module.module_path.is_empty() {
-                root_source = Some(source);
-                root_syntax = Some(Arc::new(module.syntax.clone()));
-            }
-        }
-
-        if !diagnostics.is_empty() {
-            return Err(anyhow::Error::new(Report::from_diagnostics(diagnostics)));
-        }
-        let FinalizedCallTables {
-            functions,
-            module_functions,
-        } = finalize_function_table(functions, &options.modules, options.semantic_profile)?;
-        let source = root_source.ok_or_else(|| anyhow::anyhow!("package has no entry module"))?;
-        let syntax = root_syntax.ok_or_else(|| anyhow::anyhow!("package has no entry syntax"))?;
-        let source_map = SourceMap::new(sources);
-        Ok(Self {
-            name: package.manifest.package.name.clone().into(),
-            functions: Arc::new(functions),
-            module_functions: module_functions.into(),
-            source,
-            source_map,
-            syntax,
-            semantic: root_semantic,
-            module_semantics: Arc::new(semantics),
-            semantic_profile: options.semantic_profile,
-            modules: options.modules.clone().into(),
-            source_modules: source_modules.into(),
-        })
-    }
-
     /// Parse a Husk source file into a program.
     ///
     /// # Errors
@@ -1058,8 +616,7 @@ pub type Program = CompiledProgram;
 struct Function {
     qualified_name: String,
     hir: HirFunction,
-    module_path: Vec<String>,
-    imports: HashMap<String, String>,
+    scope: Arc<ModuleScope>,
     test: Option<TestDescriptor>,
     receiver: Option<SelfReceiver>,
     attributes: Vec<husk_ast::Attribute>,
@@ -1079,8 +636,7 @@ struct ClosureObject {
     body: Expr,
     captures: HashMap<LocalId, CellHandle>,
     plugin: String,
-    module_path: Vec<String>,
-    imports: HashMap<String, String>,
+    scope: Arc<ModuleScope>,
 }
 
 #[derive(Debug, Clone)]
@@ -1538,14 +1094,7 @@ fn heap_object_size(object: &HeapObject) -> usize {
             closure
                 .plugin
                 .len()
-                .saturating_add(closure.module_path.iter().map(String::len).sum::<usize>())
-                .saturating_add(
-                    closure
-                        .imports
-                        .iter()
-                        .map(|(name, path)| name.len().saturating_add(path.len()))
-                        .sum::<usize>(),
-                )
+                .saturating_add(closure.scope.size_bytes())
                 .saturating_add(
                     closure
                         .parameters
@@ -1705,781 +1254,6 @@ fn collect_function_roots(value: &Value, roots: &mut Vec<FunctionHandle>) {
         | Value::Callback(_)
         | Value::Missing(_) => {}
     }
-}
-
-fn test_descriptor(item: &husk_ast::Item, qualified_name: &str) -> Option<TestDescriptor> {
-    item.is_test().then(|| TestDescriptor {
-        qualified_name: qualified_name.to_string(),
-        ignored: item.is_ignored(),
-        expectation: if item.should_panic() {
-            TestExpectation::Panic {
-                expected: item.expected_panic_message().map(str::to_string),
-            }
-        } else {
-            TestExpectation::Pass
-        },
-    })
-}
-
-fn insert_impl_functions(
-    functions: &mut HashMap<String, Function>,
-    file: &File,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    semantic: Option<&SemanticResult>,
-) -> anyhow::Result<()> {
-    let empty_name_resolution = HashMap::new();
-    let name_resolution = semantic
-        .map(|result| &result.name_resolution)
-        .unwrap_or(&empty_name_resolution);
-    let empty_type_resolution = HashMap::new();
-    let type_resolution = semantic
-        .map(|result| &result.type_resolution)
-        .unwrap_or(&empty_type_resolution);
-    let empty_variant_calls = HashMap::new();
-    let variant_calls = semantic
-        .map(|result| &result.variant_calls)
-        .unwrap_or(&empty_variant_calls);
-    let empty_variant_patterns = HashMap::new();
-    let variant_patterns = semantic
-        .map(|result| &result.variant_patterns)
-        .unwrap_or(&empty_variant_patterns);
-    let traits = file
-        .items
-        .iter()
-        .filter_map(|item| {
-            let ItemKind::Trait(definition) = &item.kind else {
-                return None;
-            };
-            Some((definition.name.name.as_str(), definition))
-        })
-        .collect::<HashMap<_, _>>();
-
-    for item in &file.items {
-        let ItemKind::Impl(impl_block) = &item.kind else {
-            continue;
-        };
-        let type_name = runtime_type_name(&impl_block.self_ty)?;
-        let mut implemented_methods = HashSet::new();
-        for impl_item in &impl_block.items {
-            let ImplItemKind::Method(method) = &impl_item.kind else {
-                continue;
-            };
-            implemented_methods.insert(method.name.name.as_str());
-            if method.is_extern {
-                continue;
-            }
-            let mut parameters = method.params.clone();
-            if method.receiver.is_some() {
-                parameters.insert(
-                    0,
-                    Param {
-                        attributes: Vec::new(),
-                        name: Ident {
-                            name: "self".to_string(),
-                            span: method.name.span.clone(),
-                        },
-                        ty: impl_block.self_ty.clone(),
-                    },
-                );
-            }
-            let relative_name = format!("{type_name}::{}", method.name.name);
-            let key = if module_path.is_empty() {
-                relative_name
-            } else {
-                format!("{}::{relative_name}", module_path.join("::"))
-            };
-            let function = Function {
-                qualified_name: key.clone(),
-                hir: lower_function(
-                    &parameters,
-                    &method.body,
-                    name_resolution,
-                    type_resolution,
-                    variant_calls,
-                    variant_patterns,
-                ),
-                module_path: module_path.to_vec(),
-                imports: imports.clone(),
-                test: None,
-                receiver: method.receiver,
-                attributes: Vec::new(),
-                return_type: None,
-                declaration_order: usize::MAX,
-            };
-            if functions.insert(key.clone(), function).is_some() {
-                anyhow::bail!("duplicate package function or method `{key}`");
-            }
-        }
-
-        let Some(trait_ref) = &impl_block.trait_ref else {
-            continue;
-        };
-        let trait_name = runtime_type_name(trait_ref)?;
-        let Some(trait_definition) = traits.get(trait_name.as_str()) else {
-            continue;
-        };
-        for trait_item in &trait_definition.items {
-            let husk_ast::TraitItemKind::Method(method) = &trait_item.kind;
-            let Some(default_body) = &method.default_body else {
-                continue;
-            };
-            if implemented_methods.contains(method.name.name.as_str()) {
-                continue;
-            }
-            let mut parameters = method.params.clone();
-            if method.receiver.is_some() {
-                parameters.insert(
-                    0,
-                    Param {
-                        attributes: Vec::new(),
-                        name: Ident {
-                            name: "self".to_string(),
-                            span: method.name.span.clone(),
-                        },
-                        ty: impl_block.self_ty.clone(),
-                    },
-                );
-            }
-            let relative_name = format!("{type_name}::{}", method.name.name);
-            let key = if module_path.is_empty() {
-                relative_name
-            } else {
-                format!("{}::{relative_name}", module_path.join("::"))
-            };
-            let function = Function {
-                qualified_name: key.clone(),
-                hir: lower_function(
-                    &parameters,
-                    default_body,
-                    name_resolution,
-                    type_resolution,
-                    variant_calls,
-                    variant_patterns,
-                ),
-                module_path: module_path.to_vec(),
-                imports: imports.clone(),
-                test: None,
-                receiver: method.receiver,
-                attributes: Vec::new(),
-                return_type: None,
-                declaration_order: usize::MAX,
-            };
-            if functions.insert(key.clone(), function).is_some() {
-                anyhow::bail!("duplicate package function or method `{key}`");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn runtime_type_name(ty: &TypeExpr) -> anyhow::Result<String> {
-    match &ty.kind {
-        TypeExprKind::Named(name) | TypeExprKind::Generic { name, .. } => Ok(name.name.clone()),
-        TypeExprKind::Array(_) => Ok("Array".to_string()),
-        TypeExprKind::Tuple(_) => Ok("Tuple".to_string()),
-        TypeExprKind::Function { .. } | TypeExprKind::ImplTrait { .. } => {
-            anyhow::bail!("methods cannot be implemented for this runtime type")
-        }
-    }
-}
-
-fn collect_function_imports(file: &File, module_path: &[String]) -> HashMap<String, String> {
-    let mut imports = HashMap::new();
-
-    for item in &file.items {
-        let ItemKind::Use { path, kind } = &item.kind else {
-            continue;
-        };
-
-        let mut segments = path
-            .iter()
-            .map(|segment| segment.name.clone())
-            .collect::<Vec<_>>();
-
-        match kind {
-            husk_ast::UseKind::Item => {
-                if let (Some(alias), Some(path)) =
-                    (path.last(), normalize_source_path(&segments, module_path))
-                {
-                    imports.insert(alias.name.clone(), path);
-                }
-            }
-            husk_ast::UseKind::Variants(items) => {
-                for item in items {
-                    segments.push(item.name.clone());
-                    if let Some(path) = normalize_source_path(&segments, module_path) {
-                        imports.insert(item.name.clone(), path);
-                    }
-                    segments.pop();
-                }
-            }
-            husk_ast::UseKind::Glob => {}
-        }
-    }
-
-    imports
-}
-
-fn normalize_source_path(segments: &[String], module_path: &[String]) -> Option<String> {
-    if segments.is_empty() {
-        return None;
-    }
-    let mut segments = segments.to_vec();
-    match segments.first().map(String::as_str) {
-        Some("crate") => {
-            segments.remove(0);
-        }
-        Some("self") => {
-            segments.remove(0);
-            let mut resolved = module_path.to_vec();
-            resolved.extend(segments);
-            segments = resolved;
-        }
-        Some("super") => {
-            let mut resolved = module_path.to_vec();
-            while segments.first().is_some_and(|segment| segment == "super") {
-                segments.remove(0);
-                resolved.pop();
-            }
-            resolved.extend(segments);
-            segments = resolved;
-        }
-        _ => {}
-    }
-    (!segments.is_empty()).then(|| segments.join("::"))
-}
-
-fn stable_callable_id(namespace: &str, name: &str) -> u64 {
-    // FNV-1a is deliberately simple and platform-independent. Compilation
-    // rejects the exceedingly unlikely collision instead of silently routing
-    // one callable to another.
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in namespace
-        .bytes()
-        .chain(std::iter::once(0))
-        .chain(name.bytes())
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-struct FinalizedCallTables {
-    functions: FunctionTable,
-    module_functions: HashMap<ModuleFunctionId, ModuleFunctionTarget>,
-}
-
-fn finalize_function_table(
-    functions: HashMap<String, Function>,
-    modules: &[ModuleDescriptor],
-    profile: SemanticProfile,
-) -> anyhow::Result<FinalizedCallTables> {
-    let mut entries = functions.into_iter().collect::<Vec<_>>();
-    entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-
-    let mut by_name = HashMap::with_capacity(entries.len());
-    let mut by_id = HashMap::with_capacity(entries.len());
-    for (index, (name, _)) in entries.iter().enumerate() {
-        let id = FunctionId::from_raw(stable_callable_id("script", name));
-        if let Some(previous) = by_id.insert(id, index) {
-            anyhow::bail!(
-                "stable Husk function ID collision between `{}` and `{name}`",
-                entries[previous].0
-            );
-        }
-        by_name.insert(name.clone(), id);
-    }
-
-    let mut module_paths = Vec::new();
-    for module in modules {
-        for function in &module.functions {
-            let path = format!("{}::{}", module.name, function.name);
-            module_paths.push((path.clone(), path));
-        }
-        for interface in &module.interfaces {
-            for function in &interface.functions {
-                let target = format!("{}::{}::{}", module.name, interface.name, function.name);
-                let path = if interface.name == module.name.as_str() {
-                    format!("{}::{}", module.name, function.name)
-                } else {
-                    target.clone()
-                };
-                module_paths.push((path, target));
-            }
-        }
-    }
-    module_paths.sort_unstable();
-    for paths in module_paths.windows(2) {
-        anyhow::ensure!(
-            paths[0].0 != paths[1].0,
-            "duplicate Husk module-function path `{}` targets both `{}` and `{}`",
-            paths[0].0,
-            paths[0].1,
-            paths[1].1
-        );
-    }
-    let mut module_functions = HashMap::with_capacity(module_paths.len());
-    let mut module_ids = HashMap::with_capacity(module_paths.len());
-    for (path, target) in module_paths {
-        let id = ModuleFunctionId::from_raw(stable_callable_id("module", &path));
-        if let Some(previous) = module_functions.insert(id, ModuleFunctionTarget { path: target }) {
-            anyhow::bail!(
-                "stable Husk module-function ID collision between `{}` and `{path}`",
-                previous.path
-            );
-        }
-        module_ids.insert(path, id);
-    }
-
-    for (_, function) in &mut entries {
-        let module_path = function.module_path.clone();
-        let imports = function.imports.clone();
-        resolve_hir_statements(
-            &mut function.hir.body,
-            &module_path,
-            &imports,
-            &by_name,
-            &module_ids,
-            profile,
-        )?;
-    }
-
-    Ok(FinalizedCallTables {
-        functions: FunctionTable {
-            entries: entries
-                .into_iter()
-                .map(|(_, function)| Arc::new(function))
-                .collect(),
-            by_name,
-            by_id,
-        },
-        module_functions,
-    })
-}
-
-// Resolution deliberately threads immutable declaration indexes through every
-// recursive HIR node. Native intrinsics resolve directly to typed operations.
-#[allow(clippy::too_many_arguments)]
-fn resolve_hir_statements(
-    statements: &mut [Stmt],
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    functions: &HashMap<String, FunctionId>,
-    modules: &HashMap<String, ModuleFunctionId>,
-    profile: SemanticProfile,
-) -> anyhow::Result<()> {
-    for statement in statements {
-        resolve_hir_statement(statement, module_path, imports, functions, modules, profile)?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_hir_statement(
-    statement: &mut Stmt,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    functions: &HashMap<String, FunctionId>,
-    modules: &HashMap<String, ModuleFunctionId>,
-    profile: SemanticProfile,
-) -> anyhow::Result<()> {
-    let resolve_expr =
-        |expr: &mut Expr| resolve_hir_expr(expr, module_path, imports, functions, modules, profile);
-    match &mut statement.kind {
-        StmtKind::Let {
-            value, else_block, ..
-        } => {
-            if let Some(value) = value {
-                resolve_expr(value)?;
-            }
-            if let Some(block) = else_block {
-                resolve_hir_statements(
-                    &mut block.statements,
-                    module_path,
-                    imports,
-                    functions,
-                    modules,
-                    profile,
-                )?;
-            }
-        }
-        StmtKind::Assign { target, value, .. } => {
-            resolve_expr(target)?;
-            resolve_expr(value)?;
-        }
-        StmtKind::Expr(expr) | StmtKind::Semi(expr) => resolve_expr(expr)?,
-        StmtKind::Return { value } => {
-            if let Some(value) = value {
-                resolve_expr(value)?;
-            }
-        }
-        StmtKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            resolve_expr(cond)?;
-            resolve_hir_statements(
-                &mut then_branch.statements,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-            if let Some(branch) = else_branch {
-                resolve_hir_statement(branch, module_path, imports, functions, modules, profile)?;
-            }
-        }
-        StmtKind::While { cond, body } => {
-            resolve_expr(cond)?;
-            resolve_hir_statements(
-                &mut body.statements,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-        }
-        StmtKind::Loop { body } | StmtKind::Block(body) => {
-            resolve_hir_statements(
-                &mut body.statements,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-        }
-        StmtKind::ForIn { iterable, body, .. } => {
-            resolve_expr(iterable)?;
-            resolve_hir_statements(
-                &mut body.statements,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-        }
-        StmtKind::IfLet {
-            scrutinee,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            resolve_expr(scrutinee)?;
-            resolve_hir_statements(
-                &mut then_branch.statements,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-            if let Some(branch) = else_branch {
-                resolve_hir_statement(branch, module_path, imports, functions, modules, profile)?;
-            }
-        }
-        StmtKind::Break | StmtKind::Continue => {}
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_hir_expr(
-    expr: &mut Expr,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    functions: &HashMap<String, FunctionId>,
-    modules: &HashMap<String, ModuleFunctionId>,
-    profile: SemanticProfile,
-) -> anyhow::Result<()> {
-    let is_constructor = expr.constructor.is_some();
-    match &mut expr.kind {
-        ExprKind::Call {
-            callee,
-            target,
-            args,
-            ..
-        } => {
-            resolve_hir_expr(callee, module_path, imports, functions, modules, profile)?;
-            for argument in args.iter_mut() {
-                resolve_hir_expr(argument, module_path, imports, functions, modules, profile)?;
-            }
-            *target = resolve_call_target(
-                callee,
-                args,
-                is_constructor,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-        }
-        ExprKind::MethodCall {
-            receiver,
-            method,
-            target,
-            args,
-            ..
-        } => {
-            resolve_hir_expr(receiver, module_path, imports, functions, modules, profile)?;
-            for argument in args {
-                resolve_hir_expr(argument, module_path, imports, functions, modules, profile)?;
-            }
-            *target = resolve_method_target(
-                receiver,
-                method,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-        }
-        ExprKind::Field { base, .. }
-        | ExprKind::Unary { expr: base, .. }
-        | ExprKind::TupleField { base, .. }
-        | ExprKind::Try { expr: base }
-        | ExprKind::Cast { expr: base, .. } => {
-            resolve_hir_expr(base, module_path, imports, functions, modules, profile)?
-        }
-        ExprKind::Binary { left, right, .. }
-        | ExprKind::Index {
-            base: left,
-            index: right,
-        }
-        | ExprKind::Assign {
-            target: left,
-            value: right,
-            ..
-        } => {
-            resolve_hir_expr(left, module_path, imports, functions, modules, profile)?;
-            resolve_hir_expr(right, module_path, imports, functions, modules, profile)?;
-        }
-        ExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            for nested in [cond, then_branch, else_branch] {
-                resolve_hir_expr(nested, module_path, imports, functions, modules, profile)?;
-            }
-        }
-        ExprKind::Match { scrutinee, arms } => {
-            resolve_hir_expr(scrutinee, module_path, imports, functions, modules, profile)?;
-            for arm in arms {
-                resolve_hir_expr(
-                    &mut arm.expr,
-                    module_path,
-                    imports,
-                    functions,
-                    modules,
-                    profile,
-                )?;
-            }
-        }
-        ExprKind::Block(block) => resolve_hir_statements(
-            &mut block.statements,
-            module_path,
-            imports,
-            functions,
-            modules,
-            profile,
-        )?,
-        ExprKind::Struct { fields, .. } => {
-            for field in fields {
-                resolve_hir_expr(
-                    &mut field.value,
-                    module_path,
-                    imports,
-                    functions,
-                    modules,
-                    profile,
-                )?;
-            }
-        }
-        ExprKind::FormatPrint { args, .. }
-        | ExprKind::Format { args, .. }
-        | ExprKind::Array { elements: args }
-        | ExprKind::Tuple { elements: args } => {
-            for argument in args {
-                resolve_hir_expr(argument, module_path, imports, functions, modules, profile)?;
-            }
-        }
-        ExprKind::Closure { body, .. } => {
-            resolve_hir_expr(body, module_path, imports, functions, modules, profile)?
-        }
-        ExprKind::Range { start, end, .. } => {
-            if let Some(start) = start {
-                resolve_hir_expr(start, module_path, imports, functions, modules, profile)?;
-            }
-            if let Some(end) = end {
-                resolve_hir_expr(end, module_path, imports, functions, modules, profile)?;
-            }
-        }
-        ExprKind::Ident {
-            name,
-            local: None,
-            function,
-        } => {
-            *function = resolve_compiled_function_id(name, module_path, imports, functions);
-        }
-        ExprKind::Path { segments, function } => {
-            *function =
-                resolve_compiled_function_id(&segments.join("::"), module_path, imports, functions);
-        }
-        ExprKind::Literal(_)
-        | ExprKind::Ident { local: Some(_), .. }
-        | ExprKind::JsLiteral { .. } => {}
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_call_target(
-    callee: &Expr,
-    args: &[Expr],
-    is_constructor: bool,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    functions: &HashMap<String, FunctionId>,
-    modules: &HashMap<String, ModuleFunctionId>,
-    profile: SemanticProfile,
-) -> anyhow::Result<CallTarget> {
-    if is_constructor {
-        return Ok(CallTarget::Constructor);
-    }
-    let spelling = match &callee.kind {
-        ExprKind::Ident { local: Some(_), .. } => return Ok(CallTarget::Indirect),
-        ExprKind::Ident {
-            name, local: None, ..
-        } => name.clone(),
-        ExprKind::Path { segments, .. } => {
-            let path = segments.join("::");
-            if enum_constructor_path(&path).is_some() {
-                return Ok(CallTarget::Constructor);
-            }
-            path
-        }
-        _ => return Ok(CallTarget::Indirect),
-    };
-    if let Some(function) = resolve_compiled_function_id(&spelling, module_path, imports, functions)
-    {
-        return Ok(CallTarget::Script(function));
-    }
-    let resolved = resolve_compiled_path(&spelling, module_path, imports);
-    if let Some(module) = modules.get(&resolved).copied() {
-        return Ok(CallTarget::Module(module));
-    }
-    let argument_types = args
-        .iter()
-        .map(|argument| argument.ty.as_deref())
-        .collect::<Vec<_>>();
-    match StdIntrinsic::resolve_function(&spelling, &argument_types) {
-        FunctionResolution::Unique(intrinsic) => return Ok(CallTarget::Intrinsic(intrinsic)),
-        FunctionResolution::Ambiguous if profile == SemanticProfile::Native => {
-            anyhow::bail!("native Husk call `{spelling}` has ambiguous intrinsic overloads")
-        }
-        FunctionResolution::Missing | FunctionResolution::Ambiguous => {}
-    }
-    if profile == SemanticProfile::LegacyJavaScript {
-        Ok(CallTarget::LegacyDynamic)
-    } else {
-        anyhow::bail!("native Husk call `{spelling}` has no resolved callable target")
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_method_target(
-    receiver: &Expr,
-    method: &str,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    functions: &HashMap<String, FunctionId>,
-    modules: &HashMap<String, ModuleFunctionId>,
-    profile: SemanticProfile,
-) -> anyhow::Result<MethodTarget> {
-    if let ExprKind::Ident {
-        name, local: None, ..
-    } = &receiver.kind
-    {
-        let module_path = format!("{name}::{method}");
-        if let Some(module) = modules.get(&module_path).copied() {
-            return Ok(MethodTarget::Module(module));
-        }
-    }
-
-    let receiver_type = receiver.ty.clone().or_else(|| match &receiver.kind {
-        ExprKind::Struct { name, .. } | ExprKind::Path { segments: name, .. } => {
-            Some(name.join("::"))
-        }
-        _ => None,
-    });
-    if let Some(receiver_type) = &receiver_type {
-        let method_name = format!("{receiver_type}::{method}");
-        if let Some(function) =
-            resolve_compiled_function_id(&method_name, module_path, imports, functions)
-        {
-            return Ok(MethodTarget::Script(function));
-        }
-    }
-    if profile == SemanticProfile::LegacyJavaScript {
-        return Ok(MethodTarget::LegacyDynamic);
-    }
-
-    let receiver_type = receiver_type.as_deref().unwrap_or("<inferred>");
-    let intrinsic = StdIntrinsic::resolve_method(receiver_type, method).ok_or_else(|| {
-        anyhow::anyhow!("native Husk method `{receiver_type}::{method}` has no intrinsic target")
-    })?;
-    Ok(MethodTarget::Intrinsic(intrinsic))
-}
-
-fn resolve_compiled_function_id(
-    spelling: &str,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    functions: &HashMap<String, FunctionId>,
-) -> Option<FunctionId> {
-    let resolved = resolve_compiled_path(spelling, module_path, imports);
-    if let Some(id) = functions.get(&resolved).copied() {
-        return Some(id);
-    }
-    if !spelling.contains("::") && !module_path.is_empty() {
-        let local = format!("{}::{spelling}", module_path.join("::"));
-        if let Some(id) = functions.get(&local).copied() {
-            return Some(id);
-        }
-    }
-    if spelling.contains("::")
-        && !matches!(
-            spelling.split("::").next(),
-            Some("crate" | "self" | "super")
-        )
-        && !module_path.is_empty()
-    {
-        let relative = format!("{}::{spelling}", module_path.join("::"));
-        if let Some(id) = functions.get(&relative).copied() {
-            return Some(id);
-        }
-    }
-    None
-}
-
-fn resolve_compiled_path(
-    spelling: &str,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-) -> String {
-    imports.get(spelling).cloned().unwrap_or_else(|| {
-        let segments = spelling.split("::").map(str::to_string).collect::<Vec<_>>();
-        normalize_source_path(&segments, module_path).unwrap_or_else(|| spelling.to_string())
-    })
 }
 
 /// Embedded Husk VM.
@@ -2861,8 +1635,7 @@ impl Vm {
             plugin,
             locals: HashMap::new(),
             owned_cells: Vec::new(),
-            module_path: Vec::new(),
-            imports: HashMap::new(),
+            scope: ModuleScope::root(),
             remaining: self.instruction_budget,
             remaining_host_calls: self.host_call_budget,
             call_depth: 0,
@@ -3053,8 +1826,7 @@ impl Vm {
             plugin: callback.plugin.clone(),
             locals: HashMap::new(),
             owned_cells: Vec::new(),
-            module_path: Vec::new(),
-            imports: HashMap::new(),
+            scope: ModuleScope::root(),
             remaining: self.instruction_budget,
             remaining_host_calls: self.host_call_budget,
             call_depth: 0,
@@ -3211,8 +1983,7 @@ impl Vm {
             plugin: plugin.to_string(),
             locals: HashMap::new(),
             owned_cells: Vec::new(),
-            module_path: function.module_path.clone(),
-            imports: function.imports.clone(),
+            scope: Arc::clone(&function.scope),
             remaining: parent_frame.remaining,
             remaining_host_calls: parent_frame.remaining_host_calls,
             call_depth: parent_frame.call_depth + 1,
@@ -3733,8 +2504,7 @@ impl Vm {
                             body: (**body).clone(),
                             captures,
                             plugin: frame.plugin.clone(),
-                            module_path: frame.module_path.clone(),
-                            imports: frame.imports.clone(),
+                            scope: Arc::clone(&frame.scope),
                         },
                     )
                     .map(Value::Closure)
@@ -4812,8 +3582,7 @@ impl Vm {
             plugin: closure.plugin.clone(),
             locals: closure.captures,
             owned_cells: Vec::new(),
-            module_path: closure.module_path,
-            imports: closure.imports,
+            scope: closure.scope,
             remaining: parent_frame.remaining,
             remaining_host_calls: parent_frame.remaining_host_calls,
             call_depth: parent_frame.call_depth + 1,
@@ -4836,35 +3605,11 @@ impl Vm {
     }
 
     fn resolve_legacy_script_function_name(&self, name: &str, frame: &Frame) -> Option<String> {
-        let segments = name.split("::").map(str::to_string).collect::<Vec<_>>();
-        let resolved = frame
-            .imports
-            .get(name)
-            .cloned()
-            .or_else(|| normalize_source_path(&segments, &frame.module_path))
-            .unwrap_or_else(|| name.to_string());
-        if self.has_function(&frame.plugin, &resolved) {
-            return Some(resolved);
-        }
-        if !name.contains("::") && !frame.module_path.is_empty() {
-            let local = format!("{}::{name}", frame.module_path.join("::"));
-            if self.has_function(&frame.plugin, &local) {
-                return Some(local);
-            }
-        }
-        if name.contains("::")
-            && !matches!(
-                segments.first().map(String::as_str),
-                Some("crate" | "self" | "super")
-            )
-            && !frame.module_path.is_empty()
-        {
-            let relative = format!("{}::{name}", frame.module_path.join("::"));
-            if self.has_function(&frame.plugin, &relative) {
-                return Some(relative);
-            }
-        }
-        None
+        let names = &self.programs.get(&frame.plugin)?.functions.by_name;
+        frame
+            .scope
+            .function(name, &frame.scope.resolve(name), names)
+            .map(|(key, _)| key.clone())
     }
 
     fn call_legacy_named<H: Host>(
@@ -4874,21 +3619,13 @@ impl Vm {
         frame: &mut Frame,
         host: &mut H,
     ) -> anyhow::Result<Value> {
-        let path_segments = name.split("::").map(str::to_string).collect::<Vec<_>>();
-        let mut resolved_name = frame
-            .imports
-            .get(name)
-            .cloned()
-            .or_else(|| normalize_source_path(&path_segments, &frame.module_path))
-            .unwrap_or_else(|| name.to_string());
+        let mut resolved_name = frame.scope.resolve(name);
         if !name.contains("::")
-            && !frame.imports.contains_key(name)
-            && !frame.module_path.is_empty()
+            && !frame.scope.is_import(name)
+            && let Some(local) = frame.scope.relative(name)
+            && self.has_function(&frame.plugin, &local)
         {
-            let local = format!("{}::{name}", frame.module_path.join("::"));
-            if self.has_function(&frame.plugin, &local) {
-                resolved_name = local;
-            }
+            resolved_name = local;
         }
         let module_root = resolved_name.split("::").next().unwrap_or_default();
         let registered_external = self.programs.get(&frame.plugin).is_some_and(|program| {
@@ -4915,21 +3652,15 @@ impl Vm {
             return result;
         }
         if name.contains("::")
-            && !matches!(
-                path_segments.first().map(String::as_str),
-                Some("crate" | "self" | "super")
-            )
-            && !frame.module_path.is_empty()
+            && let Some(relative) = frame.scope.relative(name)
+            && self.has_function(&frame.plugin, &relative)
         {
-            let relative_name = format!("{}::{name}", frame.module_path.join("::"));
-            if self.has_function(&frame.plugin, &relative_name) {
-                return self.call_function_in_frame(
-                    &Callback::new(frame.plugin.clone(), relative_name),
-                    args,
-                    frame,
-                    host,
-                );
-            }
+            return self.call_function_in_frame(
+                &Callback::new(frame.plugin.clone(), relative),
+                args,
+                frame,
+                host,
+            );
         }
         if let Some((type_name, case)) = match name {
             "Some" | "Option::Some" => Some(("Option", "Some")),
@@ -5058,8 +3789,7 @@ struct Frame {
     plugin: String,
     locals: HashMap<LocalId, CellHandle>,
     owned_cells: Vec<CellHandle>,
-    module_path: Vec<String>,
-    imports: HashMap<String, String>,
+    scope: Arc<ModuleScope>,
     remaining: usize,
     remaining_host_calls: usize,
     call_depth: usize,
@@ -5601,30 +4331,6 @@ mod tests {
             vm.call_export("optimized", "answer", Vec::new(), &mut host)
                 .unwrap(),
             Value::Int(42)
-        );
-    }
-
-    #[test]
-    fn same_named_interface_rejects_colliding_root_function() {
-        let function = FunctionDescriptor::new("add", Vec::new(), TypeDescriptor::I32).unwrap();
-        let interface = InterfaceDescriptor::new("math", vec![function.clone()]).unwrap();
-        let module = ModuleDescriptor::new(
-            "math",
-            Version::new(1, 0, 0),
-            vec![function],
-            vec![interface],
-        )
-        .unwrap();
-
-        let error = finalize_function_table(HashMap::new(), &[module], SemanticProfile::Native)
-            .err()
-            .unwrap();
-
-        assert!(
-            error
-                .to_string()
-                .contains("duplicate Husk module-function path `math::add`"),
-            "{error}"
         );
     }
 

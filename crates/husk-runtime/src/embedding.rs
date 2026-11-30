@@ -846,8 +846,7 @@ impl<T: 'static> Engine<T> {
             plugin: instance.program_name.clone(),
             locals: HashMap::new(),
             owned_cells: Vec::new(),
-            module_path: function.module_path.clone(),
-            imports: function.imports.clone(),
+            scope: Arc::clone(&function.scope),
             remaining: self.inner.limits.instructions_per_call,
             remaining_host_calls: self.inner.limits.native_calls_per_call,
             call_depth: 0,
@@ -1161,8 +1160,7 @@ impl<T: 'static> ReplSession<T> {
         if function.hir.body.len() != self.executed_statements {
             anyhow::bail!("REPL item changed the previously compiled statement sequence");
         }
-        self.frame.module_path = function.module_path.clone();
-        self.frame.imports = function.imports.clone();
+        self.frame.scope = Arc::clone(&function.scope);
         self.instance.vm.programs.insert(
             self.instance.program_name.clone(),
             compiled.program.as_ref().clone().into(),
@@ -1204,8 +1202,7 @@ impl<T: 'static> ReplSession<T> {
             compiled.program.as_ref().clone().into(),
         );
         let mut staged_frame = self.frame.clone();
-        staged_frame.module_path = function.module_path.clone();
-        staged_frame.imports = function.imports.clone();
+        staged_frame.scope = Arc::clone(&function.scope);
         staged_frame.remaining = self.instance.engine.inner.limits.instructions_per_call;
         staged_frame.remaining_host_calls = self.instance.engine.inner.limits.native_calls_per_call;
         staged_frame.call_depth = 0;

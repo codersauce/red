@@ -152,7 +152,7 @@ pub struct HoverInfo {
 pub type HoverMap = HashMap<(usize, usize), HoverInfo>;
 
 /// The result of running semantic analysis (name resolution + type checking) on a Husk file.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct SemanticResult {
     pub symbols: ModuleSymbols,
     pub type_errors: Vec<SemanticError>,
