@@ -788,7 +788,12 @@ impl Resolver<'_> {
         if !explicit && let Some(id) = self.relative_function(name) {
             return Some(id);
         }
-        self.functions.get(resolved).copied()
+        if self.modules.contains_key(resolved) {
+            return self.functions.get(resolved).copied();
+        }
+        self.scope
+            .function(name, resolved, self.functions)
+            .map(|(_, id)| *id)
     }
 
     fn relative_function(&self, name: &str) -> Option<FunctionId> {

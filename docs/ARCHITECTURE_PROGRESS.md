@@ -286,3 +286,7 @@ Generated files and user overlays have distinct lifetimes. Reindexing drops stal
 ### Source formatting
 
 The formatter trimmed and reindented lines inside a multiline string, changing its value, and rescanned the token stream for every line. One forward token traversal now preserves physical lines inside string literals and opaque JavaScript blocks. Raw braces in such blocks do not change outer indentation. Whole-document and range formatting consume the same output. The failing fixture verifies exact whitespace, CRLF, partial string contents, subsequent indentation and idempotence. Independent review checked both protocol paths. The formatter regression passed in the 193-case language run.
+
+### Registered root fallback
+
+Review of native call precedence identified a corner case where a registered module and a local type share a name. The resolver now checks exact registered callables before the scoped fallback and keeps the original scoped candidate when the registered module lacks that member. The focused package suite passed within the 193-case run.
