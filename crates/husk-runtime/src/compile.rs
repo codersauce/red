@@ -227,6 +227,7 @@ impl<'a> Compiler<'a> {
             self.finish_diagnostics()?;
         }
         let scope = Arc::new(ModuleScope {
+            profile: self.options.semantic_profile,
             path: path.to_vec(),
             imports: collect_function_imports(&file, path, &self.registered_roots),
         });
@@ -306,8 +307,7 @@ impl<'a> Compiler<'a> {
     fn finish(mut self) -> anyhow::Result<CompiledProgram> {
         self.finish_diagnostics()?;
         let options = self.options;
-        let tables =
-            finalize_function_table(self.functions, &options.modules, options.semantic_profile)?;
+        let tables = finalize_function_table(self.functions, &options.modules)?;
         let root = self
             .root
             .ok_or_else(|| anyhow::anyhow!("package has no entry module"))?;
@@ -329,11 +329,20 @@ impl<'a> Compiler<'a> {
 
 #[derive(Debug, Default)]
 pub(super) struct ModuleScope {
+    profile: SemanticProfile,
     path: Vec<String>,
     imports: HashMap<String, String>,
 }
 
 impl ModuleScope {
+    pub(super) fn legacy(&self) -> bool {
+        self.profile == SemanticProfile::LegacyJavaScript
+    }
+
+    pub(super) fn arithmetic(&self, ty: Option<&str>) -> stdlib::Arithmetic {
+        stdlib::Arithmetic::new(self.profile, ty)
+    }
+
     pub(super) fn root() -> Arc<Self> {
         static ROOT: std::sync::LazyLock<Arc<ModuleScope>> = std::sync::LazyLock::new(Arc::default);
         Arc::clone(&ROOT)
@@ -626,7 +635,6 @@ struct FinalizedCallTables {
 fn finalize_function_table(
     functions: HashMap<String, Function>,
     modules: &[ModuleDescriptor],
-    profile: SemanticProfile,
 ) -> anyhow::Result<FinalizedCallTables> {
     let mut entries = functions.into_iter().collect::<Vec<_>>();
     entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
@@ -690,7 +698,6 @@ fn finalize_function_table(
             scope: &function.scope,
             functions: &by_name,
             modules: &module_ids,
-            profile,
         }
         .statements(&mut function.hir.body)?;
     }
@@ -712,7 +719,6 @@ struct Resolver<'a> {
     scope: &'a ModuleScope,
     functions: &'a HashMap<String, FunctionId>,
     modules: &'a HashMap<String, ModuleFunctionId>,
-    profile: SemanticProfile,
 }
 
 impl Resolver<'_> {
@@ -927,12 +933,12 @@ impl Resolver<'_> {
             .collect::<Vec<_>>();
         match StdIntrinsic::resolve_function(&spelling, &argument_types) {
             FunctionResolution::Unique(intrinsic) => return Ok(CallTarget::Intrinsic(intrinsic)),
-            FunctionResolution::Ambiguous if self.profile == SemanticProfile::Native => {
+            FunctionResolution::Ambiguous if !self.scope.legacy() => {
                 anyhow::bail!("native Husk call `{spelling}` has ambiguous intrinsic overloads")
             }
             FunctionResolution::Missing | FunctionResolution::Ambiguous => {}
         }
-        if self.profile == SemanticProfile::LegacyJavaScript {
+        if self.scope.legacy() {
             Ok(CallTarget::LegacyDynamic)
         } else {
             anyhow::bail!("native Husk call `{spelling}` has no resolved callable target")
@@ -962,7 +968,7 @@ impl Resolver<'_> {
                 return Ok(MethodTarget::Script(function));
             }
         }
-        if self.profile == SemanticProfile::LegacyJavaScript {
+        if self.scope.legacy() {
             return Ok(MethodTarget::LegacyDynamic);
         }
 
@@ -988,7 +994,7 @@ fn same_named_interface_rejects_colliding_root_function() {
     )
     .unwrap();
 
-    let error = finalize_function_table(HashMap::new(), &[module], SemanticProfile::Native)
+    let error = finalize_function_table(HashMap::new(), &[module])
         .err()
         .unwrap();
 

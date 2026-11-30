@@ -66,7 +66,7 @@ global, constant, or top-level-statement model in the production VM.
 | Struct literal | Partial | Produces an anonymous object and discards the nominal struct path. |
 | Index read | Executed | Arrays and strings use integer indices; objects use string indices. A missing or negative index currently returns `Unit`. Strings are indexed by Unicode scalar value. |
 | Unary `!`, `-` | Executed | `!` requires bool. `-` accepts integer or float. |
-| Binary arithmetic | Executed | `+`, `-`, `*`, `/`, `%`. String involvement makes `+` concatenate display strings. Integer division is checked; other integer arithmetic currently passes through `f64`. |
+| Binary arithmetic | Executed | `+`, `-`, `*`, `/`, `%`. String involvement makes `+` concatenate display strings. Native integer arithmetic checks the resolved width and compares integer operands exactly. The legacy profile checks integer division and uses its historical floating-point conversion for other binary arithmetic and ordering. |
 | Comparison / equality | Executed | Numeric and string ordering is supported. Equality is structural for ordinary values; `Unit`, `Null`, and missing fields compare equal. |
 | `&&`, `||` | Executed | Require bool and short-circuit. |
 | Block expression | Executed | Uses the current frame without a lexical child scope. |

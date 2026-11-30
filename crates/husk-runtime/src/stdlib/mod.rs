@@ -2,6 +2,7 @@
 
 mod arrays;
 mod numbers;
+pub(crate) use numbers::{Arithmetic, exact_f64};
 mod strings;
 mod variants;
 

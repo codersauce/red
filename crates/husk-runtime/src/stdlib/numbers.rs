@@ -6,7 +6,158 @@ use husk_stdlib::{
 };
 
 use super::{StdCall, result_value};
-use crate::{Value, cast_value};
+use crate::{AssignOp, BinaryOp, SemanticProfile, UnaryOp, Value, cast_value};
+
+/// Integer arithmetic for an operand's resolved source type and language profile.
+pub(crate) struct Arithmetic {
+    width: Option<IntegerWidth>,
+}
+
+impl Arithmetic {
+    pub(crate) fn new(profile: SemanticProfile, ty: Option<&str>) -> Self {
+        let width = match (profile, ty) {
+            (SemanticProfile::LegacyJavaScript, _) => None,
+            (SemanticProfile::Native, Some("i32")) => Some(IntegerWidth::I32),
+            // Untyped native calls use the VM integer representation.
+            (SemanticProfile::Native, _) => Some(IntegerWidth::I64),
+        };
+        Self { width }
+    }
+
+    pub(crate) fn assign(&self, op: AssignOp, left: Value, right: Value) -> anyhow::Result<Value> {
+        let binary = match op {
+            AssignOp::Assign => return Ok(right),
+            AssignOp::AddAssign => BinaryOp::Add,
+            AssignOp::SubAssign => BinaryOp::Sub,
+            AssignOp::ModAssign => BinaryOp::Mod,
+        };
+        self.binary(binary, left, right)
+    }
+
+    pub(crate) fn unary(&self, op: UnaryOp, value: Value) -> anyhow::Result<Value> {
+        match op {
+            UnaryOp::Not => Ok(Value::Bool(!value.as_bool().ok_or_else(|| {
+                anyhow::anyhow!("Husk `!` operator requires a bool operand")
+            })?)),
+            UnaryOp::Neg => match value {
+                Value::Int(value) => match self.width {
+                    Some(IntegerWidth::I32) => checked_neg::<i32>(value),
+                    Some(IntegerWidth::I64) => checked_neg::<i64>(value),
+                    None => Ok(Value::Int(value.wrapping_neg())),
+                },
+                Value::Float(value) => Ok(Value::Float(-value)),
+                _ => anyhow::bail!("Husk unary `-` operator requires a number operand"),
+            },
+        }
+    }
+
+    pub(crate) fn binary(&self, op: BinaryOp, left: Value, right: Value) -> anyhow::Result<Value> {
+        if let (Value::Int(a), Value::Int(b)) = (&left, &right) {
+            match self.width {
+                Some(IntegerWidth::I32) => return checked_binary::<i32>(op, *a, *b),
+                Some(IntegerWidth::I64) => return checked_binary::<i64>(op, *a, *b),
+                // Legacy division already used checked i64 operations.
+                None if matches!(op, BinaryOp::Div) => return checked_binary::<i64>(op, *a, *b),
+                None => {}
+            }
+        }
+        match op {
+            BinaryOp::Add
+                if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) =>
+            {
+                Ok(Value::String(format!(
+                    "{}{}",
+                    left.to_log_string(),
+                    right.to_log_string()
+                )))
+            }
+            BinaryOp::Add => numeric_binary(left, right, |left, right| left + right),
+            BinaryOp::Sub => numeric_binary(left, right, |left, right| left - right),
+            BinaryOp::Mul => numeric_binary(left, right, |left, right| left * right),
+            BinaryOp::Div => numeric_binary(left, right, |a, b| a / b),
+            BinaryOp::Mod => numeric_binary(left, right, |left, right| left % right),
+            BinaryOp::Lt => compare_values(left, right, |ordering| ordering.is_lt()),
+            BinaryOp::Gt => compare_values(left, right, |ordering| ordering.is_gt()),
+            BinaryOp::Le => compare_values(left, right, |ordering| !ordering.is_gt()),
+            BinaryOp::Ge => compare_values(left, right, |ordering| !ordering.is_lt()),
+            BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::And | BinaryOp::Or => {
+                anyhow::bail!("internal unsupported Husk binary operator")
+            }
+        }
+    }
+}
+
+fn operand<T: HuskInteger>(n: i64) -> anyhow::Result<T> {
+    T::from_i64(n)
+        .ok_or_else(|| anyhow::anyhow!("integer operand {n} is outside the declared range"))
+}
+
+fn checked_neg<T: HuskInteger>(n: i64) -> anyhow::Result<Value> {
+    operand::<T>(n)?
+        .checked_neg()
+        .map(|n| Value::Int(n.into_i64()))
+        .ok_or_else(|| anyhow::anyhow!("integer negation overflow"))
+}
+
+fn checked_binary<T: HuskInteger>(op: BinaryOp, a: i64, b: i64) -> anyhow::Result<Value> {
+    let (left, right) = (operand::<T>(a)?, operand::<T>(b)?);
+    let (value, operation) = match op {
+        BinaryOp::Add => (left.checked_add(right), "addition"),
+        BinaryOp::Sub => (left.checked_sub(right), "subtraction"),
+        BinaryOp::Mul => (left.checked_mul(right), "multiplication"),
+        BinaryOp::Div if b == 0 => anyhow::bail!("integer division by zero"),
+        BinaryOp::Mod if b == 0 => anyhow::bail!("integer remainder by zero"),
+        BinaryOp::Div => (left.checked_div(right), "division"),
+        BinaryOp::Mod => (left.checked_rem(right), "remainder"),
+        BinaryOp::Lt => return Ok(Value::Bool(left < right)),
+        BinaryOp::Le => return Ok(Value::Bool(left <= right)),
+        BinaryOp::Gt => return Ok(Value::Bool(left > right)),
+        BinaryOp::Ge => return Ok(Value::Bool(left >= right)),
+        _ => anyhow::bail!("internal unsupported Husk binary operator"),
+    };
+    value
+        .map(|v| Value::Int(v.into_i64()))
+        .ok_or_else(|| anyhow::anyhow!("integer {operation} overflow"))
+}
+
+fn numeric_binary<F>(left: Value, right: Value, op: F) -> anyhow::Result<Value>
+where
+    F: FnOnce(f64, f64) -> f64,
+{
+    let Some(left_number) = left.to_f64_lossy() else {
+        anyhow::bail!("Husk numeric operator requires numbers, got {left:?}");
+    };
+    let Some(right_number) = right.to_f64_lossy() else {
+        anyhow::bail!("Husk numeric operator requires numbers, got {right:?}");
+    };
+    let result = op(left_number, right_number);
+    if matches!((&left, &right), (Value::Int(_), Value::Int(_))) && result.fract() == 0.0 {
+        Ok(Value::Int(result as i64))
+    } else {
+        Ok(Value::Float(result))
+    }
+}
+
+fn compare_values<F>(left: Value, right: Value, pred: F) -> anyhow::Result<Value>
+where
+    F: FnOnce(std::cmp::Ordering) -> bool,
+{
+    let ordering = match (&left, &right) {
+        (Value::String(left), Value::String(right)) => left.cmp(right),
+        _ => {
+            let Some(left_number) = left.to_f64_lossy() else {
+                anyhow::bail!("Husk comparison requires comparable values, got {left:?}");
+            };
+            let Some(right_number) = right.to_f64_lossy() else {
+                anyhow::bail!("Husk comparison requires comparable values, got {right:?}");
+            };
+            left_number
+                .partial_cmp(&right_number)
+                .ok_or_else(|| anyhow::anyhow!("Husk comparison cannot compare NaN"))?
+        }
+    };
+    Ok(Value::Bool(pred(ordering)))
+}
 
 pub(super) fn call_function(
     intrinsic: FunctionIntrinsic,
@@ -75,6 +226,9 @@ trait HuskInteger: Copy + Ord {
     fn checked_add(self, other: Self) -> Option<Self>;
     fn checked_sub(self, other: Self) -> Option<Self>;
     fn checked_mul(self, other: Self) -> Option<Self>;
+    fn checked_div(self, other: Self) -> Option<Self>;
+    fn checked_rem(self, other: Self) -> Option<Self>;
+    fn checked_neg(self) -> Option<Self>;
     fn saturating_add(self, other: Self) -> Self;
     fn saturating_sub(self, other: Self) -> Self;
     fn saturating_mul(self, other: Self) -> Self;
@@ -107,6 +261,15 @@ macro_rules! impl_husk_integer {
                 Self::checked_mul(self, other)
             }
 
+            fn checked_div(self, other: Self) -> Option<Self> {
+                Self::checked_div(self, other)
+            }
+            fn checked_rem(self, other: Self) -> Option<Self> {
+                Self::checked_rem(self, other)
+            }
+            fn checked_neg(self) -> Option<Self> {
+                Self::checked_neg(self)
+            }
             fn saturating_add(self, other: Self) -> Self {
                 Self::saturating_add(self, other)
             }
@@ -206,7 +369,7 @@ pub(super) fn call_into(call: &StdCall<'_>) -> anyhow::Result<Value> {
     let target = call
         .target_type()
         .ok_or_else(|| anyhow::anyhow!("conversion has no resolved target type"))?;
-    cast_value(call.receiver.clone(), target)
+    cast_value(call.receiver.clone(), target, true)
 }
 
 pub(super) fn call_try_into(call: &StdCall<'_>) -> anyhow::Result<Value> {
@@ -238,7 +401,7 @@ fn integer(value: &Value) -> anyhow::Result<i64> {
     }
 }
 
-fn exact_f64(value: i64) -> Result<f64, &'static str> {
+pub(crate) fn exact_f64(value: i64) -> Result<f64, &'static str> {
     let converted = value as f64;
     if converted < i64::MAX as f64 && converted as i64 == value {
         Ok(converted)

@@ -15,6 +15,16 @@ use husk_lexer::{Keyword, Lexer, Token, TokenKind};
 
 const MAX_ATTRIBUTE_METADATA_DEPTH: usize = 32;
 
+fn integer_literal(value: i64, span: Span) -> Expr {
+    Expr {
+        kind: ExprKind::Literal(Literal {
+            kind: LiteralKind::Int(value),
+            span: span.clone(),
+        }),
+        span,
+    }
+}
+
 fn debug_log(msg: &str) {
     match std::env::var("HUSKC_DEBUG") {
         Ok(val) if val == "1" || val.eq_ignore_ascii_case("true") => {
@@ -3039,37 +3049,34 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_unary(&mut self) -> Option<Expr> {
-        if self.matches_token(&TokenKind::Bang) {
-            let op_tok = self.previous().clone();
-            let expr = self.parse_unary()?;
-            let span = Span {
-                range: op_tok.span.range.start..expr.span.range.end,
-                file: None,
-            };
-            return Some(Expr {
-                kind: ExprKind::Unary {
-                    op: husk_ast::UnaryOp::Not,
-                    expr: Box::new(expr),
-                },
-                span,
-            });
-        }
-        if self.matches_token(&TokenKind::Minus) {
-            let op_tok = self.previous().clone();
-            let expr = self.parse_unary()?;
-            let span = Span {
-                range: op_tok.span.range.start..expr.span.range.end,
-                file: None,
-            };
-            return Some(Expr {
-                kind: ExprKind::Unary {
-                    op: husk_ast::UnaryOp::Neg,
-                    expr: Box::new(expr),
-                },
-                span,
-            });
-        }
-        self.parse_postfix()
+        let start = self.current().span.range.start;
+        let op = if self.matches_token(&TokenKind::Bang) {
+            husk_ast::UnaryOp::Not
+        } else if self.matches_token(&TokenKind::Minus) {
+            // The magnitude of i64::MIN cannot be represented by a positive
+            // integer literal. Fold this single boundary into the signed value.
+            if let TokenKind::IntLiteral(digits) = &self.current().kind
+                && digits.parse::<u64>() == Ok(i64::MIN.unsigned_abs())
+            {
+                self.advance();
+                return Some(integer_literal(
+                    i64::MIN,
+                    Span::new(start, self.previous().span.range.end),
+                ));
+            }
+            husk_ast::UnaryOp::Neg
+        } else {
+            return self.parse_postfix();
+        };
+        let expr = self.parse_unary()?;
+        let span = Span::new(start, expr.span.range.end);
+        Some(Expr {
+            kind: ExprKind::Unary {
+                op,
+                expr: Box::new(expr),
+            },
+            span,
+        })
     }
 
     fn parse_postfix(&mut self) -> Option<Expr> {
@@ -4064,14 +4071,11 @@ impl<'src> Parser<'src> {
             TokenKind::Keyword(Keyword::If) => self.parse_if_expr(),
             TokenKind::IntLiteral(ref s) => {
                 self.advance();
-                let value = s.parse::<i64>().unwrap_or(0);
-                Some(Expr {
-                    kind: ExprKind::Literal(Literal {
-                        kind: LiteralKind::Int(value),
-                        span: self.ast_span_from(&tok.span),
-                    }),
-                    span: self.ast_span_from(&tok.span),
-                })
+                let Ok(value) = s.parse::<i64>() else {
+                    self.error_at_token(&tok, "integer literal is outside the i64 range");
+                    return None;
+                };
+                Some(integer_literal(value, self.ast_span_from(&tok.span)))
             }
             TokenKind::FloatLiteral(ref s) => {
                 self.advance();

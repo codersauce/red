@@ -47,6 +47,135 @@ fn executes_ranges_checked_casts_and_formatting_through_hir() {
 }
 
 #[test]
+fn native_integer_operations_keep_their_resolved_width_and_precision() {
+    let mut vm = instance(
+        r#"
+        fn subtract(a:i64,b:i64)->i64 {a-b}
+        fn add(a:i64,b:i64)->i64 {a+b}
+        fn greater(a:i64,b:i64)->bool {a>b}
+        fn rem(a:i64,b:i64)->i64 {a%b}
+        fn accumulate(a:i64,b:i64)->i64 {let mut v=a; v+=b; v}
+        fn narrow(a:i32)->i32 {(a+0)+1}
+        fn narrow_div(a:i32,b:i32)->i32 {a/b}
+        fn narrow_product(a:i32)->i32 {a*2}
+    "#,
+    );
+    let large = 1i64 << 53;
+    let pair = [OwnedValue::I64(large + 1), OwnedValue::I64(large)];
+    assert_eq!(vm.call("subtract", &pair).unwrap(), OwnedValue::I64(1));
+    assert_eq!(vm.call("greater", &pair).unwrap(), OwnedValue::Bool(true));
+    assert_eq!(
+        vm.call("rem", &[OwnedValue::I64(large + 1), OwnedValue::I64(2)])
+            .unwrap(),
+        OwnedValue::I64(1)
+    );
+    assert_eq!(
+        vm.call("accumulate", &[OwnedValue::I64(large), OwnedValue::I64(1)])
+            .unwrap(),
+        OwnedValue::I64(large + 1)
+    );
+    for (name, args, message) in [
+        (
+            "add",
+            vec![OwnedValue::I64(i64::MAX), OwnedValue::I64(1)],
+            "overflow",
+        ),
+        ("narrow", vec![OwnedValue::I32(i32::MAX)], "overflow"),
+        (
+            "narrow_product",
+            vec![OwnedValue::I32(i32::MAX)],
+            "overflow",
+        ),
+        (
+            "narrow_div",
+            vec![OwnedValue::I32(i32::MIN), OwnedValue::I32(-1)],
+            "division overflow",
+        ),
+        (
+            "rem",
+            vec![OwnedValue::I64(1), OwnedValue::I64(0)],
+            "remainder by zero",
+        ),
+    ] {
+        let error = vm.call(name, &args).unwrap_err().to_string();
+        assert!(
+            error.contains(message) && error.contains("features.hk"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn signed_limits_and_primitive_conversions_match_native_typechecking() {
+    let mut vm = instance(
+        r#"
+        fn minimum() -> i64 { -9223372036854775808 }
+        fn narrow() -> i32 { -2147483648 }
+        fn negate(a:i64) -> i64 { -a }
+        fn negate_small(a:i32)->i32 { -a }
+        fn wide(a:i64)->i64 { a + (1 as i64) }
+        fn truth()->i64 { true as i64 }
+        fn float() -> f64 { -1.5 + (true as f64) }
+    "#,
+    );
+    assert_eq!(vm.call("minimum", &[]).unwrap(), OwnedValue::I64(i64::MIN));
+    assert_eq!(
+        vm.call("narrow", &[]).unwrap(),
+        OwnedValue::I64(i64::from(i32::MIN))
+    );
+    assert_eq!(
+        vm.call("wide", &[OwnedValue::I64(i64::from(i32::MAX))])
+            .unwrap(),
+        OwnedValue::I64(1 << 31)
+    );
+    assert_eq!(vm.call("truth", &[]).unwrap(), OwnedValue::I64(1));
+    assert_eq!(vm.call("float", &[]).unwrap(), OwnedValue::F64(-0.5));
+    for (name, value) in [
+        ("negate", OwnedValue::I64(i64::MIN)),
+        ("negate_small", OwnedValue::I32(i32::MIN)),
+    ] {
+        assert!(
+            vm.call(name, &[value])
+                .unwrap_err()
+                .to_string()
+                .contains("negation overflow")
+        );
+    }
+    let engine = Engine::<()>::builder().build().unwrap();
+    for invalid in ["9223372036854775808", "-9223372036854775809"] {
+        let source = format!("fn bad() -> i64 {{ {invalid} }}");
+        let error = engine
+            .compile_source("numbers", "numbers.hk", &source)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("outside the i64 range") && error.contains("numbers.hk"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn legacy_integer_conversion_preserves_the_historical_numeric_profile() {
+    let engine = Engine::<()>::builder()
+        .semantic_profile(husk::SemanticProfile::LegacyJavaScript)
+        .build()
+        .unwrap();
+    let compiled = engine
+        .compile_source(
+            "features",
+            "features.hk",
+            "fn subtract(a:i64,b:i64)->i64 {a-b}",
+        )
+        .unwrap();
+    let mut vm = engine.instantiate(compiled, ()).unwrap();
+    let large = 1i64 << 53;
+    let pair = [OwnedValue::I64(large + 1), OwnedValue::I64(large)];
+    assert_eq!(vm.call("subtract", &pair).unwrap(), OwnedValue::I64(0));
+}
+
+#[test]
 fn named_captures_do_not_consume_implicit_format_arguments() {
     let mut instance = instance(
         r#"

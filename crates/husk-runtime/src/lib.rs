@@ -350,7 +350,6 @@ struct LoadedProgram {
     module_functions: Arc<HashMap<ModuleFunctionId, ModuleFunctionTarget>>,
     source: SourceFile,
     source_map: SourceMap,
-    semantic_profile: SemanticProfile,
     external_module_names: Arc<[String]>,
 }
 
@@ -367,7 +366,6 @@ impl From<CompiledProgram> for LoadedProgram {
             module_functions: program.module_functions,
             source: program.source,
             source_map: program.source_map,
-            semantic_profile: program.semantic_profile,
             external_module_names,
         }
     }
@@ -1961,10 +1959,7 @@ impl Vm {
                 function.qualified_name
             );
         }
-        let legacy_arity = self
-            .programs
-            .get(plugin)
-            .is_some_and(|program| program.semantic_profile == SemanticProfile::LegacyJavaScript);
+        let legacy_arity = function.scope.legacy();
         if !legacy_arity && args.len() != function.hir.parameters.len() {
             anyhow::bail!(
                 "Husk function `{}::{}` expects {} argument{}, got {}",
@@ -2370,9 +2365,8 @@ impl Vm {
                         case,
                         vec![Value::Object(Arc::new(object))],
                     ))
-                } else if self.programs.get(&frame.plugin).is_some_and(|program| {
-                    program.semantic_profile == SemanticProfile::LegacyJavaScript
-                }) && !host.preserves_nominal_record(&frame.plugin, &type_path)
+                } else if frame.scope.legacy()
+                    && !host.preserves_nominal_record(&frame.plugin, &type_path)
                 {
                     Ok(Value::Object(Arc::new(object)))
                 } else {
@@ -2407,7 +2401,7 @@ impl Vm {
             }
             ExprKind::Unary { op, expr } => {
                 let value = self.eval_expr(expr, frame, host)?;
-                self.eval_unary(*op, value)
+                frame.scope.arithmetic(expr.ty.as_deref()).unary(*op, value)
             }
             ExprKind::Binary { op, left, right } => self.eval_binary(*op, left, right, frame, host),
             ExprKind::Block(block) => self.eval_statements(&block.statements, frame, host),
@@ -2445,7 +2439,7 @@ impl Vm {
             } => self.eval_range(start.as_deref(), end.as_deref(), *inclusive, frame, host),
             ExprKind::Cast { expr, target_ty } => {
                 let value = self.eval_expr(expr, frame, host)?;
-                cast_value(value, target_ty)
+                cast_value(value, target_ty, !frame.scope.legacy())
             }
             ExprKind::Try { expr } => {
                 let value = self.eval_expr(expr, frame, host)?;
@@ -2631,12 +2625,13 @@ impl Vm {
         host: &mut H,
     ) -> anyhow::Result<Value> {
         let right = self.eval_expr(value, frame, host)?;
+        let arithmetic = frame.scope.arithmetic(target.ty.as_deref());
         match &target.kind {
             ExprKind::Ident {
                 local: Some(local), ..
             } => {
                 let left = self.local_value(frame, *local)?;
-                let assigned = self.assignment_value(op, left, right)?;
+                let assigned = arithmetic.assign(op, left, right)?;
                 self.set_local(frame, *local, assigned.clone())?;
                 Ok(assigned)
             }
@@ -2655,7 +2650,7 @@ impl Vm {
                         let assigned = {
                             let fields = Arc::make_mut(&mut object);
                             let left = fields.get(member).cloned().unwrap_or(Value::Unit);
-                            let assigned = self.assignment_value(op, left, right)?;
+                            let assigned = arithmetic.assign(op, left, right)?;
                             fields.insert(member.clone(), assigned.clone());
                             assigned
                         };
@@ -2669,7 +2664,7 @@ impl Vm {
                         let assigned = {
                             let fields = Arc::make_mut(&mut fields);
                             let left = fields.get(member).cloned().unwrap_or(Value::Unit);
-                            let assigned = self.assignment_value(op, left, right)?;
+                            let assigned = arithmetic.assign(op, left, right)?;
                             fields.insert(member.clone(), assigned.clone());
                             assigned
                         };
@@ -2681,7 +2676,7 @@ impl Vm {
                             .get_mut(member)
                             .map(serde_json::Value::take)
                             .map_or(Value::Unit, Value::from_json_member);
-                        let assigned = self.assignment_value(op, left, right)?;
+                        let assigned = arithmetic.assign(op, left, right)?;
                         object.insert(member.clone(), assigned.to_json());
                         self.set_local(
                             frame,
@@ -2712,7 +2707,7 @@ impl Vm {
                         let assigned = {
                             let items = Arc::make_mut(&mut values);
                             let left = items.get(index).cloned().unwrap_or(Value::Unit);
-                            let assigned = self.assignment_value(op, left, right)?;
+                            let assigned = arithmetic.assign(op, left, right)?;
                             let slot = items.get_mut(index).ok_or_else(|| {
                                 anyhow::anyhow!("array assignment index is out of bounds")
                             })?;
@@ -2725,7 +2720,7 @@ impl Vm {
                         let assigned = {
                             let fields = Arc::make_mut(&mut values);
                             let left = fields.get(&index).cloned().unwrap_or(Value::Unit);
-                            let assigned = self.assignment_value(op, left, right)?;
+                            let assigned = arithmetic.assign(op, left, right)?;
                             fields.insert(index, assigned.clone());
                             assigned
                         };
@@ -2739,7 +2734,7 @@ impl Vm {
                             .get_mut(index)
                             .map(serde_json::Value::take)
                             .map_or(Value::Unit, Value::from_json_member);
-                        let assigned = self.assignment_value(op, left, right)?;
+                        let assigned = arithmetic.assign(op, left, right)?;
                         let slot = values.get_mut(index).ok_or_else(|| {
                             anyhow::anyhow!("array assignment index is out of bounds")
                         })?;
@@ -2751,7 +2746,7 @@ impl Vm {
                             .get_mut(&index)
                             .map(serde_json::Value::take)
                             .map_or(Value::Unit, Value::from_json_member);
-                        let assigned = self.assignment_value(op, left, right)?;
+                        let assigned = arithmetic.assign(op, left, right)?;
                         values.insert(index, assigned.to_json());
                         (Value::Json(serde_json::Value::Object(values)), assigned)
                     }
@@ -2766,19 +2761,6 @@ impl Vm {
         }
     }
 
-    fn assignment_value(&self, op: AssignOp, left: Value, right: Value) -> anyhow::Result<Value> {
-        if matches!(op, AssignOp::Assign) {
-            return Ok(right);
-        }
-        let binary = match op {
-            AssignOp::Assign => unreachable!(),
-            AssignOp::AddAssign => BinaryOp::Add,
-            AssignOp::SubAssign => BinaryOp::Sub,
-            AssignOp::ModAssign => BinaryOp::Mod,
-        };
-        self.eval_binary_values(binary, left, right)
-    }
-
     fn eval_condition<H: Host>(
         &mut self,
         expr: &Expr,
@@ -2789,19 +2771,6 @@ impl Vm {
         value
             .as_bool()
             .ok_or_else(|| anyhow::anyhow!("Husk condition must evaluate to a bool"))
-    }
-
-    fn eval_unary(&self, op: UnaryOp, value: Value) -> anyhow::Result<Value> {
-        match op {
-            UnaryOp::Not => Ok(Value::Bool(!value.as_bool().ok_or_else(|| {
-                anyhow::anyhow!("Husk `!` operator requires a bool operand")
-            })?)),
-            UnaryOp::Neg => match value {
-                Value::Int(value) => Ok(Value::Int(-value)),
-                Value::Float(value) => Ok(Value::Float(-value)),
-                _ => anyhow::bail!("Husk unary `-` operator requires a number operand"),
-            },
-        }
     }
 
     fn eval_binary<H: Host>(
@@ -2844,35 +2813,10 @@ impl Vm {
             | BinaryOp::Gt
             | BinaryOp::Le
             | BinaryOp::Ge => {
+                let arithmetic = frame.scope.arithmetic(left.ty.as_deref());
                 let left = self.eval_expr(left, frame, host)?;
                 let right = self.eval_expr(right, frame, host)?;
-                self.eval_binary_values(op, left, right)
-            }
-        }
-    }
-
-    fn eval_binary_values(&self, op: BinaryOp, left: Value, right: Value) -> anyhow::Result<Value> {
-        match op {
-            BinaryOp::Add
-                if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) =>
-            {
-                Ok(Value::String(format!(
-                    "{}{}",
-                    left.to_log_string(),
-                    right.to_log_string()
-                )))
-            }
-            BinaryOp::Add => numeric_binary(left, right, |left, right| left + right),
-            BinaryOp::Sub => numeric_binary(left, right, |left, right| left - right),
-            BinaryOp::Mul => numeric_binary(left, right, |left, right| left * right),
-            BinaryOp::Div => divide_values(left, right),
-            BinaryOp::Mod => numeric_binary(left, right, |left, right| left % right),
-            BinaryOp::Lt => compare_values(left, right, |ordering| ordering.is_lt()),
-            BinaryOp::Gt => compare_values(left, right, |ordering| ordering.is_gt()),
-            BinaryOp::Le => compare_values(left, right, |ordering| !ordering.is_gt()),
-            BinaryOp::Ge => compare_values(left, right, |ordering| !ordering.is_lt()),
-            BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::And | BinaryOp::Or => {
-                anyhow::bail!("internal unsupported Husk binary operator")
+                arithmetic.binary(op, left, right)
             }
         }
     }
@@ -3294,11 +3238,7 @@ impl Vm {
         host: &mut H,
     ) -> anyhow::Result<Value> {
         match callee {
-            Value::String(name)
-                if self.programs.get(&frame.plugin).is_some_and(|program| {
-                    program.semantic_profile == SemanticProfile::LegacyJavaScript
-                }) =>
-            {
+            Value::String(name) if frame.scope.legacy() => {
                 self.call_legacy_named(&name, args, frame, host)
             }
             Value::Callback(callback) => self.call_function_in_frame(&callback, args, frame, host),
@@ -3562,10 +3502,7 @@ impl Vm {
             anyhow::bail!("Husk call depth exceeded");
         }
         let closure = self.heap.closure(handle, self.instance_generation)?.clone();
-        let legacy_arity = self
-            .programs
-            .get(&closure.plugin)
-            .is_some_and(|program| program.semantic_profile == SemanticProfile::LegacyJavaScript);
+        let legacy_arity = closure.scope.legacy();
         if !legacy_arity && args.len() != closure.parameters.len() {
             anyhow::bail!(
                 "Husk closure expects {} argument{}, got {}",
@@ -3734,56 +3671,6 @@ fn enum_constructor_path(path: &str) -> Option<(&str, &str)> {
     (is_type && is_case).then_some((type_name, case))
 }
 
-fn numeric_binary<F>(left: Value, right: Value, op: F) -> anyhow::Result<Value>
-where
-    F: FnOnce(f64, f64) -> f64,
-{
-    let Some(left_number) = left.to_f64_lossy() else {
-        anyhow::bail!("Husk numeric operator requires numbers, got {left:?}");
-    };
-    let Some(right_number) = right.to_f64_lossy() else {
-        anyhow::bail!("Husk numeric operator requires numbers, got {right:?}");
-    };
-    let result = op(left_number, right_number);
-    if matches!((&left, &right), (Value::Int(_), Value::Int(_))) && result.fract() == 0.0 {
-        Ok(Value::Int(result as i64))
-    } else {
-        Ok(Value::Float(result))
-    }
-}
-
-fn divide_values(left: Value, right: Value) -> anyhow::Result<Value> {
-    match (left, right) {
-        (Value::Int(_), Value::Int(0)) => anyhow::bail!("integer division by zero"),
-        (Value::Int(left), Value::Int(right)) => left
-            .checked_div(right)
-            .map(Value::Int)
-            .ok_or_else(|| anyhow::anyhow!("integer division overflow")),
-        (left, right) => numeric_binary(left, right, |left, right| left / right),
-    }
-}
-
-fn compare_values<F>(left: Value, right: Value, pred: F) -> anyhow::Result<Value>
-where
-    F: FnOnce(std::cmp::Ordering) -> bool,
-{
-    let ordering = match (&left, &right) {
-        (Value::String(left), Value::String(right)) => left.cmp(right),
-        _ => {
-            let Some(left_number) = left.to_f64_lossy() else {
-                anyhow::bail!("Husk comparison requires comparable values, got {left:?}");
-            };
-            let Some(right_number) = right.to_f64_lossy() else {
-                anyhow::bail!("Husk comparison requires comparable values, got {right:?}");
-            };
-            left_number
-                .partial_cmp(&right_number)
-                .ok_or_else(|| anyhow::anyhow!("Husk comparison cannot compare NaN"))?
-        }
-    };
-    Ok(Value::Bool(pred(ordering)))
-}
-
 #[derive(Debug, Clone)]
 struct Frame {
     plugin: String,
@@ -3936,7 +3823,7 @@ fn pattern_variant_matches(
     path.len() < 2 || path[path.len() - 2] == actual_type
 }
 
-fn cast_value(value: Value, target: &str) -> anyhow::Result<Value> {
+fn cast_value(value: Value, target: &str, native: bool) -> anyhow::Result<Value> {
     match (value, target) {
         (Value::Int(value), "i32") => i32::try_from(value)
             .map(i64::from)
@@ -3949,14 +3836,11 @@ fn cast_value(value: Value, target: &str) -> anyhow::Result<Value> {
         (Value::Float(value), "i64") => {
             checked_float_to_int(value, i64::MIN, i64::MAX).map(Value::Int)
         }
-        (Value::Int(value), "f64") => {
-            let converted = value as f64;
-            if converted < i64::MAX as f64 && converted as i64 == value {
-                Ok(Value::Float(converted))
-            } else {
-                anyhow::bail!("value {value} cannot be represented exactly as f64")
-            }
-        }
+        (Value::Int(value), "f64") => stdlib::exact_f64(value)
+            .map(Value::Float)
+            .map_err(|_| anyhow::anyhow!("value {value} cannot be represented exactly as f64")),
+        (Value::Bool(value), "i32" | "i64") if native => Ok(Value::Int(i64::from(value))),
+        (Value::Bool(value), "f64") if native => Ok(Value::Float(f64::from(u8::from(value)))),
         (Value::Float(value), "f64") if value.is_finite() => Ok(Value::Float(value)),
         (Value::String(value), "String") => Ok(Value::String(value)),
         (Value::Bool(value), "bool") => Ok(Value::Bool(value)),
@@ -4378,7 +4262,9 @@ mod tests {
 
     #[test]
     fn integer_division_overflow_returns_error() {
-        let error = divide_values(Value::Int(i64::MIN), Value::Int(-1)).unwrap_err();
+        let error = stdlib::Arithmetic::new(SemanticProfile::LegacyJavaScript, None)
+            .binary(BinaryOp::Div, Value::Int(i64::MIN), Value::Int(-1))
+            .unwrap_err();
 
         assert_eq!(error.to_string(), "integer division overflow");
     }

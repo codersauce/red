@@ -2725,7 +2725,7 @@ impl<'a> FnContext<'a> {
                     return None;
                 }
 
-                let target_ty = self.check_expr(target);
+                let target_ty = self.numeric_operand(target);
                 let value_ty = self.check_expr(value);
 
                 match op {
@@ -2996,6 +2996,19 @@ impl<'a> FnContext<'a> {
         self.resolved_names = old_resolved_names;
 
         last_ty.unwrap_or(Type::Primitive(PrimitiveType::Unit))
+    }
+
+    fn numeric_operand(&mut self, expr: &Expr) -> Type {
+        let ty = self.check_expr(expr);
+        if self.tcx.profile == SemanticProfile::Native
+            && matches!(ty, Type::Primitive(PrimitiveType::I32 | PrimitiveType::I64))
+        {
+            self.tcx
+                .type_resolution
+                .entry((expr.span.range.start, expr.span.range.end))
+                .or_insert_with(|| format_type(&ty));
+        }
+        ty
     }
 
     fn check_expr(&mut self, expr: &Expr) -> Type {
@@ -4010,7 +4023,7 @@ impl<'a> FnContext<'a> {
                 }
             }
             ExprKind::Unary { op, expr: inner } => {
-                let inner_ty = self.check_expr(inner);
+                let inner_ty = self.numeric_operand(inner);
                 match op {
                     husk_ast::UnaryOp::Not => {
                         if !matches!(inner_ty, Type::Primitive(PrimitiveType::Bool))
@@ -4024,6 +4037,15 @@ impl<'a> FnContext<'a> {
                         Type::Primitive(PrimitiveType::Bool)
                     }
                     husk_ast::UnaryOp::Neg => {
+                        if self.tcx.profile == SemanticProfile::Native && self.is_numeric(&inner_ty)
+                        {
+                            if let ExprKind::Literal(lit) = &inner.kind
+                                && matches!(lit.kind,LiteralKind::Int(n) if n==i64::from(i32::MIN).abs())
+                            {
+                                return Type::Primitive(PrimitiveType::I32);
+                            }
+                            return inner_ty;
+                        }
                         if !matches!(inner_ty, Type::Primitive(PrimitiveType::I32)) {
                             self.tcx.errors.push(SemanticError {
                                 message: "unary `-` expects operand of type `i32`".to_string(),
@@ -4035,68 +4057,42 @@ impl<'a> FnContext<'a> {
                 }
             }
             ExprKind::Binary { op, left, right } => {
-                let left_ty = self.check_expr(left);
+                let left_ty = self.numeric_operand(left);
                 let right_ty = self.check_expr(right);
                 use husk_ast::BinaryOp::*;
                 match op {
-                    Add => {
-                        // Add supports i32 + i32, i64 + i64, and String + String
-                        if is_dynamic_type(self.tcx.profile, &left_ty)
-                            || is_dynamic_type(self.tcx.profile, &right_ty)
-                        {
-                            if matches!(left_ty, Type::Primitive(PrimitiveType::String))
-                                || matches!(right_ty, Type::Primitive(PrimitiveType::String))
-                            {
-                                Type::Primitive(PrimitiveType::String)
-                            } else {
-                                Type::Named {
-                                    name: "JsValue".to_string(),
-                                    args: Vec::new(),
-                                }
-                            }
-                        } else if matches!(left_ty, Type::Primitive(PrimitiveType::String))
-                            || matches!(right_ty, Type::Primitive(PrimitiveType::String))
-                        {
-                            Type::Primitive(PrimitiveType::String)
-                        } else if matches!(left_ty, Type::Primitive(PrimitiveType::I32))
-                            && matches!(right_ty, Type::Primitive(PrimitiveType::I32))
-                        {
-                            Type::Primitive(PrimitiveType::I32)
-                        } else if matches!(left_ty, Type::Primitive(PrimitiveType::I64))
-                            && matches!(right_ty, Type::Primitive(PrimitiveType::I64))
-                        {
-                            Type::Primitive(PrimitiveType::I64)
-                        } else {
-                            self.tcx.errors.push(SemanticError {
-                                message:
-                                    "`+` requires operands of the same type (`i32`, `i64`, or `String`)"
-                                        .to_string(),
-                                span: expr.span.clone(),
-                            });
-                            Type::Primitive(PrimitiveType::I32)
-                        }
+                    Add if matches!(left_ty, Type::Primitive(PrimitiveType::String))
+                        || matches!(right_ty, Type::Primitive(PrimitiveType::String)) =>
+                    {
+                        Type::Primitive(PrimitiveType::String)
                     }
-                    Sub | Mul | Div | Mod => {
-                        // Arithmetic supports i32 and i64, operands must match
+                    Add | Sub | Mul | Div | Mod => {
+                        let native = self.tcx.profile == SemanticProfile::Native;
+                        let integer = matches!(
+                            left_ty,
+                            Type::Primitive(PrimitiveType::I32 | PrimitiveType::I64)
+                        );
                         if is_dynamic_type(self.tcx.profile, &left_ty)
                             || is_dynamic_type(self.tcx.profile, &right_ty)
                         {
                             Type::Named {
-                                name: "JsValue".to_string(),
+                                name: "JsValue".into(),
                                 args: Vec::new(),
                             }
-                        } else if matches!(left_ty, Type::Primitive(PrimitiveType::I64))
-                            && matches!(right_ty, Type::Primitive(PrimitiveType::I64))
+                        } else if left_ty == right_ty
+                            && (integer || (native && self.is_numeric(&left_ty)))
                         {
-                            Type::Primitive(PrimitiveType::I64)
-                        } else if matches!(left_ty, Type::Primitive(PrimitiveType::I32))
-                            && matches!(right_ty, Type::Primitive(PrimitiveType::I32))
-                        {
-                            Type::Primitive(PrimitiveType::I32)
+                            left_ty
                         } else {
+                            let message = if native {
+                                "arithmetic operators expect operands of the same numeric type"
+                            } else if matches!(op, Add) {
+                                "`+` requires operands of the same type (`i32`, `i64`, or `String`)"
+                            } else {
+                                "arithmetic operators expect operands of the same type (`i32` or `i64`)"
+                            };
                             self.tcx.errors.push(SemanticError {
-                                message: "arithmetic operators expect operands of the same type (`i32` or `i64`)"
-                                    .to_string(),
+                                message: message.into(),
                                 span: expr.span.clone(),
                             });
                             Type::Primitive(PrimitiveType::I32)
@@ -4477,7 +4473,7 @@ impl<'a> FnContext<'a> {
                 value,
             } => {
                 // Type check both sides
-                let _target_ty = self.check_expr(target);
+                self.numeric_operand(target);
 
                 // Assignment expression returns the assigned value
                 self.check_expr(value)
@@ -4505,63 +4501,15 @@ impl<'a> FnContext<'a> {
                 let inner_ty = self.check_expr(inner);
                 let target = self.tcx.resolve_type_expr(target_ty, &[]);
 
-                // Check if the cast is allowed between primitive types
-                let allowed = match (&inner_ty, &target) {
-                    // Numeric conversions: i32 <-> i64 <-> f64
-                    (Type::Primitive(PrimitiveType::I32), Type::Primitive(PrimitiveType::I64)) => {
-                        true
-                    }
-                    (Type::Primitive(PrimitiveType::I64), Type::Primitive(PrimitiveType::I32)) => {
-                        true
-                    }
-                    (Type::Primitive(PrimitiveType::I32), Type::Primitive(PrimitiveType::F64)) => {
-                        true
-                    }
-                    (Type::Primitive(PrimitiveType::F64), Type::Primitive(PrimitiveType::I32)) => {
-                        true
-                    }
-                    (Type::Primitive(PrimitiveType::I64), Type::Primitive(PrimitiveType::F64)) => {
-                        true
-                    }
-                    (Type::Primitive(PrimitiveType::F64), Type::Primitive(PrimitiveType::I64)) => {
-                        true
-                    }
-
-                    // Bool to numeric
-                    (Type::Primitive(PrimitiveType::Bool), Type::Primitive(PrimitiveType::I32)) => {
-                        true
-                    }
-                    (Type::Primitive(PrimitiveType::Bool), Type::Primitive(PrimitiveType::I64)) => {
-                        true
-                    }
-                    (Type::Primitive(PrimitiveType::Bool), Type::Primitive(PrimitiveType::F64)) => {
-                        true
-                    }
-
-                    // Primitives to String
-                    (
-                        Type::Primitive(PrimitiveType::I32),
-                        Type::Primitive(PrimitiveType::String),
-                    ) => true,
-                    (
-                        Type::Primitive(PrimitiveType::I64),
-                        Type::Primitive(PrimitiveType::String),
-                    ) => true,
-                    (
-                        Type::Primitive(PrimitiveType::F64),
-                        Type::Primitive(PrimitiveType::String),
-                    ) => true,
-                    (
-                        Type::Primitive(PrimitiveType::Bool),
-                        Type::Primitive(PrimitiveType::String),
-                    ) => true,
-
-                    // Same type (no-op, but allowed) - exclude bool since codegen
-                    // doesn't support casting to bool
-                    (a, b) if a == b && !matches!(b, Type::Primitive(PrimitiveType::Bool)) => true,
-
-                    _ => false,
-                };
+                let primitive_number_or_bool = self.is_numeric(&inner_ty)
+                    || matches!(inner_ty, Type::Primitive(PrimitiveType::Bool));
+                let identity = inner_ty == target
+                    && (self.tcx.profile == SemanticProfile::Native
+                        || !matches!(target, Type::Primitive(PrimitiveType::Bool)));
+                let allowed = identity
+                    || primitive_number_or_bool
+                        && (self.is_numeric(&target)
+                            || matches!(target, Type::Primitive(PrimitiveType::String)));
 
                 if !allowed {
                     // Generate helpful error message with hint
