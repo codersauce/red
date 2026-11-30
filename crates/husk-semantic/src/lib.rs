@@ -1455,7 +1455,7 @@ impl TypeChecker {
         );
         let module = segments.first()?;
         let function = segments.last()?;
-        if module == function {
+        if segments.len() < 2 {
             return None;
         }
         self.env

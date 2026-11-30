@@ -33,6 +33,25 @@ fn resolve(directory: &Path) -> ResolvedPackage {
 }
 
 #[test]
+fn current_module_helpers_take_precedence_over_bare_root_names() {
+    let dir = write_package(
+        "mod util; struct N {} impl N { fn answer()->i32{10} } fn answer()->i32{1} fn main()->i32{util::util()}",
+        &[(
+            "util.hk",
+            "struct N {} impl N { fn answer()->i32{20} } fn answer()->i32{2} pub fn util()->i32{answer()+N::answer()}",
+        )],
+    );
+    let package = resolve(dir.path());
+    for checked in [false, true] {
+        let engine = Engine::<()>::builder().typecheck(checked).build().unwrap();
+        let mut vm = engine
+            .instantiate(engine.compile_package(&package).unwrap(), ())
+            .unwrap();
+        assert_eq!(vm.call("main", &[]).unwrap(), OwnedValue::I64(22));
+    }
+}
+
+#[test]
 fn a_singleton_tuple_preserves_its_shape_across_module_boundaries() {
     let directory = write_package(
         "mod util;fn main()->i32 { util::one().0 }",

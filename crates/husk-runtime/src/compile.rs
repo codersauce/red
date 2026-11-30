@@ -336,7 +336,8 @@ impl<'a> Compiler<'a> {
     fn finish(mut self) -> anyhow::Result<CompiledProgram> {
         self.finish_diagnostics()?;
         let options = self.options;
-        let tables = finalize_function_table(self.functions, &options.modules)?;
+        let tables =
+            finalize_function_table(self.functions, &options.modules, &self.registered_roots)?;
         let root = self
             .root
             .ok_or_else(|| anyhow::anyhow!("package has no entry module"))?;
@@ -679,6 +680,7 @@ struct FinalizedCallTables {
 fn finalize_function_table(
     functions: HashMap<String, Function>,
     modules: &[ModuleDescriptor],
+    registered_roots: &HashSet<String>,
 ) -> anyhow::Result<FinalizedCallTables> {
     let mut entries = functions.into_iter().collect::<Vec<_>>();
     entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
@@ -739,6 +741,7 @@ fn finalize_function_table(
 
     for (_, function) in &mut entries {
         Resolver {
+            registered_roots,
             scope: &function.scope,
             functions: &by_name,
             modules: &module_ids,
@@ -760,6 +763,7 @@ fn finalize_function_table(
 }
 
 struct Resolver<'a> {
+    registered_roots: &'a HashSet<String>,
     scope: &'a ModuleScope,
     functions: &'a HashMap<String, FunctionId>,
     modules: &'a HashMap<String, ModuleFunctionId>,
@@ -767,9 +771,28 @@ struct Resolver<'a> {
 
 impl Resolver<'_> {
     fn function_id(&self, name: &str) -> Option<FunctionId> {
-        self.scope
-            .function(name, &self.scope.resolve(name), self.functions)
-            .map(|(_, id)| *id)
+        self.resolved_function(name, &self.scope.resolve(name))
+    }
+
+    fn resolved_function(&self, name: &str, resolved: &str) -> Option<FunctionId> {
+        if self.scope.legacy() {
+            return self
+                .scope
+                .function(name, resolved, self.functions)
+                .map(|(_, id)| *id);
+        }
+        let explicit = self.scope.is_import(name)
+            || name
+                .split_once("::")
+                .is_some_and(|(head, _)| self.registered_roots.contains(head));
+        if !explicit && let Some(id) = self.relative_function(name) {
+            return Some(id);
+        }
+        self.functions.get(resolved).copied()
+    }
+
+    fn relative_function(&self, name: &str) -> Option<FunctionId> {
+        self.functions.get(&self.scope.relative(name)?).copied()
     }
 
     fn statements(&self, statements: &mut [Stmt]) -> anyhow::Result<()> {
@@ -965,8 +988,8 @@ impl Resolver<'_> {
             _ => return Ok(CallTarget::Indirect),
         };
         let resolved = self.scope.resolve(&spelling);
-        if let Some((_, function)) = self.scope.function(&spelling, &resolved, self.functions) {
-            return Ok(CallTarget::Script(*function));
+        if let Some(id) = self.resolved_function(&spelling, &resolved) {
+            return Ok(CallTarget::Script(id));
         }
         if let Some(module) = self.modules.get(&resolved).copied() {
             return Ok(CallTarget::Module(module));
@@ -1008,6 +1031,11 @@ impl Resolver<'_> {
         });
         if let Some(receiver_type) = &receiver_type {
             let method_name = format!("{receiver_type}::{method}");
+            if !self.scope.legacy()
+                && let Some(function) = self.relative_function(&method_name)
+            {
+                return Ok(MethodTarget::Script(function));
+            }
             if let Some(function) = self.function_id(&method_name) {
                 return Ok(MethodTarget::Script(function));
             }
@@ -1038,7 +1066,7 @@ fn same_named_interface_rejects_colliding_root_function() {
     )
     .unwrap();
 
-    let error = finalize_function_table(HashMap::new(), &[module])
+    let error = finalize_function_table(HashMap::new(), &[module], &HashSet::new())
         .err()
         .unwrap();
 

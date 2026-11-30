@@ -262,3 +262,7 @@ Review led to two further reproduced corrections. The previous-context mark land
 An old plugin’s teardown and its replacement’s activation both received request ID 1. The regression demonstrates that the old response could consume the new callback. The host now owns request, picker and composer sequences outside the three staged policy snapshots. Allocations check live registrations on wrap, and abandoned staged work can leave gaps in opaque IDs. Both picker and composer handlers validate ownership through one decoder. Event delivery shares one listener traversal with explicit isolated and fail-fast behavior.
 
 Independent review traced each issuance site, reload order, rollback and listener ownership. The regression verifies distinct IDs, rejects the retired callback and observes the replacement’s print. The combined runtime and editor run passed 546 cases.
+
+### Native call targets
+
+A helper referenced inside a package child returned the root function’s result. The regression returned 1 for a local answer of 2. Native finalization now consults the defining module for bare helpers and associated functions, with explicit imports, registered roots and anchored paths controlling qualified resolution. The checker accepts a function sharing its module’s name. Legacy script lookup keeps its profile-specific order. Independent review identified the associated-function counterpart, now covered by the same fixture under checked and unchecked execution. The focused runtime, semantic and embedding suites passed 233 cases.
