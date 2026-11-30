@@ -59,7 +59,7 @@ pub(crate) fn extract_symbols(
     source: &str,
     file: &File,
     semantic: &SemanticResult,
-    local_syntax: &husk_semantic::LocalSyntax,
+    local_syntax: &husk_semantic::NavigationSyntax,
 ) -> (Vec<Symbol>, Vec<SymbolOccurrence>) {
     let module = module_name(path, module_path);
     let context = SymbolContext {
@@ -105,8 +105,8 @@ pub(crate) fn extract_symbols(
                 for type_parameter in type_params {
                     push_nested_symbol(
                         &mut symbols,
-                        source,
-                        &module,
+                        &context,
+                        None,
                         &name.name,
                         &type_parameter.name,
                         SymbolKind::TypeParameter,
@@ -131,8 +131,8 @@ pub(crate) fn extract_symbols(
                 for parameter in type_params {
                     push_nested_symbol(
                         &mut symbols,
-                        source,
-                        &module,
+                        &context,
+                        None,
                         &name.name,
                         parameter,
                         SymbolKind::TypeParameter,
@@ -142,8 +142,8 @@ pub(crate) fn extract_symbols(
                 for field in fields {
                     push_nested_symbol(
                         &mut symbols,
-                        source,
-                        &module,
+                        &context,
+                        None,
                         &name.name,
                         &field.name,
                         SymbolKind::Field,
@@ -168,8 +168,8 @@ pub(crate) fn extract_symbols(
                 for parameter in type_params {
                     push_nested_symbol(
                         &mut symbols,
-                        source,
-                        &module,
+                        &context,
+                        None,
                         &name.name,
                         parameter,
                         SymbolKind::TypeParameter,
@@ -204,8 +204,8 @@ pub(crate) fn extract_symbols(
                     };
                     push_nested_symbol(
                         &mut symbols,
-                        source,
-                        &module,
+                        &context,
+                        None,
                         &name.name,
                         &variant.name,
                         SymbolKind::Variant,
@@ -236,8 +236,8 @@ pub(crate) fn extract_symbols(
                     let husk_ast::TraitItemKind::Method(method) = &trait_item.kind;
                     push_nested_symbol(
                         &mut symbols,
-                        source,
-                        &module,
+                        &context,
+                        Some(&trait_item.span),
                         &definition.name.name,
                         &method.name,
                         SymbolKind::Method,
@@ -257,8 +257,8 @@ pub(crate) fn extract_symbols(
                     match &impl_item.kind {
                         ImplItemKind::Method(method) => push_nested_symbol(
                             &mut symbols,
-                            source,
-                            &module,
+                            &context,
+                            Some(&impl_item.span),
                             &container,
                             &method.name,
                             SymbolKind::Method,
@@ -272,8 +272,8 @@ pub(crate) fn extract_symbols(
                         ),
                         ImplItemKind::Property(property) => push_nested_symbol(
                             &mut symbols,
-                            source,
-                            &module,
+                            &context,
+                            None,
                             &container,
                             &property.name,
                             SymbolKind::Property,
@@ -411,13 +411,15 @@ fn push_symbol(
 
 fn push_nested_symbol(
     symbols: &mut Vec<Symbol>,
-    source: &str,
-    module: &str,
+    context: &SymbolContext,
+    full_span: Option<&husk_ast::Span>,
     container: &str,
     ident: &Ident,
     kind: SymbolKind,
     detail: String,
 ) {
+    let module = context.module;
+    let source = context.source;
     let qualified_name = format!("{container}::{}", ident.name);
     symbols.push(Symbol {
         id: SymbolId(format!("{module}::{kind:?}::{qualified_name}")),
@@ -425,7 +427,7 @@ fn push_nested_symbol(
         qualified_name,
         kind,
         span: ident.span.range.clone(),
-        full_span: ident.span.range.clone(),
+        full_span: full_span.unwrap_or(&ident.span).range.clone(),
         detail,
         documentation: documentation_before(source, ident.span.range.start),
         container: Some(container.to_string()),
@@ -480,8 +482,8 @@ fn extract_extern_symbols(
                     } = &nested.kind;
                     push_nested_symbol(
                         symbols,
-                        source,
-                        module,
+                        &context,
+                        Some(&nested.span),
                         &binding.name,
                         name,
                         SymbolKind::Function,
@@ -521,8 +523,8 @@ fn extract_extern_symbols(
                     match &nested.kind {
                         ImplItemKind::Method(method) => push_nested_symbol(
                             symbols,
-                            source,
-                            module,
+                            &context,
+                            None,
                             &container,
                             &method.name,
                             SymbolKind::Method,
@@ -536,8 +538,8 @@ fn extract_extern_symbols(
                         ),
                         ImplItemKind::Property(property) => push_nested_symbol(
                             symbols,
-                            source,
-                            module,
+                            &context,
+                            None,
                             &container,
                             &property.name,
                             SymbolKind::Property,

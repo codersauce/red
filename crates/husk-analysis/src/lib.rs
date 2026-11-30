@@ -4,6 +4,8 @@
 //! unsaved source revisions, retains recovered syntax, and exposes stable
 //! navigation data for protocol adapters such as `husk-lsp`.
 
+mod calls;
+pub use calls::CallEdge;
 mod formatter;
 mod symbols;
 
@@ -63,6 +65,7 @@ pub struct Document {
     diagnostics: Vec<AnalysisDiagnostic>,
     symbols: Vec<Symbol>,
     occurrences: Vec<SymbolOccurrence>,
+    calls: Vec<husk_semantic::SourceCall>,
     shorthand_fields: HashSet<std::ops::Range<usize>>,
 }
 
@@ -833,6 +836,7 @@ impl Document {
             semantic: SemanticResult::default(),
             symbols: Vec::new(),
             occurrences: Vec::new(),
+            calls: Vec::new(),
             shorthand_fields: HashSet::new(),
         }
     }
@@ -843,6 +847,7 @@ impl Document {
         self.semantic = SemanticResult::default();
         self.symbols.clear();
         self.occurrences.clear();
+        self.calls.clear();
         self.shorthand_fields.clear();
         self.diagnostics.retain(|d| d.source == "husk-parser");
     }
@@ -910,6 +915,7 @@ impl Document {
             &local_syntax,
         );
         self.semantic = semantic;
+        self.calls = local_syntax.calls.into_values().collect();
         self.shorthand_fields = local_syntax.shorthand_fields;
     }
 }

@@ -386,10 +386,21 @@ pub fn analyze_for_compilation(
     analyze(file, declarations, opts, None)
 }
 
+/// A named call in the recovered source, owned by its enclosing declaration.
+#[derive(Debug)]
+pub struct SourceCall {
+    pub definition: Option<Span>,
+    pub owner: std::ops::Range<usize>,
+    pub callee: std::ops::Range<usize>,
+    pub prefix: Vec<String>,
+    pub receiver: Option<std::ops::Range<usize>>,
+}
+
 /// Syntax roles used by source tools in addition to the semantic reference
 /// map. Variable hover entries identify their declaration span.
 #[derive(Default)]
-pub struct LocalSyntax {
+pub struct NavigationSyntax {
+    pub calls: std::collections::BTreeMap<usize, SourceCall>,
     pub parameters: HashMap<std::ops::Range<usize>, Option<String>>,
     pub shorthand_fields: HashSet<std::ops::Range<usize>>,
 }
@@ -399,21 +410,21 @@ pub fn analyze_for_navigation(
     file: &File,
     declarations: &[File],
     opts: SemanticOptions,
-) -> (SemanticResult, LocalSyntax) {
-    let (result, context) = analyze(file, declarations, opts, Some(LocalSyntax::default()));
-    (result, context.0.local_syntax.expect("navigation enabled"))
+) -> (SemanticResult, NavigationSyntax) {
+    let (result, context) = analyze(file, declarations, opts, Some(NavigationSyntax::default()));
+    (result, context.0.navigation.expect("navigation enabled"))
 }
 
 fn analyze(
     file: &File,
     declarations: &[File],
     opts: SemanticOptions,
-    local_syntax: Option<LocalSyntax>,
+    navigation: Option<NavigationSyntax>,
 ) -> (SemanticResult, MethodContext) {
     let filtered_file = file.configured(Some(&opts.cfg_flags));
     let symbols = ModuleSymbols::from_file(&filtered_file);
     let mut checker = TypeChecker::new(opts.profile, opts.module_path.clone());
-    checker.local_syntax = local_syntax;
+    checker.navigation = navigation;
     if opts.prelude {
         checker.build_type_env(prelude_file(opts.profile));
         if opts.profile == SemanticProfile::LegacyJavaScript {
@@ -423,7 +434,7 @@ fn analyze(
     for declaration in declarations {
         checker.build_type_env(declaration);
     }
-    if checker.local_syntax.is_some() {
+    if checker.navigation.is_some() {
         checker.references.clear();
         checker.hover_info.clear();
     }
@@ -594,6 +605,7 @@ struct TraitInfo {
 /// A method signature (for traits and impls).
 #[derive(Debug, Clone)]
 struct MethodSig {
+    definition: Span,
     #[allow(dead_code)]
     receiver: Option<husk_ast::SelfReceiver>,
     #[allow(dead_code)]
@@ -635,6 +647,7 @@ struct PropertyInfo {
 /// Information about a method in an impl block.
 #[derive(Debug, Clone)]
 struct MethodInfo {
+    definition: Span,
     #[allow(dead_code)]
     receiver: Option<husk_ast::SelfReceiver>,
     #[allow(dead_code)]
@@ -830,7 +843,7 @@ fn resolve_impl_member_type(
 }
 
 struct TypeChecker {
-    local_syntax: Option<LocalSyntax>,
+    navigation: Option<NavigationSyntax>,
     profile: SemanticProfile,
     module_path: Vec<String>,
     env: TypeEnv,
@@ -898,7 +911,7 @@ impl TypeChecker {
         Self {
             profile,
             module_path,
-            local_syntax: None,
+            navigation: None,
             env: TypeEnv::default(),
             errors: Vec::new(),
             name_resolution: HashMap::new(),
@@ -1270,6 +1283,7 @@ impl TypeChecker {
                                             methods.insert(
                                                 method.name.name.clone(),
                                                 MethodInfo {
+                                                    definition: method.name.span.clone(),
                                                     receiver: method.receiver,
                                                     params: method.params.clone(),
                                                     ret_type: method.ret_type.clone(),
@@ -1312,6 +1326,7 @@ impl TypeChecker {
                         methods.insert(
                             method.name.name.clone(),
                             MethodSig {
+                                definition: method.name.span.clone(),
                                 receiver: method.receiver,
                                 params: method.params.clone(),
                                 ret_type: method.ret_type.clone(),
@@ -1352,6 +1367,7 @@ impl TypeChecker {
                                 methods.insert(
                                     method.name.name.clone(),
                                     MethodInfo {
+                                        definition: method.name.span.clone(),
                                         receiver: method.receiver,
                                         params: method.params.clone(),
                                         ret_type: method.ret_type.clone(),
@@ -1549,7 +1565,7 @@ impl TypeChecker {
                 );
             }
             if let ItemKind::Trait(definition) = &item.kind
-                && self.local_syntax.is_some()
+                && self.navigation.is_some()
             {
                 let errors = self.errors.len();
                 for trait_item in &definition.items {
@@ -1698,6 +1714,7 @@ impl TypeChecker {
         };
 
         let mut ctx = FnContext {
+            owner: name.span.range.clone(),
             tcx: self,
             scopes: vec![HashMap::new()],
             ret_ty,
@@ -1984,6 +2001,7 @@ struct LocalBinding {
 }
 
 struct FnContext<'a> {
+    owner: std::ops::Range<usize>,
     tcx: &'a mut TypeChecker,
     scopes: Vec<HashMap<String, LocalBinding>>,
     ret_ty: Type,
@@ -2005,7 +2023,7 @@ impl<'a> FnContext<'a> {
     }
 
     fn bind_parameter(&mut self, ident: &Ident, ty: Type) {
-        if let Some(syntax) = &mut self.tcx.local_syntax {
+        if let Some(syntax) = &mut self.tcx.navigation {
             syntax
                 .parameters
                 .insert(ident.span.range.clone(), self.enclosing_fn_name.clone());
@@ -2561,7 +2579,7 @@ impl<'a> FnContext<'a> {
                 };
                 for (name, pattern) in fields {
                     if name.span == pattern.span
-                        && let Some(syntax) = &mut self.tcx.local_syntax
+                        && let Some(syntax) = &mut self.tcx.navigation
                     {
                         syntax.shorthand_fields.insert(name.span.range.clone());
                     }
@@ -2958,7 +2976,40 @@ impl<'a> FnContext<'a> {
         ty
     }
 
+    fn record_call(&mut self, expr: &Expr) {
+        let Some(navigation) = &mut self.tcx.navigation else {
+            return;
+        };
+        let (name, prefix, receiver) = match &expr.kind {
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Ident(name) => (name, &[][..], None),
+                ExprKind::Path { segments } => {
+                    let Some((name, prefix)) = segments.split_last() else {
+                        return;
+                    };
+                    (name, prefix, None)
+                }
+                _ => return,
+            },
+            ExprKind::MethodCall {
+                receiver, method, ..
+            } => (method, &[][..], Some(receiver.span.range.clone())),
+            _ => return,
+        };
+        navigation
+            .calls
+            .entry(name.span.range.start)
+            .or_insert_with(|| SourceCall {
+                definition: None,
+                owner: self.owner.clone(),
+                callee: name.span.range.clone(),
+                prefix: prefix.iter().map(|s| s.name.clone()).collect(),
+                receiver,
+            });
+    }
+
     fn check_expr(&mut self, expr: &Expr) -> Type {
+        self.record_call(expr);
         match &expr.kind {
             ExprKind::Literal(lit) => match lit.kind {
                 LiteralKind::Int(n) => {
@@ -3254,7 +3305,7 @@ impl<'a> FnContext<'a> {
                             ),
                             span: expr.span.clone(),
                         });
-                        if self.tcx.local_syntax.is_some() {
+                        if self.tcx.navigation.is_some() {
                             let errors = self.tcx.errors.len();
                             for arg in args {
                                 self.check_expr(arg);
@@ -3729,6 +3780,7 @@ impl<'a> FnContext<'a> {
                                         .get(method_name)?;
                                     method.default_body.as_ref()?;
                                     Some(MethodInfo {
+                                        definition: method.definition.clone(),
                                         receiver: method.receiver,
                                         params: method.params.clone(),
                                         ret_type: method.ret_type.clone(),
@@ -3754,6 +3806,13 @@ impl<'a> FnContext<'a> {
                                 ),
                                 span: method.span.clone(),
                             });
+                        } else if let Some(site) = self
+                            .tcx
+                            .navigation
+                            .as_mut()
+                            .and_then(|n| n.calls.get_mut(&method.span.range.start))
+                        {
+                            site.definition = found.as_ref().map(|m| m.definition.clone());
                         }
                         found
                     } else {
@@ -4482,6 +4541,7 @@ impl<'a> FnContext<'a> {
     /// This enables closure parameter type inference from call-site context,
     /// as well as type inference for conversion methods like .into() and .parse().
     fn check_expr_with_expected(&mut self, expr: &Expr, expected: Option<&Type>) -> Type {
+        self.record_call(expr);
         match &expr.kind {
             ExprKind::Closure {
                 params,

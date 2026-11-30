@@ -171,8 +171,8 @@ impl Server {
             "textDocument/formatting" => self.format_document(params, false),
             "textDocument/rangeFormatting" => self.format_document(params, true),
             "textDocument/prepareCallHierarchy" => self.prepare_call_hierarchy(params),
-            "callHierarchy/incomingCalls" => self.incoming_calls(params),
-            "callHierarchy/outgoingCalls" => self.outgoing_calls(params),
+            "callHierarchy/incomingCalls" => self.call_hierarchy(params, true),
+            "callHierarchy/outgoingCalls" => self.call_hierarchy(params, false),
             "textDocument/documentLink" | "textDocument/colorPresentation" => Ok(json!([])),
             _ => anyhow::bail!("unsupported LSP request `{method}`"),
         }
@@ -891,85 +891,30 @@ impl Server {
 
     fn prepare_call_hierarchy(&self, params: Value) -> anyhow::Result<Value> {
         let (path, byte) = self.document_position(&params)?;
-        let Some((document, symbol)) = self.symbol_at(&path, byte) else {
+        let Some((document, symbol)) = self.workspace()?.callable_at(&path, byte) else {
             return Ok(json!([]));
         };
-        if !matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
-            return Ok(json!([]));
-        }
         Ok(Value::Array(vec![
             self.call_hierarchy_item(document, symbol)?,
         ]))
     }
 
-    fn incoming_calls(&self, params: Value) -> anyhow::Result<Value> {
-        let target_id = call_hierarchy_symbol_id(&params)?;
-        let workspace = self.workspace()?;
-        let Some((_, target)) = workspace.definition(&target_id) else {
-            return Ok(json!([]));
-        };
+    fn call_hierarchy(&self, params: Value, incoming: bool) -> anyhow::Result<Value> {
+        let id = call_hierarchy_symbol_id(&params)?;
         let mut calls = Vec::new();
-        for document in workspace.documents() {
-            if is_dependency_stub(document.path()) {
+        for edge in self.workspace()?.call_edges() {
+            let (anchor, other, field) = if incoming {
+                (edge.callee, edge.caller, "from")
+            } else {
+                (edge.caller, edge.callee, "to")
+            };
+            if anchor.1.id != id {
                 continue;
             }
-            for caller in document
-                .symbols()
-                .iter()
-                .filter(|symbol| matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method))
-            {
-                let mut ranges = call_occurrences(document.text(), &caller.full_span, &target.name);
-                ranges.retain(|range| {
-                    workspace
-                        .symbol_at(document.path(), range.start)
-                        .is_none_or(|resolved| resolved.id == target.id)
-                });
-                if ranges.is_empty() {
-                    continue;
-                }
-                calls.push(json!({
-                    "from": self.call_hierarchy_item(document, caller)?,
-                    "fromRanges": ranges
-                        .iter()
-                        .map(|range| self.range(document, range))
-                        .collect::<Vec<_>>()
-                }));
-            }
-        }
-        Ok(Value::Array(calls))
-    }
-
-    fn outgoing_calls(&self, params: Value) -> anyhow::Result<Value> {
-        let caller_id = call_hierarchy_symbol_id(&params)?;
-        let workspace = self.workspace()?;
-        let Some((caller_document, caller)) = workspace.definition(&caller_id) else {
-            return Ok(json!([]));
-        };
-        let mut calls = Vec::new();
-        for target_document in workspace.documents() {
-            for target in target_document
-                .symbols()
-                .iter()
-                .filter(|symbol| matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method))
-            {
-                let mut ranges =
-                    call_occurrences(caller_document.text(), &caller.full_span, &target.name);
-                ranges.retain(|range| {
-                    workspace
-                        .symbol_at(caller_document.path(), range.start)
-                        .is_none_or(|resolved| resolved.id == target.id)
-                });
-                if ranges.is_empty() {
-                    continue;
-                }
-                calls.push(json!({
-                    "to": self.call_hierarchy_item(target_document, target)?,
-                    "fromRanges": ranges
-                        .iter()
-                        .map(|range| self.range(caller_document, range))
-                        .collect::<Vec<_>>()
-                }));
-            }
+            calls.push(json!({
+                (field):self.call_hierarchy_item(other.0,other.1)?,
+                "fromRanges":edge.ranges.iter().map(|r| self.range(edge.caller.0,r)).collect::<Vec<_>>()
+            }));
         }
         Ok(Value::Array(calls))
     }
@@ -1482,33 +1427,6 @@ fn call_hierarchy_symbol_id(params: &Value) -> anyhow::Result<SymbolId> {
         .context("call hierarchy item omitted its Husk symbol identity")
 }
 
-fn call_occurrences(
-    source: &str,
-    scope: &std::ops::Range<usize>,
-    name: &str,
-) -> Vec<std::ops::Range<usize>> {
-    let start = scope.start.min(source.len());
-    let end = scope.end.min(source.len());
-    if start >= end {
-        return Vec::new();
-    }
-    word_occurrences(&source[start..end], name)
-        .into_iter()
-        .filter_map(|range| {
-            let range = start + range.start..start + range.end;
-            let before = source[..range.start].trim_end();
-            let declaration = before.strip_suffix("fn").is_some_and(|prefix| {
-                prefix
-                    .chars()
-                    .next_back()
-                    .is_none_or(|character| !husk_lexer::identifier_continuation(character))
-            });
-            let after = source[range.end..end].trim_start();
-            (!declaration && (after.starts_with('(') || after.starts_with("::<"))).then_some(range)
-        })
-        .collect()
-}
-
 fn signature_parameters(signature: &str) -> Vec<String> {
     let Some((_, after_open)) = signature.split_once('(') else {
         return Vec::new();
@@ -1618,6 +1536,53 @@ mod tests {
             call_context("build(1, nested(2, 3), ", 23),
             Some(("build".to_string(), 2))
         );
+    }
+
+    #[test]
+    fn call_hierarchy_reports_real_calls_in_methods_and_ignores_quoted_names() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("graph.hk");
+        fs::write(
+            &path,
+            concat!(
+                "fn target() {}\n",
+                "fn skip(){ let note=\"target()\"; // target()\n}\n",
+                "struct S {} impl S {fn run(&self){target();target();}}\n",
+                "fn invoke(s:S){s.run();}\n",
+                "struct T {} impl T {fn run(&self){}}\n"
+            ),
+        )
+        .unwrap();
+        let mut server = Server::new(ServerOptions::default());
+        server
+            .handle_request(
+                "initialize",
+                json!({"rootUri":file_uri(root.path()).unwrap()}),
+            )
+            .unwrap();
+        let prepare = |line, column| {
+            server.prepare_call_hierarchy(json!({
+            "textDocument":{"uri":file_uri(&path).unwrap()},"position":{"line":line,"character":column}
+        })).unwrap()
+        };
+        assert_eq!(prepare(1, 22), json!([]));
+        let input = json!({"item":prepare(0,4)[0]});
+        let item = prepare(4, 19);
+        assert_eq!(item[0]["name"], "run");
+        assert_eq!(item[0]["selectionRange"]["start"]["line"], 3);
+        assert!(item[0]["range"]["end"]["character"].as_u64().unwrap() > 42);
+        let output = json!({"item":item[0]});
+        let incoming = server
+            .handle_request("callHierarchy/incomingCalls", input)
+            .unwrap();
+        let outgoing = server
+            .handle_request("callHierarchy/outgoingCalls", output)
+            .unwrap();
+        assert_eq!(incoming.as_array().unwrap().len(), 1);
+        assert_eq!(incoming[0]["from"]["name"], "run");
+        assert_eq!(outgoing[0]["to"]["name"], "target");
+        assert_eq!(incoming[0]["fromRanges"], outgoing[0]["fromRanges"]);
+        assert_eq!(incoming[0]["fromRanges"].as_array().unwrap().len(), 2);
     }
 
     #[test]
