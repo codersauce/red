@@ -50,6 +50,7 @@ The [approved migration](../ARCHITECTURE_TASKS.md#husk-plugin-host) starts with 
 
 | Boundary | Chosen design | Tradeoff |
 | --- | --- | --- |
+| Plugin examples | Ship examples for the supported Husk and JSON-RPC hosts. Authors writing JavaScript can use the Node.js RPC example. | The Deno examples, mock host and TypeScript package are retired. Links to their former paths should point to the pinned Deno revision in the [examples guide](../../examples/README.md#plugins). |
 | Editing | The buffer records each mutation and replays its scalar preimage and postimage. The editor applies window, anchor and observer effects. | File and embedded hosts retain their own interaction policies. An extraction of the complete editor would change public type identities. |
 | UI | Widgets consume read-only projections. Frames borrow the active theme. The editor provides context-specific adapters. | Common public constructors accept a generic view source. Typed constructor pointers, nested references, Box and Rc calls were exercised. Unconstrained type inference may need an annotation. |
 | Files | Config and private stores publish complete files with claims scoped to their ownership. Package installers share a reversible journal. | Extra lock records represent claims across atomic replacement. A process failure during a directory swap has different recovery requirements from an ordinary error. |

@@ -394,3 +394,9 @@ The maintainer approved moving live cursor and viewport ownership into each wind
 ### Husk plugin host
 
 The maintainer approved migrating Red’s plugin host to the public Husk embedding API. At `67d1a18b`, Red stores a compatibility VM per plugin. The public instance can retain a closure returned by a script factory. Registering a command requires the host to retain a function passed as an argument, which the current native argument conversion rejects. The [first migration step](ARCHITECTURE_TASKS.md#husk-plugin-host) exercises that registration with a picker across successful and failed reloads.
+
+### Deno plugin examples
+
+With maintainer approval, retired eight top-level JavaScript and TypeScript examples, the three-file mock host and test harness, and the two-file TypeScript package. The package’s advertised declaration file was deleted in `9fa163b3` during the switch to Husk. Caller inspection found that the current runtime and CI use the supported Husk and RPC examples. The [examples guide](../examples/README.md#plugins) now directs JavaScript authors to the Node.js RPC plugin. Its historical link points to the parent of the runtime replacement, `cbe586ac`, verified on GitHub and in the local tree with all 13 retired paths and `types/red.d.ts`.
+
+Independent review checked the deletion list, build and packaging references, supported RPC manifests and pinned GitHub tree. The Python and Node.js RPC examples passed all 16 tests before removal. After removal, all 63 tests in the CI policy, doctest selection, performance scripts, RPC examples and JSON workbench suites passed, including all eight Node.js RPC tests. The link checker validated 203 Markdown files.

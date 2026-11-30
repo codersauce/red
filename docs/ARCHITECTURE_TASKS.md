@@ -54,6 +54,5 @@ The [progress log](ARCHITECTURE_PROGRESS.md) records the migrations, deleted imp
 
 | Question | Why it needs a decision |
 | --- | --- |
-| Should deprecated JavaScript examples, types and harness be retired? | Their historical status is documented and external links may depend on their paths. [Examples](../examples/README.md) |
 | Should escaped closures have distinct storage for bindings in separate sibling blocks? | Existing slots are interned by resolved name and executable frame depth. Per-declaration slots would change heap budgets and observable legacy aliasing. |
 | Should legacy language profiles adopt native validation, arithmetic and conditional-compilation rules? | Released plugin code can rely on loose typing and floating-point coercions. Native changes follow the accepted [value semantics](adr/0008-husk-value-semantics.md). |
