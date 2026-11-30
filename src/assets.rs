@@ -316,9 +316,19 @@ pub fn list_runtime_assets(
 ) -> anyhow::Result<Vec<RuntimeAssetListEntry>> {
     let mut by_file: BTreeMap<String, BTreeSet<RuntimeAssetSource>> = BTreeMap::new();
 
+    let effective_name = |file: String| {
+        if let Some(stem) = file.strip_suffix(".hk") {
+            let successor = format!("{stem}.lua");
+            if kind == RuntimeAssetKind::Plugin && PLUGINS.get_file(&successor).is_some() {
+                return successor;
+            }
+        }
+        file
+    };
+
     for file in list_files_in_dir(&config_dir.join(kind.dir_name()), kind)? {
         by_file
-            .entry(file)
+            .entry(effective_name(file))
             .or_default()
             .insert(RuntimeAssetSource::User);
     }
@@ -326,7 +336,7 @@ pub fn list_runtime_assets(
     if let Some(runtime_dir) = runtime_dir() {
         for file in list_files_in_dir(&runtime_dir.join(kind.dir_name()), kind)? {
             by_file
-                .entry(file)
+                .entry(effective_name(file))
                 .or_default()
                 .insert(RuntimeAssetSource::Runtime);
         }
@@ -357,6 +367,11 @@ pub fn list_runtime_assets(
                 .and_then(|contents| theme_name_from_json(&contents))
         } else {
             None
+        };
+        let file = if kind == RuntimeAssetKind::Plugin {
+            resolve_runtime_asset(kind, &file, config_dir).map_or(file, |winning| winning.file)
+        } else {
+            file
         };
         entries.push(RuntimeAssetListEntry {
             kind,
@@ -457,14 +472,6 @@ fn style_runtime_source(cell: &str) -> Option<&'static str> {
 /// targets are preserved unless `force` is true.
 pub fn eject_runtime_asset(asset: &str, config_dir: &Path, force: bool) -> anyhow::Result<PathBuf> {
     let (kind, file) = parse_asset_path(asset)?;
-    let target = config_dir.join(kind.dir_name()).join(&file);
-    if target.exists() && !force {
-        anyhow::bail!(
-            "{} already exists; use --eject-force to overwrite it",
-            target.display()
-        );
-    }
-
     let source = resolve_non_user_runtime_asset(kind, &file, config_dir).ok_or_else(|| {
         anyhow::anyhow!(
             "runtime asset `{}/{}` was not found in $RED_RUNTIME or embedded assets",
@@ -472,7 +479,14 @@ pub fn eject_runtime_asset(asset: &str, config_dir: &Path, force: bool) -> anyho
             file
         )
     })?;
-    let target = target.with_file_name(&source.file);
+    let target = config_dir.join(kind.dir_name()).join(&source.file);
+    if target.exists() && !force {
+        anyhow::bail!(
+            "{} already exists; use --eject-force to overwrite it",
+            target.display()
+        );
+    }
+
     if kind == RuntimeAssetKind::Plugin && source.file.ends_with(".lua") {
         eject_lua(&source, &target, force)?;
         return Ok(target);

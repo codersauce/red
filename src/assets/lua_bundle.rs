@@ -107,6 +107,11 @@ mod tests {
             resolve_plugin("git.lua", dir.path()).unwrap().path,
             Some(old.clone())
         );
+        let list = list_runtime_assets(RuntimeAssetKind::Plugin, dir.path()).unwrap();
+        let winner = list.iter().find(|f| f.file == "git.hk").unwrap();
+        assert_eq!(winner.source, RuntimeAssetSource::User);
+        assert!(winner.shadows.contains(&RuntimeAssetSource::Embedded));
+        assert!(!list.iter().any(|f| f.file == "git.lua"));
         fs::remove_file(old).unwrap();
         let entry = eject_runtime_asset("plugins/git.hk", dir.path(), false).unwrap();
         assert!(entry.ends_with("git.lua"));
