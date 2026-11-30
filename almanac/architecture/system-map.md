@@ -29,7 +29,8 @@ flowchart TD
   main["red CLI"] --> editor["Editor task"]
   main --> detach["Session owner and attach client"]
   detach --> editor
-  main --> hcli["Husk CLI and language server"]
+  main --> hcli["Husk CLI"]
+  hcli --> hlsp["Husk language server"]
   editor --> text["Buffers, undo, windows and Vimlet"]
   editor --> surface["Layout, highlighting and terminal output"]
   editor --> services["LSP, Copilot and Codex"]
@@ -40,6 +41,8 @@ flowchart TD
   hcli --> engine
   engine --> frontend["Husk source, package and type analysis"]
   engine --> wasm["Component adapters"]
+  hlsp --> frontend
+  hlsp --> wasm
 ```
 
 Arrows above show who composes or calls a subsystem. A subprocess sends replies through a channel. The editor validates their context before applying effects to live documents. A configured service, a loaded instance, a pending request and a persisted record have different lifetimes.
@@ -51,7 +54,7 @@ Arrows above show who composes or calls a subsystem. A subprocess sends replies 
 | Startup and shutdown | `main` selects CLI mode, loads layered configuration and runtime assets, builds the editor and restores the terminal. `cli` and `cli_style` own argument and output conventions. | [Lifecycle](startup/runtime-lifecycle.md), first-launch, config override and self-check binaries |
 | Keys and commands | `keyboard` and patched Crossterm decode input. Config resolves mappings. The command catalog feeds completion, discovery and shortcuts. Editor dispatch applies an action in the active mode. | [Commands](commands/command-discovery.md), terminal protocol fixtures and event-based movement/editing tests |
 | Document edits | A `Buffer` owns Ropey text, identity, revision, saved baseline and branching undo. Vimlet owns modal semantics. File and embedded hosts map commands to recorded replacements. Windows store per-view cursor and viewport. Editor projects the active view into live fields. | [Mutation](editor/text-mutation-boundary.md), [coordinates](../concepts/editor/coordinate-systems.md), undo, editing, textarea and split tests |
-| Syntax and exploration | Language definitions and trusted grammars select tree-sitter queries. The highlighter caches captures by document, revision and viewport. Husk highlighting uses the Husk lexer. Indent, matchit, text objects and explore consume different query results. | [Syntax](editor/syntax-services.md), query and grammar fixtures, structural motions and indexed exploration |
+| Syntax and exploration | Language definitions and trusted grammars select tree-sitter queries. The highlighter caches source, trees and captures and publishes validated incremental changes together. Husk highlighting uses the Husk lexer. Indent, matchit, text objects and explore consume different query results. The project-index worker resolves the initiating buffer’s repository and returns progress and the completed index. | [Syntax](editor/syntax-services.md), query and grammar fixtures, structural motions and indexed exploration |
 | Frame and theme | The editor computes display rows, overlays and diffs. UI primitives own clipping and interaction state. Theme import maps VS Code styles to terminal roles. Appearance detection and the theme browser choose roles. | [Rendering](editor/rendering-pipeline.md), [UI](../../docs/UI_ARCHITECTURE.md), partial/full frame, resize and theme tests |
 | Prompts and guidance | Prompt buffers and text areas own draft, history and local edit state. Notification inbox, tutorial, learn, onboarding, splash and release notices have separate lifecycles. | [Learning](editor/learning-and-tutorial.md), notifications, picker, search history and modal textarea tests |
 | Configuration and assets | Embedded defaults plus user TOML and ordered CLI overrides feed a validated config. Package manifests contribute language and plugin defaults. User, runtime and bundled assets have defined precedence. | [Recovery policy](configuration/layered-config-recovery.md), [assets](runtime/runtime-assets.md), check-config and plugin fixtures |
@@ -74,8 +77,13 @@ Run `cargo test --locked --test architecture -- --nocapture --test-threads=1` to
 | Surface construction | `src/ui/view.rs` and `src/editor/surfaces.rs` | The editor projects read-only geometry, theme and picker inputs. UI owns terminal-cell storage and Markdown layout. |
 | Plugin effects | `src/plugin_contract.rs` and `src/plugin/host.rs` | Wire values cross hosts. The runtime enqueues requests, and the editor applies them. |
 | Language configuration | `src/language.rs`, `src/grammar.rs`, `src/lsp/config.rs` | Assembly consumes validated active packages. Grammar approval and server selection have their own owners. |
-| Files and claims | `src/workspace_access.rs`, `src/private_storage.rs`, `src/utils.rs` | Services enforce grants, stores own their schemas, and buffer loading resolves aliases. |
+| Files and claims | `src/workspace_access.rs`, `src/private_storage.rs`, `src/file_io.rs`, `src/utils.rs` | Services enforce grants, stores own their schemas, and buffer loading resolves aliases. |
 | Live detach | `src/session_ipc.rs` and `src/session_ipc/endpoint.rs` | The headless server, client and editor share typed frames. The updater checks endpoint liveness. |
+| Package publication | `crates/husk-package/src/publication.rs`, `src/plugin/package.rs` | Red fetches packages before acquiring the publication claim. Husk install and new hold the claim while staging and validating. Both use the same rollback journal. |
+| Grammar trust and downloads | `src/grammar.rs`, `src/download.rs` | Downloads enforce both declared and actual sizes. Approval binds canonical grammar path and digest, then stages verified bytes for loading. |
+| Source coordinates and declarations | `crates/husk-ast/src/source.rs`, `crates/husk-ast/src/source/uri.rs` and `crates/husk-package/src/declarations.rs` | Source tools share UTF-16 and URI conventions. A package selects active files and derives descriptors for native execution and tools. |
+| Language navigation | `crates/husk-semantic/src/lib.rs`, `crates/husk-analysis/src/` | Semantic checks produce local bindings and named call sites. Analysis owns unsaved user overlays and generated dependency stubs. |
+| One-shot agent requests | `src/editor/agent_callbacks.rs`, `src/editor/agent_manager.rs` | Dispatch records a request only after enqueue, and normal completion or bridge teardown consumes it once. |
 | Instrumentation | `src/logger.rs` and `src/perf.rs` | Startup supplies the configured logger. Components measure spans directly. |
 
 - `Cargo.toml` and `Cargo.lock` define the build graph. Run `cargo tree --workspace --edges normal,build --depth 1 --locked` for direct dependencies or `cargo metadata --format-version 1 --no-deps --locked` for local members, targets, features and dependency kinds. Red consumes Husk and workspace search. The standalone Husk smoke workspace reconstructs the language distribution. [Husk architecture](husk/README.md)

@@ -2,19 +2,37 @@
 
 Use the [system map](../almanac/architecture/system-map.md) to locate owners. Completed changes and test evidence go in the [progress log](ARCHITECTURE_PROGRESS.md).
 
-## Remaining candidates
+## Outcome of the last scan
 
-| Area | Evidence | Approach to verify |
+The [progress log](ARCHITECTURE_PROGRESS.md) records the migrations, deleted implementations, regressions and verification. The final pass inspected the leading matches across 7,190 production function bodies. For each new candidate, identify the state owner and reproduce a divergence or measure the maintenance cost before changing its interface.
+
+| Similar code | Why the responsibilities differ |
+| --- | --- |
+| History, messages, prompts and hover event handlers | Each surface owns its keyboard, mouse, cancellation and acceptance policy. Shared geometry and frame rendering supply the common operations. |
+| Markdown word wrapping and verbatim layout | Prose collapses whitespace at word boundaries. Code and terminal content preserve literal spacing. |
+| Detach peer identification | Apple and Linux expose different peer credentials. Their platform implementations satisfy one endpoint contract. |
+| Direct, bundled and fenced highlighting | Grammar origin, query predicates, fence boundaries and capture coverage have separate eligibility rules. Shifting and publishing share one implementation. |
+| Native and legacy execution | Released plugin code depends on its coercions, permissive signatures and host behavior. Embedding defaults to native semantics. Its builder also exposes profile and type-check options. Both use the shared compiler and runtime. |
+| Type spelling and descriptor identity | Source requires parseable spelling, including tuple commas. WIT and digest inputs describe a published component ABI. |
+| Heap tracing and accounting | Reachability follows captured cells through shared containers once. Reference counts charge bytes on first acquisition and last release. |
+| Wasm argument and result conversion | Resource ownership, transfer direction and error restoration depend on which runtime owns the value. |
+| Expression precedence and statement parsing | Assignment is right-associative, ranges have restricted chaining, and arithmetic and casts have their own precedence. Braced member recovery and common signatures are shared. |
+| Search and file identity | Search membership, open document identity and directory-entry mutation have different alias semantics. Hard links share a live document identity and represent separate names for removal. |
+| Persistent stores | Preferences, snapshots, approvals and publication journals have different ownership and recovery lifetimes. Private record I/O and writer claims share primitives. |
+| Example programs, smoke fixtures and release checks | Standalone consumers test published APIs and artifact contents. Their external checks also exercise older tags. |
+
+## Scoped limitations and follow-up criteria
+
+| Area | Current boundary | Evidence needed for the next change |
 | --- | --- | --- |
-| Language server | Local names are reused across functions. The occurrence map uses a VM spelling for workspace-wide identity. | Reproduce a cross-function rename with identical parameters, then use declaration ranges for local identity. |
-| Native lowering | Trait defaults lack width metadata and conditional declarations can reach lowering after semantic filtering. | Share effective method and item selection. Exercise source, package and CLI profiles. |
-| CLI packages | Platform build steps duplicate preparation and monitoring. Multi-file publication can strand a lockfile and has nested rollback. | Capture pre-build selection, verify the artifact, then publish through a journal of successful mutations. |
-| Multi-cursor editing | Coincident selections lose active identity. Overlaps delete outside their union. | Drive actual key events through selection, paste, delete and undo. |
-| UI surfaces | Dialog frames and widgets each clone a full theme. Theme changes can grow diagnostic bounds. | Borrow one theme and share geometry between reflow, paint and pointer input. |
-| Highlighting | Three incremental paths shift styles and publish cache entries separately. | Compare incremental results with fresh parses and retain language-specific eligibility. |
-| Inline state | Two marker generators repeat reconciliation and invalidate the same layout caches. | Reconcile ordered origins once, retaining stable IDs and anchors. |
-| Editor views | Prepared LSP edits and agent rename repeat transaction application and temporary view selection. | Share attributed edits and restore by buffer identity. |
-| Agent metadata | Discovery, preview and model callbacks maintain separate request bookkeeping and bridge cleanup. | One request owner with typed response policies, verified against the mock backend. |
+| Husk navigation | Local rename uses declaration identity. Nonlocal navigation retains name recovery. The hierarchy indexes named calls and uses a unique name when semantic identity is unavailable. Such a name can belong to another module. | Establish cross-module symbol identities across exports, imports, generics and dependency stubs. Test ambiguous sites, indirect calls, rename and completion through the protocol. |
+| Conditional compilation | Flags choose native top-level declarations and reachable modules from the physical graph. The resolver still opens every declared source. Unsaved overlays change exports within that graph. | Decide how missing disabled modules, nested member attributes and brand-new unsaved modules should behave. Compare CLI, compiler and workspace analysis. |
+| Custom conversions and callbacks | Built-in numeric methods use the same static conversions and registered array aliases share inference. Some invalid callback types or argument counts are detected during execution. | Specify user-defined trait dispatch and diverging closure results before applying stricter checking to legacy programs. |
+| JavaScript blocks | The lexer preserves opaque block boundaries for historical syntax. Regular expressions and nested template expressions need a complete JavaScript grammar for full parsing. | Tie any additional grammar support to an actual supported legacy caller. |
+| File publication | Claims serialize cooperating writers. The package journal attempts rollback and retains recoverable on-disk backups. A failed restoration can lose originals held in memory. Filesystem operations reconcile known removals. | A crash-atomic multi-file journal, full descriptor pinning during recursive operations, and all-or-nothing creation or trash would need new recovery policies. A multi-file create can leave earlier files after an I/O failure. |
+| Storage representation | Hidden sibling claims coordinate config, snapshot and trust-store updates. An atomic config replacement gives a previously hard-linked path its own inode. Grammar approval keys use the historical lossy UTF-8 spelling. | Design a migration for non-UTF-8 approval paths and specify how hard-linked config aliases should be updated if those are supported inputs. |
+| Further module boundaries | The checked graph uses top-level owners. Nested operations within the editor remain organized under the single interactive writer. | Use new feature work and the graph checks to identify boundaries with independent state or service lifetimes. |
+| Benchmarks | Current checks exercise real document and frame output and retain each historical percentile definition. | Establish a common baseline before changing historical timing formulas. |
 
 ## Decisions requiring confirmation
 

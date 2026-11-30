@@ -348,3 +348,35 @@ A Windows suite stalled in the project-index input test. With a 500 ms delay bef
 The editor reserves a progress notification and snapshots the initiating buffer. The worker discovers the repository, applies the file-parent fallback for named buffers, and scans. An unnamed buffer uses the captured working directory and requires a repository. A missing root now reports its original message through failed progress after dispatch. The test’s one-shot channel belongs to the individual worker. Unwinding drops the sender so the worker exits.
 
 Independent review traced both root policies, the public synchronous lookup, duplicate commands, worker failure and notification cleanup. The same delayed-Git invocation passed its input deadline and completed the scan in 2.28 seconds. The Linux suite also passed. The timing assertion measures command dispatch and remains sensitive to machine load.
+
+## Verification at `c8bc9c70`
+
+The last code revision includes the project-index worker fix. The work began at `8a53255d`. Three independent review agents traced editor, service and language/runtime callers. They reviewed migrations and failure cases read-only. The batch entries above record their findings and the tests run after corrections.
+
+| Measure | Baseline | Last code revision |
+| --- | --- | --- |
+| Largest cyclic group in the Red library | 34 top-level modules in one group | No cyclic groups |
+| Same explicit-path survey of the library | 57 owners, 213 dependencies | 67 owners, 253 dependencies |
+| Local Cargo workspace | 20 packages, acyclic | 20 packages, acyclic |
+| Semantic inventory | 414 actions, 133 plugin requests, 13 bundled Husk plugins | 414 actions, 133 plugin requests, 13 bundled Husk plugins |
+| Function bodies in the production token survey | 6,977 | 7,190 |
+
+The checked-in architecture test prints the adjacency lists. Its broader syntax traversal found 67 library owners with 265 edges and 20 local packages with 55 edges. It checks cycles, transitive package boundaries and raw document mutations. A separate survey of compiler-resolved paths in the macOS library found zero cyclic groups. These measurements cover dependencies between top-level owners. The [system map](../almanac/architecture/system-map.md) identifies runtime state, entry points and validation for each owner. The [task pool](ARCHITECTURE_TASKS.md) explains the leading remaining token matches and the decisions needed for further migrations.
+
+### Platform runs
+
+| Environment | Scope | Result |
+| --- | --- | --- |
+| macOS arm64 | `cargo test --locked --workspace --all-targets --all-features --no-fail-fast` with four test threads, plus `cargo test --locked --workspace --all-features --doc` | 4,614 passed in the all-targets run. The harness-free RPC target succeeded. One doctest passed. Three manual benchmarks ran separately in release mode and all passed. |
+| Linux x86-64 GNU | 26 compiled test binaries and the Red executable in a disposable desktop | 3,574 passed. Four checkout-dependent tests were filtered. Three manual benchmarks were ignored. Self-check passed. |
+| Windows x86-64 GNU LLVM | The same 26 suites and the Windows executable in a disposable desktop | 3,389 passed. Five tests were filtered. Three manual benchmarks were ignored. Self-check passed. The final command exceeded the tool’s response timeout, and all 26 guest logs subsequently recorded successful completion. |
+
+The guest runs used 18 library suites and eight integration suites covering movement, multi-cursor edits, package resolution, embedding, native features, the standard library and runtime conformance. The desktops received compiled artifacts and JSON data. Four tests locate external examples in the checkout. Windows also requires an OS privilege for the snapshot symlink fixture. The complete macOS run exercised these fixtures. The Windows test ABI was `x86_64-pc-windows-gnullvm`. The distribution target uses MSVC. The delayed-Git regression passed on Linux, and the focused index test also completed on Windows.
+
+### Toolchain and behavior
+
+- Both the workspace and root Clippy invocations passed with all targets, all features and warnings denied. Formatting, documentation with warnings denied, selected package doctests with default features disabled and the independent Husk smoke build passed.
+- Red’s health check activated all 13 bundled plugins. The Git and Neo-tree Husk packages passed 13 and three tests, respectively. Workspace search matched all 75 FFF cases across three root layouts. The patched terminal library passed four Red-specific cases and the keyboard protocol passed 20.
+- The CI and release scripts passed 102 Python tests. Workflow lint, the release campaign, README references and Markdown links passed. The host API check compared pending 0.23.0 against released 0.22.0 in Red v0.12.0. The snapshot schema is 2 and detach IPC is version 5. [Public API decisions](adr/0010-subsystem-dependencies.md#decisions-applied-during-migration)
+- The release navigation suite passed 17 tests. The terminal benchmark sent 64 inputs in each of five scenarios and verified the final documents. The observed 95th-percentile time from key injection to statusline update ranged from 0.304 to 1.585 ms across scenarios. The Husk cursor callback measured 849 µs at the 95th percentile over 2,000 invocations and passed its assertion.
+- The three manual release benchmarks exercised resize output, file-picker discovery and streaming queries. The picker fixture contained 12,002 synthetic files. Streaming discovery completed in 105 ms. These timings describe a single macOS run.
