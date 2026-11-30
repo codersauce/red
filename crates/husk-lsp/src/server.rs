@@ -484,7 +484,7 @@ impl Server {
             let document = self.document(&occurrence.path)?;
             locations.push(location(document, &occurrence.span)?);
         }
-        if locations.len() <= usize::from(include_declaration) {
+        if !symbol.is_local() && locations.len() <= usize::from(include_declaration) {
             locations.extend(self.textual_references(&symbol.name, include_declaration)?);
             deduplicate_locations(&mut locations);
         }
@@ -509,7 +509,7 @@ impl Server {
                 })
             })
             .collect::<Vec<_>>();
-        if highlights.len() <= 1 {
+        if !symbol.is_local() && highlights.len() <= 1 {
             highlights = word_occurrences(document.text(), &symbol.name)
                 .into_iter()
                 .map(|range| {
@@ -523,9 +523,24 @@ impl Server {
         Ok(Value::Array(highlights))
     }
 
+    fn rename_target(
+        &self,
+        path: &Path,
+        byte: usize,
+    ) -> Option<(&Document, &Symbol, std::ops::Range<usize>)> {
+        let document = self.workspace.as_ref()?.document(path)?;
+        let (definition, symbol) = self.symbol_at(path, byte)?;
+        let span = document
+            .occurrence_at(byte)
+            .filter(|o| o.id == symbol.id)
+            .map(|o| o.span.clone())
+            .or_else(|| word_range(document.text(), byte))?;
+        Some((definition, symbol, span))
+    }
+
     fn prepare_rename(&self, params: Value) -> anyhow::Result<Value> {
         let (path, byte) = self.document_position(&params)?;
-        let Some((document, symbol)) = self.symbol_at(&path, byte) else {
+        let Some((document, symbol, span)) = self.rename_target(&path, byte) else {
             return Ok(Value::Null);
         };
         anyhow::ensure!(
@@ -533,7 +548,7 @@ impl Server {
             "external dependency symbols are read-only"
         );
         Ok(json!({
-            "range": self.range(document, &symbol.span),
+            "range": self.range(self.document(&path)?,&span),
             "placeholder": symbol.name
         }))
     }
@@ -545,7 +560,7 @@ impl Server {
             husk_lexer::is_valid_identifier(new_name),
             "`{new_name}` is not a valid Husk identifier"
         );
-        let Some((definition_document, symbol)) = self.symbol_at(&path, byte) else {
+        let Some((definition_document, symbol, _)) = self.rename_target(&path, byte) else {
             return Ok(Value::Null);
         };
         anyhow::ensure!(
@@ -565,7 +580,7 @@ impl Server {
                 .expect("workspace edit entry is initialized as an array")
                 .push(json!({
                     "range": self.range(document, &occurrence.span),
-                    "newText": new_name
+                    "newText": document.rename_text(occurrence,new_name)
                 }));
         }
         Ok(json!({"changes": changes}))
@@ -1060,8 +1075,8 @@ impl Server {
             qualifier_before(document.text(), byte).map(|qualifier| format!("{qualifier}::{word}"));
         qualified
             .as_deref()
-            .and_then(|qualified| workspace.symbol_named(qualified))
-            .or_else(|| workspace.symbol_named(word))
+            .and_then(|qualified| workspace.nonlocal_named(qualified))
+            .or_else(|| workspace.nonlocal_named(word))
     }
 
     fn textual_references(
@@ -1283,7 +1298,7 @@ fn qualifier_before(source: &str, byte: usize) -> Option<&str> {
         .char_indices()
         .rev()
         .find_map(|(index, character)| {
-            (!character.is_ascii_alphanumeric() && character != '_' && character != ':')
+            (!husk_lexer::identifier_continuation(character) && character != ':')
                 .then_some(index + character.len_utf8())
         })
         .unwrap_or(0);
@@ -1301,7 +1316,7 @@ fn word_range(source: &str, byte: usize) -> Option<std::ops::Range<usize>> {
     let mut start = byte;
     while start > 0 {
         let character = source[..start].chars().next_back()?;
-        if !character.is_ascii_alphanumeric() && character != '_' {
+        if !husk_lexer::identifier_continuation(character) {
             break;
         }
         start -= character.len_utf8();
@@ -1309,7 +1324,7 @@ fn word_range(source: &str, byte: usize) -> Option<std::ops::Range<usize>> {
     let mut end = byte;
     while end < source.len() {
         let character = source[end..].chars().next()?;
-        if !character.is_ascii_alphanumeric() && character != '_' {
+        if !husk_lexer::identifier_continuation(character) {
             break;
         }
         end += character.len_utf8();
@@ -1325,8 +1340,7 @@ fn word_occurrences(source: &str, name: &str) -> Vec<std::ops::Range<usize>> {
             let left = source[..start].chars().next_back();
             let right = source[end..].chars().next();
             let boundary = |character: Option<char>| {
-                character
-                    .is_none_or(|character| !character.is_ascii_alphanumeric() && character != '_')
+                character.is_none_or(|character| !husk_lexer::identifier_continuation(character))
             };
             (boundary(left) && boundary(right)).then_some(start..end)
         })
@@ -1440,7 +1454,7 @@ fn call_occurrences(
                 prefix
                     .chars()
                     .next_back()
-                    .is_none_or(|character| !character.is_ascii_alphanumeric() && character != '_')
+                    .is_none_or(|character| !husk_lexer::identifier_continuation(character))
             });
             let after = source[range.end..end].trim_start();
             (!declaration && (after.starts_with('(') || after.starts_with("::<"))).then_some(range)
@@ -1557,6 +1571,76 @@ mod tests {
             call_context("build(1, nested(2, 3), ", 23),
             Some(("build".to_string(), 2))
         );
+    }
+
+    #[test]
+    fn rename_uses_the_lexical_declaration_and_the_requested_utf16_range() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("main.hk");
+        let uri = file_uri(&path).unwrap();
+        let source = concat!(
+            "fn one(value: i32) -> i32 { value }\n",
+            "fn two(value: i32) -> i32 { let value = value + 1;\n",
+            "  let f = |value: i32| value;\n",
+            "  format(\"🦀 {value}\"); value }\n",
+            "// value\n",
+            "enum Event { Count { value: i32 } }\n",
+            "fn read(e: Event) -> i32 { match e { Event::Count { value } => value } }\n",
+        );
+        fs::write(&path, source).unwrap();
+        let mut server = Server::new(ServerOptions::default());
+        server
+            .handle_request(
+                "initialize",
+                json!({"rootUri":file_uri(root.path()).unwrap()}),
+            )
+            .unwrap();
+        let mut request = |method, line, column, name| {
+            server.handle_request(method,json!({
+            "textDocument":{"uri":uri}, "position":{"line":line,"character":column},"newName":name
+        })).unwrap()
+        };
+        let edits = |response: Value| {
+            response["changes"][&uri]
+                .as_array()
+                .unwrap_or_else(|| panic!("missing changes for {uri}: {response}"))
+                .iter()
+                .map(|edit| {
+                    (
+                        edit["range"]["start"]["line"].as_u64().unwrap(),
+                        edit["range"]["start"]["character"].as_u64().unwrap(),
+                        edit["newText"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let rename = "textDocument/rename";
+        assert_eq!(
+            edits(request(rename, 1, 42, "arg")),
+            [(1, 7, "arg".into()), (1, 40, "arg".into())]
+        );
+        assert_eq!(
+            edits(request(rename, 2, 24, "arg")),
+            [(2, 11, "arg".into()), (2, 23, "arg".into())]
+        );
+        let prepare = request("textDocument/prepareRename", 3, 15, "");
+        assert_eq!(
+            prepare["range"],
+            json!({"start":{"line":3,"character":14},"end":{"line":3,"character":19}})
+        );
+        assert_eq!(
+            edits(request(rename, 3, 15, "café")),
+            [
+                (1, 32, "café".into()),
+                (3, 14, "café".into()),
+                (3, 24, "café".into())
+            ]
+        );
+        assert!(request(rename, 4, 4, "arg").is_null());
+        let changes = edits(request(rename, 6, 65, "item"));
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].2, "value: item");
+        assert_eq!(changes[1].2, "item");
     }
 
     #[test]

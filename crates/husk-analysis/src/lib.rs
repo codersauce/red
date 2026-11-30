@@ -13,14 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
-use husk_ast::{File, Span};
+use husk_ast::{File, SetFilePath, Span};
 use husk_package::{
     PackageLimits, ResolvedPackage, discover_manifest, module_declaration_ast,
     source_module_descriptors,
 };
 use husk_semantic::{
-    HoverInfo, SemanticOptions, SemanticProfile, SemanticResult,
-    analyze_file_with_declarations_and_options,
+    HoverInfo, SemanticOptions, SemanticProfile, SemanticResult, analyze_for_navigation,
 };
 use husk_types::ModuleDescriptor;
 
@@ -61,6 +60,7 @@ pub struct Document {
     diagnostics: Vec<AnalysisDiagnostic>,
     symbols: Vec<Symbol>,
     occurrences: Vec<SymbolOccurrence>,
+    shorthand_fields: HashSet<std::ops::Range<usize>>,
 }
 
 impl Document {
@@ -112,6 +112,24 @@ impl Document {
     #[must_use]
     pub fn occurrences(&self) -> &[SymbolOccurrence] {
         &self.occurrences
+    }
+
+    /// Tightest declaration or use beneath the cursor, including its trailing edge.
+    pub fn occurrence_at(&self, byte: usize) -> Option<&SymbolOccurrence> {
+        self.occurrences
+            .iter()
+            .filter(|o| o.span.start <= byte && byte <= o.span.end)
+            .min_by_key(|o| (o.span.len(), !o.is_definition))
+    }
+
+    pub fn rename_text(&self, occurrence: &SymbolOccurrence, new_name: &str) -> String {
+        if self.shorthand_fields.contains(&occurrence.span)
+            && let Some(field) = self.text.get(occurrence.span.clone())
+        {
+            format!("{field}: {new_name}")
+        } else {
+            new_name.to_owned()
+        }
     }
 
     #[must_use]
@@ -381,22 +399,7 @@ impl Workspace {
 
     #[must_use]
     pub fn symbol_at(&self, path: &Path, byte_offset: usize) -> Option<&Symbol> {
-        let document = self.document(path)?;
-        if let Some(symbol) = document
-            .symbols
-            .iter()
-            .filter(|symbol| symbol.span.start <= byte_offset && byte_offset <= symbol.span.end)
-            .min_by_key(|symbol| symbol.span.end.saturating_sub(symbol.span.start))
-        {
-            return Some(symbol);
-        }
-        let occurrence = document
-            .occurrences
-            .iter()
-            .filter(|occurrence| {
-                occurrence.span.start <= byte_offset && byte_offset <= occurrence.span.end
-            })
-            .min_by_key(|occurrence| occurrence.span.end.saturating_sub(occurrence.span.start))?;
+        let occurrence = self.document(path)?.occurrence_at(byte_offset)?;
         self.symbol_by_id(&occurrence.id)
     }
 
@@ -420,11 +423,25 @@ impl Workspace {
 
     #[must_use]
     pub fn symbol_named(&self, name: &str) -> Option<(&Document, &Symbol)> {
+        self.find_named(name, |_| true)
+    }
+
+    pub fn nonlocal_named(&self, name: &str) -> Option<(&Document, &Symbol)> {
+        self.find_named(name, |s| !s.is_local())
+    }
+
+    fn find_named(
+        &self,
+        name: &str,
+        matches: impl Fn(&Symbol) -> bool,
+    ) -> Option<(&Document, &Symbol)> {
         self.documents().find_map(|document| {
             document
                 .symbols
                 .iter()
-                .find(|symbol| symbol.name == name || symbol.qualified_name == name)
+                .find(|symbol| {
+                    (symbol.name == name || symbol.qualified_name == name) && matches(symbol)
+                })
                 .map(|symbol| (document, symbol))
         })
     }
@@ -587,9 +604,13 @@ fn analyze_document(
     declarations: &[File],
 ) -> Document {
     let parsed = husk_parser::parse_str(&text);
-    let syntax = parsed
+    let mut syntax = parsed
         .file
         .expect("the recovery parser always returns a Husk file");
+    let ast_path = Arc::<str>::from(path.to_string_lossy().as_ref());
+    for item in &mut syntax.items {
+        item.set_file_path(Arc::clone(&ast_path));
+    }
     let mut diagnostics = parsed
         .errors
         .into_iter()
@@ -601,7 +622,7 @@ fn analyze_document(
             source: "husk-parser",
         })
         .collect::<Vec<_>>();
-    let semantic = analyze_file_with_declarations_and_options(
+    let (semantic, local_syntax) = analyze_for_navigation(
         &syntax,
         declarations,
         SemanticOptions {
@@ -635,8 +656,14 @@ fn analyze_document(
     diagnostics.dedup_by(|left, right| {
         left.code == right.code && left.message == right.message && left.span == right.span
     });
-    let (symbols, occurrences) =
-        symbols::extract_symbols(&path, &module_path, &text, &syntax, &semantic);
+    let (symbols, occurrences) = symbols::extract_symbols(
+        &path,
+        &module_path,
+        &text,
+        &syntax,
+        &semantic,
+        &local_syntax,
+    );
     let line_index = LineIndex::new(&text);
     Document {
         path,
@@ -649,6 +676,7 @@ fn analyze_document(
         diagnostics,
         symbols,
         occurrences,
+        shorthand_fields: local_syntax.shorthand_fields,
     }
 }
 

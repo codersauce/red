@@ -105,27 +105,21 @@ pub fn is_keyword(name: &str) -> bool {
     Keyword::from_name(name).is_some()
 }
 
-/// Check if a string is a valid Husk identifier.
-///
-/// A valid identifier:
-/// - Starts with an ASCII letter or underscore
-/// - Contains only ASCII alphanumeric characters or underscores
-/// - Is not a reserved keyword
+fn identifier_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+/// Characters accepted after the leading ASCII letter or underscore.
+pub fn identifier_continuation(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whether the lexer accepts the complete spelling as an identifier.
 pub fn is_valid_identifier(name: &str) -> bool {
-    if name.is_empty() {
-        return false;
-    }
     let mut chars = name.chars();
-    let first = chars.next().unwrap();
-    if !first.is_ascii_alphabetic() && first != '_' {
-        return false;
-    }
-    for ch in chars {
-        if !ch.is_ascii_alphanumeric() && ch != '_' {
-            return false;
-        }
-    }
-    !is_keyword(name)
+    chars.next().is_some_and(identifier_start)
+        && chars.all(identifier_continuation)
+        && !is_keyword(name)
 }
 
 /// A span in the source file, represented as a byte range.
@@ -387,7 +381,7 @@ impl<'src> Lexer<'src> {
     }
 
     fn lex_ident_or_keyword(&mut self, start: usize) -> TokenKind {
-        let text = self.consume_while(start, |c| c.is_alphanumeric() || c == '_');
+        let text = self.consume_while(start, identifier_continuation);
         match Keyword::from_name(text) {
             Some(keyword) => TokenKind::Keyword(keyword),
             None => TokenKind::Ident(text.to_owned()),
@@ -429,7 +423,7 @@ impl<'src> Iterator for Lexer<'src> {
         };
 
         let kind = match ch {
-            c if c.is_ascii_alphabetic() || c == '_' => self.lex_ident_or_keyword(start),
+            c if identifier_start(c) => self.lex_ident_or_keyword(start),
             c if c.is_ascii_digit() => self.lex_number(start),
             '"' => self.lex_string(),
             '(' => TokenKind::LParen,

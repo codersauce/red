@@ -430,9 +430,37 @@ pub fn analyze_for_compilation(
     declarations: &[File],
     opts: SemanticOptions,
 ) -> (SemanticResult, MethodContext) {
+    analyze(file, declarations, opts, None)
+}
+
+/// Syntax roles used by source tools in addition to the semantic reference
+/// map. Variable hover entries identify their declaration span.
+#[derive(Default)]
+pub struct LocalSyntax {
+    pub parameters: HashMap<std::ops::Range<usize>, Option<String>>,
+    pub shorthand_fields: HashSet<std::ops::Range<usize>>,
+}
+
+/// Include lexical binding metadata from incomplete source for navigation.
+pub fn analyze_for_navigation(
+    file: &File,
+    declarations: &[File],
+    opts: SemanticOptions,
+) -> (SemanticResult, LocalSyntax) {
+    let (result, context) = analyze(file, declarations, opts, Some(LocalSyntax::default()));
+    (result, context.0.local_syntax.expect("navigation enabled"))
+}
+
+fn analyze(
+    file: &File,
+    declarations: &[File],
+    opts: SemanticOptions,
+    local_syntax: Option<LocalSyntax>,
+) -> (SemanticResult, MethodContext) {
     let filtered_file = filtered_items_by_cfg(file, &opts.cfg_flags);
     let symbols = ModuleSymbols::from_file(&filtered_file);
     let mut checker = TypeChecker::new(opts.profile, opts.module_path.clone());
+    checker.local_syntax = local_syntax;
     if opts.prelude {
         checker.build_type_env(prelude_file(opts.profile));
         if opts.profile == SemanticProfile::LegacyJavaScript {
@@ -441,6 +469,10 @@ pub fn analyze_for_compilation(
     }
     for declaration in declarations {
         checker.build_type_env(declaration);
+    }
+    if checker.local_syntax.is_some() {
+        checker.references.clear();
+        checker.hover_info.clear();
     }
     checker.build_type_env(&filtered_file);
     checker.check_file(&filtered_file);
@@ -890,6 +922,7 @@ fn resolve_impl_member_type(
 }
 
 struct TypeChecker {
+    local_syntax: Option<LocalSyntax>,
     profile: SemanticProfile,
     module_path: Vec<String>,
     env: TypeEnv,
@@ -923,6 +956,7 @@ impl TypeChecker {
         Self {
             profile,
             module_path,
+            local_syntax: None,
             env: TypeEnv::default(),
             errors: Vec::new(),
             name_resolution: HashMap::new(),
@@ -1574,6 +1608,23 @@ impl TypeChecker {
                     item.span.clone(),
                 );
             }
+            if let ItemKind::Trait(definition) = &item.kind
+                && self.local_syntax.is_some()
+            {
+                let errors = self.errors.len();
+                for trait_item in &definition.items {
+                    let husk_ast::TraitItemKind::Method(method) = &trait_item.kind;
+                    self.check_fn(
+                        &method.name,
+                        &definition.type_params,
+                        &method.params,
+                        method.ret_type.as_ref(),
+                        method.default_body.as_deref().unwrap_or_default(),
+                        method.name.span.clone(),
+                    );
+                }
+                self.errors.truncate(errors);
+            }
             if let ItemKind::Impl(impl_block) = &item.kind {
                 for impl_item in &impl_block.items {
                     let husk_ast::ImplItemKind::Method(method) = &impl_item.kind else {
@@ -1706,15 +1757,19 @@ impl TypeChecker {
             Type::Primitive(PrimitiveType::Unit)
         };
 
-        let mut locals: HashMap<String, Type> = HashMap::new();
-        let mut shadow_counts: HashMap<String, u32> = HashMap::new();
-        let mut resolved_names: HashMap<String, String> = HashMap::new();
+        let mut ctx = FnContext {
+            tcx: self,
+            scopes: vec![HashMap::new()],
+            ret_ty,
+            in_loop: false,
+            enclosing_fn_name: Some(name.name.clone()),
+        };
 
         // Parameters must have explicit types.
         for param in params {
-            let ty = self.resolve_type_expr(&param.ty, &generic_params);
-            if locals.insert(param.name.name.clone(), ty).is_some() {
-                self.errors.push(SemanticError {
+            let ty = ctx.tcx.resolve_type_expr(&param.ty, &generic_params);
+            if ctx.local(&param.name.name).is_some() {
+                ctx.tcx.errors.push(SemanticError {
                     message: format!(
                         "duplicate parameter name `{}` in function `{}`",
                         param.name.name, name.name
@@ -1722,27 +1777,23 @@ impl TypeChecker {
                     span: param.name.span.clone(),
                 });
             }
-            // Register parameter in name resolution (no shadowing for params)
-            // Set shadow_counts to 1 because the parameter uses slot 0 (plain name).
-            // Next shadowing will get name$1.
-            let resolved = param.name.name.clone();
-            shadow_counts.insert(param.name.name.clone(), 1);
-            resolved_names.insert(param.name.name.clone(), resolved.clone());
-            self.name_resolution.insert(
-                (param.name.span.range.start, param.name.span.range.end),
-                resolved,
-            );
+            if param.name.span == name.span && param.name.name == "self" {
+                // The lowered receiver borrows the method name's source span.
+                ctx.scopes[0].insert(
+                    "self".to_string(),
+                    LocalBinding {
+                        ty,
+                        shadow: 0,
+                        definition: None,
+                    },
+                );
+                ctx.tcx
+                    .name_resolution
+                    .insert((name.span.range.start, name.span.range.end), "self".into());
+            } else {
+                ctx.bind_parameter(&param.name, ty);
+            }
         }
-
-        let mut ctx = FnContext {
-            tcx: self,
-            locals,
-            shadow_counts,
-            resolved_names,
-            ret_ty,
-            in_loop: false,
-            enclosing_fn_name: Some(name.name.clone()),
-        };
 
         for stmt in body {
             ctx.check_stmt(stmt);
@@ -1754,7 +1805,7 @@ impl TypeChecker {
     fn resolve_type_expr(&mut self, ty: &TypeExpr, generic_params: &[String]) -> Type {
         match &ty.kind {
             TypeExprKind::Named(id) => {
-                self.resolve_named_type(&id.name, &[], ty.span.clone(), generic_params)
+                self.resolve_named_type(id, &[], ty.span.clone(), generic_params)
             }
             TypeExprKind::Generic { name, args } => {
                 let resolved_args: Vec<Type> = args
@@ -1762,7 +1813,7 @@ impl TypeChecker {
                     .map(|a| self.resolve_type_expr(a, generic_params))
                     .collect();
 
-                self.resolve_named_type(&name.name, &resolved_args, ty.span.clone(), generic_params)
+                self.resolve_named_type(name, &resolved_args, ty.span.clone(), generic_params)
             }
             TypeExprKind::Function { params, ret } => {
                 let param_types: Vec<Type> = params
@@ -1836,11 +1887,12 @@ impl TypeChecker {
 
     fn resolve_named_type(
         &mut self,
-        name: &str,
+        ident: &Ident,
         args: &[Type],
         span: Span,
         generic_params: &[String],
     ) -> Type {
+        let name = ident.name.as_str();
         // Generic parameter in scope?
         if generic_params.contains(&name.to_string()) {
             return Type::Named {
@@ -1967,7 +2019,7 @@ impl TypeChecker {
                 });
             }
             // Track struct type reference for rename support
-            self.add_reference(name, ReferenceKind::Struct, span);
+            self.add_reference(name, ReferenceKind::Struct, ident.span.clone());
             return Type::Named {
                 name: name.to_string(),
                 args: args.to_vec(),
@@ -1987,7 +2039,7 @@ impl TypeChecker {
                 });
             }
             // Track enum type reference for rename support
-            self.add_reference(name, ReferenceKind::Enum, span);
+            self.add_reference(name, ReferenceKind::Enum, ident.span.clone());
             return Type::Named {
                 name: name.to_string(),
                 args: args.to_vec(),
@@ -1997,7 +2049,7 @@ impl TypeChecker {
         // Type alias: expand once.
         if let Some(alias) = self.env.type_aliases.get(name).cloned() {
             // Track type alias reference for rename support
-            self.add_reference(name, ReferenceKind::TypeAlias, span);
+            self.add_reference(name, ReferenceKind::TypeAlias, ident.span.clone());
             return self.resolve_type_expr(&alias, generic_params);
         }
 
@@ -2023,15 +2075,16 @@ impl TypeChecker {
     }
 }
 
+#[derive(Clone)]
+struct LocalBinding {
+    ty: Type,
+    shadow: u32,
+    definition: Option<Span>,
+}
+
 struct FnContext<'a> {
     tcx: &'a mut TypeChecker,
-    locals: HashMap<String, Type>,
-    /// Maps variable names to their current shadow count.
-    /// When a variable is shadowed, we increment its count.
-    shadow_counts: HashMap<String, u32>,
-    /// Maps variable names to their current resolved name (e.g., "x" -> "x$1").
-    /// Used to resolve variable references to the correct shadowed version.
-    resolved_names: HashMap<String, String>,
+    scopes: Vec<HashMap<String, LocalBinding>>,
     ret_ty: Type,
     in_loop: bool,
     /// Name of the enclosing function for error messages (None for closures).
@@ -2039,48 +2092,65 @@ struct FnContext<'a> {
 }
 
 impl<'a> FnContext<'a> {
-    /// Bind a variable with shadowing support.
-    ///
-    /// Returns the resolved name (e.g., "x", "x$1", "x$2") and registers it
-    /// in the name resolution map.
-    fn bind_variable(&mut self, name: &str, ty: Type, span: &Span) -> String {
-        // Get or initialize the shadow count for this variable name
-        let count = self.shadow_counts.entry(name.to_string()).or_insert(0);
-        let resolved = if *count == 0 {
-            name.to_string()
-        } else {
-            format!("{}${}", name, count)
+    fn local(&self, name: &str) -> Option<&LocalBinding> {
+        self.scopes.iter().rev().find_map(|scope| scope.get(name))
+    }
+
+    fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.scopes.push(HashMap::new());
+        let result = f(self);
+        self.scopes.pop();
+        result
+    }
+
+    fn bind_parameter(&mut self, ident: &Ident, ty: Type) {
+        if let Some(syntax) = &mut self.tcx.local_syntax {
+            syntax
+                .parameters
+                .insert(ident.span.range.clone(), self.enclosing_fn_name.clone());
+        }
+        self.bind_variable(ident, ty);
+    }
+
+    fn bind_variable(&mut self, ident: &Ident, ty: Type) {
+        let shadow = self
+            .local(&ident.name)
+            .map_or(0, |binding| binding.shadow + 1);
+        let binding = LocalBinding {
+            ty,
+            shadow,
+            definition: Some(ident.span.clone()),
         };
-        *count += 1;
+        self.record_local(ident, &binding);
+        self.scopes
+            .last_mut()
+            .expect("function scope")
+            .insert(ident.name.clone(), binding);
+    }
 
-        // Update the current resolved name for this variable
-        self.resolved_names
-            .insert(name.to_string(), resolved.clone());
-
-        // Add to locals for type checking
-        self.locals.insert(name.to_string(), ty.clone());
-
-        // Register in name resolution map
+    fn record_local(&mut self, ident: &Ident, binding: &LocalBinding) {
+        let name = &ident.name;
+        let resolved = match binding.shadow {
+            0 => name.clone(),
+            n => format!("{name}${n}"),
+        };
+        let range = &ident.span.range;
+        let key = (range.start, range.end);
+        self.tcx.name_resolution.insert(key, resolved);
         self.tcx
-            .name_resolution
-            .insert((span.range.start, span.range.end), resolved.clone());
-
-        // Track variable binding for rename support
-        self.tcx
-            .add_reference(name, ReferenceKind::Variable, span.clone());
-
-        // Register hover info for the variable binding
-        let type_str = self.format_type(&ty);
+            .add_reference(name, ReferenceKind::Variable, ident.span.clone());
+        let type_str = self.format_type(&binding.ty);
+        if Some(&ident.span) != binding.definition.as_ref() {
+            self.tcx.type_resolution.insert(key, type_str.clone());
+        }
         self.tcx.hover_info.insert(
-            (span.range.start, span.range.end),
+            key,
             HoverInfo {
-                signature: format!("{}: {}", name, type_str),
+                signature: format!("{name}: {type_str}"),
                 docs: None,
-                definition_span: Some(span.clone()),
+                definition_span: binding.definition.clone(),
             },
         );
-
-        resolved
     }
 
     fn check_path_expr(&mut self, expr: &Expr, segments: &[Ident]) -> Type {
@@ -2444,15 +2514,10 @@ impl<'a> FnContext<'a> {
             }
 
             // Type-check the arm expression in a fresh scope with any bindings from the pattern.
-            let saved_locals = self.locals.clone();
-            let saved_shadow_counts = self.shadow_counts.clone();
-            let saved_resolved_names = self.resolved_names.clone();
-            let mut pattern_bindings = HashSet::new();
-            self.bind_pattern_locals(&arm.pattern, &scrut_ty, &mut pattern_bindings);
-            let arm_ty = self.check_expr(&arm.expr);
-            self.locals = saved_locals;
-            self.shadow_counts = saved_shadow_counts;
-            self.resolved_names = saved_resolved_names;
+            let arm_ty = self.scoped(|ctx| {
+                ctx.bind_pattern_locals(&arm.pattern, &scrut_ty, &mut HashSet::new());
+                ctx.check_expr(&arm.expr)
+            });
 
             match &mut result_ty {
                 None => result_ty = Some(arm_ty),
@@ -2524,7 +2589,7 @@ impl<'a> FnContext<'a> {
                         });
                     }
                     // Allow shadowing outer variables
-                    self.bind_variable(&id.name, scrut_ty.clone(), &id.span);
+                    self.bind_variable(id, scrut_ty.clone());
                 }
                 // If it's a variant pattern, don't bind it as a variable
             }
@@ -2594,6 +2659,11 @@ impl<'a> FnContext<'a> {
                     _ => Vec::new(),
                 };
                 for (name, pattern) in fields {
+                    if name.span == pattern.span
+                        && let Some(syntax) = &mut self.tcx.local_syntax
+                    {
+                        syntax.shorthand_fields.insert(name.span.range.clone());
+                    }
                     let ty = field_types
                         .iter()
                         .find(|field| field.name.name == name.name)
@@ -2896,24 +2966,13 @@ impl<'a> FnContext<'a> {
                     }
                 };
 
-                // Save current scope state
-                let old_locals = self.locals.clone();
-                let old_shadow_counts = self.shadow_counts.clone();
-                let old_resolved_names = self.resolved_names.clone();
-
-                // Bind loop variable with shadowing support
-                self.bind_variable(&binding.name, elem_ty, &binding.span);
-
-                // Check body in loop context
                 let prev_in_loop = self.in_loop;
                 self.in_loop = true;
-                self.check_block(body);
+                self.scoped(|ctx| {
+                    ctx.bind_variable(binding, elem_ty);
+                    ctx.check_statements(body)
+                });
                 self.in_loop = prev_in_loop;
-
-                // Restore scope state
-                self.locals = old_locals;
-                self.shadow_counts = old_shadow_counts;
-                self.resolved_names = old_resolved_names;
                 None
             }
             StmtKind::Break | StmtKind::Continue => {
@@ -2961,20 +3020,10 @@ impl<'a> FnContext<'a> {
         // Track imported variants for codegen
         self.record_variant_pattern(pattern, &scrut_ty);
 
-        // Save scope
-        let old_locals = self.locals.clone();
-        let old_shadow_counts = self.shadow_counts.clone();
-        let old_resolved_names = self.resolved_names.clone();
-
-        // Bind pattern locals and check then branch
-        let mut pattern_bindings = HashSet::new();
-        self.bind_pattern_locals(pattern, &scrut_ty, &mut pattern_bindings);
-        self.check_block(then_branch);
-
-        // Restore scope (bindings don't leak)
-        self.locals = old_locals;
-        self.shadow_counts = old_shadow_counts;
-        self.resolved_names = old_resolved_names;
+        self.scoped(|ctx| {
+            ctx.bind_pattern_locals(pattern, &scrut_ty, &mut HashSet::new());
+            ctx.check_statements(then_branch)
+        });
 
         // Check else branch without bindings
         if let Some(else_stmt) = else_branch {
@@ -2983,18 +3032,14 @@ impl<'a> FnContext<'a> {
     }
 
     fn check_block(&mut self, block: &Block) -> Type {
-        let old_locals = self.locals.clone();
-        let old_shadow_counts = self.shadow_counts.clone();
-        let old_resolved_names = self.resolved_names.clone();
+        self.scoped(|ctx| ctx.check_statements(block))
+    }
 
+    fn check_statements(&mut self, block: &Block) -> Type {
         let mut last_ty: Option<Type> = None;
         for stmt in &block.stmts {
             last_ty = self.check_stmt(stmt);
         }
-
-        self.locals = old_locals;
-        self.shadow_counts = old_shadow_counts;
-        self.resolved_names = old_resolved_names;
 
         last_ty.unwrap_or(Type::Primitive(PrimitiveType::Unit))
     }
@@ -3029,31 +3074,9 @@ impl<'a> FnContext<'a> {
             },
             ExprKind::Path { segments } => self.check_path_expr(expr, segments),
             ExprKind::Ident(id) => {
-                if let Some(ty) = self.locals.get(&id.name).cloned() {
-                    // Register the resolved name for this variable usage
-                    if let Some(resolved) = self.resolved_names.get(&id.name) {
-                        self.tcx
-                            .name_resolution
-                            .insert((id.span.range.start, id.span.range.end), resolved.clone());
-                    }
-                    // Register type in type_resolution for codegen (needed for iterator method dispatch)
-                    let type_str = self.format_type(&ty);
-                    self.tcx
-                        .type_resolution
-                        .insert((id.span.range.start, id.span.range.end), type_str.clone());
-                    // Register hover info for variable usage
-                    self.tcx.hover_info.insert(
-                        (id.span.range.start, id.span.range.end),
-                        HoverInfo {
-                            signature: format!("{}: {}", id.name, type_str),
-                            docs: None,
-                            definition_span: None, // Could look up definition span if stored
-                        },
-                    );
-                    // Track variable reference for rename support
-                    self.tcx
-                        .add_reference(&id.name, ReferenceKind::Variable, id.span.clone());
-                    return ty;
+                if let Some(binding) = self.local(&id.name).cloned() {
+                    self.record_local(id, &binding);
+                    return binding.ty;
                 }
                 // Try top-level function.
                 if let Some(fn_def) = self.tcx.env.functions.get(&id.name).cloned() {
@@ -3332,6 +3355,13 @@ impl<'a> FnContext<'a> {
                             ),
                             span: expr.span.clone(),
                         });
+                        if self.tcx.local_syntax.is_some() {
+                            let errors = self.tcx.errors.len();
+                            for arg in args {
+                                self.check_expr(arg);
+                            }
+                            self.tcx.errors.truncate(errors);
+                        }
                         return Type::Primitive(PrimitiveType::Unit);
                     }
                 };
@@ -3607,7 +3637,9 @@ impl<'a> FnContext<'a> {
                 let method_name = &method.name;
 
                 // Check if receiver is an extern module (e.g., Array.from, Math.ceil)
-                if let ExprKind::Ident(ref id) = receiver.kind {
+                if let ExprKind::Ident(ref id) = receiver.kind
+                    && self.local(&id.name).is_none()
+                {
                     // Clone the return type to avoid borrow conflicts
                     let module_fn_ret_type: Option<Option<TypeExpr>> = self
                         .tcx
@@ -5254,9 +5286,6 @@ impl<'a> FnContext<'a> {
 
         // Resolve parameter types
         let mut param_types = Vec::new();
-        let mut closure_locals = self.locals.clone();
-        let mut closure_shadow_counts = self.shadow_counts.clone();
-        let mut closure_resolved_names = self.resolved_names.clone();
 
         for (i, param) in params.iter().enumerate() {
             let ty = if let Some(type_expr) = &param.ty {
@@ -5306,24 +5335,7 @@ impl<'a> FnContext<'a> {
                 Type::Primitive(PrimitiveType::Unit)
             };
 
-            param_types.push(ty.clone());
-            closure_locals.insert(param.name.name.clone(), ty);
-
-            // Register closure parameter in name resolution (may shadow outer variables)
-            let count = closure_shadow_counts
-                .entry(param.name.name.clone())
-                .or_insert(0);
-            let resolved = if *count == 0 {
-                param.name.name.clone()
-            } else {
-                format!("{}${}", param.name.name, count)
-            };
-            *count += 1;
-            closure_resolved_names.insert(param.name.name.clone(), resolved.clone());
-            self.tcx.name_resolution.insert(
-                (param.name.span.range.start, param.name.span.range.end),
-                resolved,
-            );
+            param_types.push(ty);
         }
 
         // Check arity mismatch (fewer params than expected)
@@ -5352,21 +5364,19 @@ impl<'a> FnContext<'a> {
         };
 
         // Create a nested context for the closure body
-        let old_locals = std::mem::replace(&mut self.locals, closure_locals);
-        let old_shadow_counts = std::mem::replace(&mut self.shadow_counts, closure_shadow_counts);
-        let old_resolved_names =
-            std::mem::replace(&mut self.resolved_names, closure_resolved_names);
         let old_ret_ty = std::mem::replace(&mut self.ret_ty, expected_ret_ty.clone());
         // Closures have their own return type context - set fn name to None for error messages
         let old_fn_name = self.enclosing_fn_name.take();
 
         // Check the body and infer return type
-        let body_ty = self.check_expr(body);
+        let body_ty = self.scoped(|ctx| {
+            for (param, ty) in params.iter().zip(&param_types) {
+                ctx.bind_parameter(&param.name, ty.clone());
+            }
+            ctx.check_expr(body)
+        });
 
         // Restore the outer context
-        self.locals = old_locals;
-        self.shadow_counts = old_shadow_counts;
-        self.resolved_names = old_resolved_names;
         self.ret_ty = old_ret_ty;
         self.enclosing_fn_name = old_fn_name;
 

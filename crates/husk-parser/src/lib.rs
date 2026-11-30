@@ -3586,7 +3586,7 @@ impl<'src> Parser<'src> {
         if !arg_part.is_empty() {
             if let Ok(pos) = arg_part.parse::<usize>() {
                 position = Some(pos);
-            } else if arg_part.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            } else if arg_part.chars().all(husk_lexer::identifier_continuation) {
                 name = Some(arg_part.to_string());
             }
         }

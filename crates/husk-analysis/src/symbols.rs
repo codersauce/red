@@ -4,8 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use husk_ast::{
-    EnumVariantFields, ExternItemKind, File, Ident, ImplItemKind, ItemKind, Pattern, PatternKind,
-    TypeExpr, TypeExprKind,
+    EnumVariantFields, ExternItemKind, File, Ident, ImplItemKind, ItemKind, TypeExpr, TypeExprKind,
 };
 use husk_semantic::{ReferenceKind, SemanticResult};
 
@@ -62,6 +61,7 @@ pub(crate) fn extract_symbols(
     source: &str,
     file: &File,
     semantic: &SemanticResult,
+    local_syntax: &husk_semantic::LocalSyntax,
 ) -> (Vec<Symbol>, Vec<SymbolOccurrence>) {
     let module = module_name(path, module_path);
     let context = SymbolContext {
@@ -113,17 +113,6 @@ pub(crate) fn extract_symbols(
                         &type_parameter.name,
                         SymbolKind::TypeParameter,
                         "type parameter".to_string(),
-                    );
-                }
-                for parameter in params {
-                    push_nested_symbol(
-                        &mut symbols,
-                        source,
-                        &module,
-                        &name.name,
-                        &parameter.name,
-                        SymbolKind::Parameter,
-                        format!("{}: {}", parameter.name.name, type_name(&parameter.ty)),
                     );
                 }
             }
@@ -302,7 +291,6 @@ pub(crate) fn extract_symbols(
         }
     }
 
-    collect_local_definitions(path, &module, source, file, semantic, &mut symbols);
     let mut occurrences = symbols
         .iter()
         .map(|symbol| SymbolOccurrence {
@@ -313,42 +301,82 @@ pub(crate) fn extract_symbols(
         })
         .collect::<Vec<_>>();
 
+    let mut seen: std::collections::HashSet<_> = occurrences
+        .iter()
+        .map(|o| (o.id.clone(), o.span.clone()))
+        .collect();
+    let mut locals = Vec::new();
+    let source_path = path.to_string_lossy();
     for ((name, kind), references) in &semantic.references {
         let symbol_kind = semantic_kind(*kind);
         for reference in references {
-            if reference.span.range.end > source.len() {
+            // Imported signatures carry offsets into their declaring source.
+            if reference.span.file.as_deref() != Some(source_path.as_ref()) {
                 continue;
             }
+            let range = &reference.span.range;
+            let mut definition = false;
             let id = if *kind == ReferenceKind::Variable {
-                semantic
-                    .name_resolution
-                    .get(&(reference.span.range.start, reference.span.range.end))
-                    .map_or_else(
-                        || SymbolId(format!("{module}::local::{name}")),
-                        |resolved| SymbolId(format!("{module}::local::{resolved}")),
-                    )
+                let Some(hover) = semantic.hover_info.get(&(range.start, range.end)) else {
+                    continue;
+                };
+                let Some(span) = &hover.definition_span else {
+                    continue;
+                };
+                let decl = &span.range;
+                if source.get(decl.clone()) != Some(name.as_str()) {
+                    continue;
+                }
+                let id = SymbolId(format!("{path:?}::local@{}", decl.start));
+                if !seen.insert((id.clone(), range.clone())) {
+                    continue;
+                }
+                definition = decl == range;
+                if definition {
+                    let parameter = local_syntax.parameters.get(range);
+                    let container = parameter.cloned().flatten();
+                    locals.push(Symbol {
+                        id: id.clone(),
+                        name: name.clone(),
+                        qualified_name: container
+                            .as_ref()
+                            .map_or_else(|| name.clone(), |f| format!("{f}::{name}")),
+                        kind: if parameter.is_some() {
+                            SymbolKind::Parameter
+                        } else {
+                            SymbolKind::Variable
+                        },
+                        span: range.clone(),
+                        full_span: range.clone(),
+                        detail: hover.signature.clone(),
+                        documentation: documentation_before(source, range.start),
+                        container,
+                        external: false,
+                    });
+                }
+                id
             } else {
-                definition_ids
+                let id = definition_ids
                     .get(&(name.clone(), symbol_kind))
                     .cloned()
-                    .unwrap_or_else(|| SymbolId(format!("{module}::{symbol_kind:?}::{name}")))
+                    .unwrap_or_else(|| SymbolId(format!("{module}::{symbol_kind:?}::{name}")));
+                if !seen.insert((id.clone(), range.clone())) {
+                    continue;
+                }
+                id
             };
-            if occurrences.iter().any(|occurrence| {
-                occurrence.id == id
-                    && occurrence.span == reference.span.range
-                    && occurrence.path == path
-            }) {
-                continue;
-            }
             occurrences.push(SymbolOccurrence {
                 id,
                 path: path.to_path_buf(),
-                span: reference.span.range.clone(),
-                is_definition: false,
+                span: range.clone(),
+                is_definition: definition,
             });
         }
     }
 
+    locals.sort_by_key(|s| s.span.start);
+    symbols.extend(locals);
+    occurrences.sort_by_key(|o| (o.span.start, o.span.end, !o.is_definition));
     (symbols, occurrences)
 }
 
@@ -524,202 +552,11 @@ fn extract_extern_symbols(
     }
 }
 
-fn collect_local_definitions(
-    path: &Path,
-    module: &str,
-    source: &str,
-    file: &File,
-    semantic: &SemanticResult,
-    symbols: &mut Vec<Symbol>,
-) {
-    for item in &file.items {
-        let ItemKind::Fn { params, body, .. } = &item.kind else {
-            continue;
-        };
-        for parameter in params {
-            push_local_symbol(
-                path,
-                module,
-                source,
-                &parameter.name,
-                SymbolKind::Parameter,
-                semantic,
-                symbols,
-            );
-        }
-        visit_statements_for_bindings(path, module, source, body, semantic, symbols);
+impl Symbol {
+    /// Whether this declaration is scoped to a function or block.
+    pub fn is_local(&self) -> bool {
+        matches!(self.kind, SymbolKind::Variable | SymbolKind::Parameter)
     }
-}
-
-fn visit_statements_for_bindings(
-    path: &Path,
-    module: &str,
-    source: &str,
-    statements: &[husk_ast::Stmt],
-    semantic: &SemanticResult,
-    symbols: &mut Vec<Symbol>,
-) {
-    for statement in statements {
-        match &statement.kind {
-            husk_ast::StmtKind::Let {
-                pattern,
-                else_block,
-                ..
-            } => {
-                visit_pattern_bindings(path, module, source, pattern, semantic, symbols);
-                if let Some(block) = else_block {
-                    visit_statements_for_bindings(
-                        path,
-                        module,
-                        source,
-                        &block.stmts,
-                        semantic,
-                        symbols,
-                    );
-                }
-            }
-            husk_ast::StmtKind::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                visit_statements_for_bindings(
-                    path,
-                    module,
-                    source,
-                    &then_branch.stmts,
-                    semantic,
-                    symbols,
-                );
-                if let Some(branch) = else_branch {
-                    visit_statements_for_bindings(
-                        path,
-                        module,
-                        source,
-                        std::slice::from_ref(branch),
-                        semantic,
-                        symbols,
-                    );
-                }
-            }
-            husk_ast::StmtKind::While { body, .. }
-            | husk_ast::StmtKind::Loop { body }
-            | husk_ast::StmtKind::Block(body) => {
-                visit_statements_for_bindings(path, module, source, &body.stmts, semantic, symbols)
-            }
-            husk_ast::StmtKind::ForIn { binding, body, .. } => {
-                push_local_symbol(
-                    path,
-                    module,
-                    source,
-                    binding,
-                    SymbolKind::Variable,
-                    semantic,
-                    symbols,
-                );
-                visit_statements_for_bindings(path, module, source, &body.stmts, semantic, symbols);
-            }
-            husk_ast::StmtKind::IfLet {
-                pattern,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                visit_pattern_bindings(path, module, source, pattern, semantic, symbols);
-                visit_statements_for_bindings(
-                    path,
-                    module,
-                    source,
-                    &then_branch.stmts,
-                    semantic,
-                    symbols,
-                );
-                if let Some(branch) = else_branch {
-                    visit_statements_for_bindings(
-                        path,
-                        module,
-                        source,
-                        std::slice::from_ref(branch),
-                        semantic,
-                        symbols,
-                    );
-                }
-            }
-            husk_ast::StmtKind::Assign { .. }
-            | husk_ast::StmtKind::Expr(_)
-            | husk_ast::StmtKind::Semi(_)
-            | husk_ast::StmtKind::Return { .. }
-            | husk_ast::StmtKind::Break
-            | husk_ast::StmtKind::Continue => {}
-        }
-    }
-}
-
-fn visit_pattern_bindings(
-    path: &Path,
-    module: &str,
-    source: &str,
-    pattern: &Pattern,
-    semantic: &SemanticResult,
-    symbols: &mut Vec<Symbol>,
-) {
-    match &pattern.kind {
-        PatternKind::Binding(ident) => push_local_symbol(
-            path,
-            module,
-            source,
-            ident,
-            SymbolKind::Variable,
-            semantic,
-            symbols,
-        ),
-        PatternKind::EnumTuple { fields, .. } | PatternKind::Tuple { fields } => {
-            for field in fields {
-                visit_pattern_bindings(path, module, source, field, semantic, symbols);
-            }
-        }
-        PatternKind::EnumStruct { fields, .. } => {
-            for (_, field) in fields {
-                visit_pattern_bindings(path, module, source, field, semantic, symbols);
-            }
-        }
-        PatternKind::Wildcard | PatternKind::EnumUnit { .. } => {}
-    }
-}
-
-fn push_local_symbol(
-    _path: &Path,
-    module: &str,
-    source: &str,
-    ident: &Ident,
-    kind: SymbolKind,
-    semantic: &SemanticResult,
-    symbols: &mut Vec<Symbol>,
-) {
-    let resolved = semantic
-        .name_resolution
-        .get(&(ident.span.range.start, ident.span.range.end))
-        .cloned()
-        .unwrap_or_else(|| format!("{}@{}", ident.name, ident.span.range.start));
-    let id = SymbolId(format!("{module}::local::{resolved}"));
-    if symbols
-        .iter()
-        .any(|symbol| symbol.id == id && symbol.span == ident.span.range)
-    {
-        return;
-    }
-    symbols.push(Symbol {
-        id,
-        name: ident.name.clone(),
-        qualified_name: resolved,
-        kind,
-        span: ident.span.range.clone(),
-        full_span: ident.span.range.clone(),
-        detail: ident.name.clone(),
-        documentation: documentation_before(source, ident.span.range.start),
-        container: None,
-        external: false,
-    });
 }
 
 fn module_name(path: &Path, module_path: &[String]) -> String {
