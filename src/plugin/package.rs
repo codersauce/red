@@ -258,7 +258,7 @@ pub(super) fn external_plugin_package(
     plugin: &str,
     observe: &mut dyn FnMut(&Path),
 ) -> anyhow::Result<Option<(std::path::PathBuf, PluginPackageManifest)>> {
-    let found = find_entry_manifest(plugin, observe)?;
+    let found = find_entry_manifest(plugin, observe, crate::assets::plugin_manifest::read)?;
     if let Some((root, package)) = &found {
         package.validate_observing(root, observe)?;
     }
@@ -268,12 +268,13 @@ pub(super) fn external_plugin_package(
 pub(super) fn find_entry_manifest(
     plugin: &str,
     observe: &mut dyn FnMut(&Path),
+    read: fn(&Path) -> Result<String>,
 ) -> anyhow::Result<Option<(std::path::PathBuf, PluginPackageManifest)>> {
     if crate::assets::is_bundled_plugin_specifier(plugin) {
         return Ok(None);
     }
     let path = Path::new(plugin);
-    let Some(file) = crate::assets::plugin_manifest::find(path, observe)? else {
+    let Some(file) = crate::assets::plugin_manifest::find_with(path, observe, read)? else {
         return Ok(None);
     };
     let manifest: PluginPackageManifest = toml::from_str(&file.source)

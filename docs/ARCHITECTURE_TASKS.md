@@ -46,4 +46,4 @@ Implemented. [Ownership decision](adr/0010-subsystem-dependencies.md#husk-plugin
 
 ### Native plugin profiles
 
-Implemented for both plugin templates and all 13 bundled scripts. [Profile decision](adr/0010-subsystem-dependencies.md#plugin-language-profile) · [Picker](ARCHITECTURE_PROGRESS.md#native-picker) · [Bundled profiles](ARCHITECTURE_PROGRESS.md#bundled-profile-migration)
+Implemented for external Husk plugins, with an installable picker example. The 13 built-ins and authoring SDK ship in Lua. [Profile decision](adr/0010-subsystem-dependencies.md#plugin-language-profile) · [Integration](ARCHITECTURE_PROGRESS.md#integration-with-the-lua-sdk)

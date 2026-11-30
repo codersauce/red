@@ -2,6 +2,11 @@
 
 The [system map](../almanac/architecture/system-map.md) routes changes to owners. [ADR 0010](adr/0010-subsystem-dependencies.md) records the dependency policy. The [task pool](ARCHITECTURE_TASKS.md) holds pending work and product decisions.
 
+The batch records below describe the original work on `8a53255d` through
+`6113faad`. Their commit IDs and platform measurements refer to that history.
+The [integration with the Lua SDK](#integration-with-the-lua-sdk) records the
+outcome after rebasing onto `80596d14`, which ships the bundled plugins in Lua.
+
 ## Baseline at `8a53255d`
 
 - On macOS arm64 with rustc 1.99.1, `cargo test --locked --workspace --all-features --no-fail-fast` reported 4,541 passing tests and three ignored manual performance measurements. The command also ran the harness-free RPC target. The test profile used CI's `line-tables-only` debug setting.
@@ -462,3 +467,61 @@ The document watch-cap test observed a completion file during a write and tried 
 | Release workloads | The cursor callback measured 1.520 ms at p95 across 2,000 iterations against its 4 ms budget. Five navigation scenarios each verified the final document and view after 64 inputs. |
 
 The platform runs used disposable desktops and checksum-verified cross-compiled artifacts. All 26 guest result logs were inspected after the transport timed out. During concurrent builds, the macOS Git fixture exceeded its process deadline and the release cursor check measured 11.28 ms at p95. The eight scheduler tests, complete workspace and benchmark passed after the builds finished.
+
+## Manifest read compatibility
+
+A 1,048,916-byte installable manifest exposed the indexing limit leaking into the package loader. The CLI rejected it at `6750a13b`. The loader now uses its historical reader for package installation, activation, reload and ejection. The language server supplies its bounded reader to the same manifest discovery operation. Independent review checked both paths. Installation of a manifest larger than 1 MiB succeeded on macOS, Linux and Windows.
+
+The final macOS workspace run passed 4,633 tests with three benchmarks ignored. Strict Clippy, formatting, the isolated picker CLI workflow, all 13 profiles through stdio and the link check passed. Rebuilt all 26 guest suites for each platform. Re-ran the Red library, movement and multi-cursor suites with the new binaries, totaling 3,188 passes on Linux and 3,013 on Windows. The other 23 binaries matched their tested versions by SHA-256. Combined coverage and exclusions therefore match the [platform totals](#profile-verification). Both validation modes passed the final guest self-checks.
+
+## Integration with the Lua SDK
+
+The branch now builds on `80596d14`, which supplies Lua implementations of all
+13 bundled plugins and the Lua authoring SDK. External Husk plugins select
+native semantics through a manifest. The historical results above describe
+the original governance branch before this migration. Its original tip is
+available at `6113faad`. [Current ownership](adr/0010-subsystem-dependencies.md#plugin-language-profile)
+
+- The registry observes a script, its manifest, and its imported sources in one
+  set per load attempt. A missing required Lua module can be created to revive
+  a failed load. A malformed edit preserves live handlers. Source tracking
+  resumes when the manifest is repaired.
+- Both engines stage their effects through the same host. The shared dialog
+  path accepts Lua registrations and retained Husk functions. Git and NeoTree
+  serve older Husk helper calls through the bundled Lua implementation.
+- NeoTree tracks the current search request ID so an older response to the
+  same query cannot replace a newer result. The regression delivers the
+  responses out of order.
+- The installer and language server exercise the [native Husk picker](../examples/husk-plugin/buffers.hk).
+  The fixture installs a script and sibling manifest, opens a picker, rejects
+  two malformed replacements, selects a buffer through the old callback and
+  invalidates pending requests after a successful replacement.
+- The SDK generator and static validator read the shared host schema. The
+  authoring worker receives its fixture driver from the editor. This keeps
+  the runtime and language services independent of the editor implementation.
+
+### Verification after the rebase
+
+The 82 commits have corresponding entries in the new history. The comparison
+with `git range-diff --creation-factor=95` paired 60 identical patches and 22
+adaptations. The former bundled Husk migration now supplies native dictionary
+literals and unchecked lowering for external packages. The hidden `__worker`
+subcommand is dispatched by the editor CLI. Rust callers constructing that
+internal command use `cli::PluginCommand::Worker`.
+
+| Check on macOS arm64 | Result |
+| --- | --- |
+| Workspace tests | 4,648 passed with all features and targets. Three manual benchmarks were ignored. The harness-free RPC suite and one doctest passed. |
+| Architecture | The library graph has 67 owners and 271 edges. The workspace has 20 packages and 55 edges. The dependency checks passed. The graph introduction and window migration commits also passed a workspace build check. |
+| Actual editor | Four isolated terminal sessions opened two files and switched buffers using the picker. The status dialog showed all 13 defaults active with Lua, all 13 native Husk overrides from `6113faad` active, and all 13 legacy Husk overrides from `8a53255d` active. The runtime inventory confirmed the user files won resolution. Installing the native example alongside Lua yielded 14 active plugins and a working `:HuskBuffers`. |
+| Language servers | LuaLS 3.19.2 completed buffer methods, inferred the selection, and diagnosed invalid method and argument types. The embedded Husk server checked the external picker, a legacy sibling and profile changes on unsaved overlays and nested packages. |
+| Release benchmark | The Lua indent guides callback measured 0.332 ms at p95 over 2,000 calls against the 4 ms budget. |
+| Other checks | Strict workspace Clippy, formatting, standalone Husk, Red self-check, 102 Python tests and the API check against v0.12.0 passed. The link checker validated 207 Markdown files. |
+
+The first test pass exposed a release fixture referencing the retired Husk
+entrypoint. The release fixture now loads the Lua package. Two Git scheduler
+cases exceeded their deadlines during concurrent builds. All eight scheduler
+tests passed alone and the complete suite passed on the final tree. The LuaLS
+completion check timed out in the first temporary workspace and passed when
+repeated with the generated project under `/private/tmp`. The Linux and Windows
+runs earlier in this log cover the original branch through `6113faad`.

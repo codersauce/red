@@ -48,8 +48,8 @@ listeners, requests, plugin state, lifecycle effect staging, request IDs, and
 all Red host dispatch live in the editor. Red registers a public native module
 and prepares one instance per plugin generation. Retained functions carry
 their originating generation. Replacing the instance invalidates those
-references after a successful transaction. All bundled plugins select native
-semantics. [Host migration](ARCHITECTURE_PROGRESS.md#public-host-migration) · [Profile selection](EXTERNAL_PLUGINS.md#husk-language-profile)
+references after a successful transaction. External Husk plugins can opt in to native
+semantics. Red ships its default plugins in Lua. [Host migration](ARCHITECTURE_PROGRESS.md#public-host-migration) · [Profile selection](EXTERNAL_PLUGINS.md#husk-language-profile)
 
 Native HIR calls no longer perform ordinary name lookup while executing.
 Script functions, module functions, intrinsic functions, and methods carry

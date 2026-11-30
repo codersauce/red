@@ -7,7 +7,6 @@ use anyhow::{Context, Result};
 use toml::Value;
 
 pub const PLUGIN_MANIFEST_FILE: &str = "red-plugin.toml";
-const MANIFEST_LIMIT: u64 = 1024 * 1024;
 
 pub(crate) struct Manifest {
     pub path: PathBuf,
@@ -16,6 +15,14 @@ pub(crate) struct Manifest {
 }
 
 pub(crate) fn find(entry: &Path, observe: &mut dyn FnMut(&Path)) -> Result<Option<Manifest>> {
+    find_with(entry, observe, read)
+}
+
+pub(crate) fn find_with(
+    entry: &Path,
+    observe: &mut dyn FnMut(&Path),
+    read: fn(&Path) -> Result<String>,
+) -> Result<Option<Manifest>> {
     let mut found: Option<Manifest> = None;
     let canonical = entry.canonicalize().ok();
     let matches = |path: &Path| {
@@ -108,7 +115,7 @@ pub(crate) fn json_metadata(entry: &Path, observe: &mut dyn FnMut(&Path)) -> Opt
 }
 
 pub(crate) fn read(path: &Path) -> Result<String> {
-    husk_package::read_document_text(path, MANIFEST_LIMIT)
+    fs::read_to_string(path)
         .with_context(|| format!("failed to read plugin manifest {}", path.display()))
 }
 

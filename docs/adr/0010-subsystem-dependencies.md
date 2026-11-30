@@ -48,20 +48,24 @@ Each script call borrows Red’s mutable host. A registered closure keeps its ca
 
 ## Plugin language profile
 
-Existing Red plugins use the legacy profile until their authors explicitly select native Husk. A manifest selects the profile for validation, arithmetic and conditional compilation, including language-server diagnostics. The plugin host API version describes which editor capabilities a plugin requires. It can evolve independently of the language profile.
+Existing Husk plugins use the legacy profile until their authors explicitly select native Husk. A manifest selects the profile for validation, arithmetic and conditional compilation, including language-server diagnostics. The plugin host API version describes which editor capabilities a plugin requires. It can evolve independently of the language profile.
 
-The buffer picker selected native first. Its adjacent manifest travels with the script during ejection and local installation. The registry and embedded language server use the same manifest discovery rules. A directory package can set the same field. A script belonging to multiple manifests produces a diagnostic. [Verification](../ARCHITECTURE_PROGRESS.md#native-picker)
+Red ships all 13 default plugins in Lua and uses Lua for its authoring SDK.
+Ejected Husk sources resolve through the same registry. Each entry selects
+its interpreter by the resolved filename. The [external Husk picker](../../examples/husk-plugin/buffers.hk)
+uses a sibling manifest to opt in to native. Its installation and reload tests
+cover the public host, callbacks and generation ownership.
 
-Both Husk templates and all bundled scripts now select native. Host payload
-records can carry dynamic editor data while ordinary script declarations
-use native type rules. The self-check exercises the same activation path
-with and without diagnostic rejection. [Migration results](../ARCHITECTURE_PROGRESS.md#bundled-profile-migration)
+The registry observes the source, manifest and imported file paths for both
+languages. Each replacement publishes its registrations after activation and
+state import succeed. Lua supervises its tasks and Husk retains its callables
+for the lifetime of a registration. [Rebase verification](../ARCHITECTURE_PROGRESS.md#integration-with-the-lua-sdk)
 
 ## Decisions applied during migration
 
 | Boundary | Chosen design | Tradeoff |
 | --- | --- | --- |
-| Plugin examples | Ship examples for the supported Husk and JSON-RPC hosts. Authors writing JavaScript can use the Node.js RPC example. | The Deno examples, mock host and TypeScript package are retired. Links to their former paths should point to the pinned Deno revision in the [examples guide](../../examples/README.md#plugins). |
+| Plugin examples | Ship Lua authoring templates, a native Husk example and JSON-RPC examples. Authors writing JavaScript can use the Node.js RPC example. | The Deno examples, mock host and TypeScript package are retired. Links to their former paths should point to the pinned Deno revision in the [examples guide](../../examples/README.md#plugins). |
 | Editing | The buffer records each mutation and replays its scalar preimage and postimage. The editor applies window, anchor and observer effects. | File and embedded hosts retain their own interaction policies. An extraction of the complete editor would change public type identities. |
 | UI | Widgets consume read-only projections. Frames borrow the active theme. The editor provides context-specific adapters. | Common public constructors accept a generic view source. Typed constructor pointers, nested references, Box and Rc calls were exercised. Unconstrained type inference may need an annotation. |
 | Files | Config and private stores publish complete files with claims scoped to their ownership. Package installers share a reversible journal. | Extra lock records represent claims across atomic replacement. A process failure during a directory swap has different recovery requirements from an ordinary error. |
@@ -69,4 +73,6 @@ with and without diagnostic rejection. [Migration results](../ARCHITECTURE_PROGR
 | Release health | The existing registry owns dependency ordering and supports eager activation for self-check. Build and smoke jobs share the release target matrix. | Normal startup can defer lazy plugins. Release artifacts exercise every configured bundled plugin. |
 | Detached sessions | The user approved retirement of the public Rust prototype after caller inspection. Production `DetachedEditorCore` and `serve_editor_session` own editing and transport. Tests drive the production handler using duplex streams and Unix sockets. | Downstream users of `red::headless::HeadlessOwner` and `red::headless::serve_connection` must migrate. The former server accepted an arbitrary stream. Its public production counterpart accepts a bound Unix session, and its duplex handler is private. The authenticated detach protocol is version 5. [Detach design](0002-detachable-core.md) |
 
-The final explicit-path scan found 67 top-level library modules with 253 edges and zero cyclic groups. Both the checked-in source graph and the macOS compiler-resolved graph confirm the direction. [Verification record](../ARCHITECTURE_PROGRESS.md) · [Remaining decisions](../ARCHITECTURE_TASKS.md)
+The checked-in graph test reports 67 top-level owners and 271 edges after
+integrating the Lua SDK. All owners satisfy the dependency check.
+[Integration verification](../ARCHITECTURE_PROGRESS.md#verification-after-the-rebase) · [Remaining decisions](../ARCHITECTURE_TASKS.md)

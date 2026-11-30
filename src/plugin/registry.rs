@@ -2771,14 +2771,15 @@ struct ReloadCandidate {
 
 pub(super) fn declared_profile(path: &Path) -> anyhow::Result<Option<husk::SemanticProfile>> {
     let path = path.to_string_lossy();
-    if let Some((_, m)) = find_entry_manifest(&path, &mut |_| {})? {
+    let read = |p: &Path| husk_package::read_document_text(p, 1024 * 1024);
+    if let Some((_, m)) = find_entry_manifest(&path, &mut |_| {}, read)? {
         return Ok(Some(m.plugin.semantic_profile));
     }
     if is_husk_package(&*path) {
         return Ok(None);
     }
     if let Some(p) = json_metadata(Path::new(&*path), &mut |_| {}) {
-        let Ok(raw) = husk_package::read_document_text(&p, 1024 * 1024) else {
+        let Ok(raw) = read(&p) else {
             return Ok(None);
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
