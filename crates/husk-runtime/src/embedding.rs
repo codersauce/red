@@ -842,15 +842,8 @@ impl<T: 'static> Engine<T> {
             .functions
             .get_by_name(REPL_FUNCTION_NAME)
             .ok_or_else(|| anyhow::anyhow!("compiled REPL is missing its session function"))?;
-        let frame = Frame {
-            plugin: instance.program_name.clone(),
-            locals: HashMap::new(),
-            owned_cells: Vec::new(),
-            scope: Arc::clone(&function.scope),
-            remaining: self.inner.limits.instructions_per_call,
-            remaining_host_calls: self.inner.limits.native_calls_per_call,
-            call_depth: 0,
-        };
+        let mut frame = instance.vm.root_frame(instance.program_name.clone());
+        frame.scope = Arc::clone(&function.scope);
         Ok(ReplSession {
             instance,
             item_source: String::new(),
@@ -1202,6 +1195,7 @@ impl<T: 'static> ReplSession<T> {
             compiled.program.as_ref().clone().into(),
         );
         let mut staged_frame = self.frame.clone();
+        staged_vm.collect_session(&mut staged_frame);
         staged_frame.scope = Arc::clone(&function.scope);
         staged_frame.remaining = self.instance.engine.inner.limits.instructions_per_call;
         staged_frame.remaining_host_calls = self.instance.engine.inner.limits.native_calls_per_call;
@@ -1214,17 +1208,8 @@ impl<T: 'static> ReplSession<T> {
             #[cfg(feature = "wasm-extensions")]
             wasm_instances: &mut self.instance.wasm_instances,
         };
-        let value = staged_vm
-            .eval_statements(&new_statements, &mut staged_frame, &mut host)
-            .or_else(|error| match error.downcast::<crate::EarlyReturn>() {
-                Ok(early) => Ok(early.value),
-                Err(error) => Err(error),
-            })?;
-        let value = runtime_to_owned(value)?;
-        ensure_owned_value_size(
-            std::slice::from_ref(&value),
-            self.instance.engine.inner.limits.max_value_bytes,
-        )?;
+        let result = staged_vm.eval_statements(&new_statements, &mut staged_frame, &mut host);
+        let value = self.instance.detach_result(crate::finish_return(result)?)?;
 
         self.instance.vm = staged_vm;
         self.instance.compiled = compiled;
@@ -1253,28 +1238,10 @@ impl<T: 'static> Instance<T> {
 
     /// Call one named script function and detach its result.
     pub fn call(&mut self, function: &str, arguments: &[OwnedValue]) -> anyhow::Result<OwnedValue> {
-        ensure_owned_value_size(arguments, self.engine.inner.limits.max_value_bytes)?;
-        let arguments = arguments
-            .iter()
-            .cloned()
-            .map(owned_to_runtime)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let engine = Arc::clone(&self.engine.inner);
-        let mut host = EngineHost {
-            engine: &engine,
-            state: &mut self.state,
-            #[cfg(feature = "wasm-extensions")]
-            wasm_instances: &mut self.wasm_instances,
-        };
-        let result = self
-            .vm
-            .call_export(&self.program_name, function, arguments, &mut host)?;
-        let result = runtime_to_owned(result)?;
-        ensure_owned_value_size(
-            std::slice::from_ref(&result),
-            self.engine.inner.limits.max_value_bytes,
-        )?;
-        Ok(result)
+        let value = self.call_with_host(arguments, |vm, program, args, host| {
+            vm.call_export(program, function, args, host)
+        })?;
+        self.detach_result(value)
     }
 
     /// Call a script factory function and retain the closure it returns.
@@ -1287,21 +1254,9 @@ impl<T: 'static> Instance<T> {
         function: &str,
         arguments: &[OwnedValue],
     ) -> anyhow::Result<FunctionHandle> {
-        ensure_owned_value_size(arguments, self.engine.inner.limits.max_value_bytes)?;
-        let arguments = arguments
-            .iter()
-            .cloned()
-            .map(owned_to_runtime)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let engine = Arc::clone(&self.engine.inner);
-        let mut host = EngineHost {
-            engine: &engine,
-            state: &mut self.state,
-            #[cfg(feature = "wasm-extensions")]
-            wasm_instances: &mut self.wasm_instances,
-        };
-        self.vm
-            .capture_exported_function(&self.program_name, function, arguments, &mut host)
+        self.call_with_host(arguments, |vm, program, args, host| {
+            vm.capture_exported_function(program, function, args, host)
+        })
     }
 
     /// Invoke a retained closure in this instance.
@@ -1310,22 +1265,33 @@ impl<T: 'static> Instance<T> {
         handle: FunctionHandle,
         arguments: &[OwnedValue],
     ) -> anyhow::Result<OwnedValue> {
+        let value = self.call_with_host(arguments, |vm, _, args, host| {
+            vm.invoke_function_handle(handle, args, host)
+        })?;
+        self.detach_result(value)
+    }
+
+    fn call_with_host<R>(
+        &mut self,
+        arguments: &[OwnedValue],
+        call: impl FnOnce(&mut Vm, &str, Vec<Value>, &mut EngineHost<'_, '_, T>) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
         ensure_owned_value_size(arguments, self.engine.inner.limits.max_value_bytes)?;
         let arguments = arguments
             .iter()
             .cloned()
             .map(owned_to_runtime)
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let engine = Arc::clone(&self.engine.inner);
         let mut host = EngineHost {
-            engine: &engine,
+            engine: &self.engine.inner,
             state: &mut self.state,
             #[cfg(feature = "wasm-extensions")]
             wasm_instances: &mut self.wasm_instances,
         };
-        let value = self
-            .vm
-            .invoke_function_handle(handle, arguments, &mut host)?;
+        call(&mut self.vm, &self.program_name, arguments, &mut host)
+    }
+
+    fn detach_result(&self, value: Value) -> anyhow::Result<OwnedValue> {
         let value = runtime_to_owned(value)?;
         ensure_owned_value_size(
             std::slice::from_ref(&value),

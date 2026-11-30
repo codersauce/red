@@ -970,51 +970,22 @@ impl RuntimeHeap {
         }
     }
 
-    fn reachable_handles(
-        &self,
-        function_roots: &[FunctionHandle],
-        cell_roots: impl IntoIterator<Item = CellHandle>,
-        instance_generation: u64,
-    ) -> HashSet<CellHandle> {
+    fn reachable_handles(&self, mut trace: HeapTrace) -> HashSet<CellHandle> {
         let mut reachable = HashSet::new();
-        let mut pending = function_roots
-            .iter()
-            .filter(|handle| handle.instance_generation == instance_generation)
-            .map(|handle| CellHandle {
-                slot: handle.slot,
-                generation: handle.slot_generation,
-            })
-            .chain(cell_roots)
-            .collect::<Vec<_>>();
-        while let Some(handle) = pending.pop() {
+        while let Some(handle) = trace.pending.pop() {
             if !reachable.insert(handle) {
                 continue;
             }
             let Ok(object) = self.object(handle) else {
                 continue;
             };
-            match object {
-                HeapObject::Cell(value) => {
-                    collect_heap_handles(value, instance_generation, &mut pending);
-                }
-                HeapObject::Closure(closure) => {
-                    pending.extend(closure.captures.values().copied());
-                }
-            }
+            trace.follow(object);
         }
         reachable
     }
 
-    fn collect(&mut self, roots: &[FunctionHandle], instance_generation: u64) {
-        let mut pending = roots
-            .iter()
-            .filter(|handle| handle.instance_generation == instance_generation)
-            .map(|handle| CellHandle {
-                slot: handle.slot,
-                generation: handle.slot_generation,
-            })
-            .collect::<Vec<_>>();
-        while let Some(handle) = pending.pop() {
+    fn collect(&mut self, mut trace: HeapTrace) {
+        while let Some(handle) = trace.pending.pop() {
             let Some(slot) = self.slots.get_mut(handle.slot as usize) else {
                 continue;
             };
@@ -1022,14 +993,7 @@ impl RuntimeHeap {
                 continue;
             }
             slot.marked = true;
-            match slot.object.as_ref().expect("checked above") {
-                HeapObject::Cell(value) => {
-                    collect_heap_handles(value, instance_generation, &mut pending);
-                }
-                HeapObject::Closure(closure) => {
-                    pending.extend(closure.captures.values().copied());
-                }
-            }
+            trace.follow(slot.object.as_ref().expect("checked above"));
         }
 
         for (index, slot) in self.slots.iter_mut().enumerate() {
@@ -1168,73 +1132,66 @@ fn heap_json_size(value: &serde_json::Value) -> usize {
     }
 }
 
-fn collect_heap_handles(value: &Value, instance_generation: u64, pending: &mut Vec<CellHandle>) {
-    match value {
-        Value::Closure(handle) if handle.instance_generation == instance_generation => {
-            pending.push(CellHandle {
+/// Trace closure edges in one runtime generation. Container allocations
+/// are immutable during the walk, so shared descendants need one visit.
+struct HeapTrace {
+    generation: u64,
+    pending: Vec<CellHandle>,
+    visited: HashSet<usize>,
+}
+
+impl HeapTrace {
+    fn function(&mut self, handle: FunctionHandle) {
+        if handle.instance_generation == self.generation {
+            self.pending.push(CellHandle {
                 slot: handle.slot,
                 generation: handle.slot_generation,
             });
         }
-        Value::Array(values) | Value::Tuple(values) => {
-            for value in values.iter() {
-                collect_heap_handles(value, instance_generation, pending);
-            }
-        }
-        Value::Object(values) | Value::Struct { fields: values, .. } => {
-            for value in values.values() {
-                collect_heap_handles(value, instance_generation, pending);
-            }
-        }
-        Value::Variant { fields, .. } => {
-            for value in fields.iter() {
-                collect_heap_handles(value, instance_generation, pending);
-            }
-        }
-        Value::Unit
-        | Value::Null
-        | Value::Bool(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::String(_)
-        | Value::Range { .. }
-        | Value::Json(_)
-        | Value::Resource { .. }
-        | Value::Callback(_)
-        | Value::Closure(_)
-        | Value::Missing(_) => {}
     }
-}
 
-fn collect_function_roots(value: &Value, roots: &mut Vec<FunctionHandle>) {
-    match value {
-        Value::Closure(handle) => roots.push(*handle),
-        Value::Array(values) | Value::Tuple(values) => {
-            for value in values.iter() {
-                collect_function_roots(value, roots);
-            }
+    fn follow(&mut self, object: &HeapObject) {
+        match object {
+            HeapObject::Cell(value) => self.value(value),
+            HeapObject::Closure(c) => self.pending.extend(c.captures.values().copied()),
         }
-        Value::Object(values) | Value::Struct { fields: values, .. } => {
-            for value in values.values() {
-                collect_function_roots(value, roots);
+    }
+
+    fn visit<T>(&mut self, items: &Arc<T>) -> bool {
+        Arc::strong_count(items) == 1 || self.visited.insert(shared_key(items))
+    }
+
+    fn value(&mut self, value: &Value) {
+        match value {
+            Value::Closure(handle) => self.function(*handle),
+            Value::Array(values) | Value::Tuple(values) | Value::Variant { fields: values, .. } => {
+                if !self.visit(values) {
+                    return;
+                }
+                for value in values.iter() {
+                    self.value(value);
+                }
             }
-        }
-        Value::Variant { fields, .. } => {
-            for value in fields.iter() {
-                collect_function_roots(value, roots);
+            Value::Object(values) | Value::Struct { fields: values, .. } => {
+                if !self.visit(values) {
+                    return;
+                }
+                for value in values.values() {
+                    self.value(value);
+                }
             }
+            Value::Unit
+            | Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::Range { .. }
+            | Value::Json(_)
+            | Value::Resource { .. }
+            | Value::Callback(_)
+            | Value::Missing(_) => {}
         }
-        Value::Unit
-        | Value::Null
-        | Value::Bool(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::String(_)
-        | Value::Range { .. }
-        | Value::Json(_)
-        | Value::Resource { .. }
-        | Value::Callback(_)
-        | Value::Missing(_) => {}
     }
 }
 
@@ -1607,21 +1564,13 @@ impl Vm {
         if !self.rooted_functions.contains(&handle) {
             anyhow::bail!("Husk function handle has been released or was never retained");
         }
-        self.collect_heap_before_call(&[Value::Closure(handle)]);
+        self.collect_heap_before_call(&args);
         let plugin = self
             .heap
             .closure(handle, self.instance_generation)?
             .plugin
             .clone();
-        let mut frame = Frame {
-            plugin,
-            locals: HashMap::new(),
-            owned_cells: Vec::new(),
-            scope: ModuleScope::root(),
-            remaining: self.instruction_budget,
-            remaining_host_calls: self.host_call_budget,
-            call_depth: 0,
-        };
+        let mut frame = self.root_frame(plugin);
         self.call_closure_in_frame(handle, args, &mut frame, host)
     }
 
@@ -1711,15 +1660,46 @@ impl Vm {
         ))
     }
 
+    fn trace<'a>(&self, values: impl IntoIterator<Item = &'a Value>) -> HeapTrace {
+        let mut trace = HeapTrace {
+            generation: self.instance_generation,
+            pending: Vec::new(),
+            visited: HashSet::new(),
+        };
+        for &handle in &self.rooted_functions {
+            trace.function(handle);
+        }
+        for value in values {
+            trace.value(value);
+        }
+        trace
+    }
+
+    fn root_frame(&self, plugin: String) -> Frame {
+        Frame {
+            plugin,
+            locals: HashMap::new(),
+            owned_cells: Vec::new(),
+            scope: ModuleScope::root(),
+            remaining: self.instruction_budget,
+            remaining_host_calls: self.host_call_budget,
+            call_depth: 0,
+        }
+    }
+
     fn collect_heap_before_call(&mut self, args: &[Value]) {
         if self.heap.live_objects == 0 {
             return;
         }
-        let mut roots = self.rooted_functions.iter().copied().collect::<Vec<_>>();
-        for value in args {
-            collect_function_roots(value, &mut roots);
-        }
-        self.heap.collect(&roots, self.instance_generation);
+        self.heap.collect(self.trace(args));
+    }
+
+    fn collect_session(&mut self, frame: &mut Frame) {
+        let mut trace = self.trace(None);
+        trace.pending.extend(frame.locals.values().copied());
+        self.heap.collect(trace);
+        // A persistent root frame keeps all live bindings in locals.
+        frame.owned_cells.clear();
     }
 
     fn release_frame_cells(
@@ -1739,15 +1719,9 @@ impl Vm {
             }
             return;
         }
-        let mut function_roots = self.rooted_functions.iter().copied().collect::<Vec<_>>();
-        if let Some(result) = result {
-            collect_function_roots(result, &mut function_roots);
-        }
-        let reachable = self.heap.reachable_handles(
-            &function_roots,
-            parent.locals.values().copied(),
-            self.instance_generation,
-        );
+        let mut trace = self.trace(result);
+        trace.pending.extend(parent.locals.values().copied());
+        let reachable = self.heap.reachable_handles(trace);
         for handle in &finished.owned_cells {
             if reachable.contains(handle) {
                 if !parent.owned_cells.contains(handle) {
@@ -1804,15 +1778,7 @@ impl Vm {
         host: &mut H,
     ) -> anyhow::Result<Value> {
         self.collect_heap_before_call(&args);
-        let mut frame = Frame {
-            plugin: callback.plugin.clone(),
-            locals: HashMap::new(),
-            owned_cells: Vec::new(),
-            scope: ModuleScope::root(),
-            remaining: self.instruction_budget,
-            remaining_host_calls: self.host_call_budget,
-            call_depth: 0,
-        };
+        let mut frame = self.root_frame(callback.plugin.clone());
 
         self.call_function_in_frame(callback, args, &mut frame, host)
     }
@@ -1958,37 +1924,45 @@ impl Vm {
                 args.len()
             );
         }
-        let mut frame = Frame {
-            plugin: plugin.to_string(),
-            locals: HashMap::new(),
-            owned_cells: Vec::new(),
-            scope: Arc::clone(&function.scope),
-            remaining: parent_frame.remaining,
-            remaining_host_calls: parent_frame.remaining_host_calls,
-            call_depth: parent_frame.call_depth + 1,
+        let mut frame = parent_frame.child(&callback, Arc::clone(&function.scope), HashMap::new());
+        let alias = receiver_cell.filter(|_| function.receiver == Some(SelfReceiver::RefMut));
+        let params = function.hir.parameters.iter().map(|p| p.id);
+        let result = match self.bind_arguments(&mut frame, params, args, alias) {
+            Ok(()) => self.eval_statements(&function.hir.body, &mut frame, host),
+            Err(err) => Err(err),
         };
+        self.finish_child_frame(parent_frame, &frame, result, &callback)
+    }
 
-        for (index, (parameter, value)) in function.hir.parameters.iter().zip(args).enumerate() {
-            if index == 0
-                && function.receiver == Some(SelfReceiver::RefMut)
-                && let Some(receiver_cell) = receiver_cell
-            {
-                frame.locals.insert(parameter.id, receiver_cell);
+    fn bind_arguments(
+        &mut self,
+        frame: &mut Frame,
+        params: impl Iterator<Item = LocalId>,
+        args: Vec<Value>,
+        mut receiver: Option<CellHandle>,
+    ) -> anyhow::Result<()> {
+        for (param, arg) in params.zip(args) {
+            if let Some(alias) = receiver.take() {
+                frame.locals.insert(param, alias);
             } else {
-                self.bind_local(&mut frame, parameter.id, value)?;
+                self.bind_local(frame, param, arg)?;
             }
         }
+        Ok(())
+    }
 
-        let result = self
-            .eval_statements(&function.hir.body, &mut frame, host)
-            .or_else(|error| match error.downcast::<EarlyReturn>() {
-                Ok(early) => Ok(early.value),
-                Err(error) => Err(error),
-            })
-            .map_err(|error| with_call_frame(error, &callback));
+    /// Settle budgets and release cells even after a partial parameter bind.
+    fn finish_child_frame(
+        &mut self,
+        parent_frame: &mut Frame,
+        frame: &Frame,
+        result: anyhow::Result<Value>,
+        callback: &Callback,
+    ) -> anyhow::Result<Value> {
+        let result = finish_return(result).map_err(|error| with_call_frame(error, callback));
         parent_frame.remaining = frame.remaining;
         parent_frame.remaining_host_calls = frame.remaining_host_calls;
-        self.release_frame_cells(&frame, parent_frame, result.as_ref().ok());
+        self.release_frame_cells(frame, parent_frame, result.as_ref().ok());
         result
     }
 
@@ -3499,30 +3473,14 @@ impl Vm {
                 args.len()
             );
         }
-        let mut frame = Frame {
-            plugin: closure.plugin.clone(),
-            locals: closure.captures,
-            owned_cells: Vec::new(),
-            scope: closure.scope,
-            remaining: parent_frame.remaining,
-            remaining_host_calls: parent_frame.remaining_host_calls,
-            call_depth: parent_frame.call_depth + 1,
-        };
-        for (parameter, value) in closure.parameters.iter().zip(args) {
-            self.bind_local(&mut frame, parameter.local.id, value)?;
-        }
         let callback = Callback::new(closure.plugin, "<closure>");
-        let result = self
-            .eval_expr(&closure.body, &mut frame, host)
-            .or_else(|error| match error.downcast::<EarlyReturn>() {
-                Ok(early) => Ok(early.value),
-                Err(error) => Err(error),
-            })
-            .map_err(|error| with_call_frame(error, &callback));
-        parent_frame.remaining = frame.remaining;
-        parent_frame.remaining_host_calls = frame.remaining_host_calls;
-        self.release_frame_cells(&frame, parent_frame, result.as_ref().ok());
-        result
+        let mut frame = parent_frame.child(&callback, closure.scope, closure.captures);
+        let params = closure.parameters.iter().map(|p| p.local.id);
+        let result = match self.bind_arguments(&mut frame, params, args, None) {
+            Ok(()) => self.eval_expr(&closure.body, &mut frame, host),
+            Err(err) => Err(err),
+        };
+        self.finish_child_frame(parent_frame, &frame, result, &callback)
     }
 
     fn resolve_legacy_script_function_name(&self, name: &str, frame: &Frame) -> Option<String> {
@@ -3666,7 +3624,31 @@ struct Frame {
     call_depth: usize,
 }
 
+fn finish_return(result: anyhow::Result<Value>) -> anyhow::Result<Value> {
+    result.or_else(|error| match error.downcast::<EarlyReturn>() {
+        Ok(early) => Ok(early.value),
+        Err(error) => Err(error),
+    })
+}
+
 impl Frame {
+    fn child(
+        &self,
+        callback: &Callback,
+        scope: Arc<ModuleScope>,
+        locals: HashMap<LocalId, CellHandle>,
+    ) -> Self {
+        Frame {
+            plugin: callback.plugin.clone(),
+            locals,
+            owned_cells: Vec::new(),
+            scope,
+            remaining: self.remaining,
+            remaining_host_calls: self.remaining_host_calls,
+            call_depth: self.call_depth + 1,
+        }
+    }
+
     fn consume(&mut self) -> anyhow::Result<()> {
         if self.remaining == 0 {
             anyhow::bail!("Husk instruction budget exhausted");
@@ -4815,6 +4797,37 @@ mod tests {
             error.to_string().contains("heap byte limit exceeded"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn partial_parameter_binding_releases_cells_on_both_call_paths() {
+        let mut vm = Vm::new();
+        let mut host = TestHost;
+        vm.load_plugin(
+            "limit",
+            "fn take(a:i32,b:i32) {} fn closure() { |a:i32,b:i32| a+b }",
+            &mut host,
+        )
+        .unwrap();
+        let args = vec![Value::Int(1), Value::Int(2)];
+        vm.set_heap_limits(1, 1024 * 1024);
+        assert!(
+            vm.call_export("limit", "take", args.clone(), &mut host)
+                .is_err()
+        );
+        assert_eq!((vm.heap.live_objects, vm.heap.live_bytes), (0, 0));
+
+        let Value::Closure(handle) = vm
+            .call_export("limit", "closure", Vec::new(), &mut host)
+            .unwrap()
+        else {
+            panic!("expected a closure")
+        };
+        vm.rooted_functions.insert(handle);
+        let baseline = (vm.heap.live_objects, vm.heap.live_bytes);
+        vm.set_heap_limits(baseline.0 + 1, 1024 * 1024);
+        assert!(vm.invoke_function_handle(handle, args, &mut host).is_err());
+        assert_eq!((vm.heap.live_objects, vm.heap.live_bytes), baseline);
     }
 
     #[test]

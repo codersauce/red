@@ -304,6 +304,23 @@ fn repl_preserves_items_locals_and_native_module_state() {
 }
 
 #[test]
+fn repl_collects_unreachable_closures_between_submissions() {
+    let limits = Limits {
+        max_heap_objects: 2,
+        ..Limits::default()
+    };
+    let engine = Engine::<()>::builder().limits(limits).build().unwrap();
+    let mut session = engine.repl(()).unwrap();
+    session.submit("fn temp()->i32 { let f=||1; f() }").unwrap();
+    for _ in 0..4 {
+        assert_eq!(
+            session.submit("temp()").unwrap(),
+            ReplOutcome::Value(OwnedValue::I64(1))
+        );
+    }
+}
+
+#[test]
 fn repl_closures_keep_stable_function_targets_after_new_definitions() {
     let engine = Engine::<()>::builder().build().unwrap();
     let mut repl = engine.repl(()).unwrap();
