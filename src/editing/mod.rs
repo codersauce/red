@@ -10,7 +10,6 @@ mod motion;
 mod multi_selection;
 mod reflow;
 mod textarea;
-mod transaction;
 
 pub(crate) use line_hunks::{
     line_hunks, map_line, preview_line_text, unified_diff, DiffLine, DiffLineKind, DiffStat,
@@ -19,4 +18,3 @@ pub use motion::{CharacterMotion, MotionResolver, TextObjectKind, TextObjectScop
 pub(crate) use multi_selection::{CharRange, SelectionSet};
 pub(crate) use reflow::{plain_line, reflow_text, ReflowLine};
 pub use textarea::{EditState, RegisterContent, TextArea, TextAreaOutcome};
-pub(crate) use transaction::apply_transactional_replacement;

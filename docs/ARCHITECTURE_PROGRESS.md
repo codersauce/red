@@ -22,3 +22,7 @@ The LSP module now owns launch defaults, selectors and deserialization. Configur
 ### Husk tooling and package declarations
 
 Analysis and the language server used the interpreter solely to derive package descriptors and declaration stubs. Moving those functions into the existing package crate removes their transitive VM and HIR dependencies. Runtime re-exports preserve the embedding API. The LSP still inspects Wasm descriptors through its direct Wasm dependency. Red shed an unused semantic dependency. Review compared 569 moved lines and checked feature selection. The five affected Husk packages passed 112 tests. The new workspace graph test checks normal and build dependencies, including optional and target-specific edges, for cycles and forbidden transitive dependencies.
+
+### Document mutation and undo
+
+Buffer now records replacements and replays a selected history transaction for file and embedded hosts. History owns branch selection and commits its cursor after the document applies the edits. The editor consumes the returned transaction ID, cursor and ranges for attribution, marks and notifications. This removes the buffer/history dependency cycle while preserving the public history methods. Review prompted the post-application cursor commit and migration of two tests that extracted history manually. The library and editing, movement, multi-cursor, textarea and architecture suites passed 3,996 tests with three manual benchmarks ignored.

@@ -386,7 +386,8 @@ impl Editor {
             self.set_current_buffer(frame, index).await?;
         }
         self.current_dialog = None;
-        self.undo_transaction(frame, runtime).await?;
+        self.replay_transaction(crate::undo::HistoryDirection::Undo, frame, runtime)
+            .await?;
         self.notify_inline_outcome(request);
         self.view_inline_changes(request, 0, frame, runtime).await
     }

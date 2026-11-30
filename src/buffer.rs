@@ -12,6 +12,7 @@
 //! controlled undo/redo replay.
 
 pub(crate) mod directory;
+mod history;
 
 use ropey::{Rope, RopeSlice};
 use std::{
@@ -174,6 +175,16 @@ impl Buffer {
         };
 
         Self::with_content(file, Rope::from_str(&contents))
+    }
+
+    /// Builds an embedded document, preserving empty text and its initial saved revision.
+    pub(crate) fn embedded(text: &str) -> Self {
+        let mut buffer = Self::with_content(None, Rope::from_str(text));
+        if text.is_empty() {
+            buffer.mark_changed();
+            buffer.mark_saved();
+        }
+        buffer
     }
 
     fn with_content(file: Option<String>, content: Rope) -> Self {
@@ -987,7 +998,7 @@ impl Buffer {
     }
 
     /// Applies an already-resolved scalar range beneath the transactional boundary.
-    pub(crate) fn replace_char_range_raw(&mut self, start: usize, end: usize, text: &str) {
+    fn replace_char_range_raw(&mut self, start: usize, end: usize, text: &str) {
         self.content.remove(start..end);
         self.content.insert(start, text);
         self.mark_changed();
@@ -1600,11 +1611,7 @@ mod test {
             .undo_history
             .begin_transaction("replace text", CursorSnapshot::default());
         let end = buffer.char_idx_to_position(buffer.content.len_chars());
-        crate::editing::apply_transactional_replacement(
-            buffer,
-            TextRange::new(TextPosition::new(0, 0), end),
-            text,
-        );
+        buffer.apply_transactional_replacement(TextRange::new(TextPosition::new(0, 0), end), text);
         buffer
             .undo_history
             .commit_transaction(CursorSnapshot::default());
@@ -1696,9 +1703,7 @@ mod test {
         let mut buffer = Buffer::new(None, "abc".to_string());
         commit_text(&mut buffer, "saved");
         buffer.mark_saved();
-        let mut history = std::mem::take(&mut buffer.undo_history);
-        assert!(history.undo(&mut buffer).is_some());
-        buffer.undo_history = history;
+        buffer.replay(crate::undo::HistoryDirection::Undo).unwrap();
         assert!(buffer.is_dirty());
 
         commit_text(&mut buffer, "saved");

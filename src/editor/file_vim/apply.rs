@@ -59,11 +59,12 @@ impl Editor {
         if let OperationKind::History { command, count } = op.kind {
             self.snippet_session = None;
             for _ in 0..count {
-                match command {
-                    vimlet::HistoryCommand::Undo => self.undo_transaction(buffer, runtime).await?,
-                    vimlet::HistoryCommand::Redo => self.redo_transaction(buffer, runtime).await?,
+                let direction = match command {
+                    vimlet::HistoryCommand::Undo => crate::undo::HistoryDirection::Undo,
+                    vimlet::HistoryCommand::Redo => crate::undo::HistoryDirection::Redo,
                     vimlet::HistoryCommand::UndoLine => return Ok(HostOutcome::Rejected),
                 };
+                self.replay_transaction(direction, buffer, runtime).await?;
             }
             return Ok(HostOutcome::Applied {
                 edits: vec![],

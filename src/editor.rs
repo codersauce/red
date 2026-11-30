@@ -145,8 +145,8 @@ use crate::{
     },
     dispatcher::Dispatcher,
     editing::{
-        apply_transactional_replacement, plain_line, reflow_text,
-        CharacterMotion as ForwardCharacterMotion, MotionResolver, TextObjectScope,
+        plain_line, reflow_text, CharacterMotion as ForwardCharacterMotion, MotionResolver,
+        TextObjectScope,
     },
     highlighter::{Highlighter, LanguageRegistry},
     indent::{self, IndentDecision},
@@ -192,7 +192,10 @@ use crate::{
         PickerPreview, PickerUpdate, ScreenRect, StatuslineLayoutPanel, TutorialDemoKind,
         TutorialDemoPanel, WelcomePanel, WhatsNewPanel,
     },
-    undo::{AppliedTextEdit, CursorSnapshot, EditOrigin, RevertEdit, TextPosition, TextRange},
+    undo::{
+        AppliedTextEdit, CursorSnapshot, EditOrigin, HistoryDirection, RevertEdit, TextPosition,
+        TextRange,
+    },
     utils::{
         expand_user_path, get_workspace_path, git_checkout_root, normalized_file_path,
         same_file_path, FileIdentities,
@@ -22321,13 +22324,15 @@ impl Editor {
             Action::Undo => {
                 let revision = self.current_buffer().revision();
                 self.snippet_session = None;
-                self.undo_transaction(buffer, runtime).await?;
+                self.replay_transaction(HistoryDirection::Undo, buffer, runtime)
+                    .await?;
                 self.advance_semantic_change_past_history(revision);
             }
             Action::Redo => {
                 let revision = self.current_buffer().revision();
                 self.snippet_session = None;
-                self.redo_transaction(buffer, runtime).await?;
+                self.replay_transaction(HistoryDirection::Redo, buffer, runtime)
+                    .await?;
                 self.advance_semantic_change_past_history(revision);
             }
             Action::SelectPreviousUndoBranch => {
@@ -27757,8 +27762,7 @@ impl Editor {
             },
         );
         let end = document.char_idx_to_position(document.char_len());
-        apply_transactional_replacement(
-            &mut document,
+        document.apply_transactional_replacement(
             TextRange::new(TextPosition::new(0, 0), end),
             &params.text,
         );
@@ -28275,7 +28279,8 @@ impl Editor {
             matches!(&latest.origin, EditOrigin::Plugin { name } if name == owner),
             "plugin cannot undo a transaction owned by another actor"
         );
-        self.undo_transaction(render_buffer, runtime).await
+        self.replay_transaction(HistoryDirection::Undo, render_buffer, runtime)
+            .await
     }
 
     async fn reconcile_plugin_file_operation(
@@ -29268,8 +29273,9 @@ impl Editor {
         } else {
             None
         };
-        let Some(edit) =
-            apply_transactional_replacement(self.current_buffer_mut(), range, new_text)
+        let Some(edit) = self
+            .current_buffer_mut()
+            .apply_transactional_replacement(range, new_text)
         else {
             return;
         };
@@ -29933,73 +29939,31 @@ impl Editor {
             .cancel_transaction_if_empty();
     }
 
-    async fn undo_transaction(
+    async fn replay_transaction(
         &mut self,
+        direction: HistoryDirection,
         render_buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
-        let transaction = self
-            .current_buffer()
-            .undo_history
-            .latest_transaction()
-            .map(|transaction| transaction.id.clone());
-        let buffer = self.current_buffer_mut();
-        let mut history = std::mem::take(&mut buffer.undo_history);
-        let outcome = history.undo(buffer);
-        buffer.undo_history = history;
-        buffer.refresh_dirty();
-
-        let Some((cursor, edits)) = outcome else {
-            self.set_routine_warning(Some("already at oldest change".to_string()));
+        let Some(replayed) = self.current_buffer_mut().replay(direction) else {
+            let warning = match direction {
+                HistoryDirection::Undo => "already at oldest change",
+                HistoryDirection::Redo => "already at newest change",
+            };
+            self.set_routine_warning(Some(warning.to_string()));
             self.draw_commandline(render_buffer);
             return Ok(());
         };
         self.clear_current_buffer_diagnostics();
-        if let Some(transaction) = transaction {
-            self.set_inline_history_transaction_applied(&transaction, false);
-        }
-        for edit in edits {
+        self.set_inline_history_transaction_applied(
+            &replayed.transaction_id,
+            direction == HistoryDirection::Redo,
+        );
+        for edit in replayed.edits {
             self.update_anchors_for_edit(edit);
             self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
         }
-        self.restore_cursor_snapshot(cursor);
-        self.restore_inline_history_comments();
-        self.notify_change(runtime).await?;
-        self.render(render_buffer)?;
-
-        Ok(())
-    }
-
-    async fn redo_transaction(
-        &mut self,
-        render_buffer: &mut RenderBuffer,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<()> {
-        let buffer = self.current_buffer_mut();
-        let mut history = std::mem::take(&mut buffer.undo_history);
-        let outcome = history.redo(buffer);
-        buffer.undo_history = history;
-        buffer.refresh_dirty();
-
-        let Some((cursor, edits)) = outcome else {
-            self.set_routine_warning(Some("already at newest change".to_string()));
-            self.draw_commandline(render_buffer);
-            return Ok(());
-        };
-        self.clear_current_buffer_diagnostics();
-        if let Some(transaction) = self
-            .current_buffer()
-            .undo_history
-            .latest_transaction()
-            .map(|transaction| transaction.id.clone())
-        {
-            self.set_inline_history_transaction_applied(&transaction, true);
-        }
-        for edit in edits {
-            self.update_anchors_for_edit(edit);
-            self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
-        }
-        self.restore_cursor_snapshot(cursor);
+        self.restore_cursor_snapshot(replayed.cursor);
         self.restore_inline_history_comments();
         self.notify_change(runtime).await?;
         self.render(render_buffer)?;
@@ -40417,7 +40381,11 @@ builtin = "rust"
 
         core.editor.mode = Mode::Normal;
         core.editor
-            .undo_transaction(&mut core.render_buffer, &mut core.runtime)
+            .replay_transaction(
+                crate::undo::HistoryDirection::Undo,
+                &mut core.render_buffer,
+                &mut core.runtime,
+            )
             .await
             .unwrap();
         let undone = core.finish_render().unwrap();
@@ -40775,10 +40743,7 @@ builtin = "rust"
         assert!(!editor.current_buffer().is_dirty());
 
         let buffer = editor.current_buffer_mut();
-        let mut history = std::mem::take(&mut buffer.undo_history);
-        history.undo(buffer).unwrap();
-        buffer.undo_history = history;
-        buffer.refresh_dirty();
+        buffer.replay(crate::undo::HistoryDirection::Undo).unwrap();
 
         assert_eq!(editor.current_buffer().contents(), "\n");
         assert!(editor.current_buffer().is_dirty());
