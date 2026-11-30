@@ -59,14 +59,11 @@ Dynamic string lookup remains only behind the explicit
 
 This is not yet a release-complete extraction. The main remaining work is:
 
-1. migrate Red from the internal `Vm`/`Host` compatibility layer to the public
-   `Instance<RedPluginState>` and `NativeModule<RedPluginState>` API, then delete
-   those compatibility APIs from `husk-runtime`;
-2. finish pattern/exhaustiveness coverage and the generated AST-to-HIR coverage
+1. finish pattern/exhaustiveness coverage and the generated AST-to-HIR coverage
    audit;
-3. run the Rust `regex` Component fixture and independence suite in supported
+2. run the Rust `regex` Component fixture and independence suite in supported
    Linux/macOS/Windows CI;
-4. complete packaged-source publication proof, fuzzing, output capture, and the
+3. complete packaged-source publication proof, fuzzing, output capture, and the
    boundary diagnostic/redaction audit.
 
 ## Implemented crate boundaries
@@ -213,7 +210,7 @@ No Husk crate depends on the Red root package.
 
 | Card | Status | Evidence and remaining work |
 | --- | --- | --- |
-| P12-01 remove shims | Partial | The public `husk` facade is clean, and Red policy types/dispatch have moved out. Red still imports the internal `Vm`, `Host`, `Callback`, and dynamic `Value` compatibility layer; migrate it to public instances/modules before deleting those APIs from `husk-runtime`. |
+| P12-01 remove shims | Red migrated | Red registers a native module and prepares one public instance per plugin generation. Lower-level Rust APIs still serve runtime conformance and compiler tests. |
 | P12-02 final matrix | Partial | Focused limits, malformed bundles, package security, CLI, runtime, extension, and Red tests exist. Cross-platform Component CI, fuzzing, nightly coverage where required, and the post-migration matrix remain. |
 | P12-03 independent packaging | Mostly complete locally | Every crate has version/license/repository/description metadata. A Husk-only copied workspace and external fixture build and run. Leaf crates pass `cargo package --allow-dirty --no-verify`; dependent package dry runs require publishing internal crates in dependency order or a temporary local registry. |
 
@@ -221,41 +218,9 @@ No Husk crate depends on the Red root package.
 
 ### R1 — finish the Red compatibility-layer migration
 
-Completed in this checkpoint:
+Red now depends on the public facade. Each generation owns an instance. Host calls borrow the editor state and retain references to script functions for registrations and nested plugin state. The old generation runs export and teardown on a script snapshot. Red stages effects and swaps instances after successful activation and import. The architecture test enforces the crate dependency boundary. [Verification](ARCHITECTURE_PROGRESS.md#public-host-migration)
 
-1. `CommandMetadata`, `RequestId`, commands, listeners, pending requests,
-   plugin state, lifecycle effect staging, and request allocation are Red-owned.
-2. Every `red::*` match arm and compatibility helper is outside
-   `crates/husk*`.
-3. Red owns one compatibility VM per plugin with an independent heap, budget,
-   instance generation, and loaded program.
-4. Reload compiles and activates a staged clone, migrates state, orders
-   teardown effects, and commits only when every step succeeds.
-5. Named callbacks retain `FunctionId` plus program generation. Reloaded
-   callbacks cannot silently retarget by name.
-6. The public `husk` facade no longer exports compatibility VM types.
-
-Still required:
-
-1. Build the Red API from one `NativeModule<RedPluginState>` builder instead of
-   the hand-written `RED_HOST_DECLARATIONS` plus `Host::call_module` dispatch.
-2. Store one public `Instance<RedPluginState>` per Red plugin.
-3. Make Red callback registration accept and retain closure-capable
-   `FunctionHandle`s, not only named `Callback` values.
-4. Preserve all lifecycle/failure-isolation tests while moving transactional
-   host policy into the public instance/module ownership model.
-5. Delete `Vm`, `Host`, `Callback`, dynamic `Value`, and plugin-shaped lifecycle
-   entry points from `husk-runtime` once Red has no callers.
-
-Acceptance checks:
-
-```shell
-rg 'red::|CommandMetadata|RequestId' crates/husk-runtime crates/husk
-cargo test -p red --lib plugin
-cargo test --workspace --all-targets --all-features
-```
-
-The first command currently has no production matches.
+The lower-level runtime API still has direct Rust consumers in the compiler and runtime conformance tests. Removing its exported types requires a separate compatibility decision.
 
 ### Completed gate — R2 resolved call targets
 

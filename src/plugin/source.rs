@@ -26,7 +26,7 @@ pub(super) fn is_husk_package(path: impl AsRef<Path>) -> bool {
         .is_some_and(crate::assets::is_bundled_plugin_specifier)
         && path
             .file_name()
-            .is_some_and(|name| name == husk_runtime::MANIFEST_FILE)
+            .is_some_and(|name| name == husk::MANIFEST_FILE)
 }
 
 impl Runtime {

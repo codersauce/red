@@ -2740,11 +2740,8 @@ fn plugin_metadata(
     }
     // Standalone Husk packages load eagerly without adjacent JSON metadata.
     if is_husk_package(plugin) {
-        let _ = husk_runtime::ResolvedPackage::open_observing(
-            plugin,
-            husk_runtime::PackageLimits::default(),
-            observe,
-        );
+        let _ =
+            husk::ResolvedPackage::open_observing(plugin, husk::PackageLimits::default(), observe);
         return Ok((PluginMetadata::minimal(name.to_string()), None));
     }
     let path = plugin_metadata_path(plugin)

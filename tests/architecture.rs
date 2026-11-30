@@ -81,6 +81,12 @@ fn workspace_dependencies_preserve_standalone_boundaries() {
         }
     }
 
+    assert!(graph["red"].contains("husk"));
+    assert!(
+        !graph["red"].contains("husk-runtime"),
+        "Red embeds plugins through the public Husk facade"
+    );
+
     for name in ["husk-analysis", "husk-lsp"] {
         let targets = dependencies(&graph, name);
         for execution in ["husk-runtime", "husk-hir"] {

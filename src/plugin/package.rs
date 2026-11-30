@@ -20,8 +20,8 @@ use std::{
 
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
+use husk::{PackageLimits, ResolvedPackage};
 use husk_package::publication::{self, Publication};
-use husk_runtime::{PackageLimits, ResolvedPackage};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -1255,7 +1255,7 @@ async fn validate_script_package(
         anyhow::ensure!(
             super::source::is_husk_package(&entry),
             "package manifest must be named `{}`",
-            husk_runtime::MANIFEST_FILE
+            husk::MANIFEST_FILE
         );
     } else if !super::source::is_husk_package(&entry) {
         validate_package_file(package_root, entry.strip_prefix(package_root)?, &mut |_| {})?;

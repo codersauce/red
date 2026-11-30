@@ -321,6 +321,11 @@ fn package_type_name(package: &PackageManifest, module_path: &[String], name: &s
     format!("{package}_{}_{}", module_path.join("_"), name)
 }
 
+/// Describe a type in a host declaration with unqualified type names.
+pub fn host_type_descriptor(ty: &TypeExpr) -> anyhow::Result<TypeDescriptor> {
+    source_type_descriptor(ty, &[], &HashMap::new())
+}
+
 fn source_type_descriptor(
     ty: &TypeExpr,
     module_path: &[String],

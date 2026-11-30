@@ -244,6 +244,119 @@ fn call_depth_and_detached_value_limits_are_enforced() {
 }
 
 #[test]
+fn native_handlers_can_retain_function_arguments_until_the_last_registration_ends() {
+    use husk::{FunctionDescriptor, FunctionRef, HostValue, SemanticProfile, TypeDescriptor};
+    let hook = NativeModule::<Vec<FunctionRef>>::builder("hook")
+        .borrowing_function(
+            FunctionDescriptor::new("retain", vec![], TypeDescriptor::Unit).unwrap(),
+            |registrations, functions, args| {
+                registrations.push(functions.retain(&args[0])?);
+                Ok(HostValue::Unit)
+            },
+        )
+        .build()
+        .unwrap();
+    let engine = Engine::builder()
+        .register_module(hook)
+        .unwrap()
+        .semantic_profile(SemanticProfile::LegacyJavaScript)
+        .typecheck(false)
+        .limits(Limits {
+            max_callback_roots: 1,
+            ..Limits::default()
+        })
+        .build()
+        .unwrap();
+    let module = engine
+        .compile_source(
+            "test",
+            "test.hk",
+            r#"
+        fn start() {
+            let mut n = 1;
+            let increment=|| { n+=1; n };
+            hook::retain(increment);
+            hook::retain(increment);
+        }
+    "#,
+        )
+        .unwrap();
+    let mut state = Vec::new();
+    let mut instance = engine.prepare("alias", module.clone()).unwrap();
+    let start = instance.calls().function("start").unwrap();
+    instance.calls().invoke(&mut state, &start, vec![]).unwrap();
+    let first = state.pop().unwrap();
+    let second = state.pop().unwrap();
+    assert_eq!(
+        instance.calls().invoke(&mut state, &first, vec![]).unwrap(),
+        HostValue::Int(2)
+    );
+    drop(first);
+    instance
+        .with_snapshot(|mut calls| {
+            assert_eq!(
+                calls.invoke(&mut state, &second, vec![])?,
+                HostValue::Int(3)
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        instance
+            .calls()
+            .invoke(&mut state, &second, vec![])
+            .unwrap(),
+        HostValue::Int(3)
+    );
+    let err = instance
+        .calls()
+        .invoke(&mut state, &start, vec![])
+        .unwrap_err();
+    assert!(err.to_string().contains("root limit"));
+    let mut other = engine.prepare("alias", module).unwrap();
+    for old in [&start, &second] {
+        assert!(other.calls().invoke(&mut state, old, vec![]).is_err());
+    }
+    drop(second);
+    let stale = instance
+        .with_snapshot(|mut calls| {
+            calls.invoke(&mut state, &start, vec![])?;
+            Ok(state.pop().unwrap())
+        })
+        .unwrap();
+    instance.calls().invoke(&mut state, &start, vec![]).unwrap();
+    assert!(instance.calls().invoke(&mut state, &stale, vec![]).is_err());
+}
+
+#[test]
+fn snapshot_values_cannot_invoke_or_pin_a_later_live_allocation() {
+    let engine = Engine::<()>::builder()
+        .limits(Limits {
+            max_heap_objects: 1,
+            ..Limits::default()
+        })
+        .build()
+        .unwrap();
+    let source = "fn make()->fn()->i32 {|| 1} fn apply(f:fn()->i32)->i32 {f()} fn ignore(f:fn()->i32)->i32 {42}";
+    let module = engine.compile_source("test", "test.hk", source).unwrap();
+    let mut instance = engine.prepare("test", module).unwrap();
+    let make = instance.calls().function("make").unwrap();
+    let ignore = instance.calls().function("ignore").unwrap();
+    let apply = instance.calls().function("apply").unwrap();
+    let old = instance
+        .with_snapshot(|mut snapshot| snapshot.invoke(&mut (), &make, vec![]))
+        .unwrap();
+    let live = instance.calls().invoke(&mut (), &make, vec![]).unwrap();
+    assert_ne!(old, live);
+    let result = instance
+        .calls()
+        .invoke(&mut (), &ignore, vec![old.clone()])
+        .unwrap();
+    assert_eq!(result, husk::HostValue::Int(42));
+    assert!(instance.calls().invoke(&mut (), &apply, vec![old]).is_err());
+}
+
+#[test]
 fn retained_function_root_limit_is_enforced() {
     let limits = Limits {
         max_callback_roots: 1,

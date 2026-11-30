@@ -25,7 +25,7 @@ use mlua::{
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64,AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -33,7 +33,6 @@ use std::{
 use super::{
     CommandMetadata, ComposerHandlers, DialogHandlers, Handler as HostHandler,
     Instance, PickerHandlers, RedCommand, RedHost, Runtime, RuntimeInner, Value as HostValue,
-    NEXT_PLUGIN_VM_GENERATION,
 };
 use crate::plugin::api::HOST_API;
 
@@ -234,7 +233,7 @@ impl Plugin {
         Ok(Self {
             lifetime: Arc::new(()),
             name: name.to_string(),
-            generation: NEXT_PLUGIN_VM_GENERATION.fetch_add(1, Ordering::Relaxed),
+            generation: LUA_GENERATIONS.fetch_add(1, Ordering::Relaxed),
             events: callbacks(&declarations, "events")?,
             config: callbacks(&declarations, "config")?,
             tests: callbacks(&declarations, "tests")?,
@@ -548,8 +547,7 @@ impl Plugin {
                             )
                         }
                         _ => host
-                            .call_module(&self.name, &format!("red::{name}"), &args)
-                            .context("missing helper")??,
+                            .call_helper(&self.name,&format!("red::{name}"), &args)?,
                     }
                 }
                 "request" | "start" => {
@@ -603,7 +601,7 @@ impl Plugin {
         values.into_iter().map(|v| from_lua(&self.lua, v)).collect()
     }
 
-    fn dialog_handlers(&self, name: &str, args: &mut MultiValue) -> Result<Option<DialogHandlers>> {
+    fn dialog_handlers(&self, name: &str, args: &mut MultiValue) -> Result<Option<DialogHandlers<'static,'static>>> {
         let i = match name {
             "OpenPicker" | "OpenComposer" => 3,
             "OpenConfirm" | "OpenInput" => 2,
@@ -778,3 +776,5 @@ pub(super) fn legacy_helper(
         .collect::<Result<MultiValue>>()?;
     from_lua(&vm.lua, f.call(values)?)
 }
+
+static LUA_GENERATIONS:AtomicU64=AtomicU64::new(1);

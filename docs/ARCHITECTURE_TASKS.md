@@ -42,9 +42,7 @@ Implemented. [Ownership decision](adr/0010-subsystem-dependencies.md#window-owne
 
 ### Husk plugin host
 
-1. Exercise the existing command-and-picker fixture through a public `NativeModule` and `Instance`. Support retaining a function passed into a native call and releasing it when its registration ends. Keep the handle bound to the originating plugin generation.
-2. Reload with a picker open. A successful replacement must reject the old callback and accept the new one. A failed replacement must leave the original picker and command usable and discard the replacement’s staged effects.
-3. Migrate the remaining Red host calls and lifecycle hooks, verify bundled and external plugins, and retire the direct VM integration once its callers use the public API. [Ownership decision](adr/0010-subsystem-dependencies.md#husk-plugin-hosting) · [Husk migration details](HUSK_IMPLEMENTATION_STATUS.md#r1--finish-the-red-compatibility-layer-migration)
+Implemented. [Ownership decision](adr/0010-subsystem-dependencies.md#husk-plugin-hosting) · [Public host migration](ARCHITECTURE_PROGRESS.md#public-host-migration)
 
 ### Native plugin profiles
 

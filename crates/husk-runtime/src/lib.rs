@@ -30,7 +30,7 @@ use husk_stdlib::{
 };
 
 pub use embedding::{
-    CallContext, CompiledModule, ConversionError, Engine, EngineBuilder, FromHusk, HuskType,
+    CallContext, Calls, CompiledModule, ConversionError, Engine, EngineBuilder, FromHusk, HuskType,
     Instance, IntoHusk, Limits, NativeError, NativeModule, NativeModuleBuilder, ReplOutcome,
     ReplSession, ScriptResult,
 };
@@ -56,6 +56,8 @@ pub use husk_wasm::{
     normalize_wit_name,
 };
 
+mod functions;
+pub use functions::{FunctionRef, FunctionRetainer, RetainedValue};
 mod value;
 pub use value::{MissingValue, Value, char_at, join_values, slice_string};
 use value::{scalar_at, slice_bounds};
@@ -69,6 +71,15 @@ pub struct Callback {
     program_generation: Option<u64>,
 }
 
+/// Allocations in a speculative copy must stay distinct from allocations in
+/// the live instance, even if both heaps choose the same slot.
+fn next_identity() -> anyhow::Result<u64> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| anyhow::anyhow!("Husk generation space is exhausted"))
+}
+
 /// Opaque identity of a closure allocated by a Husk runtime instance.
 ///
 /// Handles include both instance and slot generations, so a handle copied out
@@ -79,6 +90,7 @@ pub struct FunctionHandle {
     instance_generation: u64,
     slot: u32,
     slot_generation: u32,
+    allocation: u64,
 }
 
 impl FunctionHandle {
@@ -133,6 +145,8 @@ impl Callback {
 /// can safely retain it across transactional reloads.
 #[derive(Debug, Clone)]
 pub struct AnnotatedFunction {
+    module: Arc<str>,
+    parameter_types: Arc<[Option<husk_ast::TypeExpr>]>,
     callback: Callback,
     attributes: Vec<husk_ast::Attribute>,
     parameter_count: usize,
@@ -181,6 +195,16 @@ pub trait Host {
         _args: &[Value],
     ) -> Option<anyhow::Result<Value>> {
         None
+    }
+
+    /// Dispatch a host function with access to this instance’s callable roots.
+    fn call_with_functions(
+        &mut self,
+        functions: &mut FunctionRetainer<'_>,
+        path: &str,
+        args: &[Value],
+    ) -> Option<anyhow::Result<Value>> {
+        self.call_module(functions.program(), path, args)
     }
 
     /// Register static function annotations before the plugin's `activate` hook.
@@ -597,6 +621,7 @@ pub type Program = CompiledProgram;
 
 #[derive(Debug, Clone)]
 struct Function {
+    parameter_types: Arc<[Option<husk_ast::TypeExpr>]>,
     qualified_name: String,
     hir: HirFunction,
     scope: Arc<FunctionScope>,
@@ -639,6 +664,7 @@ enum CellBinding {
 
 #[derive(Debug, Clone)]
 struct HeapSlot {
+    allocation: u64,
     generation: u32,
     marked: bool,
     binding: CellBinding,
@@ -851,6 +877,7 @@ impl RuntimeHeap {
         let slot = u32::try_from(self.slots.len())
             .map_err(|_| anyhow::anyhow!("Husk heap cannot address another object"))?;
         self.slots.push(HeapSlot {
+            allocation: 0,
             generation: 1,
             marked: false,
             binding,
@@ -871,12 +898,15 @@ impl RuntimeHeap {
         instance_generation: u64,
         closure: ClosureObject,
     ) -> anyhow::Result<FunctionHandle> {
+        let allocation = next_identity()?;
         let handle = self.allocate(
             HeapObject::Closure(Box::new(closure)),
             CellBinding::Detached,
         )?;
         self.live_closures += 1;
+        self.slots[handle.slot as usize].allocation = allocation;
         Ok(FunctionHandle {
+            allocation,
             instance_generation,
             slot: handle.slot,
             slot_generation: handle.generation,
@@ -938,7 +968,13 @@ impl RuntimeHeap {
             generation: handle.slot_generation,
         };
         match self.object(raw)? {
-            HeapObject::Closure(closure) => Ok(closure),
+            HeapObject::Closure(closure) => {
+                anyhow::ensure!(
+                    self.slots[handle.slot as usize].allocation == handle.allocation,
+                    "stale Husk closure allocation"
+                );
+                Ok(closure)
+            }
             HeapObject::Cell(_) => {
                 anyhow::bail!("Husk function handle does not refer to a closure")
             }
@@ -1015,7 +1051,7 @@ impl RuntimeHeap {
 
     fn reachable_handles(&self, mut trace: HeapTrace) -> HashSet<CellHandle> {
         let mut reachable = HashSet::new();
-        while let Some(handle) = trace.pending.pop() {
+        while let Some(handle) = trace.next(self) {
             if !reachable.insert(handle) {
                 continue;
             }
@@ -1028,7 +1064,7 @@ impl RuntimeHeap {
     }
 
     fn collect(&mut self, mut trace: HeapTrace) {
-        while let Some(handle) = trace.pending.pop() {
+        while let Some(handle) = trace.next(self) {
             let Some(slot) = self.slots.get_mut(handle.slot as usize) else {
                 continue;
             };
@@ -1177,20 +1213,30 @@ fn heap_json_size(value: &serde_json::Value) -> usize {
 
 /// Trace closure edges in one runtime generation. Container allocations
 /// are immutable during the walk, so shared descendants need one visit.
+#[derive(Default)]
 struct HeapTrace {
+    has_named: bool,
     generation: u64,
     pending: Vec<CellHandle>,
+    functions: Vec<FunctionHandle>,
     visited: HashSet<usize>,
 }
 
 impl HeapTrace {
     fn function(&mut self, handle: FunctionHandle) {
-        if handle.instance_generation == self.generation {
-            self.pending.push(CellHandle {
-                slot: handle.slot,
-                generation: handle.slot_generation,
-            });
+        self.functions.push(handle);
+    }
+
+    fn next(&mut self, heap: &RuntimeHeap) -> Option<CellHandle> {
+        while let Some(handle) = self.functions.pop() {
+            if heap.closure(handle, self.generation).is_ok() {
+                return Some(CellHandle {
+                    slot: handle.slot,
+                    generation: handle.slot_generation,
+                });
+            }
         }
+        self.pending.pop()
     }
 
     fn follow(&mut self, object: &HeapObject) {
@@ -1207,6 +1253,7 @@ impl HeapTrace {
     fn value(&mut self, value: &Value) {
         match value {
             Value::Closure(handle) => self.function(*handle),
+            Value::Callback(_) => self.has_named = true,
             Value::Array(values) | Value::Tuple(values) | Value::Variant { fields: values, .. } => {
                 if !self.visit(values) {
                     return;
@@ -1232,7 +1279,6 @@ impl HeapTrace {
             | Value::Range { .. }
             | Value::Json(_)
             | Value::Resource { .. }
-            | Value::Callback(_)
             | Value::Missing(_) => {}
         }
     }
@@ -1243,7 +1289,6 @@ impl HeapTrace {
 pub struct Vm {
     programs: HashMap<String, LoadedProgram>,
     program_generations: HashMap<String, u64>,
-    next_program_generation: u64,
     instruction_budget: usize,
     call_depth_limit: usize,
     host_call_budget: usize,
@@ -1251,6 +1296,7 @@ pub struct Vm {
     instance_generation: u64,
     heap: RuntimeHeap,
     rooted_functions: HashSet<FunctionHandle>,
+    leases: HashMap<FunctionHandle, std::sync::Weak<functions::Lease>>,
     max_function_roots: usize,
 }
 
@@ -1364,15 +1410,8 @@ impl Vm {
         host: &mut H,
     ) -> anyhow::Result<()> {
         let name = name.into();
-        let program_generation = self
-            .next_program_generation
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("Husk program generation space is exhausted"))?;
-        self.next_program_generation = program_generation;
-        self.program_generations
-            .insert(name.clone(), program_generation);
+        self.install_program(name.clone(), program)?;
         host.begin_reload_replacement(&name);
-        self.programs.insert(name.clone(), program.into());
         if let Err(error) = self.register_annotated_functions(&name, host) {
             self.unload_plugin(&name);
             return Err(error);
@@ -1395,11 +1434,26 @@ impl Vm {
         Ok(())
     }
 
+    fn install_program(&mut self, name: String, program: CompiledProgram) -> anyhow::Result<()> {
+        let program_generation = next_identity()?;
+        self.program_generations
+            .insert(name.clone(), program_generation);
+        self.programs.insert(name.clone(), program.into());
+        Ok(())
+    }
+
     fn register_annotated_functions<H: Host>(
         &self,
         plugin: &str,
         host: &mut H,
     ) -> anyhow::Result<()> {
+        for function in self.annotations(plugin)? {
+            host.register_annotated_function(plugin, &function)?;
+        }
+        Ok(())
+    }
+
+    fn annotations(&self, plugin: &str) -> anyhow::Result<Vec<AnnotatedFunction>> {
         let program = self
             .programs
             .get(plugin)
@@ -1423,7 +1477,9 @@ impl Vm {
                 Ok((
                     function.declaration_order,
                     AnnotatedFunction {
+                        module: function.scope.module.name().into(),
                         callback: self.resolved_callback(plugin, function_id)?,
+                        parameter_types: Arc::clone(&function.parameter_types),
                         attributes: function.attributes.clone(),
                         parameter_count: function.hir.parameters.len(),
                         return_type: function.return_type.clone(),
@@ -1432,10 +1488,7 @@ impl Vm {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         functions.sort_by_key(|(order, _)| *order);
-        for (_, function) in functions {
-            host.register_annotated_function(plugin, &function)?;
-        }
-        Ok(())
+        Ok(functions.into_iter().map(|(_, f)| f).collect())
     }
 
     /// Stage parse/activation/state migration and replace a loaded plugin only when all
@@ -1516,6 +1569,8 @@ impl Vm {
     /// This does not run plugin teardown code.
     pub fn unload_plugin(&mut self, name: &str) {
         self.programs.remove(name);
+        self.leases
+            .retain(|_, lease| lease.upgrade().is_some_and(|lease| lease.program != name));
         let owned_handles = self
             .rooted_functions
             .iter()
@@ -1583,14 +1638,7 @@ impl Vm {
             );
         };
         self.heap.closure(handle, self.instance_generation)?;
-        if !self.rooted_functions.contains(&handle)
-            && self.rooted_functions.len() >= self.max_function_roots
-        {
-            anyhow::bail!(
-                "Husk function root limit exceeded (maximum {})",
-                self.max_function_roots
-            );
-        }
+        self.check_root_limit(handle)?;
         self.rooted_functions.insert(handle);
         Ok(handle)
     }
@@ -1663,6 +1711,7 @@ impl Vm {
             self.call_function(&callback, Vec::new(), host)?;
         }
         self.rooted_functions.clear();
+        self.leases.clear();
         Ok(())
     }
 
@@ -1706,9 +1755,13 @@ impl Vm {
     fn trace<'a>(&self, values: impl IntoIterator<Item = &'a Value>) -> HeapTrace {
         let mut trace = HeapTrace {
             generation: self.instance_generation,
-            pending: Vec::new(),
-            visited: HashSet::new(),
+            ..HeapTrace::default()
         };
+        for (&handle, lease) in &self.leases {
+            if lease.strong_count() > 0 {
+                trace.function(handle);
+            }
+        }
         for &handle in &self.rooted_functions {
             trace.function(handle);
         }
@@ -1731,6 +1784,7 @@ impl Vm {
     }
 
     fn collect_heap_before_call(&mut self, args: &[Value]) {
+        self.leases.retain(|_, lease| lease.strong_count() > 0);
         if self.heap.live_objects == 0 {
             return;
         }
@@ -2280,11 +2334,8 @@ impl Vm {
                         .resolved_callback(&frame.plugin, *function_id)
                         .map(Value::Callback);
                 }
-                if self.has_function(&frame.plugin, name) {
-                    return Ok(Value::Callback(Callback::new(
-                        frame.plugin.clone(),
-                        name.clone(),
-                    )));
+                if let Some(callback) = self.named_function(&frame.plugin, name) {
+                    return Ok(Value::Callback(callback));
                 }
                 Ok(Value::String(name.clone()))
             }
@@ -3051,12 +3102,16 @@ impl Vm {
             .map(|function| function.path.clone())
             .ok_or_else(|| anyhow::anyhow!("unknown Husk module function ID {}", function.raw()))?;
         frame.consume_host_call()?;
-        host.call_module(&frame.plugin, &path, &args)
-            .unwrap_or_else(|| {
-                Err(anyhow::anyhow!(
-                    "registered Husk module function `{path}` has no runtime implementation"
-                ))
-            })
+        host.call_with_functions(
+            &mut FunctionRetainer::new(self, &frame.plugin),
+            &path,
+            &args,
+        )
+        .unwrap_or_else(|| {
+            Err(anyhow::anyhow!(
+                "registered Husk module function `{path}` has no runtime implementation"
+            ))
+        })
     }
 
     fn call_intrinsic_function<H: Host>(
@@ -3603,14 +3658,22 @@ impl Vm {
         if registered_external {
             frame.consume_host_call()?;
             return host
-                .call_module(&frame.plugin, &resolved_name, &args)
+                .call_with_functions(
+                    &mut FunctionRetainer::new(self, &frame.plugin),
+                    &resolved_name,
+                    &args,
+                )
                 .unwrap_or_else(|| {
                     Err(anyhow::anyhow!(
                         "registered Husk module `{module_root}` has no runtime implementation"
                     ))
                 });
         }
-        if let Some(result) = host.call_module(&frame.plugin, &resolved_name, &args) {
+        if let Some(result) = host.call_with_functions(
+            &mut FunctionRetainer::new(self, &frame.plugin),
+            &resolved_name,
+            &args,
+        ) {
             // Compatibility hosts can expose modules without descriptors. They
             // remain charged, although descriptor-backed modules are checked
             // before entering host code above.

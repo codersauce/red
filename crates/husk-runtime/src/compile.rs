@@ -379,6 +379,10 @@ pub(super) struct ModuleScope {
 }
 
 impl ModuleScope {
+    pub(super) fn name(&self) -> String {
+        self.path.join("::")
+    }
+
     pub(super) fn legacy(&self) -> bool {
         self.profile == SemanticProfile::LegacyJavaScript
     }
@@ -401,7 +405,7 @@ impl ModuleScope {
             )
     }
 
-    fn qualify(&self, name: &str) -> String {
+    pub(super) fn qualify(&self, name: &str) -> String {
         if self.path.is_empty() {
             name.to_owned()
         } else {
@@ -479,6 +483,7 @@ fn insert_file_functions(
                 &checked.variant_patterns,
             );
             Function {
+                parameter_types: params.iter().map(|p| Some(p.ty.clone())).collect(),
                 qualified_name: scope.qualify(name),
                 hir,
                 scope: Arc::new(FunctionScope {

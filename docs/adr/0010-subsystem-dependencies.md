@@ -42,9 +42,9 @@ Rendering, plugin queries, detached frames and session snapshots read the window
 
 ## Husk plugin hosting
 
-Red will adopt the public embedding model in [ADR 0005](0005-husk-engine-ownership.md). The `Engine` registers the Red host module and compiles plugins. Each loaded plugin generation gets its own `Instance`. Red owns command registration, event routing and the transaction that publishes a replacement after activation and state import succeed.
+Red uses the public embedding model in [ADR 0005](0005-husk-engine-ownership.md). The `Engine` registers the Red host module and compiles plugins. Each loaded plugin generation gets its own `Instance`. Red owns command registration, event routing and the transaction that publishes a replacement after activation and state import succeed.
 
-The [approved migration](../ARCHITECTURE_TASKS.md#husk-plugin-host) starts with a command that opens a picker and retains a callback. The migration preserves existing plugin syntax and language profiles. The [profile policy](#plugin-language-profile) governs the language migration.
+Each script call borrows Red’s mutable host. A registered closure keeps its captured cells alive until the last reference drops. A failed replacement discards its registrations and effects and leaves the previous heap usable. [Verification](../ARCHITECTURE_PROGRESS.md#public-host-migration)
 
 ## Plugin language profile
 

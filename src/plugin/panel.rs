@@ -12777,16 +12777,16 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let model = TreePanelModel::from_husk_values(&[
-            husk_runtime::Value::String("/repo".to_string()),
-            husk_runtime::Value::from_json(serde_json::json!([{
+            husk::HostValue::String("/repo".to_string()),
+            husk::HostValue::from_json(serde_json::json!([{
                 "path": ".",
                 "entries": entries,
             }])),
-            husk_runtime::Value::from_json(serde_json::json!(["."])),
-            husk_runtime::Value::from_json(serde_json::json!([])),
-            husk_runtime::Value::from_json(serde_json::json!([])),
-            husk_runtime::Value::String(String::new()),
-            husk_runtime::Value::from_json(serde_json::json!([])),
+            husk::HostValue::from_json(serde_json::json!(["."])),
+            husk::HostValue::from_json(serde_json::json!([])),
+            husk::HostValue::from_json(serde_json::json!([])),
+            husk::HostValue::String(String::new()),
+            husk::HostValue::from_json(serde_json::json!([])),
         ])
         .unwrap();
         let mut manager = PanelManager::default();
