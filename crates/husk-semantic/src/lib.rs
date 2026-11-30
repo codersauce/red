@@ -9,14 +9,15 @@ mod stdlib_index;
 
 pub use stdlib_index::{InferenceStrategy, MethodKey, StdlibIndex, StdlibMethodInfo};
 
+#[cfg(test)]
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use husk_ast::{
-    Block, CfgPredicate, ClosureParam, EnumVariantFields, Expr, ExprKind, File, FormatSegment,
-    Ident, Item, ItemKind, LiteralKind, MatchArm, Param, Pattern, PatternKind, Span, Stmt,
-    StmtKind, TypeExpr, TypeExprKind,
+    Block, ClosureParam, EnumVariantFields, Expr, ExprKind, File, FormatSegment, Ident, Item,
+    ItemKind, LiteralKind, MatchArm, Param, Pattern, PatternKind, Span, Stmt, StmtKind, TypeExpr,
+    TypeExprKind,
 };
 use husk_parser::parse_str;
 use husk_types::{PrimitiveType, Type};
@@ -217,52 +218,7 @@ impl SemanticOptions {
     }
 }
 
-/// Evaluate a cfg predicate against a set of enabled flags.
-fn evaluate_cfg(predicate: &CfgPredicate, flags: &HashSet<String>) -> bool {
-    match predicate {
-        CfgPredicate::Flag(name) => flags.contains(name),
-        CfgPredicate::KeyValue { key, value } => {
-            // For key-value predicates like cfg(feature = "foo"),
-            // check if the flag "feature=foo" is enabled
-            let combined = format!("{}={}", key, value);
-            flags.contains(&combined)
-        }
-        CfgPredicate::All(predicates) => predicates.iter().all(|p| evaluate_cfg(p, flags)),
-        CfgPredicate::Any(predicates) => predicates.iter().any(|p| evaluate_cfg(p, flags)),
-        CfgPredicate::Not(predicate) => !evaluate_cfg(predicate, flags),
-    }
-}
-
-/// Check if an item should be included based on its cfg attributes.
-fn item_passes_cfg(item: &Item, flags: &HashSet<String>) -> bool {
-    // If the item has a cfg predicate, evaluate it
-    if let Some(predicate) = item.cfg_predicate() {
-        evaluate_cfg(predicate, flags)
-    } else {
-        // No cfg attribute means always include
-        true
-    }
-}
-
-/// Filter a file's items based on cfg predicates.
-pub fn filter_items_by_cfg(file: &File, flags: &HashSet<String>) -> File {
-    File {
-        items: file
-            .items
-            .iter()
-            .filter(|item| item_passes_cfg(item, flags))
-            .cloned()
-            .collect(),
-    }
-}
-
-fn filtered_items_by_cfg<'a>(file: &'a File, flags: &HashSet<String>) -> Cow<'a, File> {
-    if file.items.iter().all(|item| item_passes_cfg(item, flags)) {
-        Cow::Borrowed(file)
-    } else {
-        Cow::Owned(filter_items_by_cfg(file, flags))
-    }
-}
+pub use husk_ast::filter_items_by_cfg;
 
 fn native_profile_errors(file: &File) -> Vec<SemanticError> {
     let mut errors = Vec::new();
@@ -372,6 +328,17 @@ pub enum SemanticProfile {
     LegacyJavaScript,
 }
 
+impl SemanticProfile {
+    /// Native artifacts apply the checker flags to executable declarations.
+    /// Historical plugins retain their complete parse-only executable surface.
+    pub fn executable_flags(self, flags: &HashSet<String>) -> Option<&HashSet<String>> {
+        match self {
+            Self::Native => Some(flags),
+            Self::LegacyJavaScript => None,
+        }
+    }
+}
+
 /// Run semantic analysis (name resolution + type checking) over the given file with options.
 pub fn analyze_file_with_options(file: &File, opts: SemanticOptions) -> SemanticResult {
     analyze_file_with_declarations_and_options(file, &[], opts)
@@ -457,7 +424,7 @@ fn analyze(
     opts: SemanticOptions,
     local_syntax: Option<LocalSyntax>,
 ) -> (SemanticResult, MethodContext) {
-    let filtered_file = filtered_items_by_cfg(file, &opts.cfg_flags);
+    let filtered_file = file.configured(Some(&opts.cfg_flags));
     let symbols = ModuleSymbols::from_file(&filtered_file);
     let mut checker = TypeChecker::new(opts.profile, opts.module_path.clone());
     checker.local_syntax = local_syntax;
@@ -6242,7 +6209,7 @@ mod tests {
             .unwrap();
         let flags = HashSet::new();
 
-        let filtered = filtered_items_by_cfg(&file, &flags);
+        let filtered = file.configured(Some(&flags));
 
         assert!(matches!(filtered, Cow::Borrowed(_)));
         assert!(std::ptr::eq(filtered.as_ref(), &file));
@@ -6255,7 +6222,7 @@ mod tests {
             .unwrap();
         let flags = HashSet::new();
 
-        let filtered = filtered_items_by_cfg(&file, &flags);
+        let filtered = file.configured(Some(&flags));
 
         assert!(matches!(filtered, Cow::Owned(_)));
         assert_eq!(filtered.items.len(), 1);

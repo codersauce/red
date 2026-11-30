@@ -3,7 +3,7 @@
 mod declarations;
 mod resolver;
 pub use declarations::{
-    module_declaration_ast, module_declaration_source, source_module_descriptors,
+    SourceSelection, module_declaration_ast, module_declaration_source, source_module_descriptors,
 };
 use resolver::{ModuleFiles, ModuleResolver};
 

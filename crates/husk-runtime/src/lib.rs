@@ -575,35 +575,19 @@ impl CompiledProgram {
     /// Inspect the standalone entry point after semantic validation.
     #[must_use]
     pub fn main_signature(&self) -> Option<MainSignature> {
-        self.syntax.items.iter().find_map(|item| {
-            let ItemKind::Fn {
-                name,
-                params,
-                ret_type,
-                ..
-            } = &item.kind
-            else {
-                return None;
-            };
-            if name.name != "main" {
-                return None;
-            }
-
-            let arguments = if params.is_empty() {
-                MainArguments::None
-            } else {
-                MainArguments::Strings
-            };
-            let result = match ret_type.as_ref().map(|ty| &ty.kind) {
-                None => MainResult::Unit,
-                Some(TypeExprKind::Named(name)) if name.name == "i32" => MainResult::ExitCode,
-                Some(TypeExprKind::Generic { name, .. }) if name.name == "Result" => {
-                    MainResult::Result
-                }
-                _ => MainResult::Unit,
-            };
-            Some(MainSignature { arguments, result })
-        })
+        let main = self.functions.get_by_name("main")?;
+        let arguments = if main.hir.parameters.is_empty() {
+            MainArguments::None
+        } else {
+            MainArguments::Strings
+        };
+        let result = match main.return_type.as_ref().map(|ty| &ty.kind) {
+            None => MainResult::Unit,
+            Some(TypeExprKind::Named(name)) if name.name == "i32" => MainResult::ExitCode,
+            Some(TypeExprKind::Generic { name, .. }) if name.name == "Result" => MainResult::Result,
+            _ => MainResult::Unit,
+        };
+        Some(MainSignature { arguments, result })
     }
 }
 

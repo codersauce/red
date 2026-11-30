@@ -9,7 +9,8 @@ use husk_types::{
     VariantCaseDescriptor,
 };
 
-use crate::ResolvedPackage;
+use crate::{PackageManifest, ResolvedPackage};
+use std::borrow::Cow;
 
 #[derive(Default)]
 struct SourceModuleDescriptorBuilder {
@@ -24,6 +25,61 @@ struct SourceInterfaceDescriptorBuilder {
     types: Vec<TypeDefinitionDescriptor>,
 }
 
+/// Active source modules and their enabled items for one configuration. The
+/// physical graph belongs to the resolver, including conditionally unused files.
+pub struct SourceSelection<'a> {
+    files: BTreeMap<&'a [String], Cow<'a, File>>,
+}
+
+impl ResolvedPackage {
+    pub fn select_sources(&self, flags: Option<&HashSet<String>>) -> SourceSelection<'_> {
+        SourceSelection::new(
+            self.modules
+                .iter()
+                .map(|m| (m.module_path.as_slice(), &m.syntax)),
+            flags,
+        )
+    }
+}
+
+impl<'a> SourceSelection<'a> {
+    /// Accept physical modules from the package or their current editor overlays.
+    pub fn new(
+        files: impl IntoIterator<Item = (&'a [String], &'a File)>,
+        flags: Option<&HashSet<String>>,
+    ) -> Self {
+        let physical: BTreeMap<_, _> = files.into_iter().collect();
+        let mut reachable = HashSet::from([Vec::new()]);
+        let mut files = BTreeMap::new();
+        for (path, file) in physical {
+            if flags.is_some() && !reachable.contains(path) {
+                continue;
+            }
+            let file = file.configured(flags);
+            for item in &file.items {
+                if let ItemKind::Mod { name } = &item.kind {
+                    let mut child = path.to_vec();
+                    child.push(name.name.clone());
+                    reachable.insert(child);
+                }
+            }
+            files.insert(path, file);
+        }
+        Self { files }
+    }
+
+    pub fn get(&self, path: &[String]) -> Option<&File> {
+        self.files.get(path).map(Cow::as_ref)
+    }
+
+    fn children(&self) -> impl Iterator<Item = (&[String], &File)> {
+        self.files
+            .iter()
+            .filter(|(path, _)| !path.is_empty())
+            .map(|(path, file)| (*path, file.as_ref()))
+    }
+}
+
 /// Derive typed descriptors for every public source module in a resolved package.
 ///
 /// Language tooling uses the same descriptors as runtime compilation so that
@@ -31,118 +87,116 @@ struct SourceInterfaceDescriptorBuilder {
 pub fn source_module_descriptors(
     package: &ResolvedPackage,
 ) -> anyhow::Result<Vec<ModuleDescriptor>> {
-    let mut named_types = HashMap::new();
-    for module in package
-        .modules
-        .iter()
-        .filter(|module| !module.module_path.is_empty())
-    {
-        for item in &module.syntax.items {
-            let (name, is_public) = match &item.kind {
-                ItemKind::Struct { name, .. }
-                | ItemKind::Enum { name, .. }
-                | ItemKind::TypeAlias { name, .. } => {
-                    (&name.name, item.visibility == Visibility::Public)
+    package.select_sources(None).descriptors(&package.manifest)
+}
+
+impl SourceSelection<'_> {
+    pub fn descriptors(&self, package: &PackageManifest) -> anyhow::Result<Vec<ModuleDescriptor>> {
+        let mut named_types = HashMap::new();
+        for (module_path, file) in self.children() {
+            for item in &file.items {
+                let (name, is_public) = match &item.kind {
+                    ItemKind::Struct { name, .. }
+                    | ItemKind::Enum { name, .. }
+                    | ItemKind::TypeAlias { name, .. } => {
+                        (&name.name, item.visibility == Visibility::Public)
+                    }
+                    _ => continue,
+                };
+                if is_public {
+                    named_types.insert(
+                        (module_path.to_vec(), name.clone()),
+                        package_type_name(package, module_path, name),
+                    );
                 }
-                _ => continue,
-            };
-            if is_public {
-                named_types.insert(
-                    (module.module_path.clone(), name.clone()),
-                    package_type_name(package, &module.module_path, name),
-                );
             }
         }
-    }
 
-    let mut builders = BTreeMap::<String, SourceModuleDescriptorBuilder>::new();
-    for module in package
-        .modules
-        .iter()
-        .filter(|module| !module.module_path.is_empty())
-    {
-        let root = module.module_path[0].clone();
-        if root == "std" {
-            anyhow::bail!("`std` is reserved and cannot be a package source module");
-        }
-        let interface = (module.module_path.len() > 1).then(|| module.module_path[1..].join("_"));
-        let builder = builders.entry(root).or_default();
-
-        for item in &module.syntax.items {
-            if item.visibility != Visibility::Public {
-                continue;
+        let mut builders = BTreeMap::<String, SourceModuleDescriptorBuilder>::new();
+        for (module_path, file) in self.children() {
+            let root = module_path[0].clone();
+            if root == "std" {
+                anyhow::bail!("`std` is reserved and cannot be a package source module");
             }
-            match &item.kind {
-                ItemKind::Fn {
-                    name,
-                    type_params,
-                    params,
-                    ret_type,
-                    ..
-                } => {
-                    if !type_params.is_empty() {
-                        anyhow::bail!(
-                            "public package function `{}` cannot be generic yet",
-                            name.name
-                        );
-                    }
-                    let parameters = params
-                        .iter()
-                        .map(|parameter| {
-                            ParameterDescriptor::new(
-                                parameter.name.name.clone(),
-                                source_type_descriptor(
-                                    &parameter.ty,
-                                    &module.module_path,
-                                    &named_types,
-                                )?,
-                            )
-                            .map_err(anyhow::Error::from)
-                        })
-                        .collect::<anyhow::Result<Vec<_>>>()?;
-                    let result = ret_type
-                        .as_ref()
-                        .map(|ty| source_type_descriptor(ty, &module.module_path, &named_types))
-                        .transpose()?
-                        .unwrap_or(TypeDescriptor::Unit);
-                    let function = FunctionDescriptor::new(name.name.clone(), parameters, result)?;
-                    match &interface {
-                        Some(interface) => builder
-                            .interfaces
-                            .entry(interface.clone())
-                            .or_default()
-                            .functions
-                            .push(function),
-                        None => builder.functions.push(function),
-                    }
+            let interface = (module_path.len() > 1).then(|| module_path[1..].join("_"));
+            let builder = builders.entry(root).or_default();
+
+            for item in &file.items {
+                if item.visibility != Visibility::Public {
+                    continue;
                 }
-                ItemKind::Struct { name, fields, .. } => {
-                    let definition = TypeDefinitionDescriptor::new(
-                        named_types
-                            .get(&(module.module_path.clone(), name.name.clone()))
-                            .expect("public type name was indexed")
-                            .clone(),
-                        TypeDefinitionKind::Record(
-                            fields
-                                .iter()
-                                .map(|field| {
-                                    FieldDescriptor::new(
-                                        field.name.name.clone(),
-                                        source_type_descriptor(
-                                            &field.ty,
-                                            &module.module_path,
-                                            &named_types,
-                                        )?,
-                                    )
-                                    .map_err(anyhow::Error::from)
-                                })
-                                .collect::<anyhow::Result<Vec<_>>>()?,
-                        ),
-                    )?;
-                    push_source_type(builder, interface.as_deref(), definition);
-                }
-                ItemKind::Enum { name, variants, .. } => {
-                    let cases = variants
+                match &item.kind {
+                    ItemKind::Fn {
+                        name,
+                        type_params,
+                        params,
+                        ret_type,
+                        ..
+                    } => {
+                        if !type_params.is_empty() {
+                            anyhow::bail!(
+                                "public package function `{}` cannot be generic yet",
+                                name.name
+                            );
+                        }
+                        let parameters = params
+                            .iter()
+                            .map(|parameter| {
+                                ParameterDescriptor::new(
+                                    parameter.name.name.clone(),
+                                    source_type_descriptor(
+                                        &parameter.ty,
+                                        module_path,
+                                        &named_types,
+                                    )?,
+                                )
+                                .map_err(anyhow::Error::from)
+                            })
+                            .collect::<anyhow::Result<Vec<_>>>()?;
+                        let result = ret_type
+                            .as_ref()
+                            .map(|ty| source_type_descriptor(ty, module_path, &named_types))
+                            .transpose()?
+                            .unwrap_or(TypeDescriptor::Unit);
+                        let function =
+                            FunctionDescriptor::new(name.name.clone(), parameters, result)?;
+                        match &interface {
+                            Some(interface) => builder
+                                .interfaces
+                                .entry(interface.clone())
+                                .or_default()
+                                .functions
+                                .push(function),
+                            None => builder.functions.push(function),
+                        }
+                    }
+                    ItemKind::Struct { name, fields, .. } => {
+                        let definition = TypeDefinitionDescriptor::new(
+                            named_types
+                                .get(&(module_path.to_vec(), name.name.clone()))
+                                .expect("public type name was indexed")
+                                .clone(),
+                            TypeDefinitionKind::Record(
+                                fields
+                                    .iter()
+                                    .map(|field| {
+                                        FieldDescriptor::new(
+                                            field.name.name.clone(),
+                                            source_type_descriptor(
+                                                &field.ty,
+                                                module_path,
+                                                &named_types,
+                                            )?,
+                                        )
+                                        .map_err(anyhow::Error::from)
+                                    })
+                                    .collect::<anyhow::Result<Vec<_>>>()?,
+                            ),
+                        )?;
+                        push_source_type(builder, interface.as_deref(), definition);
+                    }
+                    ItemKind::Enum { name, variants, .. } => {
+                        let cases = variants
                         .iter()
                         .map(|variant| {
                             let payload = match &variant.fields {
@@ -150,7 +204,7 @@ pub fn source_module_descriptors(
                                 EnumVariantFields::Tuple(types) if types.len() == 1 => Some(
                                     source_type_descriptor(
                                         &types[0],
-                                        &module.module_path,
+                                        module_path,
                                         &named_types,
                                     )?,
                                 ),
@@ -160,7 +214,7 @@ pub fn source_module_descriptors(
                                         .map(|ty| {
                                             source_type_descriptor(
                                                 ty,
-                                                &module.module_path,
+                                                module_path,
                                                 &named_types,
                                             )
                                         })
@@ -178,60 +232,61 @@ pub fn source_module_descriptors(
                                 .map_err(anyhow::Error::from)
                         })
                         .collect::<anyhow::Result<Vec<_>>>()?;
-                    let definition = TypeDefinitionDescriptor::new(
-                        named_types
-                            .get(&(module.module_path.clone(), name.name.clone()))
-                            .expect("public type name was indexed")
-                            .clone(),
-                        TypeDefinitionKind::Variant(cases),
-                    )?;
-                    push_source_type(builder, interface.as_deref(), definition);
+                        let definition = TypeDefinitionDescriptor::new(
+                            named_types
+                                .get(&(module_path.to_vec(), name.name.clone()))
+                                .expect("public type name was indexed")
+                                .clone(),
+                            TypeDefinitionKind::Variant(cases),
+                        )?;
+                        push_source_type(builder, interface.as_deref(), definition);
+                    }
+                    ItemKind::TypeAlias { name, ty } => {
+                        let definition = TypeDefinitionDescriptor::new(
+                            named_types
+                                .get(&(module_path.to_vec(), name.name.clone()))
+                                .expect("public type name was indexed")
+                                .clone(),
+                            TypeDefinitionKind::Alias(source_type_descriptor(
+                                ty,
+                                module_path,
+                                &named_types,
+                            )?),
+                        )?;
+                        push_source_type(builder, interface.as_deref(), definition);
+                    }
+                    ItemKind::Mod { .. }
+                    | ItemKind::ExternBlock { .. }
+                    | ItemKind::Use { .. }
+                    | ItemKind::Trait(_)
+                    | ItemKind::Impl(_) => {}
                 }
-                ItemKind::TypeAlias { name, ty } => {
-                    let definition = TypeDefinitionDescriptor::new(
-                        named_types
-                            .get(&(module.module_path.clone(), name.name.clone()))
-                            .expect("public type name was indexed")
-                            .clone(),
-                        TypeDefinitionKind::Alias(source_type_descriptor(
-                            ty,
-                            &module.module_path,
-                            &named_types,
-                        )?),
-                    )?;
-                    push_source_type(builder, interface.as_deref(), definition);
-                }
-                ItemKind::Mod { .. }
-                | ItemKind::ExternBlock { .. }
-                | ItemKind::Use { .. }
-                | ItemKind::Trait(_)
-                | ItemKind::Impl(_) => {}
             }
         }
-    }
 
-    builders
-        .into_iter()
-        .map(|(name, builder)| {
-            let interfaces = builder
-                .interfaces
-                .into_iter()
-                .map(|(name, interface)| {
-                    InterfaceDescriptor::new(name, interface.functions)?
-                        .with_types(interface.types)
-                        .map_err(anyhow::Error::from)
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            ModuleDescriptor::new(
-                name,
-                package.manifest.package.version.clone(),
-                builder.functions,
-                interfaces,
-            )?
-            .with_types(builder.types)
-            .map_err(Into::into)
-        })
-        .collect()
+        builders
+            .into_iter()
+            .map(|(name, builder)| {
+                let interfaces = builder
+                    .interfaces
+                    .into_iter()
+                    .map(|(name, interface)| {
+                        InterfaceDescriptor::new(name, interface.functions)?
+                            .with_types(interface.types)
+                            .map_err(anyhow::Error::from)
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                ModuleDescriptor::new(
+                    name,
+                    package.package.version.clone(),
+                    builder.functions,
+                    interfaces,
+                )?
+                .with_types(builder.types)
+                .map_err(Into::into)
+            })
+            .collect()
+    }
 }
 
 fn push_source_type(
@@ -250,9 +305,8 @@ fn push_source_type(
     }
 }
 
-fn package_type_name(package: &ResolvedPackage, module_path: &[String], name: &str) -> String {
+fn package_type_name(package: &PackageManifest, module_path: &[String], name: &str) -> String {
     let package = package
-        .manifest
         .package
         .name
         .chars()

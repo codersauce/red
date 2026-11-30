@@ -33,6 +33,42 @@ fn resolve(directory: &Path) -> ResolvedPackage {
 }
 
 #[test]
+fn conditional_declarations_select_the_same_executable_and_public_source_modules() {
+    let directory = write_package(
+        "#[cfg(test)] mod extra; mod util; fn main()->i32 { util::value() }",
+        &[
+            (
+                "util.hk",
+                "#[cfg(not(test))] pub fn value() -> i32 {1} #[cfg(test)] pub fn value() -> i32 {2}",
+            ),
+            ("extra.hk", "mod nested; pub fn parent() -> i32 {3}"),
+            ("extra/nested.hk", "pub fn value() -> i32 {4}"),
+        ],
+    );
+    let package = resolve(directory.path());
+    for checked in [true, false] {
+        for enables_test in [true, false] {
+            let mut builder = Engine::<()>::builder().typecheck(checked);
+            if enables_test {
+                builder = builder.cfg_flag("test");
+            }
+            let engine = builder.build().unwrap();
+            let compiled = engine.compile_package(&package).unwrap();
+            let mut vm = engine.instantiate(compiled, ()).unwrap();
+            assert_eq!(
+                vm.call("main", &[]).unwrap(),
+                OwnedValue::I64(if enables_test { 2 } else { 1 })
+            );
+            assert_eq!(vm.call("extra::nested::value", &[]).is_ok(), enables_test);
+            let script = engine
+                .compile_source("single", "single.hk", "#[cfg(test)] fn main()->i32{1}")
+                .unwrap();
+            assert_eq!(script.program().main_signature().is_some(), enables_test);
+        }
+    }
+}
+
+#[test]
 fn unanchored_imports_prefer_registered_roots_and_anchors_select_children() {
     let directory = write_package(
         "mod util; mod shared;",

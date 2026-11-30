@@ -103,7 +103,7 @@ impl CompiledProgram {
         }
 
         let mut compiler = Compiler::new(name, options, Vec::new())?;
-        compiler.add(source_file, Cow::Owned(file), None)?;
+        compiler.add(source_file, Cow::Owned(file), None, None)?;
         compiler.finish()
     }
 
@@ -116,7 +116,12 @@ impl CompiledProgram {
         package: &ResolvedPackage,
         options: &CompileOptions,
     ) -> anyhow::Result<Self> {
-        let source_modules = source_module_descriptors(package)?;
+        let selection = package.select_sources(
+            options
+                .semantic_profile
+                .executable_flags(&options.cfg_flags),
+        );
+        let source_modules = selection.descriptors(&package.manifest)?;
         let external_names = options
             .modules
             .iter()
@@ -153,11 +158,19 @@ impl CompiledProgram {
                     options.limits.max_top_level_items
                 );
             }
+            let Some(selected) = selection.get(&module.module_path) else {
+                continue;
+            };
             let source = SourceFile::new(
                 module.display_path.to_string_lossy().into_owned(),
                 Arc::clone(&module.source),
             );
-            compiler.add(source, Cow::Borrowed(&module.syntax), Some(module))?;
+            compiler.add(
+                source,
+                Cow::Borrowed(&module.syntax),
+                Some(selected),
+                Some(module),
+            )?;
         }
         compiler.finish()
     }
@@ -215,9 +228,18 @@ impl<'a> Compiler<'a> {
     fn add(
         &mut self,
         source: SourceFile,
-        file: Cow<'_, File>,
+        syntax: Cow<'_, File>,
+        selected: Option<&File>,
         module: Option<&SourceModule>,
     ) -> anyhow::Result<()> {
+        let file = match selected {
+            Some(file) => Cow::Borrowed(file),
+            None => syntax.configured(
+                self.options
+                    .semantic_profile
+                    .executable_flags(&self.options.cfg_flags),
+            ),
+        };
         let path = module.map_or(&[][..], |m| m.module_path.as_slice());
         let module_name = module.map(SourceModule::qualified_name);
         let (semantic, context) = self.check(&source, &file, path, module_name.as_deref());
@@ -247,7 +269,7 @@ impl<'a> Compiler<'a> {
         if path.is_empty() {
             self.root = Some(RootModule {
                 source,
-                syntax: Arc::new(file.into_owned()),
+                syntax: Arc::new(syntax.into_owned()),
                 semantic,
             });
         }

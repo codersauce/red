@@ -2,6 +2,8 @@
 
 pub mod source;
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -1107,6 +1109,57 @@ pub struct File {
     pub items: Vec<Item>,
 }
 
+/// Evaluate a cfg predicate against a set of enabled flags.
+fn evaluate_cfg(predicate: &CfgPredicate, flags: &HashSet<String>) -> bool {
+    match predicate {
+        CfgPredicate::Flag(name) => flags.contains(name),
+        CfgPredicate::KeyValue { key, value } => {
+            // For key-value predicates like cfg(feature = "foo"),
+            // check if the flag "feature=foo" is enabled
+            let combined = format!("{}={}", key, value);
+            flags.contains(&combined)
+        }
+        CfgPredicate::All(predicates) => predicates.iter().all(|p| evaluate_cfg(p, flags)),
+        CfgPredicate::Any(predicates) => predicates.iter().any(|p| evaluate_cfg(p, flags)),
+        CfgPredicate::Not(predicate) => !evaluate_cfg(predicate, flags),
+    }
+}
+
+impl Item {
+    /// Whether the item's condition is satisfied by the enabled flags.
+    pub fn is_enabled(&self, flags: &HashSet<String>) -> bool {
+        self.cfg_predicate()
+            .is_none_or(|predicate| evaluate_cfg(predicate, flags))
+    }
+}
+
+impl File {
+    /// Select active items, borrowing the syntax when all items are enabled.
+    /// None selects the full physical file for source inspection.
+    pub fn configured(&self, flags: Option<&HashSet<String>>) -> Cow<'_, Self> {
+        let Some(flags) = flags else {
+            return Cow::Borrowed(self);
+        };
+        if self.items.iter().all(|item| item.is_enabled(flags)) {
+            Cow::Borrowed(self)
+        } else {
+            Cow::Owned(File {
+                items: self
+                    .items
+                    .iter()
+                    .filter(|i| i.is_enabled(flags))
+                    .cloned()
+                    .collect(),
+            })
+        }
+    }
+}
+
+/// Return an owned file containing only enabled items.
+pub fn filter_items_by_cfg(file: &File, flags: &HashSet<String>) -> File {
+    file.configured(Some(flags)).into_owned()
+}
+
 // ============================================================================
 // File Path Setting
 // ============================================================================
@@ -1481,6 +1534,14 @@ impl SetFilePath for Stmt {
                     else_b.set_file_path(file);
                 }
             }
+        }
+    }
+}
+
+impl SetFilePath for File {
+    fn set_file_path(&mut self, file: Arc<str>) {
+        for item in &mut self.items {
+            item.set_file_path(Arc::clone(&file));
         }
     }
 }

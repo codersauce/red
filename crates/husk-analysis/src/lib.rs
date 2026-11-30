@@ -15,8 +15,8 @@ use std::sync::Arc;
 use anyhow::Context;
 use husk_ast::{File, SetFilePath, Span};
 use husk_package::{
-    PackageLimits, ResolvedPackage, discover_manifest, module_declaration_ast,
-    source_module_descriptors,
+    PackageLimits, PackageManifest, ResolvedPackage, SourceSelection, discover_manifest,
+    module_declaration_ast,
 };
 use husk_semantic::{
     HoverInfo, SemanticOptions, SemanticProfile, SemanticResult, analyze_for_navigation,
@@ -39,7 +39,7 @@ pub enum DiagnosticSeverity {
 }
 
 /// One parser, semantic, package, or extension diagnostic.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalysisDiagnostic {
     pub code: String,
     pub message: String,
@@ -50,6 +50,8 @@ pub struct AnalysisDiagnostic {
 
 /// Immutable source and analysis products for one document revision.
 pub struct Document {
+    overlay: bool,
+    disabled: Vec<std::ops::Range<usize>>,
     path: PathBuf,
     module_path: Vec<String>,
     version: i32,
@@ -64,6 +66,15 @@ pub struct Document {
 }
 
 impl Document {
+    /// Whether a byte lies in enabled source for the current profile.
+    pub fn is_active(&self, byte: usize) -> bool {
+        !self.disabled.iter().any(|r| r.contains(&byte))
+    }
+
+    pub fn is_overlay(&self) -> bool {
+        self.overlay
+    }
+
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -153,8 +164,45 @@ impl Document {
     }
 }
 
+struct PackageGraph {
+    manifest: PackageManifest,
+    paths: HashSet<PathBuf>,
+}
+
+impl PackageGraph {
+    fn select(
+        &self,
+        documents: &BTreeMap<PathBuf, Document>,
+        flags: Option<&HashSet<String>>,
+    ) -> (anyhow::Result<Vec<ModuleDescriptor>>, HashSet<PathBuf>) {
+        let selection = SourceSelection::new(
+            self.paths
+                .iter()
+                .filter_map(|path| documents.get(path))
+                .map(|doc| (doc.module_path.as_slice(), &doc.syntax)),
+            flags,
+        );
+        let inactive = self
+            .paths
+            .iter()
+            .filter(|path| {
+                documents
+                    .get(*path)
+                    .is_some_and(|doc| selection.get(&doc.module_path).is_none())
+            })
+            .cloned()
+            .collect();
+        (selection.descriptors(&self.manifest), inactive)
+    }
+}
+
 /// Mutable analysis state for one LSP workspace.
 pub struct Workspace {
+    surface_revision: u64,
+    package: Option<PackageGraph>,
+    inactive: HashSet<PathBuf>,
+    descriptors: Vec<ModuleDescriptor>,
+    external_declarations: Vec<File>,
     root: PathBuf,
     profile: SemanticProfile,
     cfg_flags: HashSet<String>,
@@ -172,7 +220,18 @@ impl Workspace {
             .as_ref()
             .canonicalize()
             .with_context(|| format!("resolve Husk workspace `{}`", root.as_ref().display()))?;
-        let mut workspace = Self {
+        let mut workspace = Self::empty(root, profile);
+        workspace.refresh_disk()?;
+        Ok(workspace)
+    }
+
+    fn empty(root: PathBuf, profile: SemanticProfile) -> Self {
+        Self {
+            package: None,
+            surface_revision: 0,
+            inactive: HashSet::new(),
+            descriptors: Vec::new(),
+            external_declarations: Vec::new(),
             root,
             profile,
             cfg_flags: HashSet::new(),
@@ -181,9 +240,7 @@ impl Workspace {
             external_modules: Vec::new(),
             documents: BTreeMap::new(),
             package_diagnostics: Vec::new(),
-        };
-        workspace.refresh_disk()?;
-        Ok(workspace)
+        }
     }
 
     #[must_use]
@@ -196,9 +253,15 @@ impl Workspace {
         self.profile
     }
 
+    /// Changes whenever an edit or configuration refresh invalidates other documents.
+    pub fn surface_revision(&self) -> u64 {
+        self.surface_revision
+    }
+
     pub fn set_profile(&mut self, profile: SemanticProfile) {
         if self.profile != profile {
             self.profile = profile;
+            self.update_surface();
             self.reanalyze();
         }
     }
@@ -207,20 +270,21 @@ impl Workspace {
         let flags = flags.into_iter().collect();
         if self.cfg_flags != flags {
             self.cfg_flags = flags;
+            self.update_surface();
             self.reanalyze();
         }
     }
 
     /// Replace the external typed module surface visible to every document.
     pub fn set_external_modules(&mut self, modules: Vec<ModuleDescriptor>) -> anyhow::Result<()> {
-        let mut declarations = self.package_declarations().unwrap_or_default();
-        declarations.extend(self.trusted_declarations.iter().cloned());
+        let mut declarations = Vec::new();
         for module in &modules {
             module.validate()?;
             declarations.push(module_declaration_ast(module)?);
         }
         self.external_modules = modules;
-        self.declarations = declarations;
+        self.external_declarations = declarations;
+        self.set_host_declarations();
         self.reanalyze();
         Ok(())
     }
@@ -249,8 +313,9 @@ impl Workspace {
             );
         }
         self.trusted_declarations = trusted;
-        let modules = self.external_modules.clone();
-        self.set_external_modules(modules)
+        self.set_host_declarations();
+        self.reanalyze();
+        Ok(())
     }
 
     #[must_use]
@@ -280,13 +345,39 @@ impl Workspace {
         text: impl Into<Arc<str>>,
     ) -> anyhow::Result<&Document> {
         let path = normalize_path(path.as_ref());
+        if self.insert_text(&path, version, text.into(), true)? {
+            if self
+                .package
+                .as_ref()
+                .is_some_and(|p| p.paths.contains(&path))
+                && self.update_surface()
+            {
+                self.reanalyze();
+            } else {
+                let doc = self.documents.get_mut(&path).expect("just inserted");
+                if self.inactive.contains(&path) {
+                    doc.clear_analysis()
+                } else {
+                    doc.analyze(self.profile, &self.cfg_flags, &self.declarations);
+                }
+            }
+        }
+        Ok(&self.documents[&path])
+    }
+
+    fn insert_text(
+        &mut self,
+        path: &Path,
+        version: i32,
+        text: Arc<str>,
+        overlay: bool,
+    ) -> anyhow::Result<bool> {
         anyhow::ensure!(
             path.starts_with(&self.root),
             "Husk document `{}` is outside workspace `{}`",
             path.display(),
             self.root.display()
         );
-        let text = text.into();
         anyhow::ensure!(
             text.len() <= MAX_DOCUMENT_BYTES,
             "Husk document `{}` is {} bytes; maximum is {}",
@@ -294,37 +385,23 @@ impl Workspace {
             text.len(),
             MAX_DOCUMENT_BYTES
         );
-        if self
-            .documents
-            .get(&path)
-            .is_some_and(|document| document.text.as_ref() == text.as_ref())
+        if let Some(doc) = self.documents.get_mut(path)
+            && doc.text == text
         {
-            let document = self
-                .documents
-                .get_mut(&path)
-                .expect("unchanged document was present immediately above");
-            document.version = version;
-            return Ok(document);
+            doc.overlay = overlay;
+            doc.version = version;
+            return Ok(false);
         }
         let module_path = self
             .documents
-            .get(&path)
+            .get(path)
             .map(|document| document.module_path.clone())
-            .unwrap_or_else(|| infer_module_path(&self.root, &path));
-        let document = analyze_document(
-            path.clone(),
-            module_path,
-            version,
-            text,
-            self.profile,
-            &self.cfg_flags,
-            &self.declarations,
-        );
-        self.documents.insert(path.clone(), document);
-        Ok(self
-            .documents
-            .get(&path)
-            .expect("document was inserted immediately above"))
+            .unwrap_or_else(|| infer_module_path(&self.root, path));
+        let mut doc = Document::parse(path.to_path_buf(), module_path, text);
+        doc.overlay = overlay;
+        doc.version = version;
+        self.documents.insert(path.to_path_buf(), doc);
+        Ok(true)
     }
 
     /// Drop an in-memory revision and reload the on-disk source when present.
@@ -336,65 +413,81 @@ impl Workspace {
             let text = String::from_utf8(bytes)
                 .with_context(|| format!("Husk document `{}` is not UTF-8", path.display()))?;
             self.update(&path, 0, Arc::<str>::from(text))?;
+            self.documents
+                .get_mut(&path)
+                .expect("reloaded document")
+                .overlay = false;
         } else {
             self.documents.remove(&path);
+            if self
+                .package
+                .as_ref()
+                .is_some_and(|p| p.paths.contains(&path))
+                && self.update_surface()
+            {
+                self.reanalyze();
+            }
         }
         Ok(())
     }
 
     /// Reload source and package declarations without changing open overlays.
     pub fn refresh_disk(&mut self) -> anyhow::Result<()> {
-        self.package_diagnostics.clear();
-        let existing = self
-            .documents
-            .iter()
-            .filter(|(_, document)| document.version > 0)
-            .map(|(path, document)| (path.clone(), document.version, Arc::clone(&document.text)))
-            .collect::<Vec<_>>();
-        self.documents.clear();
-
-        match discover_manifest(&self.root) {
-            Ok(manifest) => match ResolvedPackage::open(&manifest, PackageLimits::default()) {
-                Ok(package) => {
-                    let source_descriptors = source_module_descriptors(&package)?;
-                    self.declarations = source_descriptors
-                        .iter()
-                        .map(module_declaration_ast)
-                        .collect::<anyhow::Result<Vec<_>>>()?;
-                    self.declarations
-                        .extend(self.trusted_declarations.iter().cloned());
-                    self.declarations.extend(
-                        self.external_modules
-                            .iter()
-                            .map(module_declaration_ast)
-                            .collect::<anyhow::Result<Vec<_>>>()?,
-                    );
-                    for module in package.modules {
-                        self.insert_disk_document(
-                            module.canonical_path,
-                            module.module_path,
-                            module.source,
-                        );
-                    }
-                }
-                Err(error) => {
-                    self.package_diagnostics.push(AnalysisDiagnostic {
-                        code: "HUSK-PKG0001".to_string(),
-                        message: error.to_string(),
-                        span: 0..0,
-                        severity: DiagnosticSeverity::Error,
-                        source: "husk-package",
-                    });
-                    self.load_loose_sources()?;
-                }
-            },
-            Err(_) => self.load_loose_sources()?,
+        let mut next = Self::empty(self.root.clone(), self.profile);
+        next.surface_revision = self.surface_revision;
+        next.cfg_flags = self.cfg_flags.clone();
+        next.load_disk()?;
+        for doc in self.documents.values().filter(|doc| doc.overlay) {
+            next.insert_text(&doc.path, doc.version, Arc::clone(&doc.text), true)?;
         }
-
-        for (path, version, text) in existing {
-            self.update(path, version, text)?;
-        }
+        next.trusted_declarations = std::mem::take(&mut self.trusted_declarations);
+        next.external_modules = std::mem::take(&mut self.external_modules);
+        next.external_declarations = std::mem::take(&mut self.external_declarations);
+        next.set_host_declarations();
+        next.update_surface();
+        next.reanalyze();
+        *self = next;
         Ok(())
+    }
+
+    fn load_disk(&mut self) -> anyhow::Result<()> {
+        let Ok(manifest) = discover_manifest(&self.root) else {
+            return self.load_loose_sources();
+        };
+        let package = match ResolvedPackage::open(&manifest, PackageLimits::default()) {
+            Ok(package) => package,
+            Err(error) => {
+                self.package_error(error);
+                return self.load_loose_sources();
+            }
+        };
+        for module in package.modules {
+            self.documents.insert(
+                module.canonical_path.clone(),
+                Document::from_syntax(
+                    module.canonical_path,
+                    module.module_path,
+                    module.source,
+                    module.syntax,
+                    Vec::new(),
+                ),
+            );
+        }
+        self.package = Some(PackageGraph {
+            manifest: package.manifest,
+            paths: self.documents.keys().cloned().collect(),
+        });
+        Ok(())
+    }
+
+    fn package_error(&mut self, error: impl std::fmt::Display) {
+        self.package_diagnostics.push(AnalysisDiagnostic {
+            code: "HUSK-PKG0001".into(),
+            message: error.to_string(),
+            span: 0..0,
+            severity: DiagnosticSeverity::Error,
+            source: "husk-package",
+        });
     }
 
     #[must_use]
@@ -424,6 +517,46 @@ impl Workspace {
     #[must_use]
     pub fn symbol_named(&self, name: &str) -> Option<(&Document, &Symbol)> {
         self.find_named(name, |_| true)
+    }
+
+    /// Validate spelling against source syntax and, for public signatures,
+    /// the typed export contract consumed by external modules.
+    pub fn validate_rename(
+        &self,
+        document: &Document,
+        symbol: &Symbol,
+        new_name: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            husk_lexer::is_valid_identifier(new_name),
+            "`{new_name}` is not a valid Husk identifier"
+        );
+        if self
+            .package
+            .as_ref()
+            .is_some_and(|pkg| pkg.paths.contains(document.path()))
+            && !document.module_path().is_empty()
+            && document.syntax.items.iter().any(|item| {
+                if item.visibility != husk_ast::Visibility::Public {
+                    return false;
+                }
+                match &item.kind {
+                    husk_ast::ItemKind::Fn { name, params, .. } => {
+                        name.span.range == symbol.span
+                            || params.iter().any(|p| p.name.span.range == symbol.span)
+                    }
+                    husk_ast::ItemKind::Struct { .. }
+                    | husk_ast::ItemKind::Enum { .. }
+                    | husk_ast::ItemKind::TypeAlias { .. } => {
+                        item.span.range.contains(&symbol.span.start)
+                    }
+                    _ => false,
+                }
+            })
+        {
+            husk_types::validate_identifier(new_name, "exported symbol")?;
+        }
+        Ok(())
     }
 
     pub fn nonlocal_named(&self, name: &str) -> Option<(&Document, &Symbol)> {
@@ -510,29 +643,7 @@ impl Workspace {
         symbols
     }
 
-    fn insert_disk_document(&mut self, path: PathBuf, module_path: Vec<String>, text: Arc<str>) {
-        let document = analyze_document(
-            path.clone(),
-            module_path,
-            0,
-            text,
-            self.profile,
-            &self.cfg_flags,
-            &self.declarations,
-        );
-        self.documents.insert(path, document);
-    }
-
     fn load_loose_sources(&mut self) -> anyhow::Result<()> {
-        self.declarations.clear();
-        self.declarations
-            .extend(self.trusted_declarations.iter().cloned());
-        self.declarations.extend(
-            self.external_modules
-                .iter()
-                .map(module_declaration_ast)
-                .collect::<anyhow::Result<Vec<_>>>()?,
-        );
         let mut paths = Vec::new();
         collect_husk_files(&self.root, &mut paths)?;
         paths.sort();
@@ -554,129 +665,190 @@ impl Workspace {
             );
             let text = String::from_utf8(bytes)
                 .with_context(|| format!("Husk document `{}` is not UTF-8", path.display()))?;
-            self.insert_disk_document(
-                path.clone(),
-                infer_module_path(&self.root, &path),
-                Arc::from(text),
-            );
+            self.insert_text(&path, 0, Arc::from(text), false)?;
         }
         Ok(())
     }
 
-    fn package_declarations(&self) -> anyhow::Result<Vec<File>> {
-        let Ok(manifest) = discover_manifest(&self.root) else {
-            return Ok(Vec::new());
+    fn set_host_declarations(&mut self) {
+        self.declarations.truncate(self.descriptors.len());
+        self.declarations
+            .extend(self.trusted_declarations.iter().cloned());
+        self.declarations
+            .extend(self.external_declarations.iter().cloned());
+    }
+
+    /// Only a change to the exported surface or module reachability needs
+    /// workspace-wide analysis after an edit.
+    fn update_surface(&mut self) -> bool {
+        let Some(package) = &self.package else {
+            return false;
         };
-        let package = ResolvedPackage::open(manifest, PackageLimits::default())?;
-        source_module_descriptors(&package)?
+        let (descriptors, inactive) = package.select(
+            &self.documents,
+            self.profile.executable_flags(&self.cfg_flags),
+        );
+        let changed = self.inactive != inactive;
+        self.inactive = inactive;
+        let previous = std::mem::take(&mut self.package_diagnostics);
+        let descriptors = descriptors.unwrap_or_else(|error| {
+            self.package_error(error);
+            Vec::new()
+        });
+        if descriptors == self.descriptors {
+            return changed || previous != self.package_diagnostics;
+        }
+        match descriptors
             .iter()
             .map(module_declaration_ast)
-            .collect()
+            .collect::<anyhow::Result<Vec<_>>>()
+        {
+            Ok(decls) => {
+                self.descriptors = descriptors;
+                self.declarations = decls;
+            }
+            Err(error) => {
+                self.package_error(error);
+                self.descriptors.clear();
+                self.declarations.clear();
+            }
+        }
+        self.set_host_declarations();
+        true
     }
 
     fn reanalyze(&mut self) {
-        let documents = std::mem::take(&mut self.documents);
-        self.documents = documents
-            .into_iter()
-            .map(|(path, document)| {
-                let analyzed = analyze_document(
-                    path.clone(),
-                    document.module_path,
-                    document.version,
-                    document.text,
-                    self.profile,
-                    &self.cfg_flags,
-                    &self.declarations,
-                );
-                (path, analyzed)
-            })
-            .collect();
+        self.surface_revision = self.surface_revision.wrapping_add(1);
+        for (path, document) in &mut self.documents {
+            if self.inactive.contains(path) {
+                document.clear_analysis();
+            } else {
+                document.analyze(self.profile, &self.cfg_flags, &self.declarations);
+            }
+        }
     }
 }
 
-fn analyze_document(
-    path: PathBuf,
-    module_path: Vec<String>,
-    version: i32,
-    text: Arc<str>,
-    profile: SemanticProfile,
-    cfg_flags: &HashSet<String>,
-    declarations: &[File],
-) -> Document {
-    let parsed = husk_parser::parse_str(&text);
-    let mut syntax = parsed
-        .file
-        .expect("the recovery parser always returns a Husk file");
-    let ast_path = Arc::<str>::from(path.to_string_lossy().as_ref());
-    for item in &mut syntax.items {
-        item.set_file_path(Arc::clone(&ast_path));
-    }
-    let mut diagnostics = parsed
-        .errors
-        .into_iter()
-        .map(|error| AnalysisDiagnostic {
-            code: "HUSK-P0001".to_string(),
-            message: error.message,
-            span: error.span.range,
-            severity: DiagnosticSeverity::Error,
-            source: "husk-parser",
-        })
-        .collect::<Vec<_>>();
-    let (semantic, local_syntax) = analyze_for_navigation(
-        &syntax,
-        declarations,
-        SemanticOptions {
-            prelude: true,
-            cfg_flags: cfg_flags.clone(),
-            profile,
-            module_path: module_path.clone(),
-        },
-    );
-    diagnostics.extend(
-        semantic
-            .symbols
+impl Document {
+    fn parse(path: PathBuf, module_path: Vec<String>, text: Arc<str>) -> Self {
+        let parsed = husk_parser::parse_str(&text);
+        let syntax = parsed
+            .file
+            .expect("the recovery parser always returns a Husk file");
+        let diagnostics = parsed
             .errors
-            .iter()
-            .chain(&semantic.type_errors)
+            .into_iter()
             .map(|error| AnalysisDiagnostic {
-                code: "HUSK-T0001".to_string(),
-                message: error.message.clone(),
-                span: error.span.range.clone(),
+                code: "HUSK-P0001".to_string(),
+                message: error.message,
+                span: error.span.range,
                 severity: DiagnosticSeverity::Error,
-                source: "husk-semantic",
-            }),
-    );
-    diagnostics.sort_by(|left, right| {
-        left.span
-            .start
-            .cmp(&right.span.start)
-            .then_with(|| left.span.end.cmp(&right.span.end))
-            .then_with(|| left.message.cmp(&right.message))
-    });
-    diagnostics.dedup_by(|left, right| {
-        left.code == right.code && left.message == right.message && left.span == right.span
-    });
-    let (symbols, occurrences) = symbols::extract_symbols(
-        &path,
-        &module_path,
-        &text,
-        &syntax,
-        &semantic,
-        &local_syntax,
-    );
-    let line_index = LineIndex::new(&text);
-    Document {
-        path,
-        module_path,
-        version,
-        text,
-        syntax,
-        line_index,
-        semantic,
-        diagnostics,
-        symbols,
-        occurrences,
-        shorthand_fields: local_syntax.shorthand_fields,
+                source: "husk-parser",
+            })
+            .collect::<Vec<_>>();
+        Self::from_syntax(path, module_path, text, syntax, diagnostics)
+    }
+
+    fn from_syntax(
+        path: PathBuf,
+        module_path: Vec<String>,
+        text: Arc<str>,
+        mut syntax: File,
+        diagnostics: Vec<AnalysisDiagnostic>,
+    ) -> Self {
+        syntax.set_file_path(Arc::from(path.to_string_lossy().as_ref()));
+        let line_index = LineIndex::new(&text);
+        Self {
+            overlay: false,
+            disabled: Vec::new(),
+            path,
+            module_path,
+            text,
+            syntax,
+            diagnostics,
+            line_index,
+            version: 0,
+            semantic: SemanticResult::default(),
+            symbols: Vec::new(),
+            occurrences: Vec::new(),
+            shorthand_fields: HashSet::new(),
+        }
+    }
+
+    fn clear_analysis(&mut self) {
+        self.disabled.clear();
+        self.disabled.push(0..self.text.len() + 1);
+        self.semantic = SemanticResult::default();
+        self.symbols.clear();
+        self.occurrences.clear();
+        self.shorthand_fields.clear();
+        self.diagnostics.retain(|d| d.source == "husk-parser");
+    }
+
+    fn analyze(
+        &mut self,
+        profile: SemanticProfile,
+        cfg_flags: &HashSet<String>,
+        declarations: &[File],
+    ) {
+        let diagnostics = &mut self.diagnostics;
+        diagnostics.retain(|d| d.source == "husk-parser");
+        let syntax = self.syntax.configured(profile.executable_flags(cfg_flags));
+        self.disabled.clear();
+        if let std::borrow::Cow::Owned(_) = syntax {
+            self.disabled.extend(
+                self.syntax
+                    .items
+                    .iter()
+                    .filter(|i| !i.is_enabled(cfg_flags))
+                    .map(|i| i.span.range.clone()),
+            );
+        }
+
+        let (semantic, local_syntax) = analyze_for_navigation(
+            &syntax,
+            declarations,
+            SemanticOptions {
+                prelude: true,
+                cfg_flags: cfg_flags.clone(),
+                profile,
+                module_path: self.module_path.clone(),
+            },
+        );
+        diagnostics.extend(
+            semantic
+                .symbols
+                .errors
+                .iter()
+                .chain(&semantic.type_errors)
+                .map(|error| AnalysisDiagnostic {
+                    code: "HUSK-T0001".to_string(),
+                    message: error.message.clone(),
+                    span: error.span.range.clone(),
+                    severity: DiagnosticSeverity::Error,
+                    source: "husk-semantic",
+                }),
+        );
+        diagnostics.sort_by(|left, right| {
+            left.span
+                .start
+                .cmp(&right.span.start)
+                .then_with(|| left.span.end.cmp(&right.span.end))
+                .then_with(|| left.message.cmp(&right.message))
+        });
+        diagnostics.dedup_by(|left, right| {
+            left.code == right.code && left.message == right.message && left.span == right.span
+        });
+        (self.symbols, self.occurrences) = symbols::extract_symbols(
+            &self.path,
+            &self.module_path,
+            &self.text,
+            &syntax,
+            &semantic,
+            &local_syntax,
+        );
+        self.semantic = semantic;
+        self.shorthand_fields = local_syntax.shorthand_fields;
     }
 }
 
@@ -836,6 +1008,51 @@ mod tests {
             workspace.document(&path).unwrap().symbols().as_ptr(),
             original_symbols
         );
+    }
+
+    #[test]
+    fn active_package_declarations_follow_flags_and_unsaved_exports() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main.hk");
+        let child = root.path().join("extra.hk");
+        fs::write(
+            root.path().join("Husk.toml"),
+            "schema_version=1\n[package]\nname='demo'\nversion='0.1.0'\nentry='main.hk'\n",
+        )
+        .unwrap();
+        fs::write(
+            &main,
+            "#[cfg(test)] mod extra; #[cfg(test)] fn run()->i32 { extra::answer(1) }",
+        )
+        .unwrap();
+        fs::write(&child, "pub fn old() {} ").unwrap();
+        let mut workspace = Workspace::open(root.path(), SemanticProfile::Native).unwrap();
+        assert!(workspace.package_diagnostics().is_empty());
+        assert!(workspace.symbol_named("old").is_none());
+        assert!(workspace.symbol_named("run").is_none());
+        workspace.set_cfg_flags(["test".into()]);
+        assert!(workspace.symbol_named("run").is_some());
+        assert!(workspace.symbol_named("old").is_some());
+        assert!(!workspace.document(&main).unwrap().diagnostics().is_empty());
+        workspace
+            .update(
+                &child,
+                0,
+                "pub fn answer(arg:i32)->i32 { let value=arg; value }",
+            )
+            .unwrap();
+        workspace.refresh_disk().unwrap();
+        assert!(workspace.document(&main).unwrap().diagnostics().is_empty());
+        let (doc, parameter) = workspace.symbol_named("arg").unwrap();
+        assert!(workspace.validate_rename(doc, parameter, "café").is_err());
+        let (doc, local) = workspace.symbol_named("value").unwrap();
+        assert!(workspace.validate_rename(doc, local, "café").is_ok());
+        workspace.set_cfg_flags([]);
+        assert!(workspace.symbol_named("answer").is_none());
+        workspace.set_cfg_flags(["test".into()]);
+        workspace.close(&child).unwrap();
+        assert!(workspace.symbol_named("answer").is_none());
+        assert!(!workspace.document(&main).unwrap().diagnostics().is_empty());
     }
 
     #[test]

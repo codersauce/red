@@ -177,6 +177,10 @@ impl Server {
     }
 
     fn handle_notification(&mut self, method: &str, params: Value) -> anyhow::Result<Vec<Value>> {
+        let revision = self
+            .workspace
+            .as_ref()
+            .map_or(0, Workspace::surface_revision);
         match method {
             "initialized" => Ok(Vec::new()),
             "exit" => {
@@ -203,7 +207,7 @@ impl Server {
                 let text = required_str(item, "text")?;
                 self.workspace_mut()?
                     .update(&path, version, Arc::<str>::from(text))?;
-                Ok(vec![self.publish_diagnostics(&path)?])
+                self.publish_after(revision, Some(&path))
             }
             "textDocument/didChange" => {
                 let document = params
@@ -221,20 +225,22 @@ impl Server {
                     .and_then(Value::as_array)
                     .context("didChange omitted contentChanges")?;
                 self.apply_changes(&path, version, changes)?;
-                Ok(vec![self.publish_diagnostics(&path)?])
+                self.publish_after(revision, Some(&path))
             }
             "textDocument/didClose" => {
                 let uri = text_document_uri(&params)?;
                 let path = file_path(uri)?;
                 self.workspace_mut()?.close(&path)?;
-                Ok(vec![notification(
+                let mut notifications = self.publish_after(revision, None)?;
+                notifications.push(notification(
                     "textDocument/publishDiagnostics",
-                    json!({"uri": uri, "diagnostics": []}),
-                )])
+                    json!({"uri":uri,"diagnostics":[]}),
+                ));
+                Ok(notifications)
             }
             "textDocument/didSave" | "workspace/didChangeWatchedFiles" => {
                 self.workspace_mut()?.refresh_disk()?;
-                Ok(Vec::new())
+                self.publish_after(revision, None)
             }
             "workspace/didChangeConfiguration" => {
                 if let Some(profile) = params
@@ -243,18 +249,10 @@ impl Server {
                 {
                     self.workspace_mut()?.set_profile(parse_profile(profile)?);
                 }
-                if let Some(flags) = params
-                    .pointer("/settings/husk/cfgFlags")
-                    .and_then(Value::as_array)
-                {
-                    self.workspace_mut()?.set_cfg_flags(
-                        flags
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(ToString::to_string),
-                    );
+                if let Some(flags) = parse_flags(params.pointer("/settings/husk/cfgFlags")) {
+                    self.workspace_mut()?.set_cfg_flags(flags);
                 }
-                Ok(Vec::new())
+                self.publish_after(revision, None)
             }
             _ => Ok(Vec::new()),
         }
@@ -284,6 +282,9 @@ impl Server {
             }
         });
         let mut workspace = Workspace::open(&root, profile)?;
+        if let Some(flags) = parse_flags(params.pointer("/initializationOptions/cfgFlags")) {
+            workspace.set_cfg_flags(flags);
+        }
         let mut declarations = self.options.trusted_declarations.clone();
         if let Some(extra) = initialization
             .and_then(|options| options.get("declarations"))
@@ -512,6 +513,7 @@ impl Server {
         if !symbol.is_local() && highlights.len() <= 1 {
             highlights = word_occurrences(document.text(), &symbol.name)
                 .into_iter()
+                .filter(|r| document.is_active(r.start))
                 .map(|range| {
                     json!({
                         "range": self.range(document, &range),
@@ -556,10 +558,6 @@ impl Server {
     fn rename(&self, params: Value) -> anyhow::Result<Value> {
         let (path, byte) = self.document_position(&params)?;
         let new_name = required_str(&params, "newName")?;
-        anyhow::ensure!(
-            husk_lexer::is_valid_identifier(new_name),
-            "`{new_name}` is not a valid Husk identifier"
-        );
         let Some((definition_document, symbol, _)) = self.rename_target(&path, byte) else {
             return Ok(Value::Null);
         };
@@ -567,6 +565,8 @@ impl Server {
             !is_dependency_stub(definition_document.path()),
             "external dependency symbols are read-only"
         );
+        self.workspace()?
+            .validate_rename(definition_document, symbol, new_name)?;
         let mut changes = Map::new();
         for occurrence in self.workspace()?.references(&symbol.id) {
             if is_dependency_stub(&occurrence.path) {
@@ -1010,6 +1010,25 @@ impl Server {
         Ok(())
     }
 
+    fn publish_after(&self, revision: u64, edited: Option<&Path>) -> anyhow::Result<Vec<Value>> {
+        let workspace = self.workspace()?;
+        let mut messages = Vec::new();
+        if let Some(path) = edited {
+            messages.push(self.publish_diagnostics(path)?);
+        }
+        if revision != workspace.surface_revision() {
+            let current = edited
+                .and_then(|p| workspace.document(p))
+                .map(Document::path);
+            for doc in workspace.documents().filter(|doc| {
+                doc.is_overlay() && Some(doc.path()) != current && !is_dependency_stub(doc.path())
+            }) {
+                messages.push(self.publish_diagnostics(doc.path())?);
+            }
+        }
+        Ok(messages)
+    }
+
     fn publish_diagnostics(&self, path: &Path) -> anyhow::Result<Value> {
         Ok(notification(
             "textDocument/publishDiagnostics",
@@ -1070,6 +1089,9 @@ impl Server {
             return workspace.definition(&symbol.id);
         }
         let document = workspace.document(path)?;
+        if !document.is_active(byte) {
+            return None;
+        }
         let word = word_at(document.text(), byte)?;
         let qualified =
             qualifier_before(document.text(), byte).map(|qualifier| format!("{qualifier}::{word}"));
@@ -1089,7 +1111,10 @@ impl Server {
             if is_dependency_stub(document.path()) && !include_declaration {
                 continue;
             }
-            for range in word_occurrences(document.text(), name) {
+            for range in word_occurrences(document.text(), name)
+                .into_iter()
+                .filter(|r| document.is_active(r.start))
+            {
                 locations.push(location(document, &range)?);
             }
         }
@@ -1140,6 +1165,16 @@ fn workspace_root(params: &Value) -> anyhow::Result<PathBuf> {
         return Ok(PathBuf::from(path));
     }
     std::env::current_dir().context("resolve default LSP workspace")
+}
+
+fn parse_flags(value: Option<&Value>) -> Option<impl Iterator<Item = String> + '_> {
+    Some(
+        value?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string),
+    )
 }
 
 fn parse_profile(profile: &str) -> anyhow::Result<SemanticProfile> {
@@ -1571,6 +1606,47 @@ mod tests {
             call_context("build(1, nested(2, 3), ", 23),
             Some(("build".to_string(), 2))
         );
+    }
+
+    #[test]
+    fn flag_changes_republish_open_diagnostics_and_disable_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let uri = file_uri(&root.path().canonicalize().unwrap().join("flags.hk")).unwrap();
+        let mut server = Server::new(ServerOptions::default());
+        server
+            .handle_request(
+                "initialize",
+                json!({"rootUri":file_uri(root.path()).unwrap(),
+            "initializationOptions":{"semanticProfile":"native","cfgFlags":["test"]}}),
+            )
+            .unwrap();
+        let published=server.handle_notification("textDocument/didOpen",json!({"textDocument":{
+            "uri":uri,"version":0,"text":"#[cfg(test)] fn mode() { missing; }\n#[cfg(not(test))] fn mode() {}"
+        }})).unwrap();
+        assert!(
+            !published[0]["params"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let changed = server
+            .handle_notification(
+                "workspace/didChangeConfiguration",
+                json!({"settings":{"husk":{"cfgFlags":[]}}}),
+            )
+            .unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(
+            changed[0]["params"],
+            json!({"diagnostics":[],"uri":uri,"version":0})
+        );
+        let target = server
+            .handle_request(
+                "textDocument/prepareRename",
+                json!({"textDocument":{"uri":uri},"position":{"line":0,"character":17}}),
+            )
+            .unwrap();
+        assert!(target.is_null());
     }
 
     #[test]

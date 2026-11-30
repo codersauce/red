@@ -147,9 +147,7 @@ impl<'a> ModuleResolver<'a> {
             .unwrap_or(&canonical)
             .to_path_buf();
         let ast_path = Arc::<str>::from(display_path.to_string_lossy().as_ref());
-        for item in &mut syntax.items {
-            item.set_file_path(Arc::clone(&ast_path));
-        }
+        syntax.set_file_path(ast_path);
         let child_names = syntax
             .items
             .iter()
