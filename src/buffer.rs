@@ -761,33 +761,28 @@ impl Buffer {
 
     /// Saves the buffer contents to its associated file
     pub fn save(&mut self) -> anyhow::Result<String> {
-        if let Some(file) = self.file.clone() {
-            self.save_to_path(&file, /*force*/ false)
-        } else {
-            Err(anyhow::anyhow!("No file name"))
-        }
+        self.write(None, /*force*/ false)
     }
 
     /// Overwrites the associated file only after an explicit forced-save action.
     pub fn force_save(&mut self) -> anyhow::Result<String> {
-        if let Some(file) = self.file.clone() {
-            self.save_to_path(&file, /*force*/ true)
-        } else {
-            Err(anyhow::anyhow!("No file name"))
-        }
+        self.write(None, /*force*/ true)
     }
 
     /// Saves the buffer contents to a new file path
     pub fn save_as(&mut self, new_file_name: &str) -> anyhow::Result<String> {
-        self.save_to_path(new_file_name, /*force*/ false)
+        self.write(Some(new_file_name), /*force*/ false)
     }
 
     /// Overwrites an explicitly requested destination after a forced Save As command.
     pub fn force_save_as(&mut self, new_file_name: &str) -> anyhow::Result<String> {
-        self.save_to_path(new_file_name, /*force*/ true)
+        self.write(Some(new_file_name), /*force*/ true)
     }
 
-    fn save_to_path(&mut self, new_file_name: &str, force: bool) -> anyhow::Result<String> {
+    pub(crate) fn write(&mut self, target: Option<&str>, force: bool) -> anyhow::Result<String> {
+        let new_file_name = target
+            .or(self.file.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("No file name"))?;
         anyhow::ensure!(
             self.directory.is_none(),
             "Directory buffers cannot be written to disk"

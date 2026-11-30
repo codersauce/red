@@ -19,6 +19,7 @@ mod agent_annotations;
 mod agent_continuity;
 mod agent_edit_decision;
 mod agent_lsp;
+mod save;
 pub use crate::action::{
     Action, AgentUnsavedChoice, CaseTransform, GoToLinePosition, SearchDirection,
     SubstituteCommand, SubstituteDecision, ThemeBrowserAction,
@@ -2271,7 +2272,6 @@ pub struct Editor {
     pending_code_action_request: Option<i64>,
     pending_code_action_requests: HashSet<i64>,
     pending_code_action_responses: Vec<ResponseMessage>,
-    pending_lsp_format_saves: HashMap<i64, PendingLspFormatSave>,
     deferred_quit: DeferredQuit,
     pending_lsp_revision_snapshots: HashMap<i64, Vec<(String, u64)>>,
     pending_completions: HashMap<i64, PendingCompletion>,
@@ -2949,9 +2949,25 @@ struct PendingDocumentSymbols {
 
 #[derive(Debug, Clone)]
 struct PendingLspEdit {
+    save: Option<PendingLspFormatSave>,
     buffer_id: BufferId,
     revision: u64,
     uri: String,
+}
+
+impl PendingLspEdit {
+    fn new(buffer_id: BufferId, revision: u64, uri: String) -> Self {
+        Self {
+            buffer_id,
+            revision,
+            uri,
+            save: None,
+        }
+    }
+    fn with_save(mut self, save: PendingLspFormatSave) -> Self {
+        self.save = Some(save);
+        self
+    }
 }
 
 fn changed_char_range(before: &str, after: &str) -> Option<(usize, usize)> {
@@ -3316,25 +3332,6 @@ enum DeferredQuit {
     /// Quit once every one of these buffers finishes its format-on-save.
     AfterSaves(Vec<BufferId>),
     Ready,
-}
-
-enum FormatOnSaveRequest {
-    Pending,
-    Save { warning: Option<String> },
-    Cancelled,
-}
-
-enum ExternalFormatOutcome {
-    NotConfigured,
-    Unavailable { name: String },
-    Unchanged { name: String },
-    Applied { name: String },
-}
-
-struct ExternalFormatOnSave {
-    use_lsp: bool,
-    warning: Option<String>,
-    changed: bool,
 }
 
 impl HistoryEntry {
@@ -4101,7 +4098,6 @@ impl Editor {
             pending_code_action_request: None,
             pending_code_action_requests: HashSet::new(),
             pending_code_action_responses: Vec::new(),
-            pending_lsp_format_saves: HashMap::new(),
             deferred_quit: DeferredQuit::None,
             pending_lsp_revision_snapshots: HashMap::new(),
             pending_completions: HashMap::new(),
@@ -8613,23 +8609,6 @@ impl Editor {
         self.file_picker_cache.invalidate(path);
     }
 
-    /// A failed LSP notification must not turn a successful disk write into a failed save.
-    async fn notify_lsp_saved(&mut self) {
-        let Some(file) = self.current_buffer().file.clone() else {
-            return;
-        };
-        self.tree_paths.file_saved(Path::new(&file));
-        self.file_picker_cache.file_saved(Path::new(&file));
-        let contents = self.current_buffer().contents();
-        if let Err(error) = self.lsp.did_save(&file, &contents).await {
-            log!("[lsp] saved {file}, but didSave failed: {error}");
-            self.set_notification_message(
-                Severity::Warning,
-                Some(format!("file saved, but LSP notification failed: {error}")),
-            );
-        }
-    }
-
     async fn save_current_agent_buffer(
         &mut self,
         root: &Path,
@@ -8674,22 +8653,12 @@ impl Editor {
         };
         match result {
             Ok(message) => {
-                self.resolve_buffer_issues(self.current_buffer().id());
-                self.notify_lsp_saved().await;
+                let index = self.buffer_manager.active_index();
+                self.committed_write(index);
+                self.notify_lsp_saved(index).await;
                 self.sync_inline_change_summaries();
-                if let Some(file) = self.current_buffer().file.clone() {
-                    let _ = self
-                        .plugin_registry
-                        .notify(
-                            runtime,
-                            "file:saved",
-                            json!({
-                                "file": file,
-                                "buffer_index": self.buffer_manager.active_index(),
-                                "document_id": self.current_buffer().id(),
-                            }),
-                        )
-                        .await;
+                if self.buffer_manager[index].file.is_some() {
+                    let _ = self.notify_plugin_saved(index, runtime).await;
                 }
                 json!({ "saved": true, "message": message })
             }
@@ -13938,16 +13907,8 @@ impl Editor {
     }
 
     fn pending_lsp_edit_is_current(&self, pending: &PendingLspEdit) -> bool {
-        self.buffer_manager.iter().any(|buffer| {
-            buffer.id() == pending.buffer_id
-                && buffer.revision() == pending.revision
-                && buffer
-                    .uri()
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    .is_some_and(|uri| uri == pending.uri)
-        })
+        self.lsp_document_index(pending.buffer_id, &pending.uri)
+            .is_some_and(|i| self.buffer_manager[i].revision() == pending.revision)
     }
 
     fn completion_snapshot_is_current(&self, snapshot: &CompletionSnapshot) -> bool {
@@ -13990,127 +13951,6 @@ impl Editor {
             return false;
         };
         self.show_completion_items(pending.buffer_items, snapshot)
-    }
-
-    fn formatting_action(&mut self, response: &ResponseMessage) -> Option<Action> {
-        let pending = self.pending_lsp_edit_requests.remove(&response.id)?;
-        let save = self.pending_lsp_format_saves.remove(&response.id);
-        if !self.pending_lsp_edit_is_current(&pending) {
-            let warning = if save.as_ref().is_some_and(|save| save.save_as.is_some()) {
-                "format response is stale; Save As cancelled".to_string()
-            } else {
-                "format response is stale; buffer changed".to_string()
-            };
-            self.set_legacy_message(Some(warning.clone()));
-            return save.filter(|save| save.save_as.is_some()).map(|save| {
-                Action::RestoreLspFormatSave {
-                    buffer_id: pending.buffer_id,
-                    uri: pending.uri,
-                    previous_file: save.previous_file,
-                    warning,
-                }
-            });
-        }
-        if response.result.is_null() {
-            return save.map(|save| Action::CompleteLspFormatSave {
-                buffer_id: pending.buffer_id,
-                uri: pending.uri,
-                save_as: save.save_as,
-                previous_file: save.previous_file,
-                warning: None,
-            });
-        }
-        let edits = match serde_json::from_value::<Vec<LspTextEdit>>(response.result.clone()) {
-            Ok(edits) => edits,
-            Err(error) => {
-                let warning = if save.as_ref().is_some_and(|save| save.save_as.is_some()) {
-                    format!("invalid LSP formatting response; Save As cancelled: {error}")
-                } else {
-                    format!("invalid LSP formatting response: {error}")
-                };
-                self.set_legacy_message(Some(warning.clone()));
-                return save.filter(|save| save.save_as.is_some()).map(|save| {
-                    Action::RestoreLspFormatSave {
-                        buffer_id: pending.buffer_id,
-                        uri: pending.uri,
-                        previous_file: save.previous_file,
-                        warning,
-                    }
-                });
-            }
-        };
-        if edits.is_empty() {
-            return save.map(|save| Action::CompleteLspFormatSave {
-                buffer_id: pending.buffer_id,
-                uri: pending.uri,
-                save_as: save.save_as,
-                previous_file: save.previous_file,
-                warning: None,
-            });
-        }
-        if let Some(error) = save.as_ref().and_then(|_| {
-            let contents = self
-                .buffer_manager
-                .iter()
-                .find(|buffer| buffer.id() == pending.buffer_id)?
-                .contents();
-            crate::lsp::apply_text_edits(&contents, &edits).err()
-        }) {
-            let save = save?;
-            if save.save_as.is_none() && save.retry_invalid_edits {
-                return Some(Action::RetryLspFormatSave {
-                    buffer_id: pending.buffer_id,
-                    uri: pending.uri,
-                    save_as: save.save_as,
-                    previous_file: save.previous_file,
-                });
-            }
-            let warning = if save.save_as.is_some() {
-                format!("invalid LSP formatting edits; Save As cancelled: {error}")
-            } else {
-                format!("format-on-save unavailable; saved unformatted: invalid LSP formatting edits: {error}")
-            };
-            self.set_legacy_message(Some(warning.clone()));
-            if save.save_as.is_none() {
-                return Some(Action::CompleteLspFormatSave {
-                    buffer_id: pending.buffer_id,
-                    uri: pending.uri,
-                    save_as: None,
-                    previous_file: save.previous_file,
-                    warning: Some(warning),
-                });
-            }
-            return Some(Action::RestoreLspFormatSave {
-                buffer_id: pending.buffer_id,
-                uri: pending.uri,
-                previous_file: save.previous_file,
-                warning,
-            });
-        }
-        let uri = pending.uri.clone();
-        let previous_file = save.as_ref().and_then(|save| save.previous_file.clone());
-        Some(
-            self.workspace_edit_action(
-                vec![LspWorkspaceEditOperation::Document {
-                    edit: LspDocumentEdit {
-                        uri: uri.clone(),
-                        version: None,
-                        edits,
-                    },
-                }],
-                vec![(uri.clone(), pending.revision)],
-                None,
-                "format document".to_string(),
-                None,
-                save.as_ref().map(|_| uri),
-                save.and_then(|save| save.save_as),
-                previous_file,
-                response
-                    .request
-                    .as_ref()
-                    .and_then(|request| request.source.clone()),
-            ),
-        )
     }
 
     fn paste_formatting_action(&mut self, response: &ResponseMessage) -> Option<Action> {
@@ -14999,9 +14839,14 @@ impl Editor {
                         plugin_lsp_error(&error_msg.message),
                     ));
                 }
+                if method.as_deref() == Some("textDocument/formatting")
+                    && !self.pending_lsp_edit_requests.contains_key(&id)
+                {
+                    return None;
+                }
                 let pending = self.pending_lsp_edit_requests.remove(&id);
                 let pending_completion = self.pending_completions.remove(&id);
-                let save = self.pending_lsp_format_saves.remove(&id);
+
                 let revision_snapshot = self.pending_lsp_revision_snapshots.remove(&id);
                 if pending_completion
                     .as_ref()
@@ -15027,48 +14872,12 @@ impl Editor {
                         })
                         .or(Some(Action::CloseDialog));
                 }
-                let save_as = save.as_ref().is_some_and(|save| save.save_as.is_some());
-                if (error_msg.code == -32601 || save_as)
-                    && method.as_deref() == Some("textDocument/formatting")
-                {
-                    if let (Some(pending), Some(save)) = (pending, save) {
-                        if self.pending_lsp_edit_is_current(&pending) {
-                            let warning = format!(
-                                "format-on-save unavailable; saved unformatted: {}",
-                                error_msg.message
-                            );
-                            log!(
-                                "{}",
-                                json!({
-                                    "event": "lsp_format_on_save_fallback",
-                                    "level": "warn",
-                                    "service": "red",
-                                    "stage": "response",
-                                    "error": error_msg.message,
-                                })
-                            );
-                            return Some(Action::CompleteLspFormatSave {
-                                buffer_id: pending.buffer_id,
-                                uri: pending.uri,
-                                save_as: save.save_as,
-                                previous_file: save.previous_file,
-                                warning: Some(warning),
-                            });
-                        }
-                        if save.save_as.is_some() {
-                            let warning = format!(
-                                "format response is stale; Save As cancelled: {}",
-                                error_msg.message
-                            );
-                            self.set_legacy_message(Some(warning.clone()));
-                            return Some(Action::RestoreLspFormatSave {
-                                buffer_id: pending.buffer_id,
-                                uri: pending.uri,
-                                previous_file: save.previous_file,
-                                warning,
-                            });
-                        }
-                    }
+                if method.as_deref() == Some("textDocument/formatting") {
+                    return self.failed_format_request(
+                        pending?,
+                        &error_msg.message,
+                        error_msg.code == -32601,
+                    );
                 }
                 None
             }
@@ -15107,9 +14916,14 @@ impl Editor {
                         plugin_lsp_error(&error.to_string()),
                     ))
                 } else {
+                    if method.as_deref() == Some("textDocument/formatting")
+                        && !self.pending_lsp_edit_requests.contains_key(id)
+                    {
+                        return None;
+                    }
                     let pending = self.pending_lsp_edit_requests.remove(id);
                     let pending_completion = self.pending_completions.remove(id);
-                    let save = self.pending_lsp_format_saves.remove(id);
+
                     let revision_snapshot = self.pending_lsp_revision_snapshots.remove(id);
                     if pending_completion
                         .as_ref()
@@ -15133,49 +14947,13 @@ impl Editor {
                             })
                             .or(Some(Action::CloseDialog));
                     }
-                    let save_as = save.as_ref().is_some_and(|save| save.save_as.is_some());
-                    if (matches!(
-                        error,
-                        crate::lsp::LspError::RequestTimeout(_)
-                            | crate::lsp::LspError::ProtocolError(_)
-                    ) || save_as)
-                        && method.as_deref() == Some("textDocument/formatting")
-                    {
-                        if let (Some(pending), Some(save)) = (pending, save) {
-                            if self.pending_lsp_edit_is_current(&pending) {
-                                let warning = format!(
-                                    "format-on-save unavailable; saved unformatted: {error}"
-                                );
-                                log!(
-                                    "{}",
-                                    json!({
-                                        "event": "lsp_format_on_save_fallback",
-                                        "level": "warn",
-                                        "service": "red",
-                                        "stage": "response",
-                                        "error": error.to_string(),
-                                    })
-                                );
-                                return Some(Action::CompleteLspFormatSave {
-                                    buffer_id: pending.buffer_id,
-                                    uri: pending.uri,
-                                    save_as: save.save_as,
-                                    previous_file: save.previous_file,
-                                    warning: Some(warning),
-                                });
-                            }
-                            if save.save_as.is_some() {
-                                let warning =
-                                    format!("format response is stale; Save As cancelled: {error}");
-                                self.set_legacy_message(Some(warning.clone()));
-                                return Some(Action::RestoreLspFormatSave {
-                                    buffer_id: pending.buffer_id,
-                                    uri: pending.uri,
-                                    previous_file: save.previous_file,
-                                    warning,
-                                });
-                            }
-                        }
+                    if method.as_deref() == Some("textDocument/formatting") {
+                        let unavailable = matches!(
+                            error,
+                            crate::lsp::LspError::RequestTimeout(_)
+                                | crate::lsp::LspError::ProtocolError(_)
+                        );
+                        return self.failed_format_request(pending?, error, unavailable);
                     }
                     None
                 }
@@ -20967,11 +20745,11 @@ impl Editor {
                             start: position,
                             end: position,
                         };
-                        let pending = PendingLspEdit {
-                            buffer_id: self.current_buffer().id(),
-                            revision: self.current_buffer().revision(),
-                            uri: uri.clone(),
-                        };
+                        let pending = PendingLspEdit::new(
+                            self.current_buffer().id(),
+                            self.current_buffer().revision(),
+                            uri.clone(),
+                        );
                         let revisions = self.open_buffer_revision_snapshot();
                         self.release_current_dialog_callbacks(runtime).await;
                         self.clear_pending_code_action_requests();
@@ -21058,11 +20836,11 @@ impl Editor {
                             return Ok(false);
                         };
                         let position = self.cursor_lsp_position();
-                        let pending = PendingLspEdit {
-                            buffer_id: self.current_buffer().id(),
-                            revision: self.current_buffer().revision(),
+                        let pending = PendingLspEdit::new(
+                            self.current_buffer().id(),
+                            self.current_buffer().revision(),
                             uri,
-                        };
+                        );
                         let revisions = self.open_buffer_revision_snapshot();
                         self.ensure_current_buffer_lsp_opened().await?;
                         let request_id = self
@@ -21609,44 +21387,21 @@ impl Editor {
                     }
                     self.render_edited_window_rows(buffer)?;
                 }
-                Action::Save => {
-                    if !self.save_action(buffer, runtime).await? {
+                Action::Save | Action::ForceSave | Action::SaveAs(_) | Action::ForceSaveAs(_) => {
+                    let target = match action {
+                        Action::SaveAs(path) | Action::ForceSaveAs(path) => Some(path.as_str()),
+                        _ => None,
+                    };
+                    let force = matches!(action, Action::ForceSave | Action::ForceSaveAs(_));
+                    if !self.save_action(target, force, buffer, runtime).await? {
                         return Ok(false);
                     }
                     self.sync_inline_change_summaries();
                     self.render(buffer)?;
                 }
-                Action::ForceSave => {
-                    if !self.force_save_action(buffer, runtime).await? {
-                        return Ok(false);
-                    }
-                    self.sync_inline_change_summaries();
-                    self.render(buffer)?;
-                }
-                Action::SaveAll => {
-                    self.execute_write_all(buffer, runtime, /*force*/ false)
+                Action::SaveAll | Action::ForceSaveAll => {
+                    self.execute_write_all(buffer, runtime, matches!(action, Action::ForceSaveAll))
                         .await?;
-                }
-                Action::ForceSaveAll => {
-                    self.execute_write_all(buffer, runtime, /*force*/ true)
-                        .await?;
-                }
-                Action::SaveAs(new_file_name) => {
-                    if !self.save_as_action(new_file_name, buffer, runtime).await? {
-                        return Ok(false);
-                    }
-                    self.sync_inline_change_summaries();
-                    self.render(buffer)?;
-                }
-                Action::ForceSaveAs(new_file_name) => {
-                    if !self
-                        .force_save_as_action(new_file_name, buffer, runtime)
-                        .await?
-                    {
-                        return Ok(false);
-                    }
-                    self.sync_inline_change_summaries();
-                    self.render(buffer)?;
                 }
                 Action::CompareFileOnDisk => {
                     let opened = self.open_disk_conflict_dialog(runtime).await;
@@ -27763,11 +27518,9 @@ impl Editor {
     }
 
     fn has_pending_format_save(&self, buffer_id: BufferId) -> bool {
-        self.pending_lsp_format_saves.keys().any(|request_id| {
-            self.pending_lsp_edit_requests
-                .get(request_id)
-                .is_some_and(|pending| pending.buffer_id == buffer_id)
-        })
+        self.pending_lsp_edit_requests
+            .values()
+            .any(|edit| edit.buffer_id == buffer_id && edit.save.is_some())
     }
 
     /// Defers a quit when every unsaved buffer is waiting on its own
@@ -29472,11 +29225,11 @@ impl Editor {
                 return Ok(displayed_immediately);
             }
             let position = self.cursor_lsp_position();
-            let pending = PendingLspEdit {
-                buffer_id: self.current_buffer().id(),
-                revision: self.current_buffer().revision(),
-                uri: uri.clone(),
-            };
+            let pending = PendingLspEdit::new(
+                self.current_buffer().id(),
+                self.current_buffer().revision(),
+                uri.clone(),
+            );
             let request_id = match self
                 .lsp
                 .request_completion(&uri, position.line, position.character, trigger_character)
@@ -30055,1022 +29808,6 @@ impl Editor {
         self.vtop = self.buffer_manager[index].vtop;
         self.vleft = 0;
         self.skipcol = 0;
-    }
-
-    async fn complete_lsp_format_save(
-        &mut self,
-        buffer_id: BufferId,
-        uri: &str,
-        save_as: Option<&str>,
-        previous_file: Option<String>,
-        warning: Option<&str>,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<()> {
-        let Some(index) = self.buffer_manager.iter().position(|buffer| {
-            buffer.id() == buffer_id
-                && buffer
-                    .uri()
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    .is_some_and(|candidate| candidate == uri)
-        }) else {
-            self.finish_deferred_quit(buffer_id, /*saved*/ false);
-            self.set_legacy_message(Some(
-                "formatted buffer is no longer open; save cancelled".to_string(),
-            ));
-            return Ok(());
-        };
-        let original = self.buffer_manager.active_index();
-        let original_view = (self.cx, self.cy, self.vtop, self.vleft, self.skipcol);
-        self.select_buffer_for_lsp_edit(index);
-        let previous_uri = self.current_buffer().uri()?;
-        let result = if let Some(save_as) = save_as {
-            self.current_buffer_mut().save_as(save_as)
-        } else {
-            self.current_buffer_mut().save()
-        };
-        let saved = match result {
-            Ok(message) => {
-                self.resolve_buffer_issues(buffer_id);
-                self.set_notification_message(
-                    if warning.is_some() {
-                        Severity::Warning
-                    } else {
-                        Severity::Success
-                    },
-                    Some(warning.unwrap_or(&message).to_string()),
-                );
-                self.sync_lsp_document_identity(previous_uri.as_deref(), index)
-                    .await?;
-                self.notify_lsp_saved().await;
-                let file = self.current_buffer().file.clone();
-                self.plugin_registry
-                    .notify(
-                        runtime,
-                        "file:saved",
-                        json!({ "file": file, "buffer_index": index, "document_id": self.current_buffer().id() }),
-                    )
-                    .await?;
-                true
-            }
-            Err(error) => {
-                if save_as.is_some() {
-                    self.restore_lsp_format_save_identity(buffer_id, uri, previous_file)
-                        .await;
-                }
-                self.report_save_failure(error.to_string());
-                false
-            }
-        };
-        self.select_buffer_for_lsp_edit(original);
-        (self.cx, self.cy, self.vtop, self.vleft, self.skipcol) = original_view;
-        self.check_bounds();
-        self.sync_inline_change_summaries();
-        self.finish_deferred_quit(buffer_id, saved);
-        Ok(())
-    }
-
-    async fn retry_lsp_format_save(
-        &mut self,
-        buffer_id: BufferId,
-        uri: &str,
-        save_as: Option<String>,
-        previous_file: Option<String>,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<()> {
-        let Some(index) = self.buffer_manager.iter().position(|buffer| {
-            buffer.id() == buffer_id && buffer.uri().ok().flatten().as_deref() == Some(uri)
-        }) else {
-            self.set_legacy_message(Some(
-                "formatted buffer is no longer open; save cancelled".to_string(),
-            ));
-            return Ok(());
-        };
-        let original = self.buffer_manager.active_index();
-        let original_view = (self.cx, self.cy, self.vtop, self.vleft, self.skipcol);
-        self.select_buffer_for_lsp_edit(index);
-        let file = self.current_buffer().file.clone();
-        let revision = self.current_buffer().revision();
-        let indentation = self.indentation();
-        let request = match file {
-            Some(file) => {
-                self.lsp
-                    .format_document_with_options(
-                        &file,
-                        indentation.tab_width,
-                        indentation.expand_tab,
-                    )
-                    .await
-            }
-            None => Ok(0),
-        };
-        self.select_buffer_for_lsp_edit(original);
-        (self.cx, self.cy, self.vtop, self.vleft, self.skipcol) = original_view;
-        self.check_bounds();
-        match request {
-            Ok(request_id) if request_id > 0 => {
-                self.pending_lsp_edit_requests.insert(
-                    request_id,
-                    PendingLspEdit {
-                        buffer_id,
-                        revision,
-                        uri: uri.to_string(),
-                    },
-                );
-                self.pending_lsp_format_saves.insert(
-                    request_id,
-                    PendingLspFormatSave {
-                        save_as,
-                        previous_file,
-                        retry_invalid_edits: false,
-                    },
-                );
-            }
-            result => {
-                let warning = result.err().map_or_else(
-                    || "format-on-save unavailable; saved unformatted after a stale formatting response".to_string(),
-                    |error| format!("format-on-save unavailable; saved unformatted: {error}"),
-                );
-                self.complete_lsp_format_save(
-                    buffer_id,
-                    uri,
-                    save_as.as_deref(),
-                    previous_file,
-                    Some(&warning),
-                    runtime,
-                )
-                .await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn restore_lsp_format_save_identity(
-        &mut self,
-        buffer_id: BufferId,
-        target_uri: &str,
-        previous_file: Option<String>,
-    ) {
-        let Some(index) = self
-            .buffer_manager
-            .iter()
-            .position(|buffer| buffer.id() == buffer_id)
-        else {
-            return;
-        };
-        self.buffer_manager[index].file = previous_file;
-        if let Err(error) = self
-            .sync_lsp_document_identity(Some(target_uri), index)
-            .await
-        {
-            log!(
-                "{}",
-                json!({
-                    "event": "lsp_format_on_save_restore_failed",
-                    "level": "warn",
-                    "service": "red",
-                    "stage": "sync_document_identity",
-                    "error": error.to_string(),
-                })
-            );
-        }
-    }
-
-    async fn complete_failed_format_save(
-        &mut self,
-        uri: Option<&str>,
-        save_as: Option<&str>,
-        previous_file: Option<String>,
-        reason: &str,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<()> {
-        let Some(uri) = uri else {
-            return Ok(());
-        };
-        let Some(buffer_id) = self.buffer_manager.iter().find_map(|buffer| {
-            (buffer.uri().ok().flatten().as_deref() == Some(uri)).then_some(buffer.id())
-        }) else {
-            return Ok(());
-        };
-        let warning = format!("format-on-save unavailable; saved unformatted: {reason}");
-        log!(
-            "{}",
-            json!({
-                "event": "lsp_format_on_save_fallback",
-                "level": "warn",
-                "service": "red",
-                "stage": "apply",
-                "error": reason,
-            })
-        );
-        self.complete_lsp_format_save(
-            buffer_id,
-            uri,
-            save_as,
-            previous_file,
-            Some(&warning),
-            runtime,
-        )
-        .await
-    }
-
-    #[inline(never)]
-    fn save_action<'a>(
-        &'a mut self,
-        buffer: &'a mut RenderBuffer,
-        runtime: &'a mut Runtime,
-    ) -> BoxFuture<'a, anyhow::Result<bool>> {
-        Box::pin(self.save_action_impl(buffer, runtime, /*force*/ false))
-    }
-
-    #[inline(never)]
-    fn force_save_action<'a>(
-        &'a mut self,
-        buffer: &'a mut RenderBuffer,
-        runtime: &'a mut Runtime,
-    ) -> BoxFuture<'a, anyhow::Result<bool>> {
-        Box::pin(self.save_action_impl(buffer, runtime, /*force*/ true))
-    }
-
-    async fn save_action_impl(
-        &mut self,
-        buffer: &mut RenderBuffer,
-        runtime: &mut Runtime,
-        force: bool,
-    ) -> anyhow::Result<bool> {
-        let scratch_command = self
-            .scratch_buffers
-            .get(&self.current_buffer().id())
-            .and_then(|commands| commands.submit.clone());
-        if let Some(command) = scratch_command {
-            self.execute_plugin_command(buffer, runtime, &command)
-                .await?;
-            return Ok(false);
-        }
-        let resume_insert_transaction = self.commit_active_transaction_before_save();
-        let format_on_save = self.config.formatting.on_save && !force;
-        let mut format_warning = None;
-        let mut use_lsp = format_on_save;
-        if format_on_save {
-            let file = self.current_buffer().file.clone();
-            let trimmed = match self
-                .trim_trailing_whitespace_before_format(file.as_deref(), runtime)
-                .await
-            {
-                Ok(trimmed) => trimmed,
-                Err(error) => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Err(error);
-                }
-            };
-            if trimmed {
-                self.render(buffer)?;
-            }
-        }
-        if format_on_save && self.config.formatting.provider != FormattingProvider::Lsp {
-            let file = self.current_buffer().file.clone();
-            let external = self.external_format_on_save(file.as_deref(), runtime).await;
-            use_lsp = external.use_lsp;
-            format_warning = external.warning;
-            if external.changed {
-                self.render(buffer)?;
-            }
-        }
-        if format_on_save && use_lsp {
-            let request = self.request_format_on_save(None).await;
-            let request = match request {
-                Ok(request) => request,
-                Err(error) => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Err(error);
-                }
-            };
-            match request {
-                FormatOnSaveRequest::Pending => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Ok(false);
-                }
-                FormatOnSaveRequest::Save { warning } => {
-                    format_warning = warning.or(format_warning);
-                }
-                FormatOnSaveRequest::Cancelled => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Ok(false);
-                }
-            }
-        }
-        let save_result = if force {
-            self.current_buffer_mut().force_save()
-        } else {
-            self.current_buffer_mut().save()
-        };
-        self.resume_insert_transaction_after_save(resume_insert_transaction);
-
-        match save_result {
-            Ok(msg) => {
-                let id = self.current_buffer().id();
-                self.resolve_external_file_notification(id);
-                self.resolve_buffer_issues(id);
-                let severity = if format_warning.is_some() {
-                    Severity::Warning
-                } else {
-                    Severity::Success
-                };
-                self.set_notification_message(severity, Some(format_warning.unwrap_or(msg)));
-
-                self.notify_lsp_saved().await;
-                // Notify plugins about file save
-                if let Some(file) = &self.current_buffer().file {
-                    let save_info = serde_json::json!({
-                        "file": file,
-                        "buffer_index": self.buffer_manager.active_index(),
-                        "document_id": self.current_buffer().id(),
-                    });
-                    self.plugin_registry
-                        .notify(runtime, "file:saved", save_info)
-                        .await?;
-                }
-            }
-            Err(e) => {
-                self.report_save_failure(e.to_string());
-            }
-        }
-        Ok(true)
-    }
-
-    #[inline(never)]
-    fn save_as_action<'a>(
-        &'a mut self,
-        new_file_name: &'a str,
-        buffer: &'a mut RenderBuffer,
-        runtime: &'a mut Runtime,
-    ) -> BoxFuture<'a, anyhow::Result<bool>> {
-        Box::pin(self.save_as_action_impl(new_file_name, buffer, runtime, /*force*/ false))
-    }
-
-    #[inline(never)]
-    fn force_save_as_action<'a>(
-        &'a mut self,
-        new_file_name: &'a str,
-        buffer: &'a mut RenderBuffer,
-        runtime: &'a mut Runtime,
-    ) -> BoxFuture<'a, anyhow::Result<bool>> {
-        Box::pin(self.save_as_action_impl(new_file_name, buffer, runtime, /*force*/ true))
-    }
-
-    async fn save_as_action_impl(
-        &mut self,
-        new_file_name: &str,
-        buffer: &mut RenderBuffer,
-        runtime: &mut Runtime,
-        force: bool,
-    ) -> anyhow::Result<bool> {
-        if self
-            .scratch_buffers
-            .contains_key(&self.current_buffer().id())
-        {
-            self.set_legacy_message(Some(
-                "Scratch buffers cannot be written to disk; use :w to submit".to_string(),
-            ));
-            return Ok(false);
-        }
-        let target_path = normalized_file_path(new_file_name)?;
-        let active_index = self.buffer_manager.active_index();
-        if let Some(open_path) = self
-            .buffer_manager
-            .iter()
-            .enumerate()
-            .filter(|(index, buffer)| {
-                *index != active_index && !self.scratch_buffers.contains_key(&buffer.id())
-            })
-            .find_map(|(_, buffer)| {
-                let open_path = buffer.file.as_deref()?;
-                same_file_path(Path::new(open_path), &target_path).then_some(open_path)
-            })
-        {
-            self.set_legacy_message(Some(format!(
-                "Save As cancelled; destination is already open in another buffer: {open_path}"
-            )));
-            return Ok(false);
-        }
-        let previous_uri = self.current_buffer().uri()?;
-        let previous_file = self.current_buffer().file.clone();
-        let resume_insert_transaction = self.commit_active_transaction_before_save();
-        let format_on_save = self.config.formatting.on_save && !force;
-        let mut format_warning = None;
-        let mut use_lsp = format_on_save;
-        if format_on_save {
-            let trimmed = match self
-                .trim_trailing_whitespace_before_format(Some(new_file_name), runtime)
-                .await
-            {
-                Ok(trimmed) => trimmed,
-                Err(error) => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Err(error);
-                }
-            };
-            if trimmed {
-                self.render(buffer)?;
-            }
-        }
-        if format_on_save && self.config.formatting.provider != FormattingProvider::Lsp {
-            let external = self
-                .external_format_on_save(Some(new_file_name), runtime)
-                .await;
-            use_lsp = external.use_lsp;
-            format_warning = external.warning;
-            if external.changed {
-                self.render(buffer)?;
-            }
-        }
-        if format_on_save && use_lsp {
-            let request = self
-                .request_format_on_save(Some(new_file_name.to_string()))
-                .await;
-            let request = match request {
-                Ok(request) => request,
-                Err(error) => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Err(error);
-                }
-            };
-            match request {
-                FormatOnSaveRequest::Pending => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Ok(false);
-                }
-                FormatOnSaveRequest::Save { warning } => {
-                    format_warning = warning.or(format_warning);
-                }
-                FormatOnSaveRequest::Cancelled => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Ok(false);
-                }
-            }
-        }
-        let save_result = if force {
-            self.current_buffer_mut().force_save_as(new_file_name)
-        } else {
-            self.current_buffer_mut().save_as(new_file_name)
-        };
-        self.resume_insert_transaction_after_save(resume_insert_transaction);
-
-        match save_result {
-            Ok(msg) => {
-                let id = self.current_buffer().id();
-                self.resolve_external_file_notification(id);
-                self.resolve_buffer_issues(id);
-                let severity = if format_warning.is_some() {
-                    Severity::Warning
-                } else {
-                    Severity::Success
-                };
-                self.set_notification_message(severity, Some(format_warning.unwrap_or(msg)));
-                if let Err(error) = self
-                    .sync_lsp_document_identity(
-                        previous_uri.as_deref(),
-                        self.buffer_manager.active_index(),
-                    )
-                    .await
-                {
-                    if !format_on_save
-                        || !use_lsp
-                        || !matches!(
-                            error.downcast_ref::<crate::lsp::LspError>(),
-                            Some(
-                                crate::lsp::LspError::ProtocolError(_)
-                                    | crate::lsp::LspError::RequestTimeout(_)
-                            )
-                        )
-                    {
-                        return Err(error);
-                    }
-                    log!(
-                        "{}",
-                        json!({
-                            "event": "lsp_format_on_save_fallback",
-                            "level": "warn",
-                            "service": "red",
-                            "stage": "sync_document_identity",
-                            "error": error.to_string(),
-                        })
-                    );
-                    self.set_legacy_message(Some(format!(
-                        "format-on-save unavailable; saved unformatted: {error}"
-                    )));
-                }
-                self.notify_lsp_saved().await;
-                let saved_file = self
-                    .current_buffer()
-                    .file
-                    .clone()
-                    .unwrap_or_else(|| new_file_name.to_string());
-
-                // Notify plugins about file save
-                let save_info = serde_json::json!({
-                    "file": saved_file,
-                    "buffer_index": self.buffer_manager.active_index(),
-                    "document_id": self.current_buffer().id(),
-                });
-                self.plugin_registry
-                    .notify(runtime, "file:saved", save_info)
-                    .await?;
-            }
-            Err(e) => {
-                if format_on_save && use_lsp {
-                    if let Some(target_uri) = self.current_buffer().uri()? {
-                        self.restore_lsp_format_save_identity(
-                            self.current_buffer().id(),
-                            &target_uri,
-                            previous_file,
-                        )
-                        .await;
-                    }
-                }
-                self.report_save_failure(e.to_string());
-            }
-        }
-        Ok(true)
-    }
-
-    #[inline(never)]
-    fn format_document_action<'a>(
-        &'a mut self,
-        buffer: &'a mut RenderBuffer,
-        runtime: &'a mut Runtime,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(self.format_document_action_impl(buffer, runtime))
-    }
-
-    async fn request_format_on_paste(&mut self, before: &str) {
-        if !self.config.formatting.on_paste
-            || !self.config.lsp.enabled
-            || self.config.formatting.provider == FormattingProvider::External
-        {
-            return;
-        }
-        let Some(file) = self.current_buffer().file.clone() else {
-            return;
-        };
-        let after = self.current_buffer().contents();
-        let Some((start, end)) = changed_char_range(before, &after) else {
-            return;
-        };
-        if let Err(error) = self.ensure_current_buffer_lsp_opened().await {
-            log!("could not open LSP document for paste formatting: {error}");
-            return;
-        }
-        if self.lsp.server_capabilities_for_file(&file).is_some()
-            && !self.lsp.supports_range_formatting(&file)
-        {
-            return;
-        }
-        let source = self.current_buffer();
-        let range = Range {
-            start: source.position_to_lsp(source.char_idx_to_position(start)),
-            end: source.position_to_lsp(source.char_idx_to_position(end)),
-        };
-        let Some(uri) = source.uri().ok().flatten() else {
-            return;
-        };
-        let pending = PendingLspEdit {
-            buffer_id: source.id(),
-            revision: source.revision(),
-            uri,
-        };
-        let indentation = self.indentation();
-        match self
-            .lsp
-            .format_range_with_options(&file, range, indentation.tab_width, indentation.expand_tab)
-            .await
-        {
-            Ok(request_id) if request_id > 0 => {
-                self.pending_lsp_paste_formats.insert(request_id, pending);
-            }
-            Ok(_) => {}
-            Err(error) => log!("paste formatting request failed: {error}"),
-        }
-    }
-
-    async fn format_document_action_impl(
-        &mut self,
-        buffer: &mut RenderBuffer,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<()> {
-        let Some(file) = self.current_buffer().file.clone() else {
-            return Ok(());
-        };
-        let provider = self.config.formatting.provider;
-        if provider != FormattingProvider::Lsp {
-            match self
-                .format_current_buffer_with_external(&file, runtime)
-                .await
-            {
-                Ok(ExternalFormatOutcome::Applied { name }) => {
-                    self.set_quiet_message(Some(format!("formatted with {name}")));
-                    self.render(buffer)?;
-                    return Ok(());
-                }
-                Ok(ExternalFormatOutcome::Unchanged { name }) => {
-                    self.set_quiet_message(Some(format!("already formatted with {name}")));
-                    return Ok(());
-                }
-                Ok(ExternalFormatOutcome::Unavailable { name })
-                    if provider == FormattingProvider::External =>
-                {
-                    self.set_legacy_message(Some(format!(
-                        "formatter {name} is not installed or not executable"
-                    )));
-                    return Ok(());
-                }
-                Ok(ExternalFormatOutcome::NotConfigured)
-                    if provider == FormattingProvider::External =>
-                {
-                    self.set_legacy_message(Some(
-                        "no external formatter is configured for this language".to_string(),
-                    ));
-                    return Ok(());
-                }
-                Err(error) => {
-                    self.set_legacy_message(Some(error.to_string()));
-                    return Ok(());
-                }
-                Ok(
-                    ExternalFormatOutcome::Unavailable { .. }
-                    | ExternalFormatOutcome::NotConfigured,
-                ) => {}
-            }
-        }
-        let Some(uri) = self.current_buffer().uri()? else {
-            return Ok(());
-        };
-        let pending = PendingLspEdit {
-            buffer_id: self.current_buffer().id(),
-            revision: self.current_buffer().revision(),
-            uri,
-        };
-        self.ensure_current_buffer_lsp_opened().await?;
-        let indentation = self.indentation();
-        let request_id = self
-            .lsp
-            .format_document_with_options(&file, indentation.tab_width, indentation.expand_tab)
-            .await?;
-        if request_id > 0 {
-            self.pending_lsp_edit_requests.insert(request_id, pending);
-        } else {
-            self.set_legacy_message(Some(
-                "no language server is available for this file".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn should_trim_trailing_whitespace_before_format(&self, file: Option<&str>) -> bool {
-        if !self.config.formatting.trim_trailing_whitespace {
-            return false;
-        }
-        let language = file
-            .and_then(|file| self.highlighter.language_id_for_file(Some(file)))
-            .map(str::to_string)
-            .or_else(|| self.current_language_id());
-        !language.is_some_and(|language| {
-            self.config
-                .formatting
-                .trim_trailing_whitespace_exclude
-                .iter()
-                .any(|excluded| excluded.eq_ignore_ascii_case(&language))
-        })
-    }
-
-    async fn trim_trailing_whitespace_before_format(
-        &mut self,
-        file: Option<&str>,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<bool> {
-        if !self.should_trim_trailing_whitespace_before_format(file) {
-            return Ok(false);
-        }
-        let contents = self.current_buffer().contents();
-        let Some(trimmed) = trim_trailing_horizontal_whitespace(&contents) else {
-            return Ok(false);
-        };
-        let end = self.current_buffer().char_idx_to_position(usize::MAX);
-        self.begin_transaction_with_origin(
-            "trim trailing whitespace",
-            EditOrigin::Formatter {
-                name: "trailing whitespace".to_string(),
-            },
-        );
-        self.replace_range(TextRange::new(TextPosition::new(0, 0), end), &trimmed);
-        self.check_bounds();
-        self.refresh_cursor_goal();
-        self.commit_transaction(self.cursor_snapshot());
-        self.notify_change(runtime).await?;
-        Ok(true)
-    }
-
-    fn formatter_definition_for_file(&self, file: &str) -> Option<&LanguageFormatterConfig> {
-        let language = self
-            .highlighter
-            .language_id_for_file(Some(file))
-            .map(str::to_string)
-            .or_else(|| self.current_language_id())?;
-        self.config
-            .languages
-            .get(&language)
-            .and_then(|definition| definition.formatter.as_ref())
-    }
-
-    fn formatter_for_file(&self, file: &str) -> Option<LanguageFormatterConfig> {
-        self.formatter_definition_for_file(file).cloned()
-    }
-
-    async fn format_current_buffer_with_external(
-        &mut self,
-        file: &str,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<ExternalFormatOutcome> {
-        let Some(definition) = self.formatter_for_file(file) else {
-            return Ok(ExternalFormatOutcome::NotConfigured);
-        };
-        let name = if definition.name.trim().is_empty() {
-            definition.command.clone()
-        } else {
-            definition.name.clone()
-        };
-        let file_path = expand_user_path(file)?;
-        let revision = self.current_buffer().revision();
-        let contents = self.current_buffer().contents();
-        let Some(formatted) =
-            crate::formatter::format_document(&definition, &file_path, &contents).await?
-        else {
-            if self.config.formatting.provider == FormattingProvider::External {
-                self.report_issue(format!("formatter:{name}"), format!("Formatter {name} is unavailable. Install its executable or change the configured formatter, then retry formatting."));
-            }
-            return Ok(ExternalFormatOutcome::Unavailable { name });
-        };
-        anyhow::ensure!(
-            self.current_buffer().revision() == revision,
-            "formatter result is stale because the document changed"
-        );
-        self.resolve_issue(
-            &crate::notification::NotificationSource::Editor,
-            &format!("formatter:{}", formatted.name),
-        );
-        if formatted.contents == contents {
-            return Ok(ExternalFormatOutcome::Unchanged {
-                name: formatted.name,
-            });
-        }
-
-        let end = self.current_buffer().char_idx_to_position(usize::MAX);
-        self.begin_transaction_with_origin(
-            format!("format with {}", formatted.name),
-            EditOrigin::Formatter {
-                name: formatted.name.clone(),
-            },
-        );
-        self.replace_range(
-            TextRange::new(TextPosition::new(0, 0), end),
-            &formatted.contents,
-        );
-        self.check_bounds();
-        self.refresh_cursor_goal();
-        self.commit_transaction(self.cursor_snapshot());
-        self.notify_change(runtime).await?;
-        Ok(ExternalFormatOutcome::Applied {
-            name: formatted.name,
-        })
-    }
-
-    async fn external_format_on_save(
-        &mut self,
-        file: Option<&str>,
-        runtime: &mut Runtime,
-    ) -> ExternalFormatOnSave {
-        let provider = self.config.formatting.provider;
-        let outcome = match file {
-            Some(file) => {
-                self.format_current_buffer_with_external(file, runtime)
-                    .await
-            }
-            None => Ok(ExternalFormatOutcome::NotConfigured),
-        };
-        match outcome {
-            Ok(ExternalFormatOutcome::Applied { .. }) => ExternalFormatOnSave {
-                use_lsp: false,
-                warning: None,
-                changed: true,
-            },
-            Ok(ExternalFormatOutcome::Unchanged { .. }) => ExternalFormatOnSave {
-                use_lsp: false,
-                warning: None,
-                changed: false,
-            },
-            Ok(ExternalFormatOutcome::Unavailable { name }) => {
-                if provider == FormattingProvider::Auto {
-                    ExternalFormatOnSave {
-                        use_lsp: true,
-                        warning: None,
-                        changed: false,
-                    }
-                } else {
-                    ExternalFormatOnSave {
-                        use_lsp: false,
-                        warning: Some(format!(
-                            "format-on-save unavailable; saved unformatted: formatter {name} is not installed or not executable"
-                        )),
-                        changed: false,
-                    }
-                }
-            }
-            Ok(ExternalFormatOutcome::NotConfigured) => {
-                if provider == FormattingProvider::Auto {
-                    ExternalFormatOnSave {
-                        use_lsp: true,
-                        warning: None,
-                        changed: false,
-                    }
-                } else {
-                    ExternalFormatOnSave {
-                        use_lsp: false,
-                        warning: Some(
-                            "format-on-save unavailable; saved unformatted: no external formatter is configured for this language"
-                                .to_string(),
-                        ),
-                        changed: false,
-                    }
-                }
-            }
-            Err(error) => ExternalFormatOnSave {
-                use_lsp: false,
-                warning: Some(format!(
-                    "format-on-save unavailable; saved unformatted: {error}"
-                )),
-                changed: false,
-            },
-        }
-    }
-
-    async fn request_format_on_save(
-        &mut self,
-        save_as: Option<String>,
-    ) -> anyhow::Result<FormatOnSaveRequest> {
-        let buffer_id = self.current_buffer().id();
-        if self.has_pending_format_save(buffer_id) {
-            self.set_legacy_message(Some(
-                "format-on-save is already pending for this buffer".to_string(),
-            ));
-            return Ok(FormatOnSaveRequest::Pending);
-        }
-        let previous_uri = self.current_buffer().uri()?;
-        let previous_file = self.current_buffer().file.clone();
-        let file = match save_as.as_deref() {
-            Some(save_as) => {
-                let file = expand_user_path(save_as)?.to_string_lossy().into_owned();
-                let target = Path::new(&file).absolutize()?.to_path_buf();
-                let already_open = self
-                    .buffer_manager
-                    .iter()
-                    .enumerate()
-                    .any(|(index, buffer)| {
-                        index != self.buffer_manager.active_index()
-                            && buffer.file.as_deref().is_some_and(|file| {
-                                Path::new(file)
-                                    .absolutize()
-                                    .is_ok_and(|candidate| candidate == target)
-                            })
-                    });
-                if already_open {
-                    self.set_legacy_message(Some(format!(
-                        "Save As cancelled; destination is already open in another buffer: {}",
-                        target.display()
-                    )));
-                    return Ok(FormatOnSaveRequest::Cancelled);
-                }
-                self.current_buffer_mut().file = Some(file.clone());
-                file
-            }
-            None => {
-                let Some(file) = self.current_buffer().file.clone() else {
-                    return Ok(FormatOnSaveRequest::Save { warning: None });
-                };
-                file
-            }
-        };
-        let uri = match self.current_buffer().uri() {
-            Ok(Some(uri)) => uri,
-            Ok(None) => {
-                if save_as.is_some() {
-                    self.current_buffer_mut().file = previous_file;
-                }
-                return Ok(FormatOnSaveRequest::Save { warning: None });
-            }
-            Err(error) => {
-                if save_as.is_some() {
-                    self.current_buffer_mut().file = previous_file;
-                }
-                return Err(error);
-            }
-        };
-        let pending = PendingLspEdit {
-            buffer_id,
-            revision: self.current_buffer().revision(),
-            uri,
-        };
-        let open_result = if save_as.is_some() {
-            self.sync_lsp_document_identity(
-                previous_uri.as_deref(),
-                self.buffer_manager.active_index(),
-            )
-            .await
-        } else {
-            self.ensure_current_buffer_lsp_opened().await
-        };
-        if let Err(error) = open_result {
-            if matches!(
-                error.downcast_ref::<crate::lsp::LspError>(),
-                Some(
-                    crate::lsp::LspError::ProtocolError(_)
-                        | crate::lsp::LspError::RequestTimeout(_)
-                )
-            ) {
-                log!(
-                    "{}",
-                    json!({
-                        "event": "lsp_format_on_save_fallback",
-                        "level": "warn",
-                        "service": "red",
-                        "stage": if save_as.is_some() { "sync_document_identity" } else { "did_open" },
-                        "error": error.to_string(),
-                    })
-                );
-                return Ok(FormatOnSaveRequest::Save {
-                    warning: Some(format!(
-                        "format-on-save unavailable; saved unformatted: {error}"
-                    )),
-                });
-            }
-            if save_as.is_some() {
-                self.restore_lsp_format_save_identity(buffer_id, &pending.uri, previous_file)
-                    .await;
-            }
-            return Err(error);
-        }
-        if self.lsp.server_capabilities_for_file(&file).is_some()
-            && !self.lsp.supports_document_formatting(&file)
-        {
-            return Ok(FormatOnSaveRequest::Save { warning: None });
-        }
-        let indentation = self.indentation();
-        let request = self
-            .lsp
-            .format_document_with_options(&file, indentation.tab_width, indentation.expand_tab)
-            .await;
-        let request_id = match request {
-            Ok(request_id) => request_id,
-            Err(
-                error @ (crate::lsp::LspError::ProtocolError(_)
-                | crate::lsp::LspError::RequestTimeout(_)),
-            ) => {
-                let message = format!("format-on-save unavailable; saved unformatted: {error}");
-                log!(
-                    "{}",
-                    json!({
-                        "event": "lsp_format_on_save_fallback",
-                        "level": "warn",
-                        "service": "red",
-                        "stage": "request",
-                        "error": error.to_string(),
-                    })
-                );
-                return Ok(FormatOnSaveRequest::Save {
-                    warning: Some(message),
-                });
-            }
-            Err(error) => {
-                if save_as.is_some() {
-                    self.restore_lsp_format_save_identity(buffer_id, &pending.uri, previous_file)
-                        .await;
-                }
-                return Err(error.into());
-            }
-        };
-        if request_id == 0 {
-            return Ok(FormatOnSaveRequest::Save { warning: None });
-        }
-        self.pending_lsp_edit_requests.insert(request_id, pending);
-        self.pending_lsp_format_saves.insert(
-            request_id,
-            PendingLspFormatSave {
-                save_as,
-                previous_file,
-                retry_invalid_edits: true,
-            },
-        );
-        Ok(FormatOnSaveRequest::Pending)
     }
 }
 
@@ -38419,7 +37156,12 @@ builtin = "rust"
         assert_eq!(editor.current_buffer().file, None);
         assert!(editor.current_buffer().is_dirty());
         assert!(editor
-            .save_as_action(saved.to_str().unwrap(), &mut render_buffer, &mut runtime)
+            .save_action(
+                Some(saved.to_str().unwrap()),
+                false,
+                &mut render_buffer,
+                &mut runtime
+            )
             .await
             .unwrap());
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "{\"value\":1}\n");
@@ -43039,11 +41781,11 @@ builtin = "rust"
         let source_uri = editor.current_buffer().uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             41,
-            PendingLspEdit {
-                buffer_id: editor.current_buffer().id(),
-                revision: editor.current_buffer().revision(),
-                uri: source_uri.clone(),
-            },
+            PendingLspEdit::new(
+                editor.current_buffer().id(),
+                editor.current_buffer().revision(),
+                source_uri.clone(),
+            ),
         );
         editor.buffer_manager.set_active_index(1);
         let response = InboundMessage::Message(ResponseMessage {
@@ -45844,11 +44586,7 @@ builtin = "rust"
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_edit_requests.insert(
             41,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, uri.clone()),
         );
         let message = InboundMessage::Message(ResponseMessage {
             id: 41,
@@ -45889,11 +44627,7 @@ builtin = "rust"
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_edit_requests.insert(
             42,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, uri.clone()),
         );
         editor.buffer_manager[0]
             .replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "dirty ");
@@ -45928,11 +44662,7 @@ builtin = "rust"
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_paste_formats.insert(
             43,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, uri.clone()),
         );
         let message = InboundMessage::Message(ResponseMessage {
             id: 43,
@@ -45972,11 +44702,7 @@ builtin = "rust"
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_paste_formats.insert(
             44,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, uri.clone()),
         );
         editor.buffer_manager[0]
             .replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "dirty ");
@@ -46122,11 +44848,7 @@ while True:
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_edit_requests.insert(
             43,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, uri.clone()),
         );
         editor.pending_code_action_request = Some(43);
         editor.current_dialog = Some(Box::new(editor.code_action_loading_picker()));
@@ -46213,11 +44935,11 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             43,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
+                uri.clone(),
+            ),
         );
         editor.pending_code_action_request = Some(43);
         editor.current_dialog = Some(Box::new(editor.code_action_loading_picker()));
@@ -46248,11 +44970,11 @@ while True:
         let path = root.path().join("index.rs");
         let mut editor = workspace_lsp_test_editor(root.path(), &path, "const unused = 1;");
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
-        let pending = PendingLspEdit {
-            buffer_id: editor.buffer_manager[0].id(),
-            revision: editor.buffer_manager[0].revision(),
-            uri: uri.clone(),
-        };
+        let pending = PendingLspEdit::new(
+            editor.buffer_manager[0].id(),
+            editor.buffer_manager[0].revision(),
+            uri.clone(),
+        );
         for id in [43, 44] {
             editor.pending_lsp_edit_requests.insert(id, pending.clone());
         }
@@ -46326,11 +45048,11 @@ while True:
         let path = root.path().join("red-partial-code-action.rs");
         let mut editor = workspace_lsp_test_editor(root.path(), &path, "const unused = 1;");
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
-        let pending = PendingLspEdit {
-            buffer_id: editor.buffer_manager[0].id(),
-            revision: editor.buffer_manager[0].revision(),
-            uri: uri.clone(),
-        };
+        let pending = PendingLspEdit::new(
+            editor.buffer_manager[0].id(),
+            editor.buffer_manager[0].revision(),
+            uri.clone(),
+        );
         for id in [43, 44] {
             editor.pending_lsp_edit_requests.insert(id, pending.clone());
         }
@@ -46380,11 +45102,11 @@ while True:
         let path = root.path().join("red-late-code-action.rs");
         let mut editor = workspace_lsp_test_editor(root.path(), &path, "const unused = 1;");
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
-        let pending = PendingLspEdit {
-            buffer_id: editor.buffer_manager[0].id(),
-            revision: editor.buffer_manager[0].revision(),
-            uri: uri.clone(),
-        };
+        let pending = PendingLspEdit::new(
+            editor.buffer_manager[0].id(),
+            editor.buffer_manager[0].revision(),
+            uri.clone(),
+        );
         for id in [43, 44] {
             editor.pending_lsp_edit_requests.insert(id, pending.clone());
         }
@@ -46439,21 +45161,21 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             43,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
+                uri.clone(),
+            ),
         );
         editor.pending_code_action_request = Some(43);
         editor.pending_code_action_requests = HashSet::from([43, 44]);
         editor.pending_lsp_edit_requests.insert(
             44,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
+                uri.clone(),
+            ),
         );
         editor.pending_lsp_revision_snapshots.insert(43, Vec::new());
         editor.pending_lsp_revision_snapshots.insert(44, Vec::new());
@@ -46512,11 +45234,11 @@ while True:
             let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
             editor.pending_lsp_edit_requests.insert(
                 43,
-                PendingLspEdit {
-                    buffer_id: editor.buffer_manager[0].id(),
-                    revision: editor.buffer_manager[0].revision(),
+                PendingLspEdit::new(
+                    editor.buffer_manager[0].id(),
+                    editor.buffer_manager[0].revision(),
                     uri,
-                },
+                ),
             );
             editor.pending_code_action_request = Some(43);
             editor.current_dialog = Some(Box::new(editor.code_action_loading_picker()));
@@ -46906,11 +45628,7 @@ while True:
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_edit_requests.insert(
             51,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, uri.clone()),
         );
         let response = InboundMessage::Message(ResponseMessage {
             id: 51,
@@ -46947,11 +45665,11 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             52,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
+                uri.clone(),
+            ),
         );
         editor.buffer_manager[0]
             .replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "dirty ");
@@ -46990,11 +45708,7 @@ while True:
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_edit_requests.insert(
             59,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: source_uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, source_uri.clone()),
         );
         editor
             .pending_lsp_revision_snapshots
@@ -47068,11 +45782,11 @@ while True:
         let second_revision = editor.buffer_manager[1].revision();
         editor.pending_lsp_edit_requests.insert(
             53,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: first_revision,
-                uri: first_uri.clone(),
-            },
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                first_revision,
+                first_uri.clone(),
+            ),
         );
         editor.pending_lsp_revision_snapshots.insert(
             53,
@@ -47367,19 +46081,16 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             61,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
-                uri: uri.clone(),
-            },
-        );
-        editor.pending_lsp_format_saves.insert(
-            61,
-            PendingLspFormatSave {
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
+                uri.clone(),
+            )
+            .with_save(PendingLspFormatSave {
                 save_as: None,
                 previous_file: None,
                 retry_invalid_edits: true,
-            },
+            }),
         );
         let response = InboundMessage::Message(ResponseMessage {
             id: 61,
@@ -47402,7 +46113,6 @@ while True:
         assert_eq!(editor.buffer_manager[0].contents(), "value\n");
         assert!(!editor.buffer_manager[0].is_dirty());
         assert!(editor.pending_lsp_edit_requests.is_empty());
-        assert!(editor.pending_lsp_format_saves.is_empty());
     }
 
     #[tokio::test]
@@ -47417,19 +46127,16 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             62,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
                 uri,
-            },
-        );
-        editor.pending_lsp_format_saves.insert(
-            62,
-            PendingLspFormatSave {
+            )
+            .with_save(PendingLspFormatSave {
                 save_as: None,
                 previous_file: None,
                 retry_invalid_edits: true,
-            },
+            }),
         );
         std::fs::write(&path, "external\n").unwrap();
         let response = InboundMessage::Message(ResponseMessage {
@@ -47457,7 +46164,6 @@ while True:
             .as_deref()
             .is_some_and(|error| error.contains("changed on disk")));
         assert!(editor.pending_lsp_edit_requests.is_empty());
-        assert!(editor.pending_lsp_format_saves.is_empty());
     }
 
     #[test]
@@ -47486,19 +46192,13 @@ while True:
         let queue = |editor: &mut Editor, id, retry_invalid_edits| {
             editor.pending_lsp_edit_requests.insert(
                 id,
-                PendingLspEdit {
-                    buffer_id,
-                    revision,
-                    uri: uri.clone(),
-                },
-            );
-            editor.pending_lsp_format_saves.insert(
-                id,
-                PendingLspFormatSave {
-                    save_as: None,
-                    previous_file: None,
-                    retry_invalid_edits,
-                },
+                PendingLspEdit::new(buffer_id, revision, uri.clone()).with_save(
+                    PendingLspFormatSave {
+                        save_as: None,
+                        previous_file: None,
+                        retry_invalid_edits,
+                    },
+                ),
             );
         };
 
@@ -47529,19 +46229,16 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             64,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
-                uri: uri.clone(),
-            },
-        );
-        editor.pending_lsp_format_saves.insert(
-            64,
-            PendingLspFormatSave {
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
+                uri.clone(),
+            )
+            .with_save(PendingLspFormatSave {
                 save_as: None,
                 previous_file: None,
                 retry_invalid_edits: true,
-            },
+            }),
         );
         let response = InboundMessage::Message(ResponseMessage {
             id: 64,
@@ -47621,7 +46318,7 @@ initialize = read_message()
 record(initialize)
 ready.write_text("ready")
 deadline = time.monotonic() + 10
-while not release.exists():
+while not release.exists() or not release.read_text():
     if time.monotonic() > deadline:
         sys.exit(2)
     time.sleep(0.005)
@@ -47778,7 +46475,10 @@ while True:
                         editor.test_execute_production_action(action).await.unwrap();
                     }
                 }
-                if editor.pending_lsp_format_saves.is_empty()
+                if editor
+                    .pending_lsp_edit_requests
+                    .values()
+                    .all(|edit| edit.save.is_none())
                     && std::fs::read_to_string(path).ok().as_deref() == Some(expected)
                 {
                     break;
@@ -48025,7 +46725,10 @@ while True:
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "value   \n");
         assert!(editor.buffer_manager[0].contents().starts_with('x'));
         assert!(editor.buffer_manager[0].is_dirty());
-        assert!(editor.pending_lsp_format_saves.is_empty());
+        assert!(editor
+            .pending_lsp_edit_requests
+            .values()
+            .all(|edit| edit.save.is_none()));
         assert!(editor
             .last_error
             .as_deref()
@@ -48155,7 +46858,6 @@ while True:
         assert_eq!(std::fs::read_to_string(&source).unwrap(), "disk source\n");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "disk target\n");
         assert!(editor.pending_lsp_edit_requests.is_empty());
-        assert!(editor.pending_lsp_format_saves.is_empty());
         assert!(editor
             .last_error
             .as_deref()
@@ -48201,7 +46903,6 @@ while True:
         assert_eq!(editor.buffer_manager[0].contents(), "value\n");
         assert!(!editor.buffer_manager[0].is_dirty());
         assert!(editor.pending_lsp_edit_requests.is_empty());
-        assert!(editor.pending_lsp_format_saves.is_empty());
         assert!(editor.last_error.as_deref().is_some_and(|error| {
             error.contains("format-on-save unavailable; saved unformatted")
                 && error.contains("language server unavailable")
@@ -48273,7 +46974,6 @@ while True:
             assert_eq!(editor.current_buffer().contents(), "value\n");
             assert!(!editor.current_buffer().is_dirty());
             assert!(editor.pending_lsp_edit_requests.is_empty());
-            assert!(editor.pending_lsp_format_saves.is_empty());
             assert!(editor.last_error.as_deref().is_some_and(|error| {
                 error.contains("format-on-save unavailable; saved unformatted")
                     && error.contains("language server unavailable")
@@ -48296,19 +46996,16 @@ while True:
             let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
             editor.pending_lsp_edit_requests.insert(
                 66,
-                PendingLspEdit {
-                    buffer_id: editor.buffer_manager[0].id(),
-                    revision: editor.buffer_manager[0].revision(),
-                    uri: uri.clone(),
-                },
-            );
-            editor.pending_lsp_format_saves.insert(
-                66,
-                PendingLspFormatSave {
+                PendingLspEdit::new(
+                    editor.buffer_manager[0].id(),
+                    editor.buffer_manager[0].revision(),
+                    uri.clone(),
+                )
+                .with_save(PendingLspFormatSave {
                     save_as: None,
                     previous_file: None,
                     retry_invalid_edits: true,
-                },
+                }),
             );
             let message = match failure {
                 "timeout" => InboundMessage::RequestError {
@@ -48338,7 +47035,6 @@ while True:
                 Some(Action::CompleteLspFormatSave { uri: candidate, save_as: None, warning: Some(_), .. }) if candidate == uri
             ));
             assert!(editor.pending_lsp_edit_requests.is_empty());
-            assert!(editor.pending_lsp_format_saves.is_empty());
         }
     }
 
@@ -48369,20 +47065,17 @@ while True:
             let buffer_id = editor.buffer_manager[1].id();
             editor.pending_lsp_edit_requests.insert(
                 71,
-                PendingLspEdit {
+                PendingLspEdit::new(
                     buffer_id,
-                    revision: editor.buffer_manager[1].revision(),
-                    uri: target_uri.clone(),
-                },
-            );
-            editor.pending_lsp_format_saves.insert(
-                71,
-                PendingLspFormatSave {
+                    editor.buffer_manager[1].revision(),
+                    target_uri.clone(),
+                )
+                .with_save(PendingLspFormatSave {
                     save_as: (failure == "response" || failure == "request")
                         .then(|| target_file.clone()),
                     previous_file: Some(root.path().join("source.rs").to_string_lossy().into()),
                     retry_invalid_edits: true,
-                },
+                }),
             );
             let message = match failure {
                 "method-not-found" => InboundMessage::Error(crate::lsp::ResponseError {
@@ -48426,10 +47119,81 @@ while True:
             assert_eq!(editor.buffer_manager[1].contents(), "unsaved source\n");
             assert!(!editor.buffer_manager[1].is_dirty());
             assert!(editor.pending_lsp_edit_requests.is_empty());
-            assert!(editor.pending_lsp_format_saves.is_empty());
             assert!(editor.last_error.as_deref().is_some_and(|error| {
                 error.contains("format-on-save unavailable; saved unformatted")
             }));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_write_supersedes_pending_format_and_rollback() {
+        for same_path in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("source.rs");
+            let target = root.path().join("target.py");
+            std::fs::write(&source, "disk source\n").unwrap();
+            let source_file = source.to_string_lossy().into_owned();
+            let target_file = target.to_string_lossy().into_owned();
+            let target_uri = crate::lsp::file_uri(&target).unwrap();
+            let mut editor = lsp_test_editor(vec![Buffer::new(
+                Some(target_file.clone()),
+                "unsaved source\n".to_string(),
+            )]);
+            let revision = editor.buffer_manager[0].revision();
+            editor.pending_lsp_edit_requests.insert(
+                72,
+                PendingLspEdit::new(editor.buffer_manager[0].id(), revision, target_uri).with_save(
+                    PendingLspFormatSave {
+                        save_as: Some(target_file),
+                        previous_file: Some(source_file.clone()),
+                        retry_invalid_edits: true,
+                    },
+                ),
+            );
+            let saved = if same_path {
+                target.clone()
+            } else {
+                root.path().join("latest.rs")
+            };
+            editor
+                .test_execute_production_action(Action::ForceSaveAs(
+                    saved.to_string_lossy().into_owned(),
+                ))
+                .await
+                .unwrap();
+            let feedback = editor.last_error.clone();
+            let result = if same_path {
+                serde_json::json!([{
+                    "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},
+                    "newText":"late "
+                }])
+            } else {
+                serde_json::json!({"malformed":true})
+            };
+            let late = InboundMessage::Message(ResponseMessage {
+                id: 72,
+                result,
+                request: Some(crate::lsp::Request::new(
+                    "textDocument/formatting",
+                    serde_json::json!({}),
+                )),
+            });
+            if let Some(action) =
+                editor.handle_lsp_message(&late, Some("textDocument/formatting".to_string()))
+            {
+                editor.test_execute_production_action(action).await.unwrap();
+            }
+            let late_error = InboundMessage::RequestError {
+                id: 72,
+                error: crate::lsp::LspError::ServerError("obsolete formatter".into()),
+            };
+            assert!(editor
+                .handle_lsp_message(&late_error, Some("textDocument/formatting".into()))
+                .is_none());
+            assert_eq!(editor.last_error, feedback);
+            assert_eq!(editor.current_buffer().file.as_deref(), saved.to_str());
+            assert_eq!(std::fs::read_to_string(&saved).unwrap(), "unsaved source\n");
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), "disk source\n");
         }
     }
 
@@ -48450,19 +47214,13 @@ while True:
             let revision = editor.buffer_manager[0].revision();
             editor.pending_lsp_edit_requests.insert(
                 72,
-                PendingLspEdit {
-                    buffer_id: editor.buffer_manager[0].id(),
-                    revision,
-                    uri: target_uri,
-                },
-            );
-            editor.pending_lsp_format_saves.insert(
-                72,
-                PendingLspFormatSave {
-                    save_as: Some(target_file),
-                    previous_file: Some(source_file.clone()),
-                    retry_invalid_edits: true,
-                },
+                PendingLspEdit::new(editor.buffer_manager[0].id(), revision, target_uri).with_save(
+                    PendingLspFormatSave {
+                        save_as: Some(target_file),
+                        previous_file: Some(source_file.clone()),
+                        retry_invalid_edits: true,
+                    },
+                ),
             );
             if failure == "stale" || failure == "stale-request" {
                 editor.buffer_manager[0]
@@ -48511,7 +47269,6 @@ while True:
                 .contents()
                 .contains("unsaved source"));
             assert!(editor.pending_lsp_edit_requests.is_empty());
-            assert!(editor.pending_lsp_format_saves.is_empty());
             assert!(editor
                 .last_error
                 .as_deref()
@@ -48669,19 +47426,16 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             62,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
                 uri,
-            },
-        );
-        editor.pending_lsp_format_saves.insert(
-            62,
-            PendingLspFormatSave {
+            )
+            .with_save(PendingLspFormatSave {
                 save_as: None,
                 previous_file: None,
                 retry_invalid_edits: true,
-            },
+            }),
         );
         editor.buffer_manager[0]
             .replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "dirty ");
@@ -48699,7 +47453,10 @@ while True:
             .is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "value\n");
         assert_eq!(editor.buffer_manager[0].contents(), "dirty value\n");
-        assert!(editor.pending_lsp_format_saves.is_empty());
+        assert!(editor
+            .pending_lsp_edit_requests
+            .values()
+            .all(|edit| edit.save.is_none()));
         assert!(editor
             .last_error
             .as_deref()
@@ -48718,19 +47475,16 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             63,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
                 uri,
-            },
-        );
-        editor.pending_lsp_format_saves.insert(
-            63,
-            PendingLspFormatSave {
+            )
+            .with_save(PendingLspFormatSave {
                 save_as: None,
                 previous_file: None,
                 retry_invalid_edits: true,
-            },
+            }),
         );
         let message = InboundMessage::Error(crate::lsp::ResponseError {
             id: Some(63),
@@ -48746,7 +47500,6 @@ while True:
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "disk value\n");
         assert_eq!(editor.buffer_manager[0].contents(), "unsaved value\n");
         assert!(editor.pending_lsp_edit_requests.is_empty());
-        assert!(editor.pending_lsp_format_saves.is_empty());
         assert_eq!(editor.last_error.as_deref(), Some("formatter failed"));
     }
 
