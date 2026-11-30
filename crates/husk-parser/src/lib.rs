@@ -84,18 +84,6 @@ pub enum ReplParseResult {
     Invalid { errors: Vec<ParseError> },
 }
 
-/// State machine for parsing JavaScript content with proper handling of
-/// strings, comments, and nested braces.
-#[derive(Debug, Clone, Copy)]
-enum JsParseState {
-    Normal,
-    InSingleQuoteString,
-    InDoubleQuoteString,
-    InTemplateString { template_depth: usize },
-    InSingleLineComment,
-    InMultiLineComment,
-}
-
 #[derive(Debug)]
 /// Best-effort parse output, diagnostics, and the lossless token stream.
 ///
@@ -159,7 +147,7 @@ pub fn parse_repl_fragment(source: &str) -> ReplParseResult {
     let Some(first) = tokens.first() else {
         return ReplParseResult::Empty;
     };
-    if matches!(first.kind, TokenKind::Eof) && first.span.range.start >= source.len() {
+    if first.is_eof() {
         return ReplParseResult::Empty;
     }
 
@@ -179,22 +167,22 @@ pub fn parse_repl_fragment(source: &str) -> ReplParseResult {
                     | Keyword::Impl
             )
     );
-    if item {
-        match parse_item_fragment(source) {
-            FragmentParseResult::Complete(item) => {
-                ReplParseResult::Complete(Box::new(ReplFragment::Item(item)))
-            }
-            FragmentParseResult::Incomplete { errors } => ReplParseResult::Incomplete { errors },
-            FragmentParseResult::Invalid { errors } => ReplParseResult::Invalid { errors },
-        }
+    let mut parser = Parser::new(&tokens, source);
+    let (value, expected) = if item {
+        (
+            parser.parse_item().map(ReplFragment::Item),
+            "top-level item",
+        )
     } else {
-        match parse_statement_fragment(source) {
-            FragmentParseResult::Complete(statement) => {
-                ReplParseResult::Complete(Box::new(ReplFragment::Statement(statement)))
-            }
-            FragmentParseResult::Incomplete { errors } => ReplParseResult::Incomplete { errors },
-            FragmentParseResult::Invalid { errors } => ReplParseResult::Invalid { errors },
-        }
+        (
+            parser.parse_stmt().map(ReplFragment::Statement),
+            "statement",
+        )
+    };
+    match finish_fragment(source, parser, value, expected) {
+        FragmentParseResult::Complete(fragment) => ReplParseResult::Complete(Box::new(fragment)),
+        FragmentParseResult::Incomplete { errors } => ReplParseResult::Incomplete { errors },
+        FragmentParseResult::Invalid { errors } => ReplParseResult::Invalid { errors },
     }
 }
 
@@ -211,29 +199,14 @@ fn finish_fragment<T>(
         parser.error_here(format!("expected {expected}"));
     }
 
-    let delimiter_status = delimiter_status(parser.tokens);
-    let stopped_at_unknown_character = parser
-        .tokens
-        .last()
-        .is_some_and(|token| matches!(token.kind, TokenKind::Eof))
-        && parser
-            .tokens
-            .last()
-            .is_some_and(|token| token.span.range.start < source.len());
-    if stopped_at_unknown_character && parser.errors.is_empty() {
-        let token = parser.tokens.last().expect("checked above").clone();
-        parser.error_at_token(&token, "unexpected character");
-    }
-
     let errors = parser.errors;
-    if delimiter_status == DelimiterStatus::Mismatched
-        || errors
-            .iter()
-            .any(|error| error.span.range.start < source.len())
+    if errors
+        .iter()
+        .any(|error| error.span.range.start < source.len())
     {
         return FragmentParseResult::Invalid { errors };
     }
-    if delimiter_status == DelimiterStatus::Unclosed || !errors.is_empty() {
+    if !errors.is_empty() {
         return FragmentParseResult::Incomplete { errors };
     }
 
@@ -243,50 +216,11 @@ fn finish_fragment<T>(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DelimiterStatus {
-    Balanced,
-    Unclosed,
-    Mismatched,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Delimiter {
-    Parenthesis,
-    Brace,
-    Bracket,
-}
-
-fn delimiter_status(tokens: &[Token]) -> DelimiterStatus {
-    let mut stack = Vec::new();
-    for token in tokens {
-        let opening = match token.kind {
-            TokenKind::LParen => Some(Delimiter::Parenthesis),
-            TokenKind::LBrace => Some(Delimiter::Brace),
-            TokenKind::LBracket => Some(Delimiter::Bracket),
-            _ => None,
-        };
-        if let Some(opening) = opening {
-            stack.push(opening);
-            continue;
-        }
-        let closing = match token.kind {
-            TokenKind::RParen => Some(Delimiter::Parenthesis),
-            TokenKind::RBrace => Some(Delimiter::Brace),
-            TokenKind::RBracket => Some(Delimiter::Bracket),
-            _ => None,
-        };
-        if let Some(closing) = closing
-            && stack.pop() != Some(closing)
-        {
-            return DelimiterStatus::Mismatched;
-        }
-    }
-    if stack.is_empty() {
-        DelimiterStatus::Balanced
-    } else {
-        DelimiterStatus::Unclosed
-    }
+struct MethodSignature {
+    name: Ident,
+    receiver: Option<SelfReceiver>,
+    params: Vec<Param>,
+    ret_type: Option<TypeExpr>,
 }
 
 struct Parser<'src> {
@@ -323,7 +257,24 @@ impl<'src> Parser<'src> {
     }
 
     fn is_at_end(&self) -> bool {
-        matches!(self.current().kind, TokenKind::Eof)
+        self.current().is_eof()
+    }
+
+    fn error_at_end(&mut self, message: &str) {
+        let eof = self.source.len();
+        self.errors.push(ParseError {
+            message: message.to_owned(),
+            span: Span::new(eof, eof),
+        });
+    }
+
+    /// Consume the terminator or report an unfinished body at end of input.
+    fn more_in_body(&mut self) -> bool {
+        if self.is_at_end() {
+            self.error_here("expected `}` to close body");
+            return false;
+        }
+        !self.matches_token(&TokenKind::RBrace)
     }
 
     fn current(&self) -> &Token {
@@ -341,6 +292,9 @@ impl<'src> Parser<'src> {
     }
 
     fn advance(&mut self) -> &Token {
+        if self.current().is_unterminated_string(self.source) {
+            self.error_at_end("unterminated string literal");
+        }
         if !self.is_at_end() {
             self.pos += 1;
         }
@@ -404,9 +358,13 @@ impl<'src> Parser<'src> {
 
     /// Synchronize after an error by skipping tokens until we reach a likely
     /// item boundary.
-    fn synchronize_item(&mut self) {
+    fn synchronize_item(&mut self, before: usize) {
+        if self.pos == before {
+            self.advance();
+        }
         while !self.is_at_end() {
             match &self.current().kind {
+                TokenKind::RBrace => return,
                 TokenKind::Semicolon => {
                     self.advance();
                     return;
@@ -435,10 +393,11 @@ impl<'src> Parser<'src> {
     fn parse_file(&mut self) -> File {
         let mut items = Vec::new();
         while !self.is_at_end() {
+            let before = self.pos;
             if let Some(item) = self.parse_item() {
                 items.push(item);
             } else {
-                self.synchronize_item();
+                self.synchronize_item(before);
             }
         }
         File { items }
@@ -466,7 +425,6 @@ impl<'src> Parser<'src> {
             TokenKind::Keyword(Keyword::Extern) => self.parse_extern_block_item(),
             TokenKind::Keyword(Keyword::Trait) => self.parse_trait_item(),
             TokenKind::Keyword(Keyword::Impl) => self.parse_impl_item(),
-            TokenKind::Eof => None,
             _ => {
                 self.error_here(
                     "expected item (`mod`, `fn`, `struct`, `enum`, `type`, `extern`, `use`, `trait`, or `impl`)",
@@ -557,7 +515,7 @@ impl<'src> Parser<'src> {
         }
 
         let mut fields = Vec::new();
-        while !self.is_at_end() && !self.matches_token(&TokenKind::RBrace) {
+        while self.more_in_body() {
             let field_name = self.parse_ident("expected field name in struct")?;
             if !self.matches_token(&TokenKind::Colon) {
                 self.error_here("expected `:` after field name");
@@ -602,7 +560,7 @@ impl<'src> Parser<'src> {
         }
 
         let mut variants = Vec::new();
-        while !self.is_at_end() && !self.matches_token(&TokenKind::RBrace) {
+        while self.more_in_body() {
             let variant_name = self.parse_ident("expected enum variant name")?;
 
             let fields = if self.matches_token(&TokenKind::LParen) {
@@ -625,7 +583,7 @@ impl<'src> Parser<'src> {
             } else if self.matches_token(&TokenKind::LBrace) {
                 // Struct-like variant
                 let mut fields_vec = Vec::new();
-                while !self.is_at_end() && !self.matches_token(&TokenKind::RBrace) {
+                while self.more_in_body() {
                     let field_name = self.parse_ident("expected field name in enum variant")?;
                     if !self.matches_token(&TokenKind::Colon) {
                         self.error_here("expected `:` after field name in enum variant");
@@ -696,6 +654,242 @@ impl<'src> Parser<'src> {
         })
     }
 
+    fn parse_extern_item(&mut self) -> Option<husk_ast::ExternItem> {
+        // Parse any attributes before the item (e.g., #[js_name = "..."])
+        let item_attributes = self.parse_attributes();
+
+        // Check for `mod` declaration:
+        // - `mod identifier;` - identifier is both package and binding
+        // - `mod "package-name";` - string literal, derive binding from package
+        // - `mod "package-name" as alias;` - string literal with explicit alias
+        // - `mod global Name { ... }` - JS global object (no require/import)
+        if self.matches_keyword(Keyword::Mod) {
+            let mod_start = self.previous().span.range.start;
+
+            // Check for `global` keyword (for JS builtins like Array, Math, JSON)
+            let is_global = self.matches_keyword(Keyword::Global);
+
+            // Parse package name (identifier or string literal)
+            let (package, default_binding) =
+                if let TokenKind::StringLiteral(ref s) = self.current().kind {
+                    let pkg = s.clone();
+                    let binding_name = derive_binding_from_package(&pkg);
+                    let tok = self.advance().clone();
+                    (
+                        pkg,
+                        Ident {
+                            name: binding_name,
+                            span: Span {
+                                range: tok.span.range.clone(),
+                                file: None,
+                            },
+                        },
+                    )
+                } else if let Some(id) =
+                    self.parse_ident("expected module name or string literal after `mod`")
+                {
+                    (id.name.clone(), id)
+                } else {
+                    return None;
+                };
+
+            // Check for optional `as alias`
+            let binding = if self.matches_keyword(Keyword::As) {
+                self.parse_ident("expected alias identifier after `as`")?
+            } else {
+                default_binding
+            };
+
+            // Check for block `{ ... }` with nested function declarations
+            // or semicolon `;` for simple module import
+            let mod_items = if self.matches_token(&TokenKind::LBrace) {
+                self.parse_members(Self::parse_mod_function)
+            } else if self.matches_token(&TokenKind::Semicolon) {
+                Vec::new()
+            } else {
+                self.error_here("expected `{` or `;` after module declaration");
+                return None;
+            };
+
+            let span = Span {
+                range: mod_start..self.previous().span.range.end,
+                file: None,
+            };
+            return Some(husk_ast::ExternItem {
+                attributes: item_attributes,
+                kind: husk_ast::ExternItemKind::Mod {
+                    package,
+                    binding,
+                    items: mod_items,
+                    is_global,
+                },
+                span,
+            });
+        }
+
+        // Check for `struct` declaration (extern struct)
+        if self.matches_keyword(Keyword::Struct) {
+            let struct_start = self.previous().span.range.start;
+            let name = self.parse_ident("expected struct name after `struct`")?;
+
+            // Parse optional type parameters: struct JsArray<T>;
+            let type_params = if self.matches_token(&TokenKind::Lt) {
+                let mut params = Vec::new();
+                loop {
+                    if let Some(param) = self.parse_ident("expected type parameter") {
+                        params.push(param);
+                    }
+                    if !self.matches_token(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                if !self.matches_token(&TokenKind::Gt) {
+                    self.error_here("expected `>` after type parameters");
+                }
+                params
+            } else {
+                Vec::new()
+            };
+
+            if !self.matches_token(&TokenKind::Semicolon) {
+                self.error_here("expected `;` after extern struct declaration");
+                return None;
+            }
+
+            let span = Span {
+                range: struct_start..self.previous().span.range.end,
+                file: None,
+            };
+            return Some(husk_ast::ExternItem {
+                attributes: item_attributes,
+                kind: husk_ast::ExternItemKind::Struct { name, type_params },
+                span,
+            });
+        }
+
+        if matches!(
+            self.current().kind,
+            TokenKind::Keyword(Keyword::Const | Keyword::Static)
+        ) {
+            let constant = self.current().kind == TokenKind::Keyword(Keyword::Const);
+            let start = self.advance().span.range.start;
+            let label = if constant { "const" } else { "static" };
+            let name = self.parse_ident(&format!("expected {label} name in extern block"))?;
+            if !self.matches_token(&TokenKind::Colon) {
+                self.error_here(format!("expected `:` after extern {label} name"));
+                return None;
+            }
+            let ty = self.parse_type_expr()?;
+            if !self.matches_token(&TokenKind::Semicolon) {
+                self.error_here(format!("expected `;` after extern {label} declaration"));
+                return None;
+            }
+            let kind = if constant {
+                husk_ast::ExternItemKind::Const { name, ty }
+            } else {
+                husk_ast::ExternItemKind::Static { name, ty }
+            };
+            return Some(husk_ast::ExternItem {
+                attributes: item_attributes,
+                kind,
+                span: Span::new(start, self.previous().span.range.end),
+            });
+        }
+
+        // Check for `impl` block
+        if self.matches_keyword(Keyword::Impl) {
+            let impl_start = self.previous().span.range.start;
+
+            // Parse optional type parameters with bounds
+            let type_params = self.parse_type_params_with_bounds();
+
+            // Parse the type being implemented
+            let self_ty = self.parse_type_expr()?;
+
+            if !self.matches_token(&TokenKind::LBrace) {
+                self.error_here("expected `{` after impl type");
+                return None;
+            }
+
+            // Parse impl methods - treat them all as extern
+            let impl_items = self.parse_members(|parser| parser.parse_impl_method(true));
+
+            let span = Span {
+                range: impl_start..self.previous().span.range.end,
+                file: None,
+            };
+            return Some(husk_ast::ExternItem {
+                attributes: item_attributes,
+                kind: husk_ast::ExternItemKind::Impl {
+                    type_params,
+                    self_ty,
+                    items: impl_items,
+                },
+                span,
+            });
+        }
+
+        let start = self.current().span.range.start;
+        let (name, params, ret_type) = self.extern_function_signature(false)?;
+        Some(husk_ast::ExternItem {
+            attributes: item_attributes,
+            kind: husk_ast::ExternItemKind::Fn {
+                name,
+                params,
+                ret_type,
+            },
+            span: Span::new(start, self.previous().span.range.end),
+        })
+    }
+
+    fn parse_mod_function(&mut self) -> Option<husk_ast::ModItem> {
+        let attributes = self.parse_attributes();
+        let (name, params, ret_type) = self.extern_function_signature(true)?;
+        let span = Span::new(name.span.range.start, self.previous().span.range.end);
+        Some(husk_ast::ModItem {
+            attributes,
+            kind: husk_ast::ModItemKind::Fn {
+                name,
+                params,
+                ret_type,
+            },
+            span,
+        })
+    }
+
+    fn extern_function_signature(
+        &mut self,
+        nested: bool,
+    ) -> Option<(Ident, Vec<Param>, Option<TypeExpr>)> {
+        let context = if nested { "mod" } else { "extern" };
+        if !self.matches_keyword(Keyword::Fn) {
+            self.error_here(if nested {
+                "expected `fn` inside mod block"
+            } else {
+                "expected `fn`, `mod`, `struct`, `static`, `const`, or `impl` inside extern block"
+            });
+            return None;
+        }
+        let name = self.parse_ident(&format!("expected function name in {context} block"))?;
+        if !self.matches_token(&TokenKind::LParen) {
+            self.error_here("expected `(` after function name");
+            return None;
+        }
+        let params = self.parse_param_list();
+        let ret_type = if self.matches_token(&TokenKind::Arrow) {
+            Some(self.parse_type_expr()?)
+        } else {
+            None
+        };
+        if !self.matches_token(&TokenKind::Semicolon) {
+            self.error_here(format!(
+                "expected `;` after function declaration in {context} block"
+            ));
+            return None;
+        }
+        Some((name, params, ret_type))
+    }
+
     fn parse_extern_block_item(&mut self) -> Option<Item> {
         let extern_tok = self.advance().clone(); // consume `extern`
         // Expect "js" string literal for MVP
@@ -713,376 +907,7 @@ impl<'src> Parser<'src> {
             return None;
         }
 
-        let mut items = Vec::new();
-        while !self.is_at_end() && !self.matches_token(&TokenKind::RBrace) {
-            // Parse any attributes before the item (e.g., #[js_name = "..."])
-            let item_attributes = self.parse_attributes();
-
-            // Check for `mod` declaration:
-            // - `mod identifier;` - identifier is both package and binding
-            // - `mod "package-name";` - string literal, derive binding from package
-            // - `mod "package-name" as alias;` - string literal with explicit alias
-            // - `mod global Name { ... }` - JS global object (no require/import)
-            if self.matches_keyword(Keyword::Mod) {
-                let mod_start = self.previous().span.range.start;
-
-                // Check for `global` keyword (for JS builtins like Array, Math, JSON)
-                let is_global = self.matches_keyword(Keyword::Global);
-
-                // Parse package name (identifier or string literal)
-                let (package, default_binding) =
-                    if let TokenKind::StringLiteral(ref s) = self.current().kind {
-                        let pkg = s.clone();
-                        let binding_name = derive_binding_from_package(&pkg);
-                        let tok = self.advance().clone();
-                        (
-                            pkg,
-                            Ident {
-                                name: binding_name,
-                                span: Span {
-                                    range: tok.span.range.clone(),
-                                    file: None,
-                                },
-                            },
-                        )
-                    } else if let Some(id) =
-                        self.parse_ident("expected module name or string literal after `mod`")
-                    {
-                        (id.name.clone(), id)
-                    } else {
-                        self.synchronize_item();
-                        continue;
-                    };
-
-                // Check for optional `as alias`
-                let binding = if self.matches_keyword(Keyword::As) {
-                    match self.parse_ident("expected alias identifier after `as`") {
-                        Some(alias) => alias,
-                        None => {
-                            self.synchronize_item();
-                            continue;
-                        }
-                    }
-                } else {
-                    default_binding
-                };
-
-                // Check for block `{ ... }` with nested function declarations
-                // or semicolon `;` for simple module import
-                let mod_items = if self.matches_token(&TokenKind::LBrace) {
-                    let mut nested = Vec::new();
-                    while !self.is_at_end() && !self.matches_token(&TokenKind::RBrace) {
-                        let attributes = self.parse_attributes();
-
-                        if !self.matches_keyword(Keyword::Fn) {
-                            self.error_here("expected `fn` inside mod block");
-                            self.synchronize_item();
-                            continue;
-                        }
-                        let fn_name = match self.parse_ident("expected function name in mod block")
-                        {
-                            Some(id) => id,
-                            None => {
-                                self.synchronize_item();
-                                continue;
-                            }
-                        };
-
-                        if !self.matches_token(&TokenKind::LParen) {
-                            self.error_here("expected `(` after function name");
-                            self.synchronize_item();
-                            continue;
-                        }
-                        let fn_params = self.parse_param_list();
-
-                        let fn_ret_type = if self.matches_token(&TokenKind::Arrow) {
-                            self.parse_type_expr()
-                        } else {
-                            None
-                        };
-
-                        if !self.matches_token(&TokenKind::Semicolon) {
-                            self.error_here("expected `;` after function declaration in mod block");
-                            self.synchronize_item();
-                            continue;
-                        }
-
-                        let fn_span = Span {
-                            range: fn_name.span.range.start..self.previous().span.range.end,
-                            file: None,
-                        };
-                        nested.push(husk_ast::ModItem {
-                            attributes,
-                            kind: husk_ast::ModItemKind::Fn {
-                                name: fn_name,
-                                params: fn_params,
-                                ret_type: fn_ret_type,
-                            },
-                            span: fn_span,
-                        });
-                    }
-                    nested
-                } else if self.matches_token(&TokenKind::Semicolon) {
-                    Vec::new()
-                } else {
-                    self.error_here("expected `{` or `;` after module declaration");
-                    self.synchronize_item();
-                    continue;
-                };
-
-                let span = Span {
-                    range: mod_start..self.previous().span.range.end,
-                    file: None,
-                };
-                items.push(husk_ast::ExternItem {
-                    attributes: item_attributes,
-                    kind: husk_ast::ExternItemKind::Mod {
-                        package,
-                        binding,
-                        items: mod_items,
-                        is_global,
-                    },
-                    span,
-                });
-                continue;
-            }
-
-            // Check for `struct` declaration (extern struct)
-            if self.matches_keyword(Keyword::Struct) {
-                let struct_start = self.previous().span.range.start;
-                let name = match self.parse_ident("expected struct name after `struct`") {
-                    Some(id) => id,
-                    None => {
-                        self.synchronize_item();
-                        continue;
-                    }
-                };
-
-                // Parse optional type parameters: struct JsArray<T>;
-                let type_params = if self.matches_token(&TokenKind::Lt) {
-                    let mut params = Vec::new();
-                    loop {
-                        if let Some(param) = self.parse_ident("expected type parameter") {
-                            params.push(param);
-                        }
-                        if !self.matches_token(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
-                    if !self.matches_token(&TokenKind::Gt) {
-                        self.error_here("expected `>` after type parameters");
-                    }
-                    params
-                } else {
-                    Vec::new()
-                };
-
-                if !self.matches_token(&TokenKind::Semicolon) {
-                    self.error_here("expected `;` after extern struct declaration");
-                    self.synchronize_item();
-                    continue;
-                }
-
-                let span = Span {
-                    range: struct_start..self.previous().span.range.end,
-                    file: None,
-                };
-                items.push(husk_ast::ExternItem {
-                    attributes: item_attributes,
-                    kind: husk_ast::ExternItemKind::Struct { name, type_params },
-                    span,
-                });
-                continue;
-            }
-
-            // Check for `static` declaration (extern static variable)
-            if self.matches_keyword(Keyword::Static) {
-                let static_start = self.previous().span.range.start;
-                let name = match self.parse_ident("expected variable name after `static`") {
-                    Some(id) => id,
-                    None => {
-                        self.synchronize_item();
-                        continue;
-                    }
-                };
-
-                if !self.matches_token(&TokenKind::Colon) {
-                    self.error_here("expected `:` after static variable name");
-                    self.synchronize_item();
-                    continue;
-                }
-
-                let ty = match self.parse_type_expr() {
-                    Some(t) => t,
-                    None => {
-                        self.synchronize_item();
-                        continue;
-                    }
-                };
-
-                if !self.matches_token(&TokenKind::Semicolon) {
-                    self.error_here("expected `;` after static declaration");
-                    self.synchronize_item();
-                    continue;
-                }
-
-                let span = Span {
-                    range: static_start..self.previous().span.range.end,
-                    file: None,
-                };
-                items.push(husk_ast::ExternItem {
-                    attributes: item_attributes,
-                    kind: husk_ast::ExternItemKind::Static { name, ty },
-                    span,
-                });
-                continue;
-            }
-
-            // Check for `const` declaration (extern const value)
-            if self.matches_keyword(Keyword::Const) {
-                let const_start = self.previous().span.range.start;
-                let name = match self.parse_ident("expected variable name after `const`") {
-                    Some(id) => id,
-                    None => {
-                        self.synchronize_item();
-                        continue;
-                    }
-                };
-
-                if !self.matches_token(&TokenKind::Colon) {
-                    self.error_here("expected `:` after const variable name");
-                    self.synchronize_item();
-                    continue;
-                }
-
-                let ty = match self.parse_type_expr() {
-                    Some(t) => t,
-                    None => {
-                        self.synchronize_item();
-                        continue;
-                    }
-                };
-
-                if !self.matches_token(&TokenKind::Semicolon) {
-                    self.error_here("expected `;` after const declaration");
-                    self.synchronize_item();
-                    continue;
-                }
-
-                let span = Span {
-                    range: const_start..self.previous().span.range.end,
-                    file: None,
-                };
-                items.push(husk_ast::ExternItem {
-                    attributes: item_attributes,
-                    kind: husk_ast::ExternItemKind::Const { name, ty },
-                    span,
-                });
-                continue;
-            }
-
-            // Check for `impl` block
-            if self.matches_keyword(Keyword::Impl) {
-                let impl_start = self.previous().span.range.start;
-
-                // Parse optional type parameters with bounds
-                let type_params = self.parse_type_params_with_bounds();
-
-                // Parse the type being implemented
-                let self_ty = match self.parse_type_expr() {
-                    Some(ty) => ty,
-                    None => {
-                        self.synchronize_item();
-                        continue;
-                    }
-                };
-
-                if !self.matches_token(&TokenKind::LBrace) {
-                    self.error_here("expected `{` after impl type");
-                    self.synchronize_item();
-                    continue;
-                }
-
-                // Parse impl methods - treat them all as extern
-                let mut impl_items = Vec::new();
-                while !self.is_at_end() && !self.matches_token(&TokenKind::RBrace) {
-                    let pos_before = self.pos;
-                    if let Some(item) = self.parse_extern_impl_method() {
-                        impl_items.push(item);
-                    } else {
-                        self.synchronize_item();
-                        // Ensure progress to avoid infinite loop
-                        if self.pos == pos_before && !self.is_at_end() {
-                            self.advance();
-                        }
-                    }
-                }
-
-                let span = Span {
-                    range: impl_start..self.previous().span.range.end,
-                    file: None,
-                };
-                items.push(husk_ast::ExternItem {
-                    attributes: item_attributes,
-                    kind: husk_ast::ExternItemKind::Impl {
-                        type_params,
-                        self_ty,
-                        items: impl_items,
-                    },
-                    span,
-                });
-                continue;
-            }
-
-            // Check for `fn` declaration
-            let fn_start = self.current().span.range.start;
-            if !self.matches_keyword(Keyword::Fn) {
-                self.error_here("expected `fn`, `mod`, `struct`, `static`, `const`, or `impl` inside extern block");
-                self.synchronize_item();
-                continue;
-            }
-            let name = match self.parse_ident("expected function name in extern block") {
-                Some(id) => id,
-                None => {
-                    self.synchronize_item();
-                    continue;
-                }
-            };
-
-            if !self.matches_token(&TokenKind::LParen) {
-                self.error_here("expected `(` after extern function name");
-                self.synchronize_item();
-                continue;
-            }
-            let params = self.parse_param_list();
-
-            let ret_type = if self.matches_token(&TokenKind::Arrow) {
-                Some(self.parse_type_expr()?)
-            } else {
-                None
-            };
-
-            if !self.matches_token(&TokenKind::Semicolon) {
-                self.error_here("expected `;` after extern function declaration");
-                self.synchronize_item();
-                continue;
-            }
-
-            let span = Span {
-                range: fn_start..self.previous().span.range.end,
-                file: None,
-            };
-            items.push(husk_ast::ExternItem {
-                attributes: item_attributes,
-                kind: husk_ast::ExternItemKind::Fn {
-                    name,
-                    params,
-                    ret_type,
-                },
-                span,
-            });
-        }
-
+        let items = self.parse_members(Self::parse_extern_item);
         let end = self.previous().span.range.end;
         let span = Span {
             range: extern_tok.span.range.start..end,
@@ -1117,19 +942,7 @@ impl<'src> Parser<'src> {
             return None;
         }
 
-        let mut items = Vec::new();
-        while !self.is_at_end() && !self.matches_token(&TokenKind::RBrace) {
-            let pos_before = self.pos;
-            if let Some(item) = self.parse_trait_method() {
-                items.push(item);
-            } else {
-                self.synchronize_item();
-                // Ensure progress is made to avoid infinite loop
-                if self.pos == pos_before && !self.is_at_end() {
-                    self.advance();
-                }
-            }
-        }
+        let items = self.parse_members(Self::parse_trait_method);
 
         let end = self.previous().span.range.end;
         let span = Span {
@@ -1151,16 +964,21 @@ impl<'src> Parser<'src> {
         })
     }
 
-    /// Parse a method inside a trait: `fn method(&self) -> RetType;` or with default body
-    fn parse_trait_method(&mut self) -> Option<TraitItem> {
-        // First, parse any attributes
-        let attributes = self.parse_attributes();
+    fn parse_members<T>(&mut self, parse: impl Fn(&mut Self) -> Option<T>) -> Vec<T> {
+        let mut members = Vec::new();
+        while self.more_in_body() {
+            let before = self.pos;
+            if let Some(member) = parse(self) {
+                members.push(member);
+            } else {
+                self.synchronize_item(before);
+            }
+        }
+        members
+    }
 
-        // Capture start position for span (before extern or fn keyword)
-        let item_start = self.current().span.range.start;
-
-        // Check for extern "js" before fn (same as impl methods)
-        let is_extern = if self.matches_keyword(Keyword::Extern) {
+    fn extern_method_prefix(&mut self) -> Option<bool> {
+        if self.matches_keyword(Keyword::Extern) {
             // Expect "js" string literal
             if let TokenKind::StringLiteral(ref s) = self.current().kind {
                 if s != "js" {
@@ -1171,13 +989,15 @@ impl<'src> Parser<'src> {
                 self.error_here("expected string literal ABI after `extern`");
                 return None;
             }
-            true
+            Some(true)
         } else {
-            false
-        };
+            Some(false)
+        }
+    }
 
+    fn method_signature(&mut self, context: &str) -> Option<MethodSignature> {
         if !self.matches_keyword(Keyword::Fn) {
-            self.error_here("expected `fn` inside trait");
+            self.error_here(format!("expected `fn` inside {context}"));
             return None;
         }
         let name = self.parse_ident("expected method name after `fn`")?;
@@ -1189,22 +1009,37 @@ impl<'src> Parser<'src> {
 
         // Parse self receiver and regular parameters
         let (receiver, params) = self.parse_method_param_list();
-        // Ensure we consumed the closing paren
-        if matches!(self.current().kind, TokenKind::RParen) {
-            self.advance(); // Consume it manually
-        }
 
         // Optional return type
         let ret_type = if self.matches_token(&TokenKind::Arrow) {
-            match self.parse_type_expr() {
-                Some(ty) => Some(ty),
-                None => {
-                    return None;
-                }
-            }
+            Some(self.parse_type_expr()?)
         } else {
             None
         };
+
+        Some(MethodSignature {
+            name,
+            receiver,
+            params,
+            ret_type,
+        })
+    }
+
+    /// Parse a method inside a trait: `fn method(&self) -> RetType;` or with default body
+    fn parse_trait_method(&mut self) -> Option<TraitItem> {
+        // First, parse any attributes
+        let attributes = self.parse_attributes();
+
+        // Capture start position for span (before extern or fn keyword)
+        let item_start = self.current().span.range.start;
+
+        let is_extern = self.extern_method_prefix()?;
+        let MethodSignature {
+            name,
+            receiver,
+            params,
+            ret_type,
+        } = self.method_signature("trait")?;
 
         // Either `;` (required method) or `{ ... }` (default implementation)
         let default_body = if self.matches_token(&TokenKind::Semicolon) {
@@ -1259,21 +1094,7 @@ impl<'src> Parser<'src> {
             return None;
         }
 
-        let mut items = Vec::new();
-        while !self.is_at_end() && !self.matches_token(&TokenKind::RBrace) {
-            let pos_before = self.pos;
-            if let Some(item) = self.parse_impl_method() {
-                items.push(item);
-            } else {
-                self.synchronize_item();
-                // Ensure progress is made to avoid infinite loop
-                // (can happen when synchronize_item stops at a keyword like `type`
-                // that parse_impl_method doesn't handle)
-                if self.pos == pos_before && !self.is_at_end() {
-                    self.advance();
-                }
-            }
-        }
+        let items = self.parse_members(|parser| parser.parse_impl_method(false));
 
         let end = self.previous().span.range.end;
         let span = Span {
@@ -1595,98 +1416,52 @@ impl<'src> Parser<'src> {
     /// Parse a method or property inside an impl block.
     /// Methods: `fn method(&self) -> RetType { ... }` or `extern "js" fn method(&self) -> RetType;`
     /// Properties: `#[getter] extern "js" body: JsValue;`
-    fn parse_impl_method(&mut self) -> Option<ImplItem> {
-        // First, parse any attributes
+    fn parse_impl_method(&mut self, extern_block: bool) -> Option<ImplItem> {
         let attributes = self.parse_attributes();
-
-        // Capture start position for span (before extern or fn keyword)
-        let item_start = self.current().span.range.start;
-
-        // Check for extern "js" (could be method or property)
-        let is_extern = if self.matches_keyword(Keyword::Extern) {
-            // Expect "js" string literal
-            if let TokenKind::StringLiteral(ref s) = self.current().kind {
-                if s != "js" {
-                    self.error_here("only \"js\" ABI is supported for extern methods");
-                }
-                self.advance();
-            } else {
-                self.error_here("expected string literal ABI after `extern`");
-            }
-            true
-        } else {
-            false
-        };
-
-        // If extern and NOT followed by `fn`, this is a property declaration
-        if is_extern && !matches!(self.current().kind, TokenKind::Keyword(Keyword::Fn)) {
-            // Parse property: `name: Type;`
+        let start = self.current().span.range.start;
+        let is_extern = extern_block || self.extern_method_prefix()?;
+        if is_extern
+            && !extern_block
+            && !matches!(self.current().kind, TokenKind::Keyword(Keyword::Fn))
+        {
             return self.parse_extern_property(attributes);
         }
-
-        if !self.matches_keyword(Keyword::Fn) {
-            self.error_here("expected `fn` inside impl");
-            return None;
-        }
-        let name = self.parse_ident("expected method name after `fn`")?;
-
-        if !self.matches_token(&TokenKind::LParen) {
-            self.error_here("expected `(` after method name");
-            return None;
-        }
-
-        // Parse self receiver and regular parameters
-        let (receiver, params) = self.parse_method_param_list();
-
-        // Optional return type
-        let ret_type = if self.matches_token(&TokenKind::Arrow) {
-            Some(self.parse_type_expr()?)
+        let context = if extern_block {
+            "extern impl block"
         } else {
-            None
+            "impl"
         };
-
-        if is_extern {
-            // Extern methods end with semicolon, no body
+        let MethodSignature {
+            name,
+            receiver,
+            params,
+            ret_type,
+        } = self.method_signature(context)?;
+        let body = if is_extern {
             if !self.matches_token(&TokenKind::Semicolon) {
-                self.error_here("expected `;` after extern method declaration");
+                self.error_here(if extern_block {
+                    "expected `;` after method declaration in extern impl block"
+                } else {
+                    "expected `;` after extern method declaration"
+                });
                 return None;
             }
-            let end = self.previous().span.range.end;
-            Some(ImplItem {
-                kind: ImplItemKind::Method(ImplMethod {
-                    attributes,
-                    name,
-                    receiver,
-                    params,
-                    ret_type,
-                    body: Vec::new(), // Extern methods have no body
-                    is_extern: true,
-                }),
-                span: Span {
-                    range: item_start..end,
-                    file: None,
-                },
-            })
+            Vec::new()
         } else {
-            // Regular method - body is required
-            let body_block = self.parse_block()?;
-            let end = body_block.span.range.end;
-            Some(ImplItem {
-                kind: ImplItemKind::Method(ImplMethod {
-                    attributes,
-                    name,
-                    receiver,
-                    params,
-                    ret_type,
-                    body: body_block.stmts,
-                    is_extern: false,
-                }),
-                span: Span {
-                    range: item_start..end,
-                    file: None,
-                },
-            })
-        }
+            self.parse_block()?.stmts
+        };
+        Some(ImplItem {
+            kind: ImplItemKind::Method(ImplMethod {
+                attributes,
+                name,
+                receiver,
+                params,
+                ret_type,
+                body,
+                is_extern,
+            }),
+            span: Span::new(start, self.previous().span.range.end),
+        })
     }
 
     /// Parse an extern property declaration: `name: Type;`
@@ -1734,70 +1509,9 @@ impl<'src> Parser<'src> {
         })
     }
 
-    /// Parse a method inside an extern impl block.
-    /// All methods are implicitly extern and must end with `;` (no body).
-    /// Format: `fn method(&self, param: Type) -> RetType;`
-    fn parse_extern_impl_method(&mut self) -> Option<ImplItem> {
-        // Parse any attributes
-        let attributes = self.parse_attributes();
-
-        let item_start = self.current().span.range.start;
-
-        if !self.matches_keyword(Keyword::Fn) {
-            self.error_here("expected `fn` inside extern impl block");
-            return None;
-        }
-
-        let name = self.parse_ident("expected method name after `fn`")?;
-
-        if !self.matches_token(&TokenKind::LParen) {
-            self.error_here("expected `(` after method name");
-            return None;
-        }
-
-        // Parse self receiver and regular parameters
-        let (receiver, params) = self.parse_method_param_list();
-
-        // Optional return type
-        let ret_type = if self.matches_token(&TokenKind::Arrow) {
-            Some(self.parse_type_expr()?)
-        } else {
-            None
-        };
-
-        // All methods in extern impl blocks must end with semicolon
-        if !self.matches_token(&TokenKind::Semicolon) {
-            self.error_here("expected `;` after method declaration in extern impl block");
-            return None;
-        }
-
-        let end = self.previous().span.range.end;
-        Some(ImplItem {
-            kind: ImplItemKind::Method(ImplMethod {
-                attributes,
-                name,
-                receiver,
-                params,
-                ret_type,
-                body: Vec::new(), // Extern methods have no body
-                is_extern: true,
-            }),
-            span: Span {
-                range: item_start..end,
-                file: None,
-            },
-        })
-    }
-
     /// Parse method parameter list, handling `self`, `&self`, `&mut self` as first param
     fn parse_method_param_list(&mut self) -> (Option<SelfReceiver>, Vec<Param>) {
         let mut receiver = None;
-        let mut params = Vec::new();
-
-        if self.matches_token(&TokenKind::RParen) {
-            return (receiver, params);
-        }
-
         // Check for self receiver
         if self.matches_token(&TokenKind::Amp) {
             // `&self` or `&mut self`
@@ -1822,57 +1536,14 @@ impl<'src> Parser<'src> {
             receiver = Some(SelfReceiver::Value);
         }
 
-        // If we got a receiver, check for comma or end
-        if receiver.is_some() {
-            if self.matches_token(&TokenKind::RParen) {
-                return (receiver, params);
-            }
-            if !self.matches_token(&TokenKind::Comma) {
-                self.error_here("expected `,` or `)` after self parameter");
-                return (receiver, params);
-            }
+        if receiver.is_some()
+            && !matches!(self.current().kind, TokenKind::RParen)
+            && !self.matches_token(&TokenKind::Comma)
+        {
+            self.error_here("expected `,` or `)` after self parameter");
+            return (receiver, Vec::new());
         }
-
-        // Parse remaining parameters
-        if self.matches_token(&TokenKind::RParen) {
-            return (receiver, params);
-        }
-
-        loop {
-            // Parse optional parameter attributes like #[this]
-            let attributes = self.parse_attributes();
-
-            let name = match self.parse_ident("expected parameter name") {
-                Some(n) => n,
-                None => break,
-            };
-
-            if !self.matches_token(&TokenKind::Colon) {
-                self.error_here("expected `:` after parameter name");
-                break;
-            }
-            let ty = match self.parse_type_expr() {
-                Some(t) => t,
-                None => {
-                    break;
-                }
-            };
-            params.push(Param {
-                attributes,
-                name,
-                ty,
-            });
-
-            if self.matches_token(&TokenKind::RParen) {
-                break;
-            }
-            if !self.matches_token(&TokenKind::Comma) {
-                self.error_here("expected `,` or `)` in parameter list");
-                break;
-            }
-        }
-
-        (receiver, params)
+        (receiver, self.parse_param_list())
     }
 
     /// Check if current token is a specific identifier (without consuming)
@@ -2296,7 +1967,7 @@ impl<'src> Parser<'src> {
         let start = start_tok.span.range.start;
 
         let mut stmts = Vec::new();
-        while !self.is_at_end() && !self.matches_token(&TokenKind::RBrace) {
+        while self.more_in_body() {
             if let Some(stmt) = self.parse_stmt() {
                 stmts.push(stmt);
             } else {
@@ -2549,92 +2220,56 @@ impl<'src> Parser<'src> {
     fn parse_if_stmt(&mut self) -> Option<Stmt> {
         let if_tok = self.advance().clone(); // consume `if`
 
-        // Check for `if let` syntax
-        if self.matches_keyword(Keyword::Let) {
-            return self.parse_if_let_stmt(if_tok);
-        }
-
-        // Use parse_expr_no_struct so that `if x { ... }` doesn't try to
-        // parse `x { ... }` as a struct literal.
-        let cond = self.parse_expr_no_struct()?;
-        let then_branch = self.parse_block().unwrap_or(Block {
-            stmts: Vec::new(),
-            span: self.ast_span_from(&if_tok.span),
-        });
-
-        let else_branch = if self.matches_keyword(Keyword::Else) {
-            if matches!(self.current().kind, TokenKind::Keyword(Keyword::If)) {
-                // else if ...
-                Some(Box::new(self.parse_if_stmt()?))
-            } else {
-                // else { ... }
-                let block = self.parse_block().unwrap_or(Block {
+        let pattern = if self.matches_keyword(Keyword::Let) {
+            let pattern = self.parse_pattern()?;
+            if !self.matches_token(&TokenKind::Eq) {
+                self.error_here("expected `=` after pattern in `if let`");
+                return None;
+            }
+            Some(pattern)
+        } else {
+            None
+        };
+        let condition = self.parse_expr_no_struct()?;
+        let block = |parser: &mut Self| {
+            parser.parse_block().or_else(|| {
+                pattern.is_none().then(|| Block {
                     stmts: Vec::new(),
-                    span: self.ast_span_from(&if_tok.span),
-                });
-                Some(Box::new(Stmt {
-                    kind: StmtKind::Block(block.clone()),
-                    span: block.span.clone(),
-                }))
-            }
-        } else {
-            None
+                    span: parser.ast_span_from(&if_tok.span),
+                })
+            })
         };
-
-        let end = self.previous().span.range.end;
-        Some(Stmt {
-            kind: StmtKind::If {
-                cond,
-                then_branch,
-                else_branch,
-            },
-            span: Span {
-                range: if_tok.span.range.start..end,
-                file: None,
-            },
-        })
-    }
-
-    fn parse_if_let_stmt(&mut self, if_tok: Token) -> Option<Stmt> {
-        let pattern = self.parse_pattern()?;
-
-        if !self.matches_token(&TokenKind::Eq) {
-            self.error_here("expected `=` after pattern in `if let`");
-            return None;
-        }
-
-        // Use parse_expr_no_struct to avoid brace ambiguity
-        let scrutinee = self.parse_expr_no_struct()?;
-        let then_branch = self.parse_block()?;
-
+        let then_branch = block(self)?;
         let else_branch = if self.matches_keyword(Keyword::Else) {
-            if matches!(self.current().kind, TokenKind::Keyword(Keyword::If)) {
-                // else if / else if let
-                Some(Box::new(self.parse_if_stmt()?))
+            let branch = if matches!(self.current().kind, TokenKind::Keyword(Keyword::If)) {
+                self.parse_if_stmt()?
             } else {
-                // else { ... }
-                let block = self.parse_block()?;
-                Some(Box::new(Stmt {
-                    kind: StmtKind::Block(block.clone()),
+                let block = block(self)?;
+                Stmt {
                     span: block.span.clone(),
-                }))
-            }
+                    kind: StmtKind::Block(block),
+                }
+            };
+            Some(Box::new(branch))
         } else {
             None
         };
-
-        let end = self.previous().span.range.end;
-        Some(Stmt {
-            kind: StmtKind::IfLet {
+        let kind = match pattern {
+            Some(pattern) => StmtKind::IfLet {
                 pattern,
-                scrutinee,
+                scrutinee: condition,
                 then_branch,
                 else_branch,
             },
-            span: Span {
-                range: if_tok.span.range.start..end,
-                file: None,
+            None => StmtKind::If {
+                cond: condition,
+                then_branch,
+                else_branch,
             },
+        };
+        Some(Stmt {
+            kind,
+            span: Span::new(if_tok.span.range.start, self.previous().span.range.end),
         })
     }
 
@@ -3724,7 +3359,7 @@ impl<'src> Parser<'src> {
         }
 
         let mut arms = Vec::new();
-        while !self.is_at_end() && !self.matches_token(&TokenKind::RBrace) {
+        while self.more_in_body() {
             let pat = self.parse_pattern()?;
             if !self.matches_token(&TokenKind::FatArrow) {
                 self.error_here("expected `=>` after match pattern");
@@ -4272,103 +3907,11 @@ impl<'src> Parser<'src> {
     /// Extract JavaScript content between braces, tracking depth and handling
     /// strings/comments to avoid false matches on braces within them.
     fn extract_js_block_content(&mut self, content_start: usize) -> Option<String> {
-        use JsParseState::*;
-
-        let mut depth = 1usize; // Already consumed opening {
-        let mut state = Normal;
-        let mut pos = content_start;
-        let source_bytes = self.source.as_bytes();
-        let source_len = source_bytes.len();
-
-        while depth > 0 && pos < source_len {
-            let ch = source_bytes[pos] as char;
-            let prev_ch = if pos > 0 {
-                source_bytes[pos - 1] as char
-            } else {
-                '\0'
-            };
-            let next_ch = if pos + 1 < source_len {
-                source_bytes[pos + 1] as char
-            } else {
-                '\0'
-            };
-
-            match state {
-                Normal => match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            // Don't include the closing brace
-                            break;
-                        }
-                    }
-                    '"' => state = InDoubleQuoteString,
-                    '\'' => state = InSingleQuoteString,
-                    '`' => state = InTemplateString { template_depth: 0 },
-                    '/' if next_ch == '/' => {
-                        state = InSingleLineComment;
-                        pos += 1; // skip second /
-                    }
-                    '/' if next_ch == '*' => {
-                        state = InMultiLineComment;
-                        pos += 1; // skip *
-                    }
-                    _ => {}
-                },
-                InDoubleQuoteString => {
-                    if ch == '"' && prev_ch != '\\' {
-                        state = Normal;
-                    }
-                }
-                InSingleQuoteString => {
-                    if ch == '\'' && prev_ch != '\\' {
-                        state = Normal;
-                    }
-                }
-                InTemplateString { template_depth } => match ch {
-                    '`' if prev_ch != '\\' => {
-                        if template_depth == 0 {
-                            state = Normal;
-                        }
-                    }
-                    '$' if next_ch == '{' => {
-                        pos += 1; // skip {
-                        state = InTemplateString {
-                            template_depth: template_depth + 1,
-                        };
-                    }
-                    '{' if template_depth > 0 => {
-                        state = InTemplateString {
-                            template_depth: template_depth + 1,
-                        };
-                    }
-                    '}' if template_depth > 0 => {
-                        state = InTemplateString {
-                            template_depth: template_depth - 1,
-                        };
-                    }
-                    _ => {}
-                },
-                InSingleLineComment => {
-                    if ch == '\n' {
-                        state = Normal;
-                    }
-                }
-                InMultiLineComment => {
-                    if ch == '*' && next_ch == '/' {
-                        pos += 1; // skip /
-                        state = Normal;
-                    }
-                }
-            }
-            pos += 1;
-        }
-
-        if depth != 0 {
-            self.error_here("unclosed `js` block");
+        let Some(pos) = husk_lexer::javascript_body_end(self.source, content_start) else {
+            self.pos = self.tokens.len() - 1;
+            self.error_at_end("unclosed `js` block");
             return None;
-        }
+        };
 
         // Extract the content (excluding the closing brace)
         let content = &self.source[content_start..pos];
@@ -4437,7 +3980,7 @@ impl<'src> Parser<'src> {
         let mut fields = Vec::new();
 
         // Parse field initializers: `field: expr, ...`
-        while self.current().kind != TokenKind::RBrace && self.current().kind != TokenKind::Eof {
+        while self.current().kind != TokenKind::RBrace && !self.is_at_end() {
             let field_name = self.parse_ident("expected field name")?;
 
             if !self.matches_token(&TokenKind::Colon) {
@@ -4656,6 +4199,61 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|argument| argument.span.file.as_deref() == Some("sample.hk"))
+        );
+    }
+
+    #[test]
+    fn files_and_fragments_report_invalid_input_and_missing_closing_tokens() {
+        for source in [
+            "fn f() { 42",
+            "struct S { x:i32,",
+            "trait T { fn a();",
+            "impl X { fn a() {}",
+        ] {
+            let parsed = parse_str(source);
+            assert!(!parsed.errors.is_empty(), "{source}");
+            assert!(
+                matches!(
+                    parse_item_fragment(source),
+                    FragmentParseResult::Incomplete { .. }
+                ),
+                "{source}"
+            );
+        }
+        assert!(matches!(
+            parse_item_fragment("trait T { fn m(&self)); }"),
+            FragmentParseResult::Invalid { .. }
+        ));
+        for source in [
+            r#"fn a(){js { return 'https://example.test'; }} fn b() {}"#,
+            r#"fn a(){js { return '\"'; }} fn b() {}"#,
+            r#"fn a(){js { return '\\'; }} fn b() {}"#,
+        ] {
+            let parsed = parse_str(source);
+            assert!(parsed.errors.is_empty(), "{source}: {:?}", parsed.errors);
+            assert_eq!(parsed.file.unwrap().items.len(), 2);
+        }
+        let malformed =
+            parse_str(r#"extern "js" { pub fn a(); mod m { struct S; } } fn recovered() {}"#);
+        assert!(!malformed.errors.is_empty());
+        assert_eq!(malformed.file.unwrap().items.len(), 2);
+        let parsed = parse_str("fn first() {} @ fn last() {}");
+        assert_eq!(parsed.file.unwrap().items.len(), 2);
+        assert!(!parsed.errors.is_empty());
+        assert!(matches!(
+            parse_expression_fragment("42 @"),
+            FragmentParseResult::Invalid { .. }
+        ));
+        for source in ["\"", "\"abc", "\"abc\\\""] {
+            assert!(matches!(
+                parse_expression_fragment(source),
+                FragmentParseResult::Incomplete { .. }
+            ));
+        }
+        assert!(
+            parse_str("fn f() { js { let a = '$'; } }")
+                .errors
+                .is_empty()
         );
     }
 

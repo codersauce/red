@@ -232,6 +232,28 @@ pub struct Token {
 }
 
 impl Token {
+    /// The historical token encoding also uses Eof for an unsupported
+    /// character. Only the empty sentinel terminates the input.
+    pub fn is_eof(&self) -> bool {
+        self.kind == TokenKind::Eof && self.span.range.is_empty()
+    }
+
+    /// The lexer keeps partial literals for highlighting and editor recovery.
+    pub fn is_unterminated_string(&self, source: &str) -> bool {
+        if !matches!(self.kind, TokenKind::StringLiteral(_)) || self.span.range.end != source.len()
+        {
+            return false;
+        }
+        let Some(content) = source
+            .get(self.span.range.clone())
+            .and_then(|s| s.strip_prefix('"'))
+            .and_then(|s| s.strip_suffix('"'))
+        else {
+            return true;
+        };
+        content.bytes().rev().take_while(|c| *c == b'\\').count() % 2 != 0
+    }
+
     /// Create a new token with no trivia (for backwards compatibility)
     pub fn new(kind: TokenKind, span: Span) -> Self {
         Self {
@@ -312,11 +334,127 @@ pub fn string_literal_chars(literal: &str) -> impl Iterator<Item = (Range<usize>
     std::iter::from_fn(move || decoded_char(&mut chars)).fuse()
 }
 
+/// State machine for parsing JavaScript content with proper handling of
+/// strings, comments, and nested braces.
+#[derive(Debug, Clone, Copy)]
+enum JsParseState {
+    Normal,
+    InSingleQuoteString,
+    InDoubleQuoteString,
+    InTemplateString { template_depth: usize },
+    InSingleLineComment,
+    InMultiLineComment,
+}
+
+/// Locate the closing brace of a legacy JavaScript body.
+pub fn javascript_body_end(source: &str, content_start: usize) -> Option<usize> {
+    use JsParseState::*;
+
+    let mut depth = 1usize; // Already consumed opening {
+    let mut state = Normal;
+    let mut pos = content_start;
+    let source_bytes = source.as_bytes();
+    let source_len = source_bytes.len();
+
+    while depth > 0 && pos < source_len {
+        let ch = source_bytes[pos] as char;
+        let next_ch = if pos + 1 < source_len {
+            source_bytes[pos + 1] as char
+        } else {
+            '\0'
+        };
+
+        if matches!(
+            state,
+            InSingleQuoteString | InDoubleQuoteString | InTemplateString { .. }
+        ) && ch == '\\'
+        {
+            pos += 2;
+            continue;
+        }
+        match state {
+            Normal => match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        // Don't include the closing brace
+                        break;
+                    }
+                }
+                '"' => state = InDoubleQuoteString,
+                '\'' => state = InSingleQuoteString,
+                '`' => state = InTemplateString { template_depth: 0 },
+                '/' if next_ch == '/' => {
+                    state = InSingleLineComment;
+                    pos += 1; // skip second /
+                }
+                '/' if next_ch == '*' => {
+                    state = InMultiLineComment;
+                    pos += 1; // skip *
+                }
+                _ => {}
+            },
+            InDoubleQuoteString => {
+                if ch == '"' {
+                    state = Normal;
+                }
+            }
+            InSingleQuoteString => {
+                if ch == '\'' {
+                    state = Normal;
+                }
+            }
+            InTemplateString { template_depth } => match ch {
+                '`' => {
+                    if template_depth == 0 {
+                        state = Normal;
+                    }
+                }
+                '$' if next_ch == '{' => {
+                    pos += 1; // skip {
+                    state = InTemplateString {
+                        template_depth: template_depth + 1,
+                    };
+                }
+                '{' if template_depth > 0 => {
+                    state = InTemplateString {
+                        template_depth: template_depth + 1,
+                    };
+                }
+                '}' if template_depth > 0 => {
+                    state = InTemplateString {
+                        template_depth: template_depth - 1,
+                    };
+                }
+                _ => {}
+            },
+            InSingleLineComment => {
+                if ch == '\n' {
+                    state = Normal;
+                }
+            }
+            InMultiLineComment => {
+                if ch == '*' && next_ch == '/' {
+                    pos += 1; // skip /
+                    state = Normal;
+                }
+            }
+        }
+        pos += 1;
+    }
+
+    (depth == 0).then_some(pos)
+}
+
 /// Simple lexer over a UTF-8 string.
 pub struct Lexer<'src> {
     src: &'src str,
     chars: std::str::CharIndices<'src>,
     finished: bool,
+    base: usize,
+    js_end: Option<usize>,
+    follows_js: bool,
 }
 
 impl<'src> Lexer<'src> {
@@ -325,7 +463,14 @@ impl<'src> Lexer<'src> {
             src,
             chars: src.char_indices(),
             finished: false,
+            base: 0,
+            js_end: None,
+            follows_js: false,
         }
+    }
+
+    fn offset(&self) -> usize {
+        self.base + self.chars.offset()
     }
 
     fn consume(&mut self, ch: char) -> bool {
@@ -341,13 +486,14 @@ impl<'src> Lexer<'src> {
         while self.chars.as_str().starts_with(&pred) {
             self.chars.next();
         }
-        &self.src[start..self.chars.offset()]
+        &self.src[start..self.offset()]
     }
 
     // Trailing trivia stops before a newline, which belongs to the next token.
     fn collect_trivia(&mut self, include_newlines: bool) -> Vec<Trivia> {
         let mut trivia = Vec::new();
         while let Some((start, ch)) = self.chars.clone().next() {
+            let start = start + self.base;
             let piece = match ch {
                 ' ' | '\t' => Trivia::Whitespace(
                     self.consume_while(start, |c| matches!(c, ' ' | '\t'))
@@ -358,7 +504,7 @@ impl<'src> Lexer<'src> {
                     if ch == '\r' {
                         self.consume('\n');
                     }
-                    Trivia::Newline(self.src[start..self.chars.offset()].into())
+                    Trivia::Newline(self.src[start..self.offset()].into())
                 }
                 '/' if self.chars.as_str().starts_with("//") => {
                     Trivia::LineComment(self.consume_while(start, |c| c != '\n').into())
@@ -408,8 +554,14 @@ impl<'src> Iterator for Lexer<'src> {
         // Collect leading trivia (whitespace, newlines, comments before this token)
         let leading_trivia = self.collect_trivia(true);
 
+        if self.js_end == Some(self.offset()) {
+            self.base = self.offset();
+            self.chars = self.src[self.base..].char_indices();
+            self.js_end = None;
+        }
+
         let (start, ch) = match self.chars.next() {
-            Some(pair) => pair,
+            Some((start, ch)) => (self.base + start, ch),
             None => {
                 let span = Span::new(self.src.len(), self.src.len());
                 self.finished = true;
@@ -470,7 +622,17 @@ impl<'src> Iterator for Lexer<'src> {
             ']' => TokenKind::RBracket,
             _ => TokenKind::Eof,
         };
-        let span = Span::new(start, self.chars.offset());
+        let span = Span::new(start, self.offset());
+        // Keep the token stream inside a raw block, but prevent Husk trivia
+        // or quoted text inside it from consuming the following Husk source.
+        if kind == TokenKind::LBrace && self.follows_js && self.js_end.is_none() {
+            let content_start = self.offset();
+            let end = javascript_body_end(self.src, content_start).unwrap_or(self.src.len());
+            self.base = content_start;
+            self.chars = self.src[content_start..end].char_indices();
+            self.js_end = Some(end);
+        }
+        self.follows_js = kind == TokenKind::Keyword(Keyword::Js);
 
         // Collect trailing trivia (whitespace and comments on the same line after the token)
         let trailing_trivia = self.collect_trivia(false);
