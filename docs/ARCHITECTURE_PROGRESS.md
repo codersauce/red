@@ -380,3 +380,9 @@ The guest runs used 18 library suites and eight integration suites covering move
 - The CI and release scripts passed 102 Python tests. Workflow lint, the release campaign, README references and Markdown links passed. The host API check compared pending 0.23.0 against released 0.22.0 in Red v0.12.0. The snapshot schema is 2 and detach IPC is version 5. [Public API decisions](adr/0010-subsystem-dependencies.md#decisions-applied-during-migration)
 - The release navigation suite passed 17 tests. The terminal benchmark sent 64 inputs in each of five scenarios and verified the final documents. The observed 95th-percentile time from key injection to statusline update ranged from 0.304 to 1.585 ms across scenarios. The Husk cursor callback measured 849 µs at the 95th percentile over 2,000 invocations and passed its assertion.
 - The three manual release benchmarks exercised resize output, file-picker discovery and streaming queries. The picker fixture contained 12,002 synthetic files. Streaming discovery completed in 105 ms. These timings describe a single macOS run.
+
+## Product decisions after verification
+
+### Editor packaging
+
+The maintainer confirmed that the editor runtime and public library should ship together in `red`. At `b8356950`, Cargo metadata listed 20 workspace packages. Only `red` used the editor, including both interactive and detached sessions. [ADR 0010](adr/0010-subsystem-dependencies.md#editor-packaging) records when to revisit extraction and independent versioning.

@@ -8,7 +8,7 @@ Move shared policy to its narrowest existing owner together with every productio
 
 ## Alternatives considered
 
-- Independent crates give compiler-enforced isolation and independent release surfaces. Use the existing Husk and workspace-search crates where those boundaries already exist. An editor crate split would involve public type identities, feature flags and the build matrix. Record it for a separate decision.
+- A workspace crate can isolate a capability at compile time while shipping on Red’s release schedule. Workspace search already serves both Red and its parity tool this way. An independent release also needs its own version and compatibility policy.
 - A single shared utilities module makes imports simple at the cost of hiding which subsystem owns the rule. Reserve path utilities for path operations and locate document, wire and rendering conventions with their respective consumers.
 - A list of allowed edges would freeze incidental relationships. Prefer enforcing dependency direction and behavior at stable boundaries. Inspect each cycle before deciding whether to move a contract, remove a dependency, or keep mutually dependent operations in one owner.
 
@@ -27,6 +27,12 @@ The package graph uses Cargo metadata, including optional and target-specific de
 The source check measures explicit paths. Macro expansion, implicit trait calls, complex aliases, root globs and paths in strings can require a compiler pass. For this migration, a separate scan of rustc's resolved local definition references in a macOS library build confirmed the same initial cycle group and the acyclic graph after the migrations. The test also checks production library references to the two raw replacement methods. The scalar-range mutation primitive is private to the buffer. The edit pipeline and real editor tests exercise the side effects that imports alone cannot verify.
 
 Case-specific designs follow the same boundary. The registry owns activation and the editor consumes requests. Common dialogs accept borrowed surface and picker projections, with adapters for unique host state. Pure decision types live below their producers and executor. The intermediate design with a constructor wrapper for every surface duplicated each public signature and required 497 lines of adapters. Two reusable view sources supported existing calls while allowing five test fixtures to dispense with editor initialization.
+
+## Editor packaging
+
+The editor runtime and its public Rust API ship in the `red` crate on Red’s release schedule. Interactive and detached sessions use the same editor. The architecture tests enforce dependency direction inside the library.
+
+Revisit extracting a specific capability into a private workspace crate when a second consumer needs it. Consider independent versioning when a consumer needs to upgrade that capability on its own schedule.
 
 ## Decisions applied during migration
 

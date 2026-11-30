@@ -36,9 +36,10 @@ The [progress log](ARCHITECTURE_PROGRESS.md) records the migrations, deleted imp
 
 ## Decisions requiring confirmation
 
+[ADR 0010](adr/0010-subsystem-dependencies.md) records confirmed decisions.
+
 | Question | Why it needs a decision |
 | --- | --- |
-| Should the editor runtime or its public library be split into independently versioned crates? | This changes packaging, compilation and third-party import contracts. Measure remaining coupling after local migrations. |
 | Should a window exclusively own cursor and viewport during all editor operations? | Active-window projections, detached rendering, persisted layouts and public fields would all need a coordinated migration. |
 | Should Red replace its Husk VM host integration with the public Engine/Instance API? | Callback handles, legacy language profiles, plugin generations and rollback need an explicit compatibility plan. [Husk status](HUSK_IMPLEMENTATION_STATUS.md) |
 | Should deprecated JavaScript examples, types and harness be retired? | Their historical status is documented and external links may depend on their paths. [Examples](../examples/README.md) |
