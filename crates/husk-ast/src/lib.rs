@@ -784,6 +784,31 @@ pub struct ImplBlock {
     pub span: Span,
 }
 
+impl ImplBlock {
+    /// The receiver occupies the first parameter slot for checking and lowering.
+    pub fn method_parameters<'a>(
+        &self,
+        name: &Ident,
+        receiver: Option<SelfReceiver>,
+        params: &'a [Param],
+    ) -> std::borrow::Cow<'a, [Param]> {
+        if receiver.is_none() {
+            return std::borrow::Cow::Borrowed(params);
+        }
+        let mut result = Vec::with_capacity(params.len() + 1);
+        result.push(Param {
+            attributes: Vec::new(),
+            name: Ident {
+                name: "self".into(),
+                span: name.span.clone(),
+            },
+            ty: self.self_ty.clone(),
+        });
+        result.extend_from_slice(params);
+        std::borrow::Cow::Owned(result)
+    }
+}
+
 /// An item inside an impl block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplItem {

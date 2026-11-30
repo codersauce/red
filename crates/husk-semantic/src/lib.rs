@@ -394,6 +394,42 @@ pub fn analyze_file_with_declarations_and_options(
     declarations: &[File],
     opts: SemanticOptions,
 ) -> SemanticResult {
+    analyze_for_compilation(file, declarations, opts).0
+}
+
+/// A source file's populated type environment. The compiler can resolve
+/// inherited bodies against each concrete receiver without rebuilding it.
+pub struct MethodContext(TypeChecker);
+
+impl MethodContext {
+    /// Infer the body with receiver parameters prepared by the implementation.
+    /// Each specialization gets separate span maps because multiple implementations
+    /// can inherit the same text with different field and return types.
+    pub fn analyze_inherited(
+        &mut self,
+        implementation: &husk_ast::ImplBlock,
+        method: &husk_ast::TraitMethod,
+        params: &[Param],
+    ) -> Option<SemanticResult> {
+        self.0.check_fn(
+            &method.name,
+            &implementation.type_params,
+            params,
+            method.ret_type.as_ref(),
+            method.default_body.as_deref()?,
+            method.name.span.clone(),
+        );
+        let result = self.0.take_result(ModuleSymbols::default());
+        result.type_errors.is_empty().then_some(result)
+    }
+}
+
+/// Analyze a file and retain its environment for method specialization.
+pub fn analyze_for_compilation(
+    file: &File,
+    declarations: &[File],
+    opts: SemanticOptions,
+) -> (SemanticResult, MethodContext) {
     let filtered_file = filtered_items_by_cfg(file, &opts.cfg_flags);
     let symbols = ModuleSymbols::from_file(&filtered_file);
     let mut checker = TypeChecker::new(opts.profile, opts.module_path.clone());
@@ -407,31 +443,14 @@ pub fn analyze_file_with_declarations_and_options(
         checker.build_type_env(declaration);
     }
     checker.build_type_env(&filtered_file);
-    let (
-        type_errors,
-        name_resolution,
-        type_resolution,
-        variant_calls,
-        variant_patterns,
-        hover_info,
-        references,
-    ) = checker.check_file(&filtered_file);
-    let mut result = SemanticResult {
-        symbols,
-        type_errors,
-        name_resolution,
-        type_resolution,
-        variant_calls,
-        variant_patterns,
-        hover_info,
-        references,
-    };
+    checker.check_file(&filtered_file);
+    let mut result = checker.take_result(symbols);
     if opts.profile == SemanticProfile::Native {
         result
             .type_errors
             .extend(native_profile_errors(&filtered_file));
     }
-    result
+    (result, MethodContext(checker))
 }
 
 /// Run semantic analysis without injecting the stdlib prelude.
@@ -1531,18 +1550,7 @@ impl TypeChecker {
         }
     }
 
-    fn check_file(
-        &mut self,
-        file: &File,
-    ) -> (
-        Vec<SemanticError>,
-        NameResolution,
-        TypeResolution,
-        VariantCallMap,
-        VariantPatternMap,
-        HoverMap,
-        ReferenceMap,
-    ) {
+    fn check_file(&mut self, file: &File) {
         // Verify trait implementations
         self.verify_trait_impls();
 
@@ -1574,20 +1582,8 @@ impl TypeChecker {
                     if method.is_extern {
                         continue;
                     }
-                    let mut parameters = method.params.clone();
-                    if method.receiver.is_some() {
-                        parameters.insert(
-                            0,
-                            Param {
-                                attributes: Vec::new(),
-                                name: Ident {
-                                    name: "self".to_string(),
-                                    span: method.name.span.clone(),
-                                },
-                                ty: impl_block.self_ty.clone(),
-                            },
-                        );
-                    }
+                    let parameters =
+                        impl_block.method_parameters(&method.name, method.receiver, &method.params);
                     self.check_fn(
                         &method.name,
                         &impl_block.type_params,
@@ -1675,15 +1671,20 @@ impl TypeChecker {
                 }
             }
         }
-        (
-            self.errors.clone(),
-            std::mem::take(&mut self.name_resolution),
-            std::mem::take(&mut self.type_resolution),
-            std::mem::take(&mut self.variant_calls),
-            std::mem::take(&mut self.variant_patterns),
-            std::mem::take(&mut self.hover_info),
-            std::mem::take(&mut self.references),
-        )
+    }
+
+    fn take_result(&mut self, symbols: ModuleSymbols) -> SemanticResult {
+        use std::mem::take;
+        SemanticResult {
+            symbols,
+            type_errors: take(&mut self.errors),
+            name_resolution: take(&mut self.name_resolution),
+            type_resolution: take(&mut self.type_resolution),
+            variant_calls: take(&mut self.variant_calls),
+            variant_patterns: take(&mut self.variant_patterns),
+            hover_info: take(&mut self.hover_info),
+            references: take(&mut self.references),
+        }
     }
 
     fn check_fn(

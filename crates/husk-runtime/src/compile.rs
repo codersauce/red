@@ -220,7 +220,7 @@ impl<'a> Compiler<'a> {
     ) -> anyhow::Result<()> {
         let path = module.map_or(&[][..], |m| m.module_path.as_slice());
         let module_name = module.map(SourceModule::qualified_name);
-        let semantic = self.check(&source, &file, path, module_name.as_deref());
+        let (semantic, context) = self.check(&source, &file, path, module_name.as_deref());
         if module.is_none() {
             // A script reports semantic errors before lowering. Packages
             // gather diagnostics in module order before reporting.
@@ -237,6 +237,7 @@ impl<'a> Compiler<'a> {
             &file,
             scope,
             semantic.as_deref().unwrap_or(&empty),
+            context,
             module.is_some(),
         )?;
         self.sources.push(source.clone());
@@ -259,12 +260,15 @@ impl<'a> Compiler<'a> {
         file: &File,
         path: &[String],
         module: Option<&str>,
-    ) -> Option<Arc<SemanticResult>> {
+    ) -> (
+        Option<Arc<SemanticResult>>,
+        Option<husk_semantic::MethodContext>,
+    ) {
         let options = self.options;
         if !options.typecheck {
-            return None;
+            return (None, None);
         }
-        let result = husk_semantic::analyze_file_with_declarations_and_options(
+        let (result, context) = husk_semantic::analyze_for_compilation(
             file,
             &self.declarations,
             SemanticOptions {
@@ -292,7 +296,10 @@ impl<'a> Compiler<'a> {
             )
             .with_note(format!("while typechecking {kind} `{name}`"))
         }));
-        Some(Arc::new(result))
+        (
+            Some(Arc::new(result)),
+            (options.semantic_profile == SemanticProfile::Native).then_some(context),
+        )
     }
 
     fn finish_diagnostics(&mut self) -> anyhow::Result<()> {
@@ -426,9 +433,13 @@ fn insert_file_functions(
     file: &File,
     scope: Arc<ModuleScope>,
     checked: &SemanticResult,
+    mut context: Option<husk_semantic::MethodContext>,
     package: bool,
 ) -> anyhow::Result<()> {
-    let lower = |name: &str, params: &[Param], body: &[husk_ast::Stmt]| Function {
+    let lower = |name: &str,
+                 params: &[Param],
+                 body: &[husk_ast::Stmt],
+                 checked: &SemanticResult| Function {
         qualified_name: scope.qualify(name),
         hir: lower_function(
             params,
@@ -456,7 +467,7 @@ fn insert_file_functions(
         else {
             continue;
         };
-        let mut function = lower(&name.name, params, body);
+        let mut function = lower(&name.name, params, body, checked);
         function.test = test_descriptor(item, &function.qualified_name);
         function.attributes = item.attributes.clone();
         function.return_type = ret_type.clone();
@@ -487,23 +498,22 @@ fn insert_file_functions(
         let mut insert_method = |name: &Ident,
                                  receiver: Option<SelfReceiver>,
                                  params: &[Param],
-                                 body: &[husk_ast::Stmt]|
+                                 body: &[husk_ast::Stmt],
+                                 default: Option<&husk_ast::TraitMethod>|
          -> anyhow::Result<()> {
-            let mut parameters = Cow::Borrowed(params);
-            if receiver.is_some() {
-                parameters.to_mut().insert(
-                    0,
-                    Param {
-                        attributes: Vec::new(),
-                        name: Ident {
-                            name: "self".to_string(),
-                            span: name.span.clone(),
-                        },
-                        ty: impl_block.self_ty.clone(),
-                    },
-                );
-            }
-            let mut function = lower(&format!("{type_name}::{}", name.name), &parameters, body);
+            let params = impl_block.method_parameters(name, receiver, params);
+            let specialized = default
+                .zip(context.as_mut())
+                .and_then(|(method, ctx)| ctx.analyze_inherited(impl_block, method, &params));
+            // Older frontends allow generic defaults with incomplete type information.
+            // Use a complete specialization when available and retain their lowering otherwise.
+            let resolution = specialized.as_ref().unwrap_or(checked);
+            let mut function = lower(
+                &format!("{type_name}::{}", name.name),
+                &params,
+                body,
+                resolution,
+            );
             function.receiver = receiver;
             if let Some(previous) = functions.insert(function.qualified_name.clone(), function) {
                 anyhow::bail!(
@@ -522,7 +532,13 @@ fn insert_file_functions(
             if method.is_extern {
                 continue;
             }
-            insert_method(&method.name, method.receiver, &method.params, &method.body)?;
+            insert_method(
+                &method.name,
+                method.receiver,
+                &method.params,
+                &method.body,
+                None,
+            )?;
         }
 
         let Some(trait_ref) = &impl_block.trait_ref else {
@@ -540,7 +556,13 @@ fn insert_file_functions(
             if implemented_methods.contains(method.name.name.as_str()) {
                 continue;
             }
-            insert_method(&method.name, method.receiver, &method.params, default_body)?;
+            insert_method(
+                &method.name,
+                method.receiver,
+                &method.params,
+                default_body,
+                Some(method),
+            )?;
         }
     }
     Ok(())

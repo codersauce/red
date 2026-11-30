@@ -106,6 +106,33 @@ fn native_integer_operations_keep_their_resolved_width_and_precision() {
 }
 
 #[test]
+fn an_inherited_body_uses_each_implementations_numeric_types() {
+    let mut vm = instance(
+        r#"
+        trait Twice {
+            fn twice(&self) -> String { format("{}", self.value + self.value) }
+        }
+        struct Narrow { value:i32 }
+        struct Wide { value:i64 }
+        impl Twice for Narrow {}
+        impl Twice for Wide {}
+        fn narrow(value:i32)->String {let n=Narrow{value:value}; n.twice()}
+        fn wide(value:i64)->String {let n=Wide{value:value}; n.twice()}
+    "#,
+    );
+    let max = i64::from(i32::MAX);
+    assert_eq!(
+        vm.call("wide", &[OwnedValue::I64(max)]).unwrap(),
+        OwnedValue::String((max * 2).to_string())
+    );
+    let error = vm
+        .call("narrow", &[OwnedValue::I32(i32::MAX)])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("addition overflow"), "{error}");
+}
+
+#[test]
 fn signed_limits_and_primitive_conversions_match_native_typechecking() {
     let mut vm = instance(
         r#"
