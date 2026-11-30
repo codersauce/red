@@ -44,7 +44,13 @@ Rendering, plugin queries, detached frames and session snapshots should read the
 
 Red will adopt the public embedding model in [ADR 0005](0005-husk-engine-ownership.md). The `Engine` registers the Red host module and compiles plugins. Each loaded plugin generation gets its own `Instance`. Red owns command registration, event routing and the transaction that publishes a replacement after activation and state import succeed.
 
-The [approved migration](../ARCHITECTURE_TASKS.md#husk-plugin-host) starts with a command that opens a picker and retains a callback. The migration preserves existing plugin syntax and language profiles. Adopting native language semantics for legacy plugins is a separate product decision.
+The [approved migration](../ARCHITECTURE_TASKS.md#husk-plugin-host) starts with a command that opens a picker and retains a callback. The migration preserves existing plugin syntax and language profiles. The [profile policy](#plugin-language-profile) governs the language migration.
+
+## Plugin language profile
+
+Existing Red plugins use the legacy profile until their authors explicitly select native Husk. A manifest selects the profile for validation, arithmetic and conditional compilation, including language-server diagnostics. The plugin host API version describes which editor capabilities a plugin requires. It can evolve independently of the language profile.
+
+The first native plugin will be the buffer picker using the public host. Verify installation, command dispatch, callbacks, both reload outcomes and diagnostics before setting native mode in new plugin templates. Migrate the other bundled plugins individually with their behavioral tests. [Migration steps](../ARCHITECTURE_TASKS.md#native-plugin-profiles)
 
 ## Decisions applied during migration
 

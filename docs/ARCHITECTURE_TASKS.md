@@ -48,10 +48,8 @@ The [progress log](ARCHITECTURE_PROGRESS.md) records the migrations, deleted imp
 2. Reload with a picker open. A successful replacement must reject the old callback and accept the new one. A failed replacement must leave the original picker and command usable and discard the replacement’s staged effects.
 3. Migrate the remaining Red host calls and lifecycle hooks, verify bundled and external plugins, and retire the direct VM integration once its callers use the public API. [Ownership decision](adr/0010-subsystem-dependencies.md#husk-plugin-hosting) · [Husk migration details](HUSK_IMPLEMENTATION_STATUS.md#r1--finish-the-red-compatibility-layer-migration)
 
-## Decisions requiring confirmation
+### Native plugin profiles
 
-[ADR 0010](adr/0010-subsystem-dependencies.md) records confirmed decisions.
-
-| Question | Why it needs a decision |
-| --- | --- |
-| Should existing plugins adopt native validation, arithmetic and conditional compilation? | With Red’s current host declarations and type checking enabled, all 13 bundled entrypoints compiled under `LegacyJavaScript`. Changing only the profile to `Native` produced errors in all 13, including unknown `JsValue` and mismatched return types. The [approved host migration](#husk-plugin-host) provides a starting point for testing a native plugin. [Native value semantics](adr/0008-husk-value-semantics.md) |
+1. Finish the public host integration and make the buffer picker installable under the native profile. Its command, request callback, successful and failed reloads, and language-server diagnostics must exercise the selected profile.
+2. Use an explicit plugin manifest setting for native validation, arithmetic and conditional compilation. Existing plugins default to the legacy profile. Use one selection policy for installation, activation, reload and analysis.
+3. Once the picker works end to end, make new plugin templates select native mode. Migrate bundled plugins individually against their behavioral fixtures. [Profile decision](adr/0010-subsystem-dependencies.md#plugin-language-profile)

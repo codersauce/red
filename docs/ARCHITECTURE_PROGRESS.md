@@ -412,3 +412,7 @@ Independent review identified two regressions in interim implementations. Changi
 The public engine exercises separate and shared captures, loop reentry and a six-object heap across both profiles with type checking enabled and disabled. The embedding tests exercise one-cell sibling blocks and repeated REPL submissions with a saved closure. [Capture regression](../crates/husk/tests/native_language_features.rs) · [Heap and REPL regressions](../crates/husk/tests/embedding_api.rs) · [Value semantics](adr/0008-husk-value-semantics.md)
 
 On macOS, the workspace all-targets, all-features run passed 4,617 tests with three manual benchmarks ignored. The doctest, strict workspace Clippy, formatting, standalone Husk build and Red self-check passed. The release cursor callback measured 1.551 ms at the 95th percentile over 2,000 calls, within its 4 ms budget.
+
+### Native plugin policy
+
+The maintainer approved preserving the legacy profile for existing plugins and selecting native Husk explicitly in new templates after the buffer picker passes end-to-end checks. At `ff188292`, all 13 bundled plugin entrypoints compiled with Red’s host declarations in legacy mode. Changing only the profile to native produced errors in every entrypoint, including unknown `JsValue` and mismatched return types. The [decision](adr/0010-subsystem-dependencies.md#plugin-language-profile) and [approved tasks](ARCHITECTURE_TASKS.md#native-plugin-profiles) specify the order. All six product decisions are now recorded.
