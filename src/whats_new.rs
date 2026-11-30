@@ -191,21 +191,12 @@ impl ReleaseNotes {
             .error_for_status()
             .context("GitHub rejected the release request")?;
 
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_RELEASE_NOTES_BYTES as u64)
-        {
-            anyhow::bail!("GitHub release notes exceed the permitted response size");
-        }
-
-        let bytes = response
-            .bytes()
-            .await
-            .context("failed to read GitHub release notes")?;
-        anyhow::ensure!(
-            bytes.len() <= MAX_RELEASE_NOTES_BYTES,
-            "GitHub release notes exceed the permitted response size"
-        );
+        let bytes = crate::download::bytes(
+            response,
+            MAX_RELEASE_NOTES_BYTES as u64,
+            "GitHub release notes exceed the permitted response size",
+        )
+        .await?;
         Self::from_github_json(&bytes, version, fallback)
     }
 

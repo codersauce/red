@@ -7,6 +7,9 @@
 
 use crate::grammar::host_target;
 pub use crate::plugin_contract::catalog::PluginId;
+use crate::plugin_contract::catalog::{
+    valid_identifier, validate_relative_path, validate_release_url, validate_repository,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -21,6 +24,7 @@ use husk_package::publication::{self, Publication};
 use husk_runtime::{PackageLimits, ResolvedPackage};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt as _, process::Command};
 
@@ -44,7 +48,7 @@ pub const PLUGIN_MANIFEST_SCHEMA: u32 = 1;
 const MAX_PACKAGE_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PACKAGE_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PACKAGE_ARCHIVE_FILES: usize = 1024;
-const MAX_CATALOG_GRAMMAR_BYTES: u64 = 64 * 1024 * 1024;
+use crate::grammar::MAX_NATIVE_GRAMMAR_BYTES;
 const MAX_EXECUTABLE_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
 const COMMAND_SCOPE_API_VERSION: &str = "0.7.0";
 const COMMAND_ARGUMENTS_API_VERSION: &str = "0.11.0";
@@ -320,7 +324,7 @@ impl PluginPackageManifest {
                     .flat_map(|companion| companion.commands.values()),
             )
         {
-            validate_relative_path(relative)?;
+            validate_relative_path(relative, "plugin")?;
             let target = package_root.join(relative);
             observe(&target);
             anyhow::ensure!(
@@ -361,10 +365,7 @@ impl PluginPackageManifest {
         }
         for (id, language) in &self.languages {
             anyhow::ensure!(
-                !id.trim().is_empty()
-                    && id.bytes().all(|byte| byte.is_ascii_lowercase()
-                        || byte.is_ascii_digit()
-                        || matches!(byte, b'-' | b'_')),
+                valid_identifier(id),
                 "invalid package language identifier `{id}`"
             );
             let Some(grammar) = &language.grammar else {
@@ -402,14 +403,10 @@ impl PluginPackageManifest {
                     validate_package_file(package_root, path, observe)?;
                 }
                 if let Some(url) = &artifact.url {
-                    anyhow::ensure!(
-                        url.starts_with("https://github.com/")
-                            || url.starts_with("https://api.github.com/"),
-                        "language grammar artifacts must use a GitHub HTTPS URL"
-                    );
+                    validate_release_url(url, "language grammar")?;
                     let digest = artifact.sha256.as_deref().unwrap_or_default();
                     anyhow::ensure!(
-                        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                        crate::download::valid_sha256(digest),
                         "language `{id}` grammar target `{target}` has an invalid SHA-256 digest"
                     );
                 }
@@ -653,7 +650,7 @@ impl PluginPackageManager {
         repository: &str,
         requested_version: Option<&str>,
     ) -> Result<PreparedInstallation> {
-        validate_github_repository(repository)?;
+        validate_repository(repository, "GitHub plugin source")?;
         let stage = self.staging_dir()?;
         let staging = stage.path();
 
@@ -1177,19 +1174,14 @@ impl PluginPackageManager {
             let Some(url) = &artifact.url else {
                 continue;
             };
-            let bytes = reqwest::get(url)
-                .await
-                .with_context(|| format!("failed to download grammar for `{id}` from {url}"))?
-                .error_for_status()
-                .with_context(|| format!("grammar download failed for `{id}` from {url}"))?
-                .bytes()
-                .await?;
-            let actual = format!("{:x}", Sha256::digest(&bytes));
-            let expected = artifact.sha256.as_deref().unwrap_or_default();
-            anyhow::ensure!(
-                actual.eq_ignore_ascii_case(expected),
-                "grammar checksum mismatch for `{id}`: expected {expected}, got {actual}"
-            );
+            let kind = format!("grammar for `{id}`");
+            let bytes =
+                download_artifact(url, MAX_NATIVE_GRAMMAR_BYTES, &kind, "native grammar").await?;
+            verify_checksum(
+                &bytes,
+                artifact.sha256.as_deref().unwrap_or_default(),
+                &format!("grammar checksum mismatch for `{id}`"),
+            )?;
             let directory = artifact_directory(package_root, &[".red", "grammars", host_target()])?;
             let filename = grammar_filename(id);
             let path = directory.join(&filename);
@@ -1322,18 +1314,6 @@ fn validate_keymaps(keymaps: &BTreeMap<String, BTreeMap<String, String>>) -> Res
     Ok(())
 }
 
-fn validate_relative_path(path: &Path) -> Result<()> {
-    anyhow::ensure!(!path.as_os_str().is_empty(), "plugin path is empty");
-    anyhow::ensure!(!path.is_absolute(), "plugin path must be package-relative");
-    anyhow::ensure!(
-        path.components()
-            .all(|component| matches!(component, Component::Normal(_))),
-        "plugin path contains an unsafe component: {}",
-        path.display()
-    );
-    Ok(())
-}
-
 fn is_bare_command_name(command: &str) -> bool {
     if command.contains('/') || command.contains('\\') {
         return false;
@@ -1397,13 +1377,9 @@ fn validate_executable_artifact(
     artifact: &PluginExecutableArtifact,
 ) -> Result<()> {
     anyhow::ensure!(!target.trim().is_empty(), "{kind} target is empty");
+    validate_release_url(&artifact.url, kind)?;
     anyhow::ensure!(
-        artifact.url.starts_with("https://github.com/")
-            || artifact.url.starts_with("https://api.github.com/"),
-        "{kind} artifacts must use a GitHub HTTPS URL"
-    );
-    anyhow::ensure!(
-        artifact.sha256.len() == 64 && artifact.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        crate::download::valid_sha256(&artifact.sha256),
         "{kind} artifact for `{target}` has an invalid SHA-256 digest"
     );
     Ok(())
@@ -1414,7 +1390,7 @@ fn validate_package_file(
     relative: &Path,
     observe: &mut dyn FnMut(&Path),
 ) -> Result<()> {
-    validate_relative_path(relative)?;
+    validate_relative_path(relative, "plugin")?;
     let path = package_root.join(relative);
     observe(&path);
     anyhow::ensure!(
@@ -1484,21 +1460,6 @@ impl StagedArtifact {
     }
 }
 
-fn validate_github_repository(repository: &str) -> Result<()> {
-    let parts = repository.split('/').collect::<Vec<_>>();
-    anyhow::ensure!(
-        parts.len() == 2
-            && parts.iter().all(|part| {
-                !part.is_empty()
-                    && part.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-                    })
-            }),
-        "GitHub plugin source must be `owner/repository`"
-    );
-    Ok(())
-}
-
 fn installed_from_record(
     record: PluginInstallRecord,
 ) -> Result<(InstalledPlugin, PluginPackageManifest)> {
@@ -1549,48 +1510,51 @@ async fn install_executable_artifact(
     StagedArtifact::write(path, &bytes, true).await?.publish()
 }
 
+async fn download_artifact(
+    url: &str,
+    maximum: u64,
+    kind: &str,
+    limit_label: &str,
+) -> Result<Vec<u8>> {
+    let response = reqwest::get(url)
+        .await
+        .with_context(|| format!("failed to download {kind} from {url}"))?
+        .error_for_status()
+        .with_context(|| format!("{kind} download failed for {url}"))?;
+    crate::download::bytes(
+        response,
+        maximum,
+        &format!("{limit_label} exceeds the {maximum} byte safety limit"),
+    )
+    .await
+}
+
+fn verify_checksum(bytes: &[u8], expected: &str, message: &str) -> Result<()> {
+    let actual = publication::hex_digest(bytes);
+    anyhow::ensure!(
+        actual.eq_ignore_ascii_case(expected),
+        "{message}: expected {expected}, got {actual}"
+    );
+    Ok(())
+}
+
 async fn download_executable_artifact(
     artifact: &PluginExecutableArtifact,
     kind: &str,
 ) -> Result<Vec<u8>> {
-    let mut response = reqwest::get(&artifact.url)
-        .await
-        .with_context(|| format!("failed to download {kind} from {}", artifact.url))?
-        .error_for_status()
-        .with_context(|| format!("{kind} download failed for {}", artifact.url))?;
-    if let Some(length) = response.content_length() {
-        validate_executable_artifact_size(length)?;
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        validate_executable_artifact_size(bytes.len().saturating_add(chunk.len()) as u64)?;
-        bytes.extend_from_slice(&chunk);
-    }
-    verify_executable_artifact_bytes(artifact, &bytes, kind)?;
+    let bytes = download_artifact(
+        &artifact.url,
+        MAX_EXECUTABLE_ARTIFACT_BYTES as u64,
+        kind,
+        "plugin executable",
+    )
+    .await?;
+    verify_checksum(
+        &bytes,
+        &artifact.sha256,
+        &format!("{kind} checksum mismatch"),
+    )?;
     Ok(bytes)
-}
-
-fn validate_executable_artifact_size(size: u64) -> Result<()> {
-    anyhow::ensure!(
-        size <= MAX_EXECUTABLE_ARTIFACT_BYTES as u64,
-        "plugin executable exceeds the {MAX_EXECUTABLE_ARTIFACT_BYTES} byte safety limit"
-    );
-    Ok(())
-}
-
-fn verify_executable_artifact_bytes(
-    artifact: &PluginExecutableArtifact,
-    bytes: &[u8],
-    kind: &str,
-) -> Result<()> {
-    validate_executable_artifact_size(bytes.len() as u64)?;
-    let actual = format!("{:x}", Sha256::digest(bytes));
-    anyhow::ensure!(
-        actual.eq_ignore_ascii_case(&artifact.sha256),
-        "{kind} checksum mismatch: expected {}, got {actual}",
-        artifact.sha256
-    );
-    Ok(())
 }
 
 async fn download_catalog_artifact(artifact: &CatalogArtifact) -> Result<Vec<u8>> {
@@ -1598,27 +1562,13 @@ async fn download_catalog_artifact(artifact: &CatalogArtifact) -> Result<Vec<u8>
         artifact.size <= MAX_PACKAGE_ARCHIVE_BYTES as u64,
         "catalog package archive exceeds the {MAX_PACKAGE_ARCHIVE_BYTES} byte safety limit"
     );
-    let mut response = reqwest::get(&artifact.url)
-        .await
-        .with_context(|| format!("failed to download catalog package from {}", artifact.url))?
-        .error_for_status()
-        .with_context(|| format!("catalog package download failed for {}", artifact.url))?;
-    if let Some(length) = response.content_length() {
-        anyhow::ensure!(
-            length <= MAX_PACKAGE_ARCHIVE_BYTES as u64,
-            "catalog package archive exceeds the {MAX_PACKAGE_ARCHIVE_BYTES} byte safety limit"
-        );
-    }
-    let mut bytes = Vec::with_capacity(usize::try_from(artifact.size).unwrap_or_default());
-    while let Some(chunk) = response.chunk().await? {
-        anyhow::ensure!(
-            bytes.len().saturating_add(chunk.len()) <= MAX_PACKAGE_ARCHIVE_BYTES,
-            "catalog package archive exceeds the {MAX_PACKAGE_ARCHIVE_BYTES} byte safety limit"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    verify_catalog_artifact_bytes(artifact, &bytes)?;
-    Ok(bytes)
+    download_artifact(
+        &artifact.url,
+        artifact.size,
+        "catalog package",
+        "catalog package archive",
+    )
+    .await
 }
 
 fn verify_catalog_artifact_bytes(artifact: &CatalogArtifact, bytes: &[u8]) -> Result<()> {
@@ -1628,13 +1578,7 @@ fn verify_catalog_artifact_bytes(artifact: &CatalogArtifact, bytes: &[u8]) -> Re
         artifact.size,
         bytes.len()
     );
-    let actual = format!("{:x}", Sha256::digest(bytes));
-    anyhow::ensure!(
-        actual.eq_ignore_ascii_case(&artifact.sha256),
-        "catalog package checksum mismatch: expected {}, got {actual}",
-        artifact.sha256
-    );
-    Ok(())
+    verify_checksum(bytes, &artifact.sha256, "catalog package checksum mismatch")
 }
 
 fn extract_catalog_archive(bytes: &[u8], destination: &Path) -> Result<()> {
@@ -1784,16 +1728,9 @@ fn validate_catalog_manifest(
         let Some(path) = manifest.grammar_path(package_root, language_id, language) else {
             continue;
         };
-        let metadata = fs::metadata(&path)
+        let digest = GrammarTrustStore::path_digest(&path)
             .with_context(|| format!("failed to inspect catalog grammar {}", path.display()))?;
-        anyhow::ensure!(
-            metadata.len() <= MAX_CATALOG_GRAMMAR_BYTES,
-            "catalog grammar {} exceeds the safety limit",
-            path.display()
-        );
-        let bytes = fs::read(&path)
-            .with_context(|| format!("failed to read catalog grammar {}", path.display()))?;
-        actual_grammars.insert(language_id.clone(), format!("{:x}", Sha256::digest(bytes)));
+        actual_grammars.insert(language_id.clone(), digest);
     }
     let grammar_digests_match = actual_grammars.len() == artifact.grammars.len()
         && actual_grammars.iter().all(|(language, actual)| {
@@ -2077,7 +2014,8 @@ commands = ["DocumentTools"]
         .unwrap();
     }
 
-    async fn serve_http_once(body: Vec<u8>, content_length: u64) -> String {
+    async fn serve_http_once(body: Vec<u8>, content_length: impl Into<Option<u64>>) -> String {
+        let content_length = content_length.into();
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2086,9 +2024,10 @@ commands = ["DocumentTools"]
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0_u8; 1024];
             let _ = stream.read(&mut request).await;
-            let headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
-            );
+            let length = content_length
+                .map(|n| format!("Content-Length: {n}\r\n"))
+                .unwrap_or_default();
+            let headers = format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n");
             let _ = stream.write_all(headers.as_bytes()).await;
             let _ = stream.write_all(&body).await;
         });
@@ -2279,6 +2218,31 @@ symbol = "tree_sitter_buildspec"
         .unwrap();
 
         PluginPackageManifest::load(package.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn grammar_download_checks_size_before_reading_the_body() {
+        let url = serve_http_once(Vec::new(), MAX_NATIVE_GRAMMAR_BYTES + 1).await;
+        let err = download_artifact(&url, MAX_NATIVE_GRAMMAR_BYTES, "grammar", "native grammar")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("native grammar exceeds"));
+    }
+
+    #[tokio::test]
+    async fn streamed_artifacts_check_the_limit_without_content_length() {
+        for length in [32, 33] {
+            let url = serve_http_once(vec![42; length], None).await;
+            let outcome = download_artifact(&url, 32, "grammar", "native grammar").await;
+            if length == 32 {
+                assert_eq!(outcome.unwrap(), vec![42; 32]);
+            } else {
+                assert!(outcome
+                    .unwrap_err()
+                    .to_string()
+                    .contains("native grammar exceeds"));
+            }
+        }
     }
 
     #[tokio::test]

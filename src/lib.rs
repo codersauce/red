@@ -31,6 +31,7 @@ mod comment;
 pub mod config;
 pub mod copilot;
 pub mod dispatcher;
+mod download;
 pub mod editing;
 pub mod editor;
 pub mod explore;

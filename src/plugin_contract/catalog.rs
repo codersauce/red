@@ -5,6 +5,49 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, path::PathBuf};
 
+pub(crate) fn validate_release_url(url: &str, label: &str) -> Result<()> {
+    anyhow::ensure!(
+        url.starts_with("https://github.com/") || url.starts_with("https://api.github.com/"),
+        "{label} artifacts must use a GitHub HTTPS URL"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_repository(repository: &str, label: &str) -> Result<()> {
+    let parts = repository.split('/').collect::<Vec<_>>();
+    anyhow::ensure!(
+        parts.len() == 2
+            && parts.iter().all(|part| {
+                !part.is_empty()
+                    && !matches!(*part, "." | "..")
+                    && part.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                    })
+            }),
+        "{label} must be `owner/repository`"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_relative_path(path: &std::path::Path, label: &str) -> Result<()> {
+    anyhow::ensure!(!path.as_os_str().is_empty(), "{label} path is empty");
+    anyhow::ensure!(!path.is_absolute(), "{label} path must be package-relative");
+    anyhow::ensure!(
+        path.components()
+            .all(|component| matches!(component, std::path::Component::Normal(_))),
+        "{label} path contains an unsafe component: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+pub(crate) fn valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+}
+
 /// A parsed and validated stable plugin identifier.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
@@ -15,11 +58,7 @@ impl PluginId {
     pub fn parse(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         anyhow::ensure!(
-            !value.is_empty()
-                && value.len() <= 64
-                && value.bytes().all(|byte| byte.is_ascii_lowercase()
-                    || byte.is_ascii_digit()
-                    || matches!(byte, b'-' | b'_')),
+            value.len() <= 64 && valid_identifier(&value),
             "plugin id must contain only lowercase ASCII letters, digits, `-`, or `_`"
         );
         Ok(Self(value))

@@ -476,22 +476,13 @@ async fn download_bytes(
     url: &str,
     max_size: u64,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut response = client.get(url).send().await?.error_for_status()?;
-    if let Some(length) = response.content_length() {
-        anyhow::ensure!(
-            length <= max_size,
-            "update response exceeded its size limit"
-        );
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        anyhow::ensure!(
-            bytes.len().saturating_add(chunk.len()) <= max_size as usize,
-            "update response exceeded its size limit"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    let response = client.get(url).send().await?.error_for_status()?;
+    crate::download::bytes(
+        response,
+        max_size,
+        "update response exceeded its size limit",
+    )
+    .await
 }
 
 async fn download_exact_bytes(
@@ -517,19 +508,20 @@ async fn download_archive(
         expected_size <= MAX_ARCHIVE_BYTES,
         "release archive exceeded Red's update limit"
     );
-    let mut response = response(client, url, expected_size).await?;
+    let response = response(client, url, expected_size).await?;
     let mut archive = NamedTempFile::new().context("could not create update download")?;
     let mut digest = Sha256::new();
-    let mut received = 0_u64;
-    while let Some(chunk) = response.chunk().await? {
-        received = received.saturating_add(chunk.len() as u64);
-        anyhow::ensure!(
-            received <= MAX_ARCHIVE_BYTES,
-            "release archive was too large"
-        );
-        digest.update(&chunk);
-        archive.write_all(&chunk)?;
-    }
+    let received = crate::download::receive(
+        response,
+        expected_size,
+        "release archive was too large",
+        |chunk| {
+            digest.update(chunk);
+            archive.write_all(chunk)?;
+            Ok(())
+        },
+    )
+    .await?;
     anyhow::ensure!(
         received == expected_size,
         "release archive was truncated (expected {expected_size} bytes, received {received})"
@@ -594,7 +586,7 @@ fn checksum_for(contents: &[u8], archive: &str) -> anyhow::Result<String> {
             "SHA256SUMS.txt contains duplicate {archive} entries"
         );
         anyhow::ensure!(
-            hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            crate::download::valid_sha256(hash),
             "SHA256SUMS.txt contains an invalid digest for {archive}"
         );
         digest = Some(hash.to_ascii_lowercase());
