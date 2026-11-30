@@ -24,12 +24,18 @@ impl Drop for WorkspaceLock {
 
 impl WorkspaceLock {
     pub(crate) fn try_acquire(path: &Path) -> io::Result<Option<Self>> {
-        let mut options = private_file_options();
-        let lock = options
+        Self::try_claim(Self::open(path)?)
+    }
+
+    pub(crate) fn open(path: &Path) -> io::Result<File> {
+        private_file_options()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path)?;
+            .open(path)
+    }
+
+    pub(crate) fn try_claim(lock: File) -> io::Result<Option<Self>> {
         let metadata = lock.metadata()?;
         ensure_regular(&metadata, "workspace lock")?;
         #[cfg(windows)]
@@ -121,13 +127,30 @@ pub(crate) fn read_json<T: serde::de::DeserializeOwned>(
         metadata.len() <= limit,
         "{name} must be a bounded regular file"
     );
-    let mut contents = Vec::new();
-    file.take(limit + 1).read_to_end(&mut contents)?;
-    anyhow::ensure!(
-        contents.len() as u64 <= limit,
-        "{name} exceeds its read limit"
-    );
+    let contents = read_bounded_bytes(file, metadata.len(), limit, || {
+        format!("{name} exceeds its read limit")
+    })?;
     Ok(Some(serde_json::from_slice(&contents)?))
+}
+
+pub(crate) fn read_bounded_bytes(
+    reader: impl io::Read,
+    length: u64,
+    limit: u64,
+    error: impl Fn() -> String,
+) -> io::Result<Vec<u8>> {
+    let oversized = || io::Error::new(io::ErrorKind::InvalidData, error());
+    if length > limit {
+        return Err(oversized());
+    }
+    let mut contents = Vec::with_capacity(usize::try_from(length).map_err(|_| oversized())?);
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut contents)?;
+    if contents.len() as u64 > limit {
+        return Err(oversized());
+    }
+    Ok(contents)
 }
 
 #[cfg(unix)]

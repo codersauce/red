@@ -15,6 +15,8 @@ use std::path::Component;
 
 use serde::{Deserialize, Serialize};
 
+mod generation;
+use generation::{LATEST, PREVIOUS};
 mod workspace;
 pub use workspace::WorkspaceSession;
 
@@ -443,11 +445,12 @@ impl SessionStore {
     #[must_use]
     /// Returns the path reserved for the newest complete generation.
     pub fn latest_path(&self) -> PathBuf {
-        self.directory.join("latest.json")
+        self.directory.join(LATEST)
     }
 
+    #[cfg(test)]
     fn previous_path(&self) -> PathBuf {
-        self.directory.join("previous.json")
+        self.directory.join(PREVIOUS)
     }
 
     fn temporary_name() -> String {
@@ -465,33 +468,10 @@ impl SessionStore {
     }
 
     fn load_optional(&self) -> anyhow::Result<Option<SessionSnapshot>> {
-        let validated = |path: &Path| {
-            read_snapshot(path).and_then(|snapshot| {
-                validate_snapshot(snapshot)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-            })
-        };
-        match validated(&self.latest_path()) {
-            Ok(snapshot) => Ok(Some(snapshot)),
-            Err(latest_error)
-                if latest_error.kind() == io::ErrorKind::InvalidData
-                    || latest_error.kind() == io::ErrorKind::NotFound =>
-            {
-                match validated(&self.previous_path()) {
-                    Ok(snapshot) => Ok(Some(snapshot)),
-                    Err(error)
-                        if error.kind() == io::ErrorKind::NotFound
-                            && latest_error.kind() == io::ErrorKind::NotFound =>
-                    {
-                        Ok(None)
-                    }
-                    Err(previous_error) => Err(anyhow::anyhow!(
-                            "latest session snapshot is invalid ({latest_error}); last known-good snapshot is unavailable ({previous_error})"
-                    )),
-                }
-            }
-            Err(error) => Err(error.into()),
-        }
+        let selected = generation::select(generation::Access::Recover, |name| {
+            open_snapshot(&self.directory.join(name))
+        })?;
+        Ok(selected.map(|entry| entry.snapshot))
     }
 
     /// Atomically writes the next snapshot generation.
@@ -519,12 +499,23 @@ impl SessionStore {
         after_directory_open: impl FnOnce(),
     ) -> anyhow::Result<()> {
         let directory = SnapshotWriteDirectory::open(self)?;
+        let claim = directory.create(".snapshot.lock", Creation::Lock)?;
+        let _lock = crate::private_storage::WorkspaceLock::try_claim(claim)?
+            .ok_or_else(|| anyhow::anyhow!("session snapshot is being updated, try again"))?;
         after_directory_open();
-        let (previous_generation, rotate_latest) =
-            self.previous_generation_for_write(&directory)?;
-        snapshot.version = SESSION_SCHEMA_VERSION;
-        snapshot.generation = previous_generation.saturating_add(1);
-        let encoded = serde_json::to_vec(snapshot)?;
+        let selected =
+            generation::select(generation::Access::Rotate, |name| directory.open_file(name))?;
+        let (previous, rotate_latest) = selected.map_or((0, false), |entry| {
+            (entry.snapshot.generation, entry.is_latest)
+        });
+        let generation = previous
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("session generation overflow"))?;
+        let original = (snapshot.version, snapshot.generation);
+        (snapshot.version, snapshot.generation) = (SESSION_SCHEMA_VERSION, generation);
+        let encoded = serde_json::to_vec(snapshot);
+        (snapshot.version, snapshot.generation) = original;
+        let encoded = encoded?;
         anyhow::ensure!(
             encoded.len() as u64 <= MAX_SESSION_SNAPSHOT_BYTES,
             "session snapshot exceeds the {MAX_SESSION_SNAPSHOT_BYTES}-byte recovery limit"
@@ -532,7 +523,7 @@ impl SessionStore {
         let temporary_name = Self::temporary_name();
         let mut temporary_created = false;
         let result = (|| -> anyhow::Result<()> {
-            let mut temporary = directory.create(&temporary_name)?;
+            let mut temporary = directory.create(&temporary_name, Creation::Temporary)?;
             temporary_created = true;
             temporary.write_all(&encoded)?;
             temporary.sync_all()?;
@@ -541,15 +532,16 @@ impl SessionStore {
             }
 
             if rotate_latest {
-                directory.remove_if_exists("previous.json")?;
-                directory.rename("latest.json", "previous.json")?;
+                directory.remove_if_exists(PREVIOUS)?;
+                directory.rename(LATEST, PREVIOUS)?;
             } else {
-                directory.remove_if_exists("latest.json")?;
+                directory.remove_if_exists(LATEST)?;
             }
             if fault == SnapshotFault::AfterRotate {
                 anyhow::bail!("injected snapshot failure after generation rotation");
             }
-            directory.rename(&temporary_name, "latest.json")?;
+            directory.rename(&temporary_name, LATEST)?;
+            (snapshot.version, snapshot.generation) = (SESSION_SCHEMA_VERSION, generation);
             directory.sync()?;
             Ok(())
         })();
@@ -558,41 +550,11 @@ impl SessionStore {
         }
         result
     }
+}
 
-    fn previous_generation_for_write(
-        &self,
-        directory: &SnapshotWriteDirectory,
-    ) -> anyhow::Result<(u64, bool)> {
-        let validated = |name: &str| {
-            directory.read(name).and_then(|snapshot| {
-                validate_snapshot(snapshot)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-            })
-        };
-        let latest_error = match validated("latest.json") {
-            Ok(snapshot) => return Ok((snapshot.generation, true)),
-            Err(error)
-                if error.kind() == io::ErrorKind::InvalidData
-                    || error.kind() == io::ErrorKind::NotFound =>
-            {
-                error
-            }
-            Err(error) => return Err(error.into()),
-        };
-
-        match validated("previous.json") {
-            Ok(snapshot) => Ok((snapshot.generation, false)),
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    && latest_error.kind() == io::ErrorKind::NotFound =>
-            {
-                Ok((0, false))
-            }
-            Err(error) => anyhow::bail!(
-                "cannot replace the latest session snapshot ({latest_error}); last known-good snapshot is unavailable ({error})"
-            ),
-        }
-    }
+enum Creation {
+    Temporary,
+    Lock,
 }
 
 #[cfg(unix)]
@@ -631,7 +593,7 @@ impl SnapshotWriteDirectory {
         Ok(Self { directory })
     }
 
-    fn read(&self, name: &str) -> io::Result<SessionSnapshot> {
+    fn open_file(&self, name: &str) -> io::Result<File> {
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
         use nix::{
@@ -657,10 +619,10 @@ impl SnapshotWriteDirectory {
             Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
         };
         // SAFETY: `openat` returned a new owned descriptor and `File` becomes its sole owner.
-        read_snapshot_file(unsafe { File::from_raw_fd(descriptor) })
+        Ok(unsafe { File::from_raw_fd(descriptor) })
     }
 
-    fn create(&self, name: &str) -> io::Result<File> {
+    fn create(&self, name: &str, creation: Creation) -> io::Result<File> {
         use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
         use nix::{
@@ -671,7 +633,14 @@ impl SnapshotWriteDirectory {
         let descriptor = openat(
             Some(self.directory.as_raw_fd()),
             name,
-            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            OFlag::O_WRONLY
+                | OFlag::O_CREAT
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_CLOEXEC
+                | match creation {
+                    Creation::Temporary => OFlag::O_EXCL,
+                    Creation::Lock => OFlag::O_NONBLOCK,
+                },
             Mode::from_bits_truncate(0o600),
         )
         .map_err(|error| io::Error::from_raw_os_error(error as i32))?;
@@ -777,7 +746,7 @@ impl SnapshotWriteDirectory {
             .ok_or_else(empty_session_directory_stack)
     }
 
-    fn read(&self, name: &str) -> io::Result<SessionSnapshot> {
+    fn open_file(&self, name: &str) -> io::Result<File> {
         use windows_sys::{
             Wdk::Storage::FileSystem::FILE_OPEN, Win32::Storage::FileSystem::FILE_GENERIC_READ,
         };
@@ -790,24 +759,32 @@ impl SnapshotWriteDirectory {
             Some(/*directory*/ false),
             /*share_delete*/ true,
         )?;
-        read_snapshot_file(file)
+        Ok(file)
     }
 
-    fn create(&self, name: &str) -> io::Result<File> {
+    fn create(&self, name: &str, creation: Creation) -> io::Result<File> {
         use windows_sys::{
-            Wdk::Storage::FileSystem::FILE_CREATE,
+            Wdk::Storage::FileSystem::{FILE_CREATE, FILE_OPEN_IF},
             Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, WRITE_DAC},
         };
 
         let file = open_windows_session_child(
             self.directory()?,
             name.as_ref(),
-            FILE_GENERIC_WRITE | WRITE_DAC,
-            FILE_CREATE,
+            match creation {
+                Creation::Temporary => FILE_GENERIC_WRITE | WRITE_DAC,
+                Creation::Lock => FILE_GENERIC_WRITE,
+            },
+            match creation {
+                Creation::Temporary => FILE_CREATE,
+                Creation::Lock => FILE_OPEN_IF,
+            },
             Some(/*directory*/ false),
-            /*share_delete*/ true,
+            matches!(creation, Creation::Temporary),
         )?;
-        protect_windows_session_handle(&file, /*inherit*/ false)?;
+        if matches!(creation, Creation::Temporary) {
+            protect_windows_session_handle(&file, /*inherit*/ false)?;
+        }
         Ok(file)
     }
 
@@ -1522,16 +1499,17 @@ impl SnapshotWriteDirectory {
         })
     }
 
-    fn read(&self, name: &str) -> io::Result<SessionSnapshot> {
-        read_snapshot(&self.directory.join(name))
+    fn open_file(&self, name: &str) -> io::Result<File> {
+        open_snapshot(&self.directory.join(name))
     }
 
-    fn create(&self, name: &str) -> io::Result<File> {
+    fn create(&self, name: &str, creation: Creation) -> io::Result<File> {
         portable_session_directory(&self.directory, /*create*/ false)?;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(self.directory.join(name))
+        let path = self.directory.join(name);
+        match creation {
+            Creation::Temporary => OpenOptions::new().write(true).create_new(true).open(path),
+            Creation::Lock => crate::private_storage::WorkspaceLock::open(&path),
+        }
     }
 
     fn remove_if_exists(&self, name: &str) -> io::Result<()> {
@@ -2156,37 +2134,13 @@ fn file_fingerprint(file: &File) -> io::Result<SessionDiskFingerprint> {
     })
 }
 
-fn validate_snapshot(mut snapshot: SessionSnapshot) -> anyhow::Result<SessionSnapshot> {
-    anyhow::ensure!(
-        snapshot.version <= SESSION_SCHEMA_VERSION,
-        "session snapshot version {} is newer than supported version {}",
-        snapshot.version,
-        SESSION_SCHEMA_VERSION
-    );
-    anyhow::ensure!(
-        snapshot.version > 0,
-        "session snapshot version must be positive"
-    );
-    anyhow::ensure!(
-        !snapshot.buffers.is_empty(),
-        "session snapshot contains no buffers"
-    );
-    for buffer in &snapshot.buffers {
-        buffer.undo_history.validate().map_err(|error| {
-            anyhow::anyhow!(
-                "session snapshot buffer {} contains an invalid undo tree: {error}",
-                buffer.index
-            )
-        })?;
-    }
-    snapshot.inline_history.validate()?;
-    // Versions in the supported range use serde defaults as their migration path.
-    snapshot.version = SESSION_SCHEMA_VERSION;
-    Ok(snapshot)
+#[cfg(test)]
+fn read_snapshot(path: &Path) -> io::Result<SessionSnapshot> {
+    generation::decode(open_snapshot(path)?, generation::Access::Recover)
 }
 
 #[cfg(unix)]
-fn read_snapshot(path: &Path) -> io::Result<SessionSnapshot> {
+fn open_snapshot(path: &Path) -> io::Result<File> {
     let file = match open_session_disk_file(path) {
         Ok(Some(file)) => file,
         Ok(None) => return Err(io::Error::from(io::ErrorKind::NotFound)),
@@ -2204,49 +2158,18 @@ fn read_snapshot(path: &Path) -> io::Result<SessionSnapshot> {
         }
         Err(error) => return Err(error),
     };
-    read_snapshot_file(file)
+    Ok(file)
 }
 
 #[cfg(not(unix))]
-fn read_snapshot(path: &Path) -> io::Result<SessionSnapshot> {
+fn open_snapshot(path: &Path) -> io::Result<File> {
     let file = open_session_disk_file(path)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             "session snapshot was removed before it could be read",
         )
     })?;
-    read_snapshot_file(file)
-}
-
-fn read_snapshot_file(file: File) -> io::Result<SessionSnapshot> {
-    let metadata = file.metadata()?;
-    if !metadata.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "session snapshot is not a regular file",
-        ));
-    }
-    if metadata.len() > MAX_SESSION_SNAPSHOT_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "session snapshot exceeds the {MAX_SESSION_SNAPSHOT_BYTES}-byte recovery limit"
-            ),
-        ));
-    }
-    let mut contents = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_SESSION_SNAPSHOT_BYTES + 1)
-        .read_to_end(&mut contents)?;
-    if contents.len() as u64 > MAX_SESSION_SNAPSHOT_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "session snapshot exceeds the {MAX_SESSION_SNAPSHOT_BYTES}-byte recovery limit"
-            ),
-        ));
-    }
-    serde_json::from_slice(&contents)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -2403,6 +2326,50 @@ mod tests {
         let error = store.write(&mut replacement).unwrap_err().to_string();
         assert!(error.contains("newer than supported"));
         assert_eq!(fs::read(store.latest_path()).unwrap(), encoded);
+    }
+
+    #[test]
+    fn rotation_protects_either_future_generation_even_after_a_schema_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let valid = serde_json::to_vec(&snapshot("usable")).unwrap();
+        let future = serde_json::to_vec(
+            &serde_json::json!({"other":[true],"version":SESSION_SCHEMA_VERSION+1}),
+        )
+        .unwrap();
+        for (latest, previous) in [(&future, &valid), (&valid, &future)] {
+            fs::write(store.latest_path(), latest).unwrap();
+            fs::write(store.previous_path(), previous).unwrap();
+            assert_eq!(store.load().unwrap().buffers[0].contents, "usable");
+            let error = store.write(&mut snapshot("replacement")).unwrap_err();
+            assert!(
+                error.to_string().contains("newer than supported"),
+                "{error}"
+            );
+            assert_eq!(fs::read(store.latest_path()).unwrap(), *latest);
+            assert_eq!(fs::read(store.previous_path()).unwrap(), *previous);
+        }
+    }
+
+    #[test]
+    fn another_writer_cannot_rotate_a_claimed_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let mut first = snapshot("first");
+        store
+            .write_with_fault_and_directory_hook(&mut first, SnapshotFault::None, || {
+                let error = store.write(&mut snapshot("competing")).unwrap_err();
+                assert!(error.to_string().contains("being updated"), "{error}");
+            })
+            .unwrap();
+        let mut next = snapshot("next");
+        let before = next.generation;
+        assert!(store
+            .write_with_fault(&mut next, SnapshotFault::AfterRotate)
+            .is_err());
+        assert_eq!(next.generation, before);
+        store.write(&mut next).unwrap();
+        assert_eq!(next.generation, first.generation + 1);
     }
 
     #[test]
@@ -3122,7 +3089,10 @@ mod tests {
         let write_directory =
             SnapshotWriteDirectory::open(&SessionStore::new(directory.path())).unwrap();
         assert_eq!(
-            write_directory.create("existing.tmp").unwrap_err().kind(),
+            write_directory
+                .create("existing.tmp", Creation::Temporary)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(fs::read(&temporary).unwrap(), b"existing");
