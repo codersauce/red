@@ -10,7 +10,28 @@ use tokio::{
     time::timeout,
 };
 
-use crate::codex::CodexToolHost;
+#[async_trait]
+/// Editor operations exposed to bounded Codex dynamic tools.
+pub trait CodexToolHost: Send + 'static {
+    /// Reads authoritative visible contents for one session.
+    async fn read_file(
+        &mut self,
+        session_id: &str,
+        path: &str,
+        start_line: usize,
+        line_count: usize,
+    ) -> anyhow::Result<Value>;
+    /// Replaces complete contents through the editor and persists them.
+    async fn write_file(
+        &mut self,
+        session_id: &str,
+        path: &str,
+        expected_revision: u64,
+        content: String,
+    ) -> anyhow::Result<Value>;
+    /// Dispatches an editor-owned semantic tool request.
+    async fn editor_tool(&mut self, request: EditorToolRequest) -> anyhow::Result<Value>;
+}
 
 /// Maximum number of edits accepted in one atomic editor operation.
 pub const MAX_EDITOR_EDITS: usize = 128;

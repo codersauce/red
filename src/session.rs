@@ -2033,20 +2033,7 @@ fn normalized_session_disk_path(path: &Path) -> io::Result<PathBuf> {
         std::env::current_dir()?.join(path)
     };
     #[cfg(target_os = "macos")]
-    let path = {
-        let mut physical = path.clone();
-        for (alias, target) in [
-            (Path::new("/var"), Path::new("/private/var")),
-            (Path::new("/tmp"), Path::new("/private/tmp")),
-            (Path::new("/etc"), Path::new("/private/etc")),
-        ] {
-            if let Ok(remainder) = path.strip_prefix(alias) {
-                physical = target.join(remainder);
-                break;
-            }
-        }
-        physical
-    };
+    let path = crate::workspace_access::physical_workspace_root(&path);
     if path
         .components()
         .any(|component| matches!(component, Component::Prefix(_)))

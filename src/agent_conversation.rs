@@ -3,6 +3,15 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModelInfo {
+    pub model: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
 const MAX_TRANSCRIPT_ITEMS: usize = 512;
 const MAX_TRANSCRIPT_CHARS: usize = 1_048_576;
 /// Red sends the active editor's excerpt as a text item after the prompt.
@@ -60,7 +69,7 @@ pub struct AgentConversationSnapshot {
     #[serde(default)]
     pub tool_contract_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_info: Option<crate::codex::AgentModelInfo>,
+    pub model_info: Option<AgentModelInfo>,
     #[serde(default)]
     pub items: Vec<AgentTranscriptItem>,
     #[serde(default)]

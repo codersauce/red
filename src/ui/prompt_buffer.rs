@@ -771,18 +771,10 @@ fn normalized_prompt_history(history: Vec<String>) -> Vec<String> {
 /// Normalizes terminal and clipboard line endings before prompt editing.
 #[must_use]
 pub(crate) fn normalize_prompt_newlines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+    crate::unicode_utils::normalize_newlines(text).into_owned()
 }
 
-/// Keeps multiline paste from submitting or executing a single-line prompt.
-#[must_use]
-pub(crate) fn first_prompt_line(text: &str) -> String {
-    normalize_prompt_newlines(text)
-        .split('\n')
-        .next()
-        .unwrap_or_default()
-        .to_string()
-}
+pub(crate) use crate::unicode_utils::first_prompt_line;
 
 #[cfg(test)]
 mod tests {

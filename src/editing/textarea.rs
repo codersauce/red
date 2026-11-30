@@ -2,7 +2,8 @@
 
 mod vim;
 
-use std::{borrow::Cow, cell::OnceCell};
+use crate::unicode_utils::normalize_newlines;
+use std::cell::OnceCell;
 
 use crossterm::event::Event;
 use vimlet::{Capabilities, EditingState, Lifecycle, Session};
@@ -532,13 +533,6 @@ fn capabilities() -> Capabilities {
         replace: false,
         ..Default::default()
     }
-}
-
-fn normalize_newlines(text: &str) -> Cow<'_, str> {
-    if !text.as_bytes().contains(&b'\r') {
-        return Cow::Borrowed(text);
-    }
-    Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 #[cfg(test)]

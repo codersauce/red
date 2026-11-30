@@ -69,6 +69,7 @@ pub mod update;
 pub mod utils;
 pub mod whats_new;
 pub mod window;
+mod workspace_access;
 mod workspace_paths;
 
 // Test utilities for integration tests

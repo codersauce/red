@@ -27,7 +27,7 @@ use std::io::{Read, Write};
 use {
     nix::{
         errno::Errno,
-        fcntl::{open, openat, renameat, AtFlags, OFlag},
+        fcntl::{openat, renameat, AtFlags, OFlag},
         sys::stat::{fstatat, mkdirat, Mode, SFlag},
         unistd::{unlinkat, UnlinkatFlags},
     },
@@ -717,59 +717,14 @@ fn snapshot_file(root: &PinnedWorkspaceRoot, path: &Path) -> Result<FileSnapshot
 
 #[cfg(unix)]
 fn open_workspace_root(root: &Path) -> Result<fs::File, LspError> {
-    #[cfg(target_os = "macos")]
-    let inspected = {
-        let mut physical = root.to_path_buf();
-        for (alias, target) in [
-            (Path::new("/var"), Path::new("/private/var")),
-            (Path::new("/tmp"), Path::new("/private/tmp")),
-            (Path::new("/etc"), Path::new("/private/etc")),
-        ] {
-            if let Ok(remainder) = root.strip_prefix(alias) {
-                physical = target.join(remainder);
-                break;
-            }
-        }
-        physical
-    };
-    #[cfg(not(target_os = "macos"))]
-    let inspected = root.to_path_buf();
-
-    let raw = open(
-        Path::new("/"),
-        OFlag::O_RDONLY
-            | OFlag::O_DIRECTORY
-            | OFlag::O_NOFOLLOW
-            | OFlag::O_NONBLOCK
-            | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )?;
-    // SAFETY: `open` returned a new, owned descriptor.
-    let mut directory = unsafe { fs::File::from_raw_fd(raw) };
-    for component in inspected.components() {
-        let Component::Normal(component) = component else {
-            if matches!(component, Component::RootDir | Component::CurDir) {
-                continue;
-            }
-            return Err(protocol_error(format!(
-                "LSP workspace root contains an invalid component: {}",
-                root.display()
-            )));
-        };
-        let raw = openat(
-            Some(directory.as_raw_fd()),
-            component,
-            OFlag::O_RDONLY
-                | OFlag::O_DIRECTORY
-                | OFlag::O_NOFOLLOW
-                | OFlag::O_NONBLOCK
-                | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )?;
-        // SAFETY: `openat` returned a new, owned descriptor.
-        directory = unsafe { fs::File::from_raw_fd(raw) };
-    }
-    Ok(directory)
+    use crate::workspace_access::{open_workspace_directory, OpenDirectoryError};
+    open_workspace_directory(root).map_err(|error| match error {
+        OpenDirectoryError::InvalidComponent => protocol_error(format!(
+            "LSP workspace root contains an invalid component: {}",
+            root.display()
+        )),
+        OpenDirectoryError::Root(errno) | OpenDirectoryError::Component(errno) => errno.into(),
+    })
 }
 
 #[cfg(unix)]
@@ -1346,41 +1301,6 @@ pub fn normalized_file_path(uri: &str) -> Result<String, LspError> {
     Ok(normalized_path(uri)?.to_string_lossy().into_owned())
 }
 
-/// Version-control metadata directories that automated tools never read or write.
-const VCS_METADATA_DIRS: [&str; 4] = [".git", ".hg", ".jj", ".svn"];
-
-fn lowercase_normal_components(relative: &Path) -> Vec<String> {
-    relative
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(value) => Some(value.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Returns whether a workspace-relative path lies inside version-control metadata.
-pub(crate) fn is_vcs_metadata_path(relative: &Path) -> bool {
-    lowercase_normal_components(relative)
-        .iter()
-        .any(|component| VCS_METADATA_DIRS.contains(&component.as_str()))
-}
-
-/// Returns whether a workspace-relative path is a control or secret path that
-/// automated edits must never write, such as Git hooks or task runners.
-pub(crate) fn is_protected_workspace_path(relative: &Path) -> bool {
-    let components = lowercase_normal_components(relative);
-    components.iter().any(|component| {
-        VCS_METADATA_DIRS.contains(&component.as_str())
-            || component == ".ssh"
-            || component == ".red"
-            || component == "red.toml"
-            || component.starts_with(".env")
-    }) || components.windows(2).any(|parts| {
-        parts[0] == ".vscode" && (parts[1] == "tasks.json" || parts[1] == "launch.json")
-    })
-}
-
 fn ensure_safe_path(root: &Path, path: &Path) -> Result<(), LspError> {
     if !path.starts_with(root) {
         return Err(protocol_error(format!(
@@ -1401,7 +1321,7 @@ fn ensure_safe_path(root: &Path, path: &Path) -> Result<(), LspError> {
             path.display()
         )));
     }
-    if is_protected_workspace_path(relative) {
+    if crate::workspace_access::is_protected_workspace_path(relative) {
         return Err(protocol_error(format!(
             "LSP workspace edit targets a protected control or secret path: {}",
             path.display()

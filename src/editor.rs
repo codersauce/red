@@ -65,6 +65,10 @@ mod navigation_perf_tests;
 mod notifications;
 mod package_actions;
 use crate::perf;
+use crate::workspace_access::{
+    agent_context_path_is_ignored, agent_context_path_is_sensitive, ensure_agent_writable_path,
+    resolve_agent_tool_path, resolve_agent_tool_path_kind, resolve_agent_tool_path_with_policy,
+};
 mod plugin_status;
 pub mod render_buffer;
 pub mod rendering;
@@ -850,20 +854,6 @@ const MIN_DOCKED_PANEL_HEIGHT: usize = 4;
 const SESSION_SNAPSHOT_WARNING: &str =
     "Crash recovery is not being saved; check free space and permissions or reduce open-buffer size";
 
-fn normalize_terminal_paste(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-/// Command lines, searches, and pickers are single-line inputs. Keep a pasted
-/// newline from accidentally accepting or executing their current contents.
-fn pasted_input_line(text: &str) -> String {
-    normalize_terminal_paste(text)
-        .split('\n')
-        .next()
-        .unwrap_or_default()
-        .to_string()
-}
-
 fn normalize_macro_register(register: char) -> Option<char> {
     (register.is_ascii_alphanumeric()).then(|| register.to_ascii_lowercase())
 }
@@ -1543,129 +1533,6 @@ fn commit_message_prompt(
     ))
 }
 
-pub(crate) fn agent_context_path_is_sensitive(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-        return true;
-    };
-    let name = name.to_ascii_lowercase();
-    name == ".env"
-        || name.starts_with(".env.")
-        || name.contains("secret")
-        || name.contains("credential")
-        || matches!(name.as_str(), "id_rsa" | "id_ed25519")
-        || matches!(
-            path.extension()
-                .and_then(OsStr::to_str)
-                .map(|extension| extension.to_ascii_lowercase())
-                .as_deref(),
-            Some("pem" | "key" | "p12" | "pfx")
-        )
-}
-
-fn agent_context_path_is_ignored(path: &Path, root: &Path, is_dir: bool) -> bool {
-    let mut ignored = false;
-    let mut directories = path
-        .parent()
-        .into_iter()
-        .flat_map(Path::ancestors)
-        .take_while(|directory| directory.starts_with(root))
-        .collect::<Vec<_>>();
-    directories.reverse();
-    for directory in directories {
-        for name in [".gitignore", ".ignore"] {
-            let (matcher, _) = ignore::gitignore::Gitignore::new(directory.join(name));
-            match matcher.matched_path_or_any_parents(path, is_dir) {
-                ignore::Match::Ignore(_) => ignored = true,
-                ignore::Match::Whitelist(_) => ignored = false,
-                ignore::Match::None => {}
-            }
-        }
-    }
-    let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
-    builder.add(root.join(".git/info/exclude"));
-    if let Ok(exclude) = builder.build() {
-        match exclude.matched_path_or_any_parents(path, is_dir) {
-            ignore::Match::Ignore(_) => ignored = true,
-            ignore::Match::Whitelist(_) => ignored = false,
-            ignore::Match::None => {}
-        }
-    }
-    ignored
-}
-
-pub(crate) fn resolve_agent_tool_path(root: &Path, path: &str) -> anyhow::Result<PathBuf> {
-    resolve_agent_tool_path_with_policy(root, path, /*allow_sensitive_paths*/ false)
-}
-
-pub(crate) fn resolve_agent_tool_path_with_policy(
-    root: &Path,
-    path: &str,
-    allow_sensitive_paths: bool,
-) -> anyhow::Result<PathBuf> {
-    resolve_agent_tool_path_kind(root, path, /*is_dir*/ false, allow_sensitive_paths)
-}
-
-fn resolve_agent_tool_path_kind(
-    root: &Path,
-    path: &str,
-    is_dir: bool,
-    allow_sensitive_paths: bool,
-) -> anyhow::Result<PathBuf> {
-    anyhow::ensure!(!path.is_empty(), "editor tool path cannot be empty");
-    let path = Path::new(path);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            std::path::Component::RootDir => normalized.push(component.as_os_str()),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                anyhow::ensure!(normalized.pop(), "agent path escapes filesystem root");
-            }
-            std::path::Component::Normal(value) => normalized.push(value),
-        }
-    }
-    anyhow::ensure!(
-        normalized.starts_with(root),
-        "agent path {} is outside workspace {}",
-        normalized.display(),
-        root.display()
-    );
-    let mut current = root.to_path_buf();
-    for component in normalized.strip_prefix(root)?.components() {
-        current.push(component.as_os_str());
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                anyhow::bail!(
-                    "agent path contains symlink component: {}",
-                    current.display()
-                )
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    anyhow::ensure!(
-        !crate::lsp::workspace_edit::is_vcs_metadata_path(normalized.strip_prefix(root)?),
-        "editor tool path is inside version-control metadata"
-    );
-    anyhow::ensure!(
-        allow_sensitive_paths || !agent_context_path_is_sensitive(&normalized),
-        "editor tool path is a sensitive file; set [agent] allow_sensitive_paths = true to opt in"
-    );
-    anyhow::ensure!(
-        !agent_context_path_is_ignored(&normalized, root, is_dir),
-        "editor tool path is ignored by the workspace"
-    );
-    Ok(normalized)
-}
-
 /// Marks revisions minted from disk contents for files the editor has not opened.
 /// Buffer revisions are edit counters and never reach this bit. Tokens stay below
 /// 2^53 because Codex runs tool calls through JavaScript, which rounds larger
@@ -1686,18 +1553,6 @@ pub(crate) fn agent_revision_matches(buffer: &Buffer, expected_revision: u64) ->
     buffer.revision() == expected_revision
         || (expected_revision & AGENT_DISK_REVISION_BIT != 0
             && agent_disk_revision(&buffer.contents()) == expected_revision)
-}
-
-/// Rejects agent writes to control or secret paths before any buffer changes, so
-/// a refused write never leaves a dirty buffer that a later user save could persist.
-fn ensure_agent_writable_path(root: &Path, path: &Path) -> anyhow::Result<()> {
-    let relative = path.strip_prefix(root)?;
-    anyhow::ensure!(
-        !crate::lsp::workspace_edit::is_protected_workspace_path(relative),
-        "editor tool cannot write protected control or secret path {}",
-        relative.display()
-    );
-    Ok(())
 }
 
 fn scoped_plugin_storage_key_for_workspace(plugin: &str, key: &str, workspace: &Path) -> String {
@@ -19772,7 +19627,8 @@ impl Editor {
         runtime: Option<&Runtime>,
     ) -> Option<KeyAction> {
         if let Event::Paste(text) = ev {
-            self.command.push_str(&pasted_input_line(text));
+            self.command
+                .push_str(&crate::unicode_utils::first_prompt_line(text));
             self.reset_command_history_navigation();
             self.reset_command_completion();
             return None;
@@ -19846,7 +19702,9 @@ impl Editor {
         match ev {
             Event::Paste(text) => {
                 if let Some(active_search) = &mut self.active_search {
-                    active_search.draft.push_str(&pasted_input_line(text));
+                    active_search
+                        .draft
+                        .push_str(&crate::unicode_utils::first_prompt_line(text));
                     active_search.history_navigation = None;
                     active_search.preview = None;
                 }
@@ -19930,7 +19788,7 @@ impl Editor {
 
         match ev {
             Event::Paste(text) => {
-                let text = normalize_terminal_paste(text);
+                let text = crate::unicode_utils::normalize_newlines(text).into_owned();
                 if text.is_empty() {
                     return Ok(None);
                 }
