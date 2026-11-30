@@ -10,7 +10,6 @@ mod stdlib;
 
 use std::{
     borrow::Cow,
-    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
     sync::Arc,
@@ -57,212 +56,9 @@ pub use husk_wasm::{
     normalize_wit_name,
 };
 
-/// A dynamically typed value crossing the Husk/host boundary.
-#[derive(Debug, Clone)]
-pub enum Value {
-    /// Husk's no-value result.
-    Unit,
-    /// Explicit JSON-like null.
-    Null,
-    /// Boolean value.
-    Bool(bool),
-    /// Signed integer value.
-    Int(i64),
-    /// Floating-point value.
-    Float(f64),
-    /// Owned UTF-8 string.
-    String(String),
-    /// Shared array whose cloning does not recursively clone its elements.
-    Array(Arc<Vec<Value>>),
-    Tuple(Arc<Vec<Value>>),
-    Range {
-        start: i64,
-        end: i64,
-        inclusive: bool,
-    },
-    /// Shared string-keyed object whose cloning does not recursively clone its fields.
-    Object(Arc<BTreeMap<String, Value>>),
-    Struct {
-        type_name: String,
-        fields: Arc<BTreeMap<String, Value>>,
-    },
-    Variant {
-        type_name: String,
-        case: String,
-        fields: Arc<Vec<Value>>,
-    },
-    /// Opaque handle to a resource owned by one extension instance.
-    Resource {
-        type_name: String,
-        handle: ResourceHandle,
-    },
-    /// Opaque JSON from legacy host paths. New runtime values use `Array` and
-    /// `Object` so cloning plugin state does not recursively clone JSON.
-    Json(serde_json::Value),
-    /// Reference to a loaded plugin function.
-    Callback(Callback),
-    /// A closure owned by this runtime instance.
-    Closure(FunctionHandle),
-    /// Deferred missing-field value that preserves diagnostic context.
-    Missing(MissingValue),
-}
-
-/// A missing JSON field that remains null-like until code tries to use it as a
-/// value. Keeping its origin makes chained field failures point at the first
-/// wrong field instead of a later access on `null`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissingValue {
-    field: String,
-    span: Span,
-    available_fields: Vec<String>,
-}
-
-impl PartialEq for Value {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Unit, Self::Unit)
-            | (Self::Null, Self::Null)
-            | (Self::Unit, Self::Null)
-            | (Self::Null, Self::Unit) => true,
-            (Self::Missing(_), Self::Null)
-            | (Self::Null, Self::Missing(_))
-            | (Self::Missing(_), Self::Unit)
-            | (Self::Unit, Self::Missing(_))
-            | (Self::Missing(_), Self::Missing(_)) => true,
-            (Self::Bool(left), Self::Bool(right)) => left == right,
-            (Self::Int(left), Self::Int(right)) => left == right,
-            (Self::Float(left), Self::Float(right)) => left == right,
-            (Self::String(left), Self::String(right)) => left == right,
-            (Self::Array(left), Self::Array(right)) => left == right,
-            (Self::Tuple(left), Self::Tuple(right)) => left == right,
-            (
-                Self::Range {
-                    start: left_start,
-                    end: left_end,
-                    inclusive: left_inclusive,
-                },
-                Self::Range {
-                    start: right_start,
-                    end: right_end,
-                    inclusive: right_inclusive,
-                },
-            ) => {
-                left_start == right_start
-                    && left_end == right_end
-                    && left_inclusive == right_inclusive
-            }
-            (Self::Object(left), Self::Object(right)) => left == right,
-            (
-                Self::Struct {
-                    type_name: left_name,
-                    fields: left_fields,
-                },
-                Self::Struct {
-                    type_name: right_name,
-                    fields: right_fields,
-                },
-            ) => left_name == right_name && left_fields == right_fields,
-            (
-                Self::Variant {
-                    type_name: left_type,
-                    case: left_case,
-                    fields: left_fields,
-                },
-                Self::Variant {
-                    type_name: right_type,
-                    case: right_case,
-                    fields: right_fields,
-                },
-            ) => left_type == right_type && left_case == right_case && left_fields == right_fields,
-            (
-                Self::Resource {
-                    type_name: left_type,
-                    handle: left_handle,
-                },
-                Self::Resource {
-                    type_name: right_type,
-                    handle: right_handle,
-                },
-            ) => left_type == right_type && left_handle == right_handle,
-            (Self::Json(left), Self::Json(right)) => left == right,
-            (Self::Callback(left), Self::Callback(right)) => left == right,
-            (Self::Closure(left), Self::Closure(right)) => left == right,
-            (
-                Self::Array(_)
-                | Self::Tuple(_)
-                | Self::Range { .. }
-                | Self::Object(_)
-                | Self::Struct { .. }
-                | Self::Variant { .. },
-                Self::Json(_),
-            )
-            | (
-                Self::Json(_),
-                Self::Array(_)
-                | Self::Tuple(_)
-                | Self::Range { .. }
-                | Self::Object(_)
-                | Self::Struct { .. }
-                | Self::Variant { .. },
-            ) => value_to_json(self) == value_to_json(other),
-            _ => false,
-        }
-    }
-}
-
-impl Value {
-    /// Returns the borrowed string when this value is [`Value::String`].
-    #[must_use]
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(value) => Some(value),
-            _ => None,
-        }
-    }
-
-    /// Returns the boolean when this value is [`Value::Bool`].
-    #[must_use]
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(value) => Some(*value),
-            _ => None,
-        }
-    }
-
-    fn kind_name(&self) -> &'static str {
-        match self {
-            Self::Unit => "unit",
-            Self::Null | Self::Missing(_) => "null",
-            Self::Bool(_) => "bool",
-            Self::Int(_) => "int",
-            Self::Float(_) => "float",
-            Self::String(_) => "string",
-            Self::Array(_) => "array",
-            Self::Tuple(_) => "tuple",
-            Self::Range { .. } => "range",
-            Self::Object(_) => "object",
-            Self::Struct { .. } => "struct",
-            Self::Variant { .. } => "enum variant",
-            Self::Resource { .. } => "resource",
-            Self::Json(serde_json::Value::Array(_)) => "array",
-            Self::Json(serde_json::Value::Object(_)) => "object",
-            Self::Json(_) => "JSON value",
-            Self::Callback(_) | Self::Closure(_) => "function",
-        }
-    }
-
-    /// Converts JSON into Husk's shared runtime representation.
-    #[must_use]
-    pub fn from_json(value: serde_json::Value) -> Self {
-        json_into_value(value)
-    }
-
-    /// Converts a runtime value into its JSON boundary representation.
-    #[must_use]
-    pub fn to_json(&self) -> serde_json::Value {
-        value_to_json(self)
-    }
-}
+mod value;
+pub use value::{MissingValue, Value, char_at, join_values, slice_string};
+use value::{scalar_at, slice_bounds};
 
 /// A Husk function reference stored for commands and event listeners.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -3675,7 +3471,7 @@ impl Vm {
                     return self.local_value(frame, *local);
                 }
                 if name == "None" {
-                    return Ok(enum_variant_value("Option", "None", Vec::new()));
+                    return Ok(Value::option(None));
                 }
                 if let Some(function_id) = function {
                     return self
@@ -3695,7 +3491,7 @@ impl Vm {
                 if let Some((type_name, case)) = enum_constructor_path(&path) {
                     Ok(enum_variant_value(type_name, case, Vec::new()))
                 } else if path == "None" {
-                    Ok(enum_variant_value("Option", "None", Vec::new()))
+                    Ok(Value::option(None))
                 } else if let Some(function_id) = function {
                     self.resolved_callback(&frame.plugin, *function_id)
                         .map(Value::Callback)
@@ -4030,10 +3826,12 @@ impl Vm {
             anyhow::bail!("an open-ended range needs a slicing context");
         };
         let start_value = self.eval_expr(start, frame, host)?;
-        let start = value_to_i64(&start_value)
+        let start = start_value
+            .coerce_i64()
             .ok_or_else(|| anyhow::anyhow!("range start must be an integer"))?;
         let end_value = self.eval_expr(end, frame, host)?;
-        let end = value_to_i64(&end_value)
+        let end = end_value
+            .coerce_i64()
             .ok_or_else(|| anyhow::anyhow!("range end must be an integer"))?;
         Ok(Value::Range {
             start,
@@ -4049,7 +3847,9 @@ impl Vm {
         host: &mut H,
     ) -> anyhow::Result<i64> {
         let value = self.eval_expr(bound, frame, host)?;
-        value_to_i64(&value).ok_or_else(|| anyhow::anyhow!("slice range bound must be an integer"))
+        value
+            .coerce_i64()
+            .ok_or_else(|| anyhow::anyhow!("slice range bound must be an integer"))
     }
 
     fn eval_assignment<H: Host>(
@@ -4107,9 +3907,12 @@ impl Vm {
                         Ok(assigned)
                     }
                     Value::Json(serde_json::Value::Object(mut object)) => {
-                        let left = object.get(member).map_or(Value::Unit, json_to_value);
+                        let left = object
+                            .get_mut(member)
+                            .map(serde_json::Value::take)
+                            .map_or(Value::Unit, Value::from_json_member);
                         let assigned = self.assignment_value(op, left, right)?;
-                        object.insert(member.clone(), value_to_json(&assigned));
+                        object.insert(member.clone(), assigned.to_json());
                         self.set_local(
                             frame,
                             *local,
@@ -4162,18 +3965,24 @@ impl Vm {
                         let index = usize::try_from(index).map_err(|_| {
                             anyhow::anyhow!("array assignment index must be non-negative")
                         })?;
-                        let left = values.get(index).map_or(Value::Unit, json_to_value);
+                        let left = values
+                            .get_mut(index)
+                            .map(serde_json::Value::take)
+                            .map_or(Value::Unit, Value::from_json_member);
                         let assigned = self.assignment_value(op, left, right)?;
                         let slot = values.get_mut(index).ok_or_else(|| {
                             anyhow::anyhow!("array assignment index is out of bounds")
                         })?;
-                        *slot = value_to_json(&assigned);
+                        *slot = assigned.to_json();
                         (Value::Json(serde_json::Value::Array(values)), assigned)
                     }
                     (Value::Json(serde_json::Value::Object(mut values)), Value::String(index)) => {
-                        let left = values.get(&index).map_or(Value::Unit, json_to_value);
+                        let left = values
+                            .get_mut(&index)
+                            .map(serde_json::Value::take)
+                            .map_or(Value::Unit, Value::from_json_member);
                         let assigned = self.assignment_value(op, left, right)?;
-                        values.insert(index, value_to_json(&assigned));
+                        values.insert(index, assigned.to_json());
                         (Value::Json(serde_json::Value::Object(values)), assigned)
                     }
                     (base, index) => {
@@ -4279,8 +4088,8 @@ impl Vm {
             {
                 Ok(Value::String(format!(
                     "{}{}",
-                    value_to_log_string(&left),
-                    value_to_log_string(&right)
+                    left.to_log_string(),
+                    right.to_log_string()
                 )))
             }
             BinaryOp::Add => numeric_binary(left, right, |left, right| left + right),
@@ -4305,41 +4114,26 @@ impl Vm {
         span: &Span,
         frame: &Frame,
     ) -> anyhow::Result<Value> {
+        let missing = |available_fields| {
+            Value::Missing(MissingValue {
+                field: member.to_owned(),
+                span: span.clone(),
+                available_fields,
+            })
+        };
         match base {
-            Value::Object(value) => {
-                let Some(field) = value.get(member) else {
-                    let available_fields = value.keys().cloned().collect::<Vec<_>>();
-                    return Ok(Value::Missing(MissingValue {
-                        field: member.to_string(),
-                        span: span.clone(),
-                        available_fields,
-                    }));
-                };
-                Ok(field.clone())
-            }
-            Value::Struct { fields, .. } => {
-                let Some(field) = fields.get(member) else {
-                    let available_fields = fields.keys().cloned().collect::<Vec<_>>();
-                    return Ok(Value::Missing(MissingValue {
-                        field: member.to_string(),
-                        span: span.clone(),
-                        available_fields,
-                    }));
-                };
-                Ok(field.clone())
-            }
-            Value::Json(serde_json::Value::Object(value)) => {
-                let Some(field) = value.get(member) else {
-                    let mut available_fields = value.keys().cloned().collect::<Vec<_>>();
-                    available_fields.sort();
-                    return Ok(Value::Missing(MissingValue {
-                        field: member.to_string(),
-                        span: span.clone(),
-                        available_fields,
-                    }));
-                };
-                Ok(json_to_value(field))
-            }
+            Value::Object(fields) | Value::Struct { fields, .. } => Ok(fields
+                .get(member)
+                .cloned()
+                .unwrap_or_else(|| missing(fields.keys().cloned().collect()))),
+            Value::Json(serde_json::Value::Object(mut fields)) => Ok(fields
+                .remove(member)
+                .map(Value::from_json_member)
+                .unwrap_or_else(|| {
+                    let mut names: Vec<_> = fields.keys().cloned().collect();
+                    names.sort();
+                    missing(names)
+                })),
             Value::Missing(missing) => Err(self.missing_field_error(&missing, frame)),
             value => Err(self.runtime_error(
                 "HUSK-R0005",
@@ -4436,24 +4230,24 @@ impl Vm {
             (Value::Object(values), Value::String(index)) => {
                 Ok(values.get(&index).cloned().unwrap_or(Value::Unit))
             }
-            (Value::Json(serde_json::Value::Array(values)), Value::Int(index)) => {
+            (Value::Json(serde_json::Value::Array(mut values)), Value::Int(index)) => {
                 let Ok(index) = usize::try_from(index) else {
                     return Ok(Value::Unit);
                 };
-                Ok(values.get(index).map_or(Value::Unit, json_to_value))
+                Ok(values
+                    .get_mut(index)
+                    .map(serde_json::Value::take)
+                    .map_or(Value::Unit, Value::from_json_member))
             }
-            (Value::Json(serde_json::Value::Object(values)), Value::String(index)) => {
-                Ok(values.get(&index).map_or(Value::Unit, json_to_value))
+            (Value::Json(serde_json::Value::Object(mut values)), Value::String(index)) => {
+                Ok(values
+                    .get_mut(&index)
+                    .map(serde_json::Value::take)
+                    .map_or(Value::Unit, Value::from_json_member))
             }
-            (Value::String(value), Value::Int(index)) => {
-                let Ok(index) = usize::try_from(index) else {
-                    return Ok(Value::Unit);
-                };
-                Ok(value
-                    .chars()
-                    .nth(index)
-                    .map_or(Value::Unit, |value| Value::String(value.to_string())))
-            }
+            (Value::String(value), Value::Int(index)) => Ok(
+                scalar_at(&value, index).map_or(Value::Unit, |ch| Value::String(ch.to_string()))
+            ),
             (base, index) => anyhow::bail!("cannot index Husk value `{base:?}` with `{index:?}`"),
         }
     }
@@ -4467,24 +4261,18 @@ impl Vm {
     ) -> anyhow::Result<Value> {
         match base {
             Value::Array(values) => {
-                let (start, end) = normalized_slice_bounds(values.len(), start, end, inclusive)?;
-                Ok(Value::Array(Arc::new(values[start..end].to_vec())))
+                let range = slice_bounds(values.len(), start, end, inclusive);
+                Ok(Value::Array(Arc::new(values[range].to_vec())))
             }
             Value::Tuple(values) => {
-                let (start, end) = normalized_slice_bounds(values.len(), start, end, inclusive)?;
-                Ok(Value::Tuple(Arc::new(values[start..end].to_vec())))
+                let range = slice_bounds(values.len(), start, end, inclusive);
+                Ok(Value::Tuple(Arc::new(values[range].to_vec())))
             }
-            Value::String(value) => {
-                let length = value.chars().count();
-                let (start, end) = normalized_slice_bounds(length, start, end, inclusive)?;
-                Ok(Value::String(
-                    value.chars().skip(start).take(end - start).collect(),
-                ))
-            }
+            Value::String(value) => Ok(Value::String(slice_string(&value, start, end, inclusive))),
             Value::Json(serde_json::Value::Array(values)) => {
-                let (start, end) = normalized_slice_bounds(values.len(), start, end, inclusive)?;
+                let range = slice_bounds(values.len(), start, end, inclusive);
                 Ok(Value::Json(serde_json::Value::Array(
-                    values[start..end].to_vec(),
+                    values[range].to_vec(),
                 )))
             }
             value => anyhow::bail!("cannot slice Husk {}", value.kind_name()),
@@ -4527,7 +4315,7 @@ impl Vm {
                 let value = args
                     .first()
                     .ok_or_else(|| anyhow::anyhow!("println expects one argument"))?;
-                host.log(&value_to_log_string(value));
+                host.log(&value.to_log_string());
                 Ok(Value::Unit)
             }
             FunctionIntrinsic::Assert => {
@@ -4793,7 +4581,7 @@ impl Vm {
                 if legacy {
                     value.ok_or_else(|| anyhow::anyhow!("cannot pop an empty Husk array"))?
                 } else {
-                    stdlib::option_value(value)
+                    Value::option(value)
                 }
             }
             ArrayIntrinsic::Shift => {
@@ -4801,7 +4589,7 @@ impl Vm {
                 if legacy {
                     value.ok_or_else(|| anyhow::anyhow!("cannot shift an empty Husk array"))?
                 } else {
-                    stdlib::option_value(value)
+                    Value::option(value)
                 }
             }
             ArrayIntrinsic::Unshift => {
@@ -4932,10 +4720,7 @@ impl Vm {
                         break;
                     }
                 }
-                found.map_or_else(
-                    || enum_variant_value("Option", "None", Vec::new()),
-                    |value| enum_variant_value("Option", "Some", vec![value]),
-                )
+                Value::option(found)
             }
             ArrayHigherOrderIntrinsic::FindIndex | ArrayHigherOrderIntrinsic::FindLastIndex => {
                 let reverse = operation == ArrayHigherOrderIntrinsic::FindLastIndex;
@@ -4975,7 +4760,7 @@ impl Vm {
                             frame,
                             host,
                         )?;
-                        let ordering = value_to_i64(&ordering).ok_or_else(|| {
+                        let ordering = ordering.coerce_i64().ok_or_else(|| {
                             anyhow::anyhow!(
                                 "array method `{}` comparator must return an integer",
                                 descriptor.name
@@ -5179,7 +4964,7 @@ fn iterable_values(value: Value) -> anyhow::Result<Box<dyn Iterator<Item = Value
             ))
         }
         Value::Json(serde_json::Value::Array(values)) => {
-            Ok(Box::new(values.into_iter().map(json_into_value)))
+            Ok(Box::new(values.into_iter().map(Value::from_json)))
         }
         Value::String(value) => Ok(Box::new(
             value
@@ -5218,210 +5003,14 @@ fn enum_constructor_path(path: &str) -> Option<(&str, &str)> {
     (is_type && is_case).then_some((type_name, case))
 }
 
-const SCALAR_JSON_OBJECT_CACHE_SLOTS: usize = 32;
-
-type ScalarJsonObjectCacheEntry = (u64, Arc<BTreeMap<String, Value>>);
-
-thread_local! {
-    static SCALAR_JSON_OBJECT_CACHE: RefCell<[Option<ScalarJsonObjectCacheEntry>; SCALAR_JSON_OBJECT_CACHE_SLOTS]> =
-        const { RefCell::new([const { None }; SCALAR_JSON_OBJECT_CACHE_SLOTS]) };
-}
-
-fn scalar_json_object_fingerprint(
-    values: &serde_json::Map<String, serde_json::Value>,
-) -> Option<u64> {
-    if values.len() != 2 {
-        return None;
-    }
-
-    let mut fingerprint = 0xcbf2_9ce4_8422_2325_u64;
-    for (name, value) in values {
-        for byte in name.bytes() {
-            fingerprint ^= u64::from(byte);
-            fingerprint = fingerprint.wrapping_mul(0x0100_0000_01b3);
-        }
-        let encoded = match value {
-            serde_json::Value::Bool(value) => u64::from(*value),
-            serde_json::Value::Number(value) => value.as_i64()? as u64,
-            _ => return None,
-        };
-        fingerprint ^= encoded;
-        fingerprint = fingerprint.wrapping_mul(0x0100_0000_01b3);
-    }
-    Some(fingerprint)
-}
-
-fn cached_scalar_json_object(
-    values: &serde_json::Map<String, serde_json::Value>,
-    fingerprint: u64,
-) -> Option<Arc<BTreeMap<String, Value>>> {
-    SCALAR_JSON_OBJECT_CACHE.with(|cache| {
-        let cache = cache.borrow();
-        let (cached_fingerprint, cached) =
-            cache[(fingerprint as usize) & (SCALAR_JSON_OBJECT_CACHE_SLOTS - 1)].as_ref()?;
-        if *cached_fingerprint != fingerprint || cached.len() != values.len() {
-            return None;
-        }
-        cached
-            .iter()
-            .zip(values)
-            .all(|((cached_name, cached_value), (name, value))| {
-                cached_name == name
-                    && match (cached_value, value) {
-                        (Value::Bool(cached), serde_json::Value::Bool(value)) => cached == value,
-                        (Value::Int(cached), serde_json::Value::Number(value)) => {
-                            value.as_i64() == Some(*cached)
-                        }
-                        _ => false,
-                    }
-            })
-            .then(|| Arc::clone(cached))
-    })
-}
-
-fn json_into_value(value: serde_json::Value) -> Value {
-    match value {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(value) => Value::Bool(value),
-        serde_json::Value::Number(value) => {
-            if let Some(integer) = value.as_i64() {
-                Value::Int(integer)
-            } else if let Some(float) = value.as_f64() {
-                Value::Float(float)
-            } else {
-                Value::Json(serde_json::Value::Number(value))
-            }
-        }
-        serde_json::Value::String(value) => Value::String(value),
-        serde_json::Value::Array(values) => {
-            Value::Array(Arc::new(values.into_iter().map(json_into_value).collect()))
-        }
-        serde_json::Value::Object(values) => {
-            let fingerprint = scalar_json_object_fingerprint(&values);
-            if let Some(cached) =
-                fingerprint.and_then(|key| cached_scalar_json_object(&values, key))
-            {
-                return Value::Object(cached);
-            }
-            let mut object = BTreeMap::new();
-            for (key, value) in values {
-                object.insert(key, json_into_value(value));
-            }
-            let object = Arc::new(object);
-            if let Some(fingerprint) = fingerprint {
-                SCALAR_JSON_OBJECT_CACHE.with(|cache| {
-                    cache.borrow_mut()
-                        [(fingerprint as usize) & (SCALAR_JSON_OBJECT_CACHE_SLOTS - 1)] =
-                        Some((fingerprint, Arc::clone(&object)));
-                });
-            }
-            Value::Object(object)
-        }
-    }
-}
-
-fn json_to_value(value: &serde_json::Value) -> Value {
-    match value {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(value) => Value::Bool(*value),
-        serde_json::Value::Number(value) => {
-            if let Some(value) = value.as_i64() {
-                Value::Int(value)
-            } else if let Some(value) = value.as_f64() {
-                Value::Float(value)
-            } else {
-                Value::Json(serde_json::Value::Number(value.clone()))
-            }
-        }
-        serde_json::Value::String(value) => Value::String(value.clone()),
-        serde_json::Value::Array(values) => {
-            Value::Array(Arc::new(values.iter().map(json_to_value).collect()))
-        }
-        serde_json::Value::Object(values) => {
-            let mut object = BTreeMap::new();
-            for (key, value) in values {
-                object.insert(key.clone(), json_to_value(value));
-            }
-            Value::Object(Arc::new(object))
-        }
-    }
-}
-
-fn value_to_json(value: &Value) -> serde_json::Value {
-    match value {
-        Value::Unit | Value::Null | Value::Missing(_) => serde_json::Value::Null,
-        Value::Bool(value) => serde_json::Value::Bool(*value),
-        Value::Int(value) => serde_json::Value::Number((*value).into()),
-        Value::Float(value) => serde_json::Number::from_f64(*value)
-            .map_or(serde_json::Value::Null, serde_json::Value::Number),
-        Value::String(value) => serde_json::Value::String(value.clone()),
-        Value::Array(values) => {
-            serde_json::Value::Array(values.iter().map(value_to_json).collect())
-        }
-        Value::Tuple(values) => {
-            serde_json::Value::Array(values.iter().map(value_to_json).collect())
-        }
-        Value::Range {
-            start,
-            end,
-            inclusive,
-        } => serde_json::json!({
-            "$range": {
-                "start": start,
-                "end": end,
-                "inclusive": inclusive,
-            }
-        }),
-        Value::Object(values) => serde_json::Value::Object(
-            values
-                .iter()
-                .map(|(key, value)| (key.clone(), value_to_json(value)))
-                .collect(),
-        ),
-        Value::Struct { fields, .. } => serde_json::Value::Object(
-            fields
-                .iter()
-                .map(|(key, value)| (key.clone(), value_to_json(value)))
-                .collect(),
-        ),
-        Value::Variant {
-            type_name,
-            case,
-            fields,
-        } => serde_json::Value::Object(
-            [
-                (
-                    "$type".to_string(),
-                    serde_json::Value::String(type_name.clone()),
-                ),
-                ("$case".to_string(), serde_json::Value::String(case.clone())),
-                (
-                    "$fields".to_string(),
-                    serde_json::Value::Array(fields.iter().map(value_to_json).collect()),
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        ),
-        Value::Resource { type_name, .. } => {
-            serde_json::Value::String(format!("<resource:{type_name}>"))
-        }
-        Value::Json(value) => value.clone(),
-        Value::Callback(callback) => {
-            serde_json::Value::String(format!("{}::{}", callback.plugin, callback.function))
-        }
-        Value::Closure(_) => serde_json::Value::String("<closure>".to_string()),
-    }
-}
-
 fn numeric_binary<F>(left: Value, right: Value, op: F) -> anyhow::Result<Value>
 where
     F: FnOnce(f64, f64) -> f64,
 {
-    let Some(left_number) = value_to_f64(&left) else {
+    let Some(left_number) = left.to_f64_lossy() else {
         anyhow::bail!("Husk numeric operator requires numbers, got {left:?}");
     };
-    let Some(right_number) = value_to_f64(&right) else {
+    let Some(right_number) = right.to_f64_lossy() else {
         anyhow::bail!("Husk numeric operator requires numbers, got {right:?}");
     };
     let result = op(left_number, right_number);
@@ -5450,10 +5039,10 @@ where
     let ordering = match (&left, &right) {
         (Value::String(left), Value::String(right)) => left.cmp(right),
         _ => {
-            let Some(left_number) = value_to_f64(&left) else {
+            let Some(left_number) = left.to_f64_lossy() else {
                 anyhow::bail!("Husk comparison requires comparable values, got {left:?}");
             };
-            let Some(right_number) = value_to_f64(&right) else {
+            let Some(right_number) = right.to_f64_lossy() else {
                 anyhow::bail!("Husk comparison requires comparable values, got {right:?}");
             };
             left_number
@@ -5462,52 +5051,6 @@ where
         }
     };
     Ok(Value::Bool(pred(ordering)))
-}
-
-fn value_to_f64(value: &Value) -> Option<f64> {
-    match value {
-        Value::Int(value) => Some(*value as f64),
-        Value::Float(value) => Some(*value),
-        _ => None,
-    }
-}
-
-fn value_to_i64(value: &Value) -> Option<i64> {
-    match value {
-        Value::Int(value) => Some(*value),
-        Value::Float(value) => Some(*value as i64),
-        Value::String(value) => value.parse().ok(),
-        Value::Json(serde_json::Value::Number(value)) => value.as_i64(),
-        Value::Json(serde_json::Value::String(value)) => value.parse().ok(),
-        _ => None,
-    }
-}
-
-fn normalize_string_index(index: i64, len: i64) -> i64 {
-    if index < 0 {
-        (len + index).clamp(0, len)
-    } else {
-        index.clamp(0, len)
-    }
-}
-
-fn normalized_slice_bounds(
-    length: usize,
-    start: Option<i64>,
-    end: Option<i64>,
-    inclusive: bool,
-) -> anyhow::Result<(usize, usize)> {
-    let length_i64 = i64::try_from(length).unwrap_or(i64::MAX);
-    let start = normalize_string_index(start.unwrap_or(0), length_i64);
-    let mut end = normalize_string_index(end.unwrap_or(length_i64), length_i64);
-    if inclusive && end < length_i64 {
-        end = end
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("inclusive slice end overflows"))?;
-    }
-    let start = usize::try_from(start).unwrap_or(0);
-    let end = usize::try_from(end).unwrap_or(length).max(start);
-    Ok((start.min(length), end.min(length)))
 }
 
 #[derive(Debug, Clone)]
@@ -5687,7 +5230,7 @@ fn cast_value(value: Value, target: &str) -> anyhow::Result<Value> {
         (Value::Float(value), "f64") if value.is_finite() => Ok(Value::Float(value)),
         (Value::String(value), "String") => Ok(Value::String(value)),
         (Value::Bool(value), "bool") => Ok(Value::Bool(value)),
-        (value, "String") => Ok(Value::String(value_to_log_string(&value))),
+        (value, "String") => Ok(Value::String(value.to_log_string())),
         (value, target) => {
             anyhow::bail!("cannot cast Husk {} value to `{target}`", value.kind_name())
         }
@@ -5740,7 +5283,7 @@ fn format_husk_values(format: &husk_ast::FormatString, values: &[Value]) -> anyh
 
 fn format_husk_value(value: &Value, spec: &FormatSpec) -> anyhow::Result<String> {
     let mut rendered = match spec.ty {
-        None => value_to_log_string(value),
+        None => value.to_log_string(),
         Some('?') => format!("{value:?}"),
         Some('x') => format!("{:x}", format_integer(value)?),
         Some('X') => format!("{:X}", format_integer(value)?),
@@ -5903,79 +5446,6 @@ fn expect_method_arity(
 
 fn saturating_i64(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
-}
-
-fn slice_string(value: &str, start: i64, end: i64) -> String {
-    let len = saturating_i64(value.chars().count());
-    let start = normalize_string_index(start, len);
-    let end = normalize_string_index(end, len);
-    let count = end.saturating_sub(start);
-    value
-        .chars()
-        .skip(usize::try_from(start).unwrap_or(0))
-        .take(usize::try_from(count).unwrap_or(0))
-        .collect()
-}
-
-fn value_to_log_string(value: &Value) -> String {
-    match value {
-        Value::Unit => "()".to_string(),
-        Value::Null | Value::Missing(_) => "null".to_string(),
-        Value::Bool(value) => value.to_string(),
-        Value::Int(value) => value.to_string(),
-        Value::Float(value) => value.to_string(),
-        Value::String(value) => value.clone(),
-        Value::Array(value) | Value::Tuple(value) => {
-            serde_json::Value::Array(value.iter().map(value_to_json).collect()).to_string()
-        }
-        Value::Range {
-            start,
-            end,
-            inclusive,
-        } => {
-            if *inclusive {
-                format!("{start}..={end}")
-            } else {
-                format!("{start}..{end}")
-            }
-        }
-        Value::Object(value) => serde_json::Value::Object(
-            value
-                .iter()
-                .map(|(key, value)| (key.clone(), value_to_json(value)))
-                .collect(),
-        )
-        .to_string(),
-        Value::Struct { type_name, fields } => format!(
-            "{type_name} {}",
-            serde_json::Value::Object(
-                fields
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value_to_json(value)))
-                    .collect(),
-            )
-        ),
-        Value::Variant {
-            type_name,
-            case,
-            fields,
-        } => {
-            let payload = fields
-                .iter()
-                .map(value_to_log_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            if fields.is_empty() {
-                format!("{type_name}::{case}")
-            } else {
-                format!("{type_name}::{case}({payload})")
-            }
-        }
-        Value::Resource { type_name, .. } => format!("<resource:{type_name}>"),
-        Value::Json(value) => value.to_string(),
-        Value::Callback(callback) => format!("{}::{}", callback.plugin, callback.function),
-        Value::Closure(_) => "<closure>".to_string(),
-    }
 }
 
 fn with_call_frame(error: anyhow::Error, callback: &Callback) -> anyhow::Error {

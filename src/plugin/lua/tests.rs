@@ -161,7 +161,7 @@ fn json_boundary_preserves_explicit_values_and_rejects_cycles() {
     let vm = Plugin::prepare("p", "p.lua", "").unwrap();
     let values = json!({"list":[null,false,{},[],9_007_199_254_740_993_i64]});
     let lua = to_lua(&vm.lua, &HostValue::from_json(values.clone())).unwrap();
-    assert_eq!(value_to_json(&from_lua(&vm.lua, lua).unwrap()), values);
+    assert_eq!(HostValue::to_host_json(&from_lua(&vm.lua, lua).unwrap()), values);
     let cycle = vm.lua.create_table().unwrap();
     cycle.set("loop", cycle.clone()).unwrap();
     assert!(from_lua(&vm.lua, Value::Table(cycle)).is_err());

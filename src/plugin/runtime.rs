@@ -352,9 +352,9 @@ impl PluginPayloadSchema {
         match &expected.kind {
             TypeExprKind::Generic { name, args } if name.name == "Option" && args.len() == 1 => {
                 if payload.is_null() {
-                    Ok(option_payload(None))
+                    Ok(Value::option(None))
                 } else {
-                    Ok(option_payload(Some(self.decode(
+                    Ok(Value::option(Some(self.decode(
                         &args[0],
                         module,
                         payload,
@@ -461,7 +461,7 @@ impl PluginPayloadSchema {
                     self.decode(expected, module, value, &field_path, depth + 1)?,
                 );
             } else if is_option_type(expected) {
-                fields.insert(name.clone(), option_payload(None));
+                fields.insert(name.clone(), Value::option(None));
             }
         }
         Ok(Value::Struct {
@@ -560,14 +560,6 @@ fn is_option_type(ty: &TypeExpr) -> bool {
         &ty.kind,
         TypeExprKind::Generic { name, args } if name.name == "Option" && args.len() == 1
     )
-}
-
-fn option_payload(value: Option<Value>) -> Value {
-    Value::Variant {
-        type_name: "Option".to_string(),
-        case: if value.is_some() { "Some" } else { "None" }.to_string(),
-        fields: Arc::new(value.into_iter().collect()),
-    }
 }
 
 fn payload_variant_name(name: &str) -> String {
@@ -1207,7 +1199,7 @@ impl RedHost {
                 let text = args.get(1).map(value_to_string).unwrap_or_default();
                 let context = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .unwrap_or(serde_json::Value::Null);
                 let uri = context
                     .get("uri")
@@ -1329,7 +1321,7 @@ impl RedHost {
                     .to_string();
                 let value = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .unwrap_or(serde_json::Value::Null);
                 self.send_request(PluginRequest::SetPluginStorage {
                     plugin: plugin.to_string(),
@@ -1345,7 +1337,7 @@ impl RedHost {
                     .to_string();
                 let decorations = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<Decoration>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1369,7 +1361,7 @@ impl RedHost {
                     .to_string();
                 let signs = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<GutterSign>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1387,12 +1379,12 @@ impl RedHost {
                 let values = red_required_value_array(args, 1, "OpenPicker")?;
                 let items = values
                     .iter()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<PickerItem>)
                     .collect::<Result<Vec<_>, _>>()?;
                 let options = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<PickerOptions>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1432,7 +1424,7 @@ impl RedHost {
                 };
                 let options = args
                     .get(3)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<crate::ui::ConfirmationOptions>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1458,13 +1450,13 @@ impl RedHost {
                 let id = args.get(1).and_then(value_to_i32).unwrap_or(1);
                 let items = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<PickerItem>>)
                     .transpose()?
                     .unwrap_or_default();
                 let options = args
                     .get(3)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<PickerOptions>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1481,7 +1473,7 @@ impl RedHost {
                 let query = args.get(2).map(value_to_string).unwrap_or_default();
                 let history = args
                     .get(3)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<String>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1498,7 +1490,7 @@ impl RedHost {
                 let query = red_required_string(args, 1, "OpenComposer")?.to_string();
                 let history = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<String>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1557,7 +1549,7 @@ impl RedHost {
                 self.ensure_picker_owner(plugin, id, "UpdatePickerItems")?;
                 let items = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<PickerItem>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1586,7 +1578,7 @@ impl RedHost {
                 self.ensure_picker_owner(plugin, id, "UpdatePickerBadges")?;
                 let badges = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<String>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1606,13 +1598,13 @@ impl RedHost {
             "OpenLocation" => {
                 let location = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value)
                     .transpose()?
                     .ok_or_else(|| anyhow::anyhow!("OpenLocation requires a location object"))?;
                 let target = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value)
                     .transpose()?
                     .unwrap_or_default();
@@ -1661,7 +1653,7 @@ impl RedHost {
                     .to_string();
                 let config = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<OverlayConfig>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1675,7 +1667,7 @@ impl RedHost {
                     .to_string();
                 let lines = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value)
                     .transpose()?
                     .unwrap_or_default();
@@ -1706,7 +1698,7 @@ impl RedHost {
                     .to_string();
                 let config = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<WindowBarConfig>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1724,7 +1716,7 @@ impl RedHost {
                     .ok_or_else(|| anyhow::anyhow!("UpdateWindowBar requires a window id"))?;
                 let segments = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<WindowBarSegment>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1751,7 +1743,7 @@ impl RedHost {
                     .to_string();
                 let config = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<WorkspaceConfig>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1765,7 +1757,7 @@ impl RedHost {
                     .to_string();
                 let model = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<WorkspaceModel>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1787,7 +1779,7 @@ impl RedHost {
                     .to_string();
                 let config = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<PanelConfig>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1801,7 +1793,7 @@ impl RedHost {
                     .to_string();
                 let rows = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<PanelRow>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1812,7 +1804,7 @@ impl RedHost {
                 let spec = args
                     .get(1)
                     .ok_or_else(|| anyhow::anyhow!("UpdateTreePanel requires a tree"))?;
-                let spec = serde_json::from_value::<TreePanelSpec>(value_to_json(spec))?;
+                let spec = serde_json::from_value::<TreePanelSpec>(spec.to_host_json())?;
                 let model = TreePanelModel::new(spec)?;
                 self.send_request(PluginRequest::UpdateTreePanel { id, model });
             }
@@ -1881,7 +1873,7 @@ impl RedHost {
                     .to_string();
                 let config = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<PanelConfig>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1895,7 +1887,7 @@ impl RedHost {
                     .to_string();
                 let blocks = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<TextPanelBlock>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1905,7 +1897,7 @@ impl RedHost {
                 let id = red_required_string(args, 0, "SetTextPanelActions")?.to_string();
                 let actions = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<super::TextPanelHeaderAction>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1966,7 +1958,7 @@ impl RedHost {
                     .to_string();
                 let options = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<crate::plugin::TextPanelContextOptions>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1990,7 +1982,7 @@ impl RedHost {
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("SetTextPanelPreview requires a panel id"))?
                     .to_string();
-                let preview = match args.get(1).map(value_to_json) {
+                let preview = match args.get(1).map(Value::to_host_json) {
                     None | Some(serde_json::Value::Null) => None,
                     Some(value) => Some(serde_json::from_value::<crate::plugin::TextPanelPreview>(
                         value,
@@ -2008,7 +2000,7 @@ impl RedHost {
                     .to_string();
                 let history = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<String>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -2020,7 +2012,7 @@ impl RedHost {
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("SetTextPanelHeaderDetail requires a panel id"))?
                     .to_string();
-                let detail = match args.get(1).map(value_to_json) {
+                let detail = match args.get(1).map(Value::to_host_json) {
                     None | Some(serde_json::Value::Null) => None,
                     Some(value) => Some(serde_json::from_value(value)?),
                 };
@@ -2032,7 +2024,7 @@ impl RedHost {
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("SetTextPanelStatus requires a panel id"))?
                     .to_string();
-                let status = match args.get(1).map(value_to_json) {
+                let status = match args.get(1).map(Value::to_host_json) {
                     None | Some(serde_json::Value::Null) => None,
                     Some(value) => Some(serde_json::from_value::<TextPanelStatus>(value)?),
                 };
@@ -2113,7 +2105,7 @@ impl RedHost {
                 );
                 let options = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<ProcessSpawnOptions>)
                     .transpose()?
                     .ok_or_else(|| anyhow::anyhow!("SpawnProcess requires process options"))?;
@@ -2232,7 +2224,7 @@ impl RedHost {
             "InlayHints" => {
                 let range = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value)
                     .transpose()?;
                 PluginRequest::InlayHints { request_id, range }
@@ -2307,7 +2299,7 @@ impl RedHost {
                     .to_string();
                 let selection = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .ok_or_else(|| anyhow::anyhow!("AgentSetModel requires a model selection"))?;
                 PluginRequest::AgentModelRequest {
                     request_id,
@@ -2324,7 +2316,7 @@ impl RedHost {
                     .ok_or_else(|| anyhow::anyhow!("GenerateCommitMessage requires a cwd"))?;
                 let context = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .ok_or_else(|| anyhow::anyhow!("GenerateCommitMessage requires context"))?;
                 PluginRequest::GenerateCommitMessage {
                     request_id,
@@ -2356,7 +2348,7 @@ impl RedHost {
             "OpenScratchBuffer" => {
                 let commands = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .unwrap_or(serde_json::Value::Null);
                 PluginRequest::OpenScratchBuffer {
                     request_id,
@@ -2396,7 +2388,7 @@ impl RedHost {
             "RestoreEditorState" => {
                 let snapshot = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value)
                     .transpose()?
                     .ok_or_else(|| anyhow::anyhow!("RestoreEditorState requires a snapshot"))?;
@@ -2427,7 +2419,7 @@ impl RedHost {
             "ResolveThemeStyle" => {
                 let spec = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value)
                     .transpose()?
                     .ok_or_else(|| anyhow::anyhow!("ResolveThemeStyle requires a style spec"))?;
@@ -2469,14 +2461,14 @@ impl RedHost {
                 directories_only: args.get(2).and_then(Value::as_bool).unwrap_or(false),
                 request_id,
             },
-            "SearchWorkspaceContent" => {
-                PluginRequest::SearchWorkspaceContent {
-                    options: serde_json::from_value(value_to_json(args.first().ok_or_else(
-                        || anyhow::anyhow!("SearchWorkspaceContent requires options"),
-                    )?))?,
-                    request_id,
-                }
-            }
+            "SearchWorkspaceContent" => PluginRequest::SearchWorkspaceContent {
+                options: serde_json::from_value(Value::to_host_json(
+                    args.first().ok_or_else(|| {
+                        anyhow::anyhow!("SearchWorkspaceContent requires options")
+                    })?,
+                ))?,
+                request_id,
+            },
             "GetGitStatus" => PluginRequest::GetGitStatus {
                 path: args
                     .first()
@@ -2488,7 +2480,7 @@ impl RedHost {
             "FileOperation" => PluginRequest::FileOperation {
                 operation: args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .unwrap_or(serde_json::Value::Null),
                 request_id,
             },
@@ -2501,7 +2493,7 @@ impl RedHost {
                     .to_string(),
                 params: args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .unwrap_or(serde_json::Value::Null),
                 timeout_ms: args.get(2).and_then(value_to_u64),
                 request_id,
@@ -2513,7 +2505,7 @@ impl RedHost {
             "DocumentApply" => {
                 let options = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .ok_or_else(|| anyhow::anyhow!("DocumentApply requires options"))?;
                 PluginRequest::DocumentApply {
                     owner: plugin.to_string(),
@@ -2544,7 +2536,7 @@ impl RedHost {
             "DocumentUndo" => {
                 let options = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .ok_or_else(|| anyhow::anyhow!("DocumentUndo requires options"))?;
                 PluginRequest::DocumentUndo {
                     owner: plugin.to_string(),
@@ -2638,12 +2630,7 @@ impl RedHost {
             "red::windows" => self.query(plugin, "windows"),
             "red::editor_info" => self.query(plugin, "editor_info"),
             "red::log" => {
-                let message = args
-                    .iter()
-                    .map(red_value_to_log_string)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                self.log(&message);
+                self.log(&husk_runtime::join_values(args, " "));
                 Ok(Value::Unit)
             }
             "red::state_bool" => {
@@ -2782,16 +2769,10 @@ impl RedHost {
             "red::join" => {
                 let values = red_required_value_array(args, 0, path)?;
                 let separator = args.get(1).and_then(Value::as_str).unwrap_or("");
-                Ok(Value::String(
-                    values
-                        .iter()
-                        .map(red_value_to_log_string)
-                        .collect::<Vec<_>>()
-                        .join(separator),
-                ))
+                Ok(Value::String(husk_runtime::join_values(&values, separator)))
             }
             "red::range" => {
-                let end = args.first().and_then(red_value_to_i64).unwrap_or(0).max(0);
+                let end = args.first().and_then(Value::coerce_i64).unwrap_or(0).max(0);
                 Ok(Value::Array(Arc::new((0..end).map(Value::Int).collect())))
             }
             "red::len" => {
@@ -2809,9 +2790,9 @@ impl RedHost {
                 Ok(Value::Int(i64::try_from(length).unwrap_or(i64::MAX)))
             }
             "red::int" => {
-                let fallback = args.get(1).and_then(red_value_to_i64).unwrap_or(0);
+                let fallback = args.get(1).and_then(Value::coerce_i64).unwrap_or(0);
                 Ok(Value::Int(
-                    args.first().and_then(red_value_to_i64).unwrap_or(fallback),
+                    args.first().and_then(Value::coerce_i64).unwrap_or(fallback),
                 ))
             }
             "red::bool" => {
@@ -2821,7 +2802,7 @@ impl RedHost {
                 ))
             }
             "red::string" => {
-                let fallback = args.get(1).map(red_value_to_log_string).unwrap_or_default();
+                let fallback = args.get(1).map(Value::to_log_string).unwrap_or_default();
                 Ok(Value::String(
                     args.first()
                         .and_then(red_value_to_plain_string)
@@ -2837,7 +2818,7 @@ impl RedHost {
             }
             "red::utf8_byte_to_char_index" => {
                 let text = red_required_string(args, 0, path)?;
-                let offset = args.get(1).and_then(red_value_to_i64).unwrap_or(0);
+                let offset = args.get(1).and_then(Value::coerce_i64).unwrap_or(0);
                 let offset = usize::try_from(offset).unwrap_or(0);
                 let index = text
                     .char_indices()
@@ -2848,7 +2829,7 @@ impl RedHost {
             "red::blend_color" => {
                 let foreground = args.first().and_then(red_color_channels);
                 let background = args.get(1).and_then(red_color_channels);
-                let opacity = args.get(2).and_then(red_value_to_f64).unwrap_or(0.42);
+                let opacity = args.get(2).and_then(Value::to_f64_lossy).unwrap_or(0.42);
                 let Some((fr, fg, fb)) = foreground else {
                     return Ok(args.first().cloned().unwrap_or(Value::Unit));
                 };
@@ -2885,12 +2866,8 @@ impl RedHost {
             }
             "red::char_at" => {
                 let value = red_required_string(args, 0, path)?;
-                let index = args.get(1).and_then(red_value_to_i64).unwrap_or(0);
-                let character = usize::try_from(index)
-                    .ok()
-                    .and_then(|index| value.chars().nth(index))
-                    .map_or_else(String::new, |character| character.to_string());
-                Ok(Value::String(character))
+                let index = args.get(1).and_then(Value::coerce_i64).unwrap_or(0);
+                Ok(Value::String(husk_runtime::char_at(value, index)))
             }
             "red::trim" => {
                 let value = red_required_string(args, 0, path)?;
@@ -2938,26 +2915,18 @@ impl RedHost {
             }
             "red::slice" => {
                 let value = red_required_string(args, 0, path)?;
-                let len = i64::try_from(value.chars().count()).unwrap_or(i64::MAX);
-                let start = args.get(1).and_then(red_value_to_i64).unwrap_or(0);
-                let end = args.get(2).and_then(red_value_to_i64).unwrap_or(len);
-                let start = red_normalize_string_index(start, len);
-                let end = red_normalize_string_index(end, len);
-                let count = end.saturating_sub(start);
-                Ok(Value::String(
-                    value
-                        .chars()
-                        .skip(usize::try_from(start).unwrap_or(0))
-                        .take(usize::try_from(count).unwrap_or(0))
-                        .collect(),
-                ))
+                let start = args.get(1).and_then(Value::coerce_i64);
+                let end = args.get(2).and_then(Value::coerce_i64);
+                Ok(Value::String(husk_runtime::slice_string(
+                    value, start, end, false,
+                )))
             }
             "red::is_whitespace" => {
                 let value = red_required_string(args, 0, path)?;
                 Ok(Value::Bool(value.chars().all(char::is_whitespace)))
             }
             "red::char" => {
-                let codepoint = args.first().and_then(red_value_to_i64).unwrap_or(0);
+                let codepoint = args.first().and_then(Value::coerce_i64).unwrap_or(0);
                 let value = u32::try_from(codepoint)
                     .ok()
                     .and_then(char::from_u32)
@@ -2983,7 +2952,7 @@ impl RedHost {
                 if let Some((schema, record)) =
                     self.policy().payload_schemas.get(plugin).zip(record)
                 {
-                    return schema.named_record(record, &value_to_json(&value));
+                    return schema.named_record(record, &value.to_host_json());
                 }
                 Ok(value)
             }
@@ -3492,25 +3461,6 @@ fn red_required_value_array(
     }
 }
 
-fn red_value_to_f64(value: &Value) -> Option<f64> {
-    match value {
-        Value::Int(value) => Some(*value as f64),
-        Value::Float(value) => Some(*value),
-        _ => None,
-    }
-}
-
-fn red_value_to_i64(value: &Value) -> Option<i64> {
-    match value {
-        Value::Int(value) => Some(*value),
-        Value::Float(value) => Some(*value as i64),
-        Value::String(value) => value.parse().ok(),
-        Value::Json(serde_json::Value::Number(value)) => value.as_i64(),
-        Value::Json(serde_json::Value::String(value)) => value.parse().ok(),
-        _ => None,
-    }
-}
-
 fn red_value_to_bool(value: &Value) -> Option<bool> {
     match value {
         Value::Bool(value) => Some(*value),
@@ -3602,80 +3552,9 @@ fn red_color_channels(value: &Value) -> Option<(u8, u8, u8)> {
     ))
 }
 
-fn red_normalize_string_index(index: i64, len: i64) -> i64 {
-    if index < 0 {
-        (len + index).clamp(0, len)
-    } else {
-        index.clamp(0, len)
-    }
-}
-
-fn red_value_to_log_string(value: &Value) -> String {
-    match value {
-        Value::Unit => "()".to_string(),
-        Value::Null | Value::Missing(_) => "null".to_string(),
-        Value::Bool(value) => value.to_string(),
-        Value::Int(value) => value.to_string(),
-        Value::Float(value) => value.to_string(),
-        Value::String(value) => value.clone(),
-        Value::Array(value) | Value::Tuple(value) => {
-            serde_json::Value::Array(value.iter().map(Value::to_json).collect()).to_string()
-        }
-        Value::Range {
-            start,
-            end,
-            inclusive,
-        } => {
-            if *inclusive {
-                format!("{start}..={end}")
-            } else {
-                format!("{start}..{end}")
-            }
-        }
-        Value::Object(value) => serde_json::Value::Object(
-            value
-                .iter()
-                .map(|(key, value)| (key.clone(), value.to_json()))
-                .collect(),
-        )
-        .to_string(),
-        Value::Struct { type_name, fields } => format!(
-            "{type_name} {}",
-            serde_json::Value::Object(
-                fields
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.to_json()))
-                    .collect(),
-            )
-        ),
-        Value::Variant {
-            type_name,
-            case,
-            fields,
-        } => {
-            let payload = fields
-                .iter()
-                .map(red_value_to_log_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            if fields.is_empty() {
-                format!("{type_name}::{case}")
-            } else {
-                format!("{type_name}::{case}({payload})")
-            }
-        }
-        Value::Resource { type_name, .. } => format!("<resource:{type_name}>"),
-        Value::Json(value) => value.to_string(),
-        Value::Callback(callback) => {
-            format!("{}::{}", callback.plugin(), callback.function())
-        }
-        Value::Closure(_) => "<closure>".to_string(),
-    }
-}
-
 fn first_json(args: &[Value]) -> anyhow::Result<serde_json::Value> {
     match args.first() {
-        Some(value) => Ok(value_to_json(value)),
+        Some(value) => Ok(value.to_host_json()),
         _ => anyhow::bail!("host action expected a JSON event payload"),
     }
 }
@@ -3701,20 +3580,11 @@ fn json_usize_at(value: &serde_json::Value, path: &[&str]) -> usize {
 fn value_to_string(value: &Value) -> String {
     match value {
         Value::Unit | Value::Null | Value::Missing(_) => String::new(),
-        Value::Bool(value) => value.to_string(),
-        Value::Int(value) => value.to_string(),
-        Value::Float(value) => value.to_string(),
-        Value::String(value) => value.clone(),
-        Value::Array(_)
-        | Value::Tuple(_)
-        | Value::Range { .. }
-        | Value::Object(_)
-        | Value::Struct { .. }
-        | Value::Variant { .. } => value.to_json().to_string(),
-        Value::Resource { type_name, .. } => format!("<resource:{type_name}>"),
-        Value::Json(value) => value.to_string(),
+        Value::Range { .. } | Value::Struct { .. } | Value::Variant { .. } => {
+            value.to_json().to_string()
+        }
         Value::Callback(_) => "<callback>".to_string(),
-        Value::Closure(_) => "<closure>".to_string(),
+        _ => value.to_log_string(),
     }
 }
 
@@ -3724,48 +3594,6 @@ fn value_to_query_string(value: &Value) -> String {
             .as_str()
             .map_or_else(|| value.to_string(), str::to_string),
         value => value_to_string(value),
-    }
-}
-
-fn value_to_json(value: &Value) -> serde_json::Value {
-    match value {
-        Value::Unit | Value::Null | Value::Missing(_) => serde_json::Value::Null,
-        Value::Bool(value) => serde_json::Value::Bool(*value),
-        Value::Int(value) => serde_json::Value::Number((*value).into()),
-        Value::Float(value) => serde_json::Number::from_f64(*value)
-            .map_or(serde_json::Value::Null, serde_json::Value::Number),
-        Value::String(value) => serde_json::Value::String(value.clone()),
-        Value::Array(values) | Value::Tuple(values) => {
-            serde_json::Value::Array(values.iter().map(value_to_json).collect())
-        }
-        Value::Object(fields) | Value::Struct { fields, .. } => serde_json::Value::Object(
-            fields
-                .iter()
-                .map(|(name, value)| (name.clone(), value_to_json(value)))
-                .collect(),
-        ),
-        Value::Variant {
-            type_name,
-            case,
-            fields,
-        } if type_name == "Option" => match (case.as_str(), fields.as_slice()) {
-            ("None", []) => serde_json::Value::Null,
-            ("Some", [value]) => value_to_json(value),
-            _ => serde_json::Value::Null,
-        },
-        Value::Variant {
-            type_name,
-            case,
-            fields,
-        } => serde_json::json!({
-            "$type": type_name,
-            "$case": case,
-            "$fields": fields.iter().map(value_to_json).collect::<Vec<_>>(),
-        }),
-        Value::Range { .. } => value.to_json(),
-        Value::Resource { .. } => serde_json::Value::Null,
-        Value::Json(value) => value.clone(),
-        Value::Callback(_) | Value::Closure(_) => serde_json::Value::Null,
     }
 }
 
@@ -7076,11 +6904,11 @@ mod tests {
         let record = Value::Struct {
             type_name: "OptionalRecord".to_string(),
             fields: Arc::new(BTreeMap::from([
-                ("present".to_string(), option_payload(Some(Value::Int(7)))),
-                ("missing".to_string(), option_payload(None)),
+                ("present".to_string(), Value::option(Some(Value::Int(7)))),
+                ("missing".to_string(), Value::option(None)),
                 (
                     "nested".to_string(),
-                    Value::Array(Arc::new(vec![option_payload(Some(Value::String(
+                    Value::Array(Arc::new(vec![Value::option(Some(Value::String(
                         "nested".to_string(),
                     )))])),
                 ),
@@ -7089,14 +6917,14 @@ mod tests {
                     Value::Variant {
                         type_name: "Status".to_string(),
                         case: "Ready".to_string(),
-                        fields: Arc::new(vec![option_payload(None)]),
+                        fields: Arc::new(vec![Value::option(None)]),
                     },
                 ),
             ])),
         };
 
         assert_eq!(
-            value_to_json(&record),
+            record.to_host_json(),
             serde_json::json!({
                 "present": 7,
                 "missing": null,

@@ -198,13 +198,6 @@ pub(super) fn call_method(
     }
 }
 
-pub(super) fn option_value(value: Option<Value>) -> Value {
-    match value {
-        Some(value) => crate::enum_variant_value("Option", "Some", vec![value]),
-        None => crate::enum_variant_value("Option", "None", Vec::new()),
-    }
-}
-
 pub(super) fn result_value(value: Result<Value, String>) -> Value {
     match value {
         Ok(value) => crate::enum_variant_value("Result", "Ok", vec![value]),

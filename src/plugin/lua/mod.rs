@@ -31,7 +31,7 @@ use std::{
 };
 
 use super::{
-    value_to_json, CommandMetadata, ComposerHandlers, DialogHandlers, Handler as HostHandler,
+    CommandMetadata, ComposerHandlers, DialogHandlers, Handler as HostHandler,
     Instance, PickerHandlers, RedCommand, RedHost, Runtime, RuntimeInner, Value as HostValue,
     NEXT_PLUGIN_VM_GENERATION,
 };
@@ -174,7 +174,7 @@ impl Plugin {
             "encode",
             lua.create_function(|lua, value: Value| {
                 let v = from_lua(lua, value).map_err(mlua::Error::external)?;
-                Ok(value_to_json(&v).to_string())
+                Ok(HostValue::to_host_json(&v).to_string())
             })?,
         )?;
         red.set("json", json)?;
@@ -491,7 +491,7 @@ impl Plugin {
             }
             let value = match op.as_str() {
                 "result" => {
-                    let value = value_to_json(&from_lua(
+                    let value = HostValue::to_host_json(&from_lua(
                         &self.lua,
                         yielded.pop_front().unwrap_or(Value::Nil),
                     )?);
@@ -740,7 +740,7 @@ impl Runtime {
         let Some(Instance::Lua(p)) = inner.plugins.get(name) else {
             panic!("expected a Lua plugin")
         };
-        value_to_json(&from_lua(&p.lua, p.red.get("state").unwrap()).unwrap())
+        HostValue::to_host_json(&from_lua(&p.lua, p.red.get("state").unwrap()).unwrap())
     }
 }
 

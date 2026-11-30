@@ -133,7 +133,7 @@ impl Services {
         let result = match action {
             "SpawnProcess" => {
                 let options: crate::plugin::process::ProcessSpawnOptions = serde_json::from_value(
-                    value_to_json(args.first().context("missing process options")?),
+                    HostValue::to_host_json(args.first().context("missing process options")?),
                 )?;
                 ensure!(
                     self.processes.contains(&options.command),
@@ -337,7 +337,7 @@ impl Plugin {
                     break;
                 }
                 let fixture =
-                    serde_json::from_value(value_to_json(&from_lua(&self.lua, res)?))?;
+                    serde_json::from_value(HostValue::to_host_json(&from_lua(&self.lua, res)?))?;
                 let report = run_fixture(&self.name, path, source, fixture).await?;
                 arg = self.lua.to_value(&report)?;
             }

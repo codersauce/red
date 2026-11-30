@@ -5,8 +5,8 @@ use husk_stdlib::{
     number::{parse_f64, parse_i32, parse_i64},
 };
 
-use super::{StdCall, option_value, result_value};
-use crate::{Value, cast_value, value_to_log_string};
+use super::{StdCall, result_value};
+use crate::{Value, cast_value};
 
 pub(super) fn call_function(
     intrinsic: FunctionIntrinsic,
@@ -21,7 +21,7 @@ pub(super) fn call_function(
         FunctionIntrinsic::StringFromI32
         | FunctionIntrinsic::StringFromI64
         | FunctionIntrinsic::StringFromF64
-        | FunctionIntrinsic::StringFromBool => Ok(Value::String(value_to_log_string(value))),
+        | FunctionIntrinsic::StringFromBool => Ok(Value::String(value.to_log_string())),
         FunctionIntrinsic::I64FromI32 => integer(value).map(Value::Int),
         FunctionIntrinsic::F64FromI32 => integer(value).map(|value| Value::Float(value as f64)),
         FunctionIntrinsic::I32TryFromString => Ok(result_value(
@@ -155,13 +155,13 @@ fn integer_operation<T: HuskInteger>(
             Ok(integer(value.clamp(minimum, maximum)))
         }
         IntegerIntrinsic::CheckedAdd => {
-            Ok(option_value(value.checked_add(argument(0)?).map(integer)))
+            Ok(Value::option(value.checked_add(argument(0)?).map(integer)))
         }
         IntegerIntrinsic::CheckedSub => {
-            Ok(option_value(value.checked_sub(argument(0)?).map(integer)))
+            Ok(Value::option(value.checked_sub(argument(0)?).map(integer)))
         }
         IntegerIntrinsic::CheckedMul => {
-            Ok(option_value(value.checked_mul(argument(0)?).map(integer)))
+            Ok(Value::option(value.checked_mul(argument(0)?).map(integer)))
         }
         IntegerIntrinsic::SaturatingAdd => Ok(integer(value.saturating_add(argument(0)?))),
         IntegerIntrinsic::SaturatingSub => Ok(integer(value.saturating_sub(argument(0)?))),
@@ -172,7 +172,7 @@ fn integer_operation<T: HuskInteger>(
 pub(super) fn call_float(operation: FloatIntrinsic, call: &StdCall<'_>) -> anyhow::Result<Value> {
     let value = call.float_receiver()?;
     match operation {
-        FloatIntrinsic::ToString => Ok(Value::String(value_to_log_string(call.receiver))),
+        FloatIntrinsic::ToString => Ok(Value::String(call.receiver.to_log_string())),
         FloatIntrinsic::Floor => Ok(Value::Float(value.floor())),
         FloatIntrinsic::Ceil => Ok(Value::Float(value.ceil())),
         FloatIntrinsic::Round => Ok(Value::Float(value.round())),
