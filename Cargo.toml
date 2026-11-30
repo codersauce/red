@@ -91,6 +91,7 @@ husk-cli.workspace = true
 husk-diagnostics.workspace = true
 husk-lexer.workspace = true
 husk-parser.workspace = true
+husk-package.workspace = true
 husk-runtime.workspace = true
 include_dir = "0.7.4"
 ignore = "0.4.25"

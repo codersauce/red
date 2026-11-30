@@ -48,49 +48,27 @@ pub(super) fn eject_lua(source: &ResolvedRuntimeAsset, target: &Path, force: boo
     let files = files
         .into_iter()
         .chain([(entry, source.read_to_string()?.into_bytes())]);
+    use husk_package::publication;
+
     fs::create_dir_all(directory)?;
-    let staging = tempfile::tempdir_in(directory)?;
-    let mut moves = Vec::new();
-    for (i, (rel, bytes)) in files.enumerate() {
-        for parent in rel.ancestors() {
-            ensure!(
-                !directory.join(parent).is_symlink(),
-                "cannot replace symlink {}",
-                parent.display()
-            );
-        }
-        let dest = directory.join(rel);
-        ensure!(
-            !dest.exists() || force && dest.is_file(),
-            "{} exists; use --eject-force to overwrite",
-            dest.display()
-        );
-        fs::create_dir_all(dest.parent().unwrap())?;
-        let staged = staging.path().join(format!("new-{i}"));
-        fs::write(&staged, bytes)?;
-        moves.push((dest, staged, staging.path().join(format!("old-{i}"))));
-    }
-    let result = (|| -> Result<()> {
-        for (dest, staged, backup) in &moves {
-            if dest.exists() {
-                ensure!(force, "{} already exists", dest.display());
-                fs::rename(dest, backup)?;
+    publication::transaction(directory, |tx| {
+        for (relative, contents) in files {
+            let mut path = directory.to_path_buf();
+            for component in relative.parent().unwrap().components() {
+                path.push(component);
+                tx.directory(&path)?;
             }
-            fs::rename(staged, dest)?;
+            path.push(relative.file_name().unwrap());
+            let original = publication::read_optional_regular_file(&path)?;
+            ensure!(
+                force || original.is_none(),
+                "{} exists; use --eject-force to overwrite",
+                path.display()
+            );
+            tx.write(&path, original, &contents)?;
         }
         Ok(())
-    })();
-    if result.is_err() {
-        for (dest, staged, backup) in moves.iter().rev() {
-            if !staged.exists() {
-                fs::remove_file(dest)?;
-            }
-            if backup.exists() {
-                fs::rename(backup, dest)?;
-            }
-        }
-    }
-    result
+    })
 }
 
 #[cfg(test)]

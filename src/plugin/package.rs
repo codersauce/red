@@ -17,6 +17,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
+use husk_package::publication::{self, Publication};
 use husk_runtime::{PackageLimits, ResolvedPackage};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -549,6 +550,13 @@ impl PluginPackageManifest {
     }
 }
 
+struct PreparedInstallation {
+    manifest: PluginPackageManifest,
+    stage: tempfile::TempDir,
+    source: PluginInstallSource,
+    grammars: Vec<StagedArtifact>,
+}
+
 impl PluginPackageManager {
     /// Creates a manager rooted at Red's platform configuration directory.
     #[must_use]
@@ -570,15 +578,21 @@ impl PluginPackageManager {
         self.config_dir.join("plugin-data").join(id.as_str())
     }
 
-    fn enabled_for_install(&self, id: &PluginId) -> Result<bool> {
-        let path = self
-            .packages_dir()
-            .join(id.as_str())
-            .join(INSTALL_RECORD_FILE);
-        if !path.is_file() {
-            return Ok(true);
+    fn record(&self, id: &PluginId) -> Result<Option<PluginInstallRecord>> {
+        let dir = self.packages_dir().join(id.as_str());
+        if !dir.try_exists()? {
+            return Ok(None);
         }
-        Ok(read_record(&path)?.enabled)
+        anyhow::ensure!(
+            fs::symlink_metadata(&dir)?.is_dir(),
+            "plugin installation must be a regular directory"
+        );
+        read_record(&dir)
+    }
+
+    fn require_record(&self, id: &PluginId) -> Result<PluginInstallRecord> {
+        self.record(id)?
+            .ok_or_else(|| anyhow::anyhow!("plugin `{id}` is not installed"))
     }
 
     /// Installs a local development checkout without copying its source.
@@ -592,17 +606,25 @@ impl PluginPackageManager {
         source: &Path,
         trust_native_grammars: bool,
     ) -> Result<InstalledPlugin> {
+        let prepared = self.prepare_path(source).await?;
+        self.activate(prepared, trust_native_grammars, None)
+    }
+
+    async fn prepare_path(&self, source: &Path) -> Result<PreparedInstallation> {
         let source = source
             .canonicalize()
             .with_context(|| format!("failed to resolve plugin path {}", source.display()))?;
         let manifest = PluginPackageManifest::load(&source)?;
+        let stage = self.staging_dir()?;
+        self.validate_local_destination(&source, &manifest.plugin.id)?;
         validate_script_package(&manifest, &source).await?;
-        self.install_language_artifacts(&manifest, &source, trust_native_grammars)
-            .await?;
-        let install_source = PluginInstallSource::Path {
-            path: source.clone(),
-        };
-        self.install_record(&manifest, source, install_source).await
+        let grammars = self.prepare_language_artifacts(&manifest, &source).await?;
+        Ok(PreparedInstallation {
+            manifest,
+            stage,
+            source: PluginInstallSource::Path { path: source },
+            grammars,
+        })
     }
 
     /// Installs a package directly from a GitHub repository.
@@ -622,15 +644,22 @@ impl PluginPackageManager {
         requested_version: Option<&str>,
         trust_native_grammars: bool,
     ) -> Result<InstalledPlugin> {
+        let prepared = self.prepare_github(repository, requested_version).await?;
+        self.activate(prepared, trust_native_grammars, None)
+    }
+
+    async fn prepare_github(
+        &self,
+        repository: &str,
+        requested_version: Option<&str>,
+    ) -> Result<PreparedInstallation> {
         validate_github_repository(repository)?;
-        let staging = self.staging_dir("github");
-        if let Some(parent) = staging.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        remove_if_exists(&staging)?;
+        let stage = self.staging_dir()?;
+        let staging = stage.path();
 
         let mut command = Command::new("git");
         command
+            .kill_on_drop(true)
             .args(["clone", "--depth", "1"])
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -639,7 +668,7 @@ impl PluginPackageManager {
         }
         command
             .arg(format!("https://github.com/{repository}.git"))
-            .arg(&staging);
+            .arg(staging);
         let output = command
             .output()
             .await
@@ -650,30 +679,20 @@ impl PluginPackageManager {
             bounded_stderr(&output.stderr)
         );
 
-        let manifest = PluginPackageManifest::load(&staging)?;
-        validate_script_package(&manifest, &staging).await?;
-        let id = manifest.plugin.id.clone();
-        let destination = self.packages_dir().join(id.as_str());
-        let record = PluginInstallRecord {
-            schema_version: 1,
-            id: id.clone(),
-            version: manifest.plugin.version.clone(),
-            enabled: self.enabled_for_install(&id)?,
+        let manifest = PluginPackageManifest::load(staging)?;
+        validate_script_package(&manifest, staging).await?;
+        self.install_companion_artifact(&manifest, staging).await?;
+        self.install_rpc_artifact(&manifest, staging).await?;
+        let grammars = self.prepare_language_artifacts(&manifest, staging).await?;
+        Ok(PreparedInstallation {
+            manifest,
+            stage,
             source: PluginInstallSource::GitHub {
                 repository: repository.to_string(),
                 requested_version: requested_version.map(str::to_string),
             },
-            package_root: destination.clone(),
-            installed_at_ms: now_ms(),
-        };
-        write_record(&staging, &record)?;
-        self.install_companion_artifact(&manifest, &staging).await?;
-        self.install_rpc_artifact(&manifest, &staging).await?;
-        self.install_language_artifacts(&manifest, &staging, false)
-            .await?;
-        self.activate_remote_package(&manifest, &staging, &destination, trust_native_grammars)?;
-        self.installed(&id)?
-            .ok_or_else(|| anyhow::anyhow!("installed plugin `{id}` could not be read"))
+            grammars,
+        })
     }
 
     /// Installs the current compatible release of one curated catalog package.
@@ -683,10 +702,18 @@ impl PluginPackageManager {
         id: &PluginId,
         trust_native_grammars: bool,
     ) -> Result<InstalledPlugin> {
+        let prepared = self.prepare_catalog(catalog_url, id).await?;
+        self.activate(prepared, trust_native_grammars, None)
+    }
+
+    async fn prepare_catalog(
+        &self,
+        catalog_url: &str,
+        id: &PluginId,
+    ) -> Result<PreparedInstallation> {
         let catalog = PluginCatalog::fetch(catalog_url).await?;
         let package = catalog.installable(id, host_target())?;
-        self.install_catalog_package(catalog_url, package, trust_native_grammars)
-            .await
+        self.prepare_catalog_package(catalog_url, package).await
     }
 
     /// Installs one already-resolved catalog entry after revalidating its release bundle.
@@ -696,6 +723,15 @@ impl PluginPackageManager {
         package: &CatalogPackage,
         trust_native_grammars: bool,
     ) -> Result<InstalledPlugin> {
+        let prepared = self.prepare_catalog_package(catalog_url, package).await?;
+        self.activate(prepared, trust_native_grammars, None)
+    }
+
+    async fn prepare_catalog_package(
+        &self,
+        catalog_url: &str,
+        package: &CatalogPackage,
+    ) -> Result<PreparedInstallation> {
         validate_catalog_url(catalog_url)?;
         package.validate()?;
         anyhow::ensure!(
@@ -713,16 +749,11 @@ impl PluginPackageManager {
             )
         })?;
         let bytes = download_catalog_artifact(artifact).await?;
-        self.install_catalog_archive(
-            catalog_url,
-            package,
-            artifact,
-            &bytes,
-            trust_native_grammars,
-        )
-        .await
+        self.prepare_catalog_archive(catalog_url, package, artifact, &bytes)
+            .await
     }
 
+    #[cfg(test)]
     async fn install_catalog_archive(
         &self,
         catalog_url: &str,
@@ -731,67 +762,133 @@ impl PluginPackageManager {
         bytes: &[u8],
         trust_native_grammars: bool,
     ) -> Result<InstalledPlugin> {
-        verify_catalog_artifact_bytes(artifact, bytes)?;
-        let staging = self.staging_dir("catalog");
-        if let Some(parent) = staging.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        remove_if_exists(&staging)?;
-        fs::create_dir_all(&staging)?;
-        if let Err(error) = extract_catalog_archive(bytes, &staging) {
-            let _ = remove_if_exists(&staging);
-            return Err(error);
-        }
+        let prepared = self
+            .prepare_catalog_archive(catalog_url, package, artifact, bytes)
+            .await?;
+        self.activate(prepared, trust_native_grammars, None)
+    }
 
-        let result = async {
-            let manifest = PluginPackageManifest::load(&staging)?;
-            validate_catalog_manifest(package, artifact, &manifest, &staging)?;
-            validate_script_package(&manifest, &staging).await?;
-            let id = manifest.plugin.id.clone();
-            let destination = self.packages_dir().join(id.as_str());
+    async fn prepare_catalog_archive(
+        &self,
+        catalog_url: &str,
+        package: &CatalogPackage,
+        artifact: &CatalogArtifact,
+        bytes: &[u8],
+    ) -> Result<PreparedInstallation> {
+        verify_catalog_artifact_bytes(artifact, bytes)?;
+        let stage = self.staging_dir()?;
+        let staging = stage.path();
+        extract_catalog_archive(bytes, staging)?;
+        let manifest = PluginPackageManifest::load(staging)?;
+        validate_catalog_manifest(package, artifact, &manifest, staging)?;
+        validate_script_package(&manifest, staging).await?;
+        let grammars = self.prepare_language_artifacts(&manifest, staging).await?;
+        Ok(PreparedInstallation {
+            manifest,
+            stage,
+            source: PluginInstallSource::Catalog {
+                catalog_url: catalog_url.to_string(),
+                package: package.id.clone(),
+                version: package.version.clone(),
+                resolved_commit: package.resolved_commit.clone(),
+                artifact_url: artifact.url.clone(),
+                artifact_sha256: artifact.sha256.clone(),
+            },
+            grammars,
+        })
+    }
+
+    fn validate_local_destination(&self, source: &Path, id: &PluginId) -> Result<()> {
+        let destination = self.packages_dir().canonicalize()?.join(id.as_str());
+        if let Ok(destination) = destination.canonicalize() {
+            anyhow::ensure!(
+                !source.starts_with(destination),
+                "plugin installation would replace its local source {}",
+                source.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Enable state and activation share one claim. Approval is the last
+    /// fallible operation, after loading the final installed package.
+    fn activate(
+        &self,
+        prepared: PreparedInstallation,
+        trust_native_grammars: bool,
+        expected: Option<PluginInstallRecord>,
+    ) -> Result<InstalledPlugin> {
+        let PreparedInstallation {
+            manifest,
+            stage,
+            source,
+            grammars,
+        } = prepared;
+        let staging = stage.path();
+        // Different config roots can install the same local checkout. Hold
+        // its target-directory claim until activation or rollback completes.
+        let _grammar_claim = match (&source, grammars.first()) {
+            (PluginInstallSource::Path { .. }, Some(file)) => Some(publication::Claim::acquire(
+                file.destination
+                    .parent()
+                    .context("grammar artifact has no parent")?,
+            )?),
+            _ => None,
+        };
+        let id = &manifest.plugin.id;
+        let destination = self.packages_dir().join(id.as_str());
+        self.mutate(|tx| {
+            let record = self.record(id)?;
+            if let Some(mut old) = expected {
+                let current = record.as_ref().context("plugin removed during update")?;
+                old.enabled = current.enabled;
+                anyhow::ensure!(old == *current, "plugin installation changed during update");
+            }
+            if record.is_none() && destination.try_exists()? {
+                anyhow::ensure!(
+                    fs::read_dir(&destination)?.next().is_none(),
+                    "refusing to replace unmanaged plugin directory {}",
+                    destination.display()
+                );
+            }
+            let package_root = if let PluginInstallSource::Path { path } = &source {
+                self.validate_local_destination(path, id)?;
+                for grammar in grammars {
+                    tx.install_artifact(grammar.file, &grammar.destination)?;
+                }
+                path.clone()
+            } else {
+                for grammar in grammars {
+                    grammar.publish()?;
+                }
+                destination.clone()
+            };
             let record = PluginInstallRecord {
                 schema_version: 1,
                 id: id.clone(),
                 version: manifest.plugin.version.clone(),
-                enabled: self.enabled_for_install(&id)?,
-                source: PluginInstallSource::Catalog {
-                    catalog_url: catalog_url.to_string(),
-                    package: package.id.clone(),
-                    version: package.version.clone(),
-                    resolved_commit: package.resolved_commit.clone(),
-                    artifact_url: artifact.url.clone(),
-                    artifact_sha256: artifact.sha256.clone(),
-                },
-                package_root: destination.clone(),
-                installed_at_ms: now_ms(),
+                enabled: record.as_ref().is_none_or(|r| r.enabled),
+                source,
+                package_root,
+                installed_at_ms: now_ms()
+                    .max(record.map_or(0, |r| r.installed_at_ms.saturating_add(1))),
             };
-            write_record(&staging, &record)?;
-            self.install_language_artifacts(&manifest, &staging, false)
-                .await?;
-            self.activate_remote_package(&manifest, &staging, &destination, trust_native_grammars)?;
-            self.installed(&id)?
-                .ok_or_else(|| anyhow::anyhow!("installed plugin `{id}` could not be read"))
-        }
-        .await;
-        if result.is_err() {
-            let _ = remove_if_exists(&staging);
-        }
-        result
+            write_record(staging, &record)?;
+            tx.replace_directory(staging, &destination)?;
+            let (plugin, current) = self.require_package(id)?;
+            anyhow::ensure!(
+                current == manifest,
+                "plugin manifest changed during installation"
+            );
+            if trust_native_grammars {
+                self.approve_package_grammars(&current, &plugin.package_root)?;
+            }
+            Ok(plugin)
+        })
     }
 
-    fn activate_remote_package(
-        &self,
-        manifest: &PluginPackageManifest,
-        staging: &Path,
-        destination: &Path,
-        trust_native_grammars: bool,
-    ) -> Result<()> {
-        atomic_replace_directory_validated(staging, destination, |activated| {
-            if trust_native_grammars {
-                self.approve_package_grammars(manifest, activated)?;
-            }
-            Ok(())
-        })
+    fn mutate<T>(&self, apply: impl FnOnce(&mut Publication) -> Result<T>) -> Result<T> {
+        publication::transaction(&self.packages_dir(), apply)
     }
 
     /// Lists installed packages in stable identifier order.
@@ -827,18 +924,15 @@ impl PluginPackageManager {
         {
             let entry = entry?;
             if !entry.file_type()?.is_dir()
-                || entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".red-stage-")
+                || [".red-stage-", ".red-backup-", ".package-backup-"]
+                    .iter()
+                    .any(|prefix| entry.file_name().to_string_lossy().starts_with(prefix))
             {
                 continue;
             }
-            let record_path = entry.path().join(INSTALL_RECORD_FILE);
-            if !record_path.is_file() {
+            let Some(record) = read_record(&entry.path())? else {
                 continue;
-            }
-            let record = read_record(&record_path)?;
+            };
             plugins.push(installed_from_record(record)?);
         }
         plugins.sort_by(|(left, _), (right, _)| left.id.cmp(&right.id));
@@ -901,30 +995,25 @@ impl PluginPackageManager {
         &self,
         id: &PluginId,
     ) -> Result<Option<(InstalledPlugin, PluginPackageManifest)>> {
-        let record_path = self
-            .packages_dir()
-            .join(id.as_str())
-            .join(INSTALL_RECORD_FILE);
-        if !record_path.is_file() {
-            return Ok(None);
-        }
-        installed_from_record(read_record(&record_path)?).map(Some)
+        self.record(id)?.map(installed_from_record).transpose()
     }
 
     /// Enables or disables an installed package without deleting its state.
     pub fn set_enabled(&self, id: &PluginId, enabled: bool) -> Result<()> {
-        let install_dir = self.packages_dir().join(id.as_str());
-        let path = install_dir.join(INSTALL_RECORD_FILE);
-        anyhow::ensure!(path.is_file(), "plugin `{id}` is not installed");
-        let mut record = read_record(&path)?;
-        record.enabled = enabled;
-        write_record_atomic(&install_dir, &record)
+        self.mutate(|_| {
+            let install_dir = self.packages_dir().join(id.as_str());
+            let mut record = self.require_record(id)?;
+            record.enabled = enabled;
+            write_record(&install_dir, &record)
+        })
     }
 
     /// Explicitly approves every current native grammar shipped by one installed package.
     pub fn trust_package_grammars(&self, id: &PluginId) -> Result<()> {
-        let (installed, manifest) = self.require_package(id)?;
-        self.approve_package_grammars(&manifest, &installed.package_root)
+        self.mutate(|_| {
+            let (installed, manifest) = self.require_package(id)?;
+            self.approve_package_grammars(&manifest, &installed.package_root)
+        })
     }
 
     /// Returns the current native grammar digests keyed by package language id.
@@ -949,25 +1038,27 @@ impl PluginPackageManager {
         id: &PluginId,
         expected_digests: &BTreeMap<String, String>,
     ) -> Result<()> {
-        let (installed, manifest) = self.require_package(id)?;
-        let paths = package_grammar_paths(&manifest, &installed.package_root);
-        let current_languages = paths.keys().cloned().collect::<BTreeSet<_>>();
-        let confirmed_languages = expected_digests.keys().cloned().collect::<BTreeSet<_>>();
-        anyhow::ensure!(
-            current_languages == confirmed_languages,
-            "native grammar set for plugin `{id}` changed since confirmation"
-        );
-        let exact_paths = paths
-            .into_iter()
-            .map(|(language, path)| {
-                let digest = expected_digests
-                    .get(&language)
-                    .expect("confirmed grammar language was checked")
-                    .clone();
-                (path, digest)
-            })
-            .collect::<Vec<_>>();
-        GrammarTrustStore::new(&self.config_dir).trust_paths_exact(&exact_paths)
+        self.mutate(|_| {
+            let (installed, manifest) = self.require_package(id)?;
+            let paths = package_grammar_paths(&manifest, &installed.package_root);
+            let current_languages = paths.keys().cloned().collect::<BTreeSet<_>>();
+            let confirmed_languages = expected_digests.keys().cloned().collect::<BTreeSet<_>>();
+            anyhow::ensure!(
+                current_languages == confirmed_languages,
+                "native grammar set for plugin `{id}` changed since confirmation"
+            );
+            let exact_paths = paths
+                .into_iter()
+                .map(|(language, path)| {
+                    let digest = expected_digests
+                        .get(&language)
+                        .expect("confirmed grammar language was checked")
+                        .clone();
+                    (path, digest)
+                })
+                .collect::<Vec<_>>();
+            GrammarTrustStore::new(&self.config_dir).trust_paths_exact(&exact_paths)
+        })
     }
 
     /// Updates an installed package from its retained source.
@@ -981,34 +1072,23 @@ impl PluginPackageManager {
         id: &PluginId,
         trust_native_grammars: bool,
     ) -> Result<InstalledPlugin> {
-        let installed = self
-            .installed(id)?
-            .ok_or_else(|| anyhow::anyhow!("plugin `{id}` is not installed"))?;
-        match installed.source {
-            PluginInstallSource::Path { path } => {
-                self.install_path_with_trust(&path, trust_native_grammars)
-                    .await
-            }
+        let old = self.require_record(id)?;
+        let prepared = match &old.source {
+            PluginInstallSource::Path { path } => self.prepare_path(path).await?,
             PluginInstallSource::GitHub {
                 repository,
                 requested_version,
             } => {
-                self.install_github_with_trust(
-                    &repository,
-                    requested_version.as_deref(),
-                    trust_native_grammars,
-                )
-                .await
+                self.prepare_github(repository, requested_version.as_deref())
+                    .await?
             }
             PluginInstallSource::Catalog {
                 catalog_url,
                 package,
                 ..
-            } => {
-                self.install_catalog(&catalog_url, &package, trust_native_grammars)
-                    .await
-            }
-        }
+            } => self.prepare_catalog(catalog_url, package).await?,
+        };
+        self.activate(prepared, trust_native_grammars, Some(old))
     }
 
     /// Updates every enabled installed package.
@@ -1033,39 +1113,15 @@ impl PluginPackageManager {
 
     /// Removes an installation. Namespaced plugin data survives unless `purge` is true.
     pub fn remove(&self, id: &PluginId, purge: bool) -> Result<()> {
-        let install_dir = self.packages_dir().join(id.as_str());
-        anyhow::ensure!(install_dir.is_dir(), "plugin `{id}` is not installed");
-        fs::remove_dir_all(&install_dir)
-            .with_context(|| format!("failed to remove {}", install_dir.display()))?;
-        if purge {
-            remove_if_exists(&self.config_dir.join("plugin-data").join(id.as_str()))?;
-        }
-        Ok(())
-    }
-
-    async fn install_record(
-        &self,
-        manifest: &PluginPackageManifest,
-        package_root: PathBuf,
-        source: PluginInstallSource,
-    ) -> Result<InstalledPlugin> {
-        let id = manifest.plugin.id.clone();
-        let staging = self.staging_dir(id.as_str());
-        remove_if_exists(&staging)?;
-        fs::create_dir_all(&staging)?;
-        let record = PluginInstallRecord {
-            schema_version: 1,
-            id: id.clone(),
-            version: manifest.plugin.version.clone(),
-            enabled: self.enabled_for_install(&id)?,
-            source,
-            package_root,
-            installed_at_ms: now_ms(),
-        };
-        write_record(&staging, &record)?;
-        atomic_replace_directory(&staging, &self.packages_dir().join(id.as_str()))?;
-        self.installed(&id)?
-            .ok_or_else(|| anyhow::anyhow!("installed plugin `{id}` could not be read"))
+        self.mutate(|tx| {
+            let install = self.packages_dir().join(id.as_str());
+            self.require_record(id)?;
+            tx.retire_directory(&install)?;
+            if purge {
+                tx.retire_directory(&self.data_dir(id))?;
+            }
+            Ok(())
+        })
     }
 
     async fn install_companion_artifact(
@@ -1105,12 +1161,12 @@ impl PluginPackageManager {
         install_executable_artifact(artifact, package_root, rpc_binary_name(), "RPC").await
     }
 
-    async fn install_language_artifacts(
+    async fn prepare_language_artifacts(
         &self,
         manifest: &PluginPackageManifest,
         package_root: &Path,
-        trust_native_grammars: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<StagedArtifact>> {
+        let mut prepared = Vec::new();
         for (id, language) in &manifest.languages {
             let Some(grammar) = &language.grammar else {
                 continue;
@@ -1121,7 +1177,6 @@ impl PluginPackageManager {
             let Some(url) = &artifact.url else {
                 continue;
             };
-            let directory = grammar_download_directory(package_root)?;
             let bytes = reqwest::get(url)
                 .await
                 .with_context(|| format!("failed to download grammar for `{id}` from {url}"))?
@@ -1135,14 +1190,12 @@ impl PluginPackageManager {
                 actual.eq_ignore_ascii_case(expected),
                 "grammar checksum mismatch for `{id}`: expected {expected}, got {actual}"
             );
+            let directory = artifact_directory(package_root, &[".red", "grammars", host_target()])?;
             let filename = grammar_filename(id);
             let path = directory.join(&filename);
-            publish_downloaded_grammar(&path, &bytes).await?;
+            prepared.push(StagedArtifact::write(path, &bytes, false).await?);
         }
-        if trust_native_grammars {
-            self.approve_package_grammars(manifest, package_root)?;
-        }
-        Ok(())
+        Ok(prepared)
     }
 
     fn approve_package_grammars(
@@ -1157,12 +1210,13 @@ impl PluginPackageManager {
         trust.trust_paths(&paths)
     }
 
-    fn staging_dir(&self, label: &str) -> PathBuf {
-        self.packages_dir().join(format!(
-            ".red-stage-{label}-{}-{}",
-            std::process::id(),
-            now_ms()
-        ))
+    fn staging_dir(&self) -> Result<tempfile::TempDir> {
+        let packages = self.packages_dir();
+        fs::create_dir_all(&packages)?;
+        tempfile::Builder::new()
+            .prefix(".red-stage-")
+            .tempdir_in(&packages)
+            .with_context(|| format!("create staging directory in {}", packages.display()))
     }
 }
 
@@ -1389,66 +1443,45 @@ fn grammar_filename(id: &str) -> String {
     format!("{id}.{extension}")
 }
 
-fn grammar_download_directory(package_root: &Path) -> Result<PathBuf> {
-    let mut directory = package_root.to_path_buf();
-    for component in [".red", "grammars", host_target()] {
-        directory.push(component);
-        match fs::symlink_metadata(&directory) {
-            Ok(metadata) => {
-                anyhow::ensure!(
-                    !metadata.file_type().is_symlink(),
-                    "grammar download directory contains a symbolic link: {}",
-                    directory.display()
-                );
-                anyhow::ensure!(
-                    metadata.is_dir(),
-                    "grammar download destination is not a directory: {}",
-                    directory.display()
-                );
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&directory).with_context(|| {
-                    format!(
-                        "failed to create grammar download directory {}",
-                        directory.display()
-                    )
-                })?;
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "failed to inspect grammar download directory {}",
-                        directory.display()
-                    )
-                });
-            }
-        }
+fn artifact_directory(root: &Path, components: &[&str]) -> Result<PathBuf> {
+    let mut directory = root.to_path_buf();
+    for part in components {
+        directory.push(part);
+        publication::ensure_directory(&directory)?;
     }
     Ok(directory)
 }
 
-async fn publish_downloaded_grammar(path: &Path, bytes: &[u8]) -> Result<()> {
-    let directory = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("downloaded grammar path has no parent"))?;
-    let temporary = tempfile::Builder::new()
-        .prefix(".red-grammar-")
-        .tempfile_in(directory)
-        .with_context(|| {
-            format!(
-                "failed to create downloaded grammar replacement in {}",
-                directory.display()
-            )
-        })?;
-    let mut file = tokio::fs::File::from_std(temporary.reopen()?);
-    file.write_all(bytes).await?;
-    file.sync_all().await?;
-    drop(file);
-    temporary
-        .persist(path)
-        .map(|_| ())
-        .map_err(|error| error.error)
-        .with_context(|| format!("failed to publish downloaded grammar {}", path.display()))
+struct StagedArtifact {
+    file: tempfile::TempPath,
+    destination: PathBuf,
+}
+
+impl StagedArtifact {
+    async fn write(destination: PathBuf, bytes: &[u8], executable: bool) -> Result<Self> {
+        let directory = destination
+            .parent()
+            .context("artifact path has no parent")?;
+        let temporary = tempfile::NamedTempFile::new_in(directory)?;
+        let mut file = tokio::fs::File::from_std(temporary.reopen()?);
+        file.write_all(bytes).await?;
+        if executable {
+            set_executable(temporary.path())?;
+        }
+        file.sync_all().await?;
+        drop(file);
+        Ok(Self {
+            destination,
+            file: temporary.into_temp_path(),
+        })
+    }
+
+    fn publish(self) -> Result<()> {
+        self.file
+            .persist(&self.destination)
+            .map_err(|e| e.error)
+            .with_context(|| format!("publish artifact {}", self.destination.display()))
+    }
 }
 
 fn validate_github_repository(repository: &str) -> Result<()> {
@@ -1469,10 +1502,6 @@ fn validate_github_repository(repository: &str) -> Result<()> {
 fn installed_from_record(
     record: PluginInstallRecord,
 ) -> Result<(InstalledPlugin, PluginPackageManifest)> {
-    anyhow::ensure!(
-        record.schema_version == 1,
-        "unsupported install record schema"
-    );
     let manifest = PluginPackageManifest::load(&record.package_root)?;
     anyhow::ensure!(
         manifest.plugin.id == record.id,
@@ -1516,14 +1545,8 @@ async fn install_executable_artifact(
     kind: &str,
 ) -> Result<()> {
     let bytes = download_executable_artifact(artifact, kind).await?;
-    let bin_dir = package_root.join(".red").join("bin");
-    tokio::fs::create_dir_all(&bin_dir).await?;
-    let path = bin_dir.join(filename);
-    let mut file = tokio::fs::File::create(&path).await?;
-    file.write_all(&bytes).await?;
-    file.sync_all().await?;
-    set_executable(&path)?;
-    Ok(())
+    let path = artifact_directory(package_root, &[".red", "bin"])?.join(filename);
+    StagedArtifact::write(path, &bytes, true).await?.publish()
 }
 
 async fn download_executable_artifact(
@@ -1786,102 +1809,31 @@ fn validate_catalog_manifest(
     Ok(())
 }
 
-fn read_record(path: &Path) -> Result<PluginInstallRecord> {
-    let source = fs::read_to_string(path)
-        .with_context(|| format!("failed to read install record {}", path.display()))?;
-    serde_json::from_str(&source)
-        .with_context(|| format!("failed to parse install record {}", path.display()))
+fn read_record(directory: &Path) -> Result<Option<PluginInstallRecord>> {
+    let path = directory.join(INSTALL_RECORD_FILE);
+    let file = match crate::private_storage::open_regular(&path, "plugin installation record") {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => {
+            result.with_context(|| format!("failed to read install record {}", path.display()))?
+        }
+    };
+    let record: PluginInstallRecord = serde_json::from_reader(std::io::BufReader::new(file))
+        .with_context(|| format!("failed to parse install record {}", path.display()))?;
+    anyhow::ensure!(
+        record.schema_version == 1,
+        "unsupported install record schema"
+    );
+    anyhow::ensure!(
+        directory.file_name() == Some(std::ffi::OsStr::new(record.id.as_str())),
+        "install record id does not match plugin directory"
+    );
+    Ok(Some(record))
 }
 
 fn write_record(directory: &Path, record: &PluginInstallRecord) -> Result<()> {
-    fs::create_dir_all(directory)?;
     let bytes = serde_json::to_vec_pretty(record)?;
-    fs::write(directory.join(INSTALL_RECORD_FILE), bytes)?;
-    Ok(())
-}
-
-fn write_record_atomic(directory: &Path, record: &PluginInstallRecord) -> Result<()> {
-    let path = directory.join(INSTALL_RECORD_FILE);
-    let temporary = directory.join(format!("{INSTALL_RECORD_FILE}.tmp"));
-    fs::write(&temporary, serde_json::to_vec_pretty(record)?)?;
-    fs::rename(&temporary, &path)?;
-    Ok(())
-}
-
-fn atomic_replace_directory(staging: &Path, destination: &Path) -> Result<()> {
-    atomic_replace_directory_validated(staging, destination, |_| Ok(()))
-}
-
-fn atomic_replace_directory_validated(
-    staging: &Path,
-    destination: &Path,
-    validate: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
-    let parent = destination
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("plugin destination has no parent"))?;
-    fs::create_dir_all(parent)?;
-    let backup = parent.join(format!(
-        ".red-backup-{}-{}",
-        destination
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("plugin"),
-        now_ms()
-    ));
-    if destination.exists() {
-        fs::rename(destination, &backup).with_context(|| {
-            format!(
-                "failed to stage previous plugin installation {}",
-                destination.display()
-            )
-        })?;
-    }
-    if let Err(error) = fs::rename(staging, destination) {
-        if backup.exists() {
-            let _ = fs::rename(&backup, destination);
-        }
-        return Err(error).with_context(|| {
-            format!(
-                "failed to activate plugin installation {}",
-                destination.display()
-            )
-        });
-    }
-    if let Err(error) = validate(destination) {
-        if let Err(rollback_error) = remove_if_exists(destination).and_then(|()| {
-            if backup.exists() {
-                fs::rename(&backup, destination).with_context(|| {
-                    format!(
-                        "failed to restore previous plugin installation {}",
-                        destination.display()
-                    )
-                })?;
-            }
-            Ok(())
-        }) {
-            return Err(error).context(format!(
-                "failed to roll back plugin installation {}: {rollback_error:#}",
-                destination.display()
-            ));
-        }
-        return Err(error);
-    }
-    remove_if_exists(&backup)?;
-    Ok(())
-}
-
-fn remove_if_exists(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => {
-            fs::remove_dir_all(path).with_context(|| format!("failed to remove {}", path.display()))
-        }
-        Ok(_) => {
-            fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("failed to inspect {}", path.display())),
-    }
+    crate::private_storage::replace_contents(&directory.join(INSTALL_RECORD_FILE), &bytes)
+        .with_context(|| format!("publish install record in {}", directory.display()))
 }
 
 fn bounded_stderr(stderr: &[u8]) -> String {
@@ -2334,11 +2286,20 @@ symbol = "tree_sitter_buildspec"
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(grammar_filename("buildspec"));
 
-        publish_downloaded_grammar(&path, b"original grammar")
+        fs::write(&path, b"original grammar").unwrap();
+        let grammar = StagedArtifact::write(path.clone(), b"rejected grammar", false)
             .await
             .unwrap();
-        publish_downloaded_grammar(&path, b"replacement grammar")
+        let result: Result<()> = publication::transaction(directory.path(), |tx| {
+            tx.install_artifact(grammar.file, &path)?;
+            anyhow::bail!("approval failed")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original grammar");
+        StagedArtifact::write(path.clone(), b"replacement grammar", false)
             .await
+            .unwrap()
+            .publish()
             .unwrap();
 
         assert_eq!(fs::read(&path).unwrap(), b"replacement grammar");
@@ -2464,7 +2425,8 @@ symbol = "tree_sitter_buildspec"
     fn grammar_download_directory_creates_real_package_directories() {
         let package = tempfile::tempdir().unwrap();
 
-        let directory = grammar_download_directory(package.path()).unwrap();
+        let directory =
+            artifact_directory(package.path(), &[".red", "grammars", host_target()]).unwrap();
 
         assert_eq!(
             directory,
@@ -2492,9 +2454,9 @@ symbol = "tree_sitter_buildspec"
             let symlink = parent.join(components[depth]);
             std::os::unix::fs::symlink(outside.path(), &symlink).unwrap();
 
-            let error = grammar_download_directory(package.path()).unwrap_err();
+            let error = artifact_directory(package.path(), &components).unwrap_err();
 
-            assert!(error.to_string().contains("symbolic link"));
+            assert!(error.to_string().contains("regular directory"));
             assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
         }
     }
@@ -2506,14 +2468,25 @@ symbol = "tree_sitter_buildspec"
         write_language_package(previous.path(), "build-languages");
         let manager = PluginPackageManager::new(config.path());
         let original = manager.install_path(previous.path()).await.unwrap();
-        let destination = manager.packages_dir().join(original.id.as_str());
-        let staging = manager.staging_dir("github-test");
-        fs::create_dir_all(&staging).unwrap();
+        let stage = manager.staging_dir().unwrap();
+        let staging = stage.path().to_owned();
         write_oversized_native_language_package(&staging, "build-languages", "2.0.0");
         let manifest = PluginPackageManifest::load(&staging).unwrap();
 
         let error = manager
-            .activate_remote_package(&manifest, &staging, &destination, true)
+            .activate(
+                PreparedInstallation {
+                    manifest,
+                    stage,
+                    source: PluginInstallSource::GitHub {
+                        repository: "owner/test".into(),
+                        requested_version: None,
+                    },
+                    grammars: Vec::new(),
+                },
+                true,
+                None,
+            )
             .unwrap_err();
 
         assert!(error.to_string().contains("safety limit"));
@@ -2531,13 +2504,25 @@ symbol = "tree_sitter_buildspec"
         let config = tempfile::tempdir().unwrap();
         let manager = PluginPackageManager::new(config.path());
         let destination = manager.packages_dir().join("build-languages");
-        let staging = manager.staging_dir("github-test");
-        fs::create_dir_all(&staging).unwrap();
+        let stage = manager.staging_dir().unwrap();
+        let staging = stage.path().to_owned();
         write_oversized_native_language_package(&staging, "build-languages", "1.0.0");
         let manifest = PluginPackageManifest::load(&staging).unwrap();
 
         let error = manager
-            .activate_remote_package(&manifest, &staging, &destination, true)
+            .activate(
+                PreparedInstallation {
+                    manifest,
+                    stage,
+                    source: PluginInstallSource::GitHub {
+                        repository: "owner/test".into(),
+                        requested_version: None,
+                    },
+                    grammars: Vec::new(),
+                },
+                true,
+                None,
+            )
             .unwrap_err();
 
         assert!(error.to_string().contains("safety limit"));
@@ -3032,6 +3017,47 @@ root_markers = ["Acmefile", ".git"]
         fs::write(&data, "{}").unwrap();
         manager.remove(&plugin.id, false).unwrap();
         assert!(data.exists());
+    }
+
+    #[tokio::test]
+    async fn a_local_install_cannot_replace_its_own_source() {
+        let config = tempfile::tempdir().unwrap();
+        let manager = PluginPackageManager::new(config.path());
+        let source = manager.packages_dir().join("test");
+        fs::create_dir_all(&source).unwrap();
+        write_package(&source, "test", "1.0.0");
+        assert!(manager.install_path(&source).await.is_err());
+        assert!(PluginPackageManifest::load(&source).is_ok());
+        assert!(manager.list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_prepared_update_respects_disable_and_removal() {
+        let config = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let manager = PluginPackageManager::new(config.path());
+        write_package(checkout.path(), "test", "1.0.0");
+        let id = manager.install_path(checkout.path()).await.unwrap().id;
+        let old = manager.require_record(&id).unwrap();
+        let prepared = manager.prepare_path(checkout.path()).await.unwrap();
+        manager.set_enabled(&id, false).unwrap();
+        assert!(
+            !manager
+                .activate(prepared, false, Some(old))
+                .unwrap()
+                .enabled
+        );
+        let old = manager.require_record(&id).unwrap();
+        let prepared = manager.prepare_path(checkout.path()).await.unwrap();
+        manager.remove(&id, false).unwrap();
+        assert!(manager.activate(prepared, false, Some(old)).is_err());
+        assert!(manager.installed(&id).unwrap().is_none());
+        let unmanaged = manager.packages_dir().join("test");
+        fs::create_dir(&unmanaged).unwrap();
+        fs::write(unmanaged.join("notes"), b"owned").unwrap();
+        assert!(manager.install_path(checkout.path()).await.is_err());
+        assert!(manager.remove(&id, false).is_err());
+        assert!(unmanaged.join("notes").is_file());
     }
 
     #[tokio::test]

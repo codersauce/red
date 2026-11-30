@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, path::PathBuf};
 
 /// A parsed and validated stable plugin identifier.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct PluginId(String);
 
@@ -29,6 +29,12 @@ impl PluginId {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for PluginId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -98,4 +104,22 @@ pub struct CatalogArtifact {
     /// Native grammar digests keyed by language id.
     #[serde(default)]
     pub grammars: BTreeMap<String, String>,
+}
+
+#[test]
+fn plugin_identifiers_validate_the_same_way_on_disk_and_in_commands() {
+    for spelling in [
+        "git",
+        "my-plugin_7",
+        "",
+        "UpperCase",
+        "two words",
+        &"x".repeat(65),
+    ] {
+        let wire = serde_json::to_string(spelling).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PluginId>(&wire).ok(),
+            PluginId::parse(spelling).ok()
+        );
+    }
 }

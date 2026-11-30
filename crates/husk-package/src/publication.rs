@@ -30,12 +30,13 @@ pub fn hex_digest(bytes: &[u8]) -> String {
     ComponentDigest::of(bytes).to_string()
 }
 
-pub(super) struct Claim {
+/// A process-scoped claim on a publication directory.
+pub struct Claim {
     _file: File,
 }
 
 impl Claim {
-    pub(super) fn acquire(root: &Path) -> Result<Self> {
+    pub fn acquire(root: &Path) -> Result<Self> {
         let root = if root.as_os_str().is_empty() {
             Path::new(".")
         } else {
@@ -86,22 +87,32 @@ enum Undo {
     },
     Directory(PathBuf),
     Bundle(PathBuf),
+    NewFile(PathBuf),
+    Restore {
+        path: PathBuf,
+        backup: tempfile::TempDir,
+    },
 }
 
 impl Undo {
-    fn apply(self) -> Result<()> {
+    fn apply(&self) -> Result<()> {
         match self {
-            Self::Directory(path) => {
-                fs::remove_dir(&path).with_context(|| format!("remove `{}`", path.display()))
+            Self::Restore { path, backup } => fs::rename(backup.path().join("previous"), path)
+                .with_context(|| format!("restore `{}`", path.display())),
+            Self::NewFile(path) => {
+                fs::remove_file(path).with_context(|| format!("remove `{}`", path.display()))
             }
-            Self::Bundle(path) => fs::remove_dir_all(&path)
+            Self::Directory(path) => {
+                fs::remove_dir(path).with_context(|| format!("remove `{}`", path.display()))
+            }
+            Self::Bundle(path) => fs::remove_dir_all(path)
                 .with_context(|| format!("remove bundle `{}`", path.display())),
             Self::File {
                 path,
                 original,
                 written,
             } => {
-                let current = read_optional_regular_file(&path)?;
+                let current = read_optional_regular_file(path)?;
                 let Some(current) = current else {
                     if original.is_none() {
                         return Ok(());
@@ -109,14 +120,14 @@ impl Undo {
                     anyhow::bail!("`{}` was removed after publication", path.display());
                 };
                 anyhow::ensure!(
-                    ComponentDigest::of(&current) == written,
+                    ComponentDigest::of(&current) == *written,
                     "`{}` changed after publication",
                     path.display()
                 );
                 if let Some(original) = original {
-                    publish_file(&path, &original, true)
+                    publish_file(path, original, true)
                 } else {
-                    fs::remove_file(&path).with_context(|| format!("remove `{}`", path.display()))
+                    fs::remove_file(path).with_context(|| format!("remove `{}`", path.display()))
                 }
             }
         }
@@ -154,21 +165,68 @@ fn run<T>(apply: impl FnOnce(&mut Publication) -> Result<T>) -> Result<T> {
         changes: Vec::new(),
     };
     match apply(&mut publication) {
-        Ok(result) => Ok(result),
+        Ok(result) => {
+            publication.commit()?;
+            Ok(result)
+        }
         Err(error) => {
-            for change in publication.changes.into_iter().rev() {
-                if let Err(rollback) = change.apply() {
-                    // Earlier bundles may still be referenced by a manifest
-                    // whose restoration failed. Keep their files available.
-                    anyhow::bail!("{error:#}; package rollback failed: {rollback:#}");
-                }
+            if let Err(rollback) = publication.rollback() {
+                anyhow::bail!("{error:#}; {rollback:#}");
             }
             Err(error)
         }
     }
 }
 
+impl Drop for Publication {
+    fn drop(&mut self) {
+        // Also restore completed changes during unwinding.
+        let _ = self.rollback();
+    }
+}
+
 impl Publication {
+    fn commit(&mut self) -> Result<()> {
+        let mut errors = Vec::new();
+        for undo in self.changes.drain(..) {
+            if let Undo::Restore { backup, .. } = undo {
+                let path = backup.path().to_owned();
+                if let Err(e) = backup.close() {
+                    errors.push(format!("{} ({e})", path.display()));
+                }
+            }
+        }
+        anyhow::ensure!(
+            errors.is_empty(),
+            "publication committed, failed to clean up {}",
+            errors.join(", ")
+        );
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        while let Some(change) = self.changes.last() {
+            if let Err(rollback) = change.apply() {
+                // Preserve earlier publications that may still be referenced
+                // and identify the recoverable originals for the caller.
+                let mut retained = String::new();
+                for undo in self.changes.drain(..) {
+                    if let Undo::Restore { path, backup } = undo {
+                        let saved = backup.keep().join("previous");
+                        retained.push_str(&format!(
+                            ". Previous `{}` saved in `{}`",
+                            path.display(),
+                            saved.display()
+                        ));
+                    }
+                }
+                anyhow::bail!("package rollback failed: {rollback:#}{retained}");
+            }
+            self.changes.pop();
+        }
+        Ok(())
+    }
+
     pub fn directory(&mut self, path: &Path) -> Result<()> {
         if ensure_directory(path)? {
             self.changes.push(Undo::Directory(path.to_owned()));
@@ -176,9 +234,72 @@ impl Publication {
         Ok(())
     }
 
+    /// Move a managed directory aside until validation succeeds.
+    pub fn retire_directory(&mut self, path: &Path) -> Result<()> {
+        let Some(metadata) = metadata_if_present(path)? else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            metadata.is_dir(),
+            "installation path `{}` is not a regular directory",
+            path.display()
+        );
+        let backup = backup_sibling(path)?;
+        fs::rename(path, backup.path().join("previous"))
+            .with_context(|| format!("back up `{}`", path.display()))?;
+        self.changes.push(Undo::Restore {
+            path: path.into(),
+            backup,
+        });
+        Ok(())
+    }
+
+    pub fn replace_directory(&mut self, staged: &Path, destination: &Path) -> Result<()> {
+        self.retire_directory(destination)?;
+        self.publish_bundle(staged, destination)
+    }
+
+    /// Publish a prepared artifact without a missing-file interval. Keep a
+    /// sibling backup until the rest of the package passes validation.
+    pub fn install_artifact(&mut self, staged: tempfile::TempPath, path: &Path) -> Result<()> {
+        let undo = match metadata_if_present(path)? {
+            Some(metadata) => {
+                anyhow::ensure!(
+                    metadata.is_file(),
+                    "artifact `{}` is not a regular file",
+                    path.display()
+                );
+                let backup = backup_sibling(path)?;
+                let previous = backup.path().join("previous");
+                if fs::hard_link(path, &previous).is_err() {
+                    fs::copy(path, &previous)?;
+                }
+                Undo::Restore {
+                    path: path.into(),
+                    backup,
+                }
+            }
+            None => Undo::NewFile(path.into()),
+        };
+        if matches!(undo, Undo::NewFile(_)) {
+            staged.persist_noclobber(path)
+        } else {
+            staged.persist(path)
+        }
+        .map_err(|e| e.error)
+        .with_context(|| format!("publish `{}`", path.display()))?;
+        self.changes.push(undo);
+        Ok(())
+    }
+
     pub fn publish_bundle(&mut self, staged: &Path, destination: &Path) -> Result<()> {
+        anyhow::ensure!(
+            metadata_if_present(destination)?.is_none(),
+            "destination `{}` already exists",
+            destination.display()
+        );
         fs::rename(staged, destination)
-            .with_context(|| format!("publish adapter bundle `{}`", destination.display()))?;
+            .with_context(|| format!("publish bundle `{}`", destination.display()))?;
         self.changes.push(Undo::Bundle(destination.to_owned()));
         Ok(())
     }
@@ -250,11 +371,27 @@ pub fn ensure_directory(path: &Path) -> Result<bool> {
     }
 }
 
+fn backup_sibling(path: &Path) -> Result<tempfile::TempDir> {
+    let parent = path
+        .parent()
+        .context("package entry has no parent directory")?;
+    tempfile::Builder::new()
+        .prefix(".package-backup-")
+        .tempdir_in(parent)
+        .with_context(|| format!("create backup for `{}`", path.display()))
+}
+
+fn metadata_if_present(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("inspect `{}`", path.display())),
+    }
+}
+
 pub fn read_optional_regular_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("inspect `{}`", path.display())),
+    let Some(metadata) = metadata_if_present(path)? else {
+        return Ok(None);
     };
     anyhow::ensure!(
         metadata.is_file(),

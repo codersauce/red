@@ -96,7 +96,12 @@ pub(crate) fn install(
             extension_count += 1;
         }
 
-        publish_extensions(root, manifest_path, &staged_extensions)?;
+        tx.replace_directory(&staged_extensions, &husk_directory.join("extensions"))?;
+        let package = ResolvedPackage::open(manifest_path, PackageLimits::default())
+            .context("open installed Husk package")?;
+        package
+            .enforce_lock()
+            .context("verify installed Husk.lock")?;
         Ok(InstallOutput { extension_count })
     })
 }
@@ -109,56 +114,6 @@ fn verify_adapter_report(bundle: &Path, name: &str, expected: &str) -> anyhow::R
         actual == expected,
         "extension `{name}` adapter selection report has digest {actual}, expected {expected}"
     );
-    Ok(())
-}
-
-fn publish_extensions(
-    root: &Path,
-    manifest_path: &Path,
-    staged_extensions: &Path,
-) -> anyhow::Result<()> {
-    let husk_directory = root.join(".husk");
-    let destination = husk_directory.join("extensions");
-    reject_symlink_if_present(&destination)?;
-    let backup = tempfile::Builder::new()
-        .prefix(".extensions-backup-")
-        .tempdir_in(&husk_directory)
-        .context("create extension installation backup directory")?;
-    let previous = backup.path().join("extensions");
-    let had_previous = destination.exists();
-    if had_previous {
-        fs::rename(&destination, &previous).context("stage previous extension installation")?;
-    }
-    let mut published = false;
-    let result = (|| {
-        fs::rename(staged_extensions, &destination).context("publish installed extensions")?;
-        published = true;
-        let package = ResolvedPackage::open(manifest_path, PackageLimits::default())
-            .context("open installed Husk package")?;
-        package.enforce_lock().context("verify installed Husk.lock")
-    })();
-    if let Err(error) = result {
-        let restore = (|| -> anyhow::Result<()> {
-            if published {
-                fs::remove_dir_all(&destination).context("remove failed installation")?;
-            }
-            if had_previous {
-                fs::rename(&previous, &destination).context("restore previous extensions")?;
-            }
-            Ok(())
-        })();
-        if let Err(rollback) = restore {
-            if had_previous {
-                let _ = backup.keep();
-                anyhow::bail!(
-                    "{error:#}; rollback failed ({rollback:#}). Previous extensions saved in `{}`",
-                    previous.display()
-                );
-            }
-            anyhow::bail!("{error:#}; rollback failed ({rollback:#})");
-        }
-        return Err(error);
-    }
     Ok(())
 }
 
@@ -204,17 +159,4 @@ fn resolve_package_path(root: &Path, relative: &Path) -> anyhow::Result<PathBuf>
         relative.display()
     );
     Ok(resolved)
-}
-
-fn reject_symlink_if_present(path: &Path) -> anyhow::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => anyhow::ensure!(
-            metadata.is_dir() && !metadata.file_type().is_symlink(),
-            "installation path `{}` is not a regular directory",
-            path.display()
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).with_context(|| format!("inspect `{}`", path.display())),
-    }
-    Ok(())
 }
