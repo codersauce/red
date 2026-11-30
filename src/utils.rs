@@ -12,6 +12,13 @@ use std::{
 
 use path_absolutize::Absolutize;
 
+/// Returns the ASCII-lowercased extension for language and server selection.
+pub fn normalized_extension(file: &str) -> Option<String> {
+    Path::new(file)
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+}
+
 pub fn expand_user_path(path: &str) -> anyhow::Result<PathBuf> {
     let Some(home) = home_dir() else {
         return Err(anyhow::anyhow!("home directory not found"));

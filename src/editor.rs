@@ -64,7 +64,7 @@ mod multi_cursor;
 mod navigation_perf_tests;
 mod notifications;
 mod package_actions;
-pub(crate) mod perf;
+use crate::perf;
 mod plugin_status;
 pub mod render_buffer;
 pub mod rendering;

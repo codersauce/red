@@ -8,7 +8,7 @@ sources:
     path: src/lsp/manager.rs
   - id: config
     type: file
-    path: src/config.rs
+    path: src/lsp/config.rs
   - id: lazy-tests
     type: file
     path: tests/lsp_lazy.rs

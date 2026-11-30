@@ -1194,8 +1194,8 @@ fn queue_diff_cells(
     theme: &Style,
     terminal_width: usize,
 ) -> anyhow::Result<()> {
-    let _span = super::perf::PerfSpan::start("render:encode_and_queue");
-    super::perf::increment("terminal:changed_cells", change_set.len() as u64);
+    let _span = crate::perf::PerfSpan::start("render:encode_and_queue");
+    crate::perf::increment("terminal:changed_cells", change_set.len() as u64);
     let mut previous_style = None;
     let mut cursor_position = None;
     let mut text = String::new();
@@ -1448,7 +1448,7 @@ impl Editor {
     /// frame is updated after its diff has been sent to the terminal, so later
     /// partial renders can continue to draw into the caller-owned buffer.
     fn render_buffer_changes<'a>(&mut self, buffer: &'a RenderBuffer) -> Vec<Change<'a>> {
-        let _span = super::perf::PerfSpan::start("render:compare_cells");
+        let _span = crate::perf::PerfSpan::start("render:compare_cells");
         let previous = self.previous_render_buffer.get_or_insert_with(|| {
             RenderBuffer::new(buffer.width, buffer.height, &Style::default())
         });
@@ -1507,12 +1507,12 @@ impl Editor {
 
         buffer.shortcut_help_regions.clear();
         buffer.overlay_rects.clear();
-        let _span = super::perf::PerfSpan::start("render:full");
+        let _span = crate::perf::PerfSpan::start("render:full");
         #[cfg(test)]
         {
             self.full_render_count += 1;
         }
-        let prepare_span = super::perf::PerfSpan::start("render:prepare");
+        let prepare_span = crate::perf::PerfSpan::start("render:prepare");
         self.update_gutter_width();
         self.apply_panel_layout();
         if self.force_full_redraw {
@@ -1537,7 +1537,7 @@ impl Editor {
         }
         drop(prepare_span);
         // Render all windows
-        let windows_span = super::perf::PerfSpan::start("render:windows");
+        let windows_span = crate::perf::PerfSpan::start("render:windows");
         let window_count = self.window_manager.window_count();
         for window_id in 0..window_count {
             self.render_window(buffer, window_id)?;
@@ -1568,7 +1568,7 @@ impl Editor {
                 }
             }
         }
-        let panels_span = super::perf::PerfSpan::start("render:panels");
+        let panels_span = crate::perf::PerfSpan::start("render:panels");
         self.panel_manager.render_with_active_dividers(
             buffer,
             &self.theme,
@@ -1578,7 +1578,7 @@ impl Editor {
         drop(panels_span);
 
         // Render global UI elements
-        let chrome_span = super::perf::PerfSpan::start("render:chrome");
+        let chrome_span = crate::perf::PerfSpan::start("render:chrome");
         self.draw_statusline(buffer);
         // A modal workspace replaces editor chrome but remains below dialogs
         // and overlays so prompts and transient menus stay interactive.
@@ -1602,7 +1602,7 @@ impl Editor {
         drop(chrome_span);
 
         // Update overlay positions and render them
-        let overlays_span = super::perf::PerfSpan::start("render:overlays+cursor");
+        let overlays_span = crate::perf::PerfSpan::start("render:overlays+cursor");
         let cursor_position = self.update_and_render_overlays(buffer)?;
         self.render_learn_coach(buffer);
         // Modal content and its action menu must be above plugin paint commands
@@ -1626,7 +1626,7 @@ impl Editor {
         // the set of visible images changes.
         self.commit_markdown_image_visibility(buffer);
         // Flush changes to terminal
-        let diff_span = super::perf::PerfSpan::start("render:diff+flush");
+        let diff_span = crate::perf::PerfSpan::start("render:diff+flush");
         let changes = self.render_buffer_changes(buffer);
         self.render_diff(&changes)?;
         self.commit_render_buffer_changes(&changes);
@@ -1688,7 +1688,7 @@ impl Editor {
         if !self.can_reuse_editor_surfaces() {
             return self.render(buffer);
         }
-        let _span = super::perf::PerfSpan::start("render:motion_frame");
+        let _span = crate::perf::PerfSpan::start("render:motion_frame");
         self.render_editor_frame(buffer, /*all_windows*/ false)
     }
 
@@ -1704,7 +1704,7 @@ impl Editor {
         if !self.can_reuse_editor_surfaces() {
             return self.render(buffer);
         }
-        let _span = super::perf::PerfSpan::start("render:editor_windows");
+        let _span = crate::perf::PerfSpan::start("render:editor_windows");
         self.render_editor_frame(buffer, /*all_windows*/ true)
     }
 
@@ -1820,7 +1820,7 @@ impl Editor {
         if self.explore.enabled {
             return self.render_motion_frame(buffer);
         }
-        let _span = super::perf::PerfSpan::start("render:motion_delta");
+        let _span = crate::perf::PerfSpan::start("render:motion_delta");
         self.update_gutter_width();
         self.fix_cursor_pos();
         self.sync_to_window();

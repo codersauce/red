@@ -14,3 +14,7 @@ The [system map](../almanac/architecture/system-map.md) routes changes to owners
 ### Recovery and startup
 
 Startup and recovery now share a set of normalized paths and physical file identities. Recovery keeps duplicate content in unnamed buffers and reports the IDs actually detached. Deriving warnings from those buffers removes two filesystem scans. An extended regression removed a hard link between reconstruction and reporting. It failed before the fix and passed afterward. One bounded read validates the open handle before and after reading and verifies the current path. Platform adapters own opening and fingerprinting. Workspace restore uses the same opener with its own size limit. Independent review covered all three platform branches. The focused session, startup, path and notification run passed 120 tests on macOS.
+
+### Language-server dependencies
+
+The LSP module now owns launch defaults, selectors and deserialization. Configuration re-exports its public types. Server routing and highlighting share extension normalization. Runtime instrumentation serves all consumers directly. The Husk checker and language server use one embedded declaration file. Review verified all 2,978 bytes against the previous literal and traced public imports. The focused run passed 444 tests. The source graph split into groups of 28 and 2, with LSP and terminal input outside both. The plugin workflow also watches the new defaults path.

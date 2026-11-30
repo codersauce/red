@@ -59,9 +59,6 @@ pub use runtime::{
 };
 pub use tree::{TreePanelChildren, TreePanelModel, TreePanelSpec};
 
-pub(crate) fn husk_lsp_declarations() -> &'static str {
-    runtime::RED_HOST_DECLARATIONS
-}
 #[cfg(test)]
 pub(crate) use text_link::markdown_link_target;
 pub(crate) use text_link::{

@@ -5,6 +5,9 @@ topics: [reference, lsp, configuration, husk]
 sources:
   - id: config
     type: file
+    path: src/lsp/config.rs
+  - id: editor-config
+    type: file
     path: src/config.rs
   - id: editor
     type: file
@@ -17,19 +20,19 @@ sources:
     path: docs/HUSK_LSP.md
 ---
 
-LSP configuration in Red is the TOML-backed contract for enabling language-server support, formatting on paste or save, and routing file extensions to named server definitions. The `Config` type contains both `lsp: LspConfig` and `formatting: FormattingConfig`; `LspConfig` owns server enablement and routing, while `FormattingConfig` owns paste, save, whitespace, and backend selection [@config]. Server definitions describe process launch, document selectors, workspace-root discovery, environment additions, initialization options, and optional workspace names [@config]. Runtime routing for these fields is described by [LSP Client Lifecycle And Routing](../../architecture/lsp/client-lifecycle-and-routing), while capability expectations are summarized by [LSP Capabilities](../../concepts/lsp/capabilities).
+LSP configuration in Red is the TOML-backed contract for enabling language-server support, formatting on paste or save, and routing file extensions to named server definitions. The `Config` type contains both `lsp: LspConfig` and `formatting: FormattingConfig`; `LspConfig` owns server enablement and routing, while `FormattingConfig` owns paste, save, whitespace, and backend selection [@editor-config] [@config]. Server definitions describe process launch, document selectors, workspace-root discovery, environment additions, initialization options, and optional workspace names [@config]. Runtime routing for these fields is described by [LSP Client Lifecycle And Routing](../../architecture/lsp/client-lifecycle-and-routing), while capability expectations are summarized by [LSP Capabilities](../../concepts/lsp/capabilities).
 
 ## Top-Level Fields
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `lsp.enabled` | boolean | `true` | Master switch for language-server activity [@config]. |
-| `formatting.on_paste` | boolean | `true` | Reindents pasted code locally and permits LSP range formatting for the changed range when LSP formatting is enabled and available [@config] [@editor]. |
-| `formatting.on_save` | boolean | `true` | Formats supported documents before saving; set to `false` to disable [@config]. |
-| `formatting.trim_trailing_whitespace` | boolean | `true` | Removes trailing spaces and tabs before save-time formatting [@config]. |
-| `formatting.trim_trailing_whitespace_exclude` | array of strings | `["gitcommit", "markdown"]` | Language ids that preserve trailing whitespace during save-time formatting [@config]. |
-| `formatting.provider` | string | `"auto"` | Selects `auto`, `external`, or `lsp` formatting [@config]. |
-| `lsp.format_on_save` | boolean | unset | Legacy alias for `formatting.on_save`; the modern key wins within the same config layer [@config]. |
+| `formatting.on_paste` | boolean | `true` | Reindents pasted code locally and permits LSP range formatting for the changed range when LSP formatting is enabled and available [@editor-config] [@editor]. |
+| `formatting.on_save` | boolean | `true` | Formats supported documents before saving; set to `false` to disable [@editor-config]. |
+| `formatting.trim_trailing_whitespace` | boolean | `true` | Removes trailing spaces and tabs before save-time formatting [@editor-config]. |
+| `formatting.trim_trailing_whitespace_exclude` | array of strings | `["gitcommit", "markdown"]` | Language ids that preserve trailing whitespace during save-time formatting [@editor-config]. |
+| `formatting.provider` | string | `"auto"` | Selects `auto`, `external`, or `lsp` formatting [@editor-config]. |
+| `lsp.format_on_save` | boolean | unset | Legacy alias for `formatting.on_save`; the modern key wins within the same config layer [@editor-config]. |
 | `lsp.servers` | table of named server configs | embedded defaults | Launch and routing definitions keyed by server name [@config]. |
 
 The default config comments show the public TOML shape and note that language servers are selected by file extension [@defaults]. Existing single-language configs remain supported through `language_id` with `file_extensions` or `filenames`, while servers that handle more than one language can use repeated `documents` entries [@defaults] [@config].
@@ -111,4 +114,4 @@ language_id = "javascript"
 file_extensions = ["js", "mjs", "cjs"]
 ```
 
-Both shapes are shown in `default_config.toml`, and the Rust config tests verify that both deserialize into usable server selectors [@defaults] [@config].
+Both shapes are shown in `default_config.toml`, and the Rust config tests verify that both deserialize into usable server selectors [@defaults] [@editor-config].

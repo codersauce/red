@@ -925,7 +925,7 @@ impl Picker {
     }
 
     pub fn filter(&mut self, term: &str) {
-        let _span = crate::editor::perf::PerfSpan::start("picker:filter");
+        let _span = crate::perf::PerfSpan::start("picker:filter");
         if self.background_filter {
             return;
         }

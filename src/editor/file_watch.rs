@@ -86,7 +86,7 @@ impl NativeFileWatcher {
         let mut attempted = false;
         let mut directories = HashSet::new();
         let worker = WatchWorker::spawn(move |paths| {
-            let _span = super::perf::PerfSpan::start("file_watch:worker_reconcile");
+            let _span = crate::perf::PerfSpan::start("file_watch:worker_reconcile");
             if !attempted {
                 attempted = true;
                 let sender = sender.clone();
@@ -111,7 +111,7 @@ impl NativeFileWatcher {
                 .cloned()
                 .collect::<Vec<_>>()
             {
-                let _span = super::perf::PerfSpan::with_detail(
+                let _span = crate::perf::PerfSpan::with_detail(
                     "file_watch:unwatch",
                     directory.display().to_string(),
                 );
@@ -125,7 +125,7 @@ impl NativeFileWatcher {
                 .cloned()
                 .collect::<Vec<_>>()
             {
-                let _span = super::perf::PerfSpan::with_detail(
+                let _span = crate::perf::PerfSpan::with_detail(
                     "file_watch:watch",
                     directory.display().to_string(),
                 );
@@ -279,7 +279,7 @@ impl OpenFileWatcher {
     }
 
     fn sync_directories(&mut self, watched: &[(BufferId, PathBuf)]) {
-        let _span = super::perf::PerfSpan::start("file_watch:submit");
+        let _span = crate::perf::PerfSpan::start("file_watch:submit");
         if !watched.is_empty() && self.native.is_none() && !self.native_attempted {
             self.native_attempted = true;
             match NativeFileWatcher::spawn() {

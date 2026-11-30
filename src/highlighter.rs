@@ -20,6 +20,8 @@ use libloading::Library;
 use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator, Tree};
 use tree_sitter_language::LanguageFn;
 
+pub use crate::utils::normalized_extension;
+
 use crate::{
     config::{LanguageConfig, LanguageGrammarConfig},
     editor::StyleInfo,
@@ -792,7 +794,7 @@ impl Highlighter {
                 return Some(language.as_str());
             }
         }
-        let extension = file_extension(file)?;
+        let extension = normalized_extension(file)?;
         self.language_id_for_extension(&extension)
     }
 
@@ -2299,12 +2301,6 @@ fn shebang_interpreter(source: &str) -> Option<&str> {
     None
 }
 
-fn file_extension(file: &str) -> Option<String> {
-    Path::new(file)
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
-}
-
 fn language_definitions() -> Vec<BundledLanguageDefinition> {
     vec![
         BundledLanguageDefinition {
@@ -2859,12 +2855,6 @@ const MARKDOWN_INJECTION_QUERY: &str = r#"
     (language) @injection.language)
   (code_fence_content) @injection.content)
 "#;
-
-pub fn normalized_extension(file: &str) -> Option<String> {
-    Path::new(file)
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
-}
 
 #[cfg(test)]
 mod tests {

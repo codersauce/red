@@ -656,7 +656,7 @@ impl Runtime {
     }
 
     pub(super) fn load_lua_at(&mut self, name: &str, path: &str, src: &str) -> Result<()> {
-        let _span = crate::editor::perf::PerfSpan::with_detail("lua:load", name);
+        let _span = crate::perf::PerfSpan::with_detail("lua:load", name);
         let inputs = Inputs::default();
         let candidate = Plugin::prepare_with(name, path, path, src, inputs.clone());
         self.inner

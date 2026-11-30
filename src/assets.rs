@@ -24,6 +24,9 @@ use crate::cli_style;
 /// Complete configuration defaults embedded in the Red binary.
 pub const DEFAULT_CONFIG: &str = include_str!("../default_config.toml");
 
+/// Red signatures shared by the Husk type checker and language server.
+pub(crate) const HUSK_HOST_DECLARATIONS: &str = include_str!("plugin/host_declarations.hk");
+
 static THEMES: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/themes");
 static PLUGINS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/plugins");
 

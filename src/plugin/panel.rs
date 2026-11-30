@@ -2320,7 +2320,7 @@ impl TextPanel {
             }
         }
 
-        let _span = crate::editor::perf::PerfSpan::start("panel:text_layout_miss");
+        let _span = crate::perf::PerfSpan::start("panel:text_layout_miss");
         let mut content_width = TextPanelContentMetrics::new(width).width;
         if self
             .temporary_context
@@ -6135,8 +6135,7 @@ impl PanelManager {
         use_ascii: bool,
     ) {
         for placement in self.panel_placements(buffer.width, buffer.height) {
-            let _span =
-                crate::editor::perf::PerfSpan::with_detail("panel:paint", placement.id.as_str());
+            let _span = crate::perf::PerfSpan::with_detail("panel:paint", placement.id.as_str());
             let Some(config) = self.panel_config(&placement.id) else {
                 continue;
             };

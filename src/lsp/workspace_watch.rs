@@ -12,7 +12,7 @@ use std::{
 
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 
-use crate::config::LanguageServerConfig;
+use super::config::LanguageServerConfig;
 
 /// LSP `FileChangeType` values are fixed by the wire protocol.
 const CREATED: u8 = 1;
@@ -133,7 +133,7 @@ impl WorkspaceFileWatcher {
         let (sender, events) = mpsc::channel();
         let root = root.to_path_buf();
         let worker = NativeWatchWorker::spawn(move || {
-            let _span = crate::editor::perf::PerfSpan::with_detail(
+            let _span = crate::perf::PerfSpan::with_detail(
                 "lsp:workspace_watch_register",
                 root.display().to_string(),
             );
@@ -269,7 +269,7 @@ mod tests {
     use notify::{event::ModifyKind, Event, EventKind};
 
     use super::{WorkspaceWatchFilter, CHANGED};
-    use crate::config::default_language_servers;
+    use crate::lsp::config::default_language_servers;
 
     #[test]
     fn rust_watcher_accepts_modules_and_manifests_but_not_generated_files() {

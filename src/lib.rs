@@ -48,6 +48,7 @@ pub mod lsp;
 pub mod matchit;
 pub mod notification;
 pub mod onboarding;
+mod perf;
 pub mod plugin;
 pub mod preferences;
 mod self_check;

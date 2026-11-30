@@ -513,7 +513,7 @@ impl RenderBuffer {
     }
 
     pub(super) fn diff_rows<'a>(&'a self, previous: &Self, rows: &[usize]) -> Vec<Change<'a>> {
-        let _span = super::perf::PerfSpan::start("render:compare_rows");
+        let _span = crate::perf::PerfSpan::start("render:compare_rows");
         let mut changes = Vec::new();
         for &y in rows.iter().filter(|&&y| y < self.height) {
             let start = y * self.width;

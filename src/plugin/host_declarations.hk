@@ -1,0 +1,122 @@
+
+type Json = JsValue;
+struct EmptyEvent {}
+struct CommandMetadata {
+    title: String,
+    category: String,
+    description: String,
+    aliases: [String],
+    visible: bool,
+    scope: String,
+    arguments: bool,
+    completions: [[String]],
+}
+struct CommandInvocation {
+    name: String,
+    args: [String],
+    raw_args: String,
+}
+struct Position {
+    line: i32,
+    character: i32,
+}
+struct Range {
+    start: Position,
+    end: Position,
+}
+struct TimerEvent {
+    timer_id: String,
+}
+struct Style {
+    fg: Json,
+    bg: Json,
+    bold: bool,
+    italic: bool,
+}
+enum ProcessEvent {
+    Stdout { plugin_name: String, process_id: String, line: String },
+    Stderr { plugin_name: String, process_id: String, line: String },
+    Exit { plugin_name: String, process_id: String, code: Option<i32> },
+    Error { plugin_name: String, process_id: String, message: String },
+}
+struct PanelSegment {
+    text: String,
+    style: Style,
+}
+struct PickerItem {
+    id: String,
+    label: String,
+    data: Json,
+}
+struct PickerCancelled {}
+struct PickerActionEvent {
+    action: String,
+    item: Json,
+    query: String,
+}
+struct PickerHandlers {
+    selected: fn(PickerItem),
+    cancelled: fn(PickerCancelled),
+    changed: fn(PickerItem),
+    query: fn(String),
+    action: fn(PickerActionEvent),
+}
+struct ComposerCancelled {}
+struct ComposerHandlers {
+    submitted: fn(String),
+    cancelled: fn(ComposerCancelled),
+}
+struct RuntimeAssetEntry {
+    file: String,
+    name: String,
+    source: String,
+    shadows: [String],
+}
+extern "red" {
+    mod global red {
+        fn add_command();
+        fn on();
+        fn execute() -> JsValue;
+        fn request() -> JsValue;
+        fn viewport_layout() -> JsValue;
+        fn windows() -> JsValue;
+        fn editor_info() -> JsValue;
+        fn log();
+        fn state_bool() -> bool;
+        fn state_set();
+        fn state_patch();
+        fn state() -> JsValue;
+        fn push() -> JsValue;
+        fn extend() -> JsValue;
+        fn unshift() -> JsValue;
+        fn contains() -> bool;
+        fn remove() -> JsValue;
+        fn reverse() -> JsValue;
+        fn join() -> String;
+        fn range() -> [i32];
+        fn len() -> i32;
+        fn int() -> i32;
+        fn bool() -> bool;
+        fn string() -> String;
+        fn text_field() -> String;
+        fn utf8_byte_to_char_index() -> i32;
+        fn blend_color() -> String;
+        fn is_light_color() -> bool;
+        fn char_at() -> String;
+        fn trim() -> String;
+        fn lower() -> String;
+        fn split() -> [String];
+        fn starts_with() -> bool;
+        fn ends_with() -> bool;
+        fn replace_all() -> String;
+        fn trim_line_end() -> String;
+        fn slice() -> String;
+        fn is_whitespace() -> bool;
+        fn char() -> String;
+        fn null() -> JsValue;
+        fn parse_json() -> JsValue;
+        fn document_symbol_chain() -> JsValue;
+        fn git_core() -> JsValue;
+        fn neotree_core() -> JsValue;
+    }
+}

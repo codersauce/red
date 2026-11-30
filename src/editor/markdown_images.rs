@@ -296,7 +296,7 @@ impl StagedImage {
         let Some(decoded) = &self.decoded else {
             return self.payload.clone();
         };
-        let _span = super::perf::PerfSpan::start("markdown_images:encode");
+        let _span = crate::perf::PerfSpan::start("markdown_images:encode");
         let rgba = resample_rgba(decoded, self.pixel_w, self.pixel_h);
         if self.protocol == GraphicsProtocol::Kitty {
             return kitty_transmit_data(self.id, &rgba, self.pixel_w, self.pixel_h);
@@ -435,7 +435,7 @@ impl ImageRuntime {
         {
             return Arc::clone(&grid.samples);
         }
-        let _span = super::perf::PerfSpan::start("markdown_images:text_samples");
+        let _span = crate::perf::PerfSpan::start("markdown_images:text_samples");
         let width = u32::from(cols).saturating_mul(2).max(1);
         let height = u32::from(rows).saturating_mul(2).max(1);
         let rgba = resample_rgba(image, width, height);

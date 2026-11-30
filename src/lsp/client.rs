@@ -29,12 +29,12 @@ use tokio::{
     sync::mpsc::{self, error::TryRecvError},
 };
 
+use super::config::LanguageServerConfig;
 use super::{
     capabilities::get_client_capabilities_with_options, file_uri,
     workspace_watch::WorkspaceFileWatcher, InboundMessage, LspClient, OutboundMessage,
     ResponseError, ServerRequest, ServerResponse,
 };
-use crate::config::LanguageServerConfig;
 use crate::lsp::{
     parse_notification, types::*, Notification, NotificationRequest, Request, ResponseMessage,
 };
@@ -272,9 +272,9 @@ impl RealLspClient {
         config: LanguageServerConfig,
         workspace_root: PathBuf,
     ) -> Result<RealLspClient, LspError> {
-        let _span = crate::editor::perf::PerfSpan::start("lsp:start");
+        let _span = crate::perf::PerfSpan::start("lsp:start");
         let mut child = {
-            let _span = crate::editor::perf::PerfSpan::start("lsp:spawn_process");
+            let _span = crate::perf::PerfSpan::start("lsp:spawn_process");
             spawn_lsp_process(&config).await?
         };
         let workspace_watcher = match WorkspaceFileWatcher::new(&workspace_root, &config) {
@@ -1449,7 +1449,7 @@ impl LspClient for RealLspClient {
     }
 
     async fn did_change(&mut self, file: &str, contents: String) -> Result<(), LspError> {
-        crate::editor::perf::increment("edit:lsp_full_text_bytes", contents.len() as u64);
+        crate::perf::increment("edit:lsp_full_text_bytes", contents.len() as u64);
         let uri = file_uri(file)?;
         // Diagnostics are debounced: typing produces a didChange per
         // keystroke, and requesting diagnostics for every one of them floods
@@ -1551,8 +1551,8 @@ impl LspClient for RealLspClient {
         let version = self.files_versions.entry(uri.clone()).or_insert(0);
         *version += 1;
         let version = *version;
-        crate::editor::perf::increment("edit:lsp_incremental_changes", change.changes.len() as u64);
-        crate::editor::perf::increment(
+        crate::perf::increment("edit:lsp_incremental_changes", change.changes.len() as u64);
+        crate::perf::increment(
             "edit:lsp_incremental_bytes",
             change
                 .changes
@@ -1894,7 +1894,7 @@ pub async fn lsp_send_response(
 mod test {
     use std::time::Instant;
 
-    use crate::config::default_language_servers;
+    use crate::lsp::config::default_language_servers;
     use crate::lsp::{get_client_capabilities, ParsedNotification};
 
     use super::*;

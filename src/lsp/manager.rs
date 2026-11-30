@@ -23,10 +23,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    config::{LanguageServerConfig, LspConfig},
-    editor::perf,
-    highlighter::normalized_extension,
     log,
+    lsp::config::{LanguageServerConfig, LspConfig},
+    perf,
+    utils::normalized_extension,
 };
 
 use super::{
@@ -1702,7 +1702,7 @@ mod tests {
     };
 
     use crate::{
-        config::{LanguageDocumentConfig, LanguageServerConfig},
+        lsp::config::{LanguageDocumentConfig, LanguageServerConfig},
         lsp::{Diagnostic, OutboundMessage, Position, Range},
     };
 

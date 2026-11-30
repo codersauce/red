@@ -176,130 +176,6 @@ impl ComposerHandle {
     }
 }
 
-pub(super) const RED_HOST_DECLARATIONS: &str = r#"
-type Json = JsValue;
-struct EmptyEvent {}
-struct CommandMetadata {
-    title: String,
-    category: String,
-    description: String,
-    aliases: [String],
-    visible: bool,
-    scope: String,
-    arguments: bool,
-    completions: [[String]],
-}
-struct CommandInvocation {
-    name: String,
-    args: [String],
-    raw_args: String,
-}
-struct Position {
-    line: i32,
-    character: i32,
-}
-struct Range {
-    start: Position,
-    end: Position,
-}
-struct TimerEvent {
-    timer_id: String,
-}
-struct Style {
-    fg: Json,
-    bg: Json,
-    bold: bool,
-    italic: bool,
-}
-enum ProcessEvent {
-    Stdout { plugin_name: String, process_id: String, line: String },
-    Stderr { plugin_name: String, process_id: String, line: String },
-    Exit { plugin_name: String, process_id: String, code: Option<i32> },
-    Error { plugin_name: String, process_id: String, message: String },
-}
-struct PanelSegment {
-    text: String,
-    style: Style,
-}
-struct PickerItem {
-    id: String,
-    label: String,
-    data: Json,
-}
-struct PickerCancelled {}
-struct PickerActionEvent {
-    action: String,
-    item: Json,
-    query: String,
-}
-struct PickerHandlers {
-    selected: fn(PickerItem),
-    cancelled: fn(PickerCancelled),
-    changed: fn(PickerItem),
-    query: fn(String),
-    action: fn(PickerActionEvent),
-}
-struct ComposerCancelled {}
-struct ComposerHandlers {
-    submitted: fn(String),
-    cancelled: fn(ComposerCancelled),
-}
-struct RuntimeAssetEntry {
-    file: String,
-    name: String,
-    source: String,
-    shadows: [String],
-}
-extern "red" {
-    mod global red {
-        fn add_command();
-        fn on();
-        fn execute() -> JsValue;
-        fn request() -> JsValue;
-        fn viewport_layout() -> JsValue;
-        fn windows() -> JsValue;
-        fn editor_info() -> JsValue;
-        fn log();
-        fn state_bool() -> bool;
-        fn state_set();
-        fn state_patch();
-        fn state() -> JsValue;
-        fn push() -> JsValue;
-        fn extend() -> JsValue;
-        fn unshift() -> JsValue;
-        fn contains() -> bool;
-        fn remove() -> JsValue;
-        fn reverse() -> JsValue;
-        fn join() -> String;
-        fn range() -> [i32];
-        fn len() -> i32;
-        fn int() -> i32;
-        fn bool() -> bool;
-        fn string() -> String;
-        fn text_field() -> String;
-        fn utf8_byte_to_char_index() -> i32;
-        fn blend_color() -> String;
-        fn is_light_color() -> bool;
-        fn char_at() -> String;
-        fn trim() -> String;
-        fn lower() -> String;
-        fn split() -> [String];
-        fn starts_with() -> bool;
-        fn ends_with() -> bool;
-        fn replace_all() -> String;
-        fn trim_line_end() -> String;
-        fn slice() -> String;
-        fn is_whitespace() -> bool;
-        fn char() -> String;
-        fn null() -> JsValue;
-        fn parse_json() -> JsValue;
-        fn document_symbol_chain() -> JsValue;
-        fn git_core() -> JsValue;
-        fn neotree_core() -> JsValue;
-    }
-}
-"#;
-
 static RED_HOST_AST: OnceLock<husk_ast::File> = OnceLock::new();
 static RED_HOST_PAYLOAD_SCHEMA: OnceLock<PluginPayloadSchema> = OnceLock::new();
 
@@ -3217,7 +3093,7 @@ impl RedHost {
                 .ok_or_else(|| anyhow::anyhow!("Neo-tree panel update requires an id"))?
                 .to_string();
             let model = TreePanelModel::from_husk_values(&args[1..])?;
-            crate::editor::perf::gauge_max("neotree:total_rows", model.len() as u64);
+            crate::perf::gauge_max("neotree:total_rows", model.len() as u64);
             if model.len() <= EAGER_TREE_ROWS {
                 let rows = (0..model.len())
                     .filter_map(|index| model.row(index))
@@ -4075,7 +3951,7 @@ impl Runtime {
         if lua::is_entry(&path) {
             return self.load_lua_at(name, &path, source);
         }
-        let _span = crate::editor::perf::PerfSpan::with_detail("husk:load", name);
+        let _span = crate::perf::PerfSpan::with_detail("husk:load", name);
         let mut inner = self.inner.lock().unwrap();
         let program = if inner.typecheck_enabled {
             compile_plugin_source(name, &path, source)?
@@ -4100,7 +3976,7 @@ impl Runtime {
             PreparedStartupPlugin::Husk(p) => p,
             PreparedStartupPlugin::Lua(p) => return self.activate_prepared_lua(name, *p),
         };
-        let _span = crate::editor::perf::PerfSpan::with_detail("husk:load", name);
+        let _span = crate::perf::PerfSpan::with_detail("husk:load", name);
         let mut inner = self.inner.lock().unwrap();
         Self::activate_compiled_plugin(&mut inner, name, prepared.program, prepared.payload_schema)
     }
@@ -4155,7 +4031,7 @@ impl Runtime {
                 &lua::read_entry(manifest_path)?,
             );
         }
-        let _span = crate::editor::perf::PerfSpan::with_detail("husk:load_package", name);
+        let _span = crate::perf::PerfSpan::with_detail("husk:load_package", name);
         let package = ResolvedPackage::open(manifest_path, PackageLimits::default())?;
         let mut inner = self.inner.lock().unwrap();
         let program = if inner.typecheck_enabled {
@@ -4249,7 +4125,7 @@ impl Runtime {
     }
 
     pub async fn execute_command(&mut self, command: &str) -> anyhow::Result<()> {
-        let _span = crate::editor::perf::PerfSpan::with_detail("plugin:command", command);
+        let _span = crate::perf::PerfSpan::with_detail("plugin:command", command);
         let mut inner = self.inner.lock().unwrap();
         let RuntimeInner { plugins, host, .. } = &mut *inner;
         let (name, registered, raw_args) = resolve_command(&host.policy().commands, command)
@@ -4278,7 +4154,7 @@ impl Runtime {
     }
 
     pub async fn notify(&mut self, event: &str, args: serde_json::Value) -> anyhow::Result<()> {
-        let _span = crate::editor::perf::PerfSpan::with_detail("plugin:notify", event);
+        let _span = crate::perf::PerfSpan::with_detail("plugin:notify", event);
         let mut inner = self.inner.lock().unwrap();
         let RuntimeInner { plugins, host, .. } = &mut *inner;
         let Some(callbacks) = lua::event_handlers(host, event, &args) else {
@@ -4797,7 +4673,7 @@ fn typed_json_value(type_name: &str, value: serde_json::Value) -> Value {
 
 fn red_host_ast() -> &'static HuskFile {
     RED_HOST_AST.get_or_init(|| {
-        let parsed = husk_parser::parse_str(RED_HOST_DECLARATIONS);
+        let parsed = husk_parser::parse_str(crate::assets::HUSK_HOST_DECLARATIONS);
         assert!(
             parsed.errors.is_empty(),
             "Red host declarations must parse: {:?}",

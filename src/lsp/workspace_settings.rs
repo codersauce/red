@@ -12,7 +12,7 @@ use std::{
 use json_comments::StripComments;
 use serde_json::{Map, Value};
 
-use crate::{config::LanguageServerConfig, log};
+use crate::{log, lsp::config::LanguageServerConfig};
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 const MAX_RUSTFMT_ARGS: usize = 64;
@@ -345,7 +345,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::{
-        config::LspConfig,
+        lsp::config::LspConfig,
         lsp::{
             apply_text_edits, InboundMessage, LspClient, LspManager, OutboundMessage,
             RealLspClient, ServerRequest, TextEdit,

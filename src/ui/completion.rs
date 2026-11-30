@@ -271,7 +271,7 @@ impl CompletionUI {
     }
 
     fn refilter_items(&mut self, selected: Option<&CompletionSelectionIdentity>) {
-        let _span = crate::editor::perf::PerfSpan::start("completion:filter");
+        let _span = crate::perf::PerfSpan::start("completion:filter");
         let previous_query = self.last_filter.take();
         let previous_matches = std::mem::take(&mut self.items);
         if self.filter.is_empty() {

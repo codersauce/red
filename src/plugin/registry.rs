@@ -1959,7 +1959,7 @@ impl PluginRegistry {
         event: &str,
         args: serde_json::Value,
     ) -> anyhow::Result<()> {
-        let _span = crate::editor::perf::PerfSpan::with_detail("notify", event);
+        let _span = crate::perf::PerfSpan::with_detail("notify", event);
         if let Some(panel_id) = event.strip_prefix("panel:event:") {
             if self.notify_rpc_text_panel(runtime, panel_id, &args).await
                 || is_rpc_text_panel_host_id(panel_id)
@@ -2091,7 +2091,7 @@ impl PluginRegistry {
         event: &str,
         args: serde_json::Value,
     ) -> anyhow::Result<()> {
-        let _span = crate::editor::perf::PerfSpan::with_detail("notify_plugin", event);
+        let _span = crate::perf::PerfSpan::with_detail("notify_plugin", event);
         if matches!(self.statuses.get(plugin), Some(PluginStatus::Pending)) {
             if let Some((name, path)) = self
                 .plugins

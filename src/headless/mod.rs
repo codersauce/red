@@ -749,7 +749,7 @@ pub async fn serve_editor_session(
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
-            let _perf_session = crate::editor::perf::PerfSession::start();
+            let _perf_session = crate::perf::PerfSession::start();
             let core = Rc::new(tokio::sync::Mutex::new(core));
             let attached = Rc::new(Cell::new(false));
             let (stop_sender, mut stop_receiver) = tokio::sync::mpsc::unbounded_channel();
