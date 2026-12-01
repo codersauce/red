@@ -1644,7 +1644,8 @@ fn stable_bundled_token(
                     || !inserted.chars().all(|character| {
                         character == '_' || unicode_ident::is_xid_continue(character)
                     })
-                    || rust_keyword(updated)
+                    || rust_sensitive_identifier(previous)
+                    || rust_sensitive_identifier(updated)
                 {
                     return None;
                 }
@@ -1859,7 +1860,7 @@ fn stable_bundled_token(
     Some(())
 }
 
-fn rust_keyword(identifier: &str) -> bool {
+fn rust_sensitive_identifier(identifier: &str) -> bool {
     matches!(
         identifier,
         "abstract"
@@ -1917,6 +1918,24 @@ fn rust_keyword(identifier: &str) -> bool {
             | "where"
             | "while"
             | "yield"
+            // The bundled grammar aliases these spellings to primitive_type in type positions.
+            | "bool"
+            | "char"
+            | "str"
+            | "f32"
+            | "f64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
     )
 }
 
@@ -4413,6 +4432,9 @@ mod tests {
     #[test]
     fn rust_identifier_edits_reparse_keywords_boundaries_and_custom_queries() {
         let cases = [
+            ("fn f(x: boool) {}", "fn f(x: bool) {}"),
+            ("fn f(x: bool) {}", "fn f(x: boool) {}"),
+            ("fn f(x: u1128) {}", "fn f(x: u128) {}"),
             (
                 "fn example() { let usae = 1; }\n",
                 "fn example() { let use = 1; }\n",
