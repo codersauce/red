@@ -37,6 +37,7 @@ mod display_layout;
 mod edit_batch;
 mod edit_history;
 mod explore_ui;
+mod file_vim;
 mod file_watch;
 mod inline_actions;
 mod inline_agent_outcomes;
@@ -74,8 +75,10 @@ mod session_manager;
 mod shell_command;
 mod signature_help;
 mod snippet;
+mod theme_browser;
 mod update;
 mod workspace_search;
+mod workspace_session;
 
 use std::{
     borrow::Cow,
@@ -142,8 +145,8 @@ use crate::{
     },
     dispatcher::Dispatcher,
     editing::{
-        apply_transactional_replacement, plain_line, reflow_text, text_object_kind_for_key,
-        CharacterMotion as ForwardCharacterMotion, MotionResolver, TextObjectKind, TextObjectScope,
+        apply_transactional_replacement, plain_line, reflow_text,
+        CharacterMotion as ForwardCharacterMotion, MotionResolver, TextObjectScope,
     },
     highlighter::{Highlighter, LanguageRegistry},
     indent::{self, IndentDecision},
@@ -168,7 +171,7 @@ use crate::{
         NotificationSource, NotificationTime, Severity,
     },
     plugin::{self, ComposerHandle, PickerHandle, PluginRegistry, RequestId, Runtime},
-    preferences::{PanelLayoutPreference, PreferencesStore},
+    preferences::{PanelLayoutPreference, PickerFilterKind, PickerFilterSlot, PreferencesStore},
     session::{
         capture_session_disk_fingerprint, detect_disk_divergence, read_session_disk_contents,
         RecoveryDivergence, SessionAnchorAffinity, SessionBufferSnapshot, SessionDiskFingerprint,
@@ -190,7 +193,10 @@ use crate::{
         TutorialDemoPanel, WelcomePanel, WhatsNewPanel,
     },
     undo::{AppliedTextEdit, CursorSnapshot, EditOrigin, RevertEdit, TextPosition, TextRange},
-    utils::{expand_user_path, get_workspace_path, normalized_file_path, same_file_path},
+    utils::{
+        expand_user_path, get_workspace_path, git_checkout_root, normalized_file_path,
+        same_file_path,
+    },
     whats_new::ReleaseNotes,
     window::{
         JumpEntry, JumpList, WindowDivider, WindowId, WindowManager, WindowManagerSnapshot,
@@ -844,17 +850,14 @@ fn command_available(command: &str) -> bool {
     };
     std::env::split_paths(&path).any(|directory| {
         let candidate = directory.join(command);
-        if candidate.is_file() {
-            return true;
-        }
         #[cfg(windows)]
-        {
-            ["exe", "cmd", "bat"]
+        let executable = candidate.is_file()
+            || ["exe", "cmd", "bat"]
                 .iter()
-                .any(|extension| candidate.with_extension(extension).is_file())
-        }
+                .any(|extension| candidate.with_extension(extension).is_file());
         #[cfg(not(windows))]
-        false
+        let executable = candidate.is_file();
+        executable
     })
 }
 const MACRO_MAX_REPLAY_DEPTH: usize = 20;
@@ -1001,6 +1004,12 @@ struct RenderedViewport {
     markdown_image_epoch: u64,
 }
 
+#[derive(Default)]
+struct FileMacroPlayback {
+    keys: vimlet::MacroPlayback<Event>,
+    previous_edit: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KeySignature {
     code: KeyCode,
@@ -1032,6 +1041,7 @@ enum VisualLineShiftDirection {
 
 #[derive(Debug)]
 struct PendingSemanticChange {
+    vimlet: bool,
     buffer_id: BufferId,
     base_revision: u64,
     events: Vec<Event>,
@@ -1050,12 +1060,6 @@ struct PendingSemanticRecipe {
 struct PendingSemanticRecipeToken {
     consumed_events: usize,
     step_count: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingMacroAction {
-    Record,
-    Play,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1078,18 +1082,6 @@ struct EditAnchor {
     char_index: usize,
     fallback: TextPosition,
     affinity: AnchorAffinity,
-}
-
-#[derive(Debug)]
-struct MacroRecording {
-    register: char,
-    events: Vec<Event>,
-}
-
-#[derive(Debug, Clone)]
-struct MacroReplayEvent {
-    event: Event,
-    depth: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2025,6 +2017,7 @@ pub enum PluginRequest {
     ClosePicker {
         id: i32,
     },
+    CloseComposer(ComposerHandle),
     /// The registry stopped `plugin` for the session; tell the user and close
     /// the dialogs whose callbacks it can no longer answer.
     PluginQuarantined {
@@ -2450,6 +2443,7 @@ impl PluginRequest {
             Self::UpdatePickerBusy { .. } => "UpdatePickerBusy",
             Self::UpdatePickerPreview { .. } => "UpdatePickerPreview",
             Self::ClosePicker { .. } => "ClosePicker",
+            Self::CloseComposer(_) => "CloseComposer",
             Self::PluginQuarantined { .. } => "PluginQuarantined",
             Self::PluginResultDropped { .. } => "PluginResultDropped",
             Self::BufferInsert { .. } => "BufferInsert",
@@ -2663,6 +2657,25 @@ impl PickerCallback {
     }
 }
 
+/// Actions from the built-in theme browser and its appearance settings.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub enum ThemeBrowserAction {
+    Open(Option<PickerHandle>),
+    BackToList,
+    Settings,
+    Choose(crate::theme::ThemeMode),
+    ToggleAutomatic,
+    Preview(Option<String>),
+    Save {
+        name: String,
+        slot: Option<crate::theme::ThemeMode>,
+        return_to_settings: bool,
+    },
+    Cancel {
+        return_to_settings: bool,
+    },
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 /// Semantic editor operation produced by keymaps, commands, UI, or plugins.
 ///
@@ -2670,6 +2683,9 @@ impl PickerCallback {
 /// serializes their execution through its event loop and canonical edit
 /// transaction boundary.
 pub enum Action {
+    /// A resolved modal command from file input. The host executes it against the active revision.
+    #[serde(skip)]
+    VimletInput(vimlet::Input),
     /// Starts an editor-owned pointer gesture in terminal-cell coordinates.
     MousePress {
         column: u16,
@@ -3086,6 +3102,7 @@ pub enum Action {
     /// Opens contextual, searchable keyboard help without replacing the active surface.
     KeyboardShortcuts,
     OpenSyntaxPicker,
+    ThemeBrowser(ThemeBrowserAction),
     SetSyntax(String),
     OpenWhatsNew,
     UpdateRed,
@@ -3237,6 +3254,7 @@ pub enum Action {
     Paste,
     PasteBefore,
     InsertBlock,
+    AppendBlock,
 
     InsertText {
         x: usize,
@@ -3717,6 +3735,7 @@ pub struct Editor {
 
     /// Domain sub-controller managing session recovery and snapshots
     session_manager: session_manager::SessionManager,
+    workspace_session: Option<crate::session::WorkspaceSession>,
 
     /// Domain sub-controller coordinating LSP document state and notifications
     lsp_coordinator: lsp_coordinator::LspCoordinator,
@@ -3753,8 +3772,8 @@ pub struct Editor {
     /// Recoverable configuration problems retained until explicitly acknowledged.
     config_diagnostics: Vec<ConfigDiagnostic>,
     config_diagnostics_acknowledged: bool,
-    /// Original configuration source and strict overrides reused by explicit language reloads.
-    language_config_path: PathBuf,
+    /// Original user configuration file, used by reloads and picker settings.
+    config_path: PathBuf,
     language_config_overrides: Vec<String>,
 
     /// Visual theme settings
@@ -3774,6 +3793,11 @@ pub struct Editor {
 
     /// Lazily spawned native companions owned by installed plugins.
     companion_manager: Arc<tokio::sync::Mutex<plugin::companion::CompanionManager>>,
+
+    terminal_appearance: Option<crate::theme::ThemeMode>,
+    committed_theme: String,
+    theme_preview_base: Option<Theme>,
+    terminal_theme_errors: [Option<String>; 2],
 
     /// Syntax highlighting engine
     highlighter: Highlighter,
@@ -3984,19 +4008,14 @@ pub struct Editor {
     pending_select_action: Option<ActionOnSelection>,
 
     /// Partially entered visual-mode text object, such as `i` in `viw`.
-    pending_visual_text_object_scope: Option<TextObjectScope>,
 
     /// Partially entered normal-mode Vim operator, such as `d` in `diw`.
-    pending_operator: Option<PendingOperator>,
 
     /// Partially entered character motion, such as f or F followed by a target.
-    pending_character_motion: Option<PendingCharacterMotion>,
 
     /// Last completed character search, used by the reverse-repeat binding.
-    last_character_motion: Option<(ForwardCharacterMotion, char)>,
 
     /// Whether Normal-mode `r` is waiting for its replacement character.
-    pending_replace: bool,
 
     /// Executed actions
     actions: Vec<Action>,
@@ -4007,16 +4026,12 @@ pub struct Editor {
     /// the edit transaction returns to a stable Normal-mode boundary.
     last_semantic_change: Option<SemanticChange>,
     pending_semantic_change: Option<PendingSemanticChange>,
+    file_vim: Box<file_vim::FileVim>,
     replaying_semantic_change: bool,
 
     /// Vim-style macro state. Register contents are stored as editable key notation;
     /// `events` is only the in-progress recording.
-    pending_macro_action: Option<PendingMacroAction>,
-    macro_recording: Option<MacroRecording>,
-    last_played_macro: Option<char>,
-    macro_replay_depth: usize,
-    macro_instructions_remaining: usize,
-    macro_replay_queue: VecDeque<MacroReplayEvent>,
+    macro_playback: Option<FileMacroPlayback>,
 
     /// Buffer-local, file-global, and special Vim marks. Anchors use flat Unicode
     /// character coordinates and are transformed at the canonical edit boundary.
@@ -4373,7 +4388,12 @@ impl DetachedEditorCore {
                     Event::Paste(std::mem::take(&mut self.pending_paste))
                 }
                 event => {
-                    self.pending_paste.clear();
+                    if !matches!(
+                        event,
+                        crate::headless::InputEvent::TerminalAppearance { .. }
+                    ) {
+                        self.pending_paste.clear();
+                    }
                     detached_input_to_crossterm(event)
                 }
             };
@@ -4544,6 +4564,7 @@ impl DetachedEditorCore {
     }
 
     pub fn client_disconnected(&mut self) {
+        self.editor.set_terminal_appearance(None);
         self.client_clipboard.set_attached(false);
         self.editor.mouse_selection.gesture = None;
         self.editor.mouse_selection.last_click = None;
@@ -4699,6 +4720,9 @@ fn detached_input_to_crossterm(event: crate::headless::InputEvent) -> Event {
         crate::headless::InputEvent::Paste { text }
         | crate::headless::InputEvent::PasteChunk { text, .. } => Event::Paste(text),
         crate::headless::InputEvent::Mouse { event } => Event::Mouse(event),
+        crate::headless::InputEvent::TerminalAppearance { appearance } => {
+            Event::TerminalAppearance(appearance)
+        }
         crate::headless::InputEvent::Key {
             code,
             modifiers,
@@ -5314,60 +5338,6 @@ impl From<Mode> for ContentKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EditOperator {
-    Delete,
-    Change,
-    Yank,
-    Comment,
-    Format,
-    Lowercase,
-    Uppercase,
-    ToggleCase,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingOperatorStep {
-    Operator,
-    GPrefix,
-    FindForward,
-    TillForward,
-    FindBackward,
-    TillBackward,
-    StructuralMotion { backward: bool },
-    TextObjectScope(TextObjectScope),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PendingOperator {
-    operator: EditOperator,
-    step: PendingOperatorStep,
-    operator_count: u16,
-    motion_count: Option<u16>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PendingCharacterMotion {
-    kind: ForwardCharacterMotion,
-    count: u16,
-}
-
-impl PendingOperator {
-    fn new(operator: EditOperator, operator_count: u16) -> Self {
-        Self {
-            operator,
-            step: PendingOperatorStep::Operator,
-            operator_count,
-            motion_count: None,
-        }
-    }
-
-    fn count(self) -> u16 {
-        self.operator_count
-            .saturating_mul(self.motion_count.unwrap_or(1))
-    }
-}
-
 fn structural_motion_kind(key: char) -> Option<SyntaxObjectKind> {
     match key {
         'm' => Some(SyntaxObjectKind::Call),
@@ -5383,21 +5353,6 @@ fn structural_motion_label(key: char) -> &'static str {
         'f' => "functions",
         'c' => "classes",
         _ => unreachable!("validated structural motion key"),
-    }
-}
-
-impl EditOperator {
-    fn as_str(self) -> &'static str {
-        match self {
-            EditOperator::Delete => "d",
-            EditOperator::Change => "c",
-            EditOperator::Yank => "y",
-            EditOperator::Comment => "gc",
-            EditOperator::Format => "gq",
-            EditOperator::Lowercase => "gu",
-            EditOperator::Uppercase => "gU",
-            EditOperator::ToggleCase => "g~",
-        }
     }
 }
 
@@ -5481,20 +5436,20 @@ impl Editor {
 
     /// Records the exact configuration inputs that explicit language reloads must reuse.
     pub fn set_language_reload_source(&mut self, path: PathBuf, overrides: Vec<String>) {
-        self.language_config_path = path;
+        self.config_path = path;
         self.language_config_overrides = overrides;
     }
 
     /// Atomically replaces language definitions while retaining unrelated live LSP clients.
     pub async fn reload_languages(&mut self) -> anyhow::Result<usize> {
         let mut loaded =
-            Config::load_user_file(&self.language_config_path, &self.language_config_overrides)?;
+            Config::load_user_file(&self.config_path, &self.language_config_overrides)?;
         anyhow::ensure!(
             loaded.recovery != ConfigRecovery::WholeFileFallback,
             "configuration is invalid; the previous languages remain active"
         );
         let config_dir = self
-            .language_config_path
+            .config_path
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(Config::config_dir);
@@ -5793,11 +5748,7 @@ impl Editor {
 
     fn is_waiting_for_key_sequence(&self) -> bool {
         self.waiting_key_action.is_some()
-            || self.pending_operator.is_some()
-            || self.pending_character_motion.is_some()
-            || self.pending_replace
-            || self.pending_visual_text_object_scope.is_some()
-            || self.pending_macro_action.is_some()
+            || self.file_vim.pending()
             || self.pending_mark_action.is_some()
             || self.repeater.is_some()
     }
@@ -5942,6 +5893,7 @@ impl Editor {
             open_file_watcher: Box::default(),
             file_picker_cache: Arc::default(),
             session_manager,
+            workspace_session: None,
             lsp_coordinator,
             agent_manager,
             agent_edit_decisions: Default::default(),
@@ -5957,10 +5909,14 @@ impl Editor {
             inline_history: InlineHistory::default(),
             inline_history_browser: None,
             lsp,
+            committed_theme: config.theme.clone(),
+            terminal_appearance: None,
+            theme_preview_base: None,
+            terminal_theme_errors: [None, None],
             config,
             config_diagnostics: Vec::new(),
             config_diagnostics_acknowledged: true,
-            language_config_path: Config::path("config.toml"),
+            config_path: Config::path("config.toml"),
             language_config_overrides: Vec::new(),
             theme,
             statusline_git_cache: StatuslineGitCache {
@@ -6050,21 +6006,12 @@ impl Editor {
             keymap_hint_deadline: None,
             keymap_hints_visible: false,
             pending_select_action: None,
-            pending_visual_text_object_scope: None,
-            pending_operator: None,
-            pending_character_motion: None,
-            last_character_motion: None,
-            pending_replace: false,
             actions: vec![],
             last_semantic_change: None,
             pending_semantic_change: None,
+            file_vim: Default::default(),
             replaying_semantic_change: false,
-            pending_macro_action: None,
-            macro_recording: None,
-            last_played_macro: None,
-            macro_replay_depth: 0,
-            macro_instructions_remaining: 0,
-            macro_replay_queue: VecDeque::new(),
+            macro_playback: None,
             pending_mark_action: None,
             local_marks: HashMap::new(),
             global_marks: HashMap::new(),
@@ -6292,7 +6239,7 @@ impl Editor {
         }
 
         self.finish_welcome();
-        self.release_current_dialog_callbacks(runtime);
+        self.release_current_dialog_callbacks(runtime).await;
         self.current_dialog = None;
         self.sync_to_window();
         let original_window_layout = self.window_manager.snapshot();
@@ -6338,7 +6285,7 @@ impl Editor {
             log!("could not persist guided-tour progress: {error}");
         }
 
-        self.release_current_dialog_callbacks(runtime);
+        self.release_current_dialog_callbacks(runtime).await;
         self.current_dialog = None;
         if let Some(index) = self
             .buffer_manager
@@ -10920,6 +10867,11 @@ impl Editor {
         };
 
         match request.call {
+            EditorToolCall::PluginCommand { .. }
+            | EditorToolCall::PluginHelp { .. }
+            | EditorToolCall::PluginCheck { .. } => {
+                self.prepare_agent_plugin(&request, runtime)?.await
+            }
             EditorToolCall::LspStatus { .. }
             | EditorToolCall::LspDiagnostics { .. }
             | EditorToolCall::LspPrepareRename { .. }
@@ -11341,9 +11293,11 @@ impl Editor {
                 false,
                 Duration::from_millis(300),
             ),
-            EditorToolCall::GetEditorState {} | EditorToolCall::RunEditorAction { .. } => {
-                (None, None, false, Duration::ZERO)
-            }
+            EditorToolCall::PluginCommand { .. }
+            | EditorToolCall::PluginHelp { .. }
+            | EditorToolCall::PluginCheck { .. }
+            | EditorToolCall::GetEditorState {}
+            | EditorToolCall::RunEditorAction { .. } => (None, None, false, Duration::ZERO),
         };
         let Some(path) = path else {
             return Ok(delay);
@@ -11502,6 +11456,8 @@ impl Editor {
         )?;
         self.stdout
             .execute(terminal::Clear(terminal::ClearType::All))?;
+
+        crate::terminal_input::start_appearance_reports(&mut self.stdout)?;
 
         // Crossterm installs its SIGWINCH listener lazily on the first poll.
         // Register it before plugin startup so pane resizes during awaited
@@ -11697,6 +11653,15 @@ impl Editor {
         while let Some(request) = runtime.try_recv_request() {
             match request {
                 PluginRequest::SetPluginStorage { plugin, key, value } => {
+                    if plugin == "session_restore"
+                        && key == "latest"
+                        && self
+                            .workspace_session
+                            .as_ref()
+                            .is_some_and(|session| !session.owns_workspace())
+                    {
+                        continue;
+                    }
                     let key = scoped_plugin_storage_key(&plugin, &key);
                     storage_updates.push((plugin, key, value));
                 }
@@ -12008,6 +11973,13 @@ impl Editor {
             if let Some(pending) = self.agent_manager.try_recv_tool_request() {
                 if matches!(pending.request.call, EditorToolCall::InlineContext { .. }) {
                     self.dispatch_inline_context_request(pending);
+                } else if matches!(
+                    pending.request.call,
+                    EditorToolCall::PluginCommand { .. }
+                        | EditorToolCall::PluginHelp { .. }
+                        | EditorToolCall::PluginCheck { .. }
+                ) {
+                    self.dispatch_agent_plugin(pending, runtime);
                 } else if pending.request.call.is_lsp() {
                     self.dispatch_agent_lsp(pending, buffer, runtime).await;
                 } else if self.config.agent.follow_tool_calls {
@@ -13147,7 +13119,7 @@ impl Editor {
                     if id == 802 {
                         self.remove_legacy_agent_picker_history();
                     }
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = Some(Box::new(AgentComposer::new(
                         self, title, id, query, history, owner,
                     )));
@@ -13171,7 +13143,7 @@ impl Editor {
                     if owner == "agent" {
                         self.remove_legacy_agent_picker_history();
                     }
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = Some(Box::new(AgentComposer::new_callback(
                         self, title, query, history, handle,
                     )));
@@ -13191,7 +13163,7 @@ impl Editor {
                         needs_render = true;
                         continue;
                     }
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = Some(Box::new(InputPrompt::new_callback(
                         self, title, initial, handle,
                     )));
@@ -13204,12 +13176,12 @@ impl Editor {
                     options,
                 } => {
                     let history_key = Self::picker_history_key(&title, Some(id));
+                    self.release_current_dialog_callbacks(runtime).await;
                     let mut picker = Picker::new_dynamic(title, self, items, id, options);
                     if let Some(history_key) = history_key {
                         let history = self.picker_history(&history_key).to_vec();
                         picker.set_history(history_key, history);
                     }
-                    self.release_current_dialog_callbacks(runtime);
                     self.current_dialog = Some(Box::new(picker));
                     needs_render = true;
                 }
@@ -13246,13 +13218,21 @@ impl Editor {
                                 .then(|| (path.clone(), buffer.contents_snapshot()))
                         })
                         .collect();
+                    let reset_filters = owner == "project_search"
+                        && options.actions.iter().any(|action| {
+                            action.action == Picker::RESET_FILTERS_ACTION
+                                && action.key == Picker::RESET_FILTERS_KEY
+                        });
+                    self.release_current_dialog_callbacks(runtime).await;
                     let mut picker = Picker::new_callback(title, self, items, handle, options);
+                    if reset_filters {
+                        picker.enable_filter_reset();
+                    }
                     picker.set_location_preview_contents(preview_contents);
                     if let Some(history_key) = history_key {
                         let history = self.picker_history(&history_key).to_vec();
                         picker.set_history(history_key, history);
                     }
-                    self.release_current_dialog_callbacks(runtime);
                     self.current_dialog = Some(Box::new(picker));
                     needs_render = true;
                 }
@@ -13272,7 +13252,7 @@ impl Editor {
                         needs_render = true;
                         continue;
                     }
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = Some(Box::new(Confirmation::new_callback_with_options(
                         self, title, message, handle, options,
                     )));
@@ -13326,7 +13306,30 @@ impl Editor {
                         .as_ref()
                         .is_some_and(|dialog| dialog.picker_id() == Some(id))
                     {
-                        self.release_current_dialog_callbacks(runtime);
+                        if self.theme_preview_base.is_some() {
+                            self.handle_theme_browser_action(
+                                &ThemeBrowserAction::Cancel {
+                                    return_to_settings: false,
+                                },
+                                buffer,
+                                runtime,
+                            )
+                            .await?;
+                        } else {
+                            self.release_current_dialog_callbacks(runtime).await;
+                            self.current_dialog = None;
+                            needs_render = true;
+                        }
+                    }
+                }
+                PluginRequest::CloseComposer(handle) => {
+                    if self
+                        .current_dialog
+                        .as_ref()
+                        .and_then(|d| d.composer_handle())
+                        == Some(handle)
+                    {
+                        self.release_current_dialog_callbacks(runtime).await;
                         self.current_dialog = None;
                         needs_render = true;
                     }
@@ -13347,7 +13350,7 @@ impl Editor {
                                 .composer_handle()
                                 .is_some_and(|handle| composers.contains(&handle))
                     }) {
-                        self.release_current_dialog_callbacks(runtime);
+                        self.release_current_dialog_callbacks(runtime).await;
                         self.current_dialog = None;
                     }
                     self.publish_plugin_quarantine(&plugin, &stage, &path, &diagnostic);
@@ -13657,16 +13660,24 @@ impl Editor {
                     key,
                     request_id,
                 } => {
-                    let value = plugin_storage_value(&self.preferences, &plugin, &key)
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null);
+                    let value =
+                        if let Some(slot) = self.project_search_filter_slot(&plugin, &key) {
+                            slot.load().filter(Value::is_object)
+                        } else {
+                            plugin_storage_value(&self.preferences, &plugin, &key).cloned()
+                        }
+                        .unwrap_or(Value::Null);
                     self.plugin_registry
                         .resolve_request(runtime, request_id, json!({ "value": value }))
                         .await?;
                 }
                 PluginRequest::SetPluginStorage { plugin, key, value } => {
-                    let key = scoped_plugin_storage_key(&plugin, &key);
-                    self.preferences.set_plugin_storage(&plugin, &key, value)?;
+                    if let Some(slot) = self.project_search_filter_slot(&plugin, &key) {
+                        slot.save(value);
+                    } else {
+                        let key = scoped_plugin_storage_key(&plugin, &key);
+                        self.preferences.set_plugin_storage(&plugin, &key, value)?;
+                    }
                 }
                 PluginRequest::GetEditorState { request_id } => {
                     let snapshot = self.editor_state_snapshot();
@@ -14609,6 +14620,14 @@ impl Editor {
     ) -> anyhow::Result<ProcessedEvent> {
         let _span =
             perf::enabled().then(|| perf::PerfSpan::with_detail("editor:input", format!("{ev:?}")));
+        if let Event::TerminalAppearance(appearance) = ev {
+            self.set_terminal_appearance(Some(appearance.into()));
+            self.resolve_terminal_theme(buffer, runtime).await?;
+            return Ok(ProcessedEvent::default());
+        }
+        if matches!(ev, Event::FocusGained) && self.terminal_active {
+            crate::terminal_input::query_appearance(&mut self.stdout)?;
+        }
         self.rpc_commands.interrupt(&ev);
         if matches!(
             ev,
@@ -14704,7 +14723,7 @@ impl Editor {
         let started_with_panel_focus = self.panel_manager.focused_panel_id().is_some();
         let started_in_normal = self.is_normal();
         let semantic_can_start = started_in_normal || self.is_visual();
-        let was_recording_macro = self.macro_recording.is_some();
+        let was_recording_macro = self.file_vim.session.recording().is_some();
         let resolve_span = perf::PerfSpan::start("event:resolve_action");
         let mut action = self.handle_event_with_runtime(&ev, Some(runtime))?;
         if started_with_panel_focus {
@@ -14725,7 +14744,7 @@ impl Editor {
             }
         }
         if !sensitive_input {
-            if was_recording_macro && self.macro_recording.is_some() {
+            if was_recording_macro && self.file_vim.session.recording().is_some() {
                 self.record_macro_event(&ev);
             }
             self.record_semantic_change_event(
@@ -14844,7 +14863,7 @@ impl Editor {
         ) && self.is_normal()
             && self.current_dialog.is_none()
             && self.waiting_key_action.is_none()
-            && self.pending_operator.is_none()
+            && !self.file_vim.pending()
             && self.divider_drag.is_none()
             && self.pane_resize_mode.is_none()
             && !self.workspace_manager.is_active()
@@ -15106,6 +15125,7 @@ impl Editor {
                 return;
             }
             self.pending_semantic_change = Some(PendingSemanticChange {
+                vimlet: false,
                 buffer_id: self.current_buffer().id(),
                 base_revision: self.current_buffer().revision(),
                 events: Vec::new(),
@@ -15120,7 +15140,15 @@ impl Editor {
 
     fn key_action_repeats_last_change(action: &KeyAction) -> bool {
         match action {
-            KeyAction::Single(Action::RepeatLastChange) => true,
+            KeyAction::Single(Action::RepeatLastChange)
+            | KeyAction::Single(Action::VimletInput(vimlet::Input {
+                binding:
+                    vimlet::Binding::Command(vimlet::Command {
+                        action: vimlet::Action::History(_),
+                        ..
+                    }),
+                ..
+            })) => true,
             KeyAction::Multiple(actions) => actions
                 .iter()
                 .any(|action| matches!(action, Action::RepeatLastChange)),
@@ -15130,11 +15158,30 @@ impl Editor {
     }
 
     fn record_macro_event(&mut self, event: &Event) {
-        let Some(recording) = &mut self.macro_recording else {
-            return;
-        };
-        if Self::macro_event_notation(event).is_some() {
-            recording.events.push(event.clone());
+        if let Some(key) = Self::file_macro_key(event) {
+            if let Err(error) = self.file_vim.session.record_key(&key) {
+                self.set_legacy_message(Some(error.to_string()));
+            }
+        }
+    }
+
+    fn file_macro_key(event: &Event) -> Option<vimlet::Key> {
+        let notation = Self::macro_event_notation(event)?;
+        let Event::Key(key) = event else { return None };
+        Some(crate::keyboard::modal_key(*key).unwrap_or(vimlet::Key::Named(notation)))
+    }
+
+    fn file_macro_notation(key: &vimlet::Key) -> String {
+        use vimlet::Key;
+        match key {
+            Key::Char('<') => "<lt>".into(),
+            Key::Char(c) => c.to_string(),
+            Key::Ctrl(c) => format!("<C-{c}>"),
+            Key::Enter => "<CR>".into(),
+            Key::Escape => "<Esc>".into(),
+            Key::Backspace => "<BS>".into(),
+            Key::Text(text) | Key::Named(text) => text.clone(),
+            other => format!("<{other:?}>"),
         }
     }
 
@@ -15152,11 +15199,7 @@ impl Editor {
 
         let pending_input = !self.is_normal()
             || self.waiting_key_action.is_some()
-            || self.pending_operator.is_some()
-            || self.pending_character_motion.is_some()
-            || self.pending_replace
-            || self.pending_visual_text_object_scope.is_some()
-            || self.pending_macro_action.is_some()
+            || self.file_vim.pending()
             || self.pending_mark_action.is_some()
             || self.repeater.is_some()
             || self.transaction_active();
@@ -15169,6 +15212,12 @@ impl Editor {
             .take()
             .expect("completed semantic change must exist");
         if self.current_buffer().revision() != change.base_revision && !change.events.is_empty() {
+            if change.vimlet {
+                return;
+            }
+            self.file_vim
+                .session
+                .record_host_change(file_vim::REPEAT_HOST_CHANGE);
             self.last_semantic_change = Some(if let Some(mut recipe) = change.repeat_recipe {
                 recipe.steps.extend(
                     change
@@ -15276,10 +15325,10 @@ impl Editor {
         Self::key_signature(ev).is_some()
             && self.is_normal()
             && self.repeater.is_none()
-            && self.pending_operator.is_none()
+            && !self.file_vim.pending()
             && self.waiting_key_action.is_none()
-            && self.macro_recording.is_none()
-            && self.macro_replay_depth == 0
+            && self.file_vim.session.recording().is_none()
+            && self.macro_playback.is_none()
             && !self.replaying_semantic_change
             && !matches!(action, KeyAction::Repeating(_, _))
             && Self::key_action_is_pure_motion(action)
@@ -15555,22 +15604,6 @@ impl Editor {
         Ok(quit)
     }
 
-    #[inline(never)]
-    fn replay_last_semantic_change<'a>(
-        &'a mut self,
-        buffer: &'a mut RenderBuffer,
-        runtime: &'a mut Runtime,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move {
-            let Some(change) = self.last_semantic_change.clone() else {
-                self.set_legacy_message(Some("no change to repeat".to_string()));
-                return Ok(());
-            };
-
-            self.replay_semantic_change(change, buffer, runtime).await
-        })
-    }
-
     fn replay_semantic_change<'a>(
         &'a mut self,
         change: SemanticChange,
@@ -15679,47 +15712,53 @@ impl Editor {
     async fn play_macro(
         &mut self,
         register: char,
+        count: u16,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
-        let Some(register) = normalize_macro_register(register) else {
-            self.set_legacy_message(Some("macro register must be a letter or digit".to_string()));
+        let Some(keys) = self.file_vim.session.macro_keys(register) else {
+            if let Some(playback) = &mut self.macro_playback {
+                playback.keys.cancel();
+            }
+            let message = if register == '@' {
+                "no previously played macro".into()
+            } else {
+                format!("macro register @{register} is empty")
+            };
+            self.set_legacy_message(Some(message));
             return Ok(());
         };
-        let depth = self.macro_replay_depth.saturating_add(1);
-        if depth > MACRO_MAX_REPLAY_DEPTH {
+        let mut events = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let vimlet::Key::Text(text) = key {
+                events.push(Event::Paste(text));
+            } else {
+                events.extend(Self::macro_events_from_notation(
+                    &Self::file_macro_notation(&key),
+                )?);
+            }
+        }
+
+        let nested = self.macro_playback.is_some();
+        let playback = self
+            .macro_playback
+            .get_or_insert_with(|| FileMacroPlayback {
+                keys: vimlet::MacroPlayback::with_limits(vimlet::Limits {
+                    macro_depth: MACRO_MAX_REPLAY_DEPTH,
+                    macro_steps: MACRO_MAX_REPLAY_EVENTS,
+                    ..vimlet::Limits::default()
+                }),
+                previous_edit: None,
+            });
+        if playback.keys.push(events, usize::from(count)).is_err() {
             self.set_legacy_message(Some(format!(
                 "macro recursion limit ({MACRO_MAX_REPLAY_DEPTH}) reached"
             )));
             return Ok(());
         }
-        let Some(content) = self.registers.get(&register) else {
-            self.set_legacy_message(Some(format!("macro register @{register} is empty")));
-            return Ok(());
-        };
-        let events = match Self::macro_events_from_notation(&content.text) {
-            Ok(events) => events,
-            Err(error) => {
-                self.set_legacy_message(Some(error.to_string()));
-                return Ok(());
-            }
-        };
-
-        self.last_played_macro = Some(register);
-
-        for event in events.into_iter().rev() {
-            self.macro_replay_queue
-                .push_front(MacroReplayEvent { event, depth });
-        }
-
-        // A nested @ invocation only expands the active replay queue. The outermost
-        // invocation owns the iterative driver, so self-recursive registers cannot
-        // consume the async call stack before the deterministic limits fire.
-        if self.macro_replay_depth > 0 {
+        if nested {
             return Ok(());
         }
-
-        self.macro_instructions_remaining = MACRO_MAX_REPLAY_EVENTS;
         self.drain_macro_replay(buffer, runtime).await
     }
 
@@ -15729,22 +15768,21 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         let result = async {
-            while let Some(replay) = self.macro_replay_queue.pop_front() {
+            while let Some(playback) = &mut self.macro_playback {
+                let event = match playback.keys.next_key() {
+                    Ok(Some(event)) => event,
+                    Ok(None) => break,
+                    Err(_) => {
+                        self.set_legacy_message(Some(format!(
+                            "macro instruction limit ({MACRO_MAX_REPLAY_EVENTS}) reached"
+                        )));
+                        break;
+                    }
+                };
                 let checkpoint = self.rpc_command_checkpoint();
-                if self.macro_instructions_remaining == 0 {
-                    self.set_legacy_message(Some(format!(
-                        "macro instruction limit ({MACRO_MAX_REPLAY_EVENTS}) reached"
-                    )));
-                    self.macro_replay_queue.clear();
-                    break;
-                }
-                self.macro_instructions_remaining -= 1;
-                self.macro_replay_depth = replay.depth;
-                if let Some(action) =
-                    self.handle_event_with_runtime(&replay.event, Some(runtime))?
-                {
+                if let Some(action) = self.handle_event_with_runtime(&event, Some(runtime))? {
                     if self
-                        .handle_resolved_key_action(&replay.event, &action, buffer, runtime)
+                        .handle_resolved_key_action(&event, &action, buffer, runtime)
                         .await?
                     {
                         anyhow::bail!("macro attempted to quit the editor");
@@ -15761,8 +15799,7 @@ impl Editor {
             Ok(())
         }
         .await;
-        self.macro_replay_depth = 0;
-        self.macro_replay_queue.clear();
+        self.macro_playback = None;
         result
     }
 
@@ -15824,6 +15861,7 @@ impl Editor {
                     "Esc" => (KeyCode::Esc, KeyModifiers::NONE),
                     "CR" | "Enter" => (KeyCode::Enter, KeyModifiers::NONE),
                     "BS" => (KeyCode::Backspace, KeyModifiers::NONE),
+                    "Delete" => (KeyCode::Delete, KeyModifiers::NONE),
                     "Tab" => (KeyCode::Tab, KeyModifiers::NONE),
                     "S-Tab" => (KeyCode::BackTab, KeyModifiers::SHIFT),
                     "Up" => (KeyCode::Up, KeyModifiers::NONE),
@@ -17493,9 +17531,7 @@ impl Editor {
             self.waiting_command = None;
             self.clear_keymap_hints();
             self.repeater = None;
-            self.pending_operator = None;
-            self.pending_character_motion = None;
-            self.pending_visual_text_object_scope = None;
+            self.file_vim.cancel_pending();
         }
 
         if self.waiting_key_action.is_some() && matches!(ev, Event::Mouse(_)) {
@@ -19795,6 +19831,18 @@ impl Editor {
         self.preferences.picker_history(key)
     }
 
+    pub(crate) fn file_picker_filter_slot(&self, search_dir: &Path) -> PickerFilterSlot {
+        self.preferences
+            .picker_filter_slot(search_dir, PickerFilterKind::Files)
+    }
+
+    fn project_search_filter_slot(&self, plugin: &str, key: &str) -> Option<PickerFilterSlot> {
+        (plugin == "project_search" && key == "filters").then(|| {
+            self.preferences
+                .picker_filter_slot(&get_workspace_path(), PickerFilterKind::Content)
+        })
+    }
+
     fn picker_history_key(title: &Option<String>, id: Option<i32>) -> Option<String> {
         id.map(|id| format!("picker:{id}")).or_else(|| {
             title
@@ -19804,7 +19852,20 @@ impl Editor {
         })
     }
 
-    fn release_current_dialog_callbacks(&mut self, runtime: &mut Runtime) {
+    async fn release_current_dialog_callbacks(&mut self, runtime: &mut Runtime) {
+        if self.theme_preview_base.is_some() {
+            let restored = self.restore_theme_preview();
+            let changed = self.apply_terminal_preference();
+            if restored || changed {
+                let name = self.committed_theme.clone();
+                if let Err(error) = self
+                    .notify_theme_browser_change(runtime, &name, false)
+                    .await
+                {
+                    log!("failed to notify plugins of restored theme: {error:#}");
+                }
+            }
+        }
         if let Some(handle) = self
             .current_dialog
             .as_ref()
@@ -19967,120 +20028,12 @@ impl Editor {
     }
 
     fn handle_visual_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
-        if self.pending_replace {
-            return self.handle_replace_event(ev);
+        if let Some(input) = self.file_prefix_input(ev) {
+            return Some(input);
         }
-
-        if self.pending_visual_text_object_scope.is_some() {
-            return self.handle_visual_text_object_event(ev);
-        }
-
-        if let Some(action) = self.handle_character_motion_event(ev) {
-            return Some(action);
-        }
-
-        if let Some(action) = self.handle_replace_event(ev) {
-            return Some(action);
-        }
-
-        if let Some(action) = self.handle_visual_text_object_event(ev) {
-            return Some(action);
-        }
-
         let visual = self.visual_key_mappings();
-        self.event_to_key_action(&visual, ev)
-    }
-
-    fn handle_visual_text_object_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
-        if !matches!(self.mode, Mode::Visual) {
-            return None;
-        }
-
-        let Event::Key(KeyEvent { code, .. }) = ev else {
-            return None;
-        };
-
-        if *code == KeyCode::Esc {
-            self.pending_visual_text_object_scope = None;
-            self.waiting_command = None;
-            return None;
-        }
-
-        if let Some(scope) = self.pending_visual_text_object_scope.take() {
-            let KeyCode::Char(c) = code else {
-                return self.pending_visual_text_object_invalid();
-            };
-
-            self.waiting_command = None;
-            if let Some(kind) = SyntaxObjectKind::for_text_object_key(*c) {
-                let Some(object) = self.syntax_text_object(scope, kind) else {
-                    if self.last_error.is_none() {
-                        self.set_legacy_message(Some("text object not found".to_string()));
-                    }
-                    return Some(KeyAction::None);
-                };
-                let selected = if object.linewise {
-                    self.select_linewise_text_range(self.linewise_text_object_range(object.range))
-                } else {
-                    self.select_text_range(object.range)
-                };
-                if selected {
-                    return Some(KeyAction::Single(Action::Refresh));
-                }
-                self.set_legacy_message(Some("text object not found".to_string()));
-                return Some(KeyAction::None);
-            }
-            let Some(kind) = text_object_kind_for_key(*c) else {
-                if *c == '%' {
-                    let Some(range) = self.matchit_select_around_range() else {
-                        self.set_legacy_message(Some("text object not found".to_string()));
-                        return Some(KeyAction::None);
-                    };
-                    if self.select_text_range(range) {
-                        return Some(KeyAction::Single(Action::Refresh));
-                    }
-                    self.set_legacy_message(Some("text object not found".to_string()));
-                    return Some(KeyAction::None);
-                }
-                return self.pending_visual_text_object_invalid();
-            };
-
-            let count = self.repeater.take().unwrap_or(1);
-            let Some(range) = self.text_object_range_with_count(scope, kind, count) else {
-                self.set_legacy_message(Some("text object not found".to_string()));
-                return Some(KeyAction::None);
-            };
-
-            if kind == TextObjectKind::Paragraph && self.select_linewise_text_range(range) {
-                return Some(KeyAction::Single(Action::Refresh));
-            }
-            if self.select_text_range(range) {
-                return Some(KeyAction::Single(Action::Refresh));
-            }
-            self.set_legacy_message(Some("text object not found".to_string()));
-            return Some(KeyAction::None);
-        }
-
-        let KeyCode::Char(c) = code else {
-            return None;
-        };
-
-        let scope = match c {
-            'i' => TextObjectScope::Inner,
-            'a' => TextObjectScope::Around,
-            _ => return None,
-        };
-
-        self.pending_visual_text_object_scope = Some(scope);
-        self.waiting_command = Some(c.to_string());
-        Some(KeyAction::None)
-    }
-
-    fn pending_visual_text_object_invalid(&mut self) -> Option<KeyAction> {
-        self.pending_visual_text_object_scope = None;
-        self.waiting_command = None;
-        self.set_legacy_message(Some("invalid text object".to_string()));
-        Some(KeyAction::None)
+        let mapping = self.event_to_key_action(&visual, ev)?;
+        Some(self.file_binding(ev, mapping))
     }
 
     fn handle_waiting_command(&mut self, ka: KeyAction, ev: &event::Event) -> Option<KeyAction> {
@@ -20127,6 +20080,20 @@ impl Editor {
                     }
                     // Otherwise insert normally
                     Ok(KeyAction::Single(Action::InsertCharAtCursorPos(c)).into())
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Delete
+                    if self.file_vim.inserting() && event.modifiers.is_empty() =>
+                {
+                    let key = crate::keyboard::modal_key(*event).expect("supported insert key");
+                    Ok(Some(KeyAction::Single(Action::VimletInput(
+                        vimlet::Input::key(key),
+                    ))))
                 }
                 _ => Ok(None),
             },
@@ -20281,20 +20248,11 @@ impl Editor {
             }
         }
 
-        if self.pending_replace {
-            return self.handle_replace_event(ev);
+        if self.file_vim.state.awaiting_macro_register() {
+            return self.handle_macro_event(ev);
         }
-
-        if let Some(action) = self.handle_operator_event(ev) {
-            return Some(action);
-        }
-
-        if let Some(action) = self.handle_character_motion_event(ev) {
-            return Some(action);
-        }
-
-        if let Some(action) = self.handle_replace_event(ev) {
-            return Some(action);
+        if let Some(input) = self.file_prefix_input(ev) {
+            return Some(input);
         }
 
         if let Some(action) = self.handle_mark_event(ev) {
@@ -20306,52 +20264,8 @@ impl Editor {
         }
 
         let normal = self.config.keys.normal.clone();
-        self.event_to_key_action(&normal, ev)
-    }
-
-    fn handle_replace_event(&mut self, event: &Event) -> Option<KeyAction> {
-        let Event::Key(KeyEvent {
-            code,
-            modifiers,
-            kind: KeyEventKind::Press | KeyEventKind::Repeat,
-            ..
-        }) = event
-        else {
-            return None;
-        };
-        if self.pending_replace {
-            self.pending_replace = false;
-            self.waiting_command = None;
-            if *code == KeyCode::Esc {
-                self.repeater = None;
-                return Some(KeyAction::None);
-            }
-            if !matches!(*modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
-                self.set_legacy_message(Some("replacement must be a character".to_string()));
-                self.repeater = None;
-                return Some(KeyAction::None);
-            }
-            let KeyCode::Char(character) = code else {
-                self.set_legacy_message(Some("replacement must be a character".to_string()));
-                self.repeater = None;
-                return Some(KeyAction::None);
-            };
-            return Some(KeyAction::Single(if self.is_visual() {
-                self.repeater = None;
-                Action::ReplaceSelection(*character)
-            } else {
-                Action::ReplaceCharsAtCursor {
-                    character: *character,
-                    count: self.repeater.take().unwrap_or(1),
-                }
-            }));
-        }
-        if *code == KeyCode::Char('r') && *modifiers == KeyModifiers::NONE {
-            self.pending_replace = true;
-            self.waiting_command = Some("r".to_string());
-            return Some(KeyAction::None);
-        }
-        None
+        let mapping = self.event_to_key_action(&normal, ev)?;
+        Some(self.file_binding(ev, mapping))
     }
 
     fn handle_mark_event(&mut self, event: &Event) -> Option<KeyAction> {
@@ -20436,7 +20350,9 @@ impl Editor {
             return None;
         };
 
-        if self.macro_recording.is_some()
+        if self.file_vim.session.recording().is_some()
+            && self.macro_playback.is_none()
+            && !self.file_vim.state.awaiting_macro_register()
             && *code == KeyCode::Char('q')
             && *modifiers == KeyModifiers::NONE
         {
@@ -20444,700 +20360,66 @@ impl Editor {
             return Some(KeyAction::None);
         }
 
-        if let Some(pending) = self.pending_macro_action.take() {
-            self.waiting_command = None;
-            if *code == KeyCode::Esc {
-                self.repeater = None;
-                return Some(KeyAction::None);
-            }
-            let KeyCode::Char(register) = code else {
-                return self.invalid_macro_register();
-            };
-            return match pending {
-                PendingMacroAction::Record => {
-                    self.start_macro_recording(*register);
-                    Some(KeyAction::None)
-                }
-                PendingMacroAction::Play => {
-                    let register = if *register == '@' {
-                        let Some(register) = self.last_played_macro else {
-                            self.set_legacy_message(Some("no previously played macro".to_string()));
-                            self.repeater = None;
-                            return Some(KeyAction::None);
-                        };
-                        register
-                    } else {
-                        let Some(register) = normalize_macro_register(*register) else {
-                            return self.invalid_macro_register();
-                        };
-                        register
-                    };
-                    let action = KeyAction::Single(Action::PlayMacro(register));
-                    Some(if let Some(count) = self.repeater.take() {
-                        KeyAction::Repeating(count, Box::new(action))
-                    } else {
-                        action
-                    })
-                }
-            };
-        }
-
-        if *modifiers != KeyModifiers::NONE {
+        if !self.file_vim.state.awaiting_macro_register() && *modifiers != KeyModifiers::NONE {
             return None;
         }
-        match code {
-            KeyCode::Char('q') => {
-                self.pending_macro_action = Some(PendingMacroAction::Record);
-                self.waiting_command = Some("q".to_string());
-                Some(KeyAction::None)
+        let Event::Key(event) = event else {
+            return None;
+        };
+        let key = crate::keyboard::modal_key(*event).unwrap_or(vimlet::Key::Escape);
+        let binding = self
+            .file_vim
+            .state
+            .macro_binding(&key, usize::from(self.repeater.unwrap_or(0)))?;
+        self.repeater = None;
+        self.waiting_command = None;
+        match binding {
+            vimlet::MacroBinding::AwaitingRegister => {
+                self.waiting_command = Self::macro_event_notation(&Event::Key(*event));
             }
-            KeyCode::Char('@') => {
-                self.pending_macro_action = Some(PendingMacroAction::Play);
-                self.waiting_command = Some("@".to_string());
-                Some(KeyAction::None)
+            vimlet::MacroBinding::Record(register) => self.start_macro_recording(register),
+            vimlet::MacroBinding::Play { register, count } => {
+                if register != '@' && normalize_macro_register(register).is_none() {
+                    return self.invalid_macro_register();
+                }
+                let action = KeyAction::Single(Action::PlayMacro(register));
+                return Some(if count > 1 {
+                    KeyAction::Repeating(count as u16, Box::new(action))
+                } else {
+                    action
+                });
             }
-            _ => None,
+            vimlet::MacroBinding::Cancelled if *code != KeyCode::Esc => {
+                return self.invalid_macro_register()
+            }
+            vimlet::MacroBinding::Cancelled => {}
         }
+        Some(KeyAction::None)
     }
 
     fn start_macro_recording(&mut self, register: char) {
-        let append = register.is_ascii_uppercase();
-        let Some(register) = normalize_macro_register(register) else {
+        if self.file_vim.session.start_recording(register).is_err() {
             self.invalid_macro_register();
-            return;
-        };
-        let events = if append {
-            self.registers
-                .get(&register)
-                .and_then(|content| Self::macro_events_from_notation(&content.text).ok())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        self.macro_recording = Some(MacroRecording { register, events });
+        }
     }
 
     fn finish_macro_recording(&mut self) {
-        let Some(recording) = self.macro_recording.take() else {
-            return;
-        };
-        let notation = recording
-            .events
-            .iter()
-            .filter_map(Self::macro_event_notation)
-            .collect::<String>();
-        self.set_register(recording.register, Content::charwise(notation));
+        if let Some(name) = self.file_vim.session.finish_recording() {
+            let register = self.file_vim.session.registers().get(name).unwrap();
+            let notation = register
+                .playback()
+                .iter()
+                .map(Self::file_macro_notation)
+                .collect();
+            self.registers.insert(name, Content::charwise(notation));
+        }
     }
 
     fn invalid_macro_register(&mut self) -> Option<KeyAction> {
-        self.pending_macro_action = None;
         self.waiting_command = None;
         self.repeater = None;
         self.set_legacy_message(Some("macro register must be a letter or digit".to_string()));
         Some(KeyAction::None)
-    }
-
-    fn handle_character_motion_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
-        let Event::Key(KeyEvent {
-            code, modifiers, ..
-        }) = ev
-        else {
-            return None;
-        };
-
-        if *code == KeyCode::Esc {
-            if self.pending_character_motion.take().is_some() {
-                self.waiting_command = None;
-                self.repeater = None;
-                return Some(KeyAction::None);
-            }
-            return None;
-        }
-
-        if let Some(pending) = self.pending_character_motion.take() {
-            self.waiting_command = None;
-            let KeyCode::Char(target) = code else {
-                return self.pending_character_motion_invalid();
-            };
-            if !matches!(*modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
-                return self.pending_character_motion_invalid();
-            }
-            self.last_character_motion = Some((pending.kind, *target));
-            let action = match pending.kind {
-                ForwardCharacterMotion::Find => Action::FindCharForward {
-                    target: *target,
-                    count: pending.count,
-                },
-                ForwardCharacterMotion::Till => Action::TillCharForward {
-                    target: *target,
-                    count: pending.count,
-                },
-                ForwardCharacterMotion::FindBackward => Action::FindCharBackward {
-                    target: *target,
-                    count: pending.count,
-                },
-                ForwardCharacterMotion::TillBackward => Action::TillCharBackward {
-                    target: *target,
-                    count: pending.count,
-                },
-            };
-            return Some(KeyAction::Single(action));
-        }
-
-        if !matches!(*modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
-            return None;
-        }
-        let KeyCode::Char(c @ ('f' | 't' | 'F' | 'T')) = code else {
-            return None;
-        };
-        let kind = match *c {
-            'f' => ForwardCharacterMotion::Find,
-            't' => ForwardCharacterMotion::Till,
-            'F' => ForwardCharacterMotion::FindBackward,
-            'T' => ForwardCharacterMotion::TillBackward,
-            _ => return None,
-        };
-        self.pending_character_motion = Some(PendingCharacterMotion {
-            kind,
-            count: self.repeater.take().unwrap_or(1),
-        });
-        self.waiting_command = Some(c.to_string());
-        Some(KeyAction::None)
-    }
-
-    fn pending_character_motion_invalid(&mut self) -> Option<KeyAction> {
-        self.pending_character_motion = None;
-        self.waiting_command = None;
-        self.repeater = None;
-        self.set_legacy_message(Some("invalid character motion".to_string()));
-        Some(KeyAction::None)
-    }
-
-    fn handle_operator_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
-        let Event::Key(KeyEvent {
-            code, modifiers, ..
-        }) = ev
-        else {
-            return None;
-        };
-
-        if *code == KeyCode::Esc {
-            if self.pending_operator.take().is_some() {
-                self.waiting_command = None;
-                self.repeater = None;
-                return Some(KeyAction::None);
-            }
-            return None;
-        }
-
-        let KeyCode::Char(c) = code else {
-            return if self.pending_operator.is_some() {
-                self.pending_operator_invalid()
-            } else {
-                None
-            };
-        };
-
-        if let Some(pending) = self.pending_operator.take() {
-            self.waiting_command = None;
-            if !matches!(*modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
-                return self.pending_operator_invalid();
-            }
-            return self.handle_pending_operator(pending, *c);
-        }
-
-        if *modifiers != KeyModifiers::NONE {
-            return None;
-        }
-
-        let operator = match c {
-            'd' => EditOperator::Delete,
-            'c' => EditOperator::Change,
-            'y' => EditOperator::Yank,
-            _ => return None,
-        };
-
-        let operator_count = self.repeater.take().unwrap_or(1);
-        self.pending_operator = Some(PendingOperator::new(operator, operator_count));
-        self.waiting_command = Some(c.to_string());
-        Some(KeyAction::None)
-    }
-
-    fn handle_pending_operator(&mut self, pending: PendingOperator, c: char) -> Option<KeyAction> {
-        match pending.step {
-            PendingOperatorStep::Operator => match c {
-                '0'..='9' if c != '0' || pending.motion_count.is_some() => {
-                    let digit = c.to_digit(10).unwrap_or(0) as u16;
-                    let motion_count = pending
-                        .motion_count
-                        .unwrap_or(0)
-                        .saturating_mul(10)
-                        .saturating_add(digit);
-                    self.waiting_command =
-                        Some(format!("{}{}", pending.operator.as_str(), motion_count));
-                    self.pending_operator = Some(PendingOperator {
-                        motion_count: Some(motion_count),
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                'd' if pending.operator == EditOperator::Delete => Some(KeyAction::Single(
-                    Action::DeleteCurrentLines(pending.count()),
-                )),
-                'c' if pending.operator == EditOperator::Change => Some(KeyAction::Single(
-                    Action::ChangeCurrentLines(pending.count()),
-                )),
-                'c' if pending.operator == EditOperator::Comment => Some(KeyAction::Single(
-                    Action::ToggleCommentLines(pending.count()),
-                )),
-                'q' if pending.operator == EditOperator::Format => self
-                    .operator_action_for_linewise_range(
-                        pending.operator,
-                        Some(self.current_line_range(pending.count(), false)),
-                        "no line under cursor",
-                    ),
-                'y' if pending.operator == EditOperator::Yank => {
-                    Some(KeyAction::Single(Action::YankCurrentLines(pending.count())))
-                }
-                'u' if pending.operator == EditOperator::Lowercase => self
-                    .operator_action_for_range(
-                        pending.operator,
-                        Some(self.current_line_range(pending.count(), false)),
-                        "no text under cursor",
-                    ),
-                'U' if pending.operator == EditOperator::Uppercase => self
-                    .operator_action_for_range(
-                        pending.operator,
-                        Some(self.current_line_range(pending.count(), false)),
-                        "no text under cursor",
-                    ),
-                '~' if pending.operator == EditOperator::ToggleCase => self
-                    .operator_action_for_range(
-                        pending.operator,
-                        Some(self.current_line_range(pending.count(), false)),
-                        "no text under cursor",
-                    ),
-                'g' => {
-                    self.waiting_command = Some(format!("{}g", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::GPrefix,
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                'w' => self.operator_action_for_range(
-                    pending.operator,
-                    self.word_motion_range(
-                        pending.count(),
-                        pending.operator == EditOperator::Change,
-                        false,
-                    ),
-                    "no word under cursor",
-                ),
-                'W' => self.operator_action_for_range(
-                    pending.operator,
-                    self.word_motion_range(
-                        pending.count(),
-                        pending.operator == EditOperator::Change,
-                        true,
-                    ),
-                    "no word under cursor",
-                ),
-                'h' => self.operator_action_for_range(
-                    pending.operator,
-                    self.horizontal_motion_range(pending.count(), true),
-                    "no text before cursor",
-                ),
-                'l' => self.operator_action_for_range(
-                    pending.operator,
-                    self.horizontal_motion_range(pending.count(), false),
-                    "no text under cursor",
-                ),
-                'b' => self.operator_action_for_range(
-                    pending.operator,
-                    self.previous_word_motion_range(pending.count(), false),
-                    "no word under cursor",
-                ),
-                'B' => self.operator_action_for_range(
-                    pending.operator,
-                    self.previous_word_motion_range(pending.count(), true),
-                    "no word under cursor",
-                ),
-                'e' => self.operator_action_for_range(
-                    pending.operator,
-                    self.end_word_motion_range(pending.count(), false),
-                    "no word under cursor",
-                ),
-                'E' => self.operator_action_for_range(
-                    pending.operator,
-                    self.end_word_motion_range(pending.count(), true),
-                    "no word under cursor",
-                ),
-                '{' | '}' => {
-                    let range =
-                        MotionResolver::new(self.current_buffer(), self.cursor_text_position())
-                            .paragraph_range(pending.count(), c == '{');
-                    self.operator_action_for_boundary_range(
-                        pending.operator,
-                        range,
-                        "no paragraph under cursor",
-                    )
-                }
-                '(' | ')' => {
-                    let range =
-                        MotionResolver::new(self.current_buffer(), self.cursor_text_position())
-                            .sentence_range(pending.count(), c == '(');
-                    self.operator_action_for_boundary_range(
-                        pending.operator,
-                        range,
-                        "no sentence under cursor",
-                    )
-                }
-                '$' => self.operator_action_for_range(
-                    pending.operator,
-                    Some(self.line_end_motion_range(pending.count())),
-                    "no text under cursor",
-                ),
-                '0' => self.operator_action_for_range(
-                    pending.operator,
-                    self.line_start_motion_range(false),
-                    "no text under cursor",
-                ),
-                '^' => self.operator_action_for_range(
-                    pending.operator,
-                    self.line_start_motion_range(true),
-                    "no text under cursor",
-                ),
-                'G' => {
-                    let target = if pending.motion_count.is_some() || pending.operator_count > 1 {
-                        usize::from(pending.count().saturating_sub(1))
-                            .min(self.last_navigable_line())
-                    } else {
-                        self.last_navigable_line()
-                    };
-                    self.operator_action_for_linewise_range(
-                        pending.operator,
-                        Some(self.file_linewise_motion_range(target, pending.operator)),
-                        "no line under cursor",
-                    )
-                }
-                'j' => self.operator_action_for_linewise_range(
-                    pending.operator,
-                    self.vertical_motion_range(pending.count(), false),
-                    "no line below cursor",
-                ),
-                'k' => self.operator_action_for_linewise_range(
-                    pending.operator,
-                    self.vertical_motion_range(pending.count(), true),
-                    "no line above cursor",
-                ),
-                '%' => self.operator_action_for_warning_range(
-                    pending.operator,
-                    self.matchit_motion_range(MatchDirection::Forward),
-                    "match not found",
-                ),
-                'f' => {
-                    self.waiting_command = Some(format!("{}f", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::FindForward,
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                't' => {
-                    self.waiting_command = Some(format!("{}t", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::TillForward,
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                'F' => {
-                    self.waiting_command = Some(format!("{}F", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::FindBackward,
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                'T' => {
-                    self.waiting_command = Some(format!("{}T", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::TillBackward,
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                'i' => {
-                    self.waiting_command = Some(format!("{}i", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::TextObjectScope(TextObjectScope::Inner),
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                'a' => {
-                    self.waiting_command = Some(format!("{}a", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::TextObjectScope(TextObjectScope::Around),
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                '[' | ']' => {
-                    self.waiting_command = Some(format!("{}{}", pending.operator.as_str(), c));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::StructuralMotion { backward: c == '[' },
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                _ => self.pending_operator_invalid(),
-            },
-            PendingOperatorStep::GPrefix => match c {
-                'c' => {
-                    let range = self.comment_text_object_range();
-                    self.operator_action_for_linewise_range(
-                        pending.operator,
-                        range,
-                        "comment block not found",
-                    )
-                }
-                'g' => {
-                    let target = if pending.motion_count.is_some() || pending.operator_count > 1 {
-                        usize::from(pending.count().saturating_sub(1))
-                            .min(self.last_navigable_line())
-                    } else {
-                        0
-                    };
-                    self.operator_action_for_linewise_range(
-                        pending.operator,
-                        Some(self.file_linewise_motion_range(target, pending.operator)),
-                        "no line under cursor",
-                    )
-                }
-                'q' if pending.operator == EditOperator::Format => self
-                    .operator_action_for_linewise_range(
-                        pending.operator,
-                        Some(self.current_line_range(pending.count(), false)),
-                        "no line under cursor",
-                    ),
-                'e' => self.operator_action_for_range(
-                    pending.operator,
-                    self.previous_end_word_motion_range(pending.count(), false),
-                    "no word under cursor",
-                ),
-                'E' => self.operator_action_for_range(
-                    pending.operator,
-                    self.previous_end_word_motion_range(pending.count(), true),
-                    "no word under cursor",
-                ),
-                _ => self.pending_operator_invalid(),
-            },
-            PendingOperatorStep::FindForward => {
-                self.last_character_motion = Some((ForwardCharacterMotion::Find, c));
-                self.operator_action_for_warning_range(
-                    pending.operator,
-                    self.find_forward_motion_range(c, pending.count()),
-                    "character not found",
-                )
-            }
-            PendingOperatorStep::TillForward => {
-                self.last_character_motion = Some((ForwardCharacterMotion::Till, c));
-                self.operator_action_for_warning_range(
-                    pending.operator,
-                    self.till_forward_motion_range(c, pending.count()),
-                    "character not found",
-                )
-            }
-            PendingOperatorStep::FindBackward => {
-                self.last_character_motion = Some((ForwardCharacterMotion::FindBackward, c));
-                self.operator_action_for_warning_range(
-                    pending.operator,
-                    self.find_backward_motion_range(c, pending.count()),
-                    "character not found",
-                )
-            }
-            PendingOperatorStep::TillBackward => {
-                self.last_character_motion = Some((ForwardCharacterMotion::TillBackward, c));
-                self.operator_action_for_warning_range(
-                    pending.operator,
-                    self.till_backward_motion_range(c, pending.count()),
-                    "character not found",
-                )
-            }
-            PendingOperatorStep::StructuralMotion { backward } => {
-                let Some(kind) = structural_motion_kind(c) else {
-                    return self.pending_operator_invalid();
-                };
-                let range = self.syntax_motion_range(kind, backward, pending.count());
-                self.operator_action_for_navigation_range(
-                    pending.operator,
-                    range,
-                    structural_motion_label(c),
-                )
-            }
-            PendingOperatorStep::TextObjectScope(scope) => {
-                if let Some(kind) = SyntaxObjectKind::for_text_object_key(c) {
-                    let Some(object) = self.syntax_text_object(scope, kind) else {
-                        return self.operator_action_for_range(
-                            pending.operator,
-                            None,
-                            "text object not found",
-                        );
-                    };
-                    return if object.linewise {
-                        let range = self.linewise_text_object_range(object.range);
-                        self.operator_action_for_linewise_range(
-                            pending.operator,
-                            Some(range),
-                            "text object not found",
-                        )
-                    } else {
-                        self.operator_action_for_range(
-                            pending.operator,
-                            Some(object.range),
-                            "text object not found",
-                        )
-                    };
-                }
-                let Some(kind) = text_object_kind_for_key(c) else {
-                    return self.pending_operator_invalid();
-                };
-                self.operator_action_for_range(
-                    pending.operator,
-                    self.text_object_range_with_count(scope, kind, pending.count()),
-                    "text object not found",
-                )
-            }
-        }
-    }
-
-    fn pending_operator_invalid(&mut self) -> Option<KeyAction> {
-        self.pending_operator = None;
-        self.waiting_command = None;
-        self.repeater = None;
-        self.set_legacy_message(Some("invalid operator motion".to_string()));
-        Some(KeyAction::None)
-    }
-
-    fn operator_action_for_range(
-        &mut self,
-        operator: EditOperator,
-        range: Option<TextRange>,
-        error: &str,
-    ) -> Option<KeyAction> {
-        self.pending_operator = None;
-        self.waiting_command = None;
-        let Some(range) = range else {
-            self.set_legacy_message(Some(error.to_string()));
-            return Some(KeyAction::None);
-        };
-
-        let action = match operator {
-            EditOperator::Delete => Action::DeleteTextRange(range),
-            EditOperator::Change => Action::ChangeTextRange(range),
-            EditOperator::Yank => Action::YankTextRange(range),
-            EditOperator::Comment => Action::ToggleCommentRange(range),
-            EditOperator::Format => Action::FormatTextRange(range),
-            EditOperator::Lowercase => Action::TransformTextRange {
-                range,
-                transform: CaseTransform::Lower,
-            },
-            EditOperator::Uppercase => Action::TransformTextRange {
-                range,
-                transform: CaseTransform::Upper,
-            },
-            EditOperator::ToggleCase => Action::TransformTextRange {
-                range,
-                transform: CaseTransform::Toggle,
-            },
-        };
-        self.repeater = None;
-        Some(KeyAction::Single(action))
-    }
-
-    fn operator_action_for_navigation_range(
-        &mut self,
-        operator: EditOperator,
-        range: Option<TextRange>,
-        target: &str,
-    ) -> Option<KeyAction> {
-        if range.is_none() {
-            self.pending_operator = None;
-            self.waiting_command = None;
-            if self.last_error.is_none() {
-                self.set_navigation_boundary_warning(target);
-            }
-            return Some(KeyAction::None);
-        }
-        self.operator_action_for_range(operator, range, "")
-    }
-
-    fn operator_action_for_warning_range(
-        &mut self,
-        operator: EditOperator,
-        range: Option<TextRange>,
-        warning: &str,
-    ) -> Option<KeyAction> {
-        if range.is_none() {
-            self.pending_operator = None;
-            self.waiting_command = None;
-            self.set_routine_warning(Some(warning.to_string()));
-            return Some(KeyAction::None);
-        }
-        self.operator_action_for_range(operator, range, "")
-    }
-
-    fn operator_action_for_linewise_range(
-        &mut self,
-        operator: EditOperator,
-        range: Option<TextRange>,
-        error: &str,
-    ) -> Option<KeyAction> {
-        self.pending_operator = None;
-        self.waiting_command = None;
-        let Some(range) = range else {
-            self.set_legacy_message(Some(error.to_string()));
-            return Some(KeyAction::None);
-        };
-
-        let action = match operator {
-            EditOperator::Delete => Action::DeleteLinewiseRange(range),
-            EditOperator::Change => Action::ChangeLinewiseRange(range),
-            EditOperator::Yank => Action::YankLinewiseRange(range),
-            EditOperator::Comment => Action::ToggleCommentRange(range),
-            EditOperator::Format => Action::FormatTextRange(range),
-            EditOperator::Lowercase => Action::TransformTextRange {
-                range,
-                transform: CaseTransform::Lower,
-            },
-            EditOperator::Uppercase => Action::TransformTextRange {
-                range,
-                transform: CaseTransform::Upper,
-            },
-            EditOperator::ToggleCase => Action::TransformTextRange {
-                range,
-                transform: CaseTransform::Toggle,
-            },
-        };
-        self.repeater = None;
-        Some(KeyAction::Single(action))
-    }
-
-    fn operator_action_for_boundary_range(
-        &mut self,
-        operator: EditOperator,
-        range: Option<(TextRange, bool)>,
-        error: &str,
-    ) -> Option<KeyAction> {
-        match range {
-            Some((range, true)) => {
-                self.operator_action_for_linewise_range(operator, Some(range), error)
-            }
-            Some((range, false)) => self.operator_action_for_range(operator, Some(range), error),
-            None => self.operator_action_for_range(operator, None, error),
-        }
     }
 
     fn cursor_text_position(&self) -> TextPosition {
@@ -21217,12 +20499,6 @@ impl Editor {
             .word_target(count, backward, end, big_word)
     }
 
-    fn previous_word_motion_range(&self, count: u16, big_word: bool) -> Option<TextRange> {
-        let start = self.word_motion_target(count, true, false, big_word)?;
-        let end = self.cursor_text_position();
-        (start != end).then(|| TextRange::new(start, end))
-    }
-
     fn previous_end_word_motion_range(&self, count: u16, big_word: bool) -> Option<TextRange> {
         let cursor = self.cursor_text_position();
         let start = self
@@ -21271,49 +20547,6 @@ impl Editor {
             .saturating_add(1);
         let end = self.current_buffer().char_idx_to_position(end_index);
         (start != end).then(|| TextRange::new(start, end))
-    }
-
-    fn horizontal_motion_range(&self, count: u16, backward: bool) -> Option<TextRange> {
-        let line = self.buffer_line();
-        let cursor = self.cx;
-        let target = if backward {
-            cursor.saturating_sub(usize::from(count))
-        } else {
-            cursor
-                .saturating_add(usize::from(count))
-                .min(self.length_for_line(line))
-        };
-        if cursor == target {
-            return None;
-        }
-
-        let start = self.grapheme_to_char_on_line(cursor.min(target), line);
-        let end = self.grapheme_to_char_on_line(cursor.max(target), line);
-        Some(TextRange::new(
-            TextPosition::new(line, start),
-            TextPosition::new(line, end),
-        ))
-    }
-
-    fn file_linewise_motion_range(&self, target: usize, operator: EditOperator) -> TextRange {
-        let current = self.buffer_line();
-        let first_line = current.min(target);
-        let last_line = current.max(target);
-        let end = if last_line < self.current_buffer().len() {
-            TextPosition::new(last_line + 1, 0)
-        } else {
-            TextPosition::new(last_line, self.line_character_len(last_line))
-        };
-        let start = if operator == EditOperator::Delete
-            && first_line > 0
-            && last_line == self.current_buffer().len()
-        {
-            let previous_line = first_line - 1;
-            TextPosition::new(previous_line, self.line_character_len(previous_line))
-        } else {
-            TextPosition::new(first_line, 0)
-        };
-        TextRange::new(start, end)
     }
 
     fn line_character_len(&self, line: usize) -> usize {
@@ -21370,28 +20603,6 @@ impl Editor {
         (start != end).then(|| TextRange::new(start, end))
     }
 
-    fn vertical_motion_range(&self, count: u16, backward: bool) -> Option<TextRange> {
-        let current = self.buffer_line();
-        let target = if backward {
-            current.checked_sub(usize::from(count))?
-        } else {
-            current
-                .saturating_add(usize::from(count))
-                .min(self.last_navigable_line())
-        };
-        if target == current {
-            return None;
-        }
-        let start_line = current.min(target);
-        let last_line = current.max(target);
-        let end = if last_line < self.current_buffer().len() {
-            TextPosition::new(last_line + 1, 0)
-        } else {
-            TextPosition::new(last_line, self.line_character_len(last_line))
-        };
-        Some(TextRange::new(TextPosition::new(start_line, 0), end))
-    }
-
     fn forward_character_match(&self, target: char, count: u16) -> Option<TextPosition> {
         MotionResolver::new(self.current_buffer(), self.cursor_text_position())
             .character_match(target, count, false)
@@ -21400,32 +20611,6 @@ impl Editor {
     fn backward_character_match(&self, target: char, count: u16) -> Option<TextPosition> {
         MotionResolver::new(self.current_buffer(), self.cursor_text_position())
             .character_match(target, count, true)
-    }
-
-    fn find_forward_motion_range(&self, target: char, count: u16) -> Option<TextRange> {
-        let start = self.cursor_text_position();
-        let target = self.forward_character_match(target, count)?;
-        let end = TextPosition::new(target.line, target.character.saturating_add(1));
-        Some(TextRange::new(start, end))
-    }
-
-    fn till_forward_motion_range(&self, target: char, count: u16) -> Option<TextRange> {
-        let start = self.cursor_text_position();
-        let end = self.forward_character_match(target, count)?;
-        Some(TextRange::new(start, end))
-    }
-
-    fn find_backward_motion_range(&self, target: char, count: u16) -> Option<TextRange> {
-        let end = self.cursor_text_position();
-        let start = self.backward_character_match(target, count)?;
-        Some(TextRange::new(start, end))
-    }
-
-    fn till_backward_motion_range(&self, target: char, count: u16) -> Option<TextRange> {
-        let end = self.cursor_text_position();
-        let target = self.backward_character_match(target, count)?;
-        let start = TextPosition::new(target.line, target.character.saturating_add(1));
-        Some(TextRange::new(start, end))
     }
 
     fn forward_character_target(
@@ -21627,16 +20812,6 @@ impl Editor {
         self.commit_transaction(self.cursor_snapshot())
     }
 
-    fn text_object_range_with_count(
-        &self,
-        scope: TextObjectScope,
-        kind: TextObjectKind,
-        count: u16,
-    ) -> Option<TextRange> {
-        MotionResolver::new(self.current_buffer(), self.cursor_text_position())
-            .text_object_with_count(scope, kind, count)
-    }
-
     fn word_under_cursor(&self) -> Option<String> {
         let line_index = self.buffer_line();
         let line = self.current_buffer().get(line_index)?;
@@ -21715,9 +20890,11 @@ impl Editor {
             let _ = self.stdout.flush();
         }
         let keyboard_result = std::mem::take(&mut self.keyboard_protocol).stop(&mut self.stdout);
+        let appearance_result = crate::terminal_input::stop_appearance_reports(&mut self.stdout);
         let output_result = Self::restore_terminal_output(&mut self.stdout);
         let raw_mode_result = terminal::disable_raw_mode();
         keyboard_result?;
+        appearance_result?;
         output_result?;
         raw_mode_result?;
         self.terminal_active = false;
@@ -22125,9 +21302,7 @@ impl Editor {
                 self.capture_last_visual_selection();
             }
             self.selection = None;
-            self.pending_visual_text_object_scope = None;
-            self.pending_operator = None;
-            self.pending_character_motion = None;
+            self.file_vim.cancel_pending();
 
             let pending_select_action = self.pending_select_action.clone();
             if let Some(select_action) = pending_select_action {
@@ -22297,21 +21472,20 @@ impl Editor {
                     self.execute_plugin_command(buffer, runtime, &command)
                         .await?;
                 } else {
-                    if *force {
-                        return Ok(Some((true, true)));
+                    if !*force {
+                        if self.defer_quit_for_pending_save() {
+                            return Ok(Some((true, false)));
+                        }
+                        let modified_buffers = self.modified_buffers();
+                        if !modified_buffers.is_empty() {
+                            self.set_legacy_message(Some(format!(
+                                "The following buffers have unwritten changes: {}",
+                                modified_buffers.join(", ")
+                            )));
+                            return Ok(Some((true, false)));
+                        }
                     }
-                    if self.defer_quit_for_pending_save() {
-                        return Ok(Some((true, false)));
-                    }
-                    let modified_buffers = self.modified_buffers();
-                    if modified_buffers.is_empty() {
-                        return Ok(Some((true, true)));
-                    }
-                    self.set_legacy_message(Some(format!(
-                        "The following buffers have unwritten changes: {}",
-                        modified_buffers.join(", ")
-                    )));
-                    return Ok(Some((true, false)));
+                    return Ok(Some((true, self.persist_workspace_on_quit())));
                 }
             }
             Action::MoveUp => {
@@ -22395,14 +21569,14 @@ impl Editor {
                 )?;
             }
             Action::RepeatCharSearch(count) => {
-                let Some((kind, target)) = self.last_character_motion else {
+                let Some((kind, target)) = self.file_vim.state.last_character_motion() else {
                     self.set_legacy_message(Some("no previous character search".to_string()));
                     return Ok(Some((true, false)));
                 };
                 self.move_to_forward_character(target, *count, kind, buffer)?;
             }
             Action::RepeatCharSearchOpposite(count) => {
-                let Some((kind, target)) = self.last_character_motion else {
+                let Some((kind, target)) = self.file_vim.state.last_character_motion() else {
                     self.set_legacy_message(Some("no previous character search".to_string()));
                     return Ok(Some((true, false)));
                 };
@@ -22534,9 +21708,7 @@ impl Editor {
             Action::EnterSearch(direction) => {
                 *add_to_history = false;
                 self.selection = None;
-                self.pending_visual_text_object_scope = None;
-                self.pending_operator = None;
-                self.pending_character_motion = None;
+                self.file_vim.cancel_pending();
                 self.begin_search(*direction);
                 self.render(buffer)?;
             }
@@ -22695,6 +21867,7 @@ impl Editor {
                 }
                 self.render(buffer)?;
             }
+            Action::VimletInput(_) => unreachable!("handled before native action dispatch"),
             Action::ChangeTextRange(range) => {
                 let start = range.start;
                 if self.begin_change_range(*range, "change text object", false) {
@@ -22900,16 +22073,15 @@ impl Editor {
             | Action::StartLowercaseOperator(count)
             | Action::StartUppercaseOperator(count)
             | Action::StartToggleCaseOperator(count) => {
-                let operator = match action {
-                    Action::StartCommentOperator(_) => EditOperator::Comment,
-                    Action::StartFormatOperator(_) => EditOperator::Format,
-                    Action::StartLowercaseOperator(_) => EditOperator::Lowercase,
-                    Action::StartUppercaseOperator(_) => EditOperator::Uppercase,
-                    Action::StartToggleCaseOperator(_) => EditOperator::ToggleCase,
+                let (operator, prefix) = match action {
+                    Action::StartCommentOperator(_) => (vimlet::Operator::Comment, "gc"),
+                    Action::StartFormatOperator(_) => (vimlet::Operator::Format, "gq"),
+                    Action::StartLowercaseOperator(_) => (vimlet::Operator::Lowercase, "gu"),
+                    Action::StartUppercaseOperator(_) => (vimlet::Operator::Uppercase, "gU"),
+                    Action::StartToggleCaseOperator(_) => (vimlet::Operator::ToggleCase, "g~"),
                     _ => unreachable!(),
                 };
-                self.pending_operator = Some(PendingOperator::new(operator, *count));
-                self.waiting_command = Some(operator.as_str().to_string());
+                self.start_file_operator(operator, *count, prefix);
             }
             Action::ToggleCommentLines(count) => {
                 let start_line = self.buffer_line();
@@ -23243,11 +22415,11 @@ impl Editor {
             }
             Action::RepeatLastChange => {
                 *add_to_history = false;
-                self.replay_last_semantic_change(buffer, runtime).await?;
+                self.repeat_file_vim(0, buffer, runtime).await?;
             }
             Action::PlayMacro(register) => {
                 *add_to_history = false;
-                self.play_macro(*register, buffer, runtime).await?;
+                self.play_macro(*register, 1, buffer, runtime).await?;
             }
             Action::SetMark(mark) => {
                 *add_to_history = false;
@@ -23263,17 +22435,7 @@ impl Editor {
                         self.set_legacy_message(Some("previous jump is not set".to_string()));
                     }
                 } else {
-                    let current_buffer_id = self.current_buffer().id();
-                    let anchor = if mark.is_ascii_lowercase() {
-                        self.local_marks
-                            .get(&current_buffer_id)
-                            .and_then(|marks| marks.get(mark))
-                            .cloned()
-                    } else if mark.is_ascii_uppercase() {
-                        self.global_marks.get(mark).cloned()
-                    } else {
-                        self.special_marks.get(&(current_buffer_id, *mark)).cloned()
-                    };
+                    let anchor = self.named_mark(*mark).cloned();
                     let Some(mut anchor) = anchor else {
                         self.set_legacy_message(Some(format!("mark {mark} is not set")));
                         return Ok(Some((true, false)));
@@ -23488,10 +22650,16 @@ impl Editor {
                 if started_transaction {
                     self.begin_transaction("insert line below");
                 }
-                self.replace_range(
-                    TextRange::insertion(TextPosition::new(line + 1, 0)),
-                    &format!("{inserted_prefix}\n"),
-                );
+                let next_line = TextPosition::new(line + 1, 0);
+                let document = self.current_buffer();
+                let start = document.char_idx_to_position(document.position_to_char_idx(next_line));
+                // At unterminated EOF the separator belongs before the new line's indentation.
+                let text = if start.line == line {
+                    format!("\n{inserted_prefix}")
+                } else {
+                    format!("{inserted_prefix}\n")
+                };
+                self.replace_range(TextRange::insertion(start), &text);
                 self.cy += 1;
                 self.cx = grapheme_len(inserted_prefix);
                 self.mode = Mode::Insert;
@@ -23789,7 +22957,7 @@ impl Editor {
         // log!("Action: {action:?}");
         self.half_page_keeps_screen_row = false;
         self.set_legacy_message(None);
-        if self.intercept_learn_action(action, buffer, runtime)? {
+        if self.intercept_learn_action(action, buffer, runtime).await? {
             return Ok(false);
         }
         if self.current_buffer().directory.is_some()
@@ -23961,7 +23129,7 @@ impl Editor {
                         _ => None,
                     };
                     if let Some(kind) = demo {
-                        self.release_current_dialog_callbacks(runtime);
+                        self.release_current_dialog_callbacks(runtime).await;
                         self.current_dialog = Some(Box::new(TutorialDemoPanel::new(self, kind)));
                         self.render(buffer)?;
                     } else {
@@ -24002,8 +23170,8 @@ impl Editor {
                 }
                 Action::ShowLineDiagnostics => {
                     if let Some(diagnostics) = self.diagnostics_for_current_line() {
+                        self.release_current_dialog_callbacks(runtime).await;
                         let popup = DiagnosticInfo::new(self, diagnostics);
-                        self.release_current_dialog_callbacks(runtime);
                         self.current_dialog = Some(Box::new(popup));
                         self.render(buffer)?;
                     } else {
@@ -24049,7 +23217,7 @@ impl Editor {
                             uri: uri.clone(),
                         };
                         let revisions = self.open_buffer_revision_snapshot();
-                        self.release_current_dialog_callbacks(runtime);
+                        self.release_current_dialog_callbacks(runtime).await;
                         self.clear_pending_code_action_requests();
                         self.current_dialog = Some(Box::new(self.code_action_loading_picker()));
                         self.render(buffer)?;
@@ -24542,45 +23710,17 @@ impl Editor {
                     self.config.relative_line_numbers = Some(*enabled);
                     self.render(buffer)?;
                 }
-                Action::MoveToNextWord => {
-                    let line = self.buffer_line();
-                    let char_cx = self.next_word_search_char_on_line(self.cx, line);
-                    let next_word = self.current_buffer().find_next_word((char_cx, line));
-
-                    if let Some((x, y)) = next_word {
-                        self.cx = self.char_to_grapheme_on_line(x, y);
-                        if self.is_within_viewport(y) {
-                            self.cy = y - self.vtop;
-                        } else {
-                            self.go_to_line(y + 1, buffer, runtime, GoToLinePosition::Top)
-                                .await?;
-                        }
-                        self.finish_cursor_motion(buffer, false)?;
-                    }
-                }
-                Action::MoveToPreviousWord => {
-                    let line = self.buffer_line();
-                    let char_cx = self.grapheme_to_char_on_line(self.cx, line);
-                    let previous_word = self.current_buffer().find_prev_word((char_cx, line));
-
-                    if let Some((x, y)) = previous_word {
-                        self.cx = self.char_to_grapheme_on_line(x, y);
-                        if self.is_within_viewport(y) {
-                            self.cy = y - self.vtop;
-                        } else {
-                            self.go_to_line(y + 1, buffer, runtime, GoToLinePosition::Top)
-                                .await?;
-                        }
-                        self.finish_cursor_motion(buffer, false)?;
-                    }
-                }
-                Action::MoveToNextBigWord
+                Action::MoveToNextWord
+                | Action::MoveToPreviousWord
+                | Action::MoveToNextBigWord
                 | Action::MoveToNextWordEnd
                 | Action::MoveToPreviousWordEnd
                 | Action::MoveToNextBigWordEnd
                 | Action::MoveToPreviousBigWord
                 | Action::MoveToPreviousBigWordEnd => {
                     let (backward, end, big_word) = match action {
+                        Action::MoveToNextWord => (false, false, false),
+                        Action::MoveToPreviousWord => (true, false, false),
                         Action::MoveToNextBigWord => (false, false, true),
                         Action::MoveToNextWordEnd => (false, true, false),
                         Action::MoveToPreviousWordEnd => (true, true, false),
@@ -24753,7 +23893,7 @@ impl Editor {
                     self.render(buffer)?;
                 }
                 Action::CompareFileOnDisk => {
-                    let opened = self.open_disk_conflict_dialog(runtime);
+                    let opened = self.open_disk_conflict_dialog(runtime).await;
                     self.render(buffer)?;
                     if !opened {
                         return Ok(false);
@@ -24761,6 +23901,10 @@ impl Editor {
                 }
                 Action::CommitSearch => {
                     add_to_history = false;
+                    if self.file_vim.search.is_some() {
+                        self.finish_file_search(true, buffer, runtime).await?;
+                        return Ok(false);
+                    }
                     let Some(session) = self.active_search.clone() else {
                         return Ok(false);
                     };
@@ -24815,6 +23959,10 @@ impl Editor {
                 }
                 Action::CancelSearch => {
                     add_to_history = false;
+                    if self.file_vim.search.is_some() {
+                        self.finish_file_search(false, buffer, runtime).await?;
+                        return Ok(false);
+                    }
                     self.cancel_active_search();
                     self.render(buffer)?;
                 }
@@ -25021,7 +24169,7 @@ impl Editor {
                     self.notify_change(runtime).await?;
                 }
                 Action::FilePicker => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog =
                         Some(Box::new(FilePicker::new(self, std::env::current_dir()?)?));
                 }
@@ -25050,8 +24198,8 @@ impl Editor {
                     if self.learn_session.is_none() {
                         picker = picker.history_key("command-palette");
                     }
+                    self.release_current_dialog_callbacks(runtime).await;
                     let picker = picker.build(self);
-                    self.release_current_dialog_callbacks(runtime);
                     self.current_dialog = Some(Box::new(picker));
                     self.render(buffer)?;
                 }
@@ -25061,13 +24209,13 @@ impl Editor {
                         .chain(self.highlighter.language_ids())
                         .map(str::to_string)
                         .collect();
+                    self.release_current_dialog_callbacks(runtime).await;
                     let picker = Picker::builder()
                         .title("Syntax")
                         .items(items)
                         .placeholder("Select a syntax or choose auto/off")
                         .select_action(Action::SetSyntax)
                         .build(self);
-                    self.release_current_dialog_callbacks(runtime);
                     self.current_dialog = Some(Box::new(picker));
                     self.render(buffer)?;
                 }
@@ -25109,7 +24257,7 @@ impl Editor {
                     {
                         self.finish_welcome();
                     }
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     if self.open_whats_new_panel() {
                         self.render(buffer)?;
                         self.mark_whats_new_presented();
@@ -25128,8 +24276,8 @@ impl Editor {
                         self.finish_tutorial(/*completed*/ false, buffer, runtime)
                             .await?;
                     }
-                    self.finish_learn_lesson(buffer, runtime)?;
-                    self.open_learn_hub(runtime);
+                    self.finish_learn_lesson(buffer, runtime).await?;
+                    self.open_learn_hub(runtime).await;
                     self.render(buffer)?;
                 }
                 Action::StartLearnLesson => {
@@ -25151,15 +24299,15 @@ impl Editor {
                     self.continue_learn_lesson(buffer, runtime).await?;
                 }
                 Action::ExitLearnLesson => {
-                    self.finish_learn_lesson(buffer, runtime)?;
+                    self.finish_learn_lesson(buffer, runtime).await?;
                 }
                 Action::OpenStatuslineManager => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = Some(Box::new(StatuslineLayoutPanel::new(self)));
                     self.render(buffer)?;
                 }
                 Action::OpenWelcome => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     if !self.open_welcome_panel() {
                         self.last_error =
                             Some("terminal is too small for the welcome screen".into());
@@ -25168,7 +24316,7 @@ impl Editor {
                 }
                 Action::DismissWelcome => {
                     self.finish_welcome();
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = None;
                     self.render(buffer)?;
                 }
@@ -25204,12 +24352,12 @@ impl Editor {
                         .await?;
                 }
                 Action::DismissTutorialDemo | Action::RejectTutorialProposal => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = None;
                     self.render(buffer)?;
                 }
                 Action::AcceptTutorialProposal => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = None;
                     self.accept_tutorial_proposal(buffer, runtime).await?;
                     self.render(buffer)?;
@@ -25226,12 +24374,12 @@ impl Editor {
                     self.render(buffer)?;
                 }
                 Action::OpenDiagnosticsPicker => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.open_diagnostics_picker(diagnostics_picker::DiagnosticFilter::All);
                     self.render(buffer)?;
                 }
                 Action::OpenErrorDiagnosticsPicker => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.open_diagnostics_picker(diagnostics_picker::DiagnosticFilter::Errors);
                     self.render(buffer)?;
                 }
@@ -25271,12 +24419,12 @@ impl Editor {
                     self.render(buffer)?;
                 }
                 Action::ConfigDiagnostics => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.open_config_diagnostics();
                     self.render(buffer)?;
                 }
                 Action::PluginStatus => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.open_plugin_status();
                     self.render(buffer)?;
                 }
@@ -25306,7 +24454,7 @@ impl Editor {
                         {
                             self.close_messages();
                         } else {
-                            self.release_current_dialog_callbacks(runtime);
+                            self.release_current_dialog_callbacks(runtime).await;
                             self.refresh_message_browser();
                         }
                         self.render(buffer)?;
@@ -25328,7 +24476,7 @@ impl Editor {
                     {
                         self.clear_pending_code_action_requests();
                     }
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = None;
                     self.completion_snapshot = None;
                     self.render(buffer)?;
@@ -25500,6 +24648,7 @@ impl Editor {
                                 preview: None,
                             })
                             .collect();
+                        self.release_current_dialog_callbacks(runtime).await;
                         let picker = Picker::builder()
                             .title("Turn actions")
                             .structured_items(items)
@@ -25512,7 +24661,6 @@ impl Editor {
                                 })
                             })
                             .build(self);
-                        self.release_current_dialog_callbacks(runtime);
                         self.current_dialog = Some(Box::new(picker));
                     } else {
                         self.set_legacy_message(Some("no user prompt selected".to_string()));
@@ -25561,7 +24709,7 @@ impl Editor {
                             ));
                         }
                         Ok(plugin::panel::TextPanelReuseOutcome::Confirm(revision)) => {
-                            self.release_current_dialog_callbacks(runtime);
+                            self.release_current_dialog_callbacks(runtime).await;
                             self.current_dialog = Some(Box::new(Confirmation::new_actions(
                             self,
                             "Replace unsent draft?",
@@ -25582,17 +24730,18 @@ impl Editor {
                 }
                 Action::OpenPicker(title, items, id) => {
                     let history_key = Self::picker_history_key(title, *id);
+                    self.release_current_dialog_callbacks(runtime).await;
                     let mut picker = Picker::new(title.clone(), self, items, *id);
                     if let Some(history_key) = history_key {
                         let history = self.picker_history(&history_key).to_vec();
                         picker.set_history(history_key, history);
                     }
-                    self.release_current_dialog_callbacks(runtime);
                     self.current_dialog = Some(Box::new(picker));
                     self.render(buffer)?;
                 }
                 Action::OpenLivePicker(title, items, id, options) => {
                     let history_key = Self::picker_history_key(title, *id);
+                    self.release_current_dialog_callbacks(runtime).await;
                     let mut picker = Picker::new_live_with_options(
                         title.clone(),
                         self,
@@ -25604,7 +24753,6 @@ impl Editor {
                         let history = self.picker_history(&history_key).to_vec();
                         picker.set_history(history_key, history);
                     }
-                    self.release_current_dialog_callbacks(runtime);
                     self.current_dialog = Some(Box::new(picker));
                     self.render(buffer)?;
                 }
@@ -25627,6 +24775,11 @@ impl Editor {
                 Action::RecordPickerHistory { key, query } => {
                     add_to_history = false;
                     self.record_picker_history(key, query);
+                }
+                Action::ThemeBrowser(action) => {
+                    add_to_history = false;
+                    self.handle_theme_browser_action(action, buffer, runtime)
+                        .await?;
                 }
                 Action::PreviewTheme(theme_name) => {
                     match self.apply_theme(theme_name, false) {
@@ -25679,6 +24832,8 @@ impl Editor {
                         )?;
                         self.stdout
                             .execute(terminal::Clear(terminal::ClearType::All))?;
+                        self.set_terminal_appearance(None);
+                        crate::terminal_input::start_appearance_reports(&mut self.stdout)?;
                         self.invalidate_terminal_render_state(buffer);
                         self.render(buffer)?;
                     }
@@ -25688,6 +24843,16 @@ impl Editor {
                         // Just ignore the action
                     }
                 }
+                Action::Yank
+                | Action::Delete
+                | Action::ChangeSelection
+                | Action::InsertBlock
+                | Action::AppendBlock
+                    if self.mode == Mode::VisualBlock && self.selection.is_some() =>
+                {
+                    self.run_file_visual_action(action, buffer, runtime).await?;
+                }
+                Action::AppendBlock => {}
                 Action::Yank => {
                     if self.selection.is_some() && self.yank(DEFAULT_REGISTER) {
                         // self.render(buffer)?;
@@ -27066,7 +26231,20 @@ impl Editor {
         if register == DEFAULT_REGISTER {
             self.write_system_clipboard(&content.text);
         }
+        self.import_macro_register(register, &content);
         self.registers.insert(register, content);
+    }
+
+    fn import_macro_register(&mut self, name: char, content: &Content) {
+        if name.is_ascii_alphanumeric() {
+            if let Ok(events) = Self::macro_events_from_notation(&content.text) {
+                let keys = events.iter().filter_map(Self::file_macro_key).collect();
+                self.file_vim
+                    .session
+                    .registers_mut()
+                    .set(name, vimlet::Register::from_keys(keys));
+            }
+        }
     }
 
     fn set_default_register(&mut self, content: Content) {
@@ -28259,7 +27437,7 @@ impl Editor {
         self.finish_rpc_text_panel_change(render_buffer)
     }
 
-    fn rpc_presentation_request(
+    async fn rpc_presentation_request(
         &mut self,
         render_buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
@@ -28270,6 +27448,7 @@ impl Editor {
         match method {
             plugin::rpc::PICKER_OPEN_METHOD => {
                 self.rpc_picker_open_request(render_buffer, runtime, owner, params)
+                    .await
             }
             plugin::rpc::TEXT_PANEL_CREATE_METHOD => self.rpc_text_panel_create_request(
                 render_buffer,
@@ -28395,7 +27574,7 @@ impl Editor {
         Ok(Value::Null)
     }
 
-    fn rpc_picker_open_request(
+    async fn rpc_picker_open_request(
         &mut self,
         render_buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
@@ -28412,7 +27591,7 @@ impl Editor {
             ));
         }
 
-        self.release_current_dialog_callbacks(runtime);
+        self.release_current_dialog_callbacks(runtime).await;
         let handle = self.plugin_registry.register_rpc_picker(owner, params.id);
         self.current_dialog = Some(Box::new(Picker::new_callback(
             params.title,
@@ -28970,7 +28149,10 @@ impl Editor {
                 self.rpc_message_show_request(render_buffer, params)
             }
             plugin::rpc::CLIPBOARD_WRITE_METHOD => self.rpc_clipboard_write_request(params),
-            _ => self.rpc_presentation_request(render_buffer, runtime, owner, method, params),
+            _ => {
+                self.rpc_presentation_request(render_buffer, runtime, owner, method, params)
+                    .await
+            }
         }
     }
 
@@ -29198,7 +28380,19 @@ impl Editor {
     }
 
     fn apply_theme(&mut self, theme_name: &str, update_config: bool) -> anyhow::Result<()> {
-        let Some(theme_asset) = crate::assets::resolve_theme(theme_name, &Config::config_dir())
+        let (theme, highlighter) = self.prepare_theme(theme_name)?;
+        if update_config {
+            Config::persist_theme(theme_name)?;
+            self.config.theme = theme_name.to_string();
+            self.committed_theme = theme_name.to_string();
+            self.theme_preview_base = None;
+        }
+        self.install_theme(theme, highlighter);
+        Ok(())
+    }
+
+    fn load_theme(&self, theme_name: &str) -> anyhow::Result<Theme> {
+        let Some(theme_asset) = crate::assets::resolve_theme(theme_name, self.theme_config_dir())
         else {
             anyhow::bail!("Theme file {} not found", theme_name);
         };
@@ -29207,7 +28401,16 @@ impl Editor {
         } else {
             parse_vscode_theme_contents(&theme_asset.read_to_string()?)?
         };
+        Ok(theme)
+    }
+
+    fn prepare_theme(&self, theme_name: &str) -> anyhow::Result<(Theme, Highlighter)> {
+        let theme = self.load_theme(theme_name)?;
         let highlighter = Highlighter::with_registry(&theme, self.highlighter.registry())?;
+        Ok((theme, highlighter))
+    }
+
+    fn install_theme(&mut self, theme: Theme, highlighter: Highlighter) {
         self.theme = theme;
         self.highlighter = highlighter;
         self.panel_manager
@@ -29220,11 +28423,6 @@ impl Editor {
         if let Some(dialog) = &mut self.current_dialog {
             dialog.set_theme(&self.theme);
         }
-        if update_config {
-            self.config.theme = theme_name.to_string();
-            Config::persist_theme(theme_name)?;
-        }
-        Ok(())
     }
 
     async fn go_to_line(
@@ -29776,6 +28974,17 @@ impl Editor {
         self.anchor_at_char(char_index, affinity)
     }
 
+    fn named_mark(&self, mark: char) -> Option<&EditAnchor> {
+        let buffer = self.current_buffer().id();
+        if mark.is_ascii_lowercase() {
+            self.local_marks.get(&buffer)?.get(&mark)
+        } else if mark.is_ascii_uppercase() {
+            self.global_marks.get(&mark)
+        } else {
+            self.special_marks.get(&(buffer, mark))
+        }
+    }
+
     fn set_named_mark(&mut self, mark: char) {
         let anchor = self.cursor_anchor(AnchorAffinity::Right);
         if mark.is_ascii_lowercase() {
@@ -29873,9 +29082,7 @@ impl Editor {
         } else {
             start_position
         });
-        self.pending_visual_text_object_scope = None;
-        self.pending_operator = None;
-        self.pending_character_motion = None;
+        self.file_vim.cancel_pending();
         self.refresh_cursor_goal();
         self.selection_start = Some(anchor);
         self.update_selection_end(cursor);
@@ -30729,30 +29936,6 @@ impl Editor {
         true
     }
 
-    fn select_linewise_text_range(&mut self, range: TextRange) -> bool {
-        let first_line = if range.start.character > 0 {
-            range.start.line.saturating_add(1)
-        } else {
-            range.start.line
-        };
-        let last_line = if range.end.character == 0 && range.end.line > first_line {
-            range.end.line - 1
-        } else {
-            range.end.line
-        };
-        if last_line < first_line {
-            return false;
-        }
-
-        let start = Point::new(0, first_line);
-        let end = Point::new(0, last_line);
-        self.mode = Mode::VisualLine;
-        self.selection_start = Some(start);
-        self.set_selection(start, end);
-        self.move_to_text_position(TextPosition::new(last_line, 0));
-        true
-    }
-
     fn previous_text_position(
         &self,
         position: TextPosition,
@@ -30771,11 +29954,25 @@ impl Editor {
     }
 
     fn commit_transaction(&mut self, after_cursor: CursorSnapshot) -> bool {
-        let committed = self
-            .current_buffer_mut()
+        let mut playback = self.macro_playback.take();
+        let previous_edit = playback
+            .as_ref()
+            .and_then(|macro_run| macro_run.previous_edit.as_deref());
+        let buffer = self.current_buffer_mut();
+        let committed = buffer
             .undo_history
-            .commit_transaction(after_cursor);
-        self.current_buffer_mut().refresh_dirty();
+            .commit_with_previous_user_edit(after_cursor, previous_edit);
+        buffer.refresh_dirty();
+        if let Some(macro_run) = &mut playback {
+            if committed {
+                macro_run.previous_edit = buffer
+                    .undo_history
+                    .latest_transaction()
+                    .filter(|edit| edit.origin == EditOrigin::User)
+                    .map(|edit| edit.id.clone());
+            }
+        }
+        self.macro_playback = playback;
         committed
     }
 
@@ -30874,9 +30071,14 @@ impl Editor {
     fn modified_buffers(&self) -> Vec<&str> {
         self.buffer_manager
             .iter()
-            .filter(|b| b.is_dirty())
+            .filter(|b| self.buffer_blocks_quit(b))
             .map(|b| b.name())
             .collect()
+    }
+
+    fn buffer_blocks_quit(&self, buffer: &Buffer) -> bool {
+        buffer.is_dirty()
+            && !(self.workspace_session.is_some() && self.is_workspace_scratchpad(buffer))
     }
 
     fn has_pending_format_save(&self, buffer_id: BufferId) -> bool {
@@ -30894,7 +30096,7 @@ impl Editor {
         let dirty = self
             .buffer_manager
             .iter()
-            .filter(|buffer| buffer.is_dirty())
+            .filter(|buffer| self.buffer_blocks_quit(buffer))
             .map(Buffer::id)
             .collect::<Vec<_>>();
         let should_defer =
@@ -30935,7 +30137,7 @@ impl Editor {
             DeferredQuit::Ready => {
                 self.deferred_quit = DeferredQuit::None;
                 // A buffer may have changed while the asynchronous save was pending.
-                self.modified_buffers().is_empty()
+                self.modified_buffers().is_empty() && self.persist_workspace_on_quit()
             }
             // A save that vanished without reporting back cancels the quit.
             DeferredQuit::AfterSaves(ref waiting)
@@ -31088,34 +30290,14 @@ impl Editor {
             self.buffer_manager.len() == snapshot.buffers.len(),
             "session buffer count does not match the reconstructed editor"
         );
-        self.clear_pane_zoom();
         let duplicate_file_count = snapshot_duplicate_file_count(snapshot);
         let divergences = detect_disk_divergence(snapshot);
-        let buffer_map = snapshot
-            .buffers
-            .iter()
-            .enumerate()
-            .map(|(position, buffer)| (buffer.index, position))
-            .collect::<HashMap<_, _>>();
-        self.buffer_manager.set_active_index(
-            buffer_map
-                .get(&snapshot.current_buffer_index)
-                .copied()
-                .unwrap_or_default(),
-        );
-        self.window_manager = WindowManager::from_snapshot(
-            &snapshot.window_layout,
-            (self.size.0 as usize, self.size.1 as usize),
-            &buffer_map,
-        )
-        .unwrap_or_else(|| {
-            WindowManager::new(
-                self.buffer_manager.active_index(),
-                (self.size.0 as usize, self.size.1 as usize),
-            )
-        });
-        self.panel_manager.stage_restore(snapshot.panels.clone());
+        let buffer_map = self.restore_session_layout(snapshot);
+        *self.file_vim = Default::default();
         self.registers = snapshot.registers.clone();
+        for (&name, content) in &snapshot.registers {
+            self.import_macro_register(name, content);
+        }
         let saved_window_jumps = if snapshot.window_jumps.is_empty() {
             vec![SessionWindowJumps {
                 window_index: self.window_manager.active_window_id(),
@@ -31344,6 +30526,35 @@ impl Editor {
         Ok(divergences)
     }
 
+    fn restore_session_layout(&mut self, snapshot: &SessionSnapshot) -> HashMap<usize, usize> {
+        self.clear_pane_zoom();
+        let buffer_map = snapshot
+            .buffers
+            .iter()
+            .enumerate()
+            .map(|(position, buffer)| (buffer.index, position))
+            .collect::<HashMap<_, _>>();
+        self.buffer_manager.set_active_index(
+            buffer_map
+                .get(&snapshot.current_buffer_index)
+                .copied()
+                .unwrap_or_default(),
+        );
+        self.window_manager = WindowManager::from_snapshot(
+            &snapshot.window_layout,
+            (self.size.0 as usize, self.size.1 as usize),
+            &buffer_map,
+        )
+        .unwrap_or_else(|| {
+            WindowManager::new(
+                self.buffer_manager.active_index(),
+                (self.size.0 as usize, self.size.1 as usize),
+            )
+        });
+        self.panel_manager.stage_restore(snapshot.panels.clone());
+        buffer_map
+    }
+
     fn restore_session_mark(
         &self,
         mark: &SessionMark,
@@ -31404,26 +30615,14 @@ impl Editor {
             .ok()
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_default();
-        let saved_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or_default();
-        let mut visible_buffer_positions = HashMap::new();
-        for window in self.window_manager.windows() {
-            visible_buffer_positions.insert(
-                window.buffer_index,
-                (window.cx, window.vtop + window.cy, window.vtop),
-            );
-        }
+        let visible_buffer_positions = self.session_buffer_positions();
         let (buffers, disk_fingerprints) = self
             .buffer_manager
             .iter()
             .enumerate()
             .map(|(index, buffer)| {
-                let (cursor_x, cursor_y, viewport_top) = visible_buffer_positions
-                    .get(&index)
-                    .copied()
-                    .unwrap_or((buffer.pos.0, buffer.vtop + buffer.pos.1, buffer.vtop));
+                let (cursor_x, cursor_y, viewport_top) =
+                    session_buffer_position(buffer, index, &visible_buffer_positions);
                 let mut undo_history = buffer.undo_history.clone();
                 undo_history.commit_transaction(CursorSnapshot::new(
                     cursor_x,
@@ -31560,14 +30759,6 @@ impl Editor {
 
         (
             SessionSnapshot {
-                version: SESSION_SCHEMA_VERSION,
-                generation: 0,
-                cwd,
-                saved_at_ms,
-                buffers,
-                current_buffer_index: self.buffer_manager.active_index(),
-                window_layout: self.window_manager.snapshot(),
-                panels: self.panel_manager.snapshot(usize::from(self.size.0)),
                 registers: self.registers.clone(),
                 jumps,
                 jump_index,
@@ -31583,13 +30774,29 @@ impl Editor {
                 } else {
                     InlineHistory::default()
                 },
-                legacy_agent_workspace: None,
                 agent_session_resumable,
                 plugin_extensions: self.preferences.plugin_storage_snapshot(),
-                legacy_extensions: std::collections::BTreeMap::new(),
+                ..SessionSnapshot::editor_view(
+                    cwd,
+                    buffers,
+                    self.buffer_manager.active_index(),
+                    self.window_manager.snapshot(),
+                    self.panel_manager.snapshot(usize::from(self.size.0)),
+                )
             },
             disk_fingerprints,
         )
+    }
+
+    fn session_buffer_positions(&self) -> HashMap<usize, (usize, usize, usize)> {
+        let mut positions = HashMap::new();
+        for window in self.window_manager.windows() {
+            positions.insert(
+                window.buffer_index,
+                (window.cx, window.vtop + window.cy, window.vtop),
+            );
+        }
+        positions
     }
 
     fn snapshot_mark(
@@ -34548,6 +33755,18 @@ fn compare_text_positions(a: TextPosition, b: TextPosition) -> Ordering {
     a.line.cmp(&b.line).then(a.character.cmp(&b.character))
 }
 
+fn session_buffer_position(
+    buffer: &Buffer,
+    index: usize,
+    positions: &HashMap<usize, (usize, usize, usize)>,
+) -> (usize, usize, usize) {
+    positions.get(&index).copied().unwrap_or((
+        buffer.pos.0,
+        buffer.vtop + buffer.pos.1,
+        buffer.vtop,
+    ))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 /// Versioned editor snapshot exposed to Husk plugin lifecycle hooks.
@@ -34959,15 +34178,8 @@ async fn git_status_output(
 
 fn git_status_root(path: &str) -> Option<String> {
     let search_dir = git_search_dir(path);
-    Path::new(&search_dir)
-        .canonicalize()
-        .ok()
-        .and_then(|directory| {
-            directory
-                .ancestors()
-                .find(|ancestor| ancestor.join(".git").exists())
-                .map(|ancestor| ancestor.to_string_lossy().into_owned())
-        })
+    let directory = Path::new(&search_dir).canonicalize().ok()?;
+    git_checkout_root(&directory).map(|root| root.to_string_lossy().into_owned())
 }
 
 fn git_status_payload(root: &str, output: std::process::Output) -> Value {
@@ -37113,6 +36325,7 @@ mod test {
             enabled: true,
             compatible: true,
             has_companion: false,
+            has_lua: false,
             has_husk: false,
             has_rpc: false,
             has_languages: true,
@@ -37149,6 +36362,7 @@ mod test {
             enabled: true,
             compatible: true,
             has_companion: false,
+            has_lua: false,
             has_husk: false,
             has_rpc: false,
             has_languages: true,
@@ -37192,6 +36406,7 @@ mod test {
             enabled: true,
             compatible: true,
             has_companion: false,
+            has_lua: false,
             has_husk: false,
             has_rpc: true,
             has_languages: true,
@@ -38604,10 +37819,7 @@ mod test {
     async fn agent_composer_never_uses_picker_history_or_records_prompt_input() {
         drain_plugin_requests();
         let mut editor = test_editor(/*width*/ 80, /*height*/ 14);
-        editor.macro_recording = Some(MacroRecording {
-            register: 'q',
-            events: Vec::new(),
-        });
+        editor.start_macro_recording('q');
         editor
             .preferences
             .record_picker_query("picker:802", "legacy agent prompt")
@@ -38653,10 +37865,8 @@ mod test {
             .unwrap();
 
         assert!(editor.current_dialog.is_none());
-        assert!(editor
-            .macro_recording
-            .as_ref()
-            .is_some_and(|recording| recording.events.is_empty()));
+        editor.finish_macro_recording();
+        assert_eq!(editor.registers[&'q'].text, "");
         assert!(editor.last_semantic_change.is_none());
         assert!(editor.picker_history("picker:802").is_empty());
         assert!(!format!("{:?}", editor.actions).contains("include all unsaved changes"));
@@ -40794,10 +40004,7 @@ builtin = "rust"
         let mut buffer =
             RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("fidget", include_str!("../plugins/fidget.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("fidget").await.unwrap();
         editor
             .service_background(&mut buffer, &mut runtime)
             .await
@@ -42890,7 +42097,7 @@ builtin = "rust"
     }
 
     #[tokio::test]
-    async fn visual_block_replay_preserves_terminal_frame_and_primary_cursor() {
+    async fn visual_block_insert_publishes_secondary_rows_on_escape() {
         let mut harness = RenderedCursorHarness::new("one\ntwo\nthree\nfour", (0, 0));
 
         harness
@@ -42906,27 +42113,16 @@ builtin = "rust"
         harness.press_char('I').await;
         harness.press_char('X').await;
 
-        let committed_terminal_frame = harness
-            .editor
-            .previous_render_buffer
-            .clone()
-            .expect("the primary block insertion should be rendered");
-        let primary_cursor = harness.editor.cursor_snapshot();
-
-        harness
-            .editor
-            .execute(
-                &Action::InsertBlock,
-                &mut harness.buffer,
-                &mut harness.runtime,
-            )
-            .await
-            .unwrap();
-
+        assert_eq!(
+            harness.editor.current_buffer().contents(),
+            "Xone\ntwo\nthree\nfour"
+        );
+        harness.escape().await;
         assert_eq!(
             harness.editor.current_buffer().contents(),
             "Xone\nXtwo\nXthree\nXfour"
         );
+        harness.assert_cursor((0, 0), "returning to the first selected column");
         assert_eq!(
             harness
                 .editor
@@ -42934,13 +42130,7 @@ builtin = "rust"
                 .as_ref()
                 .unwrap()
                 .cells,
-            committed_terminal_frame.cells,
-            "hidden block replay must not claim its scratch frame was written to the terminal"
-        );
-        assert_eq!(
-            harness.editor.cursor_snapshot(),
-            primary_cursor,
-            "block replay must return to the cursor used for the primary insertion"
+            harness.buffer.cells
         );
     }
 
@@ -43097,8 +42287,8 @@ builtin = "rust"
     #[tokio::test]
     async fn bundled_insert_keys_exit_immediately_at_the_entry_cursor() {
         let cases = [
-            ('i', "hello", (2, 0), (2, 0)),
-            ('I', "    hello", (8, 0), (4, 0)),
+            ('i', "hello", (2, 0), (1, 0)),
+            ('I', "    hello", (8, 0), (3, 0)),
             ('a', "hello", (2, 0), (2, 0)),
             ('A', "hello", (2, 0), (4, 0)),
             ('o', "    one\nnext", (2, 0), (0, 1)),
@@ -44668,7 +43858,7 @@ builtin = "rust"
         let generation_before_motion = editor.render_generation;
 
         editor
-            .play_macro('a', &mut render_buffer, &mut runtime)
+            .play_macro('a', 1, &mut render_buffer, &mut runtime)
             .await
             .unwrap();
 
@@ -47560,10 +46750,7 @@ builtin = "rust"
             "editor_info",
             json!({ "theme": { "style": { "bg": "#111111" } } }),
         );
-        runtime
-            .load_plugin("barbecue", include_str!("../plugins/barbecue.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("barbecue").await.unwrap();
         let mut symbols_request = None;
         while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
             match request {
@@ -53515,6 +52702,42 @@ while True:
         }
     }
 
+    #[tokio::test]
+    async fn replacing_theme_browser_notifies_plugins_of_restored_theme() {
+        let mut editor = test_editor(80, 24);
+        let original_theme = editor.theme.name.clone();
+        let mut runtime = Runtime::new();
+        install_theme_probe(&mut editor, &mut runtime).await;
+        let mut render_buffer = RenderBuffer::new(80, 24, &Style::default());
+
+        for action in [
+            ThemeBrowserAction::Open(None),
+            ThemeBrowserAction::Preview(Some("lackluster.json".into())),
+        ] {
+            editor
+                .execute(
+                    &Action::ThemeBrowser(action),
+                    &mut render_buffer,
+                    &mut runtime,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(collect_print_requests(), ["lackluster"]);
+
+        editor
+            .execute(
+                &Action::OpenPicker(Some("Replacement".into()), vec!["Item".into()], None),
+                &mut render_buffer,
+                &mut runtime,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(editor.theme.name, original_theme);
+        assert_eq!(collect_print_requests(), [original_theme]);
+    }
+
     #[test]
     fn synthetic_cursor_keeps_contrast_during_full_and_delta_renders() {
         let config = Config::default();
@@ -54965,3 +54188,6 @@ while True:
     //         // log!("{}", buffer1.dump());
     //     }
 }
+
+mod agent_plugins;
+pub(crate) mod plugin_fixture;

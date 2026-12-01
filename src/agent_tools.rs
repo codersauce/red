@@ -137,6 +137,20 @@ pub enum EditorActionName {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditorToolCall {
+    /// Read installed Lua SDK help, recipes or workflow guidance.
+    PluginHelp { query: String },
+    /// Validate a workspace Lua package in a disposable worker.
+    PluginCheck {
+        path: String,
+        #[serde(default)]
+        tests: bool,
+    },
+    /// List granted commands or call one against a read-only snapshot.
+    PluginCommand {
+        owner: Option<String>,
+        command: Option<String>,
+        args: Option<Value>,
+    },
     /// Inspect routing and negotiated capabilities without moving editor focus.
     LspStatus { path: String },
     /// Read known diagnostics, optionally refreshing one already-open file.
@@ -331,6 +345,13 @@ impl EditorToolCall {
             Self::ApplyEdits { path, edits, .. } => {
                 format!("Editing {path} ({} change(s))", edits.len())
             }
+            Self::PluginHelp { query } => format!("Looking up Red plugin API {query}"),
+            Self::PluginCheck { path, .. } => format!("Checking Red plugin {path}"),
+            Self::PluginCommand {
+                command: Some(name),
+                ..
+            } => format!("Running read-only plugin command {name}"),
+            Self::PluginCommand { .. } => "Listing granted plugin commands".to_owned(),
             Self::RunEditorAction { action } => format!("Running editor action {action:?}"),
         }
     }
@@ -630,7 +651,7 @@ pub fn editor_tool_schemas(schema_key: &str) -> Vec<Value> {
             Value::Object(tool)
         })
         .collect::<Vec<_>>();
-    let lsp_definitions = [
+    let additional_tools = [
         ("lsp_status", "Inspect a file's language-server status and supported operations. Does not start a server. Use read_file first to open and synchronize a document.", json!({"path": {"type": "string"}}), vec!["path"]),
         ("lsp_diagnostics", "Read bounded diagnostics for a file, open buffers, or known workspace reports. Workspace results are not a complete project check. For refresh, scope must be file and read_file must have opened it. wait_ms (0..20000) waits for a new push-only report; it never saves. Continue using expected_generation; restart at offset 0 if it changes.", json!({
             "scope": {"type": "string", "enum": ["file", "open_buffers", "workspace"]},
@@ -645,8 +666,11 @@ pub fn editor_tool_schemas(schema_key: &str) -> Vec<Value> {
         ("lsp_prepare_rename", "Check whether an already-read symbol can be renamed. Positions are zero-based UTF-16. An unsupported prepare operation does not necessarily mean rename is unsupported.", json!({"path": {"type": "string"}, "position": position, "expected_revision": {"type": "integer", "minimum": 0}}), vec!["path", "position", "expected_revision"]),
         ("lsp_preview_rename", "Preview a semantic rename across workspace files. Read the source first and pass its revision. Returns a bounded diff and a session-owned plan_id valid for 120 seconds while captured documents remain unchanged. Does not edit or save.", json!({"path": {"type": "string"}, "position": position, "expected_revision": {"type": "integer", "minimum": 0}, "new_name": {"type": "string", "minLength": 1, "maxLength": 256}}), vec!["path", "position", "expected_revision", "new_name"]),
         ("lsp_apply_edit", "Apply a previously returned rename plan once, after revalidating all targets. Updates visible buffers and undo history but NEVER saves files. Report unsaved changes to the user. Expired or stale plans require a new preview.", json!({"plan_id": {"type": "string"}}), vec!["plan_id"]),
+        ("plugin_help","Discover Red's installed Lua API. Search by intent, symbol or Husk action. Use query 'skill author' or 'skill port' for a guide, or 'example picker' for a runnable example and test. Other examples include command, edit, debounce, model and agent.",json!({"query":{"type":"string","maxLength":128}}),vec!["query"]),
+        ("plugin_check","Check a workspace Lua package or loose .lua file using editor contents. Set tests to true to exercise its red.test scenarios in a disposable editor. Returns source revisions.",json!({"path":{"type":"string"},"tests":{"type":"boolean"}}),vec!["path"]),
+        ("plugin_command","With no arguments, list active read-only Lua commands granted in this editor. To invoke a command, provide its owner, command and typed args object. Runs a copy against a filtered snapshot.",json!({"owner":{"type":"string"},"command":{"type":"string"},"args":{"type":"object"}}),vec![]),
     ];
-    for (name, description, properties, required) in lsp_definitions {
+    for (name, description, properties, required) in additional_tools {
         let mut tool = json!({"type": "function", "name": name, "description": description});
         tool[schema_key] = json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
         tools.push(tool);
@@ -734,7 +758,7 @@ mod tests {
     fn tool_schemas_are_strict_and_bounded() {
         for schema_key in ["parameters", "inputSchema"] {
             let tools = editor_tool_schemas(schema_key);
-            assert_eq!(tools.len(), 13);
+            assert_eq!(tools.len(), 16);
             assert!(tools
                 .iter()
                 .all(|tool| tool[schema_key]["additionalProperties"] == false));

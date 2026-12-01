@@ -2,7 +2,7 @@
 
 Red loads external plugins from isolated package directories under
 `$XDG_CONFIG_HOME/red/plugins` (or the platform-equivalent Red configuration
-directory). A package contains a `red-plugin.toml` manifest and a Husk
+directory). A package contains a `red-plugin.toml` manifest and a Lua or legacy Husk
 entrypoint, a standalone JSON-RPC process, a native companion, language
 definitions, or one of the supported combinations.
 
@@ -52,6 +52,16 @@ Plugin keymaps may share a leader, such as `Space R g` and `Space R n`, but a
 package cannot bind both a leader (`Space R`) and one of its descendants
 (`Space R g`). Install and update reject these ambiguous declarations instead
 of silently dropping one binding.
+
+## Lua entrypoint
+
+Use `entry = "init.lua"` in `[plugin]` with `red_api = "^0.23.0"`.
+Install validates the declarations, package-local imports, and command
+activation metadata before replacing the active package. Import modules
+using `require("module")` while the entry loads. A Lua package can include
+a native companion and language definitions. The
+[Lua author guide](PLUGIN_SYSTEM.md) covers testing and distribution.
+The [port guide](HUSK_TO_LUA.md) describes upgrading a legacy entry.
 
 ## Husk entrypoint
 
@@ -158,7 +168,7 @@ inherit_env = ["DOCUMENT_TOOLS_TOKEN"]
 This environment filtering reduces accidental exposure and is not a native
 process sandbox.
 
-An RPC package cannot also declare a Husk entrypoint or `[companion]`.
+An RPC package cannot also declare a Lua or Husk entrypoint or `[companion]`.
 Language definitions may accompany any supported executable modality. Existing
 Husk, companion, and language-only manifests retain their current meaning.
 
@@ -207,8 +217,8 @@ schema_version = 1
 id = "my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-red_api = "^0.6.0"
-husk_manifest = "husk/Husk.toml"
+red_api = "^0.23.0"
+entry = "init.lua"
 
 [activation]
 commands = ["MyPlugin"]

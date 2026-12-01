@@ -164,7 +164,7 @@ and `neotree_core` plugins, validates example plugin metadata with
 ## Performance And Runner Benchmarks
 
 The path-filtered Performance workflow runs the release-mode
-`husk_cursor_bench` example with `--assert` as a deterministic performance
+`plugin_cursor_bench` example with `--assert` as a deterministic performance
 gate [@performance]. The separate manually dispatched Rust Test Performance
 workflow compares `cargo test` and `cargo-nextest` on Linux, macOS, or Windows,
 records Cargo build timings and JSON results, uploads optional nextest JUnit

@@ -223,6 +223,7 @@ pub struct InstalledPlugin {
     pub compatible: bool,
     pub has_companion: bool,
     pub has_husk: bool,
+    pub has_lua: bool,
     pub has_rpc: bool,
     /// Whether the package contributes one or more language definitions.
     pub has_languages: bool,
@@ -240,13 +241,16 @@ pub struct PluginPackageManager {
 
 impl InstalledPlugin {
     pub(crate) fn restart_required(&self) -> bool {
-        self.has_husk || self.has_rpc || self.has_companion
+        self.has_lua || self.has_husk || self.has_rpc || self.has_companion
     }
 
     /// Human-readable package modalities for management surfaces.
     #[must_use]
     pub fn modality_label(&self) -> String {
         let mut modalities = Vec::with_capacity(4);
+        if self.has_lua {
+            modalities.push("Lua");
+        }
         if self.has_husk {
             modalities.push("Husk");
         }
@@ -289,7 +293,7 @@ impl PluginPackageManifest {
                 || self.companion.is_some()
                 || self.rpc.is_some()
                 || !self.languages.is_empty(),
-            "plugin package must declare a Husk entrypoint, JSON-RPC process, native companion, or language"
+            "plugin package must declare a Lua or Husk entrypoint, JSON-RPC process, native companion, or language"
         );
         anyhow::ensure!(
             host_api_requirement_is_supported(&self.plugin.red_api)?,
@@ -298,6 +302,16 @@ impl PluginPackageManifest {
             SUPPORTED_HOST_API_VERSIONS.join(", ")
         );
         self.validate_rpc(package_root)?;
+        if self.uses_lua() {
+            anyhow::ensure!(
+                self.plugin.husk_manifest.is_none(),
+                "choose one script entrypoint"
+            );
+            anyhow::ensure!(
+                host_api_requirement_requires_at_least(&self.plugin.red_api, "0.23.0")?,
+                "Lua packages require red_api = \"^0.23.0\" or later"
+            );
+        }
 
         for relative in self
             .plugin
@@ -323,13 +337,13 @@ impl PluginPackageManifest {
                 target.display()
             );
         }
-        if self.uses_command_arguments(package_root) {
+        if !self.uses_lua() && self.uses_command_arguments(package_root) {
             anyhow::ensure!(host_api_requirement_requires_at_least(
                 &self.plugin.red_api, COMMAND_ARGUMENTS_API_VERSION)?,
                 "plugin uses command arguments introduced in Red host API {COMMAND_ARGUMENTS_API_VERSION}, but manifest range `{}` includes an older supported API; declare `red_api = \"^{COMMAND_ARGUMENTS_API_VERSION}\"` or later",
                 self.plugin.red_api);
         }
-        if self.uses_command_scope(package_root) {
+        if !self.uses_lua() && self.uses_command_scope(package_root) {
             anyhow::ensure!(
                 host_api_requirement_requires_at_least(
                     &self.plugin.red_api,
@@ -470,6 +484,18 @@ impl PluginPackageManifest {
     /// Returns the absolute Husk source or package manifest used by the registry.
     #[must_use]
     pub fn husk_entry(&self, package_root: &Path) -> Option<PathBuf> {
+        self.script_entry(package_root).filter(|_| !self.uses_lua())
+    }
+
+    pub fn uses_lua(&self) -> bool {
+        self.plugin
+            .entry
+            .as_ref()
+            .is_some_and(super::runtime::lua::is_entry)
+    }
+
+    /// Resolves the package's embedded script, including legacy Husk manifests.
+    pub fn script_entry(&self, package_root: &Path) -> Option<PathBuf> {
         self.plugin
             .husk_manifest
             .as_ref()
@@ -588,7 +614,7 @@ impl PluginPackageManager {
             .canonicalize()
             .with_context(|| format!("failed to resolve plugin path {}", source.display()))?;
         let manifest = PluginPackageManifest::load(&source)?;
-        validate_husk_package(&manifest, &source).await?;
+        validate_script_package(&manifest, &source).await?;
         self.install_language_artifacts(&manifest, &source, trust_native_grammars)
             .await?;
         let install_source = PluginInstallSource::Path {
@@ -643,7 +669,7 @@ impl PluginPackageManager {
         );
 
         let manifest = PluginPackageManifest::load(&staging)?;
-        validate_husk_package(&manifest, &staging).await?;
+        validate_script_package(&manifest, &staging).await?;
         let id = manifest.plugin.id.clone();
         let destination = self.packages_dir().join(id.as_str());
         let record = PluginInstallRecord {
@@ -738,7 +764,7 @@ impl PluginPackageManager {
         let result = async {
             let manifest = PluginPackageManifest::load(&staging)?;
             validate_catalog_manifest(package, artifact, &manifest, &staging)?;
-            validate_husk_package(&manifest, &staging).await?;
+            validate_script_package(&manifest, &staging).await?;
             let id = manifest.plugin.id.clone();
             let destination = self.packages_dir().join(id.as_str());
             let record = PluginInstallRecord {
@@ -1157,10 +1183,21 @@ fn package_grammar_paths(
         .collect()
 }
 
-async fn validate_husk_package(
+async fn validate_script_package(
     manifest: &PluginPackageManifest,
     package_root: &Path,
 ) -> Result<()> {
+    if manifest.uses_lua() {
+        let entry = manifest.script_entry(package_root).unwrap();
+        let plugin = super::runtime::lua::Plugin::prepare(
+            manifest.plugin.id.as_str(),
+            &entry.to_string_lossy(),
+            &super::runtime::lua::read_entry(&entry)?,
+        )?;
+        plugin.validate_manifest(manifest)?;
+        plugin.validate_sources()?;
+        return Ok(());
+    }
     let Some(entry) = manifest.husk_entry(package_root) else {
         return Ok(());
     };
@@ -1416,6 +1453,7 @@ fn installed_from_record(record: PluginInstallRecord) -> Result<InstalledPlugin>
         manifest.plugin.id == record.id,
         "install record id does not match plugin manifest"
     );
+    let has_lua = manifest.uses_lua();
     let has_husk = manifest.husk_entry(&record.package_root).is_some();
     let languages = manifest.languages.keys().cloned().collect::<Vec<_>>();
     let has_native_grammars = manifest.languages.iter().any(|(id, language)| {
@@ -1435,6 +1473,7 @@ fn installed_from_record(record: PluginInstallRecord) -> Result<InstalledPlugin>
         compatible: host_api_requirement_is_supported(&manifest.plugin.red_api)?,
         has_companion: manifest.companion.is_some(),
         has_husk,
+        has_lua,
         has_rpc: manifest.rpc.is_some(),
         has_languages: !manifest.languages.is_empty(),
         has_native_grammars,

@@ -105,12 +105,12 @@ pub struct Args {
     pub process_editor_replace: bool,
 
     /// Copy a bundled/runtime asset into the user config directory for editing.
-    /// Accepts `plugins/name.hk`, `themes/name.json`, or a bare plugin/theme file name.
+    /// Accepts `plugins/name.lua`, `themes/name.json`, or a bare plugin/theme file name.
     #[clap(long = "eject", value_name = "ASSET", conflicts_with = "eject_force")]
     pub eject: Option<String>,
 
     /// Copy a bundled/runtime asset into the user config directory, overwriting an existing user file.
-    /// Accepts `plugins/name.hk`, `themes/name.json`, or a bare plugin/theme file name.
+    /// Accepts `plugins/name.lua`, `themes/name.json`, or a bare plugin/theme file name.
     #[clap(long = "eject-force", value_name = "ASSET")]
     pub eject_force: Option<String>,
 
@@ -195,6 +195,8 @@ pub struct PluginArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum PluginCommand {
+    #[command(flatten)]
+    Author(crate::plugin::author::AuthorCommand),
     /// Install a plugin from GitHub or a local development checkout.
     Install(PluginInstallArgs),
     /// List curated language packs available for this Red release.
@@ -419,8 +421,8 @@ mod tests {
         let args = Args::try_parse_from(["red", "--attach", "work"]).unwrap();
         assert_eq!(args.attach.as_deref(), Some("work"));
 
-        let args = Args::try_parse_from(["red", "--eject", "plugins/fidget.hk"]).unwrap();
-        assert_eq!(args.eject.as_deref(), Some("plugins/fidget.hk"));
+        let args = Args::try_parse_from(["red", "--eject", "plugins/fidget.lua"]).unwrap();
+        assert_eq!(args.eject.as_deref(), Some("plugins/fidget.lua"));
 
         let args = Args::try_parse_from(["red", "--eject-force", "themes/mocha.json"]).unwrap();
         assert_eq!(args.eject_force.as_deref(), Some("themes/mocha.json"));

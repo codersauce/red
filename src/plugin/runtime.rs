@@ -1,6 +1,6 @@
-//! Red-specific Husk VM host, request translation, snapshots, timers, and reload staging.
+//! Red-specific plugin host, request translation, snapshots, timers, and reload staging.
 //!
-//! [`Runtime`] wraps the Red-agnostic `husk_runtime::Vm` with a host that translates Husk calls
+//! [`Runtime`] wraps the Red-agnostic Husk and Lua instances with a host that translates plugin calls
 //! into [`PluginRequest`] values. The editor consumes those
 //! requests and remains the sole mutator of buffers and UI state. Snapshot requests read
 //! editor-produced JSON captured at defined service points rather than borrowing editor
@@ -11,6 +11,9 @@
 //! teardown where required; rollback discards every staged request, log, and timer.
 //! Each callback also runs under an instruction budget so a plugin cannot monopolize the
 //! editor loop indefinitely.
+
+#[path = "lua/mod.rs"]
+pub(crate) mod lua;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -59,8 +62,6 @@ struct PendingTimeout {
 
 const PLUGIN_INSTRUCTION_BUDGET: usize = 100_000;
 static NEXT_PLUGIN_VM_GENERATION: AtomicU64 = AtomicU64::new(1);
-static GIT_CORE_PROGRAM: OnceLock<Result<CompiledProgram, String>> = OnceLock::new();
-static NEOTREE_CORE_PROGRAM: OnceLock<Result<CompiledProgram, String>> = OnceLock::new();
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 #[cfg(all(test, unix))]
@@ -303,6 +304,8 @@ static RED_HOST_AST: OnceLock<husk_ast::File> = OnceLock::new();
 static RED_HOST_PAYLOAD_SCHEMA: OnceLock<PluginPayloadSchema> = OnceLock::new();
 
 struct RedHost {
+    generation: Option<std::sync::Weak<()>>,
+    fixture: Option<lua::Services>,
     dispatcher: Arc<Dispatcher<PluginRequest, PluginResponse>>,
     process_manager: ProcessManager,
     pending_timeouts: Vec<PendingTimeout>,
@@ -315,13 +318,40 @@ struct RedHost {
     staged_effects: Option<Vec<StagedHostEffect>>,
     staged_replacement_start: Option<usize>,
     staged_teardown_start: Option<usize>,
-    git_core: Option<husk_runtime::Vm>,
-    neotree_core: Option<husk_runtime::Vm>,
+    git_core: Option<lua::Plugin>,
+    neotree_core: Option<lua::Plugin>,
+}
+
+/// Retained handlers belong to their originating engine and generation.
+#[derive(Debug, Clone)]
+enum Handler {
+    Husk(Callback),
+    Lua(lua::Handler),
+}
+
+impl Handler {
+    fn plugin(&self) -> &str {
+        match self {
+            Self::Husk(callback) => callback.plugin(),
+            Self::Lua(callback) => callback.owner(),
+        }
+    }
+}
+
+impl From<Callback> for Handler {
+    fn from(callback: Callback) -> Self {
+        Self::Husk(callback)
+    }
+}
+
+enum DialogHandlers {
+    Picker(Box<PickerHandlers>),
+    Composer(Box<ComposerHandlers>),
 }
 
 #[derive(Debug, Clone)]
 struct RedCommand {
-    callback: Callback,
+    callback: Handler,
     metadata: CommandMetadata,
 }
 
@@ -350,7 +380,12 @@ struct PluginPayloadSchema {
     callback_parameters: HashMap<String, Vec<TypeExpr>>,
 }
 
-pub(super) struct PreparedStartupPlugin {
+pub(super) enum PreparedStartupPlugin {
+    Lua(Box<lua::Plugin>),
+    Husk(Box<PreparedHuskPlugin>),
+}
+
+pub(super) struct PreparedHuskPlugin {
     program: CompiledProgram,
     payload_schema: PluginPayloadSchema,
 }
@@ -702,8 +737,9 @@ fn payload_variant_name(name: &str) -> String {
 
 #[derive(Debug, Clone)]
 struct RedPluginPolicy {
+    lua_owners: lua::Owners,
     commands: HashMap<String, RedCommand>,
-    event_listeners: HashMap<String, Arc<Vec<Callback>>>,
+    event_listeners: HashMap<String, Arc<Vec<Handler>>>,
     pending_requests: HashMap<RequestId, PendingRequest>,
     picker_handlers: HashMap<PickerHandle, PickerRegistration>,
     composer_handlers: HashMap<ComposerHandle, ComposerRegistration>,
@@ -722,6 +758,7 @@ struct RedPluginPolicy {
 impl Default for RedPluginPolicy {
     fn default() -> Self {
         Self {
+            lua_owners: lua::Owners::default(),
             commands: HashMap::new(),
             event_listeners: HashMap::new(),
             pending_requests: HashMap::new(),
@@ -743,15 +780,15 @@ impl Default for RedPluginPolicy {
 
 #[derive(Debug, Clone, Default)]
 struct PickerHandlers {
-    selected: Option<Callback>,
-    cancelled: Option<Callback>,
-    changed: Option<Callback>,
-    query: Option<Callback>,
-    action: Option<Callback>,
+    selected: Option<Handler>,
+    cancelled: Option<Handler>,
+    changed: Option<Handler>,
+    query: Option<Handler>,
+    action: Option<Handler>,
 }
 
 impl PickerHandlers {
-    fn callback(&self, kind: PickerCallbackKind) -> Option<&Callback> {
+    fn callback(&self, kind: PickerCallbackKind) -> Option<&Handler> {
         match kind {
             PickerCallbackKind::Selected => self.selected.as_ref(),
             PickerCallbackKind::Cancelled => self.cancelled.as_ref(),
@@ -773,7 +810,7 @@ impl PickerHandlers {
 /// A plugin request awaiting its result, and the host request that produced it.
 #[derive(Debug, Clone)]
 struct PendingRequest {
-    callback: Callback,
+    callback: Handler,
     request: String,
 }
 
@@ -785,12 +822,12 @@ struct PickerRegistration {
 
 #[derive(Debug, Clone, Default)]
 struct ComposerHandlers {
-    submitted: Option<Callback>,
-    cancelled: Option<Callback>,
+    submitted: Option<Handler>,
+    cancelled: Option<Handler>,
 }
 
 impl ComposerHandlers {
-    fn callback(&self, kind: ComposerCallbackKind) -> Option<&Callback> {
+    fn callback(&self, kind: ComposerCallbackKind) -> Option<&Handler> {
         match kind {
             ComposerCallbackKind::Submitted => self.submitted.as_ref(),
             ComposerCallbackKind::Cancelled => self.cancelled.as_ref(),
@@ -810,6 +847,7 @@ struct ComposerRegistration {
 
 impl RedPluginPolicy {
     fn remove_plugin(&mut self, plugin: &str) {
+        self.lua_owners.release(plugin);
         self.commands
             .retain(|_, command| command.callback.plugin() != plugin);
         self.event_listeners.retain(|_, callbacks| {
@@ -883,7 +921,7 @@ enum PolicyPhase {
 }
 
 enum StagedHostEffect {
-    Request(Box<PluginRequest>),
+    Request(Box<PluginRequest>, Option<std::sync::Weak<()>>),
     Log(String),
     ScheduleTimeout { id: String, delay_ms: u64 },
     CancelTimeout(String),
@@ -901,6 +939,8 @@ impl RedHost {
     ) -> Self {
         Self {
             dispatcher,
+            generation: None,
+            fixture: None,
             process_manager: ProcessManager::new(process_permissions),
             pending_timeouts: Vec::new(),
             next_timeout_at: None,
@@ -974,8 +1014,10 @@ impl RedHost {
         }
         for effect in effects {
             match effect {
-                StagedHostEffect::Request(request) => self.dispatcher.send_request(*request),
-                StagedHostEffect::Log(message) => log!("[PLUGIN:HUSK] {}", message),
+                StagedHostEffect::Request(request, generation) => {
+                    self.dispatcher.send_scoped(*request, generation)
+                }
+                StagedHostEffect::Log(message) => log!("[PLUGIN] {}", message),
                 StagedHostEffect::ScheduleTimeout { id, delay_ms } => {
                     self.schedule_timeout_with_id(id, delay_ms);
                 }
@@ -1028,9 +1070,13 @@ impl RedHost {
 
     fn send_request(&mut self, request: PluginRequest) {
         if let Some(effects) = &mut self.staged_effects {
-            effects.push(StagedHostEffect::Request(Box::new(request)));
+            effects.push(StagedHostEffect::Request(
+                Box::new(request),
+                self.generation.clone(),
+            ));
         } else {
-            self.dispatcher.send_request(request);
+            self.dispatcher
+                .send_scoped(request, self.generation.clone());
         }
     }
 
@@ -1112,7 +1158,7 @@ impl RedHost {
         if let Some(effects) = &mut self.staged_effects {
             effects.push(StagedHostEffect::Log(message.to_string()));
         } else {
-            log!("[PLUGIN:HUSK] {}", message);
+            log!("[PLUGIN] {}", message);
         }
     }
 
@@ -1148,6 +1194,16 @@ impl RedHost {
     }
 
     fn execute(&mut self, plugin: &str, action: &str, args: &[Value]) -> anyhow::Result<Value> {
+        self.execute_with_handlers(plugin, action, args, None)
+    }
+
+    fn execute_with_handlers(
+        &mut self,
+        plugin: &str,
+        action: &str,
+        args: &[Value],
+        handlers: Option<DialogHandlers>,
+    ) -> anyhow::Result<Value> {
         match action {
             "PublishIssue" => {
                 let key = args.first().and_then(Value::as_str).unwrap_or_default();
@@ -1223,6 +1279,21 @@ impl RedHost {
             }
             "ListPlugins" => {
                 self.send_request(PluginRequest::Action(Action::ListPlugins));
+            }
+            "OpenThemeBrowser" => {
+                let policy = self.policy_mut();
+                let handle = policy.allocate_picker_handle();
+                policy.picker_handlers.insert(
+                    handle,
+                    PickerRegistration {
+                        plugin: plugin.to_string(),
+                        handlers: PickerHandlers::default(),
+                    },
+                );
+                self.send_request(PluginRequest::Action(Action::ThemeBrowser(
+                    crate::editor::ThemeBrowserAction::Open(Some(handle)),
+                )));
+                return Ok(Value::Int(i64::from(handle.get())));
             }
             "PreviewTheme" => {
                 let theme_name = args.first().map(value_to_string).unwrap_or_default();
@@ -1475,10 +1546,13 @@ impl RedHost {
                     .map(serde_json::from_value::<PickerOptions>)
                     .transpose()?
                     .unwrap_or_default();
-                let handlers = args
-                    .get(3)
-                    .ok_or_else(|| anyhow::anyhow!("OpenPicker requires PickerHandlers"))
-                    .and_then(|value| red_picker_handlers(plugin, value, "OpenPicker"))?;
+                let handlers = match handlers {
+                    Some(DialogHandlers::Picker(handlers)) => *handlers,
+                    _ => args
+                        .get(3)
+                        .ok_or_else(|| anyhow::anyhow!("OpenPicker requires PickerHandlers"))
+                        .and_then(|value| red_picker_handlers(plugin, value, "OpenPicker"))?,
+                };
                 let handle = self.policy_mut().allocate_picker_handle();
                 self.policy_mut().picker_handlers.insert(
                     handle,
@@ -1499,10 +1573,13 @@ impl RedHost {
             "OpenConfirm" => {
                 let title = red_required_string(args, 0, "OpenConfirm")?.to_string();
                 let message = red_required_string(args, 1, "OpenConfirm")?.to_string();
-                let handlers = args
-                    .get(2)
-                    .ok_or_else(|| anyhow::anyhow!("OpenConfirm requires PickerHandlers"))
-                    .and_then(|value| red_picker_handlers(plugin, value, "OpenConfirm"))?;
+                let handlers = match handlers {
+                    Some(DialogHandlers::Picker(handlers)) => *handlers,
+                    _ => args
+                        .get(2)
+                        .ok_or_else(|| anyhow::anyhow!("OpenConfirm requires PickerHandlers"))
+                        .and_then(|value| red_picker_handlers(plugin, value, "OpenConfirm"))?,
+                };
                 let options = args
                     .get(3)
                     .map(value_to_json)
@@ -1575,10 +1652,13 @@ impl RedHost {
                     .map(serde_json::from_value::<Vec<String>>)
                     .transpose()?
                     .unwrap_or_default();
-                let handlers = args
-                    .get(3)
-                    .ok_or_else(|| anyhow::anyhow!("OpenComposer requires ComposerHandlers"))
-                    .and_then(|value| red_composer_handlers(plugin, value, "OpenComposer"))?;
+                let handlers = match handlers {
+                    Some(DialogHandlers::Composer(handlers)) => *handlers,
+                    _ => args
+                        .get(3)
+                        .ok_or_else(|| anyhow::anyhow!("OpenComposer requires ComposerHandlers"))
+                        .and_then(|value| red_composer_handlers(plugin, value, "OpenComposer"))?,
+                };
                 let handle = self.policy_mut().allocate_composer_handle();
                 self.policy_mut().composer_handlers.insert(
                     handle,
@@ -1599,10 +1679,13 @@ impl RedHost {
             "OpenInput" => {
                 let title = red_required_string(args, 0, "OpenInput")?.to_string();
                 let initial = red_required_string(args, 1, "OpenInput")?.to_string();
-                let handlers = args
-                    .get(2)
-                    .ok_or_else(|| anyhow::anyhow!("OpenInput requires ComposerHandlers"))
-                    .and_then(|value| red_composer_handlers(plugin, value, "OpenInput"))?;
+                let handlers = match handlers {
+                    Some(DialogHandlers::Composer(handlers)) => *handlers,
+                    _ => args
+                        .get(2)
+                        .ok_or_else(|| anyhow::anyhow!("OpenInput requires ComposerHandlers"))
+                        .and_then(|value| red_composer_handlers(plugin, value, "OpenInput"))?,
+                };
                 let handle = self.policy_mut().allocate_composer_handle();
                 self.policy_mut().composer_handlers.insert(
                     handle,
@@ -2258,6 +2341,28 @@ impl RedHost {
         Ok(Value::Unit)
     }
 
+    fn start_request(
+        &mut self,
+        plugin: &str,
+        action: &str,
+        args: &[Value],
+        callback: Handler,
+    ) -> anyhow::Result<RequestId> {
+        let request_id = self.policy_mut().allocate_request_id();
+        self.policy_mut().pending_requests.insert(
+            request_id,
+            PendingRequest {
+                callback,
+                request: action.to_string(),
+            },
+        );
+        if let Err(error) = self.request(plugin, request_id, action, args) {
+            self.policy_mut().pending_requests.remove(&request_id);
+            return Err(error);
+        }
+        Ok(request_id)
+    }
+
     fn request(
         &mut self,
         plugin: &str,
@@ -2265,6 +2370,13 @@ impl RedHost {
         action: &str,
         args: &[Value],
     ) -> anyhow::Result<()> {
+        if self
+            .fixture
+            .as_mut()
+            .is_some_and(|f| f.defer_request(request_id, action))
+        {
+            return Ok(());
+        }
         let request = match action {
             "GetViewportLayout" => PluginRequest::GetViewportLayout { request_id },
             "InlayHints" => {
@@ -2608,7 +2720,7 @@ impl RedHost {
         self.snapshots
             .get(query)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Husk host snapshot `{query}` is unavailable"))
+            .ok_or_else(|| anyhow::anyhow!("host snapshot `{query}` is unavailable"))
     }
 
     fn call_module(
@@ -2642,9 +2754,13 @@ impl RedHost {
                         );
                     }
                 }
-                self.policy_mut()
-                    .commands
-                    .insert(command.to_string(), RedCommand { callback, metadata });
+                self.policy_mut().commands.insert(
+                    command.to_string(),
+                    RedCommand {
+                        callback: callback.into(),
+                        metadata,
+                    },
+                );
                 Ok(Value::Unit)
             }
             "red::on" => {
@@ -2655,7 +2771,7 @@ impl RedHost {
                     .event_listeners
                     .entry(event.to_string())
                     .or_default();
-                Arc::make_mut(listeners).push(callback);
+                Arc::make_mut(listeners).push(callback.into());
                 Ok(Value::Unit)
             }
             "red::execute" => {
@@ -2665,18 +2781,7 @@ impl RedHost {
             "red::request" => {
                 let action = red_required_string(args, 0, path)?;
                 let callback = red_required_callback(args, 1, path)?.clone();
-                let request_id = self.policy_mut().allocate_request_id();
-                self.policy_mut().pending_requests.insert(
-                    request_id,
-                    PendingRequest {
-                        callback,
-                        request: action.to_string(),
-                    },
-                );
-                if let Err(error) = self.request(plugin, request_id, action, &args[2..]) {
-                    self.policy_mut().pending_requests.remove(&request_id);
-                    return Err(error);
-                }
+                let request_id = self.start_request(plugin, action, &args[2..], callback.into())?;
                 Ok(Value::Int(request_id.get()))
             }
             "red::viewport_layout" => self.query(plugin, "viewport_layout"),
@@ -3081,27 +3186,7 @@ impl RedHost {
             _ => anyhow::bail!("unknown Git core operation `{operation}`"),
         };
 
-        if self.git_core.is_none() {
-            let program = git_core_program()?;
-            let mut vm = new_plugin_vm();
-            let mut host = NativeCoreHost;
-            vm.load_compiled_plugin("red-git-core", program, &mut host)?;
-            self.git_core = Some(vm);
-        }
-        let vm = self
-            .git_core
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Git core VM did not initialize"))?;
-        let mut host = NativeCoreHost;
-        // A structured preview emits several typed records per line. Give only
-        // this trusted, 1,000-line-bounded core call enough instructions to do so.
-        if preview.is_some() {
-            vm.set_instruction_budget(PLUGIN_INSTRUCTION_BUDGET * 4);
-        }
-        let result = vm.call_export("red-git-core", function, args.to_vec(), &mut host);
-        vm.set_instruction_budget(PLUGIN_INSTRUCTION_BUDGET);
-        let result = result?;
-        let result = normalize_native_core_value(result);
+        let result = lua::legacy_helper(&mut self.git_core, "git", function, args)?;
         if let Some((_, summary)) = preview {
             let mut document = result.to_json();
             document["added"] = summary.added.into();
@@ -3157,20 +3242,7 @@ impl RedHost {
             _ => anyhow::bail!("unknown Neo-tree core operation `{operation}`"),
         };
 
-        if self.neotree_core.is_none() {
-            let program = neotree_core_program()?;
-            let mut vm = new_plugin_vm();
-            let mut host = NativeCoreHost;
-            vm.load_compiled_plugin("red-neotree-core", program, &mut host)?;
-            self.neotree_core = Some(vm);
-        }
-        let vm = self
-            .neotree_core
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Neo-tree core VM did not initialize"))?;
-        let mut host = NativeCoreHost;
-        let result = vm.call_export("red-neotree-core", function, args.to_vec(), &mut host)?;
-        Ok(normalize_native_core_value(result))
+        lua::legacy_helper(&mut self.neotree_core, "neotree", function, args)
     }
 }
 
@@ -3211,74 +3283,6 @@ fn git_detail_preview(args: &[Value]) -> anyhow::Result<(Vec<Value>, GitDiffSumm
     Ok((args, summary))
 }
 
-struct NativeCoreHost;
-
-impl Host for NativeCoreHost {
-    fn log(&mut self, _message: &str) {}
-}
-
-fn git_core_program() -> anyhow::Result<CompiledProgram> {
-    let compiled = GIT_CORE_PROGRAM.get_or_init(|| {
-        let package = ResolvedPackage::from_sources(
-            "plugins/git_core",
-            include_str!("../../plugins/git_core/Husk.toml"),
-            &[
-                (
-                    "src/main.hk",
-                    include_str!("../../plugins/git_core/src/main.hk"),
-                ),
-                (
-                    "src/status.hk",
-                    include_str!("../../plugins/git_core/src/status.hk"),
-                ),
-                (
-                    "src/patch.hk",
-                    include_str!("../../plugins/git_core/src/patch.hk"),
-                ),
-                (
-                    "src/commands.hk",
-                    include_str!("../../plugins/git_core/src/commands.hk"),
-                ),
-            ],
-            PackageLimits::default(),
-        )
-        .map_err(|error| format!("failed to resolve embedded Git core: {error}"))?;
-        CompiledProgram::compile_package(&package, &CompileOptions::default())
-            .map_err(|error| format!("failed to compile embedded Git core: {error}"))
-    });
-    compiled
-        .as_ref()
-        .cloned()
-        .map_err(|error| anyhow::anyhow!("{error}"))
-}
-
-fn neotree_core_program() -> anyhow::Result<CompiledProgram> {
-    let compiled = NEOTREE_CORE_PROGRAM.get_or_init(|| {
-        let package = ResolvedPackage::from_sources(
-            "plugins/neotree_core",
-            include_str!("../../plugins/neotree_core/Husk.toml"),
-            &[
-                (
-                    "src/main.hk",
-                    include_str!("../../plugins/neotree_core/src/main.hk"),
-                ),
-                (
-                    "src/path.hk",
-                    include_str!("../../plugins/neotree_core/src/path.hk"),
-                ),
-            ],
-            PackageLimits::default(),
-        )
-        .map_err(|error| format!("failed to resolve embedded Neo-tree core: {error}"))?;
-        CompiledProgram::compile_package(&package, &CompileOptions::default())
-            .map_err(|error| format!("failed to compile embedded Neo-tree core: {error}"))
-    });
-    compiled
-        .as_ref()
-        .cloned()
-        .map_err(|error| anyhow::anyhow!("{error}"))
-}
-
 fn neotree_status_entries(value: Option<&Value>) -> anyhow::Result<Value> {
     let mut statuses = match value {
         Some(Value::Object(entries)) => entries
@@ -3305,62 +3309,6 @@ fn neotree_status_entries(value: Option<&Value>) -> anyhow::Result<Value> {
             })
             .collect(),
     )))
-}
-
-fn normalize_native_core_value(value: Value) -> Value {
-    match value {
-        Value::Variant {
-            type_name,
-            case,
-            fields,
-        } if type_name == "Option" => match (case.as_str(), fields.as_slice()) {
-            ("None", []) => Value::Null,
-            ("Some", [value]) => normalize_native_core_value(value.clone()),
-            _ => Value::Null,
-        },
-        Value::Array(values) => Value::Array(Arc::new(
-            values
-                .iter()
-                .cloned()
-                .map(normalize_native_core_value)
-                .collect(),
-        )),
-        Value::Tuple(values) => Value::Tuple(Arc::new(
-            values
-                .iter()
-                .cloned()
-                .map(normalize_native_core_value)
-                .collect(),
-        )),
-        Value::Object(fields) => Value::Object(Arc::new(
-            fields
-                .iter()
-                .map(|(name, value)| (name.clone(), normalize_native_core_value(value.clone())))
-                .collect(),
-        )),
-        Value::Struct { fields, .. } => Value::Object(Arc::new(
-            fields
-                .iter()
-                .map(|(name, value)| (name.clone(), normalize_native_core_value(value.clone())))
-                .collect(),
-        )),
-        Value::Variant {
-            type_name,
-            case,
-            fields,
-        } => Value::Variant {
-            type_name,
-            case,
-            fields: Arc::new(
-                fields
-                    .iter()
-                    .cloned()
-                    .map(normalize_native_core_value)
-                    .collect(),
-            ),
-        },
-        value => value,
-    }
 }
 
 impl Host for RedHost {
@@ -3431,14 +3379,14 @@ impl Host for RedHost {
                     self.policy_mut().commands.insert(
                         name,
                         RedCommand {
-                            callback: function.callback().clone(),
+                            callback: function.callback().clone().into(),
                             metadata,
                         },
                     );
                 }
                 super::api::RedFunctionAnnotation::Event { name } => {
                     let listeners = self.policy_mut().event_listeners.entry(name).or_default();
-                    Arc::make_mut(listeners).push(function.callback().clone());
+                    Arc::make_mut(listeners).push(function.callback().clone().into());
                 }
                 super::api::RedFunctionAnnotation::StateInitializer => {
                     let Some(husk_ast::TypeExpr {
@@ -3474,7 +3422,7 @@ impl Host for RedHost {
                     self.policy_mut().pending_requests.insert(
                         request_id,
                         PendingRequest {
-                            callback: function.callback().clone(),
+                            callback: function.callback().clone().into(),
                             request: "GetConfig".to_string(),
                         },
                     );
@@ -3604,7 +3552,7 @@ fn red_picker_handlers(
         _ => anyhow::bail!("`{function}` handlers must be a PickerHandlers value"),
     };
 
-    let callback = |name: &str| -> anyhow::Result<Option<Callback>> {
+    let callback = |name: &str| -> anyhow::Result<Option<Handler>> {
         match fields.get(name) {
             None | Some(Value::Unit | Value::Null | Value::Missing(_)) => Ok(None),
             Some(Value::Callback(callback)) => {
@@ -3613,7 +3561,7 @@ fn red_picker_handlers(
                     "`{function}` handler `{name}` belongs to plugin `{}`, not `{plugin}`",
                     callback.plugin()
                 );
-                Ok(Some(callback.clone()))
+                Ok(Some(callback.clone().into()))
             }
             Some(_) => anyhow::bail!("`{function}` handler `{name}` must be a function callback"),
         }
@@ -3650,7 +3598,7 @@ fn red_composer_handlers(
         _ => anyhow::bail!("`{function}` handlers must be a ComposerHandlers value"),
     };
 
-    let callback = |name: &str| -> anyhow::Result<Option<Callback>> {
+    let callback = |name: &str| -> anyhow::Result<Option<Handler>> {
         match fields.get(name) {
             None | Some(Value::Unit | Value::Null | Value::Missing(_)) => Ok(None),
             Some(Value::Callback(callback)) => {
@@ -3659,7 +3607,7 @@ fn red_composer_handlers(
                     "`{function}` handler `{name}` belongs to plugin `{}`, not `{plugin}`",
                     callback.plugin()
                 );
-                Ok(Some(callback.clone()))
+                Ok(Some(callback.clone().into()))
             }
             Some(_) => anyhow::bail!("`{function}` handler `{name}` must be a function callback"),
         }
@@ -3997,7 +3945,7 @@ pub struct Runtime {
     dispatcher: Arc<Dispatcher<PluginRequest, PluginResponse>>,
 }
 
-/// A command currently registered by an active Husk plugin.
+/// A command currently registered by an active plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredPluginCommand {
     /// Exact, case-sensitive command name.
@@ -4008,8 +3956,43 @@ pub struct RegisteredPluginCommand {
     pub metadata: CommandMetadata,
 }
 
+enum Instance {
+    Husk(Box<husk_runtime::Vm>),
+    Lua(Box<lua::Plugin>),
+}
+
+impl Instance {
+    fn available_heap_bytes(&mut self) -> usize {
+        match self {
+            Self::Husk(vm) => vm.available_heap_bytes(),
+            Self::Lua(vm) => vm.available_heap_bytes(),
+        }
+    }
+
+    fn before_exit(
+        &mut self,
+        snapshot: serde_json::Value,
+        host: &mut RedHost,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Husk(vm) => vm.before_exit(snapshot, host),
+            Self::Lua(vm) => vm
+                .lifecycle("before_exit", Some(Value::from_json(snapshot)), host)
+                .map(drop),
+        }
+    }
+
+    fn deactivate(&mut self, name: &str, host: &mut RedHost) -> anyhow::Result<()> {
+        match self {
+            Self::Husk(vm) => vm.deactivate_plugin(name, host),
+            Self::Lua(vm) => vm.dispose(host),
+        }
+    }
+}
+
 struct RuntimeInner {
-    plugins: HashMap<String, husk_runtime::Vm>,
+    lua_inputs: HashMap<String, lua::Inputs>,
+    plugins: HashMap<String, Instance>,
     host: RedHost,
     anonymous_module_count: usize,
     typecheck_enabled: bool,
@@ -4042,6 +4025,7 @@ impl Runtime {
         ACTION_DISPATCHER.bind(dispatcher.clone());
         Ok(Self {
             inner: Arc::new(Mutex::new(RuntimeInner {
+                lua_inputs: HashMap::new(),
                 plugins: HashMap::new(),
                 host: RedHost::with_dispatcher(process_permissions, dispatcher.clone()),
                 anonymous_module_count: 0,
@@ -4087,9 +4071,12 @@ impl Runtime {
         path: impl Into<String>,
         source: &str,
     ) -> anyhow::Result<()> {
+        let path = path.into();
+        if lua::is_entry(&path) {
+            return self.load_lua_at(name, &path, source);
+        }
         let _span = crate::editor::perf::PerfSpan::with_detail("husk:load", name);
         let mut inner = self.inner.lock().unwrap();
-        let path = path.into();
         let program = if inner.typecheck_enabled {
             compile_plugin_source(name, &path, source)?
         } else {
@@ -4109,6 +4096,10 @@ impl Runtime {
         name: &str,
         prepared: PreparedStartupPlugin,
     ) -> anyhow::Result<()> {
+        let prepared = match prepared {
+            PreparedStartupPlugin::Husk(p) => p,
+            PreparedStartupPlugin::Lua(p) => return self.activate_prepared_lua(name, *p),
+        };
         let _span = crate::editor::perf::PerfSpan::with_detail("husk:load", name);
         let mut inner = self.inner.lock().unwrap();
         Self::activate_compiled_plugin(&mut inner, name, prepared.program, prepared.payload_schema)
@@ -4132,9 +4123,13 @@ impl Runtime {
             .expect("reload staging must be active")
             .payload_schemas
             .insert(name.to_string(), Arc::new(payload_schema));
-        let vm = plugins
+        let Instance::Husk(vm) = plugins
             .entry(name.to_string())
-            .or_insert_with(new_plugin_vm);
+            .or_insert_with(|| Instance::Husk(Box::new(new_plugin_vm())))
+        else {
+            host.rollback_reload();
+            anyhow::bail!("unload `{name}` before changing engines");
+        };
         let result = vm.reload_compiled_plugin(name, program, host);
         if result.is_ok() {
             host.commit_reload();
@@ -4153,6 +4148,13 @@ impl Runtime {
         name: &str,
         manifest_path: &std::path::Path,
     ) -> anyhow::Result<()> {
+        if lua::is_entry(manifest_path) {
+            return self.load_lua_at(
+                name,
+                &manifest_path.to_string_lossy(),
+                &lua::read_entry(manifest_path)?,
+            );
+        }
         let _span = crate::editor::perf::PerfSpan::with_detail("husk:load_package", name);
         let package = ResolvedPackage::open(manifest_path, PackageLimits::default())?;
         let mut inner = self.inner.lock().unwrap();
@@ -4165,31 +4167,7 @@ impl Runtime {
             )?
         };
         let payload_schema = PluginPayloadSchema::for_package(&package);
-        let RuntimeInner { plugins, host, .. } = &mut *inner;
-        let was_loaded = plugins.contains_key(name);
-        if was_loaded {
-            host.begin_reload();
-        } else {
-            host.begin_initial_activation();
-        }
-        host.staged_policy
-            .as_mut()
-            .expect("reload staging must be active")
-            .payload_schemas
-            .insert(name.to_string(), Arc::new(payload_schema));
-        let vm = plugins
-            .entry(name.to_string())
-            .or_insert_with(new_plugin_vm);
-        let result = vm.reload_compiled_plugin(name, program, host);
-        if result.is_ok() {
-            host.commit_reload();
-        } else {
-            host.rollback_reload();
-            if !was_loaded {
-                plugins.remove(name);
-            }
-        }
-        result
+        Self::activate_compiled_plugin(&mut inner, name, program, payload_schema)
     }
 
     pub fn unload_plugin(&mut self, name: &str) -> anyhow::Result<()> {
@@ -4197,7 +4175,7 @@ impl Runtime {
         let RuntimeInner { plugins, host, .. } = &mut *inner;
         let result = plugins
             .remove(name)
-            .map_or(Ok(()), |mut vm| vm.deactivate_plugin(name, host));
+            .map_or(Ok(()), |mut vm| vm.deactivate(name, host));
         host.remove_plugin(name);
         host.process_manager.shutdown_plugin(name);
         result
@@ -4271,13 +4249,26 @@ impl Runtime {
     }
 
     pub async fn execute_command(&mut self, command: &str) -> anyhow::Result<()> {
-        let _span = crate::editor::perf::PerfSpan::with_detail("husk:command", command);
+        let _span = crate::editor::perf::PerfSpan::with_detail("plugin:command", command);
         let mut inner = self.inner.lock().unwrap();
         let RuntimeInner { plugins, host, .. } = &mut *inner;
         let (name, registered, raw_args) = resolve_command(&host.policy().commands, command)
-            .ok_or_else(|| anyhow::anyhow!("unknown Husk plugin command `{command}`"))?;
+            .ok_or_else(|| anyhow::anyhow!("unknown plugin command `{command}`"))?;
         let callback = registered.callback.clone();
-        let args = if registered.metadata.arguments {
+        let named_args = if let Some(Instance::Lua(vm)) = plugins.get(callback.plugin()) {
+            match vm.named_args(name, raw_args) {
+                Ok(v) => v,
+                Err(e) => {
+                    host.send_request(PluginRequest::Action(Action::PrintWarning(e.to_string())));
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
+        let args = if let Some(v) = named_args {
+            vec![v]
+        } else if registered.metadata.arguments {
             let payload = command_invocation_payload(name, raw_args);
             vec![decoded_callback_payload(host, &callback, 0, &payload)?]
         } else {
@@ -4287,10 +4278,10 @@ impl Runtime {
     }
 
     pub async fn notify(&mut self, event: &str, args: serde_json::Value) -> anyhow::Result<()> {
-        let _span = crate::editor::perf::PerfSpan::with_detail("husk:notify", event);
+        let _span = crate::editor::perf::PerfSpan::with_detail("plugin:notify", event);
         let mut inner = self.inner.lock().unwrap();
         let RuntimeInner { plugins, host, .. } = &mut *inner;
-        let Some(callbacks) = host.policy().event_listeners.get(event).cloned() else {
+        let Some(callbacks) = lua::event_handlers(host, event, &args) else {
             return Ok(());
         };
         for callback in callbacks.iter() {
@@ -4307,7 +4298,7 @@ impl Runtime {
     ) -> Vec<(String, anyhow::Error)> {
         let mut inner = self.inner.lock().unwrap();
         let RuntimeInner { plugins, host, .. } = &mut *inner;
-        let Some(callbacks) = host.policy().event_listeners.get(event).cloned() else {
+        let Some(callbacks) = lua::event_handlers(host, event, &args) else {
             return Vec::new();
         };
         callbacks
@@ -4331,7 +4322,7 @@ impl Runtime {
     ) -> Vec<(String, anyhow::Error)> {
         let mut inner = self.inner.lock().unwrap();
         let RuntimeInner { plugins, host, .. } = &mut *inner;
-        let Some(callbacks) = host.policy().event_listeners.get(event).cloned() else {
+        let Some(callbacks) = lua::event_handlers(host, event, &args) else {
             return Vec::new();
         };
         callbacks
@@ -4490,6 +4481,12 @@ impl Runtime {
                             needed,
                             available,
                         });
+                        if matches!(&callback,Handler::Lua(h) if h.is_task()) {
+                            let failure = Value::from_json(
+                                serde_json::json!({"ok":false,"code":"result_too_large","message":"host result exceeds the plugin memory limit"}),
+                            );
+                            call_plugin_callback(plugins, host, &callback, vec![failure])?;
+                        }
                         return Ok(true);
                     }
                 }
@@ -4576,7 +4573,8 @@ impl Runtime {
             let Some(mut vm) = plugins.remove(&name) else {
                 continue;
             };
-            if let Err(error) = vm.deactivate_all(host) {
+            host.process_manager.shutdown_plugin(&name);
+            if let Err(error) = vm.deactivate(&name, host) {
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
@@ -4595,18 +4593,22 @@ fn new_plugin_vm() -> husk_runtime::Vm {
 }
 
 fn call_plugin_callback(
-    plugins: &mut HashMap<String, husk_runtime::Vm>,
+    plugins: &mut HashMap<String, Instance>,
     host: &mut RedHost,
-    callback: &Callback,
+    callback: &Handler,
     args: Vec<Value>,
 ) -> anyhow::Result<Value> {
     let vm = plugins.get_mut(callback.plugin()).ok_or_else(|| {
         anyhow::anyhow!(
-            "Husk callback references unloaded plugin `{}`",
+            "Callback references unloaded plugin `{}`",
             callback.plugin()
         )
     })?;
-    vm.call_callback(callback, args, host)
+    match (vm, callback) {
+        (Instance::Husk(vm), Handler::Husk(callback)) => vm.call_callback(callback, args, host),
+        (Instance::Lua(vm), Handler::Lua(callback)) => vm.invoke(callback, args, host),
+        _ => anyhow::bail!("stale plugin handler"),
+    }
 }
 
 /// Exact legacy command names win over argument-aware prefix resolution.
@@ -4652,7 +4654,12 @@ fn validate_command_registration(
                 "argument-aware command callback must take one CommandInvocation or Json parameter"
             );
         }
-        decoded_callback_payload(host, callback, 0, &command_invocation_payload("", ""))?;
+        decoded_callback_payload(
+            host,
+            &Handler::Husk(callback.clone()),
+            0,
+            &command_invocation_payload("", ""),
+        )?;
     }
     Ok(())
 }
@@ -4717,10 +4724,13 @@ fn trimmed_result(payload: &Value, field: &str, budget: usize) -> Option<(Value,
 
 fn decoded_callback_payload(
     host: &RedHost,
-    callback: &Callback,
+    callback: &Handler,
     index: usize,
     payload: &serde_json::Value,
 ) -> anyhow::Result<Value> {
+    let Handler::Husk(callback) = callback else {
+        return Ok(Value::from_json(payload.clone()));
+    };
     host.policy()
         .payload_schemas
         .get(callback.plugin())
@@ -4813,6 +4823,11 @@ pub(super) fn compile_startup_plugin(
     source: &str,
     typecheck_enabled: bool,
 ) -> anyhow::Result<PreparedStartupPlugin> {
+    if lua::is_entry(path) {
+        return Ok(PreparedStartupPlugin::Lua(Box::new(lua::Plugin::prepare(
+            name, path, source,
+        )?)));
+    }
     let mut program = if typecheck_enabled {
         compile_plugin_source(name, path, source)
     } else {
@@ -4825,10 +4840,10 @@ pub(super) fn compile_startup_plugin(
     }?;
     let payload_schema = PluginPayloadSchema::for_source(program.syntax());
     program.discard_analysis();
-    Ok(PreparedStartupPlugin {
+    Ok(PreparedStartupPlugin::Husk(Box::new(PreparedHuskPlugin {
         program,
         payload_schema,
-    })
+    })))
 }
 
 fn compile_plugin_source(name: &str, path: &str, source: &str) -> anyhow::Result<CompiledProgram> {
@@ -4884,7 +4899,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::{color::Color, editor::PluginRequest, ui::PickerPresentation};
+    use crate::{color::Color, editor::PluginRequest};
 
     pub(super) fn drain_requests() {
         while ACTION_DISPATCHER.try_recv_request().is_some() {}
@@ -5663,10 +5678,7 @@ mod tests {
     }
 
     async fn load_lsp_symbols(runtime: &mut Runtime) {
-        runtime
-            .load_plugin("lsp_symbols", include_str!("../../plugins/lsp_symbols.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("lsp_symbols").await.unwrap();
         let config_request_id = match ACTION_DISPATCHER.recv_request() {
             PluginRequest::GetConfig { request_id, key } => {
                 assert_eq!(key.as_deref(), Some("plugin_config"));
@@ -5726,16 +5738,18 @@ mod tests {
     }
 
     async fn load_project_search(runtime: &mut Runtime) {
-        runtime
-            .load_plugin(
-                "project_search",
-                include_str!("../../plugins/project_search.hk"),
-            )
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("project_search").await.unwrap();
     }
 
     async fn open_project_search_picker(runtime: &mut Runtime) -> PickerHandle {
+        open_project_search_picker_with_filters(runtime, serde_json::Value::Null, &[]).await
+    }
+
+    async fn open_project_search_picker_with_filters(
+        runtime: &mut Runtime,
+        saved_filters: serde_json::Value,
+        expected_badges: &[&str],
+    ) -> PickerHandle {
         runtime.execute_command("ProjectSearch").await.unwrap();
 
         let cwd_request_id = match ACTION_DISPATCHER.recv_request() {
@@ -5765,6 +5779,25 @@ mod tests {
             .resolve_request(storage_request_id, serde_json::json!({ "value": {} }))
             .await
             .unwrap();
+        let filter_request_id = match ACTION_DISPATCHER.recv_request() {
+            PluginRequest::GetPluginStorage {
+                plugin,
+                key,
+                request_id,
+            } => {
+                assert_eq!(plugin, "project_search");
+                assert_eq!(key, "filters");
+                request_id
+            }
+            _ => panic!("expected a filter storage request"),
+        };
+        runtime
+            .resolve_request(
+                filter_request_id,
+                serde_json::json!({ "value": saved_filters }),
+            )
+            .await
+            .unwrap();
         match ACTION_DISPATCHER.recv_request() {
             PluginRequest::OpenCallbackPicker {
                 owner,
@@ -5777,7 +5810,7 @@ mod tests {
                 assert_eq!(title.as_deref(), Some("Find in Files"));
                 assert!(items.is_empty());
                 assert!(options.external_filter);
-                assert!(options.badges.is_empty(), "default scope has no badges");
+                assert_eq!(options.badges, expected_badges);
                 assert!(options
                     .actions
                     .iter()
@@ -5789,7 +5822,7 @@ mod tests {
     }
 
     async fn load_git_runtime(root: &Path) -> Runtime {
-        load_git_runtime_source(root, include_str!("../../plugins/git.hk"), "git").await
+        load_git_runtime_source(root, include_str!("../../plugins/git.lua"), "git").await
     }
 
     pub(super) async fn load_git_runtime_source(
@@ -5804,7 +5837,10 @@ mod tests {
                 ..PluginPermissions::default()
             },
         )]));
-        runtime.load_plugin("git", source).await.unwrap();
+        runtime
+            .load_plugin_at("git", "red-bundled:///plugins/git.lua", source)
+            .await
+            .unwrap();
         let mut cwd_request_id = None;
         let mut config_request_id = None;
         let mut info_request_id = None;
@@ -6017,12 +6053,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_git_core_compiles_as_a_native_multi_file_package_and_normalizes_options() {
-        let program = git_core_program().unwrap();
-        assert_eq!(program.semantic_profile(), SemanticProfile::Native);
-        assert_eq!(program.source_map().sources().len(), 4);
-        assert_eq!(program.module_semantic_results().len(), 4);
-
+    fn legacy_git_bridge_uses_bundled_lua_and_normalizes_options() {
         let mut host = RedHost::new(HashMap::new());
         let status = host
             .call_git_core(
@@ -6101,12 +6132,7 @@ mod tests {
     }
 
     #[test]
-    fn neotree_keeps_path_helpers_in_husk_and_renders_rows_in_rust() {
-        let program = neotree_core_program().unwrap();
-        assert_eq!(program.semantic_profile(), SemanticProfile::Native);
-        assert_eq!(program.source_map().sources().len(), 2);
-        assert_eq!(program.module_semantic_results().len(), 2);
-
+    fn neotree_keeps_path_helpers_in_lua_and_renders_rows_in_rust() {
         let mut host = RedHost::new(HashMap::new());
         let statuses = host
             .call_neotree_core(
@@ -7708,9 +7734,20 @@ mod tests {
 
     #[tokio::test]
     async fn external_hello_package_registers_its_declarative_command() {
+        use std::fs;
         drain_requests();
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("examples/external-hello-plugin/Husk.toml");
+        let root = tempfile::tempdir().unwrap();
+        let manifest = root.path().join("init.lua");
+        fs::write(
+            &manifest,
+            include_str!("../../examples/external-hello-plugin/init.lua"),
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("red-plugin.toml"),
+            include_str!("../../examples/external-hello-plugin/red-plugin.toml"),
+        )
+        .unwrap();
         let mut runtime = Runtime::new();
         runtime
             .load_plugin_package("hello-panel", &manifest)
@@ -7787,10 +7824,7 @@ mod tests {
     async fn bundled_agent_command_opens_prompt_and_lazily_starts_session() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         runtime.execute_command("Agent").await.unwrap();
         let history_request_id = match ACTION_DISPATCHER.recv_request() {
@@ -7860,10 +7894,7 @@ mod tests {
     async fn bundled_agent_progress_keeps_one_flush_deadline_and_separate_messages() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -7871,10 +7902,7 @@ mod tests {
         )
         .await;
         drain_requests();
-        let state = |runtime: &Runtime| {
-            let inner = runtime.inner.lock().unwrap();
-            value_to_json(inner.host.policy().typed_states.get("agent").unwrap())
-        };
+        let state = |runtime: &Runtime| runtime.lua_state("agent");
         core_notify(
             &mut runtime,
             "agent:update",
@@ -7971,10 +7999,7 @@ mod tests {
     async fn bundled_agent_progress_groups_actions_and_retains_failure_details() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -7982,10 +8007,7 @@ mod tests {
         )
         .await;
         drain_requests();
-        let state = |runtime: &Runtime| {
-            let inner = runtime.inner.lock().unwrap();
-            value_to_json(inner.host.policy().typed_states.get("agent").unwrap())
-        };
+        let state = |runtime: &Runtime| runtime.lua_state("agent");
         for (id, title, status, detail) in [
             ("a", "Reading first.rs", "completed", "2 ms"),
             ("b", "Reading second.rs", "completed", "3 ms"),
@@ -8091,20 +8113,14 @@ mod tests {
     async fn bundled_agent_activity_disclosures_are_per_turn_and_details_are_on_demand() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
             serde_json::json!({"session_id":"activity"}),
         )
         .await;
-        let state = |runtime: &Runtime| {
-            let inner = runtime.inner.lock().unwrap();
-            value_to_json(inner.host.policy().typed_states.get("agent").unwrap())
-        };
+        let state = |runtime: &Runtime| runtime.lua_state("agent");
         for turn in 0..2 {
             drain_requests();
             submit_agent_prompt(&mut runtime, &format!("turn {turn}")).await;
@@ -8193,20 +8209,14 @@ mod tests {
     ) {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
             serde_json::json!({"session_id":"late"}),
         )
         .await;
-        let state = |runtime: &Runtime| {
-            let inner = runtime.inner.lock().unwrap();
-            value_to_json(inner.host.policy().typed_states.get("agent").unwrap())
-        };
+        let state = |runtime: &Runtime| runtime.lua_state("agent");
         drain_requests();
         submit_agent_prompt(&mut runtime, "explain it").await;
         core_notify(
@@ -8295,10 +8305,7 @@ mod tests {
     async fn bundled_agent_completion_preserves_context_hidden_by_clear() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -8329,10 +8336,7 @@ mod tests {
         )
         .await;
         core_notify(&mut runtime, "agent:completed", serde_json::json!({"session_id":"clear-progress","stop_reason":"completed","elapsed_ms":2000})).await;
-        let current = {
-            let inner = runtime.inner.lock().unwrap();
-            value_to_json(inner.host.policy().typed_states.get("agent").unwrap())
-        };
+        let current = { runtime.lua_state("agent") };
         assert_eq!(current["transcript"], "You: earlier question\nAgent: Earlier answer.\nYou: new question\nAgent: New answer.\nActivity: Worked for 2s\n");
         assert_eq!(current["transcript_blocks"].as_array().unwrap().len(), 3);
         drain_requests();
@@ -8342,10 +8346,7 @@ mod tests {
     async fn bundled_agent_activity_decodes_typed_updates_and_ignores_future_variants() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -8354,10 +8355,7 @@ mod tests {
         .await;
         drain_requests();
 
-        let state = |runtime: &Runtime| {
-            let inner = runtime.inner.lock().unwrap();
-            value_to_json(inner.host.policy().typed_states.get("agent").unwrap())
-        };
+        let state = |runtime: &Runtime| runtime.lua_state("agent");
 
         core_notify(
             &mut runtime,
@@ -8455,10 +8453,7 @@ mod tests {
     async fn bundled_agent_completion_splits_tool_summary_from_elapsed_footer_and_persists_both() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -8543,10 +8538,7 @@ mod tests {
     async fn bundled_agent_preserves_conversations_larger_than_the_legacy_limit() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -8619,10 +8611,7 @@ mod tests {
     async fn bundled_agent_plugin_creates_prompts_streams_and_cancels() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         // AgentStart is an alias of AgentNew: it opens the pane and the core
         // starts a thread right away.
@@ -8972,10 +8961,7 @@ mod tests {
     async fn bundled_agent_history_labels_rows_and_shows_a_line_diff() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         drain_requests();
         let entry = |id: &str, kind: &str, file: &str, applied: bool| {
             let mut entry = serde_json::json!({
@@ -9150,10 +9136,7 @@ mod tests {
     async fn bundled_agent_rejects_a_concurrent_prompt_without_closing_the_active_stream() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -9322,10 +9305,7 @@ mod tests {
     async fn bundled_agent_panel_submits_and_drains_followups_in_fifo_order() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -9540,10 +9520,7 @@ mod tests {
     async fn bundled_agent_clear_only_resets_the_visible_view_and_stream_timer() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -9629,10 +9606,7 @@ mod tests {
     async fn bundled_agent_open_creates_and_focuses_composer_without_starting_a_session() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         runtime.execute_command("AgentOpen").await.unwrap();
         assert!(matches!(
@@ -9698,10 +9672,7 @@ mod tests {
     async fn bundled_agent_session_browser_cycles_scope_and_continues_in_the_same_pane() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         let _catalog = open_unprimed_agent(&mut runtime).await;
         runtime.execute_command("AgentSessions").await.unwrap();
@@ -10348,10 +10319,7 @@ mod tests {
     async fn bundled_agent_toggle_focuses_new_composer_and_restores_reopened_panel() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         runtime.execute_command("AgentToggle").await.unwrap();
         assert!(matches!(
@@ -10403,10 +10371,7 @@ mod tests {
     async fn bundled_agent_close_reopens_without_recreating_and_new_resets_the_session() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -10608,10 +10573,7 @@ mod tests {
     async fn agent_runtime_with_session(session_id: &str) -> Runtime {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -10810,10 +10772,7 @@ mod tests {
     async fn bundled_agent_new_forgets_a_saved_conversation_without_resuming_it() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:conversation_resumable",
@@ -10883,10 +10842,7 @@ mod tests {
     async fn bundled_agent_a_saved_conversation_that_cannot_resume_says_it_is_archived() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:conversation_resumable",
@@ -10924,10 +10880,7 @@ mod tests {
     async fn bundled_agent_continues_a_saved_conversation_when_the_pane_opens() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:conversation_resumable",
@@ -11118,10 +11071,7 @@ mod tests {
     async fn bundled_agent_draws_follow_ups_typed_while_a_thread_starts_as_queued() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         drain_requests();
         runtime
             .notify(
@@ -11162,10 +11112,7 @@ mod tests {
     async fn bundled_agent_clear_keeps_held_follow_ups_dimmed() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         runtime
             .notify(
                 "agent:pane_state",
@@ -11222,10 +11169,7 @@ mod tests {
         }
         assert!(labels.contains(&"Thinking…".to_string()), "{labels:?}");
         assert!(labels.contains(&"Pondering…".to_string()), "{labels:?}");
-        let state = {
-            let inner = runtime.inner.lock().unwrap();
-            value_to_json(inner.host.policy().typed_states.get("agent").unwrap())
-        };
+        let state = { runtime.lua_state("agent") };
         assert!(state["transcript"]
             .as_str()
             .unwrap()
@@ -11276,10 +11220,7 @@ mod tests {
     async fn bundled_agent_clears_the_archived_hint_once_a_thread_is_live() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:transcript_restored",
@@ -11559,10 +11500,7 @@ mod tests {
     async fn bundled_agent_start_replaces_the_session_like_new() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -11604,10 +11542,7 @@ mod tests {
     async fn bundled_agent_retries_an_unsent_prompt_after_the_live_session_is_lost() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -11714,10 +11649,7 @@ mod tests {
     async fn bundled_agent_opens_setup_when_the_adapter_exits_during_lazy_start() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         runtime.execute_command("Agent").await.unwrap();
         let history_request_id = match ACTION_DISPATCHER.recv_request() {
@@ -11787,10 +11719,7 @@ mod tests {
     async fn bundled_agent_ignores_late_events_from_a_replaced_session() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         core_notify(
             &mut runtime,
             "agent:session_created",
@@ -11916,10 +11845,7 @@ mod tests {
     async fn bundled_agent_plugin_bounds_history_preserves_text_and_ignores_picker_events() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         runtime.execute_command("Agent").await.unwrap();
         let history_request_id = match ACTION_DISPATCHER.recv_request() {
@@ -11993,10 +11919,7 @@ mod tests {
     async fn bundled_agent_plugin_lazily_starts_and_preserves_prompt() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         runtime.execute_command("Agent").await.unwrap();
         let history_request_id = match ACTION_DISPATCHER.recv_request() {
@@ -12104,10 +12027,7 @@ mod tests {
     async fn bundled_agent_plugin_setup_actions_dispatch_and_cancel_keeps_prompt() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         let (setup_picker, items) = open_agent_setup_picker(&mut runtime).await;
         runtime
@@ -12146,10 +12066,7 @@ mod tests {
     async fn bundled_agent_plugin_legacy_start_failure_opens_setup() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         runtime.execute_command("AgentStart").await.unwrap();
         core_settle(&mut runtime).await;
@@ -12187,10 +12104,7 @@ mod tests {
     async fn bundled_agent_plugin_restores_markdown_tables_and_blank_lines() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         let markdown = "# Accepted arguments\n\n| Argument | Meaning |\n|---|---|\n| `--root` | Set the root |\n\nTrailing paragraph.";
         core_notify(&mut runtime, "agent:transcript_restored", serde_json::json!({
@@ -12222,10 +12136,7 @@ mod tests {
     async fn bundled_agent_plugin_recreates_only_a_visible_restored_pane() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         runtime
             .notify(
@@ -12269,10 +12180,7 @@ mod tests {
     async fn bundled_agent_plugin_restores_a_truncated_leading_response_as_markdown() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         let truncated_response = concat!(
             "nd raylib. This keeps the program small.\n\n",
@@ -12316,10 +12224,7 @@ mod tests {
     async fn bundled_agent_plugin_restores_every_turn_in_a_multi_turn_transcript() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         core_notify(
             &mut runtime,
@@ -12392,10 +12297,7 @@ mod tests {
     async fn bundled_agent_plugin_restores_the_bound_codex_thread_and_keeps_input_open() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
 
         core_notify(&mut runtime, "agent:conversation_restore_pending", serde_json::json!({
                     "thread_id": "thread-restored",
@@ -12576,10 +12478,7 @@ mod tests {
     async fn bundled_agent_default_model_preview_is_read_only_and_thread_settings_win() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         let request_id = open_for_default_model(&mut runtime).await;
         runtime
             .resolve_request(
@@ -12622,10 +12521,7 @@ mod tests {
     async fn bundled_agent_default_model_preview_does_not_replace_an_explicit_choice() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         let default_request = open_for_default_model(&mut runtime).await;
         let (picker, items, _) = open_test_model_picker(&mut runtime).await;
         runtime
@@ -12668,10 +12564,7 @@ mod tests {
     async fn bundled_agent_default_model_lookup_failure_is_quiet_and_retries_on_reopen() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         let request_id = open_for_default_model(&mut runtime).await;
         runtime
             .resolve_request(request_id, serde_json::json!({"error":"unavailable"}))
@@ -12799,10 +12692,7 @@ mod tests {
     async fn bundled_agent_model_catalog_prefetch_populates_the_open_spinner_once() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         let catalog = open_unprimed_agent(&mut runtime).await;
         runtime.execute_command("AgentModel").await.unwrap();
         let (handle, items, options) = recv_model_picker();
@@ -12837,10 +12727,7 @@ mod tests {
     async fn bundled_agent_model_catalog_failure_retries_and_cancelled_load_stays_closed() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         let catalog = open_unprimed_agent(&mut runtime).await;
         runtime
             .resolve_request(catalog, serde_json::json!({"error":"offline"}))
@@ -12892,10 +12779,7 @@ mod tests {
     async fn bundled_agent_model_catalog_ignores_invalidated_and_foreign_session_results() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         let old = open_unprimed_agent(&mut runtime).await;
         core_notify(&mut runtime, "agent:backend_ready", serde_json::json!({})).await;
         let fresh = expect_model_catalog_request();
@@ -12933,10 +12817,7 @@ mod tests {
     async fn bundled_agent_model_picker_preserves_running_model_and_waits_for_acceptance() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         let _ = open_for_default_model(&mut runtime).await;
         core_notify(
             &mut runtime,
@@ -13036,10 +12917,7 @@ mod tests {
     async fn bundled_agent_model_picker_rejects_stale_results_and_keeps_failed_selection() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         let _ = open_for_default_model(&mut runtime).await;
         let (picker, items, _) = open_test_model_picker(&mut runtime).await;
         runtime
@@ -13088,8 +12966,8 @@ mod tests {
         runtime
             .load_plugin_at(
                 "example",
-                "examples/example-plugin/index.hk",
-                include_str!("../../examples/example-plugin/index.hk"),
+                "examples/example-plugin/index.lua",
+                include_str!("../../examples/example-plugin/index.lua"),
             )
             .await
             .unwrap();
@@ -13097,7 +12975,7 @@ mod tests {
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
             PluginRequest::Action(Action::Print(message))
-                if message == "Hello from the example Husk plugin!"
+                if message == "Hello from the example Lua plugin!"
         ));
     }
 
@@ -13547,13 +13425,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin(
-                "buffer_picker",
-                include_str!("../../plugins/buffer_picker.hk"),
-            )
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("buffer_picker").await.unwrap();
 
         runtime.execute_command("BufferPicker").await.unwrap();
 
@@ -13728,13 +13600,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin(
-                "buffer_picker",
-                include_str!("../../plugins/buffer_picker.hk"),
-            )
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("buffer_picker").await.unwrap();
         runtime.execute_command("BufferPicker").await.unwrap();
         let request_id = match ACTION_DISPATCHER.recv_request() {
             PluginRequest::EditorInfo(request_id) => request_id,
@@ -13805,10 +13671,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("cool_search", include_str!("../../plugins/cool_search.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("cool_search").await.unwrap();
 
         runtime
             .notify("search:highlighted", serde_json::json!({}))
@@ -13851,10 +13714,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("cool_search", include_str!("../../plugins/cool_search.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("cool_search").await.unwrap();
 
         runtime
             .notify("search:highlighted", serde_json::json!({}))
@@ -13911,13 +13771,7 @@ mod tests {
             ),
         );
         runtime.set_snapshot("viewport_layout", sample_indent_layout());
-        runtime
-            .load_plugin(
-                "indent_guides",
-                include_str!("../../plugins/indent_guides.hk"),
-            )
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("indent_guides").await.unwrap();
 
         assert!(matches!(
             ACTION_DISPATCHER.try_recv_request(),
@@ -13960,13 +13814,7 @@ mod tests {
             ),
         );
         runtime.set_snapshot("viewport_layout", layout.clone());
-        runtime
-            .load_plugin(
-                "indent_guides",
-                include_str!("../../plugins/indent_guides.hk"),
-            )
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("indent_guides").await.unwrap();
         assert!(matches!(
             ACTION_DISPATCHER.try_recv_request(),
             Some(PluginRequest::SetDecorations { .. })
@@ -14011,13 +13859,7 @@ mod tests {
             ),
         );
         runtime.set_snapshot("viewport_layout", layout.clone());
-        runtime
-            .load_plugin(
-                "indent_guides",
-                include_str!("../../plugins/indent_guides.hk"),
-            )
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("indent_guides").await.unwrap();
         assert!(matches!(
             ACTION_DISPATCHER.try_recv_request(),
             Some(PluginRequest::SetDecorations { .. })
@@ -14079,13 +13921,7 @@ mod tests {
             ),
         );
         runtime.set_snapshot("viewport_layout", sample_indent_layout());
-        runtime
-            .load_plugin(
-                "indent_guides",
-                include_str!("../../plugins/indent_guides.hk"),
-            )
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("indent_guides").await.unwrap();
         match ACTION_DISPATCHER.recv_request() {
             PluginRequest::SetDecorations {
                 namespace,
@@ -14124,13 +13960,7 @@ mod tests {
             ),
         );
         runtime.set_snapshot("viewport_layout", non_tabstop_indent_layout());
-        runtime
-            .load_plugin(
-                "indent_guides",
-                include_str!("../../plugins/indent_guides.hk"),
-            )
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("indent_guides").await.unwrap();
 
         match ACTION_DISPATCHER.recv_request() {
             PluginRequest::SetDecorations { decorations, .. } => {
@@ -14177,13 +14007,7 @@ mod tests {
         );
         runtime.set_snapshot("viewport_layout", layout);
 
-        runtime
-            .load_plugin(
-                "indent_guides",
-                include_str!("../../plugins/indent_guides.hk"),
-            )
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("indent_guides").await.unwrap();
 
         let PluginRequest::SetDecorations { decorations, .. } = ACTION_DISPATCHER.recv_request()
         else {
@@ -14242,13 +14066,7 @@ mod tests {
             sample_indent_editor_info(original, original_active),
         );
         runtime.set_snapshot("viewport_layout", sample_indent_layout());
-        runtime
-            .load_plugin(
-                "indent_guides",
-                include_str!("../../plugins/indent_guides.hk"),
-            )
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("indent_guides").await.unwrap();
 
         let _ = ACTION_DISPATCHER.recv_request();
         runtime.set_snapshot(
@@ -14298,13 +14116,7 @@ mod tests {
             ),
         );
         runtime.set_snapshot("viewport_layout", sample_indent_layout());
-        runtime
-            .load_plugin(
-                "indent_guides",
-                include_str!("../../plugins/indent_guides.hk"),
-            )
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("indent_guides").await.unwrap();
         let _ = ACTION_DISPATCHER.recv_request();
 
         runtime.deactivate_all().await.unwrap();
@@ -14335,10 +14147,7 @@ mod tests {
             }),
         );
         runtime.set_snapshot("viewport_layout", sample_indent_layout());
-        runtime
-            .load_plugin("inlay_hints", include_str!("../../plugins/inlay_hints.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("inlay_hints").await.unwrap();
 
         let _config_request_id = match ACTION_DISPATCHER.recv_request() {
             PluginRequest::GetConfig { request_id, key } => {
@@ -14414,10 +14223,7 @@ mod tests {
             }),
         );
         runtime.set_snapshot("viewport_layout", sample_indent_layout());
-        runtime
-            .load_plugin("inlay_hints", include_str!("../../plugins/inlay_hints.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("inlay_hints").await.unwrap();
 
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
@@ -14444,17 +14250,8 @@ mod tests {
         ));
 
         let timer_id = {
-            let inner = runtime.inner.lock().unwrap();
-            inner
-                .host
-                .policy()
-                .typed_states
-                .get("inlay_hints")
-                .and_then(|state| match state {
-                    Value::Struct { fields, .. } => fields.get("timer"),
-                    _ => None,
-                })
-                .and_then(Value::as_str)
+            runtime.lua_state("inlay_hints")["timer"]
+                .as_str()
                 .expect("expected retry timer")
                 .to_string()
         };
@@ -14491,10 +14288,7 @@ mod tests {
             }),
         );
         runtime.set_snapshot("viewport_layout", sample_indent_layout());
-        runtime
-            .load_plugin("inlay_hints", include_str!("../../plugins/inlay_hints.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("inlay_hints").await.unwrap();
 
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
@@ -14550,10 +14344,7 @@ mod tests {
             }),
         );
         runtime.set_snapshot("viewport_layout", sample_indent_layout());
-        runtime
-            .load_plugin("inlay_hints", include_str!("../../plugins/inlay_hints.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("inlay_hints").await.unwrap();
         let config_request_id = match ACTION_DISPATCHER.recv_request() {
             PluginRequest::GetConfig { request_id, .. } => request_id,
             _ => panic!("unexpected plugin request"),
@@ -14622,10 +14413,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("fidget", include_str!("../../plugins/fidget.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("fidget").await.unwrap();
         let request_id = match ACTION_DISPATCHER.recv_request() {
             PluginRequest::EditorInfo(request_id) => request_id,
             _ => panic!("unexpected plugin request"),
@@ -14708,10 +14496,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("fidget", include_str!("../../plugins/fidget.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("fidget").await.unwrap();
         let request_id = match ACTION_DISPATCHER.recv_request() {
             PluginRequest::EditorInfo(request_id) => request_id,
             _ => panic!("expected Fidget editor information request"),
@@ -14774,10 +14559,7 @@ mod tests {
         drain_requests();
         let mut runtime = Runtime::new();
         let timeout_count = runtime.pending_timeout_count();
-        runtime
-            .load_plugin("fidget", include_str!("../../plugins/fidget.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("fidget").await.unwrap();
         let request_id = match ACTION_DISPATCHER.recv_request() {
             PluginRequest::EditorInfo(request_id) => request_id,
             _ => panic!("unexpected plugin request"),
@@ -14827,13 +14609,13 @@ mod tests {
         for (name, source, event, payload) in [
             (
                 "inlay_hints",
-                include_str!("../../plugins/inlay_hints.hk"),
+                include_str!("../../plugins/inlay_hints.lua"),
                 "buffer:changed",
                 serde_json::json!({}),
             ),
             (
                 "barbecue",
-                include_str!("../../plugins/barbecue.hk"),
+                include_str!("../../plugins/barbecue.lua"),
                 "buffer:changed",
                 serde_json::json!({}),
             ),
@@ -14849,7 +14631,10 @@ mod tests {
                     "theme": { "ui_style": {}, "colors": {}, "gutter_style": {} }
                 }),
             );
-            runtime.load_plugin(name, source).await.unwrap();
+            runtime
+                .load_plugin_at(name, format!("plugins/{name}.lua"), source)
+                .await
+                .unwrap();
             drain_requests();
 
             runtime.notify(event, payload).await.unwrap();
@@ -15014,10 +14799,7 @@ mod tests {
                 }
             }),
         );
-        runtime
-            .load_plugin("barbecue", include_str!("../../plugins/barbecue.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("barbecue").await.unwrap();
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
             PluginRequest::CreateWindowBar { .. }
@@ -15263,10 +15045,7 @@ mod tests {
                 }
             }),
         );
-        runtime
-            .load_plugin("barbecue", include_str!("../../plugins/barbecue.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("barbecue").await.unwrap();
 
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
@@ -15349,17 +15128,8 @@ mod tests {
             .await
             .unwrap();
         let timer_id = {
-            let inner = runtime.inner.lock().unwrap();
-            inner
-                .host
-                .policy()
-                .typed_states
-                .get("barbecue")
-                .and_then(|state| match state {
-                    Value::Struct { fields, .. } => fields.get("timer"),
-                    _ => None,
-                })
-                .and_then(Value::as_str)
+            runtime.lua_state("barbecue")["timer"]
+                .as_str()
                 .expect("expected Barbecue refresh timer")
                 .to_string()
         };
@@ -15512,10 +15282,7 @@ mod tests {
                 ..PluginPermissions::default()
             },
         )]));
-        runtime
-            .load_plugin("git", include_str!("../../plugins/git.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("git").await.unwrap();
         let mut saw_cwd = false;
         let mut saw_config = false;
         let mut saw_info = false;
@@ -17936,10 +17703,7 @@ mod tests {
                 ..PluginPermissions::default()
             },
         )]));
-        runtime
-            .load_plugin("git", include_str!("../../plugins/git.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("git").await.unwrap();
         let mut cwd_request_id = None;
         let mut config_request_id = None;
         let mut info_request_id = None;
@@ -18116,10 +17880,7 @@ mod tests {
                 ..PluginPermissions::default()
             },
         )]));
-        runtime
-            .load_plugin("git", include_str!("../../plugins/git.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("git").await.unwrap();
         let mut cwd_request_id = None;
         let mut config_request_id = None;
         let mut info_request_id = None;
@@ -18360,11 +18121,56 @@ mod tests {
             toggle("toggle_follow"),
             ["literal", "+hidden", "+ignored", "+symlinks"]
         );
+        assert!(toggle("reset_filters").is_empty());
 
         runtime
             .notify_picker(handle, PickerCallback::Cancelled)
             .unwrap();
         drain_requests();
+    }
+
+    #[tokio::test]
+    async fn project_search_restores_filters_and_resets_the_current_query() {
+        drain_requests();
+        let mut runtime = Runtime::new();
+        load_project_search(&mut runtime).await;
+        let handle = open_project_search_picker_with_filters(
+            &mut runtime,
+            serde_json::json!({ "hidden": true, "ignored": true, "follow": true, "regex": false }),
+            &["literal", "+hidden", "+ignored", "+symlinks"],
+        )
+        .await;
+        runtime
+            .notify_picker(handle, PickerCallback::Query("needle".to_string()))
+            .unwrap();
+        drain_requests();
+        runtime
+            .notify_picker(
+                handle,
+                PickerCallback::Action {
+                    action: "reset_filters".to_string(),
+                    item: None,
+                    query: "needle".to_string(),
+                },
+            )
+            .unwrap();
+        let requests = drain_collect();
+        assert!(requests.iter().any(|request| matches!(
+            request,
+            PluginRequest::SetPluginStorage { plugin, key, value }
+                if plugin == "project_search"
+                    && key == "filters"
+                    && value == &serde_json::json!({
+                        "hidden": false, "ignored": false, "follow": false, "regex": true
+                    })
+        )));
+        assert!(requests.iter().any(|request| matches!(
+            request,
+            PluginRequest::SearchWorkspaceContent { options, .. }
+                if options.query.pattern == "needle"
+                    && options.query.regex
+                    && options.query.visibility == red_workspace_search::Visibility::default()
+        )));
     }
 
     #[tokio::test]
@@ -18541,10 +18347,7 @@ mod tests {
         });
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
-                "session_restore",
-                include_str!("../../plugins/session_restore.hk"),
-            )
+            .load_bundled_plugin("session_restore")
             .await
             .unwrap();
 
@@ -18640,10 +18443,7 @@ mod tests {
 
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
-                "session_restore",
-                include_str!("../../plugins/session_restore.hk"),
-            )
+            .load_bundled_plugin("session_restore")
             .await
             .unwrap();
 
@@ -18669,15 +18469,9 @@ mod tests {
     #[tokio::test]
     async fn neotree_coalesces_refreshes_and_preserves_stale_status_on_error() {
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
         runtime.execute_command("NeoTree").await.unwrap();
-        let state = |runtime: &Runtime| {
-            let inner = runtime.inner.lock().unwrap();
-            value_to_json(inner.host.policy().typed_states.get("neotree").unwrap())
-        };
+        let state = |runtime: &Runtime| runtime.lua_state("neotree");
         let request = RequestId::from_raw(state(&runtime)["git_request"].as_i64().unwrap());
         drain_requests();
         for _ in 0..5 {
@@ -18736,10 +18530,7 @@ mod tests {
     #[tokio::test]
     async fn neotree_discards_late_results_after_close_and_reopen() {
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
         runtime.execute_command("NeoTree").await.unwrap();
         let mut git_request = None;
         let mut directory_request = None;
@@ -18775,10 +18566,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
 
         runtime.execute_command("NeoTree").await.unwrap();
 
@@ -18984,17 +18772,14 @@ mod tests {
     async fn neotree_search_opens_inline_and_renders_collapsed_descendant_matches() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
         runtime.execute_command("NeoTree").await.unwrap();
         drain_requests();
 
         runtime
             .notify(
                 "panel:event:neotree",
-                serde_json::json!({ "action": "/", "row": { "path": ".", "kind": "directory" } }),
+                serde_json::json!({ "action": "D", "row": { "path": ".", "kind": "directory" } }),
             )
             .await
             .unwrap();
@@ -19006,7 +18791,7 @@ mod tests {
             } => {
                 assert_eq!(id, "neotree");
                 assert_eq!(initial, "");
-                assert_eq!(prefix, "/");
+                assert_eq!(prefix, "D");
             }
             _ => panic!("expected inline Neo-tree search"),
         }
@@ -19034,6 +18819,23 @@ mod tests {
                     .unwrap();
             }
         }
+        let PluginRequest::SearchWorkspacePaths {
+            directories_only: true,
+            request_id: directory_request,
+            ..
+        } = ACTION_DISPATCHER.recv_request()
+        else {
+            panic!("expected a directory search");
+        };
+        runtime
+            .notify("panel:event:neotree", json!({ "action": "/" }))
+            .await
+            .unwrap();
+        assert!(matches!(
+            ACTION_DISPATCHER.recv_request(),
+            PluginRequest::OpenPanelSearch { prefix, initial, .. }
+                if prefix == "/" && initial == "ui pick"
+        ));
         let request_id = match ACTION_DISPATCHER.recv_request() {
             PluginRequest::SearchWorkspacePaths {
                 path,
@@ -19086,6 +18888,17 @@ mod tests {
             PluginRequest::SelectPanelRow { row_id, .. }
                 if row_id == "./src/ui/file_picker.rs"
         ));
+
+        let root = tempfile::tempdir().unwrap();
+        let stale = crate::workspace_paths::search_workspace_paths(root.path(), "ui pick", true);
+        runtime
+            .resolve_request(directory_request, json!(stale))
+            .await
+            .unwrap();
+        assert!(
+            ACTION_DISPATCHER.try_recv_request().is_none(),
+            "late directory results must leave the selected file and match count intact"
+        );
     }
 
     #[tokio::test]
@@ -19100,10 +18913,7 @@ mod tests {
             std::fs::write(directory.join(format!("needle-{index:03}.rs")), "").unwrap();
         }
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
         runtime.execute_command("NeoTree").await.unwrap();
         drain_requests();
         runtime
@@ -19182,10 +18992,7 @@ mod tests {
     async fn neotree_directory_search_and_persistent_filter_have_distinct_modes() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
         runtime.execute_command("NeoTree").await.unwrap();
         drain_requests();
 
@@ -19248,10 +19055,7 @@ mod tests {
     async fn neotree_recreates_a_restored_pane_without_stealing_focus() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
 
         runtime
             .notify(
@@ -19303,10 +19107,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
 
         runtime
             .notify(
@@ -19422,10 +19223,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
         runtime.execute_command("NeoTree").await.unwrap();
         while let Some(request) = runtime.try_recv_request() {
             if let PluginRequest::GetGitStatus { request_id, .. } = request {
@@ -19571,10 +19369,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
 
         runtime
             .notify(
@@ -19641,10 +19436,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
 
         runtime.execute_command("NeoTree").await.unwrap();
         let mut cwd_request_id = None;
@@ -19802,10 +19594,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
         runtime.execute_command("NeoTree").await.unwrap();
 
         let mut directory_request = None;
@@ -19909,10 +19698,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
         runtime.execute_command("NeoTree").await.unwrap();
 
         let mut directory_request = None;
@@ -19967,10 +19753,7 @@ mod tests {
         drain_requests();
 
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("neotree", include_str!("../../plugins/neotree.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
         runtime.execute_command("NeoTree").await.unwrap();
 
         let mut directory_request = None;
@@ -20035,156 +19818,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn theme_browser_previews_restores_and_sets_selected_theme() {
+    async fn theme_browser_command_and_aliases_open_the_editor_picker() {
         drain_requests();
-
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin(
-                "theme_browser",
-                include_str!("../../plugins/theme_browser.hk"),
-            )
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("theme_browser").await.unwrap();
 
         runtime.execute_command("ThemeBrowser").await.unwrap();
-
-        let config_request_id = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::GetConfig { request_id, key } => {
-                assert_eq!(key.as_deref(), Some("theme"));
-                request_id
-            }
-            _ => panic!("unexpected plugin request"),
+        let PluginRequest::Action(Action::ThemeBrowser(crate::editor::ThemeBrowserAction::Open(
+            Some(handle),
+        ))) = ACTION_DISPATCHER.recv_request()
+        else {
+            panic!("expected the editor-owned theme picker");
         };
-        let assets_request_id = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::ListRuntimeAssets { kind, request_id } => {
-                assert_eq!(kind, RuntimeAssetKind::Theme);
-                request_id
-            }
-            _ => panic!("unexpected plugin request"),
-        };
-
-        runtime
-            .resolve_request(
-                config_request_id,
-                serde_json::json!({ "value": "custom.json" }),
-            )
-            .await
+        assert_eq!(
+            runtime.picker_plugin(handle).as_deref(),
+            Some("theme_browser")
+        );
+        let command = runtime
+            .registered_commands()
+            .into_iter()
+            .find(|command| command.name == "ThemeBrowser")
             .unwrap();
-        assert!(ACTION_DISPATCHER.try_recv_request().is_none());
-
-        let listing = serde_json::json!({
-            "kind": "themes",
-            "entries": [
-                {
-                    "file": "mocha.json",
-                    "name": "Mocha",
-                    "source": "embedded",
-                    "shadows": [],
-                },
-                {
-                    "file": "custom.json",
-                    "name": "Custom",
-                    "source": "user",
-                    "shadows": ["embedded"],
-                },
-                {
-                    "file": "custom-dark.json",
-                    "name": "Custom",
-                    "source": "embedded",
-                    "shadows": [],
-                }
-            ],
-            "error": null,
-        });
-        runtime
-            .resolve_request(assets_request_id, listing.clone())
-            .await
-            .unwrap();
-
-        let (handle, items) = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::OpenCallbackPicker {
-                owner,
-                handle,
-                title,
-                items,
-                options,
-            } => {
-                assert_eq!(owner, "theme_browser");
-                assert_eq!(title.as_deref(), Some("Themes"));
-                assert_eq!(options.initial_selection.as_deref(), Some("custom.json"));
-                assert_eq!(options.presentation, PickerPresentation::Compact);
-                assert_eq!(options.item_layout, crate::ui::PickerItemLayout::LabelFirst);
-                assert_eq!(items[0].label, "Mocha");
-                assert_eq!(items[0].kind.as_deref(), Some("Theme"));
-                assert_eq!(items[1].label, "Custom");
-                assert_eq!(items[2].label, "Custom");
-                assert_eq!(items[1].annotation.as_deref(), Some("custom.json"));
-                (handle, items)
-            }
-            _ => panic!("unexpected plugin request"),
-        };
-
-        runtime
-            .notify_picker(handle, PickerCallback::Changed(items[0].clone()))
-            .unwrap();
-        match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::Action(Action::PreviewTheme(theme)) => {
-                assert_eq!(theme, "mocha.json");
-            }
-            _ => panic!("unexpected plugin request"),
-        }
-
-        runtime
-            .notify_picker(handle, PickerCallback::Cancelled)
-            .unwrap();
-        match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::Action(Action::PreviewTheme(theme)) => {
-                assert_eq!(theme, "custom.json");
-            }
-            _ => panic!("unexpected plugin request"),
-        }
-
-        assert!(!runtime
-            .notify_picker(handle, PickerCallback::Selected(items[1].clone()))
-            .unwrap());
-        assert!(ACTION_DISPATCHER.try_recv_request().is_none());
-
-        runtime.execute_command("ThemeBrowser").await.unwrap();
-        let config_request_id = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::GetConfig { request_id, .. } => request_id,
-            _ => panic!("unexpected plugin request"),
-        };
-        let assets_request_id = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::ListRuntimeAssets { request_id, .. } => request_id,
-            _ => panic!("unexpected plugin request"),
-        };
-        runtime
-            .resolve_request(
-                config_request_id,
-                serde_json::json!({ "value": "custom.json" }),
-            )
-            .await
-            .unwrap();
-        runtime
-            .resolve_request(assets_request_id, listing)
-            .await
-            .unwrap();
-        let (handle, item) = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::OpenCallbackPicker {
-                handle, mut items, ..
-            } => (handle, items.remove(1)),
-            _ => panic!("unexpected plugin request"),
-        };
-        runtime
-            .notify_picker(handle, PickerCallback::Selected(item))
-            .unwrap();
-        match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::Action(Action::SetTheme(theme)) => {
-                assert_eq!(theme, "custom.json");
-            }
-            _ => panic!("unexpected plugin request"),
-        }
+        assert_eq!(command.metadata.aliases, ["colorscheme", "theme"]);
+        runtime.unload_plugin("theme_browser").unwrap();
+        assert!(
+            matches!(ACTION_DISPATCHER.recv_request(), PluginRequest::ClosePicker { id } if id == handle.get())
+        );
     }
 
     #[tokio::test]
@@ -21324,10 +20983,7 @@ mod tests {
     async fn an_edit_history_larger_than_the_plugin_heap_is_trimmed_to_its_newest_entries() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("agent", include_str!("../../plugins/agent.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("agent").await.unwrap();
         drain_requests();
         runtime.execute_command("AgentHistory").await.unwrap();
         let request_id = loop {

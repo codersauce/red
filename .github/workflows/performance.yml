@@ -8,7 +8,7 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'crates/husk*/**'
-      - 'examples/husk_cursor_bench.rs'
+      - 'examples/plugin_cursor_bench.rs'
       - 'plugins/**'
       - 'src/**'
       - 'default_config.toml'
@@ -21,7 +21,7 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'crates/husk*/**'
-      - 'examples/husk_cursor_bench.rs'
+      - 'examples/plugin_cursor_bench.rs'
       - 'plugins/**'
       - 'src/**'
       - 'default_config.toml'
@@ -60,8 +60,8 @@ jobs:
         with:
           shared-key: release-x86_64-unknown-linux-gnu
 
-      - name: Check bundled Husk callback budget
-        run: cargo run --locked --release --example husk_cursor_bench -- --assert
+      - name: Check bundled Lua callback budget
+        run: cargo run --locked --release --example plugin_cursor_bench -- --assert
 
   navigation:
     name: Native navigation replay (${{ matrix.os }})

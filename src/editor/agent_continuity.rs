@@ -11,7 +11,6 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    fs::TryLockError,
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -21,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::agent_conversation::AgentConversationSnapshot;
+use crate::session::WorkspaceLock;
 
 const RECORD_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
@@ -52,7 +52,7 @@ pub enum Claim {
 pub struct ConversationStore {
     directory: PathBuf,
     /// Workspace keys this editor owns, with the locked file that holds each claim.
-    held: HashMap<String, fs::File>,
+    held: HashMap<String, WorkspaceLock>,
     /// Workspaces another editor owned when this one asked, or whose ownership
     /// could not be checked. This editor's separate thread there is never saved,
     /// even after the owner exits, so it cannot replace the owner's conversation.
@@ -83,17 +83,12 @@ impl ConversationStore {
         }
         ensure_private_directory(&self.directory)?;
         let file = open_private_file(&self.directory.join(format!("{key}.lock")))?;
-        match file.try_lock() {
-            Ok(()) => {
-                self.held.insert(key, file);
-                Ok(Claim::Owned)
-            }
-            Err(TryLockError::WouldBlock) => {
-                self.denied.insert(key);
-                Ok(Claim::HeldElsewhere)
-            }
-            Err(TryLockError::Error(error)) => Err(error),
-        }
+        let Some(lock) = WorkspaceLock::try_acquire(file)? else {
+            self.denied.insert(key);
+            return Ok(Claim::HeldElsewhere);
+        };
+        self.held.insert(key, lock);
+        Ok(Claim::Owned)
     }
 
     pub fn owns(&self, workspace: &Path) -> bool {
@@ -102,7 +97,6 @@ impl ConversationStore {
 
     /// Releases every claim so the next editor in these workspaces can resume.
     pub fn release_all(&mut self) {
-        // Closing each locked file releases its lock.
         self.held.clear();
     }
 
@@ -216,12 +210,6 @@ impl ConversationStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
-    }
-}
-
-impl Drop for ConversationStore {
-    fn drop(&mut self) {
-        self.release_all();
     }
 }
 
@@ -1088,6 +1076,9 @@ mod tests {
             store.save(workspace.path(), &old).unwrap(),
             "the owner must write the record it just claimed"
         );
+        // A child forked during the handoff can still hold a copy until it execs.
+        #[cfg(unix)]
+        let _inherited = store.held.values().next().unwrap().duplicate_descriptor();
         store.release_all();
 
         let mut editor = editor();
