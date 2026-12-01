@@ -6248,6 +6248,51 @@ async fn tab_settings_round_shifts_and_preserve_existing_whitespace() {
 }
 
 #[tokio::test]
+async fn counted_shifts_follow_variable_tab_stops_at_each_level() {
+    for (start, target, counted, repeated) in [
+        (0, 12, "V2>", ">>>>"),
+        (3, 15, "V2>", ">>>>"),
+        (14, 4, "V2<", "<<<<"),
+        (13, 1, "V2<", "<<<<"),
+    ] {
+        let mut config = default_key_config();
+        config.indentation.vartabstop = Some(vec![4, 8, 2]);
+        config.indentation.shiftwidth = Some(0);
+        let initial = format!("{}word", " ".repeat(start));
+        let expected = format!("{}word", " ".repeat(target));
+        let mut harness = EditorHarness::with_config(Buffer::new(None, initial.clone()), config);
+        type_normal_keys(&mut harness, counted).await;
+        harness.assert_buffer_contents(&expected);
+        harness.execute_action(Action::Undo).await.unwrap();
+        harness.assert_buffer_contents(&initial);
+        type_normal_keys(&mut harness, repeated).await;
+        harness.assert_buffer_contents(&expected);
+    }
+}
+
+#[tokio::test]
+async fn insert_mode_tabs_follow_the_first_shift_width_with_variable_hard_stops() {
+    for (soft, smart) in [(-1, false), (0, true)] {
+        let mut config = default_key_config();
+        config.indentation.vartabstop = Some(vec![4, 8]);
+        config.indentation.shiftwidth = Some(0);
+        config.indentation.softtabstop = Some(soft);
+        config.indentation.smarttab = Some(smart);
+        let mut harness = EditorHarness::with_config(Buffer::new(None, "word".into()), config);
+        type_normal_keys(&mut harness, "i").await;
+        for _ in 0..3 {
+            harness.execute_action(Action::InsertTab).await.unwrap();
+        }
+        harness.assert_buffer_contents("            word");
+        harness
+            .execute_action(Action::DeletePreviousChar)
+            .await
+            .unwrap();
+        harness.assert_buffer_contents("        word");
+    }
+}
+
+#[tokio::test]
 async fn tab_settings_copy_indent_and_use_smart_tab_only_in_leading_whitespace() {
     let mut config = default_key_config();
     config.indentation.tabstop = Some(8);

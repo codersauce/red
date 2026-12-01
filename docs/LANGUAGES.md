@@ -40,6 +40,12 @@ global options override that baseline, and explicit per-language options take
 precedence over global options. An override containing only these tab options
 inherits the rest of an installed language pack's definition.
 
+With `vartabstop = [4, 8]` and `shiftwidth = 0`, two right shifts from
+column zero reach column 12. Visual `2>` applies both levels in one undo
+step. In Insert mode, `softtabstop = -1` and leading `smarttab` use the first
+shift width, four columns here. Use `varsofttabstop = [4, 8]` with `smarttab`
+disabled for soft stops at columns 4, 12, and 20.
+
 Use `red -c languages.rust.tabstop=8 src/main.rs` to override a value for one
 invocation. Use `:languages reload` to apply config changes to open buffers.
 LSP formatters receive the effective shift width at the start of the line and

@@ -20209,7 +20209,7 @@ impl Editor {
                             .then(|| {
                                 let column = display_width_with_tabs(prefix, &settings.tab_stops);
                                 settings
-                                    .backspace_stops(text.is_empty(), column.saturating_sub(1))
+                                    .backspace_stops(text.is_empty())
                                     .map(|stops| (column, stops))
                             })
                             .flatten();
@@ -21291,7 +21291,7 @@ impl Editor {
                     let prefix = char_prefix(contents, cursor);
                     let text = prefix.trim_end_matches([' ', '\t']);
                     let column = display_width_with_tabs(prefix, &settings.tab_stops);
-                    let stops = settings.editing_stops(text.is_empty(), column);
+                    let stops = settings.editing_stops(text.is_empty());
                     let start = if !settings.expand_tab && stops.is_some() {
                         text
                     } else {
