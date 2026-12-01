@@ -32,4 +32,4 @@ jobs:
           shared-key: validation-${{ runner.os }}
 
       - name: Run tests
-        run: cargo test --all-targets --all-features --verbose
+        run: cargo test --locked --workspace --exclude 'husk*' --all-targets --all-features --verbose

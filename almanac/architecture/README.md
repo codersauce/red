@@ -46,6 +46,8 @@ sources:
 
 # Architecture
 
+Use the [system map](system-map.md) to find the owner and validation path for a change.
+
 Architecture pages explain Red's runtime ownership, subsystem boundaries, and cross-file flows. The topic graph treats architecture as the parent neighborhood for editor core, startup, configuration, runtime assets, plugins, Husk, LSP, agent integration, sessions, and persistence [@topics]. Use this hub when you know the kind of code you are changing but not the specific subsystem page.
 
 ## Product And Editor Core

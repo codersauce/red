@@ -43,10 +43,10 @@ use red::language::GrammarTrustStore;
 use red::logger::Logger;
 use red::lsp::{LspClient, LspManager};
 use red::preferences::PreferencesStore;
-use red::session::SessionStore;
-use red::theme::{parse_vscode_theme, parse_vscode_theme_contents, Theme};
+use red::session::{SessionStore, WorkspaceSession};
+use red::theme::{parse_vscode_theme_contents, Theme};
 use red::utils::expand_user_path;
-use red::{log, run_self_check, LOGGER};
+use red::{log, run_self_check_with_typecheck, LOGGER};
 
 #[cfg(unix)]
 const DETACHED_PASTE_CHUNK_BYTES: usize = 128 * 1024;
@@ -58,7 +58,7 @@ const DETACHED_RENDER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
     if let Some(arguments) = forwarded_husk_arguments() {
-        return husk_cli::run_from(arguments);
+        return husk_cli::run_from_with_host(arguments, Some(red::plugin::language_host()));
     }
     if let Err(error) = run().await {
         print_error(&error);
@@ -130,7 +130,9 @@ async fn run() -> anyhow::Result<()> {
         Some(RootCommand::Keys(keys)) => {
             return red::keyboard::inspect_keys(keys.protocol, keys.count);
         }
-        Some(RootCommand::Plugin(plugin)) => return run_plugin_command(&plugin.command).await,
+        Some(RootCommand::Plugin(plugin)) => {
+            return Box::pin(run_plugin_command(&plugin.command)).await
+        }
         Some(RootCommand::Language(language)) => {
             return run_language_command(&language.command, &args.config_overrides)
         }
@@ -159,7 +161,7 @@ async fn run() -> anyhow::Result<()> {
     }
 
     if args.self_check {
-        let report = run_self_check().await?;
+        let report = Box::pin(run_self_check_with_typecheck(!args.no_typecheck)).await?;
         let color = cli_style::stdout_color_enabled();
         cli_style::print_line(&report.render(color));
         cli_style::print_line(&cli_style::paint(
@@ -322,6 +324,25 @@ async fn run_editor_inner(args: Args) -> anyhow::Result<()> {
     } else {
         (None, None)
     };
+    let workspace = std::env::current_dir()?.canonicalize()?;
+    let mut workspace_session = WorkspaceSession::new(&Config::config_dir(), workspace);
+    let workspace_snapshot = if !args.resume && args.files.is_empty() {
+        match workspace_session.claim_and_load() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                eprintln!("Could not restore the workspace session: {error}");
+                None
+            }
+        }
+    } else {
+        if args.resume {
+            if let Err(error) = workspace_session.claim() {
+                eprintln!("Could not claim the workspace session: {error}");
+            }
+        }
+        None
+    };
+    loaded.config.startup_session_resumed |= workspace_snapshot.is_some();
     let session_store = match (&args.core_session, resumed_store) {
         (Some(session), _) => {
             SessionStore::for_owner(&session_root, &format!("detached-{session}"))?
@@ -339,16 +360,21 @@ async fn run_editor_inner(args: Args) -> anyhow::Result<()> {
         buffers = Editor::buffers_from_session_snapshot(snapshot);
         anyhow::ensure!(!buffers.is_empty(), "session snapshot contains no buffers");
     } else if args.files.is_empty() {
-        let buffer = Buffer::new(None, String::new());
-        buffers.push(buffer);
+        if let Some(snapshot) = &workspace_snapshot {
+            buffers = Editor::buffers_from_session_snapshot(snapshot);
+        }
+        if buffers.is_empty() {
+            buffers.push(Buffer::new(None, String::new()));
+        }
     } else {
         buffers = load_startup_buffers(&args.files).await?;
     }
 
     let diagnostics = std::mem::take(&mut loaded.diagnostics);
     let recovery = loaded.recovery;
+    let restored_session = loaded.config.startup_session_resumed;
     let mut editor = Editor::new_with_preferences(lsp, loaded.config, theme, buffers, preferences)?;
-    editor.enable_first_launch_welcome(first_launch && resumed_session.is_none());
+    editor.enable_first_launch_welcome(first_launch && !restored_session);
     editor.set_language_reload_source(config_file, args.config_overrides.clone());
     editor.set_config_diagnostics(diagnostics, recovery);
     if let Some(snapshot) = &resumed_session {
@@ -360,6 +386,7 @@ async fn run_editor_inner(args: Args) -> anyhow::Result<()> {
             );
         }
     }
+    editor.set_workspace_session(workspace_session, workspace_snapshot.as_ref());
     editor.enable_diagnostic_cache(Config::path("cache/lsp-diagnostics"));
     editor.enable_agent_continuity(Config::path("agent/conversations"));
     editor.enable_update_checks(Config::path("cache/updates"));
@@ -421,6 +448,8 @@ async fn run_plugin_command(command: &PluginCommand) -> anyhow::Result<()> {
     let manager = PluginPackageManager::new(Config::config_dir());
     let color = cli_style::stdout_color_enabled();
     match command {
+        PluginCommand::Worker { input } => return red::run_plugin_worker(input).await,
+        PluginCommand::Author(cmd) => return red::plugin::author::run(cmd).await,
         PluginCommand::Install(arguments) => {
             let installed = if let Some(path) = &arguments.path {
                 manager
@@ -693,15 +722,10 @@ fn run_language_command(command: &LanguageCommand, overrides: &[String]) -> anyh
         .transpose()?;
     if path.is_none() {
         let manager = red::plugin::package::PluginPackageManager::new(&config_dir);
-        for installed in manager
-            .list()?
-            .into_iter()
-            .filter(|plugin| plugin.enabled && plugin.compatible)
-        {
-            let manifest =
-                red::plugin::package::PluginPackageManifest::load(&installed.package_root)?;
+        for package in manager.active_packages()? {
+            let manifest = package.manifest;
             if let Some(language) = manifest.languages.get(value) {
-                path = manifest.grammar_path(&installed.package_root, value, language);
+                path = manifest.grammar_path(&package.root, value, language);
                 if path.is_some() {
                     break;
                 }
@@ -845,6 +869,7 @@ async fn attach_session(session: &str) -> anyhow::Result<()> {
         output
             .execute(terminal::DisableLineWrap)?
             .execute(terminal::Clear(terminal::ClearType::All))?;
+        red::terminal_input::start_appearance_reports(&mut output)?;
         let result: anyhow::Result<()> = async {
             paint_detached_delta(&mut output, &mut rows, &client.initial_render)?;
             let mut last_revision = client.initial_render.revision;
@@ -865,7 +890,23 @@ async fn attach_session(session: &str) -> anyhow::Result<()> {
                             paint_detached_resize(&mut output, &mut rows, &delta, rows_count)?;
                             last_revision = delta.revision;
                         }
+                        event::Event::TerminalAppearance(appearance) => {
+                            let delta = send_detached_input(
+                                &mut client,
+                                &mut clipboard,
+                                &mut output,
+                                DetachedInput::TerminalAppearance { appearance },
+                            )
+                            .await?;
+                            paint_detached_if_changed(
+                                &mut output,
+                                &mut rows,
+                                &delta,
+                                &mut last_revision,
+                            )?;
+                        }
                         event::Event::FocusGained => {
+                            red::terminal_input::query_appearance(&mut output)?;
                             let delta = client.focus(/*focused*/ true).await?;
                             paint_detached_if_changed(
                                 &mut output,
@@ -1020,6 +1061,7 @@ impl Drop for DetachedTerminalGuard {
         _ = output.execute(event::DisableFocusChange);
         _ = output.execute(event::DisableMouseCapture);
         _ = output.execute(terminal::EnableLineWrap);
+        _ = red::terminal_input::stop_appearance_reports(&mut output);
         _ = self.keyboard_protocol.stop(&mut output);
         _ = output.execute(terminal::LeaveAlternateScreen);
         _ = output.execute(cursor::Show);
@@ -1303,39 +1345,19 @@ fn format_error(error: &anyhow::Error, color: bool) -> String {
     }
 }
 
-fn load_theme(theme_name: &str) -> anyhow::Result<Theme> {
-    let Some(theme_asset) = assets::resolve_theme(theme_name, &Config::config_dir()) else {
-        anyhow::bail!("Theme file {} not found", theme_name);
-    };
-
-    if let Some(path) = theme_asset.path() {
-        parse_vscode_theme(&path.to_string_lossy())
-    } else {
-        parse_vscode_theme_contents(&theme_asset.read_to_string()?)
-    }
-}
-
 fn finalize_runtime_config(
     mut loaded: LoadedConfig,
 ) -> anyhow::Result<(LoadedConfig, Theme, Option<Logger>)> {
     let config_dir = Config::config_dir();
     let package_manager = red::plugin::package::PluginPackageManager::new(&config_dir);
-    for installed in package_manager
-        .list()?
-        .into_iter()
-        .filter(|plugin| plugin.enabled && plugin.compatible)
-    {
-        let manifest = red::plugin::package::PluginPackageManifest::load(&installed.package_root)?;
+    let packages = package_manager.active_packages()?;
+    for package in &packages {
+        let manifest = &package.manifest;
         apply_plugin_default_keymaps(&mut loaded.config.keys, &manifest.keymaps);
-        red::language::merge_package_languages(
-            &mut loaded.config,
-            &manifest,
-            &installed.package_root,
-        );
-        let entrypoint = manifest.husk_entry(&installed.package_root).or_else(|| {
+        let entrypoint = manifest.script_entry(&package.root).or_else(|| {
             manifest.rpc.is_some().then(|| {
-                installed
-                    .package_root
+                package
+                    .root
                     .join(red::plugin::package::PLUGIN_MANIFEST_FILE)
             })
         });
@@ -1345,10 +1367,14 @@ fn finalize_runtime_config(
         loaded
             .config
             .plugins
-            .entry(installed.id.to_string())
+            .entry(manifest.plugin.id.to_string())
             .or_insert_with(|| entrypoint.to_string_lossy().into_owned());
     }
-    red::language::finalize_language_configuration(&mut loaded, &config_dir)?;
+    red::language::finalize_language_configuration_with_packages(
+        &mut loaded,
+        &config_dir,
+        &packages,
+    )?;
     for plugin in loaded.config.missing_plugins(&config_dir) {
         loaded.config.plugins.remove(&plugin);
         loaded.add_runtime_diagnostic(
@@ -1360,7 +1386,24 @@ fn finalize_runtime_config(
         );
     }
 
-    let theme = match load_theme(&loaded.config.theme) {
+    let entries = loaded
+        .config
+        .plugins
+        .values()
+        .map(|v| Config::resolve_plugin_path(v))
+        .filter(|s| !assets::is_bundled_plugin_specifier(s) && !s.ends_with(".lua"))
+        .collect::<Vec<_>>();
+    for server in loaded.config.lsp.servers.values_mut() {
+        if let Some(options) = server
+            .initialization_options
+            .as_mut()
+            .filter(|v| v["useLanguageHost"] == true)
+        {
+            options["legacyEntries"] = serde_json::json!(entries);
+        }
+    }
+
+    let theme = match red::theme::load(&loaded.config.theme, &config_dir) {
         Ok(theme) => theme,
         Err(error) => {
             loaded.add_runtime_diagnostic(
@@ -1982,7 +2025,7 @@ mod tests {
 
     #[test]
     fn structured_husk_errors_do_not_get_a_rust_error_prefix() {
-        let error = husk_runtime::CompiledProgram::parse("broken", "fn activate( {").unwrap_err();
+        let error = husk::CompiledProgram::parse("broken", "fn activate( {").unwrap_err();
 
         let rendered = format_error(&error, false);
 

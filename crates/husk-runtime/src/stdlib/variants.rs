@@ -2,7 +2,7 @@
 
 use husk_stdlib::{OptionIntrinsic, RangeIntrinsic, ResultIntrinsic};
 
-use super::{StdCall, option_value};
+use super::StdCall;
 use crate::Value;
 
 pub(super) fn call_option(operation: OptionIntrinsic, call: &StdCall<'_>) -> anyhow::Result<Value> {
@@ -30,8 +30,8 @@ pub(super) fn call_result(operation: ResultIntrinsic, call: &StdCall<'_>) -> any
         } else {
             call.argument(0)?.clone()
         }),
-        ResultIntrinsic::Ok => Ok(option_value(is_ok.then(|| fields[0].clone()))),
-        ResultIntrinsic::Err => Ok(option_value(
+        ResultIntrinsic::Ok => Ok(Value::option(is_ok.then(|| fields[0].clone()))),
+        ResultIntrinsic::Err => Ok(Value::option(
             (case == "Err" && fields.len() == 1).then(|| fields[0].clone()),
         )),
     }

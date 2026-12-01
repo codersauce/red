@@ -5,7 +5,7 @@ topics: [guides, agent, agent-edits, history, safety]
 sources:
   - id: agent-plugin
     type: file
-    path: plugins/agent.hk
+    path: plugins/agent.lua
   - id: editor
     type: file
     path: src/editor.rs

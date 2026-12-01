@@ -5,7 +5,7 @@ topics: [guides, plugins, husk, host-api]
 sources:
   - id: example-source
     type: file
-    path: examples/example-plugin/index.hk
+    path: docs/PLUGIN_API.md
   - id: external-example
     type: file
     path: examples/external-hello-plugin/red-plugin.toml
@@ -28,6 +28,8 @@ sources:
     type: file
     path: src/plugin/registry.rs
 ---
+
+This guide describes the legacy Husk authoring model. For new plugins, use the Lua SDK described in `docs/PLUGIN_SYSTEM.md`. The example packages ship Lua code as of host API 0.23.0. Historical examples in this guide refer to the corpus at `8a53255d`.
 
 Use this guide when adding or revising a Red plugin written in Husk. A complete plugin has Husk source that declares commands or events, optional `red-plugin.toml` package metadata that declares compatibility, host calls that match the current Red API, and any process permissions needed by its runtime behavior [@system-doc] [@external-doc] [@schema]. By the end, the plugin should load through Red's plugin lifecycle, expose only the resources it needs, and pass the same validation commands used for bundled plugin work.
 
@@ -71,8 +73,8 @@ Run the validation commands that match the plugin's location and risk. The plugi
 
 ```shell
 cargo test --workspace
-cargo run -p husk-cli -- test --locked plugins/git_core
-cargo run -p husk-cli -- test --locked plugins/neotree_core
+cargo run -- plugin test @git
+cargo run -- plugin test @neotree
 cargo clippy --all-targets --all-features -- -D warnings
 cargo run -- --self-check
 cargo run -- --runtime-files

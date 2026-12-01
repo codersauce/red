@@ -61,7 +61,7 @@ impl Editor {
     /// particular, save, LSP, plugin, dialog and document-switch actions are
     /// deliberately absent. This list is conservative for new action variants.
     pub(super) fn action_is_batch_local(action: &Action) -> bool {
-        Self::action_is_navigation(action)
+        action.is_navigation()
             || matches!(
                 action,
                 Action::EnterMode(
@@ -70,7 +70,8 @@ impl Editor {
                         | Mode::Visual
                         | Mode::VisualLine
                         | Mode::VisualBlock
-                ) | Action::RepeatLastChange
+                ) | Action::VimletInput(_)
+                    | Action::RepeatLastChange
                     | Action::SelectNextOccurrence
                     | Action::AddCursorUp
                     | Action::AddCursorDown
@@ -244,9 +245,7 @@ impl Editor {
                 self.pending_semantic_change = None;
                 self.waiting_key_action = None;
                 self.waiting_command = None;
-                self.pending_macro_action = None;
                 self.pending_mark_action = None;
-                self.pending_replace = false;
                 self.repeater = None;
                 self.clear_keymap_hints();
                 self.edit_batch.depth = 1;
@@ -383,7 +382,7 @@ impl Editor {
         // InsertBlock deliberately preserves the primary committed frame until
         // its enclosing mode transition. Its hidden row replay has its own guard.
         let owner = local
-            && !Self::action_is_navigation(action)
+            && !action.is_navigation()
             && !matches!(action, Action::InsertBlock)
             && self.edit_batch.suspended == 0
             && self.block_replay_depth == 0;
@@ -391,7 +390,7 @@ impl Editor {
             self.begin_edit_batch();
         }
         let result = self
-            .execute_action_inner(action, buffer, runtime, tracking)
+            .execute_file_or_native_action(action, buffer, runtime, tracking)
             .await;
         if barrier {
             self.edit_batch.suspended -= 1;
@@ -413,7 +412,7 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<bool> {
         let owner = matches!(action, KeyAction::Multiple(_) | KeyAction::Repeating(_, _))
-            && !Self::key_action_is_navigation(action)
+            && !action.is_navigation()
             && self.edit_batch.suspended == 0;
         if owner {
             self.begin_edit_batch();
@@ -576,7 +575,6 @@ mod tests {
         h.keys(inserted).await;
 
         let before = h.counts();
-        let replay_start = h.editor.actions.len();
         h.keys("\u{1b}").await;
         h.assert_one_publication(before);
 
@@ -585,18 +583,15 @@ mod tests {
             .map(|line| format!("{inserted}{line}"))
             .collect::<String>();
         assert_eq!(h.editor.current_buffer().contents(), expected);
-        assert_eq!(
-            h.editor.actions[replay_start..]
-                .iter()
-                .filter(|action| matches!(action, Action::InsertString(text) if text == inserted))
-                .count(),
-            2,
-            "each secondary row should use one bounded insertion"
-        );
-        assert_eq!(
-            (h.editor.cx, h.editor.buffer_line()),
-            (inserted.len() - 1, 0)
-        );
+        let transaction = h
+            .editor
+            .current_buffer()
+            .undo_history
+            .latest_transaction()
+            .unwrap();
+        assert_eq!(transaction.edits.iter().filter(|edit| matches!(edit, crate::undo::TextEdit::Replace { new_text: text, .. } if text == inserted)).count(), 3,
+            "each selected row is one insertion in the same transaction");
+        assert_eq!((h.editor.window().cx, h.editor.buffer_line()), (0, 0));
 
         h.keys("u").await;
         assert_eq!(h.editor.current_buffer().contents(), source);
@@ -636,23 +631,23 @@ mod tests {
             let mut replay = Harness::new(source);
             ordinary.editor.config.scrolloff = Some(scrolloff);
             replay.editor.config.scrolloff = Some(scrolloff);
-            ordinary.editor.cx = cursor;
-            replay.editor.cx = cursor;
+            ordinary.editor.window_mut().cx = cursor;
+            replay.editor.window_mut().cx = cursor;
             replay.editor.begin_edit_batch();
 
             assert_eq!(replay.editor.check_bounds(), ordinary.editor.check_bounds());
             assert_eq!(
                 (
-                    replay.editor.cx,
-                    replay.editor.cy,
-                    replay.editor.vtop,
-                    replay.editor.skipcol,
+                    replay.editor.window().cx,
+                    replay.editor.window().cy,
+                    replay.editor.window().vtop,
+                    replay.editor.window().skipcol,
                 ),
                 (
-                    ordinary.editor.cx,
-                    ordinary.editor.cy,
-                    ordinary.editor.vtop,
-                    ordinary.editor.skipcol,
+                    ordinary.editor.window().cx,
+                    ordinary.editor.window().cy,
+                    ordinary.editor.window().vtop,
+                    ordinary.editor.window().skipcol,
                 ),
                 "replay bounds diverged for cursor {cursor}, scrolloff {scrolloff}: {source:?}"
             );
@@ -701,7 +696,7 @@ mod tests {
             .push_buffer(Buffer::new(Some("second.rs".into()), "second\n".into()));
         h.editor.begin_edit_batch();
         for index in [0, 1] {
-            h.editor.buffer_manager.set_active_index(index);
+            h.editor.select_buffer(index);
             h.editor.begin_transaction("fixture");
             h.editor
                 .replace_range(TextRange::insertion(TextPosition::new(0, 0)), "x");
@@ -821,8 +816,8 @@ mod tests {
             )
             .await
             .unwrap();
-        h.editor.pending_macro_action = Some(PendingMacroAction::Play);
-        h.editor.pending_replace = true;
+        h.editor
+            .start_file_operator(vimlet::Operator::Change, 1, "c");
         h.editor.repeater = Some(12);
         let ordinary = Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         assert!(!h.editor.retain_replay_input(ordinary.clone()));
@@ -899,7 +894,7 @@ mod tests {
             .is_err());
         assert_eq!(h.editor.edit_batch.depth, 0);
         assert_eq!(h.editor.edit_batch.suspended, 0);
-        assert_eq!(h.editor.macro_replay_depth, 0);
+        assert!(h.editor.macro_playback.is_none());
         assert!(h.editor.edit_batch.changed.is_empty());
         h.keys("iY\u{1b}").await;
         assert!(h.editor.current_buffer().contents().starts_with("Yx"));

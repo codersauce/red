@@ -1,4 +1,4 @@
-//! Non-interactive validation of the embedded themes and bundled Husk plugin corpus.
+//! Non-interactive validation of the embedded themes and bundled Lua plugin corpus.
 //!
 //! Self-check constructs production-equivalent plugin snapshots without entering raw
 //! terminal mode, activates every configured bundled plugin, and reports quarantine
@@ -65,6 +65,11 @@ fn status_color(status: &PluginStatus) -> &'static str {
 }
 
 pub async fn run() -> anyhow::Result<SelfCheckReport> {
+    run_with_typecheck(true).await
+}
+
+/// Exercise the configured bundled plugins using the CLI validation setting.
+pub async fn run_with_typecheck(typecheck: bool) -> anyhow::Result<SelfCheckReport> {
     let mut config = Config::from_user_toml_with_overrides("", &[])?;
 
     let themes = assets::bundled_theme_files();
@@ -96,33 +101,46 @@ pub async fn run() -> anyhow::Result<SelfCheckReport> {
     )?;
 
     let mut runtime = Runtime::try_new_with_permissions(permissions)?;
+    runtime.set_typecheck_enabled(typecheck);
     editor.refresh_plugin_snapshots(&mut runtime, true, true, true)?;
-    registry.initialize(&mut runtime).await?;
+    registry.initialize_all(&mut runtime).await?;
     let plugins = registry
         .statuses()
         .iter()
         .map(|(name, status)| (name.clone(), status.clone()))
         .collect::<BTreeMap<_, _>>();
+    let inactive = plugins
+        .iter()
+        .filter(|(_, status)| !matches!(status, PluginStatus::Active))
+        .map(|(name, status)| match status {
+            PluginStatus::Quarantined { diagnostic, .. }
+            | PluginStatus::ActiveWithReloadError { diagnostic, .. } => {
+                format!("{name} ({}: {diagnostic})", status_label(status))
+            }
+            _ => format!("{name} ({})", status_label(status)),
+        })
+        .collect::<Vec<_>>();
+    anyhow::ensure!(!plugins.is_empty(), "no bundled plugins were found");
     anyhow::ensure!(
-        !plugins
-            .values()
-            .any(|status| matches!(status, PluginStatus::Quarantined { .. })),
-        "one or more bundled plugins were quarantined"
+        inactive.is_empty(),
+        "bundled plugins failed activation: {}",
+        inactive.join(", ")
     );
     Ok(SelfCheckReport { plugins })
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::editor::ACTION_DISPATCHER;
+    use crate::plugin::host::ACTION_DISPATCHER;
 
     #[tokio::test]
     async fn bundled_runtime_initializes_with_production_snapshots() {
         while ACTION_DISPATCHER.try_recv_request().is_some() {}
 
-        let result = super::run().await;
-        while ACTION_DISPATCHER.try_recv_request().is_some() {}
-
-        result.unwrap();
+        for check in [true, false] {
+            let result = super::run_with_typecheck(check).await;
+            while ACTION_DISPATCHER.try_recv_request().is_some() {}
+            result.unwrap();
+        }
     }
 }

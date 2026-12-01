@@ -1,20 +1,29 @@
 # Session recovery
 
-On a normal clean exit, Red's bundled `session_restore` plugin remembers clean,
-file-backed buffers, cursor positions, viewports, and split layout. Starting
-`red` again without file arguments in the same working directory restores that
-lightweight workspace automatically. Supplying files starts the requested
-workspace instead, and dirty buffers remain the responsibility of core crash
-recovery. Each canonical working directory has an independent lightweight
-snapshot, so exiting Red in another workspace does not replace its saved state.
-The former global `latest` value remains readable by its matching workspace and
-is replaced by a workspace-scoped value on the next clean exit.
+Starting `red` without file arguments reopens the last completed session for
+the same working directory. This includes ordinary `[No Name]` buffers with
+their text and undo history, open files, the active buffer, cursor positions,
+viewports, and splits. Each working directory has its own session.
+
+`:q` keeps scratchpads and still checks for unsaved changes to files. `:q!`
+keeps scratchpads and discards file edits from the next automatic restore.
+Red reopens named files from disk and drops their saved undo history when the
+text has changed. If the session can't be saved, Red keeps the editor open and
+shows the error.
+
+Supplying files opens just those files. Quitting from that launch can add new
+scratchpads to the saved session while preserving its existing buffers and
+layout. If another editor owns the session, close it before retrying the quit,
+or save your scratchpads as files. Older workspace layouts from the bundled
+`session_restore` plugin are still recognized.
 
 Red's core writes versioned recovery snapshots under `sessions/<owner>/latest.json` in the configuration directory. Each editor and named detached owner has an independent namespace, so concurrent sessions cannot replace one another's recovery point. Run `red --resume` after a crash to restore the newest valid snapshot containing dirty buffers, falling back to the newest clean snapshot when no work is pending; legacy `sessions/latest.json` snapshots remain supported. An interactive resume continues the selected owner namespace so a subsequent clean save replaces the stale dirty recovery point. Recovery is deliberately separate from opening files: restored dirty contents remain in memory and Red never writes them to disk until an explicit save. Do not resume an editor that is still running, since interactive owners do not currently hold an exclusive recovery lock.
 
 The snapshot includes open buffers and unsaved contents, the window tree and cursors, registers, marks, jumplist, per-buffer undo trees with attribution, and the agent conversation. New agent snapshots bind Red's clean structured transcript projection to a persisted Codex thread ID. On recovery, the Agent composer stays disabled until a replacement app-server rejoins that thread and reconciles the panel with the returned turns. Legacy flat transcripts and conversations whose Codex thread is missing are shown as archived context; their next prompt starts a visibly new session with bounded recovered context.
 
-Snapshots use schema version 2. Older supported versions migrate through explicit defaults, while unknown future versions are rejected without replacement. Snapshot files are limited to 256 MiB so legitimate multi-buffer and undo histories remain recoverable while a corrupt file cannot exhaust memory; Unix loads use nonblocking, component-wise no-follow reads and reject symlinks, FIFOs, and other non-regular files. Each write uses a unique, create-new, owner-only temporary file, flushes it, rotates a valid latest generation, atomically renames the new generation, and flushes the containing directory on Unix. A corrupt or unsafe latest generation is never rotated over the last known-good snapshot; Red falls back safely and preserves that recovery point while repairing the latest slot. Failed writes remove their temporary file. The editor skips unchanged periodic snapshots, performs disk reads and snapshot writes off the input loop, backs off failed attempts, writes at most once every five seconds while active, and writes once on clean exit; `RED_PERF=1` reports snapshot preparation as `session:snapshot`.
+Each snapshot transaction holds a short-lived claim on a persistent `.snapshot.lock` in its owner directory. Another writer can retry after the claim is released. This protects rotation during a write. Resuming an active editor can still give two editors separate in-memory copies of the same session.
+
+Snapshots use schema version 2. Older supported versions migrate through explicit defaults, while recovery may use a supported backup if the latest has a future version. Rotation checks both slots before discarding either and refuses to replace a recognized future version, including one with a changed JSON shape. Snapshot files are limited to 256 MiB so legitimate multi-buffer and undo histories remain recoverable while a corrupt file cannot exhaust memory; Unix loads use nonblocking, component-wise no-follow reads and reject symlinks, FIFOs, and other non-regular files. Each write uses a unique, create-new, owner-only temporary file, flushes it, rotates a valid latest generation, atomically renames the new generation, and flushes the containing directory on Unix. A corrupt or unsafe latest generation is never rotated over the last known-good snapshot; Red falls back safely and preserves that recovery point while repairing the latest slot. Failed writes remove their temporary file. The editor skips unchanged periodic snapshots, performs disk reads and snapshot writes off the input loop, backs off failed attempts, writes at most once every five seconds while active, and writes once on clean exit; `RED_PERF=1` reports snapshot preparation as `session:snapshot`.
 
 For file-backed buffers, the snapshot also records the disk contents seen at snapshot time. The editor fingerprints each backing file while freezing the buffer, then the worker performs a nonblocking, descriptor-relative no-follow read of regular files up to 8 MiB. Ordinary paths keep a single directory descriptor open; paths containing parent segments pin the required ancestors so symlinks and concurrent renames cannot redirect the read. The reader verifies identity, size, and timestamps before and after reading. A replaced, changed, oversized, or unsafe backing file has no trusted base and is reported as divergent on resume; resume uses the same fail-closed reader and includes a clear unreadable-file marker in the recovery diff. Any divergence is printed while the recovered buffer remains untouched and unsaved. This prevents crash recovery from overwriting work performed by another process.
 

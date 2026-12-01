@@ -3,13 +3,13 @@
 Red has two separate performance gates for cursor movement:
 
 - The Husk callback gate isolates the scripting engine and the hottest bundled
-  cursor plugin. Run `cargo run --release --example husk_cursor_bench -- --assert`.
+  cursor plugin. Run `cargo run --release --example plugin_cursor_bench -- --assert`.
   The benchmark fails when `indent_guides.hk` exceeds 4 ms at p95.
 - The editor frame gate covers input, plugin notifications, rendering, and
   terminal flushes. Run the editor with `RED_PERF=summary cargo run --release`,
   hold `j` and `k` in a representative Rust file for at least five seconds,
   then quit. `render:motion_delta`, `render:motion_frame`, and
-  `husk:notify cursor:moved` should remain below 16 ms at p95.
+  `plugin:notify cursor:moved` should remain below 16 ms at p95.
 
 Use `RED_PERF=trace` only for short investigations. It logs every sample and
 can perturb the path being measured.
@@ -46,7 +46,7 @@ and full/incremental LSP byte counters.
 CI runs:
 
 ```shell
-cargo run --locked --release --example husk_cursor_bench -- --assert
+cargo run --locked --release --example plugin_cursor_bench -- --assert
 ```
 
 The fixture, viewport, warmup, iteration count, and 4 ms p95 ceiling are fixed. This is
@@ -59,7 +59,7 @@ Run on the same reference machine, while plugged into power and with no competin
 
 ```shell
 cargo build --locked --release
-cargo run --locked --release --example husk_cursor_bench -- --assert
+cargo run --locked --release --example plugin_cursor_bench -- --assert
 python3 scripts/scroll_bench.py 50 120 200 25
 python3 scripts/detach_bench.py 50 120 120 1536
 python3 scripts/interaction_bench.py typing
@@ -152,7 +152,7 @@ and records:
 - `startup:plugins`: Husk VM, all bundled plugin loads, and `editor:ready` handlers;
 - `event`: keypress processing;
 - `render:motion_delta` / `render:motion_frame`: large-file scroll rendering;
-- `husk:notify cursor:moved`: hot plugin callbacks; and
+- `plugin:notify cursor:moved`: hot plugin callbacks; and
 - wall time plus terminal output volume for the scrolling window.
 
 The interaction driver additionally records launch-to-first-paint (which includes file/config
@@ -168,7 +168,7 @@ Release thresholds are relative to the most recent baseline on the same machine:
 - startup and plugin-startup p95/point measurements: no more than 25% slower;
 - keypress-to-render and large-file motion p95: below 16 ms and no more than 20% slower;
 - typing, incremental search, and picker keypress-to-render p95: below 16 ms;
-- bundled Husk callback p95: below 4 ms;
+- bundled Lua callback p95: below 4 ms;
 - output bytes per 200-key scroll window: no more than 25% growth unless the release
   intentionally changes the rendered frame.
 

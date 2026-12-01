@@ -1,14 +1,17 @@
 //! Branded first-run choices and safe, editor-owned tutorial previews.
 
+use crate::ui::SurfaceSource;
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind};
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor, RenderBuffer},
-    plugin::markdown::{render_markdown_lines, RenderedTextLine, TextPanelSpanStyle},
+    action::{Action, KeyAction},
     splash::{self, Role},
     theme::{SelectionForegroundPriority, Style, Theme},
     tutorial::{TutorialController, TutorialTrack},
+    ui::{
+        markdown::{render_markdown_lines, RenderedTextLine, TextPanelSpanStyle},
+        RenderBuffer,
+    },
     unicode_utils::{display_width, truncate_display_width},
 };
 
@@ -56,21 +59,20 @@ impl WelcomePanel {
 
     /// Builds a responsive welcome over the current theme and viewport.
     #[must_use]
-    pub fn new(editor: &Editor, can_resume: bool) -> Self {
-        let (x, y, width, height) = geometry(editor.vwidth(), editor.vheight());
-        let theme = editor.theme.clone();
-        let style = theme.ui_style.dialog.clone();
+    pub fn new(host: &(impl SurfaceSource + ?Sized), can_resume: bool) -> Self {
+        let view = host.surface_view();
+
+        let (x, y, width, height) = geometry(view.width, view.height);
+        let theme = view.theme.clone();
         let dialog = Dialog::new(
             Some(format!("WELCOME TO RED · v{}", env!("CARGO_PKG_VERSION"))),
             x,
             y,
             width,
             height,
-            &style,
             BorderStyle::Rounded,
-            &theme,
-        )
-        .with_surface_theme(&theme, SurfaceRole::Dialog);
+            SurfaceRole::Dialog,
+        );
 
         let mut panel = Self {
             dialog,
@@ -373,7 +375,7 @@ impl Component for WelcomePanel {
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         match self.page {
             WelcomePage::Home => self.draw_home(buffer),
             WelcomePage::ReleaseHighlights => self.draw_release(buffer),
@@ -383,7 +385,6 @@ impl Component for WelcomePanel {
 
     fn set_theme(&mut self, theme: &Theme) {
         self.theme = theme.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
     }
 
     fn resize(&mut self, viewport_width: usize, viewport_height: usize) -> bool {
@@ -510,14 +511,16 @@ pub struct TutorialDemoPanel {
 impl TutorialDemoPanel {
     /// Creates a safe demonstration without launching Git, Codex, or a shell.
     #[must_use]
-    pub fn new(editor: &Editor, kind: TutorialDemoKind) -> Self {
-        let viewport_width = editor.vwidth();
-        let viewport_height = editor.vheight();
+    pub fn new(host: &(impl SurfaceSource + ?Sized), kind: TutorialDemoKind) -> Self {
+        let view = host.surface_view();
+
+        let viewport_width = view.width;
+        let viewport_height = view.height;
         let width = viewport_width.saturating_sub(6).clamp(1, 76);
         let height = viewport_height.saturating_sub(4).clamp(1, 12);
         let x = viewport_width.saturating_sub(width + 2) / 2;
         let y = viewport_height.saturating_sub(height + 2) / 2;
-        let theme = editor.theme.clone();
+        let theme = view.theme.clone();
         let title = match kind {
             TutorialDemoKind::Git => "GIT · SAFE PRACTICE DIFF",
             TutorialDemoKind::Agent => "AGENT · SAFE PRACTICE",
@@ -528,11 +531,9 @@ impl TutorialDemoPanel {
             y,
             width,
             height,
-            &theme.ui_style.dialog,
             BorderStyle::Rounded,
-            &theme,
-        )
-        .with_surface_theme(&theme, SurfaceRole::Dialog);
+            SurfaceRole::Dialog,
+        );
         let actions = match kind {
             TutorialDemoKind::Git => vec![UiAction::new("continue", "Esc", "Continue")
                 .with_priority(ActionPriority::Essential)],
@@ -553,7 +554,7 @@ impl TutorialDemoPanel {
 
 impl Component for TutorialDemoPanel {
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         let palette = splash::palette(&self.theme);
         let lines = match self.kind {
             TutorialDemoKind::Git => [
@@ -601,7 +602,6 @@ impl Component for TutorialDemoPanel {
 
     fn set_theme(&mut self, theme: &Theme) {
         self.theme = theme.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
     }
 
     fn resize(&mut self, viewport_width: usize, viewport_height: usize) -> bool {
@@ -732,28 +732,14 @@ fn embedded_release_notes(version: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::{buffer::Buffer, config::Config, editor::Editor, lsp::LspManager};
+    use crate::ui::SurfaceView;
 
     use super::*;
 
-    fn editor(width: usize, height: usize) -> Editor {
-        let config = Config::default();
-        let lsp = Box::new(LspManager::new(config.lsp.clone()));
-        Editor::with_size(
-            lsp,
-            width,
-            height,
-            config,
-            Theme::default(),
-            vec![Buffer::new(None, String::new())],
-        )
-        .unwrap()
-    }
-
     #[test]
     fn welcome_renders_brand_choices_and_editor_aware_agent_promise() {
-        let editor = editor(/*width*/ 100, /*height*/ 28);
-        let panel = WelcomePanel::new(&editor, /*can_resume*/ false);
+        let view = SurfaceView::test_terminal(/*width*/ 100, /*height*/ 28);
+        let panel = WelcomePanel::new(&view, /*can_resume*/ false);
         let mut buffer = RenderBuffer::new(100, 28, &Style::default());
 
         panel.draw(&mut buffer).unwrap();
@@ -775,8 +761,8 @@ mod tests {
 
     #[test]
     fn agent_preview_clearly_labels_its_side_effect_free_contract() {
-        let editor = editor(/*width*/ 90, /*height*/ 20);
-        let panel = TutorialDemoPanel::new(&editor, TutorialDemoKind::Agent);
+        let view = SurfaceView::test_terminal(/*width*/ 90, /*height*/ 20);
+        let panel = TutorialDemoPanel::new(&view, TutorialDemoKind::Agent);
         let mut buffer = RenderBuffer::new(90, 20, &Style::default());
 
         panel.draw(&mut buffer).unwrap();
@@ -789,8 +775,8 @@ mod tests {
 
     #[test]
     fn compact_welcome_never_draws_outside_its_viewport() {
-        let editor = editor(/*width*/ 40, /*height*/ 13);
-        let panel = WelcomePanel::new(&editor, /*can_resume*/ true);
+        let view = SurfaceView::test_terminal(/*width*/ 40, /*height*/ 13);
+        let panel = WelcomePanel::new(&view, /*can_resume*/ true);
         let mut buffer = RenderBuffer::new(40, 13, &Style::default());
 
         panel.draw(&mut buffer).unwrap();

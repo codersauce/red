@@ -3,9 +3,10 @@
 //! [`Info`] is immutable apart from viewport sizing and returns ordinary close actions
 //! through the [`Component`] contract.
 
+use crate::ui::SurfaceView;
 use crate::{
-    editor::{Editor, RenderBuffer},
     theme::{Style, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, fit_display_width},
 };
 
@@ -51,18 +52,13 @@ fn fit_info_geometry(
 }
 
 impl Info {
-    pub fn new(editor: &Editor, text: String) -> Self {
-        let style = editor.theme.ui_style.dialog.clone();
+    pub(crate) fn for_view(view: SurfaceView<'_>, cursor: (usize, usize), text: String) -> Self {
+        let style = view.theme.ui_style.dialog.clone();
 
         let width = text.lines().map(display_width).max().unwrap_or(0);
         let height = text.lines().count();
-        let (x, y, width, height) = fit_info_geometry(
-            editor.cursor_position(),
-            editor.vwidth(),
-            editor.vheight(),
-            width,
-            height,
-        );
+        let (x, y, width, height) =
+            fit_info_geometry(cursor, view.width, view.height, width, height);
 
         Self {
             x,
@@ -77,12 +73,10 @@ impl Info {
                 y,
                 width,
                 height,
-                &style,
                 BorderStyle::Single,
-                &editor.theme,
-            )
-            .with_surface_theme(&editor.theme, SurfaceRole::Dialog),
-            theme: editor.theme.clone(),
+                SurfaceRole::Dialog,
+            ),
+            theme: view.theme.clone(),
         }
     }
 }
@@ -90,12 +84,12 @@ impl Info {
 impl Component for Info {
     fn set_theme(&mut self, theme: &Theme) {
         self.style = theme.ui_style.dialog.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
+
         self.theme = theme.clone();
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
 
         for (row, line) in self.text.lines().take(self.height).enumerate() {
             buffer.set_text(
@@ -143,7 +137,7 @@ mod tests {
             style: style.clone(),
             text: "hello".to_string(),
             theme: theme.clone(),
-            dialog: Dialog::new(None, 3, 1, 5, 1, &style, BorderStyle::Single, &theme),
+            dialog: Dialog::new(None, 3, 1, 5, 1, BorderStyle::Single, SurfaceRole::Dialog),
         };
 
         info.draw(&mut buffer).unwrap();
@@ -167,7 +161,7 @@ mod tests {
             style: style.clone(),
             text: "👋ab".to_string(),
             theme: theme.clone(),
-            dialog: Dialog::new(None, 0, 1, 4, 1, &style, BorderStyle::Single, &theme),
+            dialog: Dialog::new(None, 0, 1, 4, 1, BorderStyle::Single, SurfaceRole::Dialog),
         };
 
         info.draw(&mut buffer).unwrap();

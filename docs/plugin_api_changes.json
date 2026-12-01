@@ -1,6 +1,12 @@
 {
-  "api_version": "0.22.0",
+  "api_version": "0.23.0",
   "changes": [
+    {
+      "version": "0.23.0",
+      "kind": "introduced",
+      "symbols": ["OpenThemeBrowser", "red-plugin.toml plugin.entry Lua", "Red Lua SDK", "semantic_profile", "HostValue"],
+      "migration_note": "docs/PLUGIN_API.md#host-api-0230"
+    },
     {
       "version": "0.22.0",
       "kind": "introduced",

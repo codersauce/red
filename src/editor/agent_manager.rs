@@ -6,6 +6,7 @@ use std::{
     time::Instant,
 };
 
+use super::{CallbackKind, RequestId};
 use crate::{
     agent_conversation::{AgentAnnotationRecord, AgentConversationSnapshot},
     agent_tools::{PendingEditorTool, PendingEditorToolResponse},
@@ -27,10 +28,7 @@ pub struct AgentManager {
     turn_phases: HashMap<String, AgentTurnPhase>,
     active_turn_ids: HashMap<String, String>,
     turn_started_at: HashMap<String, Instant>,
-    pending_commit_messages: HashSet<i64>,
-    pending_model_requests: HashSet<i64>,
-    pending_session_requests: HashSet<i64>,
-    pending_session_preview_requests: HashSet<i64>,
+    callbacks: HashMap<RequestId, CallbackKind>,
     model_only_bridge: bool,
     next_model: Option<crate::agent_backend::types::ModelSelection>,
     conversation: Option<AgentConversationSnapshot>,
@@ -40,12 +38,6 @@ pub struct AgentManager {
     forgotten_conversations: HashSet<String>,
     /// Prompts submitted while their session was busy, sent once its turn ends.
     queued_prompts: HashMap<String, VecDeque<QueuedAgentPrompt>>,
-    /// The Agent pane's conversation lifecycle.
-    pane: super::agent_pane::AgentPaneLifecycle,
-    /// Effects returned by pane transitions, run at the editor's next drain point.
-    pane_effects: Vec<super::agent_pane::AgentPaneEffect>,
-    /// Last snapshot sent to the pane, so unchanged state is not re-sent.
-    published_pane: Option<super::agent_pane::AgentPaneSnapshot>,
 }
 
 /// Where a session's current turn is in its lifecycle.
@@ -55,52 +47,6 @@ pub enum AgentTurnPhase {
     Running,
     /// A cancel was sent; editor tools are refused until Codex reports the end.
     Stopping,
-}
-
-/// Return values of pane transitions that may carry effects for the editor.
-pub trait PaneTransition {
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect>;
-}
-
-impl PaneTransition for () {
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        Vec::new()
-    }
-}
-
-impl PaneTransition for usize {
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        Vec::new()
-    }
-}
-
-impl PaneTransition for bool {
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        Vec::new()
-    }
-}
-
-impl PaneTransition for Vec<super::agent_pane::AgentPaneEffect> {
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        self.clone()
-    }
-}
-
-impl PaneTransition for Option<Vec<super::agent_pane::AgentPaneEffect>> {
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        self.clone().unwrap_or_default()
-    }
-}
-
-impl PaneTransition
-    for (
-        super::agent_pane::AgentSubmitResult,
-        Vec<super::agent_pane::AgentPaneEffect>,
-    )
-{
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        self.1.clone()
-    }
 }
 
 /// A prompt held until its session's previous turn has fully ended.
@@ -114,33 +60,6 @@ impl AgentManager {
     /// Creates a new, empty AgentManager instance.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Applies a pane transition and keeps its effects for the next drain.
-    pub fn update_pane<R>(
-        &mut self,
-        transition: impl FnOnce(&mut super::agent_pane::AgentPaneLifecycle) -> R,
-    ) -> R
-    where
-        R: PaneTransition,
-    {
-        let result = transition(&mut self.pane);
-        self.pane_effects.extend(result.effects());
-        result
-    }
-
-    pub fn take_pane_effects(&mut self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        std::mem::take(&mut self.pane_effects)
-    }
-
-    /// Returns the pane snapshot when it differs from the last one published.
-    pub fn take_changed_pane_snapshot(&mut self) -> Option<super::agent_pane::AgentPaneSnapshot> {
-        let snapshot = self.pane.snapshot();
-        if self.published_pane.as_ref() == Some(&snapshot) {
-            return None;
-        }
-        self.published_pane = Some(snapshot.clone());
-        Some(snapshot)
     }
 
     /// Returns `true` if a Codex bridge connection is currently attached.
@@ -380,52 +299,16 @@ impl AgentManager {
         self.turn_started_at.clear();
     }
 
-    pub fn mark_commit_message_pending(&mut self, request_id: i64) {
-        self.pending_commit_messages.insert(request_id);
+    pub(super) fn register_callback(&mut self, id: RequestId, kind: CallbackKind) {
+        self.callbacks.insert(id, kind);
     }
-
-    pub fn finish_commit_message(&mut self, request_id: i64) {
-        self.pending_commit_messages.remove(&request_id);
+    pub(super) fn take_callback(&mut self, id: RequestId) -> Option<CallbackKind> {
+        self.callbacks.remove(&id)
     }
-
-    pub fn take_pending_commit_messages(&mut self) -> Vec<i64> {
-        self.pending_commit_messages.drain().collect()
-    }
-
-    pub fn mark_model_request_pending(&mut self, request_id: i64) {
-        self.pending_model_requests.insert(request_id);
-    }
-
-    pub fn finish_model_request(&mut self, request_id: i64) {
-        self.pending_model_requests.remove(&request_id);
-    }
-
-    pub fn take_pending_model_requests(&mut self) -> Vec<i64> {
-        self.pending_model_requests.drain().collect()
-    }
-
-    pub fn mark_session_request_pending(&mut self, request_id: i64) {
-        self.pending_session_requests.insert(request_id);
-    }
-
-    pub fn finish_session_request(&mut self, request_id: i64) {
-        self.pending_session_requests.remove(&request_id);
-    }
-
-    pub fn take_pending_session_requests(&mut self) -> Vec<i64> {
-        self.pending_session_requests.drain().collect()
-    }
-
-    pub fn mark_session_preview_pending(&mut self, request_id: i64) {
-        self.pending_session_preview_requests.insert(request_id);
-    }
-
-    pub fn finish_session_preview(&mut self, request_id: i64) {
-        self.pending_session_preview_requests.remove(&request_id);
-    }
-
-    pub fn take_pending_session_previews(&mut self) -> Vec<i64> {
-        self.pending_session_preview_requests.drain().collect()
+    pub(super) fn drain_callbacks(&mut self) -> Vec<(RequestId, CallbackKind)> {
+        let mut callbacks = self.callbacks.drain().collect::<Vec<_>>();
+        callbacks.sort_unstable_by_key(|(id, kind)| (*kind, id.get()));
+        callbacks
     }
 
     pub fn mark_model_only_bridge(&mut self) {

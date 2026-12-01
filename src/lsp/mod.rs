@@ -37,6 +37,7 @@ pub use workspace_edit::{
 
 pub mod capabilities;
 pub mod client;
+pub(crate) mod config;
 pub mod edit;
 pub mod manager;
 pub mod types;
@@ -351,10 +352,7 @@ fn document_position_params(file: &str, x: usize, y: usize) -> Result<Value, Lsp
 /// [`Self::recv_response`].
 pub trait LspClient: std::any::Any + Send {
     /// Rebuilds document routing while preserving unaffected active server clients.
-    async fn reconfigure(
-        &mut self,
-        _config: crate::config::LspConfig,
-    ) -> Result<Vec<String>, LspError> {
+    async fn reconfigure(&mut self, _config: config::LspConfig) -> Result<Vec<String>, LspError> {
         Ok(Vec::new())
     }
 

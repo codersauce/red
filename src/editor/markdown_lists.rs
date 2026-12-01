@@ -162,7 +162,7 @@ mod tests {
     async fn task_toggle_preserves_cursor_unicode_crlf_and_each_undo_step() {
         let source = "> - [ ] café 👩‍💻 end\r\n> - [X] second\r\n";
         let mut editor = editor("tasks.md", source);
-        editor.cx = 13;
+        editor.window_mut().cx = 13;
         editor.refresh_cursor_goal();
         let cursor = editor.cursor_snapshot();
         key(&mut editor, 'g').await;
@@ -207,7 +207,7 @@ mod tests {
         ] {
             let mut editor = editor(file, source);
             if source.starts_with("```") {
-                editor.cy = 1;
+                editor.window_mut().cy = 1;
             }
             let revision = editor.current_buffer().revision();
             let cursor = editor.cursor_snapshot();

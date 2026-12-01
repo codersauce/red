@@ -2,7 +2,7 @@
 
 Red loads external plugins from isolated package directories under
 `$XDG_CONFIG_HOME/red/plugins` (or the platform-equivalent Red configuration
-directory). A package contains a `red-plugin.toml` manifest and a Husk
+directory). A package contains a `red-plugin.toml` manifest and a Lua or Husk
 entrypoint, a standalone JSON-RPC process, a native companion, language
 definitions, or one of the supported combinations.
 
@@ -24,6 +24,36 @@ Packages using companion RPC or document transactions declare:
 [plugin]
 red_api = "^0.6.0"
 ```
+
+## Husk language profile
+
+Red ships Lua plugins and generates Lua projects with `red plugin new`.
+[Lua authoring](PLUGIN_SYSTEM.md) · [Porting a Husk plugin](HUSK_TO_LUA.md)
+
+To opt a Husk package into native semantics, add `semantic_profile = "native"` to the `[plugin]`
+table of `red-plugin.toml`. This selects native arithmetic, conditional
+compilation and validation, including the Red host signatures. The matching
+source declarations are available to the embedded language server. Existing
+plugins that omit the field retain `legacyJavaScript` semantics. A plugin
+using legacy `package.json` metadata can set the same field at the top level.
+The `red_api` requirement describes which editor operations the plugin uses.
+
+With `--no-typecheck`, native compilation still resolves enum constructors
+and methods. The setting disables rejection based on semantic diagnostics.
+
+A single script can keep its TOML manifest alongside the source, using the
+same base name. Set `entry` to the script’s filename. Each script has one
+owning manifest. From a Red checkout, run
+`red plugin install --path examples/husk-plugin/buffers.hk`, then start Red
+and run `:HuskBuffers`. The command requests the buffer list, opens a picker
+and selects an existing buffer by ID. [Source](../examples/husk-plugin/buffers.hk) · [Manifest](../examples/husk-plugin/buffers.red-plugin.toml)
+
+In a native plugin, `HostValue` describes data whose shape the host determines
+at runtime, such as a plugin-defined picker payload or a storage value. Use
+an explicit record type when a callback expects known fields. The native
+signatures describe argument types, optional parameters and trailing arguments.
+Red checks action-specific arguments and callback values when registering or
+dispatching the operation. [Host declarations](../src/plugin/host_declarations.hk)
 
 ## Development install
 
@@ -52,6 +82,16 @@ Plugin keymaps may share a leader, such as `Space R g` and `Space R n`, but a
 package cannot bind both a leader (`Space R`) and one of its descendants
 (`Space R g`). Install and update reject these ambiguous declarations instead
 of silently dropping one binding.
+
+## Lua entrypoint
+
+Use `entry = "init.lua"` in `[plugin]` with `red_api = "^0.23.0"`.
+Install validates the declarations, package-local imports, and command
+activation metadata before replacing the active package. Import modules
+using `require("module")` while the entry loads. A Lua package can include
+a native companion and language definitions. The
+[Lua author guide](PLUGIN_SYSTEM.md) covers testing and distribution.
+The [port guide](HUSK_TO_LUA.md) describes upgrading a legacy entry.
 
 ## Husk entrypoint
 
@@ -158,7 +198,7 @@ inherit_env = ["DOCUMENT_TOOLS_TOKEN"]
 This environment filtering reduces accidental exposure and is not a native
 process sandbox.
 
-An RPC package cannot also declare a Husk entrypoint or `[companion]`.
+An RPC package cannot also declare a Lua or Husk entrypoint or `[companion]`.
 Language definitions may accompany any supported executable modality. Existing
 Husk, companion, and language-only manifests retain their current meaning.
 
@@ -207,8 +247,8 @@ schema_version = 1
 id = "my-plugin"
 name = "My Plugin"
 version = "0.1.0"
-red_api = "^0.6.0"
-husk_manifest = "husk/Husk.toml"
+red_api = "^0.23.0"
+entry = "init.lua"
 
 [activation]
 commands = ["MyPlugin"]

@@ -36,9 +36,9 @@ async fn inline_popups_do_not_cover_their_card_near_the_viewport_bottom() {
             &[note(35, 52, "A second explanation on the same range.")],
         );
         let second = editor.inline_comments[1].id;
-        editor.vtop = 28;
-        editor.cy = 6;
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.vtop = 28;
+        focused.cy = 6;
         for action in [
             Action::FocusInlineComment(second),
             Action::OpenInlineComment(second),

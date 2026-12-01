@@ -53,7 +53,7 @@ plugin, LSP, and agent execution boundary.
 
 ## Protocol and backpressure
 
-Protocol version `2` is an explicitly versioned NDJSON stream with a 1 MiB frame limit.
+The original protocol used version 2 with a 1 MiB frame limit. Current messages and limits live in the [IPC reference](../../almanac/reference/sessions/detach-ipc-protocol.md).
 The handshake fails closed on a version or reconnect-token mismatch. Client input has a
 monotonic sequence and its render response echoes that sequence. Core render revisions
 advance only when styled rows or the cursor change.

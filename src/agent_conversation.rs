@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::agent_backend::types::ModelInfo as AgentModelInfo;
 use crate::agent_backend::types::{AnnotationChange, RestoredHistory, RestoredItem, RestoredTurn};
 
 const MAX_TRANSCRIPT_ITEMS: usize = 512;
@@ -17,7 +18,7 @@ pub(crate) const RECAP_FOLLOW_UP: &str = "\n\nFollow-up:\n";
 /// Codex app-server does not accept a replacement dynamic-tool catalog when a
 /// persisted thread is resumed. A recovered conversation created by another
 /// version must therefore remain readable but start a fresh compatible thread.
-pub const AGENT_TOOL_CONTRACT_VERSION: u32 = 1;
+pub const AGENT_TOOL_CONTRACT_VERSION: u32 = 2;
 
 /// Maximum source annotations retained with one Agent conversation.
 pub const MAX_AGENT_ANNOTATIONS: usize = 512;
@@ -61,7 +62,7 @@ pub struct AgentConversationSnapshot {
     #[serde(default)]
     pub tool_contract_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_info: Option<crate::agent_backend::types::ModelInfo>,
+    pub model_info: Option<AgentModelInfo>,
     #[serde(default)]
     pub items: Vec<AgentTranscriptItem>,
     #[serde(default)]

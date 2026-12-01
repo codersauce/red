@@ -1,16 +1,23 @@
 //! Small path helpers shared by configuration, buffers, and workspace-aware features.
 //!
-//! User-home expansion is explicit and fallible. Workspace discovery prefers the Git
-//! root containing the current directory and falls back to the current directory, so it
-//! is a convenience boundary rather than a security boundary for untrusted paths.
+//! User-home expansion is explicit and fallible. Checkout discovery finds an ancestor
+//! of a supplied path, while the editor workspace follows the current directory.
 
 use std::{
     borrow::Cow,
+    collections::HashSet,
     env, io,
     path::{Component, Path, PathBuf},
 };
 
 use path_absolutize::Absolutize;
+
+/// Returns the ASCII-lowercased extension for language and server selection.
+pub fn normalized_extension(file: &str) -> Option<String> {
+    Path::new(file)
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+}
 
 pub fn expand_user_path(path: &str) -> anyhow::Result<PathBuf> {
     let Some(home) = home_dir() else {
@@ -42,6 +49,45 @@ pub fn same_file_path(left: &Path, right: &Path) -> bool {
     };
 
     left == right || same_file::is_same_file(left.as_ref(), right.as_ref()).unwrap_or(false)
+}
+
+/// Tracks normalized file paths and physical aliases while loading a batch of buffers.
+#[derive(Default)]
+pub(crate) struct FileIdentities {
+    paths: HashSet<PathBuf>,
+    #[cfg(unix)]
+    files: HashSet<(u64, u64)>,
+}
+
+impl FileIdentities {
+    pub(crate) fn insert(&mut self, path: &Path) -> bool {
+        if self.paths.contains(path) {
+            return false;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+
+            if std::fs::metadata(path)
+                .ok()
+                .is_some_and(|metadata| !self.files.insert((metadata.dev(), metadata.ino())))
+            {
+                return false;
+            }
+        }
+
+        #[cfg(not(unix))]
+        if self
+            .paths
+            .iter()
+            .any(|previous| same_file_path(previous, path))
+        {
+            return false;
+        }
+
+        self.paths.insert(path.to_path_buf())
+    }
 }
 
 fn absolutize_file_path(path: &Path) -> io::Result<Cow<'_, Path>> {
@@ -142,6 +188,13 @@ fn display_components(path: &Path) -> Vec<String> {
         }
     }
     parts
+}
+
+/// Finds the closest enclosing checkout, including worktrees with a `.git` file.
+pub(crate) fn git_checkout_root(directory: &Path) -> Option<&Path> {
+    directory
+        .ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
 }
 
 /// Get the current working directory

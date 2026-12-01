@@ -18,16 +18,17 @@ use std::{
 };
 
 #[cfg(unix)]
-use std::{fs::File, io::Read as _, path::Component};
+use crate::workspace_access::read_workspace_file;
+use crate::workspace_access::validate_workspace_root;
 
+pub use crate::agent_tools::CodexToolHost;
 use anyhow::{Context, Result};
+#[cfg(all(test, unix))]
 use async_trait::async_trait;
 use ignore::WalkBuilder;
 use serde_json::{json, Value};
 use tokio::{
-    io::{
-        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter,
-    },
+    io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, BufReader, BufWriter},
     process::Command,
     sync::{mpsc, Mutex},
     task::JoinHandle,
@@ -45,6 +46,11 @@ mod translate;
 use crate::agent_backend::types::{
     Activity, ModelInfo, ModelQuery, ModelResult, ModelSelection, RestoredHistory, SessionPage,
     SessionPreview, SessionQuery,
+};
+pub use crate::agent_backend::types::{
+    ModelInfo as AgentModelInfo, ModelQuery as ModelRequest, ModelSelection as AgentModelSelection,
+    SessionPreviewRequest as AgentSessionPreviewRequest, SessionQuery as AgentSessionListRequest,
+    SessionScope as AgentSessionScope,
 };
 use crate::agent_tools::{editor_tool_schemas, EditorToolCall, EditorToolRequest};
 use crate::config::AgentCodexFeature;
@@ -458,29 +464,6 @@ impl CodexBridgeWorker {
             .await
             .context("Codex event channel is closed")
     }
-}
-
-#[async_trait]
-/// Editor operations exposed to bounded Codex dynamic tools.
-pub trait CodexToolHost: Send + 'static {
-    /// Reads authoritative visible contents for one session.
-    async fn read_file(
-        &mut self,
-        session_id: &str,
-        path: &str,
-        start_line: usize,
-        line_count: usize,
-    ) -> Result<Value>;
-    /// Replaces complete contents through the editor and persists them.
-    async fn write_file(
-        &mut self,
-        session_id: &str,
-        path: &str,
-        expected_revision: u64,
-        content: String,
-    ) -> Result<Value>;
-    /// Dispatches an editor-owned semantic tool request.
-    async fn editor_tool(&mut self, request: EditorToolRequest) -> Result<Value>;
 }
 
 #[derive(Debug)]
@@ -2487,6 +2470,7 @@ async fn handle_tool_call<H: CodexToolHost>(
                 | "create_directory"
                 | "add_annotations"
                 | "dismiss_annotations"
+                | "plugin_command" | "plugin_check" | "plugin_help"
                 | "run_editor_action"
                 | "lsp_status"
                 | "lsp_diagnostics"
@@ -2570,7 +2554,7 @@ fn list_file_paths(
         .follow_links(false)
         .hidden(false)
         .filter_entry(|entry| {
-            !crate::lsp::workspace_edit::is_vcs_metadata_path(Path::new(entry.file_name()))
+            !crate::workspace_access::is_vcs_metadata_path(Path::new(entry.file_name()))
         })
         .build()
     {
@@ -2585,7 +2569,7 @@ fn list_file_paths(
         let entry = entry?;
         if entry.file_type().is_some_and(|kind| kind.is_file())
             && (allow_sensitive_paths
-                || !crate::editor::agent_context_path_is_sensitive(entry.path()))
+                || !crate::workspace_access::agent_context_path_is_sensitive(entry.path()))
         {
             if let Ok(path) = entry.path().strip_prefix(root) {
                 files.push(path.to_string_lossy().replace('\\', "/"));
@@ -2622,10 +2606,10 @@ fn search_files(
             if cancelled.load(Ordering::Relaxed) {
                 anyhow::bail!("Codex turn was cancelled");
             }
-            let Some((content, bytes)) = read_workspace_file(root, &relative)? else {
+            let Some(content) = read_workspace_file(root, &relative, TOOL_CONTENT_BYTES)? else {
                 continue;
             };
-            searched = searched.saturating_add(bytes);
+            searched = searched.saturating_add(content.len() as u64);
             if searched > MAX_SEARCH_BYTES {
                 truncated = true;
                 break;
@@ -2648,208 +2632,6 @@ fn search_files(
         }
         Ok(json!({"matches": matches, "truncated": truncated}))
     }
-}
-
-pub(crate) fn validate_workspace_root(root: &Path) -> Result<()> {
-    anyhow::ensure!(root.is_absolute(), "workspace root must be absolute");
-    let inspected = physical_workspace_root(root);
-    for ancestor in inspected.ancestors() {
-        let metadata =
-            std::fs::symlink_metadata(ancestor).context("failed to inspect workspace root")?;
-        anyhow::ensure!(
-            !metadata.file_type().is_symlink(),
-            "workspace root cannot contain a symlink"
-        );
-    }
-    anyhow::ensure!(
-        std::fs::symlink_metadata(inspected)?.is_dir(),
-        "workspace root must be a directory"
-    );
-    Ok(())
-}
-
-pub(crate) fn physical_workspace_root(root: &Path) -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        for (alias, target) in [
-            (Path::new("/var"), Path::new("/private/var")),
-            (Path::new("/tmp"), Path::new("/private/tmp")),
-            (Path::new("/etc"), Path::new("/private/etc")),
-        ] {
-            if let Ok(suffix) = root.strip_prefix(alias) {
-                return target.join(suffix);
-            }
-        }
-    }
-    root.to_path_buf()
-}
-
-#[cfg(unix)]
-fn open_workspace_directory(root: &Path) -> Result<File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-
-    use nix::{
-        fcntl::{openat, OFlag},
-        sys::stat::Mode,
-    };
-
-    let inspected = physical_workspace_root(root);
-    let descriptor = openat(
-        None,
-        Path::new("/"),
-        OFlag::O_RDONLY
-            | OFlag::O_CLOEXEC
-            | OFlag::O_DIRECTORY
-            | OFlag::O_NOFOLLOW
-            | OFlag::O_NONBLOCK,
-        Mode::empty(),
-    )
-    .context("failed to safely open filesystem root")?;
-    // SAFETY: `openat` returned a new descriptor and `File` becomes its sole owner.
-    let mut directory = unsafe { File::from_raw_fd(descriptor) };
-    for component in inspected.components() {
-        let name = match component {
-            Component::RootDir | Component::CurDir => continue,
-            Component::Normal(name) => name,
-            Component::ParentDir | Component::Prefix(_) => {
-                anyhow::bail!("workspace root contains a non-normal path component");
-            }
-        };
-        let descriptor = openat(
-            Some(directory.as_raw_fd()),
-            name,
-            OFlag::O_RDONLY
-                | OFlag::O_CLOEXEC
-                | OFlag::O_DIRECTORY
-                | OFlag::O_NOFOLLOW
-                | OFlag::O_NONBLOCK,
-            Mode::empty(),
-        )
-        .context("failed to safely open workspace root component")?;
-        // SAFETY: `openat` returned a new descriptor and `File` becomes its sole owner.
-        directory = unsafe { File::from_raw_fd(descriptor) };
-    }
-    Ok(directory)
-}
-
-#[cfg(unix)]
-fn open_workspace_file_at(directory: &File, relative: &Path) -> Result<Option<File>> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-
-    use nix::{
-        fcntl::{openat, OFlag},
-        sys::stat::Mode,
-    };
-
-    let mut components = relative.components().peekable();
-    let mut opened_directory: Option<File> = None;
-    while let Some(component) = components.next() {
-        let Component::Normal(name) = component else {
-            anyhow::bail!("workspace walker returned a non-normal path");
-        };
-        let final_component = components.peek().is_none();
-        let mut flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
-        if !final_component {
-            flags |= OFlag::O_DIRECTORY;
-        }
-        let parent = opened_directory.as_ref().unwrap_or(directory);
-        let descriptor = match openat(Some(parent.as_raw_fd()), name, flags, Mode::empty()) {
-            Ok(descriptor) => descriptor,
-            Err(_) => return Ok(None),
-        };
-        // SAFETY: `openat` returned a new descriptor and `File` becomes its sole owner.
-        let file = unsafe { File::from_raw_fd(descriptor) };
-        if final_component {
-            return Ok(Some(file));
-        }
-        opened_directory = Some(file);
-    }
-    Ok(None)
-}
-
-#[cfg(unix)]
-fn open_workspace_file(root: &Path, relative: &Path) -> Result<Option<File>> {
-    open_workspace_file_at(&open_workspace_directory(root)?, relative)
-}
-
-#[cfg(unix)]
-fn read_workspace_file(root: &Path, relative: &str) -> Result<Option<(String, u64)>> {
-    let Some(file) = open_workspace_file(root, Path::new(relative))? else {
-        return Ok(None);
-    };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > TOOL_CONTENT_BYTES as u64 {
-        return Ok(None);
-    }
-    let mut bytes = Vec::new();
-    file.take(TOOL_CONTENT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > TOOL_CONTENT_BYTES {
-        return Ok(None);
-    }
-    let byte_count = bytes.len() as u64;
-    let Ok(content) = String::from_utf8(bytes) else {
-        return Ok(None);
-    };
-    Ok(Some((content, byte_count)))
-}
-
-/// Read through the same no-symlink descriptor walk used by workspace search.
-pub(crate) fn read_inline_workspace_file(
-    root: &Path,
-    relative: &str,
-    limit: usize,
-) -> Result<Option<String>> {
-    #[cfg(unix)]
-    {
-        validate_workspace_root(root)?;
-        let Some(file) = open_workspace_file(root, Path::new(relative))? else {
-            return Ok(None);
-        };
-        read_inline_workspace_handle(file, limit)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (root, relative, limit);
-        anyhow::bail!("safe on-disk inline context reads are unavailable on this platform")
-    }
-}
-
-/// A validated directory handle that confines every search read with `openat`.
-#[cfg(unix)]
-pub(crate) struct InlineWorkspaceReader {
-    directory: File,
-}
-
-#[cfg(unix)]
-impl InlineWorkspaceReader {
-    pub(crate) fn new(root: &Path) -> Result<Self> {
-        validate_workspace_root(root)?;
-        Ok(Self {
-            directory: open_workspace_directory(root)?,
-        })
-    }
-
-    pub(crate) fn read(&self, relative: &str, limit: usize) -> Result<Option<String>> {
-        let Some(file) = open_workspace_file_at(&self.directory, Path::new(relative))? else {
-            return Ok(None);
-        };
-        read_inline_workspace_handle(file, limit)
-    }
-}
-
-#[cfg(unix)]
-fn read_inline_workspace_handle(file: File, limit: usize) -> Result<Option<String>> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > limit as u64 {
-        return Ok(None);
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit || bytes.contains(&0) {
-        return Ok(None);
-    }
-    Ok(String::from_utf8(bytes).ok())
 }
 
 fn restricted_config(response: &Value, policy: &AgentRuntimePolicy) -> Option<Value> {
@@ -3034,7 +2816,7 @@ async fn send_tool_error(
 
 async fn request(
     input: &mut (impl AsyncWrite + Unpin),
-    output: &mut (impl AsyncBufReadExt + Unpin),
+    output: &mut (impl AsyncBufRead + Unpin),
     message: Value,
     expected_id: &str,
 ) -> Result<Value> {
@@ -3072,7 +2854,7 @@ enum Frame {
     },
 }
 
-async fn read_message(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Result<Option<Value>> {
+async fn read_message(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Value>> {
     match read_frame(reader).await? {
         None => Ok(None),
         Some(Frame::Message(message)) => Ok(Some(message)),
@@ -3080,40 +2862,29 @@ async fn read_message(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Result<Opt
     }
 }
 
-async fn read_frame(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Result<Option<Frame>> {
+async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Frame>> {
+    use crate::framing::{read_line, LineEnd};
+    const TRUNCATED: &str = "Codex app-server stopped in the middle of a frame";
     let mut line = Vec::new();
-    let bytes = (&mut *reader)
-        .take((APP_FRAME_BYTES + 1) as u64)
-        .read_until(b'\n', &mut line)
-        .await?;
-    if bytes == 0 {
-        return Ok(None);
-    }
-    if line.last() == Some(&b'\n') {
-        line.pop();
-        return Ok(Some(Frame::Message(serde_json::from_slice(&line)?)));
-    }
-    anyhow::ensure!(
-        line.len() > APP_FRAME_BYTES,
-        "Codex app-server stopped in the middle of a frame"
-    );
-    let id = frame_id(&line);
-    let mut bytes = line.len();
-    drop(line);
-    loop {
-        let available = reader.fill_buf().await?;
-        anyhow::ensure!(
-            !available.is_empty(),
-            "Codex app-server stopped in the middle of a frame"
-        );
-        if let Some(end) = available.iter().position(|byte| *byte == b'\n') {
-            reader.consume(end + 1);
-            bytes += end;
-            return Ok(Some(Frame::Oversized { id, bytes }));
+    match read_line(reader, &mut line, APP_FRAME_BYTES + 1).await? {
+        LineEnd::Eof if line.is_empty() => Ok(None),
+        LineEnd::Eof => anyhow::bail!(TRUNCATED),
+        LineEnd::Newline => {
+            line.pop();
+            Ok(Some(Frame::Message(serde_json::from_slice(&line)?)))
         }
-        let length = available.len();
-        reader.consume(length);
-        bytes += length;
+        LineEnd::Limit => {
+            let id = frame_id(&line);
+            let bytes = line.len();
+            drop(line);
+            let tail = crate::framing::discard_line(reader)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!(TRUNCATED))?;
+            Ok(Some(Frame::Oversized {
+                id,
+                bytes: bytes.saturating_add(tail),
+            }))
+        }
     }
 }
 
@@ -3135,14 +2906,12 @@ fn frame_too_large_message(bytes: usize) -> String {
 }
 
 async fn write_message(writer: &mut (impl AsyncWrite + Unpin), message: &Value) -> Result<()> {
-    let mut bytes = serde_json::to_vec(message)?;
+    let bytes = crate::framing::json_line(message)?;
     anyhow::ensure!(
-        bytes.len().saturating_add(1) <= APP_FRAME_BYTES,
+        bytes.len() <= APP_FRAME_BYTES,
         "Codex app-server frame exceeds the limit"
     );
-    bytes.push(b'\n');
-    writer.write_all(&bytes).await?;
-    writer.flush().await?;
+    crate::framing::write_frame(writer, &bytes).await?;
     Ok(())
 }
 

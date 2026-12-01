@@ -43,7 +43,7 @@ resolver = "2"
 exclude = ["vendor/crossterm"]
 
 [patch.crates-io]
-# Crossterm 0.27 plus the documented xterm keyboard-decoder compatibility patch.
+# Crossterm 0.27 with xterm keyboard compatibility and terminal appearance reports.
 crossterm = { path = "vendor/crossterm" }
 
 [workspace.package]
@@ -71,6 +71,8 @@ husk-value = { version = "0.1.0", path = "crates/husk-value" }
 husk-wasm = { version = "0.1.0", path = "crates/husk-wasm" }
 
 [dependencies]
+cap-std = "3"
+mlua = { version = "0.12.3", default-features = false, features = ["lua55", "vendored", "serde", "send"] }
 red-workspace-search = { path = "crates/red-workspace-search" }
 anyhow = "1.0.79"
 arboard = "3.4.1"
@@ -89,8 +91,8 @@ husk-cli.workspace = true
 husk-diagnostics.workspace = true
 husk-lexer.workspace = true
 husk-parser.workspace = true
-husk-runtime.workspace = true
-husk-semantic.workspace = true
+husk-package.workspace = true
+husk = { path = "crates/husk", default-features = false }
 include_dir = "0.7.4"
 ignore = "0.4.25"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
@@ -120,7 +122,7 @@ tempfile = "3.15.0"
 thiserror = "1.0"
 tokio = { version = "1.41.0", features = ["full"] }
 toml = "0.8.23"
-toml_edit = "0.22.27"
+toml_edit = { version = "0.22.27", features = ["serde"] }
 trash = "5.2.2"
 tree-sitter = "0.25"
 tree-sitter-language = "0.1.7"
@@ -140,11 +142,14 @@ unicode-linebreak = "0.1"
 unicode-segmentation = "1.12.0"
 unicode-width = "0.2"
 uuid = { version = "1.12.0", features = ["v4", "v5"] }
+vimlet = { version = "0.2", features = ["ropey"] }
 
 [dev-dependencies]
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }
 base64 = "0.22.1"
 blake2 = "0.10.6"
-ed25519-dalek = "2.1.1"
+ring = "0.17.14"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -166,4 +171,4 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Threading",
     "Win32_UI_Shell",
 ] }
-zip = { version = "9.0.4", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }

@@ -38,7 +38,7 @@ sources:
     path: src/editor/rendering.rs
   - id: render-buffer
     type: file
-    path: src/editor/render_buffer.rs
+    path: src/ui/render_buffer.rs
   - id: picker
     type: file
     path: src/ui/picker.rs
@@ -112,7 +112,7 @@ cargo test --all-targets --all-features
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
 cargo run --locked -- --self-check
-cargo run --locked --release --example husk_cursor_bench -- --assert
+cargo run --locked --release --example plugin_cursor_bench -- --assert
 cargo test --locked --manifest-path vendor/crossterm/Cargo.toml --lib red_
 cargo build --locked --bin red
 python3 scripts/test_keyboard_protocol.py
@@ -234,8 +234,8 @@ cargo test --all-features -p red --lib --bin red -- \
   plugin::runtime::tests::neotree_ \
   plugin::runtime::tests::embedded_neotree_core_
 cargo test --workspace --exclude red --all-features --tests
-cargo run --all-features -p husk-cli -- test --locked plugins/git_core
-cargo run --all-features -p husk-cli -- test --locked plugins/neotree_core
+cargo run -- plugin test @git
+cargo run -- plugin test @neotree
 python3 -m json.tool examples/example-plugin/package.json > /dev/null
 cargo run --all-features -- --self-check
 ```

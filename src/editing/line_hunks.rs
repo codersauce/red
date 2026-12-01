@@ -44,7 +44,12 @@ pub(crate) fn line_hunks(before: &str, after: &str) -> Vec<LineHunk> {
     let diff = TextDiff::configure()
         .timeout(DIFF_TIMEOUT)
         .diff_lines(before, after);
-    let old_starts = line_char_starts(before);
+    let mut old_starts = vec![0];
+    let mut chars = 0;
+    for line in diff.old_slices() {
+        chars += line.chars().count();
+        old_starts.push(chars);
+    }
     let new_lines: Vec<&str> = diff.new_slices().to_vec();
     let mut hunks: Vec<LineHunk> = Vec::new();
     for op in diff.ops() {
@@ -72,15 +77,77 @@ pub(crate) fn line_hunks(before: &str, after: &str) -> Vec<LineHunk> {
     hunks
 }
 
-/// Character offset of the start of every line, plus the document length.
-fn line_char_starts(text: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        offset += line.chars().count();
-        starts.push(offset);
+pub(crate) fn changed_span(before: &str, after: &str) -> Option<crate::undo::AppliedTextEdit> {
+    if before == after {
+        return None;
     }
-    starts
+    let prefix = before
+        .chars()
+        .zip(after.chars())
+        .take_while(|(before, after)| before == after)
+        .count();
+    let before_len = before.chars().count();
+    let after_len = after.chars().count();
+    let suffix_limit = before_len.min(after_len).saturating_sub(prefix);
+    let suffix = before
+        .chars()
+        .rev()
+        .zip(after.chars().rev())
+        .take(suffix_limit)
+        .take_while(|(before, after)| before == after)
+        .count();
+    Some(crate::undo::AppliedTextEdit {
+        start_char: prefix,
+        end_char: before_len - suffix,
+        new_char_len: after_len - suffix - prefix,
+    })
+}
+
+/// Reduce a replacement to localized scalar edits for view anchors. The
+/// returned edits run backwards so every start offset uses the preimage.
+pub(crate) fn anchor_edits(
+    start: usize,
+    before: &str,
+    after: &str,
+) -> Vec<crate::undo::AppliedTextEdit> {
+    use crate::undo::AppliedTextEdit;
+    let mut changes = Vec::new();
+    let mut cursor = before.chars();
+    let mut offset = 0;
+    let deadline = std::time::Instant::now() + DIFF_TIMEOUT;
+    for hunk in line_hunks(before, after) {
+        if hunk.old_chars.start > offset {
+            cursor.nth(hunk.old_chars.start - offset - 1);
+        }
+        let old = cursor.as_str();
+        if !hunk.old_chars.is_empty() {
+            cursor.nth(hunk.old_chars.len() - 1);
+        }
+        let old = &old[..old.len() - cursor.as_str().len()];
+        offset = hunk.old_chars.end;
+        let base = start + hunk.old_chars.start;
+        // Bound character-level diff storage on large replacements.
+        if old.len().max(hunk.new_text.len()) > 64 * 1024 {
+            if let Some(mut edit) = changed_span(old, &hunk.new_text) {
+                edit.start_char += base;
+                edit.end_char += base;
+                changes.push(edit);
+            }
+            continue;
+        }
+        let diff = TextDiff::configure()
+            .deadline(deadline)
+            .diff_chars(old, hunk.new_text.as_str());
+        for op in diff.ops().iter().filter(|op| op.tag() != DiffTag::Equal) {
+            changes.push(AppliedTextEdit {
+                start_char: base + op.old_range().start,
+                end_char: base + op.old_range().end,
+                new_char_len: op.new_range().len(),
+            });
+        }
+    }
+    changes.reverse();
+    changes
 }
 
 /// Where a line of the old document ends up after the hunks are applied. A line
@@ -366,4 +433,17 @@ mod tests {
         assert_eq!(lines.len(), 4);
         assert_eq!(total, 13, "the full length is kept when lines are cut");
     }
+}
+
+#[test]
+fn anchor_diff_uses_the_same_line_boundaries_as_its_offsets() {
+    let edits = anchor_edits(4, "a\rb", "a\rc");
+    assert_eq!(
+        edits,
+        [crate::undo::AppliedTextEdit {
+            start_char: 6,
+            end_char: 7,
+            new_char_len: 1
+        }]
+    );
 }

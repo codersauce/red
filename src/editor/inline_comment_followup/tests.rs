@@ -357,10 +357,7 @@ async fn ask_agent_opens_the_composer_without_sending_or_creating_history() {
         crate::codex::CodexBridge::channel(std::num::NonZeroUsize::new(2).unwrap());
     editor.agent_manager.set_bridge(bridge);
     let mut runtime = Runtime::new();
-    runtime
-        .load_plugin("agent", include_str!("../../../plugins/agent.hk"))
-        .await
-        .unwrap();
+    runtime.load_bundled_plugin("agent").await.unwrap();
     editor
         .ask_inline_comment(id, true, &mut frame(), &mut runtime)
         .await

@@ -20,7 +20,7 @@ struct GitHarness {
 impl GitHarness {
     async fn new() -> Self {
         drain_requests();
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         prepare(root.path());
         let command = root.path().join("fake-git");
         fs::write(
@@ -45,20 +45,16 @@ esac
         )
         .unwrap();
         fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
-        let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/plugins/git.hk"))
+        let specifier = crate::assets::bundled_plugin_specifier("git.lua").unwrap();
+        let source = crate::assets::bundled_plugin_contents(&specifier)
             .unwrap()
             .replace(
-                "command: \"git\"",
-                &format!("command: {}", serde_json::to_string(&command).unwrap()),
+                "program = \"git\"",
+                &format!("program = {}", serde_json::to_string(&command).unwrap()),
             )
             + r#"
-#[red::on("test:age")]
-fn age_status(event: Json) {
-    let now: i64 = red::execute("MonotonicTime");
-    red::state_patch(GitPluginState { status_started_ms: now - event.ms });
-}
-#[red::on("test:root")]
-fn change_root(event: GitStringValueEvent) { git_cwd_loaded(event); }
+red.on("test:age",function(_,event) red.state.status_started_ms = red.time.now() - event.ms end)
+red.on("test:root",function(_,event) M.git_cwd_loaded(event) end)
 "#;
         let runtime =
             load_git_runtime_source(root.path(), &source, command.to_str().unwrap()).await;
@@ -71,8 +67,7 @@ fn change_root(event: GitStringValueEvent) { git_cwd_loaded(event); }
     }
 
     fn state(&self) -> serde_json::Value {
-        let inner = self.runtime.inner.lock().unwrap();
-        value_to_json(inner.host.policy().typed_states.get("git").unwrap())
+        self.runtime.lua_state("git")
     }
 
     fn count(&self, file: &str) -> usize {
@@ -338,7 +333,7 @@ async fn git_refresh_repository_change_and_shutdown_discard_stale_events() {
     h.refresh().await;
     h.wait(|h| h.count("starts") == 1).await;
     let old = h.state()["process"].as_str().unwrap().to_owned();
-    let next = tempfile::tempdir().unwrap();
+    let next = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     prepare(next.path());
     fs::write(next.path().join("release"), "").unwrap();
     fs::write(next.path().join("response"), "# branch.head next\0").unwrap();

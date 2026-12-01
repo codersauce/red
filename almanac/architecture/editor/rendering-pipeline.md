@@ -8,7 +8,7 @@ sources:
     path: src/editor/rendering.rs
   - id: render-buffer
     type: file
-    path: src/editor/render_buffer.rs
+    path: src/ui/render_buffer.rs
   - id: picker
     type: file
     path: src/ui/picker.rs
@@ -50,7 +50,7 @@ RenderBuffer cells must contain terminal-printable text, not raw control charact
 
 ## Full Frame Construction
 
-`Editor::render` is the full-frame entrypoint. It updates gutter width, applies panel layout, fixes cursor position, checks bounds, synchronizes editor fields back to the active window, renders each window, draws window separators, renders the startup splash if eligible, renders panels and global chrome, overlays modal workspaces and dialogs, drains plugin render commands, updates overlays, paints the cursor cell, diffs the frame, flushes changes, and advances `render_generation` [@rendering]. The [buffers and windows](buffers-and-windows) page explains the window state consumed by these steps.
+`Editor::render` is the full-frame entrypoint. It updates gutter width, applies panel layout, fixes cursor position, checks bounds, renders each window, draws window separators, renders the startup splash if eligible, renders panels and global chrome, overlays modal workspaces and dialogs, drains plugin render commands, updates overlays, paints the cursor cell, diffs the frame, flushes changes, and advances `render_generation` [@rendering]. The [buffers and windows](buffers-and-windows) page explains the window state consumed by these steps.
 
 Statusline sections use their configured slot positions for color bands. The renderer enumerates configured left and right sections before hidden optional sections are filtered, so a filename after `diagnostics` or `git_branch` keeps the same slot style whether those optional sections have visible content or not [@rendering]. Hidden sections take no width, and absent Git or diagnostics segments do not leave a stale color band or separator in the row [@rendering].
 

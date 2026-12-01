@@ -93,6 +93,7 @@ for line in sys.stdin:
             "list_files", "search_files", "read_file", "write_file",
             "get_editor_state", "open_file", "select_text", "apply_edits",
             "run_editor_action", "create_directory", "add_annotations",
+            "plugin_command", "plugin_check", "plugin_help",
             "dismiss_annotations",
             "lsp_status", "lsp_diagnostics", "lsp_prepare_rename",
             "lsp_preview_rename", "lsp_apply_edit",
@@ -309,6 +310,7 @@ for line in sys.stdin:
             "list_files", "search_files", "read_file", "write_file",
             "get_editor_state", "open_file", "select_text", "apply_edits",
             "run_editor_action", "create_directory", "add_annotations",
+            "plugin_command", "plugin_check", "plugin_help",
             "dismiss_annotations", "lsp_status", "lsp_diagnostics",
             "lsp_prepare_rename", "lsp_preview_rename", "lsp_apply_edit",
         }
