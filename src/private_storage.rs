@@ -59,11 +59,20 @@ impl WorkspaceLock {
 
     pub(crate) fn try_claim(lock: File) -> io::Result<Option<Self>> {
         Self::validate(&lock)?;
+        Self::try_lock_file(lock)
+    }
+
+    /// Lock a file already opened and validated under the caller's path policy.
+    pub(crate) fn try_lock_file(lock: File) -> io::Result<Option<Self>> {
         match lock.try_lock() {
             Ok(()) => Ok(Some(Self(lock))),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error),
         }
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.0
     }
 
     #[cfg(all(test, unix))]

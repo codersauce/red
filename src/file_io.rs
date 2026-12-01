@@ -39,6 +39,29 @@ pub(crate) fn read_bounded_text(
         .transpose()
 }
 
+/// Publish a complete new file only if the destination is still vacant.
+pub(crate) fn write_new_file(path: &std::path::Path, contents: &[u8]) -> io::Result<()> {
+    use io::Write as _;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".red-save-");
+    #[cfg(unix)]
+    {
+        // Match a normal file creation, including the process umask.
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut temporary = builder.tempfile_in(parent)?;
+    temporary.write_all(contents)?;
+    temporary
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
 /// Publish a workspace entry without replacing a concurrently created destination.
 pub(crate) fn rename_new(
     source: &std::path::Path,
