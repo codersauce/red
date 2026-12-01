@@ -1,7 +1,7 @@
 //! Resource ownership is part of the staged host policy. A replacement sees
 //! its own resources while teardown still sees the previous generation's set.
 use super::*;
-use crate::editor::PluginRequest;
+use crate::plugin::host::PluginRequest;
 
 type Key = (&'static str, String);
 #[derive(Clone, Debug, Default)]

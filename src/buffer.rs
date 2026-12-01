@@ -12,10 +12,10 @@
 //! controlled undo/redo replay.
 
 pub(crate) mod directory;
+mod history;
 
 use ropey::{Rope, RopeSlice};
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -25,54 +25,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::undo::{TextPosition, TextRange, UndoHistory};
 use crate::unicode_utils::{char_to_column, column_to_char, display_width, trim_line_ending};
-use crate::utils::{expand_user_path, normalized_file_path, same_file_path};
+use crate::utils::{expand_user_path, normalized_file_path, same_file_path, FileIdentities};
 
 const FIRST_BUFFER_ID: u64 = 1;
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(FIRST_BUFFER_ID);
-
-#[derive(Default)]
-struct StartupFileIdentities {
-    paths: HashSet<PathBuf>,
-    #[cfg(unix)]
-    files: HashSet<(u64, u64)>,
-}
-
-impl StartupFileIdentities {
-    fn insert(&mut self, path: &Path) -> bool {
-        if self.paths.contains(path) {
-            return false;
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-
-            if std::fs::metadata(path)
-                .ok()
-                .is_some_and(|metadata| !self.files.insert((metadata.dev(), metadata.ino())))
-            {
-                return false;
-            }
-        }
-
-        #[cfg(not(unix))]
-        if self
-            .paths
-            .iter()
-            .any(|previous| same_file_path(previous, path))
-        {
-            return false;
-        }
-
-        self.paths.insert(path.to_path_buf())
-    }
-}
 
 /// Loads startup files in argument order while collapsing aliases of the same file.
 #[doc(hidden)]
 pub async fn load_startup_buffers(files: &[String]) -> anyhow::Result<Vec<Buffer>> {
     let mut buffers = Vec::with_capacity(files.len());
-    let mut identities = StartupFileIdentities::default();
+    let mut identities = FileIdentities::default();
     for file in files {
         let buffer = Buffer::load_path(file).await?;
         let duplicate = buffer
@@ -213,6 +175,16 @@ impl Buffer {
         };
 
         Self::with_content(file, Rope::from_str(&contents))
+    }
+
+    /// Builds an embedded document, preserving empty text and its initial saved revision.
+    pub(crate) fn embedded(text: &str) -> Self {
+        let mut buffer = Self::with_content(None, Rope::from_str(text));
+        if text.is_empty() {
+            buffer.mark_changed();
+            buffer.mark_saved();
+        }
+        buffer
     }
 
     fn with_content(file: Option<String>, content: Rope) -> Self {
@@ -789,33 +761,28 @@ impl Buffer {
 
     /// Saves the buffer contents to its associated file
     pub fn save(&mut self) -> anyhow::Result<String> {
-        if let Some(file) = self.file.clone() {
-            self.save_to_path(&file, /*force*/ false)
-        } else {
-            Err(anyhow::anyhow!("No file name"))
-        }
+        self.write(None, /*force*/ false)
     }
 
     /// Overwrites the associated file only after an explicit forced-save action.
     pub fn force_save(&mut self) -> anyhow::Result<String> {
-        if let Some(file) = self.file.clone() {
-            self.save_to_path(&file, /*force*/ true)
-        } else {
-            Err(anyhow::anyhow!("No file name"))
-        }
+        self.write(None, /*force*/ true)
     }
 
     /// Saves the buffer contents to a new file path
     pub fn save_as(&mut self, new_file_name: &str) -> anyhow::Result<String> {
-        self.save_to_path(new_file_name, /*force*/ false)
+        self.write(Some(new_file_name), /*force*/ false)
     }
 
     /// Overwrites an explicitly requested destination after a forced Save As command.
     pub fn force_save_as(&mut self, new_file_name: &str) -> anyhow::Result<String> {
-        self.save_to_path(new_file_name, /*force*/ true)
+        self.write(Some(new_file_name), /*force*/ true)
     }
 
-    fn save_to_path(&mut self, new_file_name: &str, force: bool) -> anyhow::Result<String> {
+    pub(crate) fn write(&mut self, target: Option<&str>, force: bool) -> anyhow::Result<String> {
+        let new_file_name = target
+            .or(self.file.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("No file name"))?;
         anyhow::ensure!(
             self.directory.is_none(),
             "Directory buffers cannot be written to disk"
@@ -861,15 +828,12 @@ impl Buffer {
         self.content.len_bytes() <= 1 && self.content.chars().all(|c| c == '\n')
     }
 
-    /// Returns a file URI for named buffers and `None` for unnamed buffers.
-    ///
-    /// Invalid or non-absolute file paths are reported as conversion errors.
-    pub fn uri(&self) -> anyhow::Result<Option<String>> {
-        let Some(file) = &self.file else {
-            return Ok(None);
-        };
-        let file = expand_user_path(file)?;
-        Ok(Some(crate::lsp::file_uri(&file)?))
+    pub(crate) fn byte_column(&self, line: usize, grapheme: usize) -> usize {
+        self.get(line)
+            .map(|text| {
+                crate::unicode_utils::grapheme_to_byte(text.trim_end_matches('\n'), grapheme)
+            })
+            .unwrap_or_default()
     }
 
     /// Gets a line from the buffer by line number
@@ -891,9 +855,7 @@ impl Buffer {
         } else {
             self.content.len_chars()
         };
-        self.content.remove(start_char..end_char);
-        self.content.insert(start_char, &content);
-        self.mark_changed();
+        self.replace_char_range_raw(start_char, end_char, &content);
     }
 
     /// Gets the number of lines in the buffer
@@ -1026,7 +988,7 @@ impl Buffer {
     }
 
     /// Applies an already-resolved scalar range beneath the transactional boundary.
-    pub(crate) fn replace_char_range_raw(&mut self, start: usize, end: usize, text: &str) {
+    fn replace_char_range_raw(&mut self, start: usize, end: usize, text: &str) {
         self.content.remove(start..end);
         self.content.insert(start, text);
         self.mark_changed();
@@ -1064,7 +1026,7 @@ impl Buffer {
 
     /// Converts a canonical position to an LSP UTF-16 position without flattening
     /// the document. Canonical ranges cannot split a Unicode scalar or CRLF.
-    pub(crate) fn position_to_lsp(&self, position: TextPosition) -> crate::lsp::Position {
+    pub(crate) fn position_to_utf16(&self, position: TextPosition) -> (usize, usize) {
         let line_count = self.content.len_lines();
         let line = position.line.min(line_count.saturating_sub(1));
         let contents = self.content.line(line);
@@ -1081,7 +1043,7 @@ impl Buffer {
         } else {
             prefix.chars().map(char::len_utf16).sum()
         };
-        crate::lsp::Position { line, character }
+        (line, character)
     }
 
     /// Converts a canonical line and scalar position to its UTF-8 byte offset.
@@ -1098,6 +1060,31 @@ impl Buffer {
         let line = self.content.char_to_line(char_index);
         let line_start = self.content.line_to_char(line);
         TextPosition::new(line, char_index.saturating_sub(line_start))
+    }
+
+    /// Preserve exact scalar edits when a later change in the same batch
+    /// has joined CR and LF. Canonical ranges include the complete ending.
+    pub(crate) fn scalar_replacement<'a>(
+        &self,
+        start: usize,
+        end: usize,
+        text: &'a str,
+    ) -> (TextRange, std::borrow::Cow<'a, str>) {
+        let mut from = self.char_idx_to_position(start);
+        let mut to = self.char_idx_to_position(end);
+        let canonical_start = self.position_to_char_idx(from);
+        let split_end = self.position_to_char_idx(to) < end;
+        if canonical_start == start && !split_end {
+            return (TextRange::new(from, to), std::borrow::Cow::Borrowed(text));
+        }
+        from = self.char_idx_to_position(canonical_start);
+        if split_end {
+            to = TextPosition::new(to.line + 1, 0);
+        }
+        let mut expanded = self.text_in_char_range(canonical_start, start);
+        expanded.push_str(text);
+        expanded.push_str(&self.text_in_char_range(end, self.position_to_char_idx(to)));
+        (TextRange::new(from, to), std::borrow::Cow::Owned(expanded))
     }
 
     /// Converts a UTF-8 byte boundary to Red's canonical line/scalar position.
@@ -1135,19 +1122,9 @@ impl Buffer {
     }
 
     /// Replaces a line with new content
-    pub fn replace_line(&mut self, line: usize, new_line: String) {
-        if line > self.len() {
-            return;
-        }
-        let start_char = self.content.line_to_char(line);
-        let end_char = if line + 1 < self.content.len_lines() {
-            self.content.line_to_char(line + 1)
-        } else {
-            self.content.len_chars()
-        };
-        self.content.remove(start_char..end_char);
-        self.content.insert(start_char, &format!("{}\n", new_line));
-        self.mark_changed();
+    pub fn replace_line(&mut self, line: usize, mut new_line: String) {
+        new_line.push('\n');
+        self.set(line, new_line);
     }
 
     /// Gets a portion of the buffer for viewport rendering
@@ -1639,11 +1616,7 @@ mod test {
             .undo_history
             .begin_transaction("replace text", CursorSnapshot::default());
         let end = buffer.char_idx_to_position(buffer.content.len_chars());
-        crate::editing::apply_transactional_replacement(
-            buffer,
-            TextRange::new(TextPosition::new(0, 0), end),
-            text,
-        );
+        buffer.apply_transactional_replacement(TextRange::new(TextPosition::new(0, 0), end), text);
         buffer
             .undo_history
             .commit_transaction(CursorSnapshot::default());
@@ -1735,9 +1708,7 @@ mod test {
         let mut buffer = Buffer::new(None, "abc".to_string());
         commit_text(&mut buffer, "saved");
         buffer.mark_saved();
-        let mut history = std::mem::take(&mut buffer.undo_history);
-        assert!(history.undo(&mut buffer).is_some());
-        buffer.undo_history = history;
+        buffer.replay(crate::undo::HistoryDirection::Undo).unwrap();
         assert!(buffer.is_dirty());
 
         commit_text(&mut buffer, "saved");

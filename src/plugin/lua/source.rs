@@ -1,7 +1,6 @@
 //! Resolution for single-file plugins, embedded modules and package-local source.
 use std::{
     collections::HashSet,
-    io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -12,18 +11,14 @@ use mlua::{chunk::ChunkMode, Lua, Table, Value};
 
 use crate::{assets, plugin::package::PLUGIN_MANIFEST_FILE};
 
-use std::{collections::BTreeMap, sync::Arc, time::SystemTime};
-type Stamp = Option<(SystemTime, u64)>;
+use crate::plugin::source::PluginInputs;
+use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone, Default)]
 pub(in crate::plugin::runtime) struct Inputs {
     frozen: bool,
     pub(super) modules: Arc<Mutex<BTreeMap<String, String>>>,
-    stamps: Arc<Mutex<BTreeMap<PathBuf, Stamp>>>,
+    pub(super) stamps: Arc<Mutex<PluginInputs>>,
     pub(super) sources: Arc<Mutex<BTreeMap<String, String>>>,
-}
-fn stamp(path: &Path) -> Stamp {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.modified().ok()?, metadata.len()))
 }
 impl Inputs {
     pub(super) fn frozen(files: BTreeMap<String, String>) -> Self {
@@ -34,10 +29,7 @@ impl Inputs {
         }
     }
     fn watch(&self, path: &Path) {
-        self.stamps
-            .lock()
-            .unwrap()
-            .insert(path.to_owned(), stamp(path));
+        self.stamps.lock().unwrap().observe(path);
     }
     pub(super) fn record(&self, path: &str, source: &str) -> Result<()> {
         let mut files = self.sources.lock().unwrap();
@@ -48,13 +40,6 @@ impl Inputs {
         );
         files.insert(path.into(), source.into());
         Ok(())
-    }
-    pub(super) fn changed(&self) -> bool {
-        self.stamps
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(p, s)| stamp(p) != *s)
     }
 }
 
@@ -110,11 +95,8 @@ fn read(dir: &Dir, path: &Path) -> Result<String> {
         meta.is_file() && meta.len() <= MAX_SOURCE as u64,
         "expected a Lua source file up to 4 MiB"
     );
-    let mut source = String::new();
-    file.take(MAX_SOURCE as u64 + 1)
-        .read_to_string(&mut source)?;
-    ensure!(source.len() <= MAX_SOURCE, "Lua source exceeds 4 MiB");
-    Ok(source)
+    crate::file_io::read_bounded_text(file, meta.len(), MAX_SOURCE as u64)?
+        .context("Lua source exceeds 4 MiB")
 }
 
 enum Root {
@@ -174,7 +156,8 @@ pub(super) fn install_require(
     path: &str,
     inputs: Inputs,
 ) -> Result<Table> {
-    let root = Root::for_entry(path)?;
+    let root =
+        Root::for_entry(path).inspect_err(|_| inputs.watch(&module_root(Path::new(path))))?;
     let cache = lua.create_table()?;
     cache.set("red", red.clone())?;
     let loading = Mutex::new(HashSet::new());

@@ -27,20 +27,24 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &release-targets
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+            binary: red
           - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tar.gz
+            binary: red
           - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
+            binary: red
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
+            binary: red.exe
 
     steps:
       - name: Checkout repository
@@ -99,24 +103,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-            binary: red
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            binary: red
-          - os: macos-15
-            target: aarch64-apple-darwin
-            archive: tar.gz
-            binary: red
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
-            binary: red.exe
+      matrix: *release-targets
 
     steps:
       - name: Download release archive
@@ -182,6 +169,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
     outputs:
       tag_name: ${{ steps.release.outputs.tag_name }}
       version: ${{ steps.release.outputs.version }}
@@ -200,8 +189,6 @@ jobs:
           merge-multiple: true
 
       - name: Package the Linux release for APT and DNF
-        env:
-          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
         run: |
           set -euo pipefail
           tool="$RUNNER_TEMP/nfpm.tar.gz"
@@ -227,8 +214,6 @@ jobs:
           cp install/install.sh install/install.ps1 dist/
 
       - name: Extract release changelog
-        env:
-          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
@@ -284,8 +269,6 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
 
       - name: Add reviewed release highlights
-        env:
-          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
         run: |
           set -euo pipefail
           version="${TAG_NAME#v}"
@@ -312,7 +295,6 @@ jobs:
       - name: Sign checksums
         env:
           RED_MINISIGN_SECRET_KEY: ${{ secrets.RED_MINISIGN_SECRET_KEY }}
-          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
         run: |
           set -euo pipefail
           if [ -z "$RED_MINISIGN_SECRET_KEY" ]; then
@@ -331,7 +313,7 @@ jobs:
         id: release
         run: |
           set -euo pipefail
-          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}"
+          tag="$TAG_NAME"
           version="${tag#v}"
           prerelease_flag=""
           if [[ "$tag" == *alpha* || "$tag" == *beta* || "$tag" == *rc* ]]; then
@@ -501,6 +483,8 @@ jobs:
           EOF
 
       - name: Commit formula update
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
         working-directory: tap
         run: |
           set -euo pipefail
@@ -511,5 +495,5 @@ jobs:
             echo "Formula/red.rb is already up to date."
             exit 0
           fi
-          git commit -m "Update red to ${{ github.event.release.tag_name }}"
+          git commit -m "Update red to $TAG_NAME"
           git push

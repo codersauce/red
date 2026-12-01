@@ -109,37 +109,6 @@ async fn resumed_budget_failure_only_quarantines_its_owner() {
     );
 }
 
-#[tokio::test]
-async fn saved_modules_reload_and_missing_imports_are_watched() {
-    use std::fs;
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("init.lua");
-    let file = tmp.path().join("greeting.lua");
-    let source = r#"local msg=require("greeting")
-require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#;
-    let mut runtime = Runtime::new();
-    assert!(runtime
-        .load_lua_at("hello", path.to_str().unwrap(), source)
-        .is_err());
-    fs::write(&file, "return 'old'").unwrap();
-    assert!(runtime.modules_changed("hello"));
-    runtime
-        .load_lua_at("hello", path.to_str().unwrap(), source)
-        .unwrap();
-    assert!(!runtime.modules_changed("hello"));
-    fs::write(&file, "return 'replacement'").unwrap();
-    assert!(runtime.modules_changed("hello"));
-    runtime.execute_command("Hello").await.unwrap();
-    runtime
-        .load_lua_at("hello", path.to_str().unwrap(), source)
-        .unwrap();
-    runtime.execute_command("Hello").await.unwrap();
-    assert!(
-        matches!(runtime.try_recv_request(),Some(PluginRequest::Action(crate::editor::Action::Print(s))) if s=="replacement")
-    );
-    assert!(runtime.try_recv_request().is_none());
-}
-
 #[cfg(unix)]
 #[test]
 fn modules_cannot_read_a_symlink_outside_the_package() {
@@ -161,7 +130,10 @@ fn json_boundary_preserves_explicit_values_and_rejects_cycles() {
     let vm = Plugin::prepare("p", "p.lua", "").unwrap();
     let values = json!({"list":[null,false,{},[],9_007_199_254_740_993_i64]});
     let lua = to_lua(&vm.lua, &HostValue::from_json(values.clone())).unwrap();
-    assert_eq!(value_to_json(&from_lua(&vm.lua, lua).unwrap()), values);
+    assert_eq!(
+        HostValue::to_host_json(&from_lua(&vm.lua, lua).unwrap()),
+        values
+    );
     let cycle = vm.lua.create_table().unwrap();
     cycle.set("loop", cycle.clone()).unwrap();
     assert!(from_lua(&vm.lua, Value::Table(cycle)).is_err());

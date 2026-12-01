@@ -91,8 +91,8 @@ husk-cli.workspace = true
 husk-diagnostics.workspace = true
 husk-lexer.workspace = true
 husk-parser.workspace = true
-husk-runtime.workspace = true
-husk-semantic.workspace = true
+husk-package.workspace = true
+husk = { path = "crates/husk", default-features = false }
 include_dir = "0.7.4"
 ignore = "0.4.25"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
@@ -122,7 +122,7 @@ tempfile = "3.15.0"
 thiserror = "1.0"
 tokio = { version = "1.41.0", features = ["full"] }
 toml = "0.8.23"
-toml_edit = "0.22.27"
+toml_edit = { version = "0.22.27", features = ["serde"] }
 trash = "5.2.2"
 tree-sitter = "0.25"
 tree-sitter-language = "0.1.7"
@@ -145,6 +145,8 @@ uuid = { version = "1.12.0", features = ["v4", "v5"] }
 vimlet = { version = "0.2", features = ["ropey"] }
 
 [dev-dependencies]
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }
 base64 = "0.22.1"
 blake2 = "0.10.6"
 ring = "0.17.14"

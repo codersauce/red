@@ -38,6 +38,7 @@ function M.initial_state()
         search_query = "",
         search_mode = "",
         search_timer = "",
+        search_request = 0,
         search_children = red.array(),
         search_expanded = { "." },
         search_matches = red.array(),

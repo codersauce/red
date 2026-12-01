@@ -10,8 +10,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
-    io::{self, Read as _, Write as _},
+    fs, io,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -20,7 +19,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::agent_conversation::AgentConversationSnapshot;
-use crate::session::WorkspaceLock;
+
+use crate::private_storage::{self, WorkspaceLock};
 
 const RECORD_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
@@ -81,14 +81,17 @@ impl ConversationStore {
         if self.denied.contains(&key) {
             return Ok(Claim::HeldElsewhere);
         }
-        ensure_private_directory(&self.directory)?;
-        let file = open_private_file(&self.directory.join(format!("{key}.lock")))?;
-        let Some(lock) = WorkspaceLock::try_acquire(file)? else {
-            self.denied.insert(key);
-            return Ok(Claim::HeldElsewhere);
-        };
-        self.held.insert(key, lock);
-        Ok(Claim::Owned)
+        private_storage::ensure_private_directory(&self.directory, "agent conversation")?;
+        match WorkspaceLock::try_acquire(&self.directory.join(format!("{key}.lock")))? {
+            Some(lock) => {
+                self.held.insert(key, lock);
+                Ok(Claim::Owned)
+            }
+            None => {
+                self.denied.insert(key);
+                Ok(Claim::HeldElsewhere)
+            }
+        }
     }
 
     pub fn owns(&self, workspace: &Path) -> bool {
@@ -142,7 +145,12 @@ impl ConversationStore {
     /// for exactly this workspace.
     pub fn load(&self, workspace: &Path) -> Option<SavedConversation> {
         let (source, key) = workspace_identity(workspace);
-        let record: Record = read_bounded_json(&self.directory.join(format!("{key}.json")))?;
+        let record: Record = private_storage::read_json(
+            &self.directory.join(format!("{key}.json")),
+            "agent conversation",
+            MAX_RECORD_BYTES,
+        )
+        .ok()??;
         (record.version == RECORD_VERSION && record.workspace == source).then_some(
             SavedConversation {
                 saved_at_ms: record.saved_at_ms,
@@ -172,27 +180,8 @@ impl ConversationStore {
             contents.len() as u64 <= MAX_RECORD_BYTES,
             "agent conversation is too large to save"
         );
-        ensure_private_directory(&self.directory)?;
         let destination = self.directory.join(format!("{key}.json"));
-        if let Ok(metadata) = fs::symlink_metadata(&destination) {
-            anyhow::ensure!(
-                metadata.is_file(),
-                "agent conversation destination must be a regular file"
-            );
-        }
-        let mut temporary = tempfile::NamedTempFile::new_in(&self.directory)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            temporary
-                .as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        temporary.write_all(&contents)?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist(&destination)
-            .map_err(|error| error.error)?;
+        private_storage::write_record(&destination, "agent conversation", &contents)?;
         Ok(true)
     }
 
@@ -275,47 +264,6 @@ fn now_ms() -> u64 {
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         })
-}
-
-fn ensure_private_directory(directory: &Path) -> io::Result<()> {
-    fs::create_dir_all(directory)?;
-    let metadata = fs::symlink_metadata(directory)?;
-    if !metadata.is_dir() {
-        return Err(io::Error::other(
-            "agent conversation directory must be a real directory",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
-fn open_private_file(path: &Path) -> io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options.open(path)
-}
-
-fn read_bounded_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
-        return None;
-    }
-    let mut contents = Vec::new();
-    fs::File::open(path)
-        .ok()?
-        .take(MAX_RECORD_BYTES + 1)
-        .read_to_end(&mut contents)
-        .ok()?;
-    serde_json::from_slice(&contents).ok()
 }
 
 const HELD_ELSEWHERE_MESSAGE: &str =
@@ -602,7 +550,9 @@ mod tests {
         let directory = config.path().to_path_buf();
         let mut owner = ConversationStore::new(directory.clone());
         assert_eq!(owner.claim(workspace.path()).unwrap(), Claim::Owned);
-        // Exiting or crashing closes the locked file, which is all a release is.
+        // Simulate a descriptor inherited by another thread's child during fork/exec.
+        #[cfg(unix)]
+        let _duplicate = owner.held.values().next().unwrap().duplicate_descriptor();
         drop(owner);
 
         let mut next = ConversationStore::new(directory);

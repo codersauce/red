@@ -45,6 +45,8 @@ async fn main() -> anyhow::Result<()> {
     let mut host = BenchHost::new();
     runtime.set_snapshot("viewport_layout", host.viewport_layout.clone());
     runtime.set_snapshot("editor_info", representative_editor_info());
+    let specifier =
+        red::assets::bundled_plugin_specifier("indent_guides.lua").expect("bundled indent guides");
     let load_started = Instant::now();
     for index in 0..plugin_count {
         let name = if plugin_count == 1 {
@@ -53,11 +55,7 @@ async fn main() -> anyhow::Result<()> {
             format!("indent_guides_{index}")
         };
         runtime
-            .load_plugin_at(
-                &name,
-                format!("plugins/{name}.lua"),
-                include_str!("../plugins/indent_guides.lua"),
-            )
+            .load_plugin_from_path(&name, std::path::Path::new(&specifier))
             .await?;
     }
     let load_elapsed = load_started.elapsed();

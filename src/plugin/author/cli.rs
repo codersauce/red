@@ -55,8 +55,6 @@ pub enum AuthorCommand {
         #[command(subcommand)]
         command: Skill,
     },
-    #[command(hide = true, name = "__worker")]
-    Worker { input: PathBuf },
 }
 
 #[derive(Debug, Args)]
@@ -232,7 +230,6 @@ async fn dispatch(cmd: &AuthorCommand) -> Result<Value> {
                 json!(dir)
             }
         },
-        AuthorCommand::Worker { .. } => unreachable!(),
     })
 }
 
@@ -294,9 +291,6 @@ fn message(data: &Value) -> String {
 }
 
 pub async fn run(cmd: &AuthorCommand) -> Result<()> {
-    if let AuthorCommand::Worker { input } = cmd {
-        return worker::worker(input).await;
-    }
     let machine = match cmd {
         AuthorCommand::Test(s) | AuthorCommand::Check(s) => s.json,
         AuthorCommand::New { json, .. }

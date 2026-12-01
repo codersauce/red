@@ -23,7 +23,7 @@ end
 
 function M.tree_search_query(query)
     red.state.search_query = query
-    M.cancel_tree_search_timer()
+    M.cancel_pending_tree_search()
     if red.text.trim(query) == "" then
         red.state.search_children = red.array()
         red.state.search_matches = red.array()
@@ -50,7 +50,7 @@ function M.run_tree_search()
     if query == "" then
         return
     end
-    red.workspace.search_paths(
+    red.state.search_request = red.workspace.search_paths(
         util.text(red.state.cwd, "."),
         query,
         red.state.search_mode == "D",
@@ -58,9 +58,10 @@ function M.run_tree_search()
     )
 end
 
-function M.tree_search_loaded(result)
+function M.tree_search_loaded(result, request_id)
     if
-        red.state.search_mode == ""
+        request_id ~= red.state.search_request
+        or red.state.search_mode == ""
         or result.query ~= red.text.trim(red.state.search_query)
         or result.directories_only ~= (red.state.search_mode == "D")
     then
@@ -104,7 +105,7 @@ function M.finish_tree_search(row, reveal_only)
         M.set_children(listing.path, listing.entries, false)
     end
     red.state.expanded = red.state.search_expanded
-    M.cancel_tree_search_timer()
+    M.cancel_pending_tree_search()
     red.state.search_mode = ""
     red.state.search_query = ""
     red.state.search_children = red.array()
@@ -115,7 +116,7 @@ function M.finish_tree_search(row, reveal_only)
 end
 
 function M.clear_tree_search()
-    M.cancel_tree_search_timer()
+    M.cancel_pending_tree_search()
     if red.state.search_mode ~= "" then
         red.state.expanded = red.state.search_saved_expanded
     end
@@ -129,7 +130,8 @@ function M.clear_tree_search()
     M.render()
 end
 
-function M.cancel_tree_search_timer()
+function M.cancel_pending_tree_search()
+    red.state.search_request = 0
     if red.state.search_timer ~= "" then
         red.time.cancel_timeout(red.state.search_timer)
         red.state.search_timer = ""

@@ -16,7 +16,7 @@ At commit `8cb693dd`, JSON Workbench sends the original jq output as a `plain` t
 
 The panel already supports navigation, search, selection, command entry, and `q` to close. Its compact header labels are clickable abbreviations, not shortcuts. RPC header actions have no shortcut declaration. The implementation below replaces this baseline.
 
-Sources: [workbench plugin](../examples/rpc-json-workbench/plugin.py), [panel renderer](../src/plugin/panel.rs), [rendering primitives](../src/plugin/markdown.rs), and [RPC protocol](RPC_PLUGIN_PROTOCOL.md#text-panels).
+Sources: [workbench plugin](../examples/rpc-json-workbench/plugin.py), [panel renderer](../src/plugin/panel.rs), [rendering primitives](../src/ui/markdown.rs), and [RPC protocol](RPC_PLUGIN_PROTOCOL.md#text-panels).
 
 **Code blocks**
 

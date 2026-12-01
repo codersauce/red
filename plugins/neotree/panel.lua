@@ -72,7 +72,7 @@ function M.close()
     if not red.state.created then
         return
     end
-    M.cancel_tree_search_timer()
+    M.cancel_pending_tree_search()
     for _, watch in ipairs(red.state.watches) do
         red.workspace.unwatch(watch.id)
     end

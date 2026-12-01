@@ -1,35 +1,22 @@
 //! Compact, non-interactive signature help. All coordinates are terminal cells.
 
+use husk_ast::source::utf16_boundary;
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    editor::RenderBuffer,
     lsp::{Documentation, SignatureHelp, SignatureHelpParameterLabel, SignatureHelpSignature},
     theme::{SelectionForegroundPriority, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 
 use super::{
     dialog::{BorderStyle, Dialog, SurfaceRole},
     geometry::anchored_popup_geometry_avoiding_rows,
-    Component, OverlayLayout, ScreenRect,
+    OverlayLayout, ScreenRect,
 };
-
-fn utf16_boundary(text: &str, offset: usize) -> Option<usize> {
-    let mut units = 0;
-    for (byte, ch) in text.char_indices() {
-        if units == offset {
-            return Some(byte);
-        }
-        units += ch.len_utf16();
-        if units > offset {
-            return None;
-        }
-    }
-    (units == offset).then_some(text.len())
-}
 
 pub(crate) fn active_parameter(help: &SignatureHelp) -> Option<(&SignatureHelpSignature, usize)> {
     let signature = help
@@ -48,8 +35,8 @@ fn parameter_range(signature: &SignatureHelpSignature, index: usize) -> Option<R
     let parameter = signature.parameters.as_ref()?.get(index)?;
     match &parameter.label {
         SignatureHelpParameterLabel::Offsets([start, end]) => {
-            let range =
-                utf16_boundary(&signature.label, *start)?..utf16_boundary(&signature.label, *end)?;
+            let range = utf16_boundary(&signature.label, *start).ok()?
+                ..utf16_boundary(&signature.label, *end).ok()?;
             (range.start <= range.end).then_some(range)
         }
         SignatureHelpParameterLabel::Text(label) => {
@@ -223,12 +210,10 @@ pub(crate) fn render(
         y,
         width,
         height,
-        &theme.ui_style.popup,
         BorderStyle::Rounded,
-        theme,
+        SurfaceRole::Popup,
     )
-    .with_surface_theme(theme, SurfaceRole::Popup)
-    .draw(buffer)?;
+    .draw(buffer, theme);
     let base = &theme.ui_style.popup;
     let mut selected = theme.selected_style(
         base,
@@ -270,7 +255,7 @@ mod tests {
         let (signature, index) = active_parameter(&help).unwrap();
         let range = parameter_range(signature, index).unwrap();
         assert_eq!(&signature.label[range], "y: U");
-        assert_eq!(utf16_boundary("😀", 1), None);
+        assert!(utf16_boundary("😀", 1).is_err());
     }
 
     #[test]

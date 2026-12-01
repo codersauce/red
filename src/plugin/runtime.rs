@@ -1,50 +1,44 @@
-//! Red-specific plugin host, request translation, snapshots, timers, and reload staging.
-//!
-//! [`Runtime`] wraps the Red-agnostic Husk and Lua instances with a host that translates plugin calls
-//! into [`PluginRequest`] values. The editor consumes those
-//! requests and remains the sole mutator of buffers and UI state. Snapshot requests read
-//! editor-produced JSON captured at defined service points rather than borrowing editor
-//! state from the VM.
-//!
-//! Reload staging records host effects until the replacement has activated and the old
-//! plugin has torn down successfully. Committing reorders replacement effects ahead of
-//! teardown where required; rollback discards every staged request, log, and timer.
-//! Each callback also runs under an instruction budget so a plugin cannot monopolize the
-//! editor loop indefinitely.
+//! Red plugin instances, host requests, snapshots, timers and staged effects.
+//! Each Lua or Husk instance owns its handlers and borrows the shared Red host.
 
 #[path = "lua/mod.rs"]
 pub(crate) mod lua;
 
+pub use crate::plugin_contract::dialogs::{ComposerHandle, PickerHandle};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
+use husk::{
+    heap_cell_size, heap_value_size, AnnotatedFunction, Calls, CompileOptions, CompiledModule,
+    Engine, FunctionRef, FunctionRetainer, HostValue as Value, Instance as HuskInstance, Limits,
+    NativeModule, PackageLimits, ResolvedPackage, SemanticProfile,
+};
 use husk_ast::{
     EnumVariantFields, File as HuskFile, ItemKind, StructField, TypeExpr, TypeExprKind,
 };
-use husk_runtime::{
-    heap_cell_size, heap_value_size, AnnotatedFunction, Callback, CompileOptions, CompiledProgram,
-    Host, PackageLimits, ResolvedPackage, SemanticProfile, Value,
-};
+#[path = "husk_host.rs"]
+mod hosting;
+use hosting::{activate, invoke_hook, plugin_engine};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    action::Action,
     assets::RuntimeAssetKind,
-    config::{Config, PluginPermissions},
+    config::PluginPermissions,
     dispatcher::Dispatcher,
-    editor::{
-        Action, ComposerCallback, ComposerCallbackKind, PickerCallback, PickerCallbackKind,
-        PluginRequest, PluginResponse, ACTION_DISPATCHER,
-    },
     log,
-    plugin::process::{ProcessManager, ProcessSpawnOptions},
+    plugin::{
+        host::{PluginRequest, PluginResponse, ACTION_DISPATCHER},
+        process::{ProcessManager, ProcessSpawnOptions},
+    },
+    plugin_contract::dialogs::{
+        ComposerCallback, ComposerCallbackKind, PickerCallback, PickerCallbackKind,
+    },
     ui::{PickerItem, PickerOptions},
 };
 
@@ -61,7 +55,6 @@ struct PendingTimeout {
 }
 
 const PLUGIN_INSTRUCTION_BUDGET: usize = 100_000;
-static NEXT_PLUGIN_VM_GENERATION: AtomicU64 = AtomicU64::new(1);
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 #[cfg(all(test, unix))]
@@ -144,168 +137,12 @@ impl RequestId {
     }
 }
 
-/// Opaque host-generated identity for a callback-scoped picker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct PickerHandle(i32);
-
-impl PickerHandle {
-    #[must_use]
-    pub const fn from_raw(value: i32) -> Self {
-        Self(value)
-    }
-
-    #[must_use]
-    pub const fn get(self) -> i32 {
-        self.0
-    }
-}
-
-/// Opaque host-generated identity for a callback-scoped composer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ComposerHandle(i32);
-
-impl ComposerHandle {
-    #[must_use]
-    pub const fn from_raw(value: i32) -> Self {
-        Self(value)
-    }
-
-    #[must_use]
-    pub const fn get(self) -> i32 {
-        self.0
-    }
-}
-
-pub(super) const RED_HOST_DECLARATIONS: &str = r#"
-type Json = JsValue;
-struct EmptyEvent {}
-struct CommandMetadata {
-    title: String,
-    category: String,
-    description: String,
-    aliases: [String],
-    visible: bool,
-    scope: String,
-    arguments: bool,
-    completions: [[String]],
-}
-struct CommandInvocation {
-    name: String,
-    args: [String],
-    raw_args: String,
-}
-struct Position {
-    line: i32,
-    character: i32,
-}
-struct Range {
-    start: Position,
-    end: Position,
-}
-struct TimerEvent {
-    timer_id: String,
-}
-struct Style {
-    fg: Json,
-    bg: Json,
-    bold: bool,
-    italic: bool,
-}
-enum ProcessEvent {
-    Stdout { plugin_name: String, process_id: String, line: String },
-    Stderr { plugin_name: String, process_id: String, line: String },
-    Exit { plugin_name: String, process_id: String, code: Option<i32> },
-    Error { plugin_name: String, process_id: String, message: String },
-}
-struct PanelSegment {
-    text: String,
-    style: Style,
-}
-struct PickerItem {
-    id: String,
-    label: String,
-    data: Json,
-}
-struct PickerCancelled {}
-struct PickerActionEvent {
-    action: String,
-    item: Json,
-    query: String,
-}
-struct PickerHandlers {
-    selected: fn(PickerItem),
-    cancelled: fn(PickerCancelled),
-    changed: fn(PickerItem),
-    query: fn(String),
-    action: fn(PickerActionEvent),
-}
-struct ComposerCancelled {}
-struct ComposerHandlers {
-    submitted: fn(String),
-    cancelled: fn(ComposerCancelled),
-}
-struct RuntimeAssetEntry {
-    file: String,
-    name: String,
-    source: String,
-    shadows: [String],
-}
-extern "red" {
-    mod global red {
-        fn add_command();
-        fn on();
-        fn execute() -> JsValue;
-        fn request() -> JsValue;
-        fn viewport_layout() -> JsValue;
-        fn windows() -> JsValue;
-        fn editor_info() -> JsValue;
-        fn log();
-        fn state_bool() -> bool;
-        fn state_set();
-        fn state_patch();
-        fn state() -> JsValue;
-        fn push() -> JsValue;
-        fn extend() -> JsValue;
-        fn unshift() -> JsValue;
-        fn contains() -> bool;
-        fn remove() -> JsValue;
-        fn reverse() -> JsValue;
-        fn join() -> String;
-        fn range() -> [i32];
-        fn len() -> i32;
-        fn int() -> i32;
-        fn bool() -> bool;
-        fn string() -> String;
-        fn text_field() -> String;
-        fn utf8_byte_to_char_index() -> i32;
-        fn blend_color() -> String;
-        fn is_light_color() -> bool;
-        fn char_at() -> String;
-        fn trim() -> String;
-        fn lower() -> String;
-        fn split() -> [String];
-        fn starts_with() -> bool;
-        fn ends_with() -> bool;
-        fn replace_all() -> String;
-        fn trim_line_end() -> String;
-        fn slice() -> String;
-        fn is_whitespace() -> bool;
-        fn char() -> String;
-        fn null() -> JsValue;
-        fn parse_json() -> JsValue;
-        fn document_symbol_chain() -> JsValue;
-        fn git_core() -> JsValue;
-        fn neotree_core() -> JsValue;
-    }
-}
-"#;
-
-static RED_HOST_AST: OnceLock<husk_ast::File> = OnceLock::new();
-static RED_HOST_PAYLOAD_SCHEMA: OnceLock<PluginPayloadSchema> = OnceLock::new();
-
 struct RedHost {
     generation: Option<std::sync::Weak<()>>,
     fixture: Option<lua::Services>,
+    request_ids: Sequence,
+    picker_ids: Sequence,
+    composer_ids: Sequence,
     dispatcher: Arc<Dispatcher<PluginRequest, PluginResponse>>,
     process_manager: ProcessManager,
     pending_timeouts: Vec<PendingTimeout>,
@@ -325,7 +162,7 @@ struct RedHost {
 /// Retained handlers belong to their originating engine and generation.
 #[derive(Debug, Clone)]
 enum Handler {
-    Husk(Callback),
+    Husk(FunctionRef),
     Lua(lua::Handler),
 }
 
@@ -338,15 +175,45 @@ impl Handler {
     }
 }
 
-impl From<Callback> for Handler {
-    fn from(callback: Callback) -> Self {
+impl From<FunctionRef> for Handler {
+    fn from(callback: FunctionRef) -> Self {
         Self::Husk(callback)
     }
 }
 
-enum DialogHandlers {
+enum DialogHandlers<'a, 'vm> {
+    Husk(&'a mut FunctionRetainer<'vm>),
     Picker(Box<PickerHandlers>),
     Composer(Box<ComposerHandlers>),
+}
+
+impl DialogHandlers<'_, '_> {
+    fn picker(
+        input: Option<Self>,
+        value: Option<&Value>,
+        action: &str,
+    ) -> anyhow::Result<PickerHandlers> {
+        match (input, value) {
+            (Some(Self::Picker(handlers)), _) => Ok(*handlers),
+            (Some(Self::Husk(functions)), Some(value)) => {
+                red_picker_handlers(functions, value, action)
+            }
+            _ => anyhow::bail!("{action} requires PickerHandlers"),
+        }
+    }
+    fn composer(
+        input: Option<Self>,
+        value: Option<&Value>,
+        action: &str,
+    ) -> anyhow::Result<ComposerHandlers> {
+        match (input, value) {
+            (Some(Self::Composer(handlers)), _) => Ok(*handlers),
+            (Some(Self::Husk(functions)), Some(value)) => {
+                red_composer_handlers(functions, value, action)
+            }
+            _ => anyhow::bail!("{action} requires ComposerHandlers"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -376,39 +243,35 @@ enum PayloadVariantFields {
 
 #[derive(Debug, Clone, Default)]
 struct PluginPayloadSchema {
+    profile: SemanticProfile,
     definitions: HashMap<String, PayloadTypeDefinition>,
-    callback_parameters: HashMap<String, Vec<TypeExpr>>,
 }
 
 pub(super) enum PreparedStartupPlugin {
     Lua(Box<lua::Plugin>),
-    Husk(Box<PreparedHuskPlugin>),
+    Husk(Box<PreparedPlugin>),
 }
 
-pub(super) struct PreparedHuskPlugin {
-    program: CompiledProgram,
+pub(super) struct PreparedPlugin {
+    engine: Engine<RedHost>,
+    program: CompiledModule,
     payload_schema: PluginPayloadSchema,
 }
 
 impl PluginPayloadSchema {
-    fn for_source(source: &HuskFile) -> Self {
-        let mut schema = Self::default();
+    fn for_source(source: &HuskFile, profile: SemanticProfile) -> Self {
+        let mut schema = Self {
+            profile,
+            ..Default::default()
+        };
         schema.add_module(source, &[]);
-        schema
-    }
-
-    fn for_package(package: &ResolvedPackage) -> Self {
-        let mut schema = Self::default();
-        for module in &package.modules {
-            schema.add_module(&module.syntax, &module.module_path);
-        }
         schema
     }
 
     fn definition(&self, name: &str) -> Option<&PayloadTypeDefinition> {
         self.definitions
             .get(name)
-            .or_else(|| red_host_payload_schema().definitions.get(name))
+            .or_else(|| red_host_payload_schema(self.profile).definitions.get(name))
     }
 
     fn add_module(&mut self, syntax: &HuskFile, module_path: &[String]) {
@@ -446,15 +309,6 @@ impl PluginPayloadSchema {
                     self.definitions
                         .insert(qualify(&name.name), PayloadTypeDefinition::Enum(variants));
                 }
-                ItemKind::Fn { name, params, .. } => {
-                    self.callback_parameters.insert(
-                        qualify(&name.name),
-                        params
-                            .iter()
-                            .map(|parameter| parameter.ty.clone())
-                            .collect(),
-                    );
-                }
                 _ => {}
             }
         }
@@ -462,22 +316,21 @@ impl PluginPayloadSchema {
 
     fn callback_argument(
         &self,
-        callback: &Callback,
+        callback: &FunctionRef,
         index: usize,
         payload: &serde_json::Value,
     ) -> anyhow::Result<Value> {
-        let Some(parameter) = self
-            .callback_parameters
-            .get(callback.function())
-            .and_then(|parameters| parameters.get(index))
-        else {
+        let parameter = callback.parameters().get(index).and_then(Option::as_ref);
+        let Some(parameter) = parameter else {
             return Ok(Value::from_json(payload.clone()));
         };
-        let module = callback
-            .function()
-            .rsplit_once("::")
-            .map_or("", |(module, _)| module);
-        self.decode(parameter, module, payload, callback.function(), 0)
+        self.decode(
+            parameter,
+            callback.module(),
+            payload,
+            callback.function(),
+            0,
+        )
     }
 
     fn named_record(&self, name: &str, payload: &serde_json::Value) -> anyhow::Result<Value> {
@@ -502,9 +355,9 @@ impl PluginPayloadSchema {
         match &expected.kind {
             TypeExprKind::Generic { name, args } if name.name == "Option" && args.len() == 1 => {
                 if payload.is_null() {
-                    Ok(option_payload(None))
+                    Ok(Value::option(None))
                 } else {
-                    Ok(option_payload(Some(self.decode(
+                    Ok(Value::option(Some(self.decode(
                         &args[0],
                         module,
                         payload,
@@ -611,7 +464,7 @@ impl PluginPayloadSchema {
                     self.decode(expected, module, value, &field_path, depth + 1)?,
                 );
             } else if is_option_type(expected) {
-                fields.insert(name.clone(), option_payload(None));
+                fields.insert(name.clone(), Value::option(None));
             }
         }
         Ok(Value::Struct {
@@ -712,14 +565,6 @@ fn is_option_type(ty: &TypeExpr) -> bool {
     )
 }
 
-fn option_payload(value: Option<Value>) -> Value {
-    Value::Variant {
-        type_name: "Option".to_string(),
-        case: if value.is_some() { "Some" } else { "None" }.to_string(),
-        fields: Arc::new(value.into_iter().collect()),
-    }
-}
-
 fn payload_variant_name(name: &str) -> String {
     let mut result = String::new();
     for (index, character) in name.chars().enumerate() {
@@ -735,7 +580,7 @@ fn payload_variant_name(name: &str) -> String {
     result
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct RedPluginPolicy {
     lua_owners: lua::Owners,
     commands: HashMap<String, RedCommand>,
@@ -743,38 +588,23 @@ struct RedPluginPolicy {
     pending_requests: HashMap<RequestId, PendingRequest>,
     picker_handlers: HashMap<PickerHandle, PickerRegistration>,
     composer_handlers: HashMap<ComposerHandle, ComposerRegistration>,
-    plugin_states: HashMap<String, HashMap<String, Value>>,
-    typed_states: HashMap<String, Value>,
-    state_initializers: HashMap<String, Callback>,
+    plugin_states: HashMap<String, HashMap<String, husk::RetainedValue>>,
+    typed_states: HashMap<String, husk::RetainedValue>,
+    state_initializers: HashMap<String, FunctionRef>,
     state_record_types: HashMap<String, String>,
     payload_schemas: HashMap<String, Arc<PluginPayloadSchema>>,
-    lifecycle_callbacks: HashMap<String, HashMap<String, Callback>>,
+    lifecycle_callbacks: HashMap<String, HashMap<String, FunctionRef>>,
     config_bindings: HashMap<String, HashSet<Option<String>>>,
-    next_request_id: i64,
-    next_picker_handle: i32,
-    next_composer_handle: i32,
 }
+/// Correlation IDs span active and staged generations. Rollback can skip
+/// unused values, while teardown and activation always get distinct IDs.
+#[derive(Default)]
+struct Sequence(i64);
 
-impl Default for RedPluginPolicy {
-    fn default() -> Self {
-        Self {
-            lua_owners: lua::Owners::default(),
-            commands: HashMap::new(),
-            event_listeners: HashMap::new(),
-            pending_requests: HashMap::new(),
-            picker_handlers: HashMap::new(),
-            composer_handlers: HashMap::new(),
-            plugin_states: HashMap::new(),
-            typed_states: HashMap::new(),
-            state_initializers: HashMap::new(),
-            state_record_types: HashMap::new(),
-            payload_schemas: HashMap::new(),
-            lifecycle_callbacks: HashMap::new(),
-            config_bindings: HashMap::new(),
-            next_request_id: 1,
-            next_picker_handle: 1,
-            next_composer_handle: 1,
-        }
+impl Sequence {
+    fn advance(&mut self, max: i64) -> i64 {
+        self.0 = if self.0 == max { 1 } else { self.0 + 1 };
+        self.0
     }
 }
 
@@ -868,48 +698,6 @@ impl RedPluginPolicy {
         self.lifecycle_callbacks.remove(plugin);
         self.config_bindings.remove(plugin);
     }
-
-    fn allocate_request_id(&mut self) -> RequestId {
-        loop {
-            let request_id = RequestId::from_raw(self.next_request_id);
-            self.next_request_id = if self.next_request_id == i64::MAX {
-                1
-            } else {
-                self.next_request_id + 1
-            };
-            if !self.pending_requests.contains_key(&request_id) {
-                return request_id;
-            }
-        }
-    }
-
-    fn allocate_picker_handle(&mut self) -> PickerHandle {
-        loop {
-            let handle = PickerHandle::from_raw(self.next_picker_handle);
-            self.next_picker_handle = if self.next_picker_handle == i32::MAX {
-                1
-            } else {
-                self.next_picker_handle + 1
-            };
-            if !self.picker_handlers.contains_key(&handle) {
-                return handle;
-            }
-        }
-    }
-
-    fn allocate_composer_handle(&mut self) -> ComposerHandle {
-        loop {
-            let handle = ComposerHandle::from_raw(self.next_composer_handle);
-            self.next_composer_handle = if self.next_composer_handle == i32::MAX {
-                1
-            } else {
-                self.next_composer_handle + 1
-            };
-            if !self.composer_handlers.contains_key(&handle) {
-                return handle;
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -945,6 +733,9 @@ impl RedHost {
             pending_timeouts: Vec::new(),
             next_timeout_at: None,
             snapshots: HashMap::new(),
+            request_ids: Sequence::default(),
+            picker_ids: Sequence::default(),
+            composer_ids: Sequence::default(),
             policy: RedPluginPolicy::default(),
             staged_policy: None,
             teardown_policy: None,
@@ -969,6 +760,72 @@ impl RedHost {
             return false;
         }
         Arc::make_mut(viewport).insert("cursor".to_string(), Value::from_json(cursor));
+        true
+    }
+
+    /// Patch coordinates without cloning viewport rows or serializing the theme.
+    fn patch_focus(
+        &mut self,
+        window: &crate::window::Window,
+        cursor: &super::host::PluginCursor,
+        byte_column: usize,
+    ) -> bool {
+        let active_record = |value: &Value| matches!(value, Value::Object(m) if matches!(m.get("active"),Some(Value::Bool(true))));
+        let Some(Value::Object(payload)) = self.snapshots.get_mut("windows") else {
+            return false;
+        };
+        let Some(Value::Array(windows)) = Arc::make_mut(payload).get_mut("windows") else {
+            return false;
+        };
+        let Some(Value::Object(record)) =
+            Arc::make_mut(windows).iter_mut().find(|v| active_record(v))
+        else {
+            return false;
+        };
+        if record.get("window_id") != Some(&Value::Int(window.id.0 as i64))
+            || record.get("buffer_index") != Some(&Value::Int(window.buffer_index as i64))
+        {
+            return false;
+        }
+        let record = Arc::make_mut(record);
+        record.insert("cursor".into(), Value::from_json(serde_json::json!(cursor)));
+        record.insert(
+            "lsp_position".into(),
+            Value::from_json(cursor.lsp_position()),
+        );
+        record.insert("vtop".into(), Value::Int(window.vtop as i64));
+        record.insert("vleft".into(), Value::Int(window.vleft as i64));
+        record.insert(
+            "viewport".into(),
+            Value::from_json(serde_json::json!({"top":window.vtop,"left":window.vleft})),
+        );
+
+        let Some(Value::Object(info)) = self.snapshots.get_mut("editor_info") else {
+            return false;
+        };
+        let info = Arc::make_mut(info);
+        for (field, number) in [
+            ("cx", window.cx),
+            ("cy", window.cy),
+            ("vtop", window.vtop),
+            ("vleft", window.vleft),
+            ("skipcol", window.skipcol),
+            ("vx", window.vx),
+        ] {
+            info.insert(field.into(), Value::Int(number as i64));
+        }
+        info.insert("wrap".into(), Value::Bool(window.wrap));
+        let Some(Value::Array(buffers)) = info.get_mut("buffers") else {
+            return false;
+        };
+        let Some(Value::Object(buffer)) =
+            Arc::make_mut(buffers).iter_mut().find(|v| active_record(v))
+        else {
+            return false;
+        };
+        let buffer = Arc::make_mut(buffer);
+        buffer.insert("line".into(), Value::Int(cursor.y as i64));
+        buffer.insert("column".into(), Value::Int(byte_column as i64));
         true
     }
 
@@ -1033,6 +890,49 @@ impl RedHost {
         self.staged_effects = None;
         self.staged_replacement_start = None;
         self.staged_teardown_start = None;
+    }
+
+    fn policies(&self) -> impl Iterator<Item = &RedPluginPolicy> {
+        std::iter::once(&self.policy)
+            .chain(self.staged_policy.iter())
+            .chain(self.teardown_policy.iter())
+    }
+
+    fn allocate_request_id(&mut self) -> RequestId {
+        loop {
+            let id = RequestId::from_raw(self.request_ids.advance(i64::MAX));
+            if self
+                .policies()
+                .all(|p| !p.pending_requests.contains_key(&id))
+            {
+                return id;
+            }
+        }
+    }
+
+    fn allocate_picker_handle(&mut self) -> PickerHandle {
+        loop {
+            let id = PickerHandle::from_raw(self.picker_ids.advance(i64::from(i32::MAX)) as i32);
+            if self
+                .policies()
+                .all(|p| !p.picker_handlers.contains_key(&id))
+            {
+                return id;
+            }
+        }
+    }
+
+    fn allocate_composer_handle(&mut self) -> ComposerHandle {
+        loop {
+            let id =
+                ComposerHandle::from_raw(self.composer_ids.advance(i64::from(i32::MAX)) as i32);
+            if self
+                .policies()
+                .all(|p| !p.composer_handlers.contains_key(&id))
+            {
+                return id;
+            }
+        }
     }
 
     fn policy(&self) -> &RedPluginPolicy {
@@ -1202,7 +1102,7 @@ impl RedHost {
         plugin: &str,
         action: &str,
         args: &[Value],
-        handlers: Option<DialogHandlers>,
+        handlers: Option<DialogHandlers<'_, '_>>,
     ) -> anyhow::Result<Value> {
         match action {
             "PublishIssue" => {
@@ -1281,8 +1181,8 @@ impl RedHost {
                 self.send_request(PluginRequest::Action(Action::ListPlugins));
             }
             "OpenThemeBrowser" => {
+                let handle = self.allocate_picker_handle();
                 let policy = self.policy_mut();
-                let handle = policy.allocate_picker_handle();
                 policy.picker_handlers.insert(
                     handle,
                     PickerRegistration {
@@ -1291,7 +1191,7 @@ impl RedHost {
                     },
                 );
                 self.send_request(PluginRequest::Action(Action::ThemeBrowser(
-                    crate::editor::ThemeBrowserAction::Open(Some(handle)),
+                    crate::action::ThemeBrowserAction::Open(Some(handle)),
                 )));
                 return Ok(Value::Int(i64::from(handle.get())));
             }
@@ -1357,7 +1257,7 @@ impl RedHost {
                 let text = args.get(1).map(value_to_string).unwrap_or_default();
                 let context = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .unwrap_or(serde_json::Value::Null);
                 let uri = context
                     .get("uri")
@@ -1479,7 +1379,7 @@ impl RedHost {
                     .to_string();
                 let value = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .unwrap_or(serde_json::Value::Null);
                 self.send_request(PluginRequest::SetPluginStorage {
                     plugin: plugin.to_string(),
@@ -1495,7 +1395,7 @@ impl RedHost {
                     .to_string();
                 let decorations = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<Decoration>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1519,7 +1419,7 @@ impl RedHost {
                     .to_string();
                 let signs = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<GutterSign>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1537,23 +1437,17 @@ impl RedHost {
                 let values = red_required_value_array(args, 1, "OpenPicker")?;
                 let items = values
                     .iter()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<PickerItem>)
                     .collect::<Result<Vec<_>, _>>()?;
                 let options = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<PickerOptions>)
                     .transpose()?
                     .unwrap_or_default();
-                let handlers = match handlers {
-                    Some(DialogHandlers::Picker(handlers)) => *handlers,
-                    _ => args
-                        .get(3)
-                        .ok_or_else(|| anyhow::anyhow!("OpenPicker requires PickerHandlers"))
-                        .and_then(|value| red_picker_handlers(plugin, value, "OpenPicker"))?,
-                };
-                let handle = self.policy_mut().allocate_picker_handle();
+                let handlers = DialogHandlers::picker(handlers, args.get(3), action)?;
+                let handle = self.allocate_picker_handle();
                 self.policy_mut().picker_handlers.insert(
                     handle,
                     PickerRegistration {
@@ -1573,20 +1467,14 @@ impl RedHost {
             "OpenConfirm" => {
                 let title = red_required_string(args, 0, "OpenConfirm")?.to_string();
                 let message = red_required_string(args, 1, "OpenConfirm")?.to_string();
-                let handlers = match handlers {
-                    Some(DialogHandlers::Picker(handlers)) => *handlers,
-                    _ => args
-                        .get(2)
-                        .ok_or_else(|| anyhow::anyhow!("OpenConfirm requires PickerHandlers"))
-                        .and_then(|value| red_picker_handlers(plugin, value, "OpenConfirm"))?,
-                };
+                let handlers = DialogHandlers::picker(handlers, args.get(2), action)?;
                 let options = args
                     .get(3)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<crate::ui::ConfirmationOptions>)
                     .transpose()?
                     .unwrap_or_default();
-                let handle = self.policy_mut().allocate_picker_handle();
+                let handle = self.allocate_picker_handle();
                 self.policy_mut().picker_handlers.insert(
                     handle,
                     PickerRegistration {
@@ -1608,13 +1496,13 @@ impl RedHost {
                 let id = args.get(1).and_then(value_to_i32).unwrap_or(1);
                 let items = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<PickerItem>>)
                     .transpose()?
                     .unwrap_or_default();
                 let options = args
                     .get(3)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<PickerOptions>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1631,7 +1519,7 @@ impl RedHost {
                 let query = args.get(2).map(value_to_string).unwrap_or_default();
                 let history = args
                     .get(3)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<String>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1648,18 +1536,12 @@ impl RedHost {
                 let query = red_required_string(args, 1, "OpenComposer")?.to_string();
                 let history = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<String>>)
                     .transpose()?
                     .unwrap_or_default();
-                let handlers = match handlers {
-                    Some(DialogHandlers::Composer(handlers)) => *handlers,
-                    _ => args
-                        .get(3)
-                        .ok_or_else(|| anyhow::anyhow!("OpenComposer requires ComposerHandlers"))
-                        .and_then(|value| red_composer_handlers(plugin, value, "OpenComposer"))?,
-                };
-                let handle = self.policy_mut().allocate_composer_handle();
+                let handlers = DialogHandlers::composer(handlers, args.get(3), action)?;
+                let handle = self.allocate_composer_handle();
                 self.policy_mut().composer_handlers.insert(
                     handle,
                     ComposerRegistration {
@@ -1679,14 +1561,8 @@ impl RedHost {
             "OpenInput" => {
                 let title = red_required_string(args, 0, "OpenInput")?.to_string();
                 let initial = red_required_string(args, 1, "OpenInput")?.to_string();
-                let handlers = match handlers {
-                    Some(DialogHandlers::Composer(handlers)) => *handlers,
-                    _ => args
-                        .get(2)
-                        .ok_or_else(|| anyhow::anyhow!("OpenInput requires ComposerHandlers"))
-                        .and_then(|value| red_composer_handlers(plugin, value, "OpenInput"))?,
-                };
-                let handle = self.policy_mut().allocate_composer_handle();
+                let handlers = DialogHandlers::composer(handlers, args.get(2), action)?;
+                let handle = self.allocate_composer_handle();
                 self.policy_mut().composer_handlers.insert(
                     handle,
                     ComposerRegistration {
@@ -1707,7 +1583,7 @@ impl RedHost {
                 self.ensure_picker_owner(plugin, id, "UpdatePickerItems")?;
                 let items = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<PickerItem>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1736,7 +1612,7 @@ impl RedHost {
                 self.ensure_picker_owner(plugin, id, "UpdatePickerBadges")?;
                 let badges = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<String>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1756,13 +1632,13 @@ impl RedHost {
             "OpenLocation" => {
                 let location = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value)
                     .transpose()?
                     .ok_or_else(|| anyhow::anyhow!("OpenLocation requires a location object"))?;
                 let target = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value)
                     .transpose()?
                     .unwrap_or_default();
@@ -1811,7 +1687,7 @@ impl RedHost {
                     .to_string();
                 let config = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<OverlayConfig>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1825,7 +1701,7 @@ impl RedHost {
                     .to_string();
                 let lines = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value)
                     .transpose()?
                     .unwrap_or_default();
@@ -1856,7 +1732,7 @@ impl RedHost {
                     .to_string();
                 let config = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<WindowBarConfig>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1874,7 +1750,7 @@ impl RedHost {
                     .ok_or_else(|| anyhow::anyhow!("UpdateWindowBar requires a window id"))?;
                 let segments = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<WindowBarSegment>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1901,7 +1777,7 @@ impl RedHost {
                     .to_string();
                 let config = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<WorkspaceConfig>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1915,7 +1791,7 @@ impl RedHost {
                     .to_string();
                 let model = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<WorkspaceModel>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1937,7 +1813,7 @@ impl RedHost {
                     .to_string();
                 let config = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<PanelConfig>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1951,7 +1827,7 @@ impl RedHost {
                     .to_string();
                 let rows = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<PanelRow>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -1962,7 +1838,7 @@ impl RedHost {
                 let spec = args
                     .get(1)
                     .ok_or_else(|| anyhow::anyhow!("UpdateTreePanel requires a tree"))?;
-                let spec = serde_json::from_value::<TreePanelSpec>(value_to_json(spec))?;
+                let spec = serde_json::from_value::<TreePanelSpec>(spec.to_host_json())?;
                 let model = TreePanelModel::new(spec)?;
                 self.send_request(PluginRequest::UpdateTreePanel { id, model });
             }
@@ -2031,7 +1907,7 @@ impl RedHost {
                     .to_string();
                 let config = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<PanelConfig>)
                     .transpose()?
                     .unwrap_or_default();
@@ -2045,7 +1921,7 @@ impl RedHost {
                     .to_string();
                 let blocks = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<TextPanelBlock>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -2055,7 +1931,7 @@ impl RedHost {
                 let id = red_required_string(args, 0, "SetTextPanelActions")?.to_string();
                 let actions = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<super::TextPanelHeaderAction>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -2116,7 +1992,7 @@ impl RedHost {
                     .to_string();
                 let options = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<crate::plugin::TextPanelContextOptions>)
                     .transpose()?
                     .unwrap_or_default();
@@ -2140,7 +2016,7 @@ impl RedHost {
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("SetTextPanelPreview requires a panel id"))?
                     .to_string();
-                let preview = match args.get(1).map(value_to_json) {
+                let preview = match args.get(1).map(Value::to_host_json) {
                     None | Some(serde_json::Value::Null) => None,
                     Some(value) => Some(serde_json::from_value::<crate::plugin::TextPanelPreview>(
                         value,
@@ -2158,7 +2034,7 @@ impl RedHost {
                     .to_string();
                 let history = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<Vec<String>>)
                     .transpose()?
                     .unwrap_or_default();
@@ -2170,7 +2046,7 @@ impl RedHost {
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("SetTextPanelHeaderDetail requires a panel id"))?
                     .to_string();
-                let detail = match args.get(1).map(value_to_json) {
+                let detail = match args.get(1).map(Value::to_host_json) {
                     None | Some(serde_json::Value::Null) => None,
                     Some(value) => Some(serde_json::from_value(value)?),
                 };
@@ -2182,7 +2058,7 @@ impl RedHost {
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("SetTextPanelStatus requires a panel id"))?
                     .to_string();
-                let status = match args.get(1).map(value_to_json) {
+                let status = match args.get(1).map(Value::to_host_json) {
                     None | Some(serde_json::Value::Null) => None,
                     Some(value) => Some(serde_json::from_value::<TextPanelStatus>(value)?),
                 };
@@ -2263,7 +2139,7 @@ impl RedHost {
                 );
                 let options = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value::<ProcessSpawnOptions>)
                     .transpose()?
                     .ok_or_else(|| anyhow::anyhow!("SpawnProcess requires process options"))?;
@@ -2348,7 +2224,7 @@ impl RedHost {
         args: &[Value],
         callback: Handler,
     ) -> anyhow::Result<RequestId> {
-        let request_id = self.policy_mut().allocate_request_id();
+        let request_id = self.allocate_request_id();
         self.policy_mut().pending_requests.insert(
             request_id,
             PendingRequest {
@@ -2382,7 +2258,7 @@ impl RedHost {
             "InlayHints" => {
                 let range = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value)
                     .transpose()?;
                 PluginRequest::InlayHints { request_id, range }
@@ -2457,7 +2333,7 @@ impl RedHost {
                     .to_string();
                 let selection = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .ok_or_else(|| anyhow::anyhow!("AgentSetModel requires a model selection"))?;
                 PluginRequest::AgentModelRequest {
                     request_id,
@@ -2474,7 +2350,7 @@ impl RedHost {
                     .ok_or_else(|| anyhow::anyhow!("GenerateCommitMessage requires a cwd"))?;
                 let context = args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .ok_or_else(|| anyhow::anyhow!("GenerateCommitMessage requires context"))?;
                 PluginRequest::GenerateCommitMessage {
                     request_id,
@@ -2506,7 +2382,7 @@ impl RedHost {
             "OpenScratchBuffer" => {
                 let commands = args
                     .get(2)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .unwrap_or(serde_json::Value::Null);
                 PluginRequest::OpenScratchBuffer {
                     request_id,
@@ -2546,7 +2422,7 @@ impl RedHost {
             "RestoreEditorState" => {
                 let snapshot = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value)
                     .transpose()?
                     .ok_or_else(|| anyhow::anyhow!("RestoreEditorState requires a snapshot"))?;
@@ -2577,7 +2453,7 @@ impl RedHost {
             "ResolveThemeStyle" => {
                 let spec = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .map(serde_json::from_value)
                     .transpose()?
                     .ok_or_else(|| anyhow::anyhow!("ResolveThemeStyle requires a style spec"))?;
@@ -2619,14 +2495,14 @@ impl RedHost {
                 directories_only: args.get(2).and_then(Value::as_bool).unwrap_or(false),
                 request_id,
             },
-            "SearchWorkspaceContent" => {
-                PluginRequest::SearchWorkspaceContent {
-                    options: serde_json::from_value(value_to_json(args.first().ok_or_else(
-                        || anyhow::anyhow!("SearchWorkspaceContent requires options"),
-                    )?))?,
-                    request_id,
-                }
-            }
+            "SearchWorkspaceContent" => PluginRequest::SearchWorkspaceContent {
+                options: serde_json::from_value(Value::to_host_json(
+                    args.first().ok_or_else(|| {
+                        anyhow::anyhow!("SearchWorkspaceContent requires options")
+                    })?,
+                ))?,
+                request_id,
+            },
             "GetGitStatus" => PluginRequest::GetGitStatus {
                 path: args
                     .first()
@@ -2638,7 +2514,7 @@ impl RedHost {
             "FileOperation" => PluginRequest::FileOperation {
                 operation: args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .unwrap_or(serde_json::Value::Null),
                 request_id,
             },
@@ -2651,7 +2527,7 @@ impl RedHost {
                     .to_string(),
                 params: args
                     .get(1)
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .unwrap_or(serde_json::Value::Null),
                 timeout_ms: args.get(2).and_then(value_to_u64),
                 request_id,
@@ -2663,7 +2539,7 @@ impl RedHost {
             "DocumentApply" => {
                 let options = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .ok_or_else(|| anyhow::anyhow!("DocumentApply requires options"))?;
                 PluginRequest::DocumentApply {
                     owner: plugin.to_string(),
@@ -2694,7 +2570,7 @@ impl RedHost {
             "DocumentUndo" => {
                 let options = args
                     .first()
-                    .map(value_to_json)
+                    .map(Value::to_host_json)
                     .ok_or_else(|| anyhow::anyhow!("DocumentUndo requires options"))?;
                 PluginRequest::DocumentUndo {
                     owner: plugin.to_string(),
@@ -2723,19 +2599,18 @@ impl RedHost {
             .ok_or_else(|| anyhow::anyhow!("host snapshot `{query}` is unavailable"))
     }
 
-    fn call_module(
+    fn dispatch(
         &mut self,
-        plugin: &str,
+        profile: SemanticProfile,
+        functions: &mut FunctionRetainer<'_>,
         path: &str,
         args: &[Value],
-    ) -> Option<anyhow::Result<Value>> {
-        if !path.starts_with("red::") {
-            return None;
-        }
-        Some((|| match path {
+    ) -> anyhow::Result<Value> {
+        let plugin = functions.program();
+        match path {
             "red::add_command" => {
                 let command = red_required_string(args, 0, path)?;
-                let callback = red_required_callback(args, 1, path)?.clone();
+                let callback = red_required_callback(functions, args, 1, path)?;
                 let metadata = args
                     .get(2)
                     .map(Value::to_json)
@@ -2765,7 +2640,7 @@ impl RedHost {
             }
             "red::on" => {
                 let event = red_required_string(args, 0, path)?;
-                let callback = red_required_callback(args, 1, path)?.clone();
+                let callback = red_required_callback(functions, args, 1, path)?;
                 let listeners = self
                     .policy_mut()
                     .event_listeners
@@ -2776,25 +2651,18 @@ impl RedHost {
             }
             "red::execute" => {
                 let action = red_required_string(args, 0, path)?;
-                self.execute(plugin, action, &args[1..])
+                self.execute_with_handlers(
+                    plugin,
+                    action,
+                    &args[1..],
+                    Some(DialogHandlers::Husk(functions)),
+                )
             }
             "red::request" => {
                 let action = red_required_string(args, 0, path)?;
-                let callback = red_required_callback(args, 1, path)?.clone();
+                let callback = red_required_callback(functions, args, 1, path)?;
                 let request_id = self.start_request(plugin, action, &args[2..], callback.into())?;
                 Ok(Value::Int(request_id.get()))
-            }
-            "red::viewport_layout" => self.query(plugin, "viewport_layout"),
-            "red::windows" => self.query(plugin, "windows"),
-            "red::editor_info" => self.query(plugin, "editor_info"),
-            "red::log" => {
-                let message = args
-                    .iter()
-                    .map(red_value_to_log_string)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                self.log(&message);
-                Ok(Value::Unit)
             }
             "red::state_bool" => {
                 let key = red_required_string(args, 0, path)?;
@@ -2803,7 +2671,7 @@ impl RedHost {
                         .plugin_states
                         .get(plugin)
                         .and_then(|state| state.get(key))
-                        .and_then(Value::as_bool)
+                        .and_then(|v| v.as_bool())
                         .unwrap_or(false),
                 ))
             }
@@ -2824,7 +2692,7 @@ impl RedHost {
                     );
                     self.policy_mut()
                         .typed_states
-                        .insert(plugin.to_string(), value);
+                        .insert(plugin.to_string(), functions.retain_value(value)?);
                 } else {
                     let key = red_required_string(args, 0, path)?.to_string();
                     let value = args.get(1).cloned().unwrap_or(Value::Unit);
@@ -2832,7 +2700,7 @@ impl RedHost {
                         .plugin_states
                         .entry(plugin.to_string())
                         .or_default()
-                        .insert(key, value);
+                        .insert(key, functions.retain_value(value)?);
                 }
                 Ok(Value::Unit)
             }
@@ -2844,10 +2712,11 @@ impl RedHost {
                 else {
                     anyhow::bail!("`red::state_patch(patch)` requires a typed state record");
                 };
-                let Some(Value::Struct {
+                let state=self.policy_mut().typed_states.get_mut(plugin).ok_or_else(||anyhow::anyhow!("`red::state_patch(patch)` requires an initialized `#[red::state]` record"))?;
+                let Value::Struct {
                     type_name: state_type,
                     fields,
-                }) = self.policy_mut().typed_states.get_mut(plugin)
+                } = &**state
                 else {
                     anyhow::bail!(
                         "`red::state_patch(patch)` requires an initialized `#[red::state]` record"
@@ -2863,10 +2732,7 @@ impl RedHost {
                         "state `{state_type}` has no field named `{name}`"
                     );
                 }
-                let fields = Arc::make_mut(fields);
-                for (name, value) in patch.iter() {
-                    fields.insert(name.clone(), value.clone());
-                }
+                functions.patch_record(state, patch)?;
                 Ok(Value::Unit)
             }
             "red::state" => {
@@ -2874,7 +2740,7 @@ impl RedHost {
                     self.policy()
                         .typed_states
                         .get(plugin)
-                        .cloned()
+                        .map(|v| (**v).clone())
                         .ok_or_else(|| {
                             anyhow::anyhow!(
                                 "`red::state()` requires an initialized `#[red::state]` record"
@@ -2887,9 +2753,58 @@ impl RedHost {
                         .plugin_states
                         .get(plugin)
                         .and_then(|state| state.get(key))
-                        .cloned()
+                        .map(|v| (**v).clone())
                         .unwrap_or(Value::Unit))
                 }
+            }
+            "red::int" => {
+                let fallback = args.get(1).and_then(Value::coerce_i64).unwrap_or(0);
+                let n = args.first().and_then(Value::coerce_i64).unwrap_or(fallback);
+                if profile == SemanticProfile::Native {
+                    i32::try_from(n)
+                        .map_err(|_| anyhow::anyhow!("red::int value out of i32 range: {n}"))?;
+                }
+                Ok(Value::Int(n))
+            }
+            "red::split" => {
+                let value = red_required_string(args, 0, path)?;
+                let delimiter = red_required_string(args, 1, path)?;
+                if profile == SemanticProfile::Native {
+                    return Ok(Value::Array(Arc::new(
+                        value
+                            .split(delimiter)
+                            .map(|p| Value::String(p.to_owned()))
+                            .collect(),
+                    )));
+                }
+                Ok(Value::Json(serde_json::Value::Array(
+                    value
+                        .split(delimiter)
+                        .map(|part| serde_json::Value::String(part.to_string()))
+                        .collect(),
+                )))
+            }
+            "red::parse_json" => {
+                let value = red_required_string(args, 0, path)?;
+                Ok(serde_json::from_str(value)
+                    .map(|json| match profile {
+                        SemanticProfile::Native => Value::from_json(json),
+                        SemanticProfile::LegacyJavaScript => Value::Json(json),
+                    })
+                    .unwrap_or(Value::Unit))
+            }
+            _ => self.call_helper(plugin, path, args),
+        }
+    }
+
+    fn call_helper(&mut self, plugin: &str, path: &str, args: &[Value]) -> anyhow::Result<Value> {
+        match path {
+            "red::viewport_layout" => self.query(plugin, "viewport_layout"),
+            "red::windows" => self.query(plugin, "windows"),
+            "red::editor_info" => self.query(plugin, "editor_info"),
+            "red::log" => {
+                self.log(&husk::join_values(args, " "));
+                Ok(Value::Unit)
             }
             "red::push" => {
                 let mut values = red_required_value_array(args, 0, path)?;
@@ -2932,16 +2847,10 @@ impl RedHost {
             "red::join" => {
                 let values = red_required_value_array(args, 0, path)?;
                 let separator = args.get(1).and_then(Value::as_str).unwrap_or("");
-                Ok(Value::String(
-                    values
-                        .iter()
-                        .map(red_value_to_log_string)
-                        .collect::<Vec<_>>()
-                        .join(separator),
-                ))
+                Ok(Value::String(husk::join_values(&values, separator)))
             }
             "red::range" => {
-                let end = args.first().and_then(red_value_to_i64).unwrap_or(0).max(0);
+                let end = args.first().and_then(Value::coerce_i64).unwrap_or(0).max(0);
                 Ok(Value::Array(Arc::new((0..end).map(Value::Int).collect())))
             }
             "red::len" => {
@@ -2958,12 +2867,6 @@ impl RedHost {
                 };
                 Ok(Value::Int(i64::try_from(length).unwrap_or(i64::MAX)))
             }
-            "red::int" => {
-                let fallback = args.get(1).and_then(red_value_to_i64).unwrap_or(0);
-                Ok(Value::Int(
-                    args.first().and_then(red_value_to_i64).unwrap_or(fallback),
-                ))
-            }
             "red::bool" => {
                 let fallback = args.get(1).and_then(Value::as_bool).unwrap_or(false);
                 Ok(Value::Bool(
@@ -2971,7 +2874,7 @@ impl RedHost {
                 ))
             }
             "red::string" => {
-                let fallback = args.get(1).map(red_value_to_log_string).unwrap_or_default();
+                let fallback = args.get(1).map(Value::to_log_string).unwrap_or_default();
                 Ok(Value::String(
                     args.first()
                         .and_then(red_value_to_plain_string)
@@ -2987,7 +2890,7 @@ impl RedHost {
             }
             "red::utf8_byte_to_char_index" => {
                 let text = red_required_string(args, 0, path)?;
-                let offset = args.get(1).and_then(red_value_to_i64).unwrap_or(0);
+                let offset = args.get(1).and_then(Value::coerce_i64).unwrap_or(0);
                 let offset = usize::try_from(offset).unwrap_or(0);
                 let index = text
                     .char_indices()
@@ -2998,7 +2901,7 @@ impl RedHost {
             "red::blend_color" => {
                 let foreground = args.first().and_then(red_color_channels);
                 let background = args.get(1).and_then(red_color_channels);
-                let opacity = args.get(2).and_then(red_value_to_f64).unwrap_or(0.42);
+                let opacity = args.get(2).and_then(Value::to_f64_lossy).unwrap_or(0.42);
                 let Some((fr, fg, fb)) = foreground else {
                     return Ok(args.first().cloned().unwrap_or(Value::Unit));
                 };
@@ -3035,12 +2938,8 @@ impl RedHost {
             }
             "red::char_at" => {
                 let value = red_required_string(args, 0, path)?;
-                let index = args.get(1).and_then(red_value_to_i64).unwrap_or(0);
-                let character = usize::try_from(index)
-                    .ok()
-                    .and_then(|index| value.chars().nth(index))
-                    .map_or_else(String::new, |character| character.to_string());
-                Ok(Value::String(character))
+                let index = args.get(1).and_then(Value::coerce_i64).unwrap_or(0);
+                Ok(Value::String(husk::char_at(value, index)))
             }
             "red::trim" => {
                 let value = red_required_string(args, 0, path)?;
@@ -3049,16 +2948,6 @@ impl RedHost {
             "red::lower" => {
                 let value = red_required_string(args, 0, path)?;
                 Ok(Value::String(value.to_lowercase()))
-            }
-            "red::split" => {
-                let value = red_required_string(args, 0, path)?;
-                let delimiter = red_required_string(args, 1, path)?;
-                Ok(Value::Json(serde_json::Value::Array(
-                    value
-                        .split(delimiter)
-                        .map(|part| serde_json::Value::String(part.to_string()))
-                        .collect(),
-                )))
             }
             "red::starts_with" => {
                 let value = red_required_string(args, 0, path)?;
@@ -3088,26 +2977,16 @@ impl RedHost {
             }
             "red::slice" => {
                 let value = red_required_string(args, 0, path)?;
-                let len = i64::try_from(value.chars().count()).unwrap_or(i64::MAX);
-                let start = args.get(1).and_then(red_value_to_i64).unwrap_or(0);
-                let end = args.get(2).and_then(red_value_to_i64).unwrap_or(len);
-                let start = red_normalize_string_index(start, len);
-                let end = red_normalize_string_index(end, len);
-                let count = end.saturating_sub(start);
-                Ok(Value::String(
-                    value
-                        .chars()
-                        .skip(usize::try_from(start).unwrap_or(0))
-                        .take(usize::try_from(count).unwrap_or(0))
-                        .collect(),
-                ))
+                let start = args.get(1).and_then(Value::coerce_i64);
+                let end = args.get(2).and_then(Value::coerce_i64);
+                Ok(Value::String(husk::slice_string(value, start, end, false)))
             }
             "red::is_whitespace" => {
                 let value = red_required_string(args, 0, path)?;
                 Ok(Value::Bool(value.chars().all(char::is_whitespace)))
             }
             "red::char" => {
-                let codepoint = args.first().and_then(red_value_to_i64).unwrap_or(0);
+                let codepoint = args.first().and_then(Value::coerce_i64).unwrap_or(0);
                 let value = u32::try_from(codepoint)
                     .ok()
                     .and_then(char::from_u32)
@@ -3115,12 +2994,6 @@ impl RedHost {
                 Ok(Value::String(value))
             }
             "red::null" => Ok(Value::Null),
-            "red::parse_json" => {
-                let value = red_required_string(args, 0, path)?;
-                Ok(serde_json::from_str(value)
-                    .map(Value::Json)
-                    .unwrap_or(Value::Unit))
-            }
             "red::git_core" => {
                 let operation = red_required_string(args, 0, path)?;
                 let value = self.call_git_core(operation, &args[1..])?;
@@ -3133,7 +3006,7 @@ impl RedHost {
                 if let Some((schema, record)) =
                     self.policy().payload_schemas.get(plugin).zip(record)
                 {
-                    return schema.named_record(record, &value_to_json(&value));
+                    return schema.named_record(record, &value.to_host_json());
                 }
                 Ok(value)
             }
@@ -3152,7 +3025,7 @@ impl RedHost {
                 self.call_neotree_core(operation, &args[1..])
             }
             _ => anyhow::bail!("unknown Red host function `{path}`"),
-        })())
+        }
     }
 
     fn call_git_core(&mut self, operation: &str, args: &[Value]) -> anyhow::Result<Value> {
@@ -3217,7 +3090,7 @@ impl RedHost {
                 .ok_or_else(|| anyhow::anyhow!("Neo-tree panel update requires an id"))?
                 .to_string();
             let model = TreePanelModel::from_husk_values(&args[1..])?;
-            crate::editor::perf::gauge_max("neotree:total_rows", model.len() as u64);
+            crate::perf::gauge_max("neotree:total_rows", model.len() as u64);
             if model.len() <= EAGER_TREE_ROWS {
                 let rows = (0..model.len())
                     .filter_map(|index| model.row(index))
@@ -3311,20 +3184,7 @@ fn neotree_status_entries(value: Option<&Value>) -> anyhow::Result<Value> {
     )))
 }
 
-impl Host for RedHost {
-    fn log(&mut self, message: &str) {
-        RedHost::log(self, message);
-    }
-
-    fn call_module(
-        &mut self,
-        plugin: &str,
-        path: &str,
-        args: &[Value],
-    ) -> Option<anyhow::Result<Value>> {
-        RedHost::call_module(self, plugin, path, args)
-    }
-
+impl RedHost {
     fn register_annotated_function(
         &mut self,
         plugin: &str,
@@ -3375,18 +3235,18 @@ impl Host for RedHost {
                         arguments,
                         completions,
                     };
-                    validate_command_registration(self, function.callback(), &metadata)?;
+                    validate_command_registration(self, &function.function_ref(), &metadata)?;
                     self.policy_mut().commands.insert(
                         name,
                         RedCommand {
-                            callback: function.callback().clone().into(),
+                            callback: function.function_ref().into(),
                             metadata,
                         },
                     );
                 }
                 super::api::RedFunctionAnnotation::Event { name } => {
                     let listeners = self.policy_mut().event_listeners.entry(name).or_default();
-                    Arc::make_mut(listeners).push(function.callback().clone().into());
+                    Arc::make_mut(listeners).push(function.function_ref().into());
                 }
                 super::api::RedFunctionAnnotation::StateInitializer => {
                     let Some(husk_ast::TypeExpr {
@@ -3399,7 +3259,7 @@ impl Host for RedHost {
                     if self
                         .policy_mut()
                         .state_initializers
-                        .insert(plugin.to_string(), function.callback().clone())
+                        .insert(plugin.to_string(), function.function_ref())
                         .is_some()
                     {
                         anyhow::bail!("duplicate `#[red::state]` initializer for `{plugin}`");
@@ -3418,19 +3278,8 @@ impl Host for RedHost {
                     {
                         anyhow::bail!("duplicate `#[red::config]` binding for `{plugin}`");
                     }
-                    let request_id = self.policy_mut().allocate_request_id();
-                    self.policy_mut().pending_requests.insert(
-                        request_id,
-                        PendingRequest {
-                            callback: function.callback().clone().into(),
-                            request: "GetConfig".to_string(),
-                        },
-                    );
-                    let arguments = key.into_iter().map(Value::String).collect::<Vec<_>>();
-                    if let Err(error) = self.request(plugin, request_id, "GetConfig", &arguments) {
-                        self.policy_mut().pending_requests.remove(&request_id);
-                        return Err(error);
-                    }
+                    let args = key.into_iter().map(Value::String).collect::<Vec<_>>();
+                    self.start_request(plugin, "GetConfig", &args, function.function_ref().into())?;
                 }
                 super::api::RedFunctionAnnotation::Lifecycle { hook } => {
                     if self
@@ -3438,7 +3287,7 @@ impl Host for RedHost {
                         .lifecycle_callbacks
                         .entry(plugin.to_string())
                         .or_default()
-                        .insert(hook.clone(), function.callback().clone())
+                        .insert(hook.clone(), function.function_ref())
                         .is_some()
                     {
                         anyhow::bail!("duplicate lifecycle annotation `{hook}` for `{plugin}`");
@@ -3449,7 +3298,7 @@ impl Host for RedHost {
         Ok(())
     }
 
-    fn pre_activation_callbacks(&self, plugin: &str) -> Vec<Callback> {
+    fn pre_activation_callbacks(&self, plugin: &str) -> Vec<FunctionRef> {
         self.policy()
             .state_initializers
             .get(plugin)
@@ -3461,13 +3310,13 @@ impl Host for RedHost {
     fn complete_pre_activation_callback(
         &mut self,
         plugin: &str,
-        callback: &Callback,
-        value: Value,
+        callback: &FunctionRef,
+        value: husk::RetainedValue,
     ) -> anyhow::Result<()> {
         if self.policy().state_initializers.get(plugin) != Some(callback) {
             anyhow::bail!("unknown state initializer for plugin `{plugin}`");
         }
-        let Value::Struct { type_name, .. } = &value else {
+        let Value::Struct { type_name, .. } = &*value else {
             anyhow::bail!("`#[red::state]` initializer must return a state record");
         };
         let expected_type = self
@@ -3487,7 +3336,7 @@ impl Host for RedHost {
         Ok(())
     }
 
-    fn lifecycle_callback(&self, plugin: &str, hook: &str) -> Option<Callback> {
+    fn lifecycle_callback(&self, plugin: &str, hook: &str) -> Option<FunctionRef> {
         self.policy()
             .lifecycle_callbacks
             .get(plugin)
@@ -3501,14 +3350,6 @@ impl Host for RedHost {
             .get(plugin)
             .is_some_and(|expected| expected == type_name)
     }
-
-    fn begin_reload_replacement(&mut self, plugin: &str) {
-        RedHost::begin_reload_replacement(self, plugin);
-    }
-
-    fn begin_reload_teardown(&mut self, plugin: &str) {
-        RedHost::begin_reload_teardown(self, plugin);
-    }
 }
 
 fn red_required_string<'a>(
@@ -3521,52 +3362,50 @@ fn red_required_string<'a>(
         .ok_or_else(|| anyhow::anyhow!("`{function}` argument {index} must be a string"))
 }
 
-fn red_required_callback<'a>(
-    args: &'a [Value],
+fn red_required_callback(
+    functions: &mut FunctionRetainer<'_>,
+    args: &[Value],
     index: usize,
     function: &str,
-) -> anyhow::Result<&'a Callback> {
+) -> anyhow::Result<FunctionRef> {
     match args.get(index) {
-        Some(Value::Callback(callback)) => Ok(callback),
+        Some(value @ (Value::Callback(_) | Value::Closure(_))) => functions.retain(value),
         _ => anyhow::bail!("`{function}` argument {index} must be a function callback"),
     }
 }
 
-fn red_picker_handlers(
-    plugin: &str,
-    value: &Value,
-    function: &str,
-) -> anyhow::Result<PickerHandlers> {
+fn red_handler_fields<'a, 'vm>(
+    functions: &'a mut FunctionRetainer<'vm>,
+    value: &'a Value,
+    function: &'a str,
+    nominal: &str,
+) -> anyhow::Result<impl FnMut(&str) -> anyhow::Result<Option<Handler>> + 'a + use<'a, 'vm>> {
     let fields = match value {
-        Value::Struct { type_name, fields } => {
-            anyhow::ensure!(
-                type_name == "PickerHandlers",
-                "`{function}` handlers must be PickerHandlers, found {type_name}"
-            );
-            fields
-        }
-        // Red still compiles plugins under the legacy semantic profile, which erases
-        // nominal struct identity at runtime. Static checking has already established
-        // the PickerHandlers type before this adapter receives the native object.
-        Value::Object(fields) => fields,
-        _ => anyhow::bail!("`{function}` handlers must be a PickerHandlers value"),
+        // A plugin may specialize the selected item in its handler record.
+        // Validate each supplied callback and retain its own parameter annotations.
+        Value::Struct { fields, .. } | Value::Object(fields) => fields,
+        _ => anyhow::bail!("`{function}` handlers must be a {nominal} value"),
     };
 
-    let callback = |name: &str| -> anyhow::Result<Option<Handler>> {
+    let callback = move |name: &str| -> anyhow::Result<Option<Handler>> {
         match fields.get(name) {
             None | Some(Value::Unit | Value::Null | Value::Missing(_)) => Ok(None),
-            Some(Value::Callback(callback)) => {
-                anyhow::ensure!(
-                    callback.plugin() == plugin,
-                    "`{function}` handler `{name}` belongs to plugin `{}`, not `{plugin}`",
-                    callback.plugin()
-                );
-                Ok(Some(callback.clone().into()))
-            }
+            Some(value @ (Value::Callback(_) | Value::Closure(_))) => functions
+                .retain(value)
+                .map(|callback| Some(callback.into())),
             Some(_) => anyhow::bail!("`{function}` handler `{name}` must be a function callback"),
         }
     };
 
+    Ok(callback)
+}
+
+fn red_picker_handlers(
+    functions: &mut FunctionRetainer<'_>,
+    value: &Value,
+    function: &str,
+) -> anyhow::Result<PickerHandlers> {
+    let mut callback = red_handler_fields(functions, value, function, "PickerHandlers")?;
     let handlers = PickerHandlers {
         selected: callback("selected")?,
         cancelled: callback("cancelled")?,
@@ -3582,37 +3421,11 @@ fn red_picker_handlers(
 }
 
 fn red_composer_handlers(
-    plugin: &str,
+    functions: &mut FunctionRetainer<'_>,
     value: &Value,
     function: &str,
 ) -> anyhow::Result<ComposerHandlers> {
-    let fields = match value {
-        Value::Struct { type_name, fields } => {
-            anyhow::ensure!(
-                type_name == "ComposerHandlers",
-                "`{function}` handlers must be ComposerHandlers, found {type_name}"
-            );
-            fields
-        }
-        Value::Object(fields) => fields,
-        _ => anyhow::bail!("`{function}` handlers must be a ComposerHandlers value"),
-    };
-
-    let callback = |name: &str| -> anyhow::Result<Option<Handler>> {
-        match fields.get(name) {
-            None | Some(Value::Unit | Value::Null | Value::Missing(_)) => Ok(None),
-            Some(Value::Callback(callback)) => {
-                anyhow::ensure!(
-                    callback.plugin() == plugin,
-                    "`{function}` handler `{name}` belongs to plugin `{}`, not `{plugin}`",
-                    callback.plugin()
-                );
-                Ok(Some(callback.clone().into()))
-            }
-            Some(_) => anyhow::bail!("`{function}` handler `{name}` must be a function callback"),
-        }
-    };
-
+    let mut callback = red_handler_fields(functions, value, function, "ComposerHandlers")?;
     let handlers = ComposerHandlers {
         submitted: callback("submitted")?,
         cancelled: callback("cancelled")?,
@@ -3639,25 +3452,6 @@ fn red_required_value_array(
                 .collect::<Vec<_>>(),
         )),
         _ => anyhow::bail!("`{function}` argument {index} must be an array"),
-    }
-}
-
-fn red_value_to_f64(value: &Value) -> Option<f64> {
-    match value {
-        Value::Int(value) => Some(*value as f64),
-        Value::Float(value) => Some(*value),
-        _ => None,
-    }
-}
-
-fn red_value_to_i64(value: &Value) -> Option<i64> {
-    match value {
-        Value::Int(value) => Some(*value),
-        Value::Float(value) => Some(*value as i64),
-        Value::String(value) => value.parse().ok(),
-        Value::Json(serde_json::Value::Number(value)) => value.as_i64(),
-        Value::Json(serde_json::Value::String(value)) => value.parse().ok(),
-        _ => None,
     }
 }
 
@@ -3752,80 +3546,9 @@ fn red_color_channels(value: &Value) -> Option<(u8, u8, u8)> {
     ))
 }
 
-fn red_normalize_string_index(index: i64, len: i64) -> i64 {
-    if index < 0 {
-        (len + index).clamp(0, len)
-    } else {
-        index.clamp(0, len)
-    }
-}
-
-fn red_value_to_log_string(value: &Value) -> String {
-    match value {
-        Value::Unit => "()".to_string(),
-        Value::Null | Value::Missing(_) => "null".to_string(),
-        Value::Bool(value) => value.to_string(),
-        Value::Int(value) => value.to_string(),
-        Value::Float(value) => value.to_string(),
-        Value::String(value) => value.clone(),
-        Value::Array(value) | Value::Tuple(value) => {
-            serde_json::Value::Array(value.iter().map(Value::to_json).collect()).to_string()
-        }
-        Value::Range {
-            start,
-            end,
-            inclusive,
-        } => {
-            if *inclusive {
-                format!("{start}..={end}")
-            } else {
-                format!("{start}..{end}")
-            }
-        }
-        Value::Object(value) => serde_json::Value::Object(
-            value
-                .iter()
-                .map(|(key, value)| (key.clone(), value.to_json()))
-                .collect(),
-        )
-        .to_string(),
-        Value::Struct { type_name, fields } => format!(
-            "{type_name} {}",
-            serde_json::Value::Object(
-                fields
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.to_json()))
-                    .collect(),
-            )
-        ),
-        Value::Variant {
-            type_name,
-            case,
-            fields,
-        } => {
-            let payload = fields
-                .iter()
-                .map(red_value_to_log_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            if fields.is_empty() {
-                format!("{type_name}::{case}")
-            } else {
-                format!("{type_name}::{case}({payload})")
-            }
-        }
-        Value::Resource { type_name, .. } => format!("<resource:{type_name}>"),
-        Value::Json(value) => value.to_string(),
-        Value::Callback(callback) => {
-            format!("{}::{}", callback.plugin(), callback.function())
-        }
-        Value::Closure(_) => "<closure>".to_string(),
-    }
-}
-
 fn first_json(args: &[Value]) -> anyhow::Result<serde_json::Value> {
     match args.first() {
-        Some(value) => Ok(value_to_json(value)),
+        Some(value) => Ok(value.to_host_json()),
         _ => anyhow::bail!("host action expected a JSON event payload"),
     }
 }
@@ -3851,20 +3574,11 @@ fn json_usize_at(value: &serde_json::Value, path: &[&str]) -> usize {
 fn value_to_string(value: &Value) -> String {
     match value {
         Value::Unit | Value::Null | Value::Missing(_) => String::new(),
-        Value::Bool(value) => value.to_string(),
-        Value::Int(value) => value.to_string(),
-        Value::Float(value) => value.to_string(),
-        Value::String(value) => value.clone(),
-        Value::Array(_)
-        | Value::Tuple(_)
-        | Value::Range { .. }
-        | Value::Object(_)
-        | Value::Struct { .. }
-        | Value::Variant { .. } => value.to_json().to_string(),
-        Value::Resource { type_name, .. } => format!("<resource:{type_name}>"),
-        Value::Json(value) => value.to_string(),
+        Value::Range { .. } | Value::Struct { .. } | Value::Variant { .. } => {
+            value.to_json().to_string()
+        }
         Value::Callback(_) => "<callback>".to_string(),
-        Value::Closure(_) => "<closure>".to_string(),
+        _ => value.to_log_string(),
     }
 }
 
@@ -3874,48 +3588,6 @@ fn value_to_query_string(value: &Value) -> String {
             .as_str()
             .map_or_else(|| value.to_string(), str::to_string),
         value => value_to_string(value),
-    }
-}
-
-fn value_to_json(value: &Value) -> serde_json::Value {
-    match value {
-        Value::Unit | Value::Null | Value::Missing(_) => serde_json::Value::Null,
-        Value::Bool(value) => serde_json::Value::Bool(*value),
-        Value::Int(value) => serde_json::Value::Number((*value).into()),
-        Value::Float(value) => serde_json::Number::from_f64(*value)
-            .map_or(serde_json::Value::Null, serde_json::Value::Number),
-        Value::String(value) => serde_json::Value::String(value.clone()),
-        Value::Array(values) | Value::Tuple(values) => {
-            serde_json::Value::Array(values.iter().map(value_to_json).collect())
-        }
-        Value::Object(fields) | Value::Struct { fields, .. } => serde_json::Value::Object(
-            fields
-                .iter()
-                .map(|(name, value)| (name.clone(), value_to_json(value)))
-                .collect(),
-        ),
-        Value::Variant {
-            type_name,
-            case,
-            fields,
-        } if type_name == "Option" => match (case.as_str(), fields.as_slice()) {
-            ("None", []) => serde_json::Value::Null,
-            ("Some", [value]) => value_to_json(value),
-            _ => serde_json::Value::Null,
-        },
-        Value::Variant {
-            type_name,
-            case,
-            fields,
-        } => serde_json::json!({
-            "$type": type_name,
-            "$case": case,
-            "$fields": fields.iter().map(value_to_json).collect::<Vec<_>>(),
-        }),
-        Value::Range { .. } => value.to_json(),
-        Value::Resource { .. } => serde_json::Value::Null,
-        Value::Json(value) => value.clone(),
-        Value::Callback(_) | Value::Closure(_) => serde_json::Value::Null,
     }
 }
 
@@ -3957,7 +3629,7 @@ pub struct RegisteredPluginCommand {
 }
 
 enum Instance {
-    Husk(Box<husk_runtime::Vm>),
+    Husk(Box<HuskInstance<RedHost, ()>>),
     Lua(Box<lua::Plugin>),
 }
 
@@ -3971,11 +3643,19 @@ impl Instance {
 
     fn before_exit(
         &mut self,
+        name: &str,
         snapshot: serde_json::Value,
         host: &mut RedHost,
     ) -> anyhow::Result<()> {
         match self {
-            Self::Husk(vm) => vm.before_exit(snapshot, host),
+            Self::Husk(vm) => invoke_hook(
+                &mut vm.calls(),
+                host,
+                name,
+                "before_exit",
+                vec![Value::Json(snapshot)],
+            )
+            .map(drop),
             Self::Lua(vm) => vm
                 .lifecycle("before_exit", Some(Value::from_json(snapshot)), host)
                 .map(drop),
@@ -3984,14 +3664,15 @@ impl Instance {
 
     fn deactivate(&mut self, name: &str, host: &mut RedHost) -> anyhow::Result<()> {
         match self {
-            Self::Husk(vm) => vm.deactivate_plugin(name, host),
+            Self::Husk(vm) => {
+                invoke_hook(&mut vm.calls(), host, name, "deactivate", vec![]).map(drop)
+            }
             Self::Lua(vm) => vm.dispose(host),
         }
     }
 }
 
 struct RuntimeInner {
-    lua_inputs: HashMap<String, lua::Inputs>,
     plugins: HashMap<String, Instance>,
     host: RedHost,
     anonymous_module_count: usize,
@@ -4025,7 +3706,6 @@ impl Runtime {
         ACTION_DISPATCHER.bind(dispatcher.clone());
         Ok(Self {
             inner: Arc::new(Mutex::new(RuntimeInner {
-                lua_inputs: HashMap::new(),
                 plugins: HashMap::new(),
                 host: RedHost::with_dispatcher(process_permissions, dispatcher.clone()),
                 anonymous_module_count: 0,
@@ -4071,24 +3751,31 @@ impl Runtime {
         path: impl Into<String>,
         source: &str,
     ) -> anyhow::Result<()> {
-        let path = path.into();
-        if lua::is_entry(&path) {
-            return self.load_lua_at(name, &path, source);
+        self.load_source(
+            name,
+            &path.into(),
+            source,
+            SemanticProfile::default(),
+            &mut Default::default(),
+        )
+    }
+
+    pub(super) fn load_source(
+        &mut self,
+        name: &str,
+        path: &str,
+        source: &str,
+        profile: SemanticProfile,
+        inputs: &mut super::source::PluginInputs,
+    ) -> anyhow::Result<()> {
+        if lua::is_entry(path) {
+            return self.load_lua_observing(name, path, source, inputs);
         }
-        let _span = crate::editor::perf::PerfSpan::with_detail("husk:load", name);
+        let path = super::source::plugin_display_path(path);
+        let _span = crate::perf::PerfSpan::with_detail("husk:load", name);
         let mut inner = self.inner.lock().unwrap();
-        let program = if inner.typecheck_enabled {
-            compile_plugin_source(name, &path, source)?
-        } else {
-            CompiledProgram::compile_at(
-                name,
-                &path,
-                source,
-                &CompileOptions::legacy_runtime_compatibility(),
-            )?
-        };
-        let payload_schema = PluginPayloadSchema::for_source(program.syntax());
-        Self::activate_compiled_plugin(&mut inner, name, program, payload_schema)
+        let prepared = prepare_source(name, &path, source, inner.typecheck_enabled, profile)?;
+        activate(&mut inner, name, prepared)
     }
 
     pub(super) fn load_precompiled_plugin(
@@ -4097,49 +3784,12 @@ impl Runtime {
         prepared: PreparedStartupPlugin,
     ) -> anyhow::Result<()> {
         let prepared = match prepared {
-            PreparedStartupPlugin::Husk(p) => p,
+            PreparedStartupPlugin::Husk(p) => *p,
             PreparedStartupPlugin::Lua(p) => return self.activate_prepared_lua(name, *p),
         };
-        let _span = crate::editor::perf::PerfSpan::with_detail("husk:load", name);
+        let _span = crate::perf::PerfSpan::with_detail("husk:load", name);
         let mut inner = self.inner.lock().unwrap();
-        Self::activate_compiled_plugin(&mut inner, name, prepared.program, prepared.payload_schema)
-    }
-
-    fn activate_compiled_plugin(
-        inner: &mut RuntimeInner,
-        name: &str,
-        program: CompiledProgram,
-        payload_schema: PluginPayloadSchema,
-    ) -> anyhow::Result<()> {
-        let RuntimeInner { plugins, host, .. } = inner;
-        let was_loaded = plugins.contains_key(name);
-        if was_loaded {
-            host.begin_reload();
-        } else {
-            host.begin_initial_activation();
-        }
-        host.staged_policy
-            .as_mut()
-            .expect("reload staging must be active")
-            .payload_schemas
-            .insert(name.to_string(), Arc::new(payload_schema));
-        let Instance::Husk(vm) = plugins
-            .entry(name.to_string())
-            .or_insert_with(|| Instance::Husk(Box::new(new_plugin_vm())))
-        else {
-            host.rollback_reload();
-            anyhow::bail!("unload `{name}` before changing engines");
-        };
-        let result = vm.reload_compiled_plugin(name, program, host);
-        if result.is_ok() {
-            host.commit_reload();
-        } else {
-            host.rollback_reload();
-            if !was_loaded {
-                plugins.remove(name);
-            }
-        }
-        result
+        activate(&mut inner, name, prepared)
     }
 
     /// Resolves and transactionally loads a multi-file Husk package.
@@ -4155,19 +3805,20 @@ impl Runtime {
                 &lua::read_entry(manifest_path)?,
             );
         }
-        let _span = crate::editor::perf::PerfSpan::with_detail("husk:load_package", name);
+        let profile = super::registry::entry_profile(manifest_path)?;
+        self.load_package(name, manifest_path, profile)
+    }
+    pub(super) fn load_package(
+        &mut self,
+        name: &str,
+        manifest_path: &std::path::Path,
+        profile: SemanticProfile,
+    ) -> anyhow::Result<()> {
+        let _span = crate::perf::PerfSpan::with_detail("husk:load_package", name);
         let package = ResolvedPackage::open(manifest_path, PackageLimits::default())?;
         let mut inner = self.inner.lock().unwrap();
-        let program = if inner.typecheck_enabled {
-            compile_plugin_package(name, &package)?
-        } else {
-            CompiledProgram::compile_package(
-                &package,
-                &CompileOptions::legacy_runtime_compatibility(),
-            )?
-        };
-        let payload_schema = PluginPayloadSchema::for_package(&package);
-        Self::activate_compiled_plugin(&mut inner, name, program, payload_schema)
+        let prepared = prepare_package(name, &package, inner.typecheck_enabled, profile)?;
+        activate(&mut inner, name, prepared)
     }
 
     pub fn unload_plugin(&mut self, name: &str) -> anyhow::Result<()> {
@@ -4249,7 +3900,7 @@ impl Runtime {
     }
 
     pub async fn execute_command(&mut self, command: &str) -> anyhow::Result<()> {
-        let _span = crate::editor::perf::PerfSpan::with_detail("plugin:command", command);
+        let _span = crate::perf::PerfSpan::with_detail("plugin:command", command);
         let mut inner = self.inner.lock().unwrap();
         let RuntimeInner { plugins, host, .. } = &mut *inner;
         let (name, registered, raw_args) = resolve_command(&host.policy().commands, command)
@@ -4278,17 +3929,12 @@ impl Runtime {
     }
 
     pub async fn notify(&mut self, event: &str, args: serde_json::Value) -> anyhow::Result<()> {
-        let _span = crate::editor::perf::PerfSpan::with_detail("plugin:notify", event);
-        let mut inner = self.inner.lock().unwrap();
-        let RuntimeInner { plugins, host, .. } = &mut *inner;
-        let Some(callbacks) = lua::event_handlers(host, event, &args) else {
-            return Ok(());
-        };
-        for callback in callbacks.iter() {
-            let argument = decoded_callback_payload(host, callback, 0, &args)?;
-            call_plugin_callback(plugins, host, callback, vec![argument])?;
+        let _span = crate::perf::PerfSpan::with_detail("plugin:notify", event);
+        let mut errors = self.deliver_event(None, event, args, true);
+        match errors.pop() {
+            Some((_, e)) => Err(e),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     pub fn notify_isolated(
@@ -4296,22 +3942,7 @@ impl Runtime {
         event: &str,
         args: serde_json::Value,
     ) -> Vec<(String, anyhow::Error)> {
-        let mut inner = self.inner.lock().unwrap();
-        let RuntimeInner { plugins, host, .. } = &mut *inner;
-        let Some(callbacks) = lua::event_handlers(host, event, &args) else {
-            return Vec::new();
-        };
-        callbacks
-            .iter()
-            .filter_map(|callback| {
-                decoded_callback_payload(host, callback, 0, &args)
-                    .and_then(|argument| {
-                        call_plugin_callback(plugins, host, callback, vec![argument])
-                    })
-                    .err()
-                    .map(|error| (callback.plugin().to_string(), error))
-            })
-            .collect()
+        self.deliver_event(None, event, args, false)
     }
 
     pub fn notify_plugin_isolated(
@@ -4320,23 +3951,36 @@ impl Runtime {
         event: &str,
         args: serde_json::Value,
     ) -> Vec<(String, anyhow::Error)> {
+        self.deliver_event(Some(plugin), event, args, false)
+    }
+
+    fn deliver_event(
+        &mut self,
+        plugin: Option<&str>,
+        event: &str,
+        args: serde_json::Value,
+        stop_on_error: bool,
+    ) -> Vec<(String, anyhow::Error)> {
         let mut inner = self.inner.lock().unwrap();
         let RuntimeInner { plugins, host, .. } = &mut *inner;
         let Some(callbacks) = lua::event_handlers(host, event, &args) else {
             return Vec::new();
         };
-        callbacks
+        let mut errors = Vec::new();
+        for callback in callbacks
             .iter()
-            .filter(|callback| callback.plugin() == plugin)
-            .filter_map(|callback| {
-                decoded_callback_payload(host, callback, 0, &args)
-                    .and_then(|argument| {
-                        call_plugin_callback(plugins, host, callback, vec![argument])
-                    })
-                    .err()
-                    .map(|error| (plugin.to_string(), error))
-            })
-            .collect()
+            .filter(|c| plugin.is_none_or(|p| c.plugin() == p))
+        {
+            let result = decoded_callback_payload(host, callback, 0, &args)
+                .and_then(|arg| call_plugin_callback(plugins, host, callback, vec![arg]));
+            if let Err(error) = result {
+                errors.push((callback.plugin().to_string(), error));
+                if stop_on_error {
+                    break;
+                }
+            }
+        }
+        errors
     }
 
     #[must_use]
@@ -4526,6 +4170,19 @@ impl Runtime {
             .update_viewport_cursor(cursor)
     }
 
+    pub(crate) fn patch_focused_view(
+        &mut self,
+        window: &crate::window::Window,
+        cursor: &super::host::PluginCursor,
+        byte_column: usize,
+    ) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner.host.patch_focus(window, cursor, byte_column)
+            && inner
+                .host
+                .update_viewport_cursor(cursor.viewport(window.cy))
+    }
+
     pub fn poll_process_events(&mut self) -> Vec<serde_json::Value> {
         let mut inner = self.inner.lock().unwrap();
         inner.host.poll_process_events()
@@ -4557,7 +4214,7 @@ impl Runtime {
         names.sort_unstable();
         for name in names {
             if let Some(vm) = plugins.get_mut(&name) {
-                vm.before_exit(snapshot.clone(), host)?;
+                vm.before_exit(&name, snapshot.clone(), host)?;
             }
         }
         Ok(())
@@ -4573,23 +4230,14 @@ impl Runtime {
             let Some(mut vm) = plugins.remove(&name) else {
                 continue;
             };
-            host.process_manager.shutdown_plugin(&name);
             if let Err(error) = vm.deactivate(&name, host) {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
+                first_error.get_or_insert(error);
             }
+            host.process_manager.shutdown_plugin(&name);
         }
         host.clear_policy();
         first_error.map_or(Ok(()), Err)
     }
-}
-
-fn new_plugin_vm() -> husk_runtime::Vm {
-    let mut vm = husk_runtime::Vm::new();
-    vm.set_instruction_budget(PLUGIN_INSTRUCTION_BUDGET);
-    vm.set_instance_generation(NEXT_PLUGIN_VM_GENERATION.fetch_add(1, Ordering::Relaxed));
-    vm
 }
 
 fn call_plugin_callback(
@@ -4605,7 +4253,11 @@ fn call_plugin_callback(
         )
     })?;
     match (vm, callback) {
-        (Instance::Husk(vm), Handler::Husk(callback)) => vm.call_callback(callback, args, host),
+        (Instance::Husk(vm), Handler::Husk(callback)) => {
+            let mut args = args;
+            args.truncate(callback.parameters().len());
+            vm.calls().invoke(host, callback, args)
+        }
         (Instance::Lua(vm), Handler::Lua(callback)) => vm.invoke(callback, args, host),
         _ => anyhow::bail!("stale plugin handler"),
     }
@@ -4637,23 +4289,16 @@ fn command_invocation_payload(name: &str, raw_args: &str) -> serde_json::Value {
 
 fn validate_command_registration(
     host: &RedHost,
-    callback: &Callback,
+    callback: &FunctionRef,
     metadata: &CommandMetadata,
 ) -> anyhow::Result<()> {
     validate_command_arguments(metadata.arguments, &metadata.completions)?;
     if metadata.arguments {
-        if let Some(parameters) = host
-            .policy()
-            .payload_schemas
-            .get(callback.plugin())
-            .and_then(|schema| schema.callback_parameters.get(callback.function()))
-        {
-            anyhow::ensure!(
-                matches!(parameters.as_slice(), [TypeExpr { kind: TypeExprKind::Named(name), .. }]
-                    if matches!(name.name.as_str(), "CommandInvocation" | "Json" | "JsValue")),
-                "argument-aware command callback must take one CommandInvocation or Json parameter"
-            );
-        }
+        anyhow::ensure!(
+            matches!(callback.parameters(), [None])
+                || matches!(callback.parameters(), [Some(TypeExpr { kind: TypeExprKind::Named(name), .. })] if matches!(name.name.as_str(),"CommandInvocation" | "Json" | "JsValue")),
+            "argument-aware command callback must take one CommandInvocation or Json parameter"
+        );
         decoded_callback_payload(
             host,
             &Handler::Husk(callback.clone()),
@@ -4795,9 +4440,15 @@ fn typed_json_value(type_name: &str, value: serde_json::Value) -> Value {
     }
 }
 
-fn red_host_ast() -> &'static HuskFile {
-    RED_HOST_AST.get_or_init(|| {
-        let parsed = husk_parser::parse_str(RED_HOST_DECLARATIONS);
+fn red_host_ast(profile: SemanticProfile) -> &'static HuskFile {
+    static LEGACY: OnceLock<HuskFile> = OnceLock::new();
+    static NATIVE: OnceLock<HuskFile> = OnceLock::new();
+    let cache = match profile {
+        SemanticProfile::LegacyJavaScript => &LEGACY,
+        SemanticProfile::Native => &NATIVE,
+    };
+    cache.get_or_init(|| {
+        let parsed = husk_parser::parse_str(crate::assets::host_declarations(profile));
         assert!(
             parsed.errors.is_empty(),
             "Red host declarations must parse: {:?}",
@@ -4809,82 +4460,115 @@ fn red_host_ast() -> &'static HuskFile {
     })
 }
 
-fn red_host_payload_schema() -> &'static PluginPayloadSchema {
-    RED_HOST_PAYLOAD_SCHEMA.get_or_init(|| {
-        let mut schema = PluginPayloadSchema::default();
-        schema.add_module(red_host_ast(), &[]);
-        schema
-    })
+fn red_host_payload_schema(profile: SemanticProfile) -> &'static PluginPayloadSchema {
+    static LEGACY: OnceLock<PluginPayloadSchema> = OnceLock::new();
+    static NATIVE: OnceLock<PluginPayloadSchema> = OnceLock::new();
+    let schema = match profile {
+        SemanticProfile::Native => &NATIVE,
+        SemanticProfile::LegacyJavaScript => &LEGACY,
+    };
+    schema.get_or_init(|| PluginPayloadSchema::for_source(red_host_ast(profile), profile))
 }
 
-pub(super) fn compile_startup_plugin(
+fn compile_options(profile: SemanticProfile, typecheck: bool) -> CompileOptions {
+    let options = CompileOptions::default()
+        .with_profile(profile)
+        .with_typecheck(typecheck);
+    if typecheck || profile == SemanticProfile::Native {
+        options.with_declaration(red_host_ast(profile).clone())
+    } else {
+        options
+    }
+}
+
+pub(super) fn prepare_startup(
     name: &str,
     path: &str,
     source: &str,
-    typecheck_enabled: bool,
+    typecheck: bool,
+    profile: SemanticProfile,
 ) -> anyhow::Result<PreparedStartupPlugin> {
     if lua::is_entry(path) {
-        return Ok(PreparedStartupPlugin::Lua(Box::new(lua::Plugin::prepare(
+        Ok(PreparedStartupPlugin::Lua(Box::new(lua::Plugin::prepare(
             name, path, source,
-        )?)));
-    }
-    let mut program = if typecheck_enabled {
-        compile_plugin_source(name, path, source)
+        )?)))
     } else {
-        CompiledProgram::compile_at(
-            name,
-            path,
-            source,
-            &CompileOptions::legacy_runtime_compatibility(),
-        )
-    }?;
-    let payload_schema = PluginPayloadSchema::for_source(program.syntax());
-    program.discard_analysis();
-    Ok(PreparedStartupPlugin::Husk(Box::new(PreparedHuskPlugin {
-        program,
-        payload_schema,
-    })))
+        let path = super::source::plugin_display_path(path);
+        Ok(PreparedStartupPlugin::Husk(Box::new(prepare_source(
+            name, &path, source, typecheck, profile,
+        )?)))
+    }
 }
 
-fn compile_plugin_source(name: &str, path: &str, source: &str) -> anyhow::Result<CompiledProgram> {
-    let host = red_host_ast();
-    let options = CompileOptions::legacy_runtime_compatibility()
-        .with_typecheck(true)
-        .with_profile(SemanticProfile::LegacyJavaScript)
-        .with_declaration(host.clone());
-    let program = CompiledProgram::compile_at(name, path, source, &options)?;
-    super::api::validate_parsed_source(name, path, source, program.syntax())?;
-    Ok(program)
+pub(super) fn prepare_source(
+    name: &str,
+    path: &str,
+    source: &str,
+    typecheck: bool,
+    profile: SemanticProfile,
+) -> anyhow::Result<PreparedPlugin> {
+    let engine = plugin_engine(profile, typecheck)?;
+    let program = engine.compile_source(name, path, source)?;
+    let syntax = program
+        .program()
+        .syntax()
+        .configured(profile.executable_flags(&Default::default()));
+    if typecheck {
+        super::api::validate_parsed_source(name, path, source, &syntax)?;
+    }
+    let payload_schema = PluginPayloadSchema::for_source(&syntax, profile);
+    Ok(PreparedPlugin::new(engine, program, payload_schema))
 }
 
-fn compile_plugin_package(
+fn prepare_package(
     name: &str,
     package: &ResolvedPackage,
-) -> anyhow::Result<CompiledProgram> {
-    let host = red_host_ast();
-    let options = CompileOptions::legacy_runtime_compatibility()
-        .with_typecheck(true)
-        .with_profile(SemanticProfile::LegacyJavaScript)
-        .with_declaration(host.clone());
-    let program = CompiledProgram::compile_package(package, &options)?;
+    typecheck: bool,
+    profile: SemanticProfile,
+) -> anyhow::Result<PreparedPlugin> {
+    let engine = plugin_engine(profile, typecheck)?;
+    let program = engine.compile_package(package)?;
+    let selected = package.select_sources(profile.executable_flags(&Default::default()));
+    let mut payload_schema = PluginPayloadSchema {
+        profile,
+        ..Default::default()
+    };
     for module in &package.modules {
-        super::api::validate_parsed_source(
-            name,
-            &module.display_path.to_string_lossy(),
-            &module.source,
-            &module.syntax,
-        )?;
+        let Some(syntax) = selected.get(&module.module_path) else {
+            continue;
+        };
+        if typecheck {
+            super::api::validate_parsed_source(
+                name,
+                &module.display_path.to_string_lossy(),
+                &module.source,
+                syntax,
+            )?;
+        }
+        payload_schema.add_module(syntax, &module.module_path);
     }
-    Ok(program)
+    Ok(PreparedPlugin::new(engine, program, payload_schema))
+}
+
+impl PreparedPlugin {
+    fn new(
+        engine: Engine<RedHost>,
+        mut program: CompiledModule,
+        payload_schema: PluginPayloadSchema,
+    ) -> Self {
+        program.discard_analysis();
+        Self {
+            engine,
+            program,
+            payload_schema,
+        }
+    }
 }
 
 #[cfg(test)]
 fn validate_plugin_source(name: &str, path: &str, source: &str) -> anyhow::Result<()> {
-    compile_plugin_source(name, path, source).map(drop)
+    prepare_source(name, path, source, true, SemanticProfile::default()).map(drop)
 }
-
-#[allow(dead_code)]
-fn _keep_config_used(_: &Config) {}
 
 #[cfg(test)]
 mod tests {
@@ -4899,19 +4583,18 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::{color::Color, editor::PluginRequest};
+    use crate::{color::Color, plugin::host::PluginRequest};
 
     pub(super) fn drain_requests() {
         while ACTION_DISPATCHER.try_recv_request().is_some() {}
     }
 
     /// Plays the editor core for bundled Agent pane tests. Pane intents and agent
-    /// events go through the real [`AgentPaneLifecycle`], and its effects come
+    /// events go through the real [`crate::editor::agent_pane_host::AgentPaneHost`], and its effects come
     /// back as the requests and notifications the editor would produce.
     #[derive(Default)]
     struct AgentCore {
-        lifecycle: crate::editor::agent_pane::AgentPaneLifecycle,
-        published: Option<crate::editor::agent_pane::AgentPaneSnapshot>,
+        pane: crate::editor::agent_pane_host::AgentPaneHost,
         turns: u32,
         /// Runtime the state belongs to; a test with a new runtime starts fresh.
         runtime: Option<std::sync::Weak<Mutex<RuntimeInner>>>,
@@ -4929,10 +4612,10 @@ mod tests {
                 .is_some_and(|inner| Arc::ptr_eq(&inner, &runtime.inner));
             if !same {
                 // The editor publishes the idle snapshot at startup; only changes follow.
-                let lifecycle = crate::editor::agent_pane::AgentPaneLifecycle::default();
+                let mut pane = crate::editor::agent_pane_host::AgentPaneHost::default();
+                pane.mark_published(pane.snapshot());
                 *core.borrow_mut() = AgentCore {
-                    published: Some(lifecycle.snapshot()),
-                    lifecycle,
+                    pane,
                     runtime: Some(Arc::downgrade(&runtime.inner)),
                     ..AgentCore::default()
                 };
@@ -5006,137 +4689,63 @@ mod tests {
     /// Lets the core observe an agent event, notifies the plugin, then settles.
     async fn core_notify(runtime: &mut Runtime, event: &str, payload: serde_json::Value) {
         agent_core_for(runtime);
-        let effects = AGENT_CORE.with(|core| core.borrow_mut().lifecycle.observe(event, &payload));
+        AGENT_CORE.with(|core| core.borrow_mut().pane.observe(event, &payload));
         runtime.notify(event, payload).await.unwrap();
-        settle_agent_core(runtime, effects).await;
+        core_settle(runtime).await;
     }
 
-    /// Applies pending pane intents and runs the resulting effects.
-    async fn core_settle(runtime: &mut Runtime) {
-        settle_agent_core(runtime, Vec::new()).await;
-    }
-
-    /// Moves queued plugin requests out of the dispatcher, applying pane intents
-    /// to the core and keeping every other request in order.
-    fn absorb_plugin_requests(
-        passed: &mut Vec<PluginRequest>,
-        effects: &mut Vec<crate::editor::agent_pane::AgentPaneEffect>,
-    ) {
-        while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
-            let applied = AGENT_CORE.with(|core| {
-                let lifecycle = &mut core.borrow_mut().lifecycle;
-                match request {
-                    PluginRequest::AgentSubmit { text, transcript } => {
-                        Ok(lifecycle.submit(text, &transcript).1)
-                    }
-                    PluginRequest::AgentStop => Ok(lifecycle.stop()),
-                    PluginRequest::AgentSendQueued { transcript } => {
-                        Ok(lifecycle.send_queued(&transcript))
-                    }
-                    PluginRequest::AgentDiscardQueued => {
-                        lifecycle.discard_queued();
-                        Ok(Vec::new())
-                    }
-                    PluginRequest::AgentReset { start } => {
-                        let mut effects = lifecycle.reset();
-                        if start {
-                            effects.extend(lifecycle.start());
-                        }
-                        Ok(effects)
-                    }
-                    PluginRequest::AgentPrepare => Ok(lifecycle.prepare()),
-                    PluginRequest::AgentResolveInterruption { choice, transcript } => Ok(
-                        crate::editor::agent_pane::AgentInterruptionChoice::parse(&choice)
-                            .map(|choice| lifecycle.resolve_interruption(choice, &transcript))
-                            .unwrap_or_default(),
-                    ),
-                    other => Err(Box::new(other)),
-                }
-            });
-            match applied {
-                Ok(more) => effects.extend(more),
-                Err(other) => passed.push(*other),
+    fn absorb_plugin_requests(passed: &mut Vec<PluginRequest>) {
+        use crate::editor::agent_pane_host::PaneIntentResult;
+        while let Some(mut request) = ACTION_DISPATCHER.try_recv_request() {
+            let result = AGENT_CORE.with(|core| core.borrow_mut().pane.apply(&mut request));
+            if result == PaneIntentResult::Unrelated {
+                passed.push(request);
             }
         }
     }
 
-    async fn settle_agent_core(
-        runtime: &mut Runtime,
-        mut effects: Vec<crate::editor::agent_pane::AgentPaneEffect>,
-    ) {
-        use crate::editor::agent_pane::AgentPaneEffect;
+    async fn core_settle(runtime: &mut Runtime) {
         agent_core_for(runtime);
         let mut passed = Vec::new();
         for _ in 0..64 {
-            absorb_plugin_requests(&mut passed, &mut effects);
-            {
-                let snapshot = AGENT_CORE.with(|core| {
-                    let mut core = core.borrow_mut();
-                    let snapshot = core.lifecycle.snapshot();
-                    (core.published.as_ref() != Some(&snapshot)).then(|| {
-                        core.published = Some(snapshot.clone());
-                        snapshot
-                    })
-                });
-                if let Some(snapshot) = snapshot {
-                    // Like the editor, publish before running effects.
-                    runtime
-                        .notify("agent:pane_state", serde_json::to_value(snapshot).unwrap())
-                        .await
-                        .unwrap();
-                    absorb_plugin_requests(&mut passed, &mut effects);
-                } else if effects.is_empty() {
-                    break;
-                }
+            absorb_plugin_requests(&mut passed);
+            let snapshot = AGENT_CORE.with(|core| core.borrow_mut().pane.pending_snapshot());
+            let published = snapshot.is_some();
+            if let Some(snapshot) = snapshot {
+                runtime
+                    .notify("agent:pane_state", serde_json::to_value(&snapshot).unwrap())
+                    .await
+                    .unwrap();
+                AGENT_CORE.with(|core| core.borrow_mut().pane.mark_published(snapshot));
             }
-            for effect in std::mem::take(&mut effects) {
-                match effect {
-                    AgentPaneEffect::StartSession => passed.push(PluginRequest::AgentNewSession {
-                        cwd: PathBuf::from("/workspace"),
-                    }),
-                    AgentPaneEffect::ResumeSession { session_id, cwd } => {
-                        passed.push(PluginRequest::AgentResumeSession {
-                            cwd: PathBuf::from(cwd),
-                            session_id,
-                        })
-                    }
-                    AgentPaneEffect::Dispatch {
-                        session_id,
-                        wire_text,
-                        ..
-                    } => {
-                        passed.push(PluginRequest::AgentPrompt {
-                            session_id: session_id.clone(),
-                            text: wire_text,
-                        });
-                        // The editor confirms each dispatched turn with a turn id.
-                        let turn_id = AGENT_CORE.with(|core| {
-                            let mut core = core.borrow_mut();
-                            core.turns += 1;
-                            format!("turn-{}", core.turns)
-                        });
+            let mut requests = Vec::new();
+            AGENT_CORE.with(|core| {
+                core.borrow_mut().pane.drain(
+                    || PathBuf::from("/workspace"),
+                    |request| requests.push(request),
+                )
+            });
+            if published {
+                absorb_plugin_requests(&mut passed);
+            }
+            if !published && requests.is_empty() {
+                break;
+            }
+            for request in requests {
+                passed.push(request);
+                if let Some(PluginRequest::AgentPrompt { session_id, .. }) = passed.last() {
+                    // Simulate the backend acknowledging each dispatched turn.
+                    let payload = AGENT_CORE.with(|core| {
+                        let mut core = core.borrow_mut();
+                        core.turns += 1;
+                        let turn_id = format!("turn-{}", core.turns);
                         let payload =
-                            serde_json::json!({ "session_id": session_id, "turn_id": turn_id });
-                        effects.extend(AGENT_CORE.with(|core| {
-                            core.borrow_mut()
-                                .lifecycle
-                                .observe("agent:turn_started", &payload)
-                        }));
-                        runtime.notify("agent:turn_started", payload).await.unwrap();
-                        absorb_plugin_requests(&mut passed, &mut effects);
-                    }
-                    AgentPaneEffect::Interrupt { session_id } => {
-                        passed.push(PluginRequest::AgentCancel { session_id })
-                    }
-                    AgentPaneEffect::CloseSession { session_id } => {
-                        passed.push(PluginRequest::AgentCloseSession { session_id })
-                    }
-                    AgentPaneEffect::ForgetSession { session_id } => {
-                        passed.push(PluginRequest::AgentCloseSession {
-                            session_id: session_id.clone(),
-                        });
-                        passed.push(PluginRequest::AgentForgetSession { session_id });
-                    }
+                            serde_json::json!({"session_id":session_id, "turn_id":turn_id});
+                        core.pane.observe("agent:turn_started", &payload);
+                        payload
+                    });
+                    runtime.notify("agent:turn_started", payload).await.unwrap();
+                    absorb_plugin_requests(&mut passed);
                 }
             }
         }
@@ -5150,11 +4759,17 @@ mod tests {
     fn monotonic_time_uses_a_shared_millisecond_clock() {
         let mut first_host = RedHost::new(HashMap::new());
         let mut second_host = RedHost::new(HashMap::new());
-        let Value::Int(first) = first_host.execute("clock", "MonotonicTime", &[]).unwrap() else {
+        let Value::Int(first) = first_host
+            .test_call("red::execute", &[Value::String("MonotonicTime".into())])
+            .unwrap()
+        else {
             panic!("MonotonicTime must return an integer");
         };
         std::thread::sleep(Duration::from_millis(2));
-        let Value::Int(second) = second_host.execute("clock", "MonotonicTime", &[]).unwrap() else {
+        let Value::Int(second) = second_host
+            .test_call("red::execute", &[Value::String("MonotonicTime".into())])
+            .unwrap()
+        else {
             panic!("MonotonicTime must return an integer");
         };
         assert!(first >= 0);
@@ -5164,7 +4779,10 @@ mod tests {
     #[test]
     fn plugin_payload_schemas_reuse_shared_host_type_definitions() {
         let parsed = husk_parser::parse_str("pub fn activate() {}");
-        let schema = PluginPayloadSchema::for_source(parsed.file.as_ref().unwrap());
+        let schema = PluginPayloadSchema::for_source(
+            parsed.file.as_ref().unwrap(),
+            SemanticProfile::default(),
+        );
 
         assert!(!schema.definitions.contains_key("PickerItem"));
         assert!(matches!(
@@ -6616,15 +6234,13 @@ mod tests {
         let source = Value::Array(Arc::new(vec![Value::Int(1), Value::Int(2)]));
 
         let extended = host
-            .call_module(
-                "array-test",
+            .test_call(
                 "red::extend",
                 &[
                     source.clone(),
                     Value::Json(serde_json::json!([{ "value": 3 }, { "value": 4 }])),
                 ],
             )
-            .unwrap()
             .unwrap();
 
         assert_eq!(source.to_json(), serde_json::json!([1, 2]));
@@ -6634,8 +6250,7 @@ mod tests {
         );
 
         let error = host
-            .call_module("array-test", "red::extend", &[source, Value::Null])
-            .unwrap()
+            .test_call("red::extend", &[source, Value::Null])
             .unwrap_err()
             .to_string();
         assert!(error.contains("argument 1 must be an array"), "{error}");
@@ -7313,11 +6928,11 @@ mod tests {
         let record = Value::Struct {
             type_name: "OptionalRecord".to_string(),
             fields: Arc::new(BTreeMap::from([
-                ("present".to_string(), option_payload(Some(Value::Int(7)))),
-                ("missing".to_string(), option_payload(None)),
+                ("present".to_string(), Value::option(Some(Value::Int(7)))),
+                ("missing".to_string(), Value::option(None)),
                 (
                     "nested".to_string(),
-                    Value::Array(Arc::new(vec![option_payload(Some(Value::String(
+                    Value::Array(Arc::new(vec![Value::option(Some(Value::String(
                         "nested".to_string(),
                     )))])),
                 ),
@@ -7326,14 +6941,14 @@ mod tests {
                     Value::Variant {
                         type_name: "Status".to_string(),
                         case: "Ready".to_string(),
-                        fields: Arc::new(vec![option_payload(None)]),
+                        fields: Arc::new(vec![Value::option(None)]),
                     },
                 ),
             ])),
         };
 
         assert_eq!(
-            value_to_json(&record),
+            record.to_host_json(),
             serde_json::json!({
                 "present": 7,
                 "missing": null,
@@ -7665,6 +7280,31 @@ mod tests {
         assert!(error.contains("requires a nonempty `name`"), "{error}");
         assert!(ACTION_DISPATCHER.try_recv_request().is_none());
         assert!(runtime.registered_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_package_can_declare_its_own_red_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("Husk.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname='shadow'\nversion='1.0.0'\nentry='main.hk'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.hk"),
+            r#"mod red; pub fn activate() {red::greeting();}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("red.hk"),
+            r#"pub fn greeting() -> String { "Hello" }"#,
+        )
+        .unwrap();
+        Runtime::new()
+            .load_plugin_package("shadow", &manifest)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -10833,7 +10473,7 @@ mod tests {
             "a late failure of the forgotten thread leaves the fresh pane alone"
         );
         assert_eq!(
-            AGENT_CORE.with(|core| core.borrow().lifecycle.snapshot().session_id),
+            AGENT_CORE.with(|core| core.borrow().pane.snapshot().session_id),
             Some("fresh".to_string())
         );
     }
@@ -11307,7 +10947,7 @@ mod tests {
         }
         assert!(!idle, "a late cancellation changes nothing to re-render");
         assert_eq!(
-            AGENT_CORE.with(|core| core.borrow().lifecycle.snapshot().phase),
+            AGENT_CORE.with(|core| core.borrow().pane.snapshot().phase),
             crate::editor::agent_pane::AgentPanePhase::Idle,
             "late cancellation must leave the completed turn idle"
         );
@@ -11533,7 +11173,7 @@ mod tests {
         let requests = drain_collect();
         assert!(printed_messages(&requests).contains(&"Agent session started".to_string()));
         assert_eq!(
-            AGENT_CORE.with(|core| core.borrow().lifecycle.snapshot().session_id),
+            AGENT_CORE.with(|core| core.borrow().pane.snapshot().session_id),
             Some("session-2".to_string())
         );
     }
@@ -11698,7 +11338,7 @@ mod tests {
         assert!(blocks
             .iter()
             .any(|block| block.text == "Codex app-server stopped"));
-        let snapshot = AGENT_CORE.with(|core| core.borrow().lifecycle.snapshot());
+        let snapshot = AGENT_CORE.with(|core| core.borrow().pane.snapshot());
         assert!(snapshot.paused, "the prompt waits for an explicit retry");
         assert_eq!(snapshot.queued.len(), 1);
 
@@ -13048,6 +12688,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn teardown_and_replacement_have_distinct_callback_ids() {
+        drain_requests();
+        let mut runtime = Runtime::new();
+        runtime
+            .load_plugin(
+                "reload",
+                r#"
+            pub fn activate(){}
+            fn deactivate(){red::request("GetConfig",old,"cwd");}
+            fn old(value:Json){}
+        "#,
+            )
+            .await
+            .unwrap();
+        runtime
+            .load_plugin(
+                "reload",
+                r#"
+            pub fn activate(){red::request("GetConfig",new_callback,"cwd");}
+            fn new_callback(value:Json){red::execute("Print","new generation");}
+        "#,
+            )
+            .await
+            .unwrap();
+        let next = || match ACTION_DISPATCHER.try_recv_request().unwrap() {
+            PluginRequest::GetConfig { request_id, .. } => request_id,
+            _ => panic!("expected configuration request"),
+        };
+        let (old, new) = (next(), next());
+        assert_ne!(old, new);
+        assert!(!runtime
+            .resolve_request(old, serde_json::Value::Null)
+            .await
+            .unwrap());
+        assert!(runtime
+            .resolve_request(new, serde_json::Value::Null)
+            .await
+            .unwrap());
+        assert!(
+            matches!(ACTION_DISPATCHER.try_recv_request(),Some(PluginRequest::Action(Action::Print(s))) if s=="new generation")
+        );
+    }
+
+    #[tokio::test]
     async fn successful_reload_commits_old_teardown_before_replacement_activation_and_import() {
         drain_requests();
         let mut runtime = Runtime::new();
@@ -13418,6 +13102,97 @@ mod tests {
             }
             _ => panic!("unexpected plugin request"),
         }
+    }
+
+    #[tokio::test]
+    async fn installed_native_husk_picker_survives_failed_reloads() {
+        use crate::plugin::{package::PluginPackageManager, PluginRegistry, PluginStatus};
+        use std::fs;
+        async fn request(runtime: &mut Runtime) -> RequestId {
+            runtime.execute_command("HuskBuffers").await.unwrap();
+            let Some(PluginRequest::EditorInfo(id)) = runtime.try_recv_request() else {
+                panic!("expected editor info request")
+            };
+            id
+        }
+        async fn picker(runtime: &mut Runtime) -> (PickerHandle, PickerItem) {
+            let id = request(runtime).await;
+            assert!(runtime
+                .resolve_request(id, json!({"buffers":[{"id":42, "name":"main.rs"}]}))
+                .await
+                .unwrap());
+            let Some(PluginRequest::OpenCallbackPicker {
+                handle, mut items, ..
+            }) = runtime.try_recv_request()
+            else {
+                panic!("expected a picker")
+            };
+            let item = items.pop().unwrap();
+            assert_eq!(item.label, "main.rs");
+            (handle, item)
+        }
+
+        drain_requests();
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("buffers.hk");
+        let policy = crate::assets::script_manifest(&script);
+        let source = include_str!("../../examples/husk-plugin/buffers.hk");
+        let manifest = include_str!("../../examples/husk-plugin/buffers.red-plugin.toml");
+        fs::write(&script, source).unwrap();
+        fs::write(&policy, manifest).unwrap();
+        let manager = PluginPackageManager::new(directory.path().join("config"));
+        manager.install_path(&script).await.unwrap();
+        let (id, path) = manager.enabled_husk_plugins().unwrap().pop().unwrap();
+        let mut registry = PluginRegistry::new();
+        registry.add(id.as_str(), path.to_str().unwrap());
+        let mut runtime = Runtime::new();
+        registry.initialize(&mut runtime).await.unwrap();
+        let (handle, item) = picker(&mut runtime).await;
+        fs::write(&policy, manifest.replace("\"native\"", "\"typo\"")).unwrap();
+        registry.reload(&mut runtime).await.unwrap();
+        assert!(matches!(
+            registry.statuses().get(id.as_str()),
+            Some(PluginStatus::ActiveWithReloadError { .. })
+        ));
+        fs::write(&policy, manifest).unwrap();
+        fs::write(
+            &script,
+            format!("{source}\nfn invalid() {{ red::trim(7); }}"),
+        )
+        .unwrap();
+        registry.reload(&mut runtime).await.unwrap();
+        assert!(matches!(
+            registry.statuses().get(id.as_str()),
+            Some(PluginStatus::ActiveWithReloadError { .. })
+        ));
+        assert!(runtime
+            .notify_picker(handle, PickerCallback::Selected(item))
+            .unwrap());
+        assert!(matches!(
+            runtime.try_recv_request(),
+            Some(PluginRequest::Action(Action::OpenBufferById(42)))
+        ));
+
+        let pending = request(&mut runtime).await;
+        fs::write(&script, source).unwrap();
+        runtime.set_typecheck_enabled(false);
+        registry.reload(&mut runtime).await.unwrap();
+        assert_eq!(
+            registry.statuses().get(id.as_str()),
+            Some(&PluginStatus::Active)
+        );
+        assert!(!runtime
+            .resolve_request(pending, json!({"buffers":[]}))
+            .await
+            .unwrap());
+        let (handle, item) = picker(&mut runtime).await;
+        assert!(runtime
+            .notify_picker(handle, PickerCallback::Selected(item))
+            .unwrap());
+        assert!(matches!(
+            runtime.try_recv_request(),
+            Some(PluginRequest::Action(Action::OpenBufferById(42)))
+        ));
     }
 
     #[tokio::test]
@@ -18851,6 +18626,36 @@ mod tests {
             _ => panic!("expected native workspace search request"),
         };
 
+        // A refresh starts a new search with the same text and mode.
+        let superseded = request_id;
+        runtime
+            .notify(
+                "panel:event:neotree",
+                serde_json::json!({"action":"refresh","row":null}),
+            )
+            .await
+            .unwrap();
+        let requests =
+            std::iter::from_fn(|| ACTION_DISPATCHER.try_recv_request()).collect::<Vec<_>>();
+        let request_id = requests
+            .iter()
+            .find_map(|req| match req {
+                PluginRequest::SearchWorkspacePaths { request_id, .. } => Some(*request_id),
+                _ => None,
+            })
+            .expect("refresh should restart search");
+        runtime
+            .resolve_request(
+                superseded,
+                serde_json::json!({
+                    "query":"ui pick","directories_only":false,"children":[],"expanded":[],
+                    "matches":[],"total":0,"truncated":false,"error":null
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(ACTION_DISPATCHER.try_recv_request().is_none());
+
         runtime
             .resolve_request(request_id, serde_json::json!({
                 "query": "ui pick",
@@ -18890,7 +18695,9 @@ mod tests {
         ));
 
         let root = tempfile::tempdir().unwrap();
-        let stale = crate::workspace_paths::search_workspace_paths(root.path(), "ui pick", true);
+        let stale = crate::workspace_paths::TreePathCache::default()
+            .for_root(root.path())
+            .search("ui pick", true);
         runtime
             .resolve_request(directory_request, json!(stale))
             .await
@@ -18945,7 +18752,9 @@ mod tests {
         else {
             panic!("expected workspace search");
         };
-        let result = crate::workspace_paths::search_workspace_paths(root.path(), "needle", false);
+        let result = crate::workspace_paths::TreePathCache::default()
+            .for_root(root.path())
+            .search("needle", false);
         runtime
             .resolve_request(request_id, serde_json::to_value(result).unwrap())
             .await
@@ -19824,7 +19633,7 @@ mod tests {
         runtime.load_bundled_plugin("theme_browser").await.unwrap();
 
         runtime.execute_command("ThemeBrowser").await.unwrap();
-        let PluginRequest::Action(Action::ThemeBrowser(crate::editor::ThemeBrowserAction::Open(
+        let PluginRequest::Action(Action::ThemeBrowser(crate::action::ThemeBrowserAction::Open(
             Some(handle),
         ))) = ACTION_DISPATCHER.recv_request()
         else {
@@ -19986,6 +19795,83 @@ mod tests {
         assert!(!runtime
             .notify_composer(stale_handle, ComposerCallback::Cancelled)
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn plugin_state_keeps_nested_closures_inside_their_generation() {
+        let source = r#"
+            pub fn activate() {
+                let label="persisted";
+                red::state_set("record",Json { label: ||label });
+                red::add_command("ReadLabel",read_label);
+            }
+            fn read_label() {
+                let get: fn() -> String =red::state("record").label;
+                red::execute("Print", get());
+            }
+            fn state_export()->Json { red::state("record") }
+        "#;
+        let mut runtime = Runtime::new();
+        runtime.load_plugin("owner", source).await.unwrap();
+        let err = runtime
+            .load_plugin("owner", "fn state_import(value: Json) {}")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("previous plugin generation"),
+            "{err}"
+        );
+        runtime.execute_command("ReadLabel").await.unwrap();
+        assert!(
+            matches!(runtime.try_recv_request(),Some(PluginRequest::Action(Action::Print(msg))) if msg=="persisted")
+        );
+        runtime
+            .load_plugin("owner", "fn activate() {}")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_retained_picker_closure_survives_only_a_failed_reload() {
+        let source = r#"
+            pub fn activate(){
+                let label="original";
+                red::add_command("Pick", || {
+                    red::execute("OpenPicker","Items",[PickerItem { id:"row",label:"Row",data:Json {} }],
+                        PickerOptions {}, PickerHandlers{cancelled: |event:PickerCancelled| { red::execute("Print",label); }});
+                });
+            }
+        "#;
+        let mut runtime = Runtime::new();
+        runtime.load_plugin("owner", source).await.unwrap();
+        for succeeds in [false, true] {
+            runtime.execute_command("Pick").await.unwrap();
+            let Some(PluginRequest::OpenCallbackPicker { handle, .. }) = runtime.try_recv_request()
+            else {
+                panic!("missing picker");
+            };
+            let replacement = if succeeds {
+                source
+            } else {
+                r#"pub fn activate(){red::execute("Print","partial");let fail=1/0;}"#
+            };
+            assert_eq!(
+                runtime.load_plugin("owner", replacement).await.is_ok(),
+                succeeds
+            );
+            assert!(runtime.try_recv_request().is_none());
+            assert_eq!(
+                runtime
+                    .notify_picker(handle, PickerCallback::Cancelled)
+                    .unwrap(),
+                !succeeds
+            );
+            if !succeeds {
+                assert!(
+                    matches!(runtime.try_recv_request(),Some(PluginRequest::Action(Action::Print(msg))) if msg=="original")
+                );
+            }
+        }
     }
 
     #[tokio::test]

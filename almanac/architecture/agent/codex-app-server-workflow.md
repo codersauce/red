@@ -17,7 +17,7 @@ sources:
     path: src/editor.rs
   - id: editor-models
     type: file
-    path: src/editor/agent_models.rs
+    path: src/editor/agent_callbacks.rs
   - id: manager
     type: file
     path: src/editor/agent_manager.rs

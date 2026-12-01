@@ -6,7 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{buffer::BufferId, editor::Action, editor::Mode, window::WindowManagerSnapshot};
+pub use crate::action::TutorialTrack;
+use crate::{action::Action, buffer::BufferId, editing::Mode, window::WindowManagerSnapshot};
 
 /// Increment this when persisted lesson identifiers or progression rules change.
 pub const CURRICULUM_VERSION: u16 = 1;
@@ -23,17 +24,6 @@ fn main() {
     println!(\"Total: {}\", total_price(&prices));
 }
 "#;
-
-/// Length and audience of a guided editor tour.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TutorialTrack {
-    /// The complete tour, including modal editing, Git, and theme customization.
-    #[default]
-    Guided,
-    /// A short tour for people already comfortable with Vim.
-    Quick,
-}
 
 impl TutorialTrack {
     /// User-facing duration for the selected curriculum.

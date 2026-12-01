@@ -271,7 +271,7 @@ impl Editor {
         if !self.signature_context_available() {
             return Ok(());
         }
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return Ok(());
         };
         let Some(anchor) = self.render_cursor_position() else {
@@ -279,9 +279,9 @@ impl Editor {
         };
         let viewport = ScreenRect {
             x: window.position.x,
-            y: window.position.y + self.window_content_top(&window),
+            y: window.position.y + self.window_content_top(window),
             width: window.inner_width(),
-            height: self.window_content_height(&window),
+            height: self.window_content_height(window),
         };
         let completion = self
             .current_dialog
@@ -327,7 +327,7 @@ mod tests {
         .unwrap();
         editor.test_disable_terminal_output();
         editor.mode = Mode::Insert;
-        editor.cx = grapheme_len(text);
+        editor.window_mut().cx = grapheme_len(text);
         editor
     }
 
@@ -358,7 +358,7 @@ mod tests {
         assert!(editor.signature_help.is_visible());
         assert!(editor.current_dialog.is_none());
         pending(&mut editor, 3);
-        editor.cx -= 1;
+        editor.window_mut().cx -= 1;
         assert!(editor.signature_help_action(&result(3, "stale")).is_none());
         pending(&mut editor, 4);
         editor.mode = Mode::Normal;
@@ -484,7 +484,7 @@ mod tests {
         .unwrap();
         editor.test_disable_terminal_output();
         editor.mode = Mode::Insert;
-        editor.cx = 5;
+        editor.window_mut().cx = 5;
         editor.ensure_current_buffer_lsp_opened().await.unwrap();
         pump_until(&mut editor, |editor| {
             editor.lsp.server_capabilities_for_file(&file).is_some()
@@ -571,7 +571,7 @@ mod tests {
         assert!(!editor.signature_help.is_active());
 
         editor.mode = Mode::Insert;
-        editor.cx = grapheme_len(&editor.current_buffer().contents());
+        editor.window_mut().cx = grapheme_len(&editor.current_buffer().contents());
         editor.config.signature_help.auto_trigger = true;
         editor
             .test_execute_production_action(Action::ApplyCompletion {

@@ -20,7 +20,7 @@ sources:
     path: src/ui/completion.rs
   - id: config
     type: file
-    path: src/config.rs
+    path: src/lsp/config.rs
 ---
 
 # LSP Architecture

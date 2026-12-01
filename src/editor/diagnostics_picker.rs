@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::{
     buffer::Buffer,
     lsp::{normalized_file_path, Diagnostic, DiagnosticSeverity},
-    plugin::{LocationColumnEncoding, OpenLocationTarget, PluginLocation},
+    plugin_contract::location::{LocationColumnEncoding, OpenLocationTarget, PluginLocation},
     ui::{Picker, PickerItem, PickerPreview, MAX_UNFOCUSED_PREVIEW_BYTES},
     unicode_utils::grapheme_to_byte,
     utils::get_workspace_path,

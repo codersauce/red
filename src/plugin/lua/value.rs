@@ -29,7 +29,7 @@ pub(super) fn to_lua(lua: &Lua, value: &HostValue) -> Result<Value> {
             }
             Value::Table(t)
         }
-        _ => lua.to_value(&super::super::value_to_json(value))?,
+        _ => lua.to_value(&HostValue::to_host_json(value))?,
     })
 }
 

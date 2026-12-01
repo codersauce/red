@@ -719,13 +719,7 @@ impl Editor {
         if self.current_dialog.is_some() || self.workspace_manager.is_active() {
             return false;
         }
-        let active = self.active_window_with_editor_view();
         self.window_manager.windows().into_iter().any(|window| {
-            let window = if window.active {
-                active.as_ref().unwrap_or(window)
-            } else {
-                window
-            };
             self.window_manager.is_presented(window.id)
                 && self.inline_activity_visible_in_window(window, &changed)
         })

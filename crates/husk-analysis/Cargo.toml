@@ -12,7 +12,6 @@ husk-ast.workspace = true
 husk-lexer.workspace = true
 husk-package.workspace = true
 husk-parser.workspace = true
-husk-runtime.workspace = true
 husk-semantic.workspace = true
 husk-types.workspace = true
 

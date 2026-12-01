@@ -156,6 +156,7 @@ impl ExtensionManifest {
 /// Fully bounded and canonicalized bundle ready for component inspection.
 #[derive(Debug, Clone)]
 pub struct ExtensionBundle {
+    manifest_bytes: Vec<u8>,
     root: PathBuf,
     manifest: ExtensionManifest,
     module: ModuleName,
@@ -166,6 +167,16 @@ pub struct ExtensionBundle {
 
 impl ExtensionBundle {
     pub fn open(path: impl AsRef<Path>, limits: BundleLimits) -> Result<Self, BundleError> {
+        Self::open_observing(path, limits, |_| {})
+    }
+
+    /// Resolve the bundle and observe each metadata or artifact path before accessing it.
+    pub fn open_observing(
+        path: impl AsRef<Path>,
+        limits: BundleLimits,
+        mut observe: impl FnMut(&Path),
+    ) -> Result<Self, BundleError> {
+        observe(path.as_ref());
         let unresolved_root = path.as_ref();
         reject_symlink(unresolved_root)?;
         let root = unresolved_root
@@ -179,6 +190,7 @@ impl ExtensionBundle {
         }
 
         let manifest_path = root.join(MANIFEST_FILE);
+        observe(&manifest_path);
         reject_symlink(&manifest_path)?;
         let manifest_bytes = read_bounded(&manifest_path, limits.max_manifest_bytes)?;
         let manifest_text =
@@ -189,6 +201,7 @@ impl ExtensionBundle {
         let module = manifest.validate()?;
 
         let unresolved_component = root.join(&manifest.artifact);
+        observe(&unresolved_component);
         reject_symlink(&unresolved_component)?;
         let component_path =
             unresolved_component
@@ -204,9 +217,10 @@ impl ExtensionBundle {
             return Err(BundleError::ArtifactNotFile(component_path));
         }
         let component = read_bounded(&component_path, limits.max_component_bytes)?;
-        let digest = ComponentDigest(Sha256::digest(&component).into());
+        let digest = ComponentDigest::of(&component);
 
         Ok(Self {
+            manifest_bytes,
             root,
             manifest,
             module,
@@ -219,6 +233,17 @@ impl ExtensionBundle {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Materialize the verified inputs in a new directory.
+    pub fn write_to(&self, output: &Path) -> Result<(), BundleError> {
+        assemble(
+            output,
+            &self.manifest_bytes,
+            &self.manifest.artifact,
+            &self.component,
+            || Ok(()),
+        )
     }
 
     #[must_use]
@@ -270,18 +295,34 @@ pub fn pack_directory(
     let manifest = ExtensionManifest::parse(manifest_text)?;
     let component = read_bounded(component_path, limits.max_component_bytes)?;
 
+    assemble(
+        output,
+        &manifest_bytes,
+        &manifest.artifact,
+        &component,
+        || ExtensionBundle::open(output, limits),
+    )
+}
+
+fn assemble<T>(
+    output: &Path,
+    manifest_bytes: &[u8],
+    artifact: &Path,
+    component: &[u8],
+    finish: impl FnOnce() -> Result<T, BundleError>,
+) -> Result<T, BundleError> {
     fs::create_dir(output).map_err(|source| BundleError::Io {
         path: output.to_path_buf(),
         source,
     })?;
     let assembled = (|| {
-        fs::write(output.join(MANIFEST_FILE), &manifest_bytes).map_err(|source| {
+        fs::write(output.join(MANIFEST_FILE), manifest_bytes).map_err(|source| {
             BundleError::Io {
                 path: output.join(MANIFEST_FILE),
                 source,
             }
         })?;
-        let destination = output.join(&manifest.artifact);
+        let destination = output.join(artifact);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|source| BundleError::Io {
                 path: parent.to_path_buf(),
@@ -292,7 +333,7 @@ pub fn pack_directory(
             path: destination,
             source,
         })?;
-        ExtensionBundle::open(output, limits)
+        finish()
     })();
     if assembled.is_err() {
         let _ = fs::remove_dir_all(output);
@@ -329,38 +370,69 @@ fn reject_symlink(path: &Path) -> Result<(), BundleError> {
     }
 }
 
-fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, BundleError> {
-    let metadata = fs::metadata(path).map_err(|source| BundleError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if metadata.len() > maximum {
-        return Err(BundleError::TooLarge {
-            path: path.to_path_buf(),
-            actual: metadata.len(),
-            maximum,
-        });
-    }
+/// Failure while reading a size-limited package input or artifact.
+#[derive(Debug)]
+pub enum FileReadError {
+    Io(io::Error),
+    TooLarge { actual: u64, maximum: u64 },
+}
 
-    let file = File::open(path).map_err(|source| BundleError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+impl From<io::Error> for FileReadError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl fmt::Display for FileReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "{e}"),
+            Self::TooLarge { actual, maximum } => {
+                write!(f, "{actual} bytes exceeds the {maximum} byte limit")
+            }
+        }
+    }
+}
+impl std::error::Error for FileReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => e.source(),
+            _ => None,
+        }
+    }
+}
+
+/// Check both metadata and the bytes actually read from one file descriptor.
+/// Path and symlink policy belongs to the caller that selects the artifact.
+pub fn read_bounded_file(path: &Path, maximum: u64) -> Result<Vec<u8>, FileReadError> {
+    let check = |actual| {
+        if actual > maximum {
+            Err(FileReadError::TooLarge { actual, maximum })
+        } else {
+            Ok(())
+        }
+    };
+    let file = File::open(path)?;
+    check(file.metadata()?.len())?;
     let mut bytes = Vec::new();
     file.take(maximum.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| BundleError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > maximum {
-        return Err(BundleError::TooLarge {
-            path: path.to_path_buf(),
-            actual: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            maximum,
-        });
-    }
+        .read_to_end(&mut bytes)?;
+    check(bytes.len() as u64)?;
     Ok(bytes)
+}
+
+fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, BundleError> {
+    read_bounded_file(path, maximum).map_err(|error| match error {
+        FileReadError::Io(source) => BundleError::Io {
+            path: path.to_owned(),
+            source,
+        },
+        FileReadError::TooLarge { actual, maximum } => BundleError::TooLarge {
+            path: path.to_owned(),
+            actual,
+            maximum,
+        },
+    })
 }
 
 /// SHA-256 identity of the exact component bytes.
@@ -368,6 +440,11 @@ fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, BundleError> {
 pub struct ComponentDigest([u8; 32]);
 
 impl ComponentDigest {
+    /// Digest the exact bytes of a component or associated report.
+    pub fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+
     #[must_use]
     pub fn as_bytes(self) -> [u8; 32] {
         self.0

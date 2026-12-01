@@ -23,10 +23,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    config::{LanguageServerConfig, LspConfig},
-    editor::perf,
-    highlighter::normalized_extension,
     log,
+    lsp::config::{LanguageServerConfig, LspConfig},
+    perf,
+    utils::normalized_extension,
 };
 
 use super::{
@@ -230,7 +230,46 @@ pub struct LspManager {
     next_client_poll: usize,
 }
 
+enum DocumentUpdate {
+    Full(String),
+    Edits(super::DocumentChange),
+}
+
 impl LspManager {
+    async fn send_document_change(
+        &mut self,
+        file: &str,
+        update: DocumentUpdate,
+    ) -> Result<(), LspError> {
+        let Some(keys) = self
+            .document_clients
+            .get(&document_route_key(file))
+            .cloned()
+        else {
+            let text = match update {
+                DocumentUpdate::Full(text) => text,
+                DocumentUpdate::Edits(change) => change.after.to_string(),
+            };
+            return self.did_open(file, &text).await;
+        };
+        let mut first_error = None;
+        for key in keys {
+            if let Some(client) = self.clients.get_mut(&key) {
+                let result = match &update {
+                    DocumentUpdate::Full(text) => client.did_change(file, text.clone()).await,
+                    DocumentUpdate::Edits(change) => {
+                        client.did_change_edits(file, change.clone()).await
+                    }
+                };
+                if let Err(error) = result {
+                    log!("[lsp] could not change {file} on {key}: {error}");
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     /// Builds routing tables without starting any server processes.
     pub fn new(config: LspConfig) -> Self {
         let mut document_selectors = HashMap::new();
@@ -1037,23 +1076,8 @@ impl LspClient for LspManager {
     }
 
     async fn did_change(&mut self, file: &str, contents: String) -> Result<(), LspError> {
-        let Some(keys) = self
-            .document_clients
-            .get(&document_route_key(file))
-            .cloned()
-        else {
-            return self.did_open(file, &contents).await;
-        };
-        let mut first_error = None;
-        for key in keys {
-            if let Some(client) = self.clients.get_mut(&key) {
-                if let Err(error) = client.did_change(file, contents.clone()).await {
-                    log!("[lsp] could not change {file} on {key}: {error}");
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        first_error.map_or(Ok(()), Err)
+        self.send_document_change(file, DocumentUpdate::Full(contents))
+            .await
     }
 
     async fn did_change_edits(
@@ -1061,23 +1085,8 @@ impl LspClient for LspManager {
         file: &str,
         change: super::DocumentChange,
     ) -> Result<(), LspError> {
-        let Some(keys) = self
-            .document_clients
-            .get(&document_route_key(file))
-            .cloned()
-        else {
-            return self.did_open(file, &change.after.to_string()).await;
-        };
-        let mut first_error = None;
-        for key in keys {
-            if let Some(client) = self.clients.get_mut(&key) {
-                if let Err(error) = client.did_change_edits(file, change.clone()).await {
-                    log!("[lsp] could not change {file} on {key}: {error}");
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        first_error.map_or(Ok(()), Err)
+        self.send_document_change(file, DocumentUpdate::Edits(change))
+            .await
     }
 
     async fn did_save(&mut self, file: &str, contents: &str) -> Result<(), LspError> {
@@ -1702,7 +1711,7 @@ mod tests {
     };
 
     use crate::{
-        config::{LanguageDocumentConfig, LanguageServerConfig},
+        lsp::config::{LanguageDocumentConfig, LanguageServerConfig},
         lsp::{Diagnostic, OutboundMessage, Position, Range},
     };
 

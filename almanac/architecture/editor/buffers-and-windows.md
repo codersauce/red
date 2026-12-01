@@ -1,6 +1,6 @@
 ---
 title: "Buffers And Windows"
-summary: "Buffers and windows separate text or generated-directory identity from split-tree presentation while the editor synchronizes active cursor, viewport, jumplist, and plugin-visible window state."
+summary: "Buffers own documents, and windows own live cursor, viewport and jumplist state within the split tree."
 topics: [architecture, editor, buffers, windows, sessions, plugins]
 sources:
   - id: buffer
@@ -48,9 +48,9 @@ Editor actions treat directory buffers as navigable and read-only. Tests cover o
 
 Window operations mutate the split tree and then recompute layout. Horizontal and vertical splits insert a new window for a buffer index and make the new leaf active; close removes a leaf and collapses its parent when only one child remains; resize adjusts a split ratio; balance resets split ratios; maximize biases ancestor ratios toward the active window; and `only_window` collapses the tree to the active leaf [@window]. Tests in `window.rs` verify stable IDs after tree reordering, non-reuse after close, snapshot round-trips, and nested split resizing [@window].
 
-## Synchronized Cursor And View State
+## Window Cursor And View State
 
-The editor keeps an active-window view in its own fields while windows retain per-window state. When switching buffers, `set_current_buffer` saves the outgoing buffer's viewport and cursor fallback, changes the active buffer index, restores the selected buffer's fallback position, resets horizontal viewport fields, updates the gutter-derived visual x offset, and requests diagnostics [@editor]. During rendering, `render` fixes cursor bounds, checks viewport bounds, and calls `sync_to_window` before drawing windows [@editor].
+The focused window owns its cursor and viewport throughout movement, resizing and rendering. Focus selects the leaf and its document. When a window changes documents, the editor remembers the outgoing position as the buffer’s reopening fallback. Temporary background edits use a saved view and avoid recording a buffer visit. For edits and history replay, the other windows showing this document follow the ordered replacements. An untouched line moves by its scalar offset without copying its contents. Synchronous plugin queries observe cursor positions before redraw [@editor] [@window].
 
 Per-window state is also serialized. `SplitSnapshot` records each leaf's saved buffer index, viewport top, horizontal offset, wrapped-line skip column, wrap mode, cursor grapheme index, cursor row, and legacy x offset [@window]. `WindowManagerSnapshot` stores the split topology and active tree-order index; restore remaps saved buffer indexes to current indexes, rebuilds fresh stable window IDs, recomputes layout for current terminal size, and activates a valid window [@window].
 

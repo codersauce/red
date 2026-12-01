@@ -1,4 +1,5 @@
 use super::*;
+use crate::plugin_contract::fixture::{Fixture, RunFixture};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{fs, process::Stdio, time::Duration};
@@ -28,13 +29,11 @@ struct Input {
 }
 
 fn read(path: &Path) -> Result<Value> {
-    use std::io::Read;
     let f = fs::File::open(path)?;
-    ensure!(
-        f.metadata()?.len() <= LIMIT,
-        "worker input or result exceeds 4 MiB"
-    );
-    Ok(serde_json::from_reader(f.take(LIMIT))?)
+    let size = f.metadata()?.len();
+    let buf = crate::file_io::read_bounded_bytes(f, size, LIMIT)?
+        .context("worker input or result exceeds 4 MiB")?;
+    Ok(serde_json::from_slice(&buf)?)
 }
 
 pub(crate) async fn check_workspace(path: &Path, job: Job) -> Result<Value> {
@@ -98,7 +97,7 @@ async fn supervise(input: Input) -> Result<Value> {
     Ok(res)
 }
 
-pub(super) async fn worker(path: &Path) -> Result<()> {
+pub(crate) async fn worker(path: &Path, run_fixture: RunFixture) -> Result<()> {
     ensure!(
         std::env::var_os("RED_PLUGIN_WORKER").is_some(),
         "use red plugin check, test or try"
@@ -106,9 +105,10 @@ pub(super) async fn worker(path: &Path) -> Result<()> {
     let input = serde_json::from_value(read(path)?)?;
     // The editor and Lua callbacks can exhaust the Windows executable's 1 MiB
     // main stack. Build and poll the fixture on a Tokio thread in this child.
-    let res =
-        tokio::task::spawn_blocking(move || tokio::runtime::Handle::current().block_on(run(input)))
-            .await?;
+    let res = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(run(input, run_fixture))
+    })
+    .await?;
     let out = match res {
         Ok(v) => v,
         Err(err) => json!({"error":format!("{err:#}")}),
@@ -117,7 +117,7 @@ pub(super) async fn worker(path: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn run(Input { path, job }: Input) -> Result<Value> {
+async fn run(Input { path, job }: Input, run_fixture: RunFixture) -> Result<Value> {
     if let Job::Agent { call } = job {
         return call.run();
     }
@@ -143,11 +143,11 @@ async fn run(Input { path, job }: Input) -> Result<Value> {
         }
         Job::Test => {
             vm.validate_sources()?;
-            let mut passed = vm.run_tests(&p.path, &p.source).await?;
+            let mut passed = vm.run_tests(&p.path, &p.source, run_fixture).await?;
             for (file, src) in p.tests()? {
                 let v = lua::Plugin::prepare_test(&p.id, &p.path, &file, &src)?;
                 v.validate_sources()?;
-                passed.extend(v.run_tests(&p.path, &p.source).await?);
+                passed.extend(v.run_tests(&p.path, &p.source, run_fixture).await?);
             }
             ensure!(
                 !passed.is_empty(),
@@ -160,8 +160,7 @@ async fn run(Input { path, job }: Input) -> Result<Value> {
             args,
             fixture,
         } => {
-            let mut input: crate::editor::plugin_fixture::Fixture =
-                serde_json::from_value(fixture)?;
+            let mut input: Fixture = serde_json::from_value(fixture)?;
             if command.is_some() {
                 input.command = command;
             }
@@ -169,10 +168,7 @@ async fn run(Input { path, job }: Input) -> Result<Value> {
                 input.args = args;
             }
             drop(vm);
-            Box::pin(crate::editor::plugin_fixture::run(
-                &p.id, &p.path, &p.source, input,
-            ))
-            .await
+            run_fixture(&p.id, &p.path, &p.source, input).await
         }
     }
 }

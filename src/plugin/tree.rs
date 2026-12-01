@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-use husk_runtime::Value;
+use husk::HostValue as Value;
 use serde::{Deserialize, Serialize};
 
 use crate::theme::ThemeStyleSpec;

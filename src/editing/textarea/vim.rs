@@ -2,8 +2,7 @@
 
 use super::{normalize_newlines, TextArea, TextAreaOutcome};
 use crate::{
-    editing::{apply_transactional_replacement, plain_line, reflow_text},
-    editor::Mode,
+    editing::{plain_line, reflow_text, Mode},
     keyboard::is_word_backspace,
     text_layout::{LayoutOptions, TextLayout},
     undo::{CursorSnapshot, TextRange},
@@ -438,12 +437,10 @@ impl TextArea {
             let end = self
                 .buffer
                 .char_idx_to_position(rope.byte_to_char(edit.range.end.0));
-            changed |= apply_transactional_replacement(
-                &mut self.buffer,
-                TextRange::new(start, end),
-                &edit.inserted,
-            )
-            .is_some();
+            changed |= self
+                .buffer
+                .apply_transactional_replacement(TextRange::new(start, end), &edit.inserted)
+                .is_some();
         }
         let updated = self.buffer.contents_snapshot();
         let cursor = if matches!(transaction, Transaction::Atomic | Transaction::End) {

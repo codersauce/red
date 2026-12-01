@@ -19,8 +19,10 @@ Native Husk uses these rules:
 - strings iterate and index by Unicode scalar value initially;
 - arrays, tuples, structs, and enums retain the production interpreter's
   observable value/copy-on-write behavior;
-- closures capture bindings through shared cells so a mutable captured binding
-  is observed consistently by all closures from that scope;
+- closures capture the cell of a particular declaration in both native Husk
+  and the legacy plugin profile. Closures over one declaration share its
+  mutations. Separate declarations in sibling blocks have independent cells,
+  including when their names match;
 - equality is structural for ordinary data and must terminate for cyclic
   values; host resources and functions use identity equality or are rejected
   statically as non-comparable;

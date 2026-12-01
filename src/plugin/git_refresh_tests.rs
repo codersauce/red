@@ -45,10 +45,14 @@ esac
         )
         .unwrap();
         fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
-        let source = include_str!("../../plugins/git.lua").replace(
-            "program = \"git\"",
-            &format!("program = {}", serde_json::to_string(&command).unwrap()),
-        ) + r#"
+        let specifier = crate::assets::bundled_plugin_specifier("git.lua").unwrap();
+        let source = crate::assets::bundled_plugin_contents(&specifier)
+            .unwrap()
+            .replace(
+                "program = \"git\"",
+                &format!("program = {}", serde_json::to_string(&command).unwrap()),
+            )
+            + r#"
 red.on("test:age",function(_,event) red.state.status_started_ms = red.time.now() - event.ms end)
 red.on("test:root",function(_,event) M.git_cwd_loaded(event) end)
 "#;

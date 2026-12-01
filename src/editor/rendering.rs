@@ -34,7 +34,7 @@ use crate::{
     plugin::{rpc::RpcStatuslineSide, DecorationAnchor},
     splash,
     theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
-    ui::IconCatalog,
+    ui::{statusline_section_icon, statusline_slot_style, IconCatalog},
     undo::{TextPosition, TextRange},
     unicode_utils::{
         char_prefix, display_width, display_width_with_tabs, fit_display_width, grapheme_len,
@@ -465,83 +465,6 @@ fn statusline_segment(
     })
 }
 
-pub(crate) fn statusline_section_icon(
-    section: StatuslineSection,
-    style: PickerIconStyle,
-) -> &'static str {
-    if style == PickerIconStyle::None {
-        return "";
-    }
-    match (section, style) {
-        (StatuslineSection::Mode, _) => "N",
-        (StatuslineSection::GitBranch, PickerIconStyle::NerdFont) => "",
-        (StatuslineSection::GitBranch, PickerIconStyle::Unicode) => "⑂",
-        (StatuslineSection::GitBranch, PickerIconStyle::Ascii) => "git",
-        (StatuslineSection::Diagnostics, PickerIconStyle::NerdFont) => "󰒡",
-        (StatuslineSection::Diagnostics, PickerIconStyle::Unicode) => "⚠",
-        (StatuslineSection::Diagnostics, PickerIconStyle::Ascii) => "diag",
-        (StatuslineSection::GitChanges, PickerIconStyle::NerdFont) => "󰊢",
-        (StatuslineSection::GitChanges, PickerIconStyle::Unicode) => "Δ",
-        (StatuslineSection::GitChanges, PickerIconStyle::Ascii) => "git",
-        (StatuslineSection::LspStatus, PickerIconStyle::NerdFont) => "",
-        (StatuslineSection::LspStatus, PickerIconStyle::Unicode) => "⚙",
-        (StatuslineSection::LspStatus, PickerIconStyle::Ascii) => "lsp",
-        (StatuslineSection::CurrentSymbol, _) => "ƒ",
-        (StatuslineSection::Selection, PickerIconStyle::NerdFont) => "󰒉",
-        (StatuslineSection::Selection, PickerIconStyle::Unicode) => "↔",
-        (StatuslineSection::Selection, PickerIconStyle::Ascii) => "sel",
-        (StatuslineSection::Recording, PickerIconStyle::NerdFont) => "󰑊",
-        (StatuslineSection::Recording, PickerIconStyle::Unicode) => "●",
-        (StatuslineSection::Recording, PickerIconStyle::Ascii) => "rec",
-        (StatuslineSection::SearchMatches, PickerIconStyle::NerdFont) => "",
-        (StatuslineSection::SearchMatches, PickerIconStyle::Unicode) => "⌕",
-        (StatuslineSection::SearchMatches, PickerIconStyle::Ascii) => "find",
-        (StatuslineSection::Indentation, PickerIconStyle::NerdFont) => "󰌒",
-        (StatuslineSection::Indentation, PickerIconStyle::Unicode) => "⇥",
-        (StatuslineSection::Indentation, PickerIconStyle::Ascii) => "spc",
-        (StatuslineSection::Encoding, PickerIconStyle::NerdFont) => "󰅩",
-        (StatuslineSection::Encoding, PickerIconStyle::Unicode) => "文",
-        (StatuslineSection::Encoding, PickerIconStyle::Ascii) => "enc",
-        (StatuslineSection::LineEndings, PickerIconStyle::NerdFont) => "󰌑",
-        (StatuslineSection::LineEndings, PickerIconStyle::Unicode) => "↵",
-        (StatuslineSection::LineEndings, PickerIconStyle::Ascii) => "eol",
-        (StatuslineSection::ReadOnly, PickerIconStyle::NerdFont) => "",
-        (StatuslineSection::ReadOnly, PickerIconStyle::Unicode) => "🔒",
-        (StatuslineSection::ReadOnly, PickerIconStyle::Ascii) => "ro",
-        (StatuslineSection::Modified, PickerIconStyle::Ascii) => "+",
-        (StatuslineSection::Modified, _) => "●",
-        (StatuslineSection::Workspace, PickerIconStyle::NerdFont) => "󰉋",
-        (StatuslineSection::Workspace, PickerIconStyle::Unicode) => "▣",
-        (StatuslineSection::Workspace, PickerIconStyle::Ascii) => "ws",
-        (StatuslineSection::RelativePath, PickerIconStyle::NerdFont) => "󰈔",
-        (StatuslineSection::RelativePath, PickerIconStyle::Unicode) => "↳",
-        (StatuslineSection::RelativePath, PickerIconStyle::Ascii) => "path",
-        (StatuslineSection::BufferIndex, PickerIconStyle::NerdFont) => "󰓩",
-        (StatuslineSection::BufferIndex, PickerIconStyle::Unicode) => "▤",
-        (StatuslineSection::BufferIndex, PickerIconStyle::Ascii) => "buf",
-        (StatuslineSection::WindowIndex, PickerIconStyle::NerdFont) => "󰖲",
-        (StatuslineSection::WindowIndex, PickerIconStyle::Unicode) => "□",
-        (StatuslineSection::WindowIndex, PickerIconStyle::Ascii) => "win",
-        (StatuslineSection::FileSize, PickerIconStyle::NerdFont) => "󰉉",
-        (StatuslineSection::FileSize, PickerIconStyle::Unicode) => "≋",
-        (StatuslineSection::FileSize, PickerIconStyle::Ascii) => "size",
-        (StatuslineSection::AgentActivity, PickerIconStyle::NerdFont) => "󰚩",
-        (StatuslineSection::AgentActivity, PickerIconStyle::Unicode) => "✦",
-        (StatuslineSection::AgentActivity, PickerIconStyle::Ascii) => "agent",
-        (StatuslineSection::Formatter, PickerIconStyle::NerdFont) => "󰉼",
-        (StatuslineSection::Formatter, PickerIconStyle::Unicode) => "≡",
-        (StatuslineSection::Formatter, PickerIconStyle::Ascii) => "fmt",
-        (StatuslineSection::Clock, PickerIconStyle::NerdFont) => "",
-        (StatuslineSection::Clock, PickerIconStyle::Unicode) => "◷",
-        (StatuslineSection::Clock, PickerIconStyle::Ascii) => "time",
-        (StatuslineSection::Position, PickerIconStyle::NerdFont) => "󰆤",
-        (StatuslineSection::Position, PickerIconStyle::Unicode) => "⌖",
-        (StatuslineSection::Position, PickerIconStyle::Ascii) => "pos",
-        (StatuslineSection::Filename | StatuslineSection::Syntax, _) => "",
-        (_, PickerIconStyle::None) => "",
-    }
-}
-
 fn statusline_diagnostics_label(
     errors: usize,
     warnings: usize,
@@ -618,16 +541,6 @@ fn statusline_icon_label(glyph: &str, label: &str) -> String {
     }
 }
 
-pub(crate) fn statusline_slot_style(theme: &Theme, index: usize) -> Style {
-    let base = &theme.statusline_style.inner_style;
-    let prominent = &theme.statusline_style.outer_style;
-    match index {
-        0 => prominent.clone(),
-        1 => statusline_context_style(base, prominent),
-        _ => base.clone(),
-    }
-}
-
 fn statusline_segments(
     sections: impl IntoIterator<Item = StatuslineSection>,
     context: &StatuslineContext<'_>,
@@ -645,23 +558,6 @@ fn statusline_segments(
             Some(segment)
         })
         .collect()
-}
-
-fn statusline_context_style(base: &Style, prominent: &Style) -> Style {
-    let (Some(base_bg), Some(accent)) = (base.bg, prominent.bg) else {
-        return base.clone();
-    };
-    let Color::Rgb { r, g, b } = blend_color(accent, base_bg) else {
-        unreachable!("blend_color always normalizes its result to RGB");
-    };
-    let bg = blend_color(Color::Rgba { r, g, b, a: 58 }, base_bg);
-    let fg = ensure_minimum_contrast(accent, bg, 3.0);
-    Style {
-        fg: Some(fg),
-        bg: Some(bg),
-        bold: true,
-        ..base.clone()
-    }
 }
 
 fn draw_statusline_left(
@@ -1194,8 +1090,8 @@ fn queue_diff_cells(
     theme: &Style,
     terminal_width: usize,
 ) -> anyhow::Result<()> {
-    let _span = super::perf::PerfSpan::start("render:encode_and_queue");
-    super::perf::increment("terminal:changed_cells", change_set.len() as u64);
+    let _span = crate::perf::PerfSpan::start("render:encode_and_queue");
+    crate::perf::increment("terminal:changed_cells", change_set.len() as u64);
     let mut previous_style = None;
     let mut cursor_position = None;
     let mut text = String::new();
@@ -1448,7 +1344,7 @@ impl Editor {
     /// frame is updated after its diff has been sent to the terminal, so later
     /// partial renders can continue to draw into the caller-owned buffer.
     fn render_buffer_changes<'a>(&mut self, buffer: &'a RenderBuffer) -> Vec<Change<'a>> {
-        let _span = super::perf::PerfSpan::start("render:compare_cells");
+        let _span = crate::perf::PerfSpan::start("render:compare_cells");
         let previous = self.previous_render_buffer.get_or_insert_with(|| {
             RenderBuffer::new(buffer.width, buffer.height, &Style::default())
         });
@@ -1507,12 +1403,12 @@ impl Editor {
 
         buffer.shortcut_help_regions.clear();
         buffer.overlay_rects.clear();
-        let _span = super::perf::PerfSpan::start("render:full");
+        let _span = crate::perf::PerfSpan::start("render:full");
         #[cfg(test)]
         {
             self.full_render_count += 1;
         }
-        let prepare_span = super::perf::PerfSpan::start("render:prepare");
+        let prepare_span = crate::perf::PerfSpan::start("render:prepare");
         self.update_gutter_width();
         self.apply_panel_layout();
         if self.force_full_redraw {
@@ -1524,7 +1420,6 @@ impl Editor {
         }
         self.fix_cursor_pos();
         self.check_bounds();
-        self.sync_to_window();
         if let Some(layout) = self
             .current_dialog
             .as_ref()
@@ -1537,7 +1432,7 @@ impl Editor {
         }
         drop(prepare_span);
         // Render all windows
-        let windows_span = super::perf::PerfSpan::start("render:windows");
+        let windows_span = crate::perf::PerfSpan::start("render:windows");
         let window_count = self.window_manager.window_count();
         for window_id in 0..window_count {
             self.render_window(buffer, window_id)?;
@@ -1568,7 +1463,7 @@ impl Editor {
                 }
             }
         }
-        let panels_span = super::perf::PerfSpan::start("render:panels");
+        let panels_span = crate::perf::PerfSpan::start("render:panels");
         self.panel_manager.render_with_active_dividers(
             buffer,
             &self.theme,
@@ -1578,7 +1473,7 @@ impl Editor {
         drop(panels_span);
 
         // Render global UI elements
-        let chrome_span = super::perf::PerfSpan::start("render:chrome");
+        let chrome_span = crate::perf::PerfSpan::start("render:chrome");
         self.draw_statusline(buffer);
         // A modal workspace replaces editor chrome but remains below dialogs
         // and overlays so prompts and transient menus stay interactive.
@@ -1602,7 +1497,7 @@ impl Editor {
         drop(chrome_span);
 
         // Update overlay positions and render them
-        let overlays_span = super::perf::PerfSpan::start("render:overlays+cursor");
+        let overlays_span = crate::perf::PerfSpan::start("render:overlays+cursor");
         let cursor_position = self.update_and_render_overlays(buffer)?;
         self.render_learn_coach(buffer);
         // Modal content and its action menu must be above plugin paint commands
@@ -1626,7 +1521,7 @@ impl Editor {
         // the set of visible images changes.
         self.commit_markdown_image_visibility(buffer);
         // Flush changes to terminal
-        let diff_span = super::perf::PerfSpan::start("render:diff+flush");
+        let diff_span = crate::perf::PerfSpan::start("render:diff+flush");
         let changes = self.render_buffer_changes(buffer);
         self.render_diff(&changes)?;
         self.commit_render_buffer_changes(&changes);
@@ -1688,7 +1583,7 @@ impl Editor {
         if !self.can_reuse_editor_surfaces() {
             return self.render(buffer);
         }
-        let _span = super::perf::PerfSpan::start("render:motion_frame");
+        let _span = crate::perf::PerfSpan::start("render:motion_frame");
         self.render_editor_frame(buffer, /*all_windows*/ false)
     }
 
@@ -1704,7 +1599,7 @@ impl Editor {
         if !self.can_reuse_editor_surfaces() {
             return self.render(buffer);
         }
-        let _span = super::perf::PerfSpan::start("render:editor_windows");
+        let _span = crate::perf::PerfSpan::start("render:editor_windows");
         self.render_editor_frame(buffer, /*all_windows*/ true)
     }
 
@@ -1748,7 +1643,6 @@ impl Editor {
         buffer.overlay_rects.clear();
         self.update_gutter_width();
         self.fix_cursor_pos();
-        self.sync_to_window();
         if all_windows {
             for window_id in 0..self.window_manager.window_count() {
                 self.render_window(buffer, window_id)?;
@@ -1820,10 +1714,9 @@ impl Editor {
         if self.explore.enabled {
             return self.render_motion_frame(buffer);
         }
-        let _span = super::perf::PerfSpan::start("render:motion_delta");
+        let _span = crate::perf::PerfSpan::start("render:motion_delta");
         self.update_gutter_width();
         self.fix_cursor_pos();
-        self.sync_to_window();
 
         if self.last_rendered_viewport != self.rendered_viewport() {
             return self.render_motion_frame(buffer);
@@ -1931,7 +1824,7 @@ impl Editor {
         }
 
         self.render_gutter_rows_in_window(buffer, &window, window_id, &local_rows);
-        self.render_main_content_rows_in_window(buffer, &window, &local_rows)?;
+        self.render_main_content_in_window(buffer, &window, Some(&local_rows))?;
         self.render_line_highlight_rows_in_window(buffer, &window, &local_rows);
         self.render_matching_brackets_in_window(buffer, &window, Some(terminal_rows));
 
@@ -2132,11 +2025,12 @@ impl Editor {
         }
     }
 
-    fn render_main_content_rows_in_window(
+    /// Paints the full layout or an ordered subset of its physical rows.
+    fn render_main_content_in_window(
         &mut self,
         buffer: &mut RenderBuffer,
         window: &crate::window::Window,
-        local_rows: &[usize],
+        local_rows: Option<&[usize]>,
     ) -> anyhow::Result<()> {
         let layout = self.layout_for_window(window);
         let style_info = self.viewport_highlight_spans(
@@ -2155,18 +2049,25 @@ impl Editor {
             .max(1);
         let mut cached_line: Option<(usize, String)> = None;
 
-        for &row in local_rows {
-            let term_y = self.window_to_terminal_y(window, row);
-            let term_x = self.window_to_terminal_x(window, content_start);
-
-            if let Some(comment) = layout.inline_comment_row(row) {
-                self.render_inline_comment_row_in_window(buffer, window, comment);
-                continue;
-            }
-            let Some(segment) = layout.row(row) else {
-                self.fill_line_in_window(buffer, term_x, term_y, content_width, &theme_style);
-                continue;
+        let term_x = self.window_to_terminal_x(window, content_start);
+        let row_count = local_rows.map_or(layout.rows.len(), <[usize]>::len);
+        for index in 0..row_count {
+            let segment = if let Some(rows) = local_rows {
+                let row = rows[index];
+                if let Some(comment) = layout.inline_comment_row(row) {
+                    self.render_inline_comment_row_in_window(buffer, window, comment);
+                    continue;
+                }
+                let Some(segment) = layout.row(row) else {
+                    let term_y = self.window_to_terminal_y(window, row);
+                    self.fill_line_in_window(buffer, term_x, term_y, content_width, &theme_style);
+                    continue;
+                };
+                segment
+            } else {
+                &layout.rows[index]
             };
+            let term_y = self.window_to_terminal_y(window, segment.row);
             if segment.image.is_some() {
                 self.paint_markdown_image_segment(
                     buffer,
@@ -2196,7 +2097,7 @@ impl Editor {
                 segment,
                 line,
                 SourceSegmentGeometry {
-                    x: self.window_to_terminal_x(window, content_start),
+                    x: term_x,
                     y: term_y,
                     width: content_width,
                     tab_width,
@@ -2216,6 +2117,16 @@ impl Editor {
         }
         self.seal_markdown_image_fingerprints(buffer);
 
+        if local_rows.is_none() {
+            for comment in &layout.inline_comments {
+                self.render_inline_comment_row_in_window(buffer, window, comment);
+            }
+
+            for y in layout.screen_height()..self.window_content_height(window) {
+                let term_y = self.window_to_terminal_y(window, y);
+                self.fill_line_in_window(buffer, term_x, term_y, content_width, &self.theme.style);
+            }
+        }
         Ok(())
     }
 
@@ -2331,7 +2242,7 @@ impl Editor {
             self.render_gutter_in_window(buffer, &window, window_id)?;
 
             // Render the window content with proper boundaries
-            self.render_main_content_in_window(buffer, &window)?;
+            self.render_main_content_in_window(buffer, &window, None)?;
 
             // Render overlays within window bounds
             self.render_overlays_in_window(buffer, &window)?;
@@ -2857,96 +2768,6 @@ impl Editor {
         true
     }
 
-    /// Renders the main editor content (text buffer) within a window
-    fn render_main_content_in_window(
-        &mut self,
-        buffer: &mut RenderBuffer,
-        window: &crate::window::Window,
-    ) -> anyhow::Result<()> {
-        let layout = self.layout_for_window(window);
-        let style_info = self.viewport_highlight_spans(
-            window.buffer_index,
-            window.vtop,
-            self.window_content_height(window),
-        )?;
-        let theme_style = self.theme.style.clone();
-        let mut style_cursor = StyleCursor::new(&style_info);
-
-        let gutter_width = self.gutter_width_for_window(window);
-        let content_start = gutter_width + 1;
-        let content_width = self.window_content_width(window);
-        let tab_width = self
-            .indentation_for_buffer_index(window.buffer_index)
-            .shift_width
-            .max(1);
-        let mut cached_line: Option<(usize, String)> = None;
-
-        for segment in &layout.rows {
-            let term_y = self.window_to_terminal_y(window, segment.row);
-            let term_x = self.window_to_terminal_x(window, gutter_width + 1);
-            if segment.image.is_some() {
-                self.paint_markdown_image_segment(
-                    buffer,
-                    window,
-                    segment,
-                    term_x,
-                    term_y,
-                    content_width,
-                );
-                continue;
-            }
-            if self.render_projected_segment_in_window(buffer, window, segment) {
-                continue;
-            }
-            if cached_line.as_ref().map(|(line, _)| *line) != Some(segment.line) {
-                cached_line = self.buffer_manager[window.buffer_index]
-                    .get(segment.line)
-                    .map(|line| (segment.line, line));
-            }
-            let Some((_, line)) = cached_line.as_ref() else {
-                self.fill_line_in_window(buffer, term_x, term_y, content_width, &theme_style);
-                continue;
-            };
-            let line = trim_line_ending(line);
-            render_source_segment(
-                buffer,
-                segment,
-                line,
-                SourceSegmentGeometry {
-                    x: self.window_to_terminal_x(window, content_start),
-                    y: term_y,
-                    width: content_width,
-                    tab_width,
-                },
-                &mut style_cursor,
-                &theme_style,
-                &self.theme,
-            );
-            self.render_decorations_for_segment(
-                buffer,
-                window,
-                segment,
-                line,
-                content_start,
-                content_width,
-            );
-        }
-
-        self.seal_markdown_image_fingerprints(buffer);
-
-        for comment in &layout.inline_comments {
-            self.render_inline_comment_row_in_window(buffer, window, comment);
-        }
-
-        for y in layout.screen_height()..self.window_content_height(window) {
-            let term_y = self.window_to_terminal_y(window, y);
-            let term_x = self.window_to_terminal_x(window, gutter_width + 1);
-            self.fill_line_in_window(buffer, term_x, term_y, content_width, &theme_style);
-        }
-
-        Ok(())
-    }
-
     fn render_inline_comment_row_in_window(
         &mut self,
         buffer: &mut RenderBuffer,
@@ -3063,7 +2884,7 @@ impl Editor {
 
     /// Fill a line with the given style within window bounds
     fn fill_line_in_window(
-        &mut self,
+        &self,
         buffer: &mut RenderBuffer,
         x: usize,
         y: usize,
@@ -3378,7 +3199,7 @@ impl Editor {
         let current_start = current_match.map(|match_| (match_.start_x, match_.start_y));
         let cursor_start = (!self.is_search()).then(|| {
             (
-                self.grapheme_to_char_on_line(self.cx, self.buffer_line()),
+                self.grapheme_to_char_on_line(self.window().cx, self.buffer_line()),
                 self.buffer_line(),
             )
         });
@@ -3925,9 +3746,13 @@ impl Editor {
                 current.file.clone(),
                 current.is_dirty(),
                 current.external_file_change(),
-                format!(" {}:{} ", self.vtop + self.cy + 1, self.cx + 1),
+                format!(
+                    " {}:{} ",
+                    self.window().vtop + self.window().cy + 1,
+                    self.window().cx + 1
+                ),
                 self.buffer_manager.active_index(),
-                self.vtop + self.cy,
+                self.window().vtop + self.window().cy,
                 current.byte_len(),
                 if configured(StatuslineSection::LineEndings)
                     && current.get(0).is_some_and(|line| line.ends_with("\r\n"))
@@ -4266,7 +4091,7 @@ impl Editor {
             .map(|preview| (preview.start_y, preview.start_x))
             .unwrap_or((
                 self.buffer_line(),
-                self.grapheme_to_char_on_line(self.cx, self.buffer_line()),
+                self.grapheme_to_char_on_line(self.window().cx, self.buffer_line()),
             ));
         let index = matches
             .partition_point(|match_| (match_.start_y, match_.start_x) < current)
@@ -4504,7 +4329,6 @@ impl Editor {
             self.refresh_cursor_goal();
         }
         self.fix_cursor_pos();
-        self.sync_to_window();
 
         if self.render_is_deferred() {
             self.request_motion_render(super::MotionRender::Cursor);
@@ -4552,39 +4376,28 @@ impl Editor {
                 (self.size.1 as usize).saturating_sub(1),
             ))
         } else {
-            // Get the active window to calculate cursor position
-            if let Some(window) = self.window_manager.active_window() {
-                let buffer_y = window.vtop + window.cy;
+            let window = self.window();
+            let buffer_y = window.vtop + window.cy;
 
-                // Calculate the actual display column for the cursor
-                let display_col =
-                    if let Some(line) = self.buffer_manager[window.buffer_index].get(buffer_y) {
-                        let line = trim_line_ending(&line);
-                        self.display_col_for_cursor_goal(line, window.cursor_goal)
-                    } else {
-                        window.cx
-                    };
-
-                let layout = self.layout_for_window(window);
-                let segment = layout.segment_for_cursor(buffer_y, display_col)?;
-                let gutter_width = self.gutter_width_for_window(window);
-                let term_x = window.position.x
-                    + gutter_width
-                    + 1
-                    + segment
-                        .screen_col_for_display_col(display_col, self.window_content_width(window));
-                let term_y = self.window_to_terminal_y(window, segment.row);
-                Some((term_x, term_y))
-            } else {
-                // Fallback to old behavior if no active window
-                let display_col = if let Some(line) = self.viewport_line(self.cy) {
+            // Calculate the actual display column for the cursor
+            let display_col =
+                if let Some(line) = self.buffer_manager[window.buffer_index].get(buffer_y) {
                     let line = trim_line_ending(&line);
-                    self.display_col_for_cursor_goal(line, self.cursor_goal)
+                    self.display_col_for_cursor_goal(line, window.cursor_goal)
                 } else {
-                    self.cx
+                    window.cx
                 };
-                Some(((self.vx + display_col), self.cy))
-            }
+
+            let layout = self.layout_for_window(window);
+            let segment = layout.segment_for_cursor(buffer_y, display_col)?;
+            let gutter_width = self.gutter_width_for_window(window);
+            let term_x = window.position.x
+                + gutter_width
+                + 1
+                + segment
+                    .screen_col_for_display_col(display_col, self.window_content_width(window));
+            let term_y = self.window_to_terminal_y(window, segment.row);
+            Some((term_x, term_y))
         }
     }
 
@@ -4641,7 +4454,7 @@ impl Editor {
     }
 
     fn update_gutter_width(&mut self) {
-        self.vx = self.gutter_width() + 1;
+        self.window_mut().vx = self.gutter_width() + 1;
     }
 }
 
@@ -4685,10 +4498,10 @@ mod tests {
             Some("inline.md".to_string()),
             "plain `code` tail\n".to_string(),
         ));
-        editor.apply_theme("red.json", false).unwrap();
+        editor.apply_theme("red.json").unwrap();
         let mut frame = RenderBuffer::new(60, 12, &editor.theme.style);
         editor.render(&mut frame).unwrap();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let start = editor.gutter_width_for_window(&window) + 1;
         let code_background = frame.cells[start + 7].style.bg;
         let line_background = editor.theme.line_highlight_style.as_ref().unwrap().bg;
@@ -4697,7 +4510,7 @@ mod tests {
         assert_eq!(frame.cells[start + 1].style.bg, line_background);
 
         editor
-            .render_main_content_rows_in_window(&mut frame, &window, &[0])
+            .render_main_content_in_window(&mut frame, &window, Some(&[0]))
             .unwrap();
         editor.render_line_highlight_rows_in_window(&mut frame, &window, &[0]);
         assert_eq!(frame.cells[start + 7].style.bg, code_background);
@@ -4818,12 +4631,11 @@ mod tests {
     #[test]
     fn partial_inline_comment_repaint_fills_only_the_padded_block() {
         let mut editor = rendering_test_editor(Buffer::new(None, "alpha\nbeta\n".to_string()));
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         editor.add_sample_inline_comment();
         editor.inline_comments[0].message = "note".to_string();
         editor.layout_cache.borrow_mut().clear();
-        editor.sync_to_window();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let rows = layout
             .inline_comments
@@ -4833,7 +4645,7 @@ mod tests {
         let mut frame = RenderBuffer::new(60, 12, &editor.theme.inline_comment_style());
         editor.render_gutter_rows_in_window(&mut frame, &window, 0, &rows);
         editor
-            .render_main_content_rows_in_window(&mut frame, &window, &rows)
+            .render_main_content_in_window(&mut frame, &window, Some(&rows))
             .unwrap();
         let background = editor.theme.current_inline_comment_style().bg;
         let content_start = editor.gutter_width_for_window(&window) + 1;
@@ -4944,7 +4756,7 @@ mod tests {
         editor.test_create_text_panel(
             "agent",
             crate::plugin::PanelConfig {
-                side: crate::plugin::PanelSide::Right,
+                side: crate::plugin_contract::PanelSide::Right,
                 width: 32,
                 composer: Some(crate::plugin::TextPanelComposerConfig {
                     placeholder: "Ask".to_string(),
@@ -5380,7 +5192,7 @@ mod tests {
 
         editor.render(&mut buffer).unwrap();
 
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let continuation = layout
             .rows
@@ -5422,7 +5234,7 @@ mod tests {
 
         editor.render(&mut buffer).unwrap();
 
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let continuation = layout
             .rows
@@ -5586,7 +5398,7 @@ mod tests {
         let source = Buffer::new(None, "outer(value)\nsecond line\n".to_string());
         let mut editor = rendering_test_editor(source);
         editor.mode = crate::editor::Mode::Insert;
-        editor.cx = "outer(".len();
+        editor.window_mut().cx = "outer(".len();
         editor.signature_help.show_for_test(
             serde_json::from_value(serde_json::json!({
                 "signatures": [{
@@ -5932,7 +5744,10 @@ mod tests {
             ..Style::default()
         };
 
-        let contextual = statusline_context_style(&base, &prominent);
+        let mut theme = Theme::default();
+        theme.statusline_style.inner_style = base.clone();
+        theme.statusline_style.outer_style = prominent.clone();
+        let contextual = statusline_slot_style(&theme, 1);
 
         assert_ne!(contextual.bg, base.bg);
         assert_ne!(contextual.bg, prominent.bg);
@@ -6472,7 +6287,7 @@ mod tests {
         editor.test_disable_terminal_output();
         editor.window_manager.split_vertical(1).unwrap();
         editor.window_manager.set_active(0);
-        editor.sync_with_window();
+        editor.select_window_buffer();
         editor.toggle_pane_zoom();
         let mut buffer = RenderBuffer::new(80, 24, &Style::default());
         editor.render(&mut buffer).unwrap();

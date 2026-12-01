@@ -8,17 +8,32 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'crates/husk*/**'
+      - 'scripts/check-husk-independence.sh'
+      - 'tools/husk-standalone/**'
       - 'default_config.toml'
       - 'examples/**'
       - 'plugins/**'
+      - 'src/action.rs'
+      - 'src/action/**'
       - 'src/assets.rs'
       - 'src/assets/**'
+      - 'scripts/check_lua_sdk.py'
+      - 'src/lsp/workspace_settings.rs'
       - 'src/editor/plugin_fixture.rs'
       - 'src/editor/agent_plugins.rs'
       - '.agents/skills/red-plugin-*/**'
       - 'tests/lua_plugins.rs'
+      - 'src/theme/layout.rs'
+      - 'src/clipboard.rs'
       - 'src/config.rs'
+      - 'src/lsp/config.rs'
+      - 'src/language.rs'
+      - 'src/grammar.rs'
       - 'src/plugin/**'
+      - 'src/plugin_contract.rs'
+      - 'src/plugin_contract/**'
+      - 'src/ui/markdown.rs'
+      - 'src/ui/text_link.rs'
       - 'src/self_check.rs'
       - 'tests/test_json_workbench.py'
   pull_request:
@@ -27,17 +42,32 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'crates/husk*/**'
+      - 'scripts/check-husk-independence.sh'
+      - 'tools/husk-standalone/**'
       - 'default_config.toml'
       - 'examples/**'
       - 'plugins/**'
+      - 'src/action.rs'
+      - 'src/action/**'
       - 'src/assets.rs'
       - 'src/assets/**'
+      - 'scripts/check_lua_sdk.py'
+      - 'src/lsp/workspace_settings.rs'
       - 'src/editor/plugin_fixture.rs'
       - 'src/editor/agent_plugins.rs'
       - '.agents/skills/red-plugin-*/**'
       - 'tests/lua_plugins.rs'
+      - 'src/theme/layout.rs'
+      - 'src/clipboard.rs'
       - 'src/config.rs'
+      - 'src/lsp/config.rs'
+      - 'src/language.rs'
+      - 'src/grammar.rs'
       - 'src/plugin/**'
+      - 'src/plugin_contract.rs'
+      - 'src/plugin_contract/**'
+      - 'src/ui/markdown.rs'
+      - 'src/ui/text_link.rs'
       - 'src/self_check.rs'
       - 'tests/test_json_workbench.py'
 
@@ -92,7 +122,12 @@ jobs:
       - name: Test the plugin hosts and legacy compatibility
         run: |
           cargo test --locked --all-features -p red --lib --bin red -- plugin:: husk
-          cargo test --workspace --exclude red --all-features --tests
+          cargo test --locked -p 'husk*' --all-features --tests
+
+      - name: Verify Husk builds independently of Red
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: sh scripts/check-husk-independence.sh
 
       - name: Validate example plugin metadata
         run: python3 -m json.tool examples/example-plugin/package.json > /dev/null

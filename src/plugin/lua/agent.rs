@@ -40,7 +40,7 @@ impl Invocation {
         vm.readonly = true;
         let args =
             MultiValue::from_vec(vec![Value::Table(vm.red.clone()), vm.lua.to_value(&args)?]);
-        let result = value_to_json(&vm.drive(&thread, args, None, false, &mut host)?);
+        let result = HostValue::to_host_json(&vm.drive(&thread, args, None, false, &mut host)?);
         vm.commands
             .iter()
             .find(|c| c.name == self.command)

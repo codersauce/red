@@ -6,6 +6,9 @@
 //! relative asset specifiers; accepting parent traversal would let a runtime operation
 //! escape the configured asset roots.
 
+pub(crate) mod lua_catalog;
+pub(crate) mod plugin_manifest;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     env,
@@ -21,13 +24,86 @@ use include_dir::{include_dir, Dir};
 
 use crate::cli_style;
 
+pub(crate) fn config_dir() -> PathBuf {
+    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(config_home).join("red");
+    }
+
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            #[allow(deprecated)]
+            std::env::home_dir()
+        })
+        .expect("home directory must be available to locate red config");
+
+    home.join(".config").join("red")
+}
+
 /// Complete configuration defaults embedded in the Red binary.
 pub const DEFAULT_CONFIG: &str = include_str!("../default_config.toml");
+
+/// Red signatures shared by the Husk type checker and language server.
+pub(crate) fn host_declarations(profile: husk::SemanticProfile) -> &'static str {
+    use std::sync::OnceLock;
+    const NATIVE: &str = concat!(
+        "#[host_payload]\nextern \"husk\" { struct HostValue; }\n",
+        include_str!("plugin/host_declarations.hk")
+    );
+    static LEGACY: OnceLock<String> = OnceLock::new();
+    match profile {
+        husk::SemanticProfile::Native => NATIVE,
+        husk::SemanticProfile::LegacyJavaScript => LEGACY.get_or_init(legacy_declarations),
+    }
+}
+
+// Historical consumers see zero-parameter JavaScript declarations, including
+// on imported functions. Derive that view from the native signatures.
+fn legacy_declarations() -> String {
+    use husk_ast::{ExternItemKind, ItemKind, ModItemKind};
+    use std::fmt::Write;
+    let source = include_str!("plugin/host_declarations.hk");
+    let declarations = husk_parser::parse_str(source)
+        .file
+        .expect("embedded host declarations");
+    let mut legacy = String::from("type Json = JsValue;\n");
+    for item in declarations.items {
+        let ItemKind::ExternBlock { items, .. } = item.kind else {
+            legacy.push_str(&source[item.span.range].replace("HostValue", "Json"));
+            legacy.push('\n');
+            continue;
+        };
+        legacy.push_str("extern \"red\" {\n");
+        for item in items {
+            let ExternItemKind::Mod { binding, items, .. } = item.kind else {
+                unreachable!("host module")
+            };
+            writeln!(legacy, "mod global {} {{", binding.name).unwrap();
+            for function in items {
+                let ModItemKind::Fn { name, ret_type, .. } = function.kind;
+                write!(legacy, "fn {}()", name.name).unwrap();
+                if let Some(ty) = ret_type {
+                    let ty = match name.name.as_str() {
+                        "blend_color" => "String".to_owned(),
+                        "request" => "JsValue".to_owned(),
+                        _ => ty.to_string().replace("HostValue", "JsValue"),
+                    };
+                    write!(legacy, " -> {ty}").unwrap();
+                }
+                legacy.push_str(";\n");
+            }
+            legacy.push_str("}\n");
+        }
+        legacy.push_str("}\n");
+    }
+    legacy
+}
 
 static THEMES: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/themes");
 static PLUGINS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/plugins");
 
-const BUNDLED_PLUGIN_SCHEME: &str = "red-bundled";
+pub(crate) const BUNDLED_ASSET_PREFIX: &str = "red-bundled:///";
 const STARTER_CONFIG_HEADER: &str = "# Red user config.\n# Defaults are built into this version of red.\n# Uncomment settings below to override them.\n# Uncomment the matching table header, such as [keys.normal], with any setting inside it.\n\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -262,7 +338,7 @@ pub fn bundled_plugin_specifier(name: &str) -> Option<String> {
     let path = safe_relative_path(name)?;
     PLUGINS
         .get_file(path)
-        .map(|_| format!("{BUNDLED_PLUGIN_SCHEME}:///plugins/{path}"))
+        .map(|_| format!("{BUNDLED_ASSET_PREFIX}plugins/{path}"))
 }
 
 pub(crate) fn lua_tests(id: &str) -> Vec<(String, String)> {
@@ -298,15 +374,33 @@ pub(crate) fn lua_sources() -> Vec<(&'static Path, &'static str)> {
     result
 }
 
+/// A single-file plugin can keep its package manifest alongside its source.
+pub(crate) fn script_manifest(script: &Path) -> PathBuf {
+    script.with_extension("red-plugin.toml")
+}
+
+pub(crate) fn bundled_plugin_manifest(specifier: &str) -> Option<&'static str> {
+    let name = bundled_plugin_name(specifier)?;
+    PLUGINS
+        .get_file(script_manifest(Path::new(name)))?
+        .contents_utf8()
+}
+
 /// Resolves a private bundled plugin URI back to embedded source.
 pub fn bundled_plugin_contents(specifier: &str) -> Option<&'static str> {
-    let path = specifier.strip_prefix(&format!("{BUNDLED_PLUGIN_SCHEME}:///plugins/"))?;
+    let path = bundled_plugin_name(specifier)?;
     embedded_contents(RuntimeAssetKind::Plugin, path)
 }
 
 /// Returns whether a specifier uses Red's private embedded-plugin scheme.
 pub fn is_bundled_plugin_specifier(specifier: &str) -> bool {
-    specifier.starts_with(&format!("{BUNDLED_PLUGIN_SCHEME}:///plugins/"))
+    bundled_plugin_name(specifier).is_some()
+}
+
+fn bundled_plugin_name(specifier: &str) -> Option<&str> {
+    specifier
+        .strip_prefix(BUNDLED_ASSET_PREFIX)?
+        .strip_prefix("plugins/")
 }
 
 /// Lists effective assets and all lower-precedence shadowed sources.
@@ -496,7 +590,11 @@ pub fn eject_runtime_asset(asset: &str, config_dir: &Path, force: bool) -> anyho
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&target, contents)?;
+    if kind == RuntimeAssetKind::Plugin {
+        plugin_manifest::eject(&source, &target, &contents, force)?;
+    } else {
+        fs::write(&target, contents)?;
+    }
     Ok(target)
 }
 

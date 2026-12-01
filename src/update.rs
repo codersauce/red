@@ -397,12 +397,13 @@ async fn latest_candidate(
     let bytes = download_bytes(client, source.api, MAX_METADATA_BYTES).await?;
     let release: LatestRelease =
         serde_json::from_slice(&bytes).context("latest Red release metadata was invalid")?;
-    select_candidate(&release, current)
+    select_candidate(&release, current, archive_name)
 }
 
 fn select_candidate(
     release: &LatestRelease,
     current: &Version,
+    archive_name: impl FnOnce() -> anyhow::Result<String>,
 ) -> anyhow::Result<Option<Candidate>> {
     anyhow::ensure!(
         !release.draft && !release.prerelease,
@@ -476,22 +477,13 @@ async fn download_bytes(
     url: &str,
     max_size: u64,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut response = client.get(url).send().await?.error_for_status()?;
-    if let Some(length) = response.content_length() {
-        anyhow::ensure!(
-            length <= max_size,
-            "update response exceeded its size limit"
-        );
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        anyhow::ensure!(
-            bytes.len().saturating_add(chunk.len()) <= max_size as usize,
-            "update response exceeded its size limit"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    let response = client.get(url).send().await?.error_for_status()?;
+    crate::download::bytes(
+        response,
+        max_size,
+        "update response exceeded its size limit",
+    )
+    .await
 }
 
 async fn download_exact_bytes(
@@ -517,19 +509,20 @@ async fn download_archive(
         expected_size <= MAX_ARCHIVE_BYTES,
         "release archive exceeded Red's update limit"
     );
-    let mut response = response(client, url, expected_size).await?;
+    let response = response(client, url, expected_size).await?;
     let mut archive = NamedTempFile::new().context("could not create update download")?;
     let mut digest = Sha256::new();
-    let mut received = 0_u64;
-    while let Some(chunk) = response.chunk().await? {
-        received = received.saturating_add(chunk.len() as u64);
-        anyhow::ensure!(
-            received <= MAX_ARCHIVE_BYTES,
-            "release archive was too large"
-        );
-        digest.update(&chunk);
-        archive.write_all(&chunk)?;
-    }
+    let received = crate::download::receive(
+        response,
+        expected_size,
+        "release archive was too large",
+        |chunk| {
+            digest.update(chunk);
+            archive.write_all(chunk)?;
+            Ok(())
+        },
+    )
+    .await?;
     anyhow::ensure!(
         received == expected_size,
         "release archive was truncated (expected {expected_size} bytes, received {received})"
@@ -594,7 +587,7 @@ fn checksum_for(contents: &[u8], archive: &str) -> anyhow::Result<String> {
             "SHA256SUMS.txt contains duplicate {archive} entries"
         );
         anyhow::ensure!(
-            hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            crate::download::valid_sha256(hash),
             "SHA256SUMS.txt contains an invalid digest for {archive}"
         );
         digest = Some(hash.to_ascii_lowercase());
@@ -839,7 +832,7 @@ fn replace_binary(installed: &Path, staged: &Path) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 fn ensure_no_detached_owner(directory: &Path) -> anyhow::Result<()> {
-    if crate::headless::any_session_active(directory)? {
+    if crate::session_ipc::any_session_active(directory)? {
         return Err(
             Deferred("a detached Red session is active; save and stop it before updating").into(),
         );
@@ -861,6 +854,14 @@ mod tests {
     #[cfg(unix)]
     use tokio::io::AsyncWriteExt as _;
 
+    const TEST_ARCHIVE: &str = "red-test.tar.gz";
+    fn select_fixture(
+        release: &LatestRelease,
+        current: &Version,
+    ) -> anyhow::Result<Option<Candidate>> {
+        select_candidate(release, current, || Ok(TEST_ARCHIVE.into()))
+    }
+
     fn release(version: &str) -> LatestRelease {
         LatestRelease {
             tag_name: format!("v{version}"),
@@ -868,7 +869,7 @@ mod tests {
             prerelease: false,
             assets: vec![
                 ReleaseAsset {
-                    name: archive_name().unwrap(),
+                    name: TEST_ARCHIVE.to_owned(),
                     size: 1024,
                 },
                 ReleaseAsset {
@@ -1073,11 +1074,11 @@ mod tests {
     #[test]
     fn latest_stable_release_must_be_strictly_newer() {
         let current = Version::parse("0.8.1").unwrap();
-        assert!(select_candidate(&release("0.8.1"), &current)
+        assert!(select_fixture(&release("0.8.1"), &current)
             .unwrap()
             .is_none());
         assert_eq!(
-            select_candidate(&release("1.0.0"), &current)
+            select_fixture(&release("1.0.0"), &current)
                 .unwrap()
                 .unwrap()
                 .version,
@@ -1086,7 +1087,7 @@ mod tests {
 
         let mut prerelease = release("0.9.0-beta.1");
         prerelease.prerelease = true;
-        assert!(select_candidate(&prerelease, &current).is_err());
+        assert!(select_fixture(&prerelease, &current).is_err());
     }
 
     #[test]
@@ -1094,11 +1095,11 @@ mod tests {
         let current = Version::parse("0.8.1").unwrap();
         let mut missing = release("0.8.2");
         missing.assets.pop();
-        assert!(select_candidate(&missing, &current).is_err());
+        assert!(select_fixture(&missing, &current).is_err());
 
         let mut duplicate = release("0.8.2");
         duplicate.assets.push(duplicate.assets[0].clone());
-        assert!(select_candidate(&duplicate, &current).is_err());
+        assert!(select_fixture(&duplicate, &current).is_err());
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! buffers, transactions, and input still run through the editor.
 use super::super::{PluginRequest, RequestId};
 use super::*;
+use crate::plugin_contract::fixture::RunFixture;
 use serde_json::{json, Value as Json};
 
 #[derive(Default)]
@@ -132,7 +133,7 @@ impl Services {
         let result = match action {
             "SpawnProcess" => {
                 let options: crate::plugin::process::ProcessSpawnOptions = serde_json::from_value(
-                    value_to_json(args.first().context("missing process options")?),
+                    HostValue::to_host_json(args.first().context("missing process options")?),
                 )?;
                 ensure!(
                     self.processes.contains(&options.command),
@@ -310,7 +311,12 @@ impl Runtime {
 }
 
 impl Plugin {
-    pub(crate) async fn run_tests(&self, path: &str, source: &str) -> Result<Vec<String>> {
+    pub(crate) async fn run_tests(
+        &self,
+        path: &str,
+        source: &str,
+        run_fixture: RunFixture,
+    ) -> Result<Vec<String>> {
         let context: Table = self
             .lua
             .load(
@@ -330,11 +336,9 @@ impl Plugin {
                 if thread.status() == ThreadStatus::Finished {
                     break;
                 }
-                let fixture = serde_json::from_value(value_to_json(&from_lua(&self.lua, res)?))?;
-                let report = Box::pin(crate::editor::plugin_fixture::run(
-                    &self.name, path, source, fixture,
-                ))
-                .await?;
+                let fixture =
+                    serde_json::from_value(HostValue::to_host_json(&from_lua(&self.lua, res)?))?;
+                let report = run_fixture(&self.name, path, source, fixture).await?;
                 arg = self.lua.to_value(&report)?;
             }
             ensure!(
