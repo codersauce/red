@@ -42,8 +42,13 @@ pub(super) fn manage(op: Operation, root: &Option<PathBuf>) -> Result<Value> {
     };
     let mut result = Vec::new();
     for (name, guide) in GUIDES {
-        let front = guide.split_once("\n---\n").unwrap().0;
-        let stub=format!("{front}\n---\n\nRun \x60red plugin skill show {name}\x60 and follow the guide from the target Red binary.\n");
+        let guide = guide.replace("\r\n", "\n");
+        let (front, _) = guide
+            .split_once("\n---\n")
+            .with_context(|| format!("missing front matter in the embedded {name} guide"))?;
+        let stub = format!(
+            "{front}\n---\n\nRun `red plugin skill show {name}` and follow the guide from the target Red binary.\n"
+        );
         let path = dir.join(format!("red-plugin-{name}")).join("SKILL.md");
         let state = if path.is_symlink() || path.parent().unwrap().is_symlink() {
             "custom"

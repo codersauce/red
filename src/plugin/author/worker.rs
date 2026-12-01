@@ -103,7 +103,12 @@ pub(super) async fn worker(path: &Path) -> Result<()> {
         std::env::var_os("RED_PLUGIN_WORKER").is_some(),
         "use red plugin check, test or try"
     );
-    let res = run(serde_json::from_value(read(path)?)?).await;
+    let input = serde_json::from_value(read(path)?)?;
+    // The editor and Lua callbacks can exhaust the Windows executable's 1 MiB
+    // main stack. Build and poll the fixture on a Tokio thread in this child.
+    let res =
+        tokio::task::spawn_blocking(move || tokio::runtime::Handle::current().block_on(run(input)))
+            .await?;
     let out = match res {
         Ok(v) => v,
         Err(err) => json!({"error":format!("{err:#}")}),
