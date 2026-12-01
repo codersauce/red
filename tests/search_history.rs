@@ -265,6 +265,29 @@ async fn middle_of_line_search_edits_preview_and_cancel_restore_origin() {
 }
 
 #[tokio::test]
+async fn reopening_an_ex_prompt_starts_an_editable_draft() {
+    for (text, end) in [
+        ("old", KeyCode::Esc),
+        ("", KeyCode::Backspace),
+        ("", KeyCode::Enter),
+        ("   ", KeyCode::Enter),
+    ] {
+        let mut harness = with_history("original", &[]);
+        key(&mut harness, KeyCode::Char(':')).await;
+        paste(&mut harness, text).await;
+        key(&mut harness, end).await;
+        harness.assert_mode(Mode::Normal);
+
+        key(&mut harness, KeyCode::Char(':')).await;
+        assert_eq!(harness.commandline_text(), "");
+        key(&mut harness, KeyCode::Char('w')).await;
+        assert_eq!(harness.commandline_text(), "w");
+        key(&mut harness, KeyCode::Esc).await;
+        harness.assert_mode(Mode::Normal);
+    }
+}
+
+#[tokio::test]
 async fn command_caret_edits_the_draft_and_escape_preserves_the_buffer() {
     let mut harness = with_history("original", &[]);
     key(&mut harness, KeyCode::Char(':')).await;

@@ -18749,13 +18749,16 @@ impl Editor {
             if matches!(new_mode, Mode::Command) {
                 self.reset_command_history_navigation();
                 self.reset_command_completion();
-                if matches!(
+                let initial = if matches!(
                     old_mode,
                     Mode::Visual | Mode::VisualLine | Mode::VisualBlock
                 ) {
-                    self.command = vimlet::CommandLine::new(vimlet::PromptKind::Ex, "'<,'>")
-                        .expect("single-line Visual range");
-                }
+                    "'<,'>"
+                } else {
+                    ""
+                };
+                self.command = vimlet::CommandLine::new(vimlet::PromptKind::Ex, initial)
+                    .expect("single-line Ex draft");
             }
 
             self.flush_edit_batch_events(runtime).await?;
