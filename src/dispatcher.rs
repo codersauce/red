@@ -1,17 +1,29 @@
-//! Synchronous request and response channels used by the Husk host bridge.
+//! Synchronous request and response channels used by the plugin host bridge.
 //!
 //! [`Dispatcher`] exposes independently clonable channel endpoints behind a shared
 //! receiver lock. The current global plugin dispatcher assumes its channels remain
 //! connected for the process lifetime; send, blocking receive, and poisoned-lock
 //! failures therefore panic rather than representing recoverable plugin errors.
 
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Weak};
+
+struct Envelope<T> {
+    payload: T,
+    generation: Option<Weak<()>>,
+}
+impl<T> Envelope<T> {
+    fn live(self) -> Option<T> {
+        self.generation
+            .is_none_or(|weak| weak.strong_count() != 0)
+            .then_some(self.payload)
+    }
+}
 
 #[allow(unused)]
 /// Paired synchronous channels for host requests and their responses.
 pub struct Dispatcher<T, U> {
-    request_tx: mpsc::Sender<T>,
-    request_rx: Arc<Mutex<mpsc::Receiver<T>>>,
+    request_tx: mpsc::Sender<Envelope<T>>,
+    request_rx: Arc<Mutex<mpsc::Receiver<Envelope<T>>>>,
     response_tx: mpsc::Sender<U>,
     response_rx: Arc<Mutex<mpsc::Receiver<U>>>,
 }
@@ -42,21 +54,40 @@ impl<T, U> Dispatcher<T, U> {
     /// The process-lifetime dispatcher treats a disconnected receiver as a programming
     /// error and panics.
     pub fn send_request(&self, request: T) {
-        self.request_tx.send(request).unwrap();
+        self.send_scoped(request, None);
+    }
+
+    pub(crate) fn send_scoped(&self, payload: T, generation: Option<Weak<()>>) {
+        self.request_tx
+            .send(Envelope {
+                payload,
+                generation,
+            })
+            .unwrap();
     }
 
     /// Blocks until the next request arrives.
     ///
     /// A disconnected channel or poisoned receiver lock panics.
     pub fn recv_request(&self) -> T {
-        self.request_rx.lock().unwrap().recv().unwrap()
+        let rx = self.request_rx.lock().unwrap();
+        loop {
+            if let Some(v) = rx.recv().unwrap().live() {
+                return v;
+            }
+        }
     }
 
     /// Returns the next request without blocking.
     ///
     /// Empty and disconnected channels both return `None`; a poisoned lock panics.
     pub fn try_recv_request(&self) -> Option<T> {
-        self.request_rx.lock().unwrap().try_recv().ok()
+        let rx = self.request_rx.lock().unwrap();
+        loop {
+            if let Some(v) = rx.try_recv().ok()?.live() {
+                return Some(v);
+            }
+        }
     }
 
     /// Enqueues a response, panicking if its receiver has disconnected.

@@ -173,7 +173,7 @@ def run(args, scenario):
                     event_us.append(int(match.group(1)))
                 if match := TIMING.search(line):
                     label, detail, micros = match.groups()
-                    if label in ("notify", "husk:notify") and detail:
+                    if label in ("notify", "husk:notify", "plugin:notify") and detail:
                         label += " " + detail
                     samples[label].append(int(micros))
             result = {

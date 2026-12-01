@@ -1,9 +1,11 @@
 //! Grapheme-safe painting for the existing parsed Markdown span model.
 
 use crate::{
-    editor::RenderBuffer,
-    plugin::markdown::{RenderedTextLine, RenderedTextSpan},
     theme::Style,
+    ui::{
+        markdown::{RenderedTextLine, RenderedTextSpan},
+        RenderBuffer,
+    },
     unicode_utils::{display_width, truncate_display_width},
 };
 
@@ -36,12 +38,14 @@ pub(crate) fn paint_rich_text(
 #[cfg(test)]
 mod tests {
     use crate::{
-        editor::RenderBuffer,
-        plugin::markdown::{
-            RenderedTextLine, RenderedTextLineBreak, RenderedTextSpan, TextPanelLineSelection,
-            TextPanelSpanSelection, TextPanelSpanStyle,
-        },
         theme::Style,
+        ui::{
+            markdown::{
+                RenderedTextLine, RenderedTextLineBreak, RenderedTextSpan, TextPanelLineSelection,
+                TextPanelSpanSelection, TextPanelSpanStyle,
+            },
+            RenderBuffer,
+        },
     };
 
     use super::paint_rich_text;

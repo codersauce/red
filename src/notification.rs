@@ -742,16 +742,7 @@ impl NotificationCenter {
     }
 
     pub fn counts(&self, now: Instant) -> NotificationCounts {
-        let mut counts = NotificationCounts::default();
-        for record in &self.records {
-            counts.total += 1;
-            counts.active += usize::from(record.is_active(now));
-            counts.running += usize::from(record.is_running());
-            counts.unread += usize::from(!record.read);
-            counts.needs_acknowledgment += usize::from(record.needs_acknowledgment(now));
-            counts.unseen += usize::from(record.is_unseen());
-        }
-        counts
+        Self::count(self.records.iter(), now)
     }
 
     pub fn inbox_counts(&self, now: Instant) -> NotificationCounts {
@@ -763,11 +754,19 @@ impl NotificationCenter {
     }
 
     fn count_records(&self, now: Instant, tasks: bool) -> NotificationCounts {
-        let mut counts = NotificationCounts::default();
-        for record in self.records.iter().filter(|record| {
+        let records = self.records.iter().filter(|record| {
             tasks == !matches!(record.state, NotificationState::Notice)
                 && (tasks || !record.is_dismissed())
-        }) {
+        });
+        Self::count(records, now)
+    }
+
+    fn count<'a>(
+        records: impl Iterator<Item = &'a Notification>,
+        now: Instant,
+    ) -> NotificationCounts {
+        let mut counts = NotificationCounts::default();
+        for record in records {
             counts.total += 1;
             counts.active += usize::from(record.is_active(now));
             counts.running += usize::from(record.is_running());

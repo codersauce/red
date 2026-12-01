@@ -10,11 +10,11 @@ use super::{
     wrap_text, ActionBar, ActionPriority, Component, UiAction,
 };
 use crate::{
-    config::KeyAction,
-    editor::{Action, RenderBuffer},
+    action::{Action, KeyAction},
     keyboard::is_word_backspace,
     notification::{MessageAction, NotificationCounts, NotificationId},
     theme::Theme,
+    ui::RenderBuffer,
     unicode_utils::{fit_display_width, truncate_display_width},
 };
 
@@ -247,12 +247,10 @@ impl Component for MessagesPanel {
             y,
             width,
             height,
-            &self.theme.ui_style.dialog,
             BorderStyle::Single,
-            &self.theme,
-        )
-        .with_surface_theme(&self.theme, SurfaceRole::Dialog);
-        dialog.draw(buffer)?;
+            SurfaceRole::Dialog,
+        );
+        dialog.draw(buffer, &self.theme);
 
         if self.view.rows.is_empty() {
             buffer.set_text(

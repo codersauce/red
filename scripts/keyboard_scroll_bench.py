@@ -25,7 +25,7 @@ def summarize(content):
         label, detail, micros = match.group(1), match.group(2) or "", int(match.group(3))
         if label == "event":
             label += " " + ("key" if detail.startswith("Key(") else "other")
-        elif label in ("notify", "drain", "husk:notify", "panel:paint"):
+        elif label in ("notify", "drain", "husk:notify", "plugin:notify", "panel:paint"):
             label += " " + detail.split()[0] if detail else ""
         samples[label].append(micros)
     return {key: base.stats(values) for key, values in samples.items()}

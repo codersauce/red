@@ -1,6 +1,6 @@
 //! Curriculum metadata and editor-native Learn Red exercises.
 
-use crate::editor::{Action, Mode};
+use crate::{action::Action, editing::Mode};
 
 mod workspace;
 pub(crate) use workspace::PracticeWorkspace;

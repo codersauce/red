@@ -1,7 +1,7 @@
 //! List and task marker styles that retain every source character and column.
 
 use crate::{
-    editor::StyleInfo,
+    highlighter::StyleInfo,
     theme::{Style, Theme},
 };
 

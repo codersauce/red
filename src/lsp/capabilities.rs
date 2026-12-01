@@ -44,7 +44,7 @@ pub fn get_client_capabilities_with_options(
                         .preselect_support(true)
                         .tag_support(
                             CompletionItemTag::builder()
-                                .value_set(vec![CompletionItemTagKind::Deprecated])
+                                .value_set(CompletionItemTagKind::ALL.to_vec())
                                 .build(),
                         )
                         .insert_replace_support(false)
@@ -56,10 +56,7 @@ pub fn get_client_capabilities_with_options(
                         )
                         .insert_text_mode_support(
                             InsertTextModeSupport::builder()
-                                .value_set(vec![
-                                    InsertTextMode::AsIs,
-                                    InsertTextMode::AdjustIndentation,
-                                ])
+                                .value_set(InsertTextMode::ALL.to_vec())
                                 .build(),
                         )
                         .label_details_support(true)
@@ -112,34 +109,7 @@ pub fn get_client_capabilities_with_options(
                 .dynamic_registration(false)
                 .symbol_kind(
                     SymbolKindCapability::builder()
-                        .value_set(vec![
-                            SymbolKind::File,
-                            SymbolKind::Module,
-                            SymbolKind::Namespace,
-                            SymbolKind::Package,
-                            SymbolKind::Class,
-                            SymbolKind::Method,
-                            SymbolKind::Property,
-                            SymbolKind::Field,
-                            SymbolKind::Constructor,
-                            SymbolKind::Enum,
-                            SymbolKind::Interface,
-                            SymbolKind::Function,
-                            SymbolKind::Variable,
-                            SymbolKind::Constant,
-                            SymbolKind::String,
-                            SymbolKind::Number,
-                            SymbolKind::Boolean,
-                            SymbolKind::Array,
-                            SymbolKind::Object,
-                            SymbolKind::Key,
-                            SymbolKind::Null,
-                            SymbolKind::EnumMember,
-                            SymbolKind::Struct,
-                            SymbolKind::Event,
-                            SymbolKind::Operator,
-                            SymbolKind::TypeParameter,
-                        ])
+                        .value_set(SymbolKind::ALL.to_vec())
                         .build(),
                 )
                 .hierarchical_document_symbol_support(true)
@@ -344,7 +314,7 @@ pub fn get_client_capabilities_with_options(
                 .related_information(true)
                 .tag_support(
                     DiagnosticTagSupport::builder()
-                        .value_set(vec![DiagnosticTag::Unnecessary, DiagnosticTag::Deprecated])
+                        .value_set(DiagnosticTag::ALL.to_vec())
                         .build(),
                 )
                 .version_support(false)
@@ -374,34 +344,7 @@ pub fn get_client_capabilities_with_options(
                 .dynamic_registration(false)
                 .symbol_kind(
                     SymbolKindCapability::builder()
-                        .value_set(vec![
-                            SymbolKind::File,
-                            SymbolKind::Module,
-                            SymbolKind::Namespace,
-                            SymbolKind::Package,
-                            SymbolKind::Class,
-                            SymbolKind::Method,
-                            SymbolKind::Property,
-                            SymbolKind::Field,
-                            SymbolKind::Constructor,
-                            SymbolKind::Enum,
-                            SymbolKind::Interface,
-                            SymbolKind::Function,
-                            SymbolKind::Variable,
-                            SymbolKind::Constant,
-                            SymbolKind::String,
-                            SymbolKind::Number,
-                            SymbolKind::Boolean,
-                            SymbolKind::Array,
-                            SymbolKind::Object,
-                            SymbolKind::Key,
-                            SymbolKind::Null,
-                            SymbolKind::EnumMember,
-                            SymbolKind::Struct,
-                            SymbolKind::Event,
-                            SymbolKind::Operator,
-                            SymbolKind::TypeParameter,
-                        ])
+                        .value_set(SymbolKind::ALL.to_vec())
                         .build(),
                 )
                 .build(),

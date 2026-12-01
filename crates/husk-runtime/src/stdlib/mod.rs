@@ -2,6 +2,7 @@
 
 mod arrays;
 mod numbers;
+pub(crate) use numbers::{Arithmetic, exact_f64};
 mod strings;
 mod variants;
 
@@ -191,17 +192,10 @@ pub(super) fn call_method(
         StdIntrinsic::Result(operation) => variants::call_result(operation, &call),
         StdIntrinsic::Range(operation) => variants::call_range(operation, &call),
         StdIntrinsic::Into => numbers::call_into(&call),
-        StdIntrinsic::TryInto => numbers::call_try_into(&call),
+        StdIntrinsic::TryInto => numbers::convert_fallible(&call, "try_into"),
         StdIntrinsic::Function(_) | StdIntrinsic::ArrayHigherOrder(_) => {
             anyhow::bail!("standard-library operation requires a runtime callback adapter")
         }
-    }
-}
-
-pub(super) fn option_value(value: Option<Value>) -> Value {
-    match value {
-        Some(value) => crate::enum_variant_value("Option", "Some", vec![value]),
-        None => crate::enum_variant_value("Option", "None", Vec::new()),
     }
 }
 

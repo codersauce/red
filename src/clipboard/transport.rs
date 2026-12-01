@@ -6,8 +6,8 @@ use anyhow::{bail, ensure};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 
+use super::ClipboardConfig;
 use super::{ClipboardProvider, CopyOutcome, NativeClipboardProvider};
-use crate::config::ClipboardConfig;
 
 const MAX_OSC52_BYTES: usize = 256 * 1024;
 

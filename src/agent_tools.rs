@@ -1,5 +1,7 @@
 //! Strict editor-tool contract shared by Red and Codex dynamic tools.
 
+use crate::unicode_utils::edits::{CoincidentInsertions, Replacement, ResolvedTextEdits};
+use husk_ast::source::{utf16_byte_ranges, PositionError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
@@ -10,7 +12,28 @@ use tokio::{
     time::timeout,
 };
 
-use crate::codex::CodexToolHost;
+#[async_trait]
+/// Editor operations exposed to bounded Codex dynamic tools.
+pub trait CodexToolHost: Send + 'static {
+    /// Reads authoritative visible contents for one session.
+    async fn read_file(
+        &mut self,
+        session_id: &str,
+        path: &str,
+        start_line: usize,
+        line_count: usize,
+    ) -> anyhow::Result<Value>;
+    /// Replaces complete contents through the editor and persists them.
+    async fn write_file(
+        &mut self,
+        session_id: &str,
+        path: &str,
+        expected_revision: u64,
+        content: String,
+    ) -> anyhow::Result<Value>;
+    /// Dispatches an editor-owned semantic tool request.
+    async fn editor_tool(&mut self, request: EditorToolRequest) -> anyhow::Result<Value>;
+}
 
 /// Maximum number of edits accepted in one atomic editor operation.
 pub const MAX_EDITOR_EDITS: usize = 128;
@@ -137,6 +160,20 @@ pub enum EditorActionName {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditorToolCall {
+    /// Read installed Lua SDK help, recipes or workflow guidance.
+    PluginHelp { query: String },
+    /// Validate a workspace Lua package in a disposable worker.
+    PluginCheck {
+        path: String,
+        #[serde(default)]
+        tests: bool,
+    },
+    /// List granted commands or call one against a read-only snapshot.
+    PluginCommand {
+        owner: Option<String>,
+        command: Option<String>,
+        args: Option<Value>,
+    },
     /// Inspect routing and negotiated capabilities without moving editor focus.
     LspStatus { path: String },
     /// Read known diagnostics, optionally refreshing one already-open file.
@@ -331,6 +368,13 @@ impl EditorToolCall {
             Self::ApplyEdits { path, edits, .. } => {
                 format!("Editing {path} ({} change(s))", edits.len())
             }
+            Self::PluginHelp { query } => format!("Looking up Red plugin API {query}"),
+            Self::PluginCheck { path, .. } => format!("Checking Red plugin {path}"),
+            Self::PluginCommand {
+                command: Some(name),
+                ..
+            } => format!("Running read-only plugin command {name}"),
+            Self::PluginCommand { .. } => "Listing granted plugin commands".to_owned(),
             Self::RunEditorAction { action } => format!("Running editor action {action:?}"),
         }
     }
@@ -630,7 +674,7 @@ pub fn editor_tool_schemas(schema_key: &str) -> Vec<Value> {
             Value::Object(tool)
         })
         .collect::<Vec<_>>();
-    let lsp_definitions = [
+    let additional_tools = [
         ("lsp_status", "Inspect a file's language-server status and supported operations. Does not start a server. Use read_file first to open and synchronize a document.", json!({"path": {"type": "string"}}), vec!["path"]),
         ("lsp_diagnostics", "Read bounded diagnostics for a file, open buffers, or known workspace reports. Workspace results are not a complete project check. For refresh, scope must be file and read_file must have opened it. wait_ms (0..20000) waits for a new push-only report; it never saves. Continue using expected_generation; restart at offset 0 if it changes.", json!({
             "scope": {"type": "string", "enum": ["file", "open_buffers", "workspace"]},
@@ -645,8 +689,11 @@ pub fn editor_tool_schemas(schema_key: &str) -> Vec<Value> {
         ("lsp_prepare_rename", "Check whether an already-read symbol can be renamed. Positions are zero-based UTF-16. An unsupported prepare operation does not necessarily mean rename is unsupported.", json!({"path": {"type": "string"}, "position": position, "expected_revision": {"type": "integer", "minimum": 0}}), vec!["path", "position", "expected_revision"]),
         ("lsp_preview_rename", "Preview a semantic rename across workspace files. Read the source first and pass its revision. Returns a bounded diff and a session-owned plan_id valid for 120 seconds while captured documents remain unchanged. Does not edit or save.", json!({"path": {"type": "string"}, "position": position, "expected_revision": {"type": "integer", "minimum": 0}, "new_name": {"type": "string", "minLength": 1, "maxLength": 256}}), vec!["path", "position", "expected_revision", "new_name"]),
         ("lsp_apply_edit", "Apply a previously returned rename plan once, after revalidating all targets. Updates visible buffers and undo history but NEVER saves files. Report unsaved changes to the user. Expired or stale plans require a new preview.", json!({"plan_id": {"type": "string"}}), vec!["plan_id"]),
+        ("plugin_help","Discover Red's installed Lua API. Search by intent, symbol or Husk action. Use query 'skill author' or 'skill port' for a guide, or 'example picker' for a runnable example and test. Other examples include command, edit, debounce, model and agent.",json!({"query":{"type":"string","maxLength":128}}),vec!["query"]),
+        ("plugin_check","Check a workspace Lua package or loose .lua file using editor contents. Set tests to true to exercise its red.test scenarios in a disposable editor. Returns source revisions.",json!({"path":{"type":"string"},"tests":{"type":"boolean"}}),vec!["path"]),
+        ("plugin_command","With no arguments, list active read-only Lua commands granted in this editor. To invoke a command, provide its owner, command and typed args object. Runs a copy against a filtered snapshot.",json!({"owner":{"type":"string"},"command":{"type":"string"},"args":{"type":"object"}}),vec![]),
     ];
-    for (name, description, properties, required) in lsp_definitions {
+    for (name, description, properties, required) in additional_tools {
         let mut tool = json!({"type": "function", "name": name, "description": description});
         tool[schema_key] = json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
         tools.push(tool);
@@ -662,64 +709,45 @@ pub fn apply_text_edits(contents: &str, edits: &[EditorTextEdit]) -> anyhow::Res
         "editor edit list exceeds {MAX_EDITOR_EDITS} entries"
     );
 
-    let mut resolved = edits
-        .iter()
-        .map(|edit| {
-            anyhow::ensure!(
-                !edit.new_text.contains('\0'),
-                "editor edit text cannot contain NUL bytes"
-            );
-            let start = utf16_byte_offset(contents, edit.start)?;
-            let end = utf16_byte_offset(contents, edit.end)?;
-            anyhow::ensure!(start <= end, "editor edit end precedes its start");
-            Ok((start, end, edit.new_text.as_str()))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    resolved.sort_by_key(|(start, end, _)| (*start, *end));
-    for pair in resolved.windows(2) {
+    let ranges = utf16_byte_ranges(
+        contents,
+        edits
+            .iter()
+            .map(|edit| [edit.start, edit.end].map(|p| (p.line, p.character))),
+    );
+    let mut replacements = Vec::with_capacity(edits.len());
+    for (edit, [start, end]) in edits.iter().zip(ranges) {
         anyhow::ensure!(
-            pair[0].1 <= pair[1].0 && (pair[0].0 != pair[1].0 || pair[0].1 != pair[1].1),
-            "editor edits overlap or share an ambiguous insertion point"
+            !edit.new_text.contains('\0'),
+            "editor edit text cannot contain NUL bytes"
         );
+        let start = start.map_err(position_error)?;
+        let end = end.map_err(position_error)?;
+        anyhow::ensure!(start <= end, "editor edit end precedes its start");
+        replacements.push(Replacement {
+            bytes: start..end,
+            text: &edit.new_text,
+        });
     }
-
-    let mut output = contents.to_string();
-    for (start, end, replacement) in resolved.into_iter().rev() {
-        output.replace_range(start..end, replacement);
-    }
-    Ok(output)
+    let batch = ResolvedTextEdits::prepare(contents, replacements, CoincidentInsertions::Reject)
+        .ok_or_else(|| {
+            anyhow::anyhow!("editor edits overlap or share an ambiguous insertion point")
+        })?;
+    Ok(batch.apply())
 }
 
 /// Convert a zero-based UTF-16 position to a byte offset and reject split surrogates.
 pub fn utf16_byte_offset(contents: &str, position: EditorPosition) -> anyhow::Result<usize> {
-    let mut line_start = 0usize;
-    let mut lines = contents.split('\n');
-    for _ in 0..position.line {
-        let line = lines
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("editor position line is out of bounds"))?;
-        line_start = line_start.saturating_add(line.len() + 1);
-    }
-    let line = lines
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("editor position line is out of bounds"))?;
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    let mut utf16 = 0usize;
-    for (byte, character) in line.char_indices() {
-        if utf16 == position.character {
-            return Ok(line_start + byte);
-        }
-        utf16 += character.len_utf16();
-        anyhow::ensure!(
-            utf16 <= position.character,
-            "editor position splits a UTF-16 surrogate pair"
-        );
-    }
-    anyhow::ensure!(
-        utf16 == position.character,
-        "editor position character is out of bounds"
-    );
-    Ok(line_start + line.len())
+    husk_ast::source::utf16_byte_offset(contents, position.line, position.character)
+        .map_err(position_error)
+}
+
+fn position_error(error: PositionError) -> anyhow::Error {
+    anyhow::anyhow!(match error {
+        PositionError::MissingLine => "editor position line is out of bounds",
+        PositionError::OutsideLine => "editor position character is out of bounds",
+        PositionError::SplitSurrogate => "editor position splits a UTF-16 surrogate pair",
+    })
 }
 
 #[cfg(test)]
@@ -734,7 +762,7 @@ mod tests {
     fn tool_schemas_are_strict_and_bounded() {
         for schema_key in ["parameters", "inputSchema"] {
             let tools = editor_tool_schemas(schema_key);
-            assert_eq!(tools.len(), 13);
+            assert_eq!(tools.len(), 16);
             assert!(tools
                 .iter()
                 .all(|tool| tool[schema_key]["additionalProperties"] == false));

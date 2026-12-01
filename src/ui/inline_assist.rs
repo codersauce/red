@@ -1,22 +1,25 @@
 //! Cursor-anchored prompt and result controls for bounded inline code edits.
 
+#[cfg(test)]
+use crate::editor::Editor;
 use std::time::Instant;
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor, Mode, RenderBuffer},
+    action::{Action, KeyAction},
+    editing::Mode,
     keyboard::is_word_backspace,
     text_layout::{LayoutOptions, TextLayout},
-    theme::{Style, Theme},
+    theme::Theme,
+    ui::RenderBuffer,
     unicode_utils::{grapheme_len, truncate_display_width},
 };
 
 use super::{
     dialog::{BorderStyle, Dialog, SurfaceRole},
     first_prompt_line, spinner_frame, wrap_text, ActionBar, ActionPriority, Component,
-    OverlayLayout, PromptBuffer, ScreenRect, UiAction, SPINNER_FRAME_INTERVAL_MS,
+    OverlayLayout, PromptBuffer, UiAction, SPINNER_FRAME_INTERVAL_MS,
 };
 
 const MAX_WIDTH: usize = 72;
@@ -46,7 +49,6 @@ pub struct InlineAssistPopup {
     navigation: Option<(uuid::Uuid, usize, usize)>,
     layout: OverlayLayout,
     dialog: Dialog,
-    style: Style,
     theme: Theme,
     spinner_started: Instant,
     spinner_frame: u64,
@@ -60,61 +62,15 @@ impl InlineAssistPopup {
             y,
             width,
             &self.theme,
-            &self.style,
+            &self.theme.ui_style.dialog,
         );
     }
-    pub fn new(editor: &Editor, scope: impl Into<String>, state: InlineAssistPopupState) -> Self {
-        let local_anchor = editor.cursor_position();
-        let anchor = editor.render_cursor_position().unwrap_or(local_anchor);
-        let viewport_y_offset = anchor.1.saturating_sub(local_anchor.1);
-        Self::new_in_layout(
-            editor,
-            scope,
-            state,
-            OverlayLayout {
-                viewport: ScreenRect {
-                    x: 0,
-                    y: 0,
-                    width: editor.vwidth(),
-                    height: editor.vheight().saturating_add(viewport_y_offset),
-                },
-                anchor,
-                avoid_rows: None,
-                protected_rows: None,
-            },
-        )
-    }
 
-    #[cfg(test)]
-    pub(crate) fn new_avoiding_rows(
-        editor: &Editor,
-        scope: impl Into<String>,
-        state: InlineAssistPopupState,
-        avoid_rows: Option<(usize, usize)>,
-    ) -> Self {
-        let local_anchor = editor.cursor_position();
-        let anchor = editor.render_cursor_position().unwrap_or(local_anchor);
-        let viewport_y_offset = anchor.1.saturating_sub(local_anchor.1);
-        Self::new_in_layout(
-            editor,
-            scope,
-            state,
-            OverlayLayout {
-                viewport: ScreenRect {
-                    x: 0,
-                    y: 0,
-                    width: editor.vwidth(),
-                    height: editor.vheight().saturating_add(viewport_y_offset),
-                },
-                anchor,
-                avoid_rows,
-                protected_rows: None,
-            },
-        )
-    }
-
-    pub(crate) fn new_in_layout(
-        editor: &Editor,
+    pub(crate) fn for_layout(
+        theme: &Theme,
+        history: Vec<String>,
+        navigation: Option<(uuid::Uuid, usize, usize)>,
+        context_label: Option<String>,
         scope: impl Into<String>,
         state: InlineAssistPopupState,
         layout: OverlayLayout,
@@ -124,18 +80,11 @@ impl InlineAssistPopup {
             InlineAssistPopupState::Prompt { initial, .. } => initial.clone(),
             _ => String::new(),
         };
-        let prompt = PromptBuffer::with_history(&initial, editor.inline_prompt_history());
-        let navigation = (!matches!(state, InlineAssistPopupState::Prompt { .. }))
-            .then(|| editor.current_inline_navigation())
-            .flatten();
+        let prompt = PromptBuffer::with_history(&initial, history);
         let width = Self::content_width(layout.viewport.width);
-        let context_label = matches!(state, InlineAssistPopupState::Prompt { .. })
-            .then(|| editor.inline_comment_context_label())
-            .flatten();
         let desired_height =
             Self::content_height(&state, &prompt, width) + usize::from(context_label.is_some());
         let (x, y, height) = Self::geometry(layout, width, desired_height);
-        let style = editor.theme.ui_style.dialog.clone();
         let title = navigation.map_or_else(
             || format!("Inline assist · {scope}"),
             |(_, ordinal, count)| format!("Inline assist · {scope} · inline {ordinal} of {count}"),
@@ -146,11 +95,9 @@ impl InlineAssistPopup {
             y,
             width,
             height,
-            &style,
             BorderStyle::Rounded,
-            &editor.theme,
-        )
-        .with_surface_theme(&editor.theme, SurfaceRole::Dialog);
+            SurfaceRole::Dialog,
+        );
         Self {
             state,
             prompt,
@@ -160,8 +107,7 @@ impl InlineAssistPopup {
             navigation,
             layout,
             dialog,
-            style,
-            theme: editor.theme.clone(),
+            theme: theme.clone(),
             spinner_started: Instant::now(),
             spinner_frame: 0,
         }
@@ -314,11 +260,11 @@ impl InlineAssistPopup {
                 x,
                 self.dialog.y + 1,
                 &truncate_display_width("What should happen to this draft?", width),
-                &self.style,
+                &self.theme.ui_style.dialog,
             );
         }
         let selected_style = self.theme.selected_style(
-            &self.style,
+            &self.theme.ui_style.dialog,
             &self.theme.ui_style.picker_selected_item,
             crate::theme::SelectionForegroundPriority::Selection,
         );
@@ -328,7 +274,7 @@ impl InlineAssistPopup {
             let style = if selected {
                 &selected_style
             } else {
-                &self.style
+                &self.theme.ui_style.dialog
             };
             let label = format!("{} {label}", if selected { "›" } else { " " });
             let label = crate::unicode_utils::fit_display_width(&label, width);
@@ -381,23 +327,6 @@ impl InlineAssistPopup {
         let offset = layout.nearest_offset_on_row(row, column)?;
         self.prompt.set_cursor(offset);
         Self::refresh_action()
-    }
-
-    fn inside(&self, column: usize, row: usize) -> bool {
-        (self.dialog.x
-            ..self
-                .dialog
-                .x
-                .saturating_add(self.dialog.width)
-                .saturating_add(2))
-            .contains(&column)
-            && (self.dialog.y
-                ..self
-                    .dialog
-                    .y
-                    .saturating_add(self.dialog.height)
-                    .saturating_add(2))
-                .contains(&row)
     }
 
     fn advance_spinner(&mut self, now: Instant) -> bool {
@@ -539,7 +468,7 @@ impl Component for InlineAssistPopup {
         actions
     }
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         if self.close_choice.is_some() {
             self.draw_close_choice(buffer);
             return Ok(());
@@ -559,7 +488,7 @@ impl Component for InlineAssistPopup {
                             self.context_label.as_deref().unwrap_or_default(),
                             width,
                         ),
-                        &self.style,
+                        &self.theme.ui_style.dialog,
                     );
                 }
                 let prompt_y = y + self.context_rows();
@@ -584,14 +513,14 @@ impl Component for InlineAssistPopup {
                                 x,
                                 prompt_y.saturating_add(offset),
                                 marker,
-                                &self.style,
+                                &self.theme.ui_style.dialog,
                             );
                         }
                         buffer.set_text(
                             x.saturating_add(inset),
                             prompt_y.saturating_add(offset),
                             &row.text,
-                            &self.style,
+                            &self.theme.ui_style.dialog,
                         );
                     }
                 }
@@ -610,7 +539,12 @@ impl Component for InlineAssistPopup {
                     spinner_frame(self.spinner_frame.saturating_mul(SPINNER_FRAME_INTERVAL_MS))
                 );
                 if self.dialog.height > 0 {
-                    buffer.set_text(x, y, &truncate_display_width(&message, width), &self.style);
+                    buffer.set_text(
+                        x,
+                        y,
+                        &truncate_display_width(&message, width),
+                        &self.theme.ui_style.dialog,
+                    );
                 }
                 if self.dialog.height > 1 {
                     self.draw_actions(buffer, x, y.saturating_add(1), width);
@@ -623,7 +557,12 @@ impl Component for InlineAssistPopup {
                     "Result ready · not applied"
                 };
                 if self.dialog.height > 0 {
-                    buffer.set_text(x, y, &truncate_display_width(message, width), &self.style);
+                    buffer.set_text(
+                        x,
+                        y,
+                        &truncate_display_width(message, width),
+                        &self.theme.ui_style.dialog,
+                    );
                 }
                 if self.dialog.height > 1 {
                     self.draw_actions(buffer, x, y.saturating_add(self.dialog.height - 1), width);
@@ -637,7 +576,12 @@ impl Component for InlineAssistPopup {
                     (false, count) => format!("Added {count} inline comment(s) · code unchanged"),
                 };
                 if self.dialog.height > 0 {
-                    buffer.set_text(x, y, &truncate_display_width(&message, width), &self.style);
+                    buffer.set_text(
+                        x,
+                        y,
+                        &truncate_display_width(&message, width),
+                        &self.theme.ui_style.dialog,
+                    );
                 }
                 if self.dialog.height > 1 {
                     self.draw_actions(buffer, x, y.saturating_add(1), width);
@@ -671,7 +615,7 @@ impl Component for InlineAssistPopup {
                             },
                             width,
                         ),
-                        &self.style,
+                        &self.theme.ui_style.dialog,
                     );
                 }
                 let message_height = self.dialog.height.saturating_sub(2);
@@ -681,7 +625,12 @@ impl Component for InlineAssistPopup {
                     .take(message_height)
                     .enumerate()
                 {
-                    buffer.set_text(x, y.saturating_add(1 + offset), row, &self.style);
+                    buffer.set_text(
+                        x,
+                        y.saturating_add(1 + offset),
+                        row,
+                        &self.theme.ui_style.dialog,
+                    );
                 }
                 if self.dialog.height > 1 {
                     self.draw_actions(
@@ -714,8 +663,6 @@ impl Component for InlineAssistPopup {
     }
 
     fn set_theme(&mut self, theme: &Theme) {
-        self.style = theme.ui_style.dialog.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
         self.theme = theme.clone();
     }
 
@@ -743,7 +690,10 @@ impl Component for InlineAssistPopup {
         }
         if let Event::Mouse(mouse) = event {
             if matches!(mouse.kind, MouseEventKind::Down(_))
-                && !self.inside(mouse.column as usize, mouse.row as usize)
+                && !self
+                    .dialog
+                    .bounds()
+                    .contains(mouse.column as usize, mouse.row as usize)
             {
                 return Some(KeyAction::Single(Action::HideInlineAssist));
             }
@@ -966,9 +916,11 @@ impl Component for InlineAssistPopup {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::ScreenRect;
     use crossterm::event::{KeyEvent, KeyModifiers};
 
     use super::*;
+    use crate::theme::Style;
     use crate::{buffer::Buffer, config::Config, lsp::LspManager};
 
     fn editor() -> Editor {

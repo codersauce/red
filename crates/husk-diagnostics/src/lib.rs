@@ -10,7 +10,7 @@ use husk_ast::Span;
 pub struct SourceFile {
     name: Arc<str>,
     text: Arc<str>,
-    line_starts: Arc<[usize]>,
+    lines: husk_ast::source::LineIndex,
 }
 
 impl SourceFile {
@@ -18,17 +18,8 @@ impl SourceFile {
     pub fn new(name: impl Into<Arc<str>>, text: impl Into<Arc<str>>) -> Self {
         let name = name.into();
         let text = text.into();
-        let mut line_starts = vec![0];
-        for (index, byte) in text.bytes().enumerate() {
-            if byte == b'\n' {
-                line_starts.push(index + 1);
-            }
-        }
-        Self {
-            name,
-            text,
-            line_starts: line_starts.into(),
-        }
+        let lines = husk_ast::source::LineIndex::new(&text);
+        Self { name, text, lines }
     }
 
     #[must_use]
@@ -44,8 +35,8 @@ impl SourceFile {
     #[must_use]
     pub fn location(&self, offset: usize) -> Location {
         let offset = offset.min(self.text.len());
-        let line_index = self.line_starts.partition_point(|start| *start <= offset) - 1;
-        let line_start = self.line_starts[line_index];
+        let line_index = self.lines.line_at(offset);
+        let line_start = self.lines.line_range(line_index).unwrap().start;
         let column = self.text[line_start..offset].chars().count() + 1;
         Location {
             line: line_index + 1,
@@ -55,13 +46,7 @@ impl SourceFile {
 
     fn line(&self, line_number: usize) -> &str {
         let index = line_number.saturating_sub(1);
-        let start = self.line_starts[index];
-        let end = self
-            .line_starts
-            .get(index + 1)
-            .copied()
-            .unwrap_or(self.text.len());
-        self.text[start..end].trim_end_matches(['\r', '\n'])
+        self.text[self.lines.line_range(index).unwrap()].trim_end_matches(['\r', '\n'])
     }
 }
 

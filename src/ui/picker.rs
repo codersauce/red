@@ -9,14 +9,18 @@
 //! owner and never applied directly by this module.
 
 use super::picker_items::PickerItems;
+use crate::ui::PickerSource;
 
+pub use crate::plugin_contract::dialogs::{
+    LegacyPickerOptions, PickerIcon, PickerItem, PickerItemLayout, PickerKeyAction, PickerOptions,
+    PickerPresentation, PickerPreview, PickerUpdate,
+};
 use crossterm::event::{
     self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use fuzzy_matcher::skim::SkimMatcherV2;
 use rayon::prelude::*;
 use ropey::{Rope, RopeSlice};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
@@ -31,13 +35,14 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
+    action::{Action, KeyAction},
     color::Color,
-    config::{KeyAction, PickerIconStyle, PickerIconsConfig, PickerInputPosition},
-    editor::{Action, Editor, PickerCallback, RenderBuffer, StyleInfo},
-    highlighter::{Highlighter, LanguageRegistry},
+    config::{PickerIconStyle, PickerIconsConfig, PickerInputPosition},
+    highlighter::{style_info_to_highlight_spans, HighlightSpan, Highlighter, LanguageRegistry},
     keyboard::is_word_backspace,
-    plugin::PickerHandle,
+    plugin_contract::dialogs::{PickerCallback, PickerHandle},
     theme::{SelectionForegroundPriority, Style, Theme},
+    ui::RenderBuffer,
     unicode_utils::{
         byte_to_char, char_slice, delete_last_word, display_width, fit_display_width,
         is_printable_ascii, truncate_display_width,
@@ -140,45 +145,6 @@ const INTRINSIC_FOOTER_GAP: usize = 4;
 const BADGE_DIVIDER_LEAD: usize = 1;
 const RESET_FILTERS_BUTTON: &str = " F6 Reset filters ";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub struct PickerItem {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<PickerIcon>,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub annotation: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    #[serde(default)]
-    pub data: Value,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub matches: Vec<[usize; 2]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub detail_matches: Vec<[usize; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preview: Option<PickerPreview>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", untagged)]
-pub enum PickerIcon {
-    Text(String),
-    Styled {
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        role: Option<String>,
-    },
-    Symbol {
-        kind: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        role: Option<String>,
-    },
-}
-
 impl PickerIcon {
     fn text(&self, style: PickerIconStyle) -> &str {
         match self {
@@ -195,116 +161,13 @@ impl PickerIcon {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", untagged)]
-pub enum PickerPreview {
-    Text {
-        text: String,
-        #[serde(default)]
-        language: Option<String>,
-    },
-    Location {
-        path: String,
-        #[serde(default)]
-        line: Option<usize>,
-        #[serde(default)]
-        column: Option<usize>,
-        /// UTF-8 byte ranges on the focused line.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        matches: Vec<[usize; 2]>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub struct PickerKeyAction {
-    pub key: String,
-    #[serde(alias = "id")]
-    pub action: String,
-    #[serde(default)]
-    pub label: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub struct PickerOptions {
-    #[serde(default)]
-    pub external_filter: bool,
-    #[serde(default)]
-    pub placeholder: Option<String>,
-    #[serde(default)]
-    pub initial_query: String,
-    #[serde(default)]
-    pub initial_selection: Option<String>,
-    #[serde(default)]
-    pub status: Option<String>,
-    /// Short labels for active filters, drawn at the start of the footer divider.
-    #[serde(default)]
-    pub badges: Vec<String>,
-    #[serde(default)]
-    pub busy: bool,
-    #[serde(default)]
-    pub actions: Vec<PickerKeyAction>,
-    #[serde(default)]
-    pub preview: Option<PickerPreview>,
-    /// Reserve full labels before allocating aligned secondary columns.
-    #[serde(default)]
-    pub item_layout: PickerItemLayout,
-    #[serde(default)]
-    pub presentation: PickerPresentation,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub struct LegacyPickerOptions {
-    #[serde(default)]
-    pub initial_selection: Option<String>,
-    #[serde(default)]
-    pub presentation: PickerPresentation,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PickerItemLayout {
-    #[default]
-    Default,
-    LabelFirst,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PickerPresentation {
-    #[default]
-    Default,
-    Compact,
-}
-
-#[derive(Debug, Clone)]
-pub enum PickerUpdate {
-    Items(Vec<PickerItem>),
-    Query(String),
-    Selection(String),
-    Status(Option<String>),
-    Badges(Vec<String>),
-    Busy(bool),
-    Preview(Option<PickerPreview>),
-}
-
-#[derive(Debug, Clone)]
-struct PreviewHighlightSpan {
-    start: usize,
-    end: usize,
-    order: usize,
-    style: Style,
-}
-
 struct CachedPreviewHighlights {
     detection_prefix: String,
     key: String,
     location: bool,
     source: String,
     source_start: usize,
-    spans: Arc<[PreviewHighlightSpan]>,
+    spans: Arc<[HighlightSpan]>,
 }
 
 struct PreviewHighlighter {
@@ -327,7 +190,7 @@ impl PreviewHighlighter {
         preview: &PickerPreview,
         text: &str,
         detection_prefix: &str,
-    ) -> Vec<PreviewHighlightSpan> {
+    ) -> Vec<HighlightSpan> {
         let mut highlighter = self.highlighter.borrow_mut();
         let Some(highlighter) = highlighter.as_mut() else {
             return Vec::new();
@@ -357,31 +220,8 @@ impl PreviewHighlighter {
         }
         .unwrap_or_default();
 
-        preview_highlight_spans(style_info)
+        style_info_to_highlight_spans(style_info)
     }
-}
-
-fn preview_highlight_spans(style_info: Vec<StyleInfo>) -> Vec<PreviewHighlightSpan> {
-    let mut spans = style_info
-        .into_iter()
-        .enumerate()
-        .filter_map(|(order, style_info)| {
-            (style_info.start < style_info.end).then_some(PreviewHighlightSpan {
-                start: style_info.start,
-                end: style_info.end,
-                order,
-                style: style_info.style,
-            })
-        })
-        .collect::<Vec<_>>();
-
-    spans.sort_by(|left, right| {
-        left.start
-            .cmp(&right.start)
-            .then_with(|| left.end.cmp(&right.end))
-            .then_with(|| left.order.cmp(&right.order))
-    });
-    spans
 }
 
 struct PreviewLine<'a> {
@@ -581,19 +421,24 @@ impl Picker {
         }
     }
 
-    pub fn new(title: Option<String>, editor: &Editor, items: &[String], id: Option<i32>) -> Self {
-        let presentation = PickerPresentation::Default;
-        let geometry = Self::geometry_for_viewport(editor.vwidth(), editor.vheight(), presentation);
+    pub fn new(
+        title: Option<String>,
+        host: &(impl PickerSource + ?Sized),
+        items: &[String],
+        id: Option<i32>,
+    ) -> Self {
+        let view = host.picker_view();
 
-        let style = editor.theme.ui_style.popup.clone();
-        let item_style = editor.theme.ui_style.picker_item.clone();
-        let selected_style = editor.theme.selected_style(
+        let presentation = PickerPresentation::Default;
+        let geometry =
+            Self::geometry_for_viewport(view.surface.width, view.surface.height, presentation);
+
+        let item_style = view.surface.theme.ui_style.picker_item.clone();
+        let selected_style = view.surface.theme.selected_style(
             &item_style,
-            &editor.theme.ui_style.picker_selected_item,
+            &view.surface.theme.ui_style.picker_selected_item,
             SelectionForegroundPriority::Selection,
         );
-        let border_style = editor.theme.ui_style.popup_border.clone();
-        let title_style = editor.theme.ui_style.popup_title.clone();
 
         let dialog = Dialog::new(
             title,
@@ -601,12 +446,9 @@ impl Picker {
             geometry.y,
             geometry.width,
             geometry.height.saturating_sub(1),
-            &style,
             BorderStyle::Single,
-            &editor.theme,
-        )
-        .with_border_draw_style(&border_style)
-        .with_title_style(&title_style);
+            super::dialog::SurfaceRole::Popup,
+        );
         let list = List::new(
             geometry.x + 1,
             geometry.y + 1,
@@ -639,7 +481,7 @@ impl Picker {
             filter_highlight_action: None,
             search: String::new(),
             empty_message: None,
-            theme: editor.theme.clone(),
+            theme: view.surface.theme.clone(),
             live: false,
             dynamic_items: None,
             background_filter: false,
@@ -661,20 +503,20 @@ impl Picker {
             item_preview_root: None,
             placeholder: None,
             preview_scroll: 0,
-            preview_highlighter: PreviewHighlighter::new(&editor.theme, editor.language_registry()),
+            preview_highlighter: PreviewHighlighter::new(view.surface.theme, view.registry.clone()),
             preview_highlight_cache: RefCell::new(None),
             preview_text_cache: RefCell::new(VecDeque::new()),
             location_preview_overrides: HashMap::new(),
             history_key: None,
             history: Vec::new(),
             history_navigation: None,
-            input_position: editor.picker_input_position(),
-            icons: editor.picker_icons(),
-            tree_guides: editor.picker_tree_guides(),
+            input_position: view.config.input_position,
+            icons: view.config.icons,
+            tree_guides: view.config.tree_guides,
             item_layout: PickerItemLayout::Default,
             presentation,
-            viewport_width: editor.vwidth(),
-            viewport_height: editor.vheight(),
+            viewport_width: view.surface.width,
+            viewport_height: view.surface.height,
             content_sizing: None,
             status_on_query_line: false,
         }
@@ -784,10 +626,6 @@ impl Picker {
             SelectionForegroundPriority::Selection,
         );
         self.list.set_styles(&item_style, &selected_style);
-        self.dialog.style = theme.ui_style.popup.clone();
-        self.dialog.border_draw_style = theme.ui_style.popup_border.clone();
-        self.dialog.title_style = theme.ui_style.popup_title.clone();
-        self.dialog.theme = theme.clone();
         self.theme = theme.clone();
         self.preview_highlighter =
             PreviewHighlighter::new(theme, Arc::clone(&self.preview_highlighter.registry));
@@ -806,12 +644,14 @@ impl Picker {
 
     pub fn new_dynamic(
         title: Option<String>,
-        editor: &Editor,
+        host: &(impl PickerSource + ?Sized),
         items: Vec<PickerItem>,
         id: i32,
         options: PickerOptions,
     ) -> Self {
-        let mut picker = Self::new(title, editor, &[], Some(id));
+        let view = host.picker_view();
+
+        let mut picker = Self::new(title, &view, &[], Some(id));
         picker.live = true;
         picker.visible_dynamic_items = (0..items.len()).collect();
         picker.list.set_item_count(items.len());
@@ -828,8 +668,8 @@ impl Picker {
         picker.search = options.initial_query;
         picker.set_presentation_for_viewport(
             options.presentation,
-            editor.vwidth(),
-            editor.vheight(),
+            view.surface.width,
+            view.surface.height,
         );
         if !picker.external_filter {
             let query = picker.search.clone();
@@ -843,12 +683,12 @@ impl Picker {
 
     pub fn new_callback(
         title: Option<String>,
-        editor: &Editor,
+        host: &(impl PickerSource + ?Sized),
         items: Vec<PickerItem>,
         handle: PickerHandle,
         options: PickerOptions,
     ) -> Self {
-        let mut picker = Self::new_dynamic(title, editor, items, handle.get(), options);
+        let mut picker = Self::new_dynamic(title, host, items, handle.get(), options);
         picker.callback_handle = Some(handle);
         picker
     }
@@ -861,12 +701,12 @@ impl Picker {
 
     pub fn new_live(
         title: Option<String>,
-        editor: &Editor,
+        host: &(impl PickerSource + ?Sized),
         items: &[String],
         id: Option<i32>,
         initial_selection: Option<&str>,
     ) -> Self {
-        let mut picker = Self::new(title, editor, items, id);
+        let mut picker = Self::new(title, host, items, id);
         picker.live = true;
         if let Some(initial_selection) = initial_selection {
             picker.list.set_selected_item(initial_selection);
@@ -876,22 +716,24 @@ impl Picker {
 
     pub fn new_live_with_options(
         title: Option<String>,
-        editor: &Editor,
+        host: &(impl PickerSource + ?Sized),
         items: &[String],
         id: Option<i32>,
         options: LegacyPickerOptions,
     ) -> Self {
+        let view = host.picker_view();
+
         let mut picker = Self::new_live(
             title,
-            editor,
+            &view,
             items,
             id,
             options.initial_selection.as_deref(),
         );
         picker.set_presentation_for_viewport(
             options.presentation,
-            editor.vwidth(),
-            editor.vheight(),
+            view.surface.width,
+            view.surface.height,
         );
         picker
     }
@@ -925,7 +767,7 @@ impl Picker {
     }
 
     pub fn filter(&mut self, term: &str) {
-        let _span = crate::editor::perf::PerfSpan::start("picker:filter");
+        let _span = crate::perf::PerfSpan::start("picker:filter");
         if self.background_filter {
             return;
         }
@@ -1046,22 +888,16 @@ impl Picker {
     }
 
     pub fn replace_items(&mut self, items: Vec<String>) {
-        let previous = self.selected_item();
-        self.item_preview_root = None;
-        self.dynamic_items = None;
-        self.tree_prefixes.get_mut().take();
-        self.filtered_query = None;
-        self.filtered_history.clear();
-        self.visible_dynamic_items.clear();
-        self.items = items;
-        let search = self.search.clone();
-        self.filter(&search);
-        self.reset_preview_scroll_if_selection_changed(previous);
+        self.replace_static_items(items, None);
     }
 
     pub fn replace_items_with_preview_root(&mut self, items: Vec<String>, root: PathBuf) {
+        self.replace_static_items(items, Some(root));
+    }
+
+    fn replace_static_items(&mut self, items: Vec<String>, root: Option<PathBuf>) {
         let previous = self.selected_item();
-        self.item_preview_root = Some(root);
+        self.item_preview_root = root;
         self.dynamic_items = None;
         self.tree_prefixes.get_mut().take();
         self.filtered_query = None;
@@ -1798,10 +1634,14 @@ impl Picker {
             .find_match_highlight_style
             .as_ref()
             .or(self.theme.find_match_style.as_ref());
+        self.match_style(base, themed, "peekViewResult.matchHighlightBackground")
+    }
+
+    fn match_style(&self, base: &Style, themed: Option<&Style>, role: &str) -> Style {
         Style {
             fg: themed.and_then(|style| style.fg).or(base.fg),
             bg: self
-                .theme_color("peekViewResult.matchHighlightBackground")
+                .theme_color(role)
                 .or_else(|| themed.and_then(|style| style.bg))
                 .or(base.bg),
             bold: base.bold || themed.is_some_and(|style| style.bold),
@@ -2693,36 +2533,6 @@ impl Picker {
     fn draw_plain_items(&self, buffer: &mut RenderBuffer, rect: PickerRect) {
         let selected = self.list.selected_index();
         let top = self.list.top_index();
-
-        for (offset, item) in self
-            .list
-            .items()
-            .iter()
-            .skip(top)
-            .take(rect.height)
-            .enumerate()
-        {
-            let item_index = top + offset;
-            let y = rect.y + offset;
-            let is_selected = selected == Some(item_index);
-            let row_style = self.result_row_style(is_selected);
-            buffer.fill_ascii_spaces(rect.x, y, rect.width, &row_style);
-            if is_selected {
-                let marker_style = self.semantic_foreground(
-                    &row_style,
-                    Some(self.theme.ui_style.picker_prompt.clone()),
-                    true,
-                );
-                buffer.set_text(rect.x, y, "›", &marker_style);
-            }
-            let visible = fit_display_width(item, rect.width.saturating_sub(2));
-            buffer.set_text(rect.x + 2, y, &visible, &row_style);
-        }
-    }
-
-    fn draw_legacy_items_with_preview(&self, buffer: &mut RenderBuffer, rect: PickerRect) {
-        let selected = self.list.selected_index();
-        let top = self.list.top_index();
         let x = rect.x + 2;
         let content_width = rect.width.saturating_sub(2);
 
@@ -2999,7 +2809,7 @@ impl Picker {
         text: &str,
         lines: &[PreviewLine<'_>],
         starts_document: bool,
-    ) -> Arc<[PreviewHighlightSpan]> {
+    ) -> Arc<[HighlightSpan]> {
         let Some(first) = lines.first() else {
             return Arc::from([]);
         };
@@ -3050,7 +2860,7 @@ impl Picker {
             span.start += start;
             span.end += start;
         }
-        let spans: Arc<[PreviewHighlightSpan]> = Arc::from(spans);
+        let spans: Arc<[HighlightSpan]> = Arc::from(spans);
         if spans.len() <= MAX_CACHED_PREVIEW_HIGHLIGHT_SPANS {
             *self.preview_highlight_cache.borrow_mut() = Some(CachedPreviewHighlights {
                 detection_prefix,
@@ -3073,7 +2883,7 @@ impl Picker {
         width: usize,
         line: &PreviewLine<'_>,
         line_style: &Style,
-        spans: &[PreviewHighlightSpan],
+        spans: &[HighlightSpan],
         selected: bool,
     ) {
         if spans.is_empty() || line.text.is_empty() {
@@ -3159,16 +2969,7 @@ impl Picker {
             .find_match_style
             .as_ref()
             .or(self.theme.find_match_highlight_style.as_ref());
-        Style {
-            fg: themed.and_then(|style| style.fg).or(base.fg),
-            bg: self
-                .theme_color("peekViewEditor.matchHighlightBackground")
-                .or_else(|| themed.and_then(|style| style.bg))
-                .or(base.bg),
-            bold: base.bold || themed.is_some_and(|style| style.bold),
-            italic: base.italic || themed.is_some_and(|style| style.italic),
-            underline: base.underline || themed.is_some_and(|style| style.underline),
-        }
+        self.match_style(base, themed, "peekViewEditor.matchHighlightBackground")
     }
 }
 
@@ -3586,16 +3387,8 @@ fn preview_lines(text: &str, start_line: usize, max_lines: usize) -> Vec<Preview
 }
 
 fn preview_line_starts(text: &str) -> Vec<usize> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-
-    std::iter::once(0)
-        .chain(
-            text.match_indices('\n')
-                .map(|(index, _)| index + 1)
-                .filter(|index| *index < text.len()),
-        )
+    husk_ast::source::line_starts(text)
+        .filter(|&offset| offset < text.len())
         .collect()
 }
 
@@ -4166,11 +3959,9 @@ impl Component for Picker {
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
         let layout = self.layout();
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         if self.dynamic_items.is_some() {
             self.draw_dynamic_items(buffer, layout.results);
-        } else if self.has_preview() {
-            self.draw_legacy_items_with_preview(buffer, layout.results);
         } else {
             self.draw_plain_items(buffer, layout.results);
         }
@@ -4483,7 +4274,9 @@ impl PickerBuilder {
         self
     }
 
-    pub fn build(self, editor: &Editor) -> Picker {
+    pub fn build(self, host: &(impl PickerSource + ?Sized)) -> Picker {
+        let view = host.picker_view();
+
         let title = self.title;
         let structured_items = self.structured_items;
         let items = if structured_items.is_some() {
@@ -4506,7 +4299,7 @@ impl PickerBuilder {
         let status_on_query_line = self.status_on_query_line;
         let item_layout = self.item_layout;
 
-        let mut picker = Picker::new(title, editor, &items, id);
+        let mut picker = Picker::new(title, &view, &items, id);
         if let Some(structured_items) = structured_items {
             picker.visible_dynamic_items = (0..structured_items.len()).collect();
             picker.list.set_item_count(structured_items.len());
@@ -4524,14 +4317,14 @@ impl PickerBuilder {
         picker.status = status;
         picker.set_busy(busy);
         if let Some(history_key) = history_key {
-            let history = editor.picker_history(&history_key).to_vec();
+            let history = view.preferences.picker_history(&history_key).to_vec();
             picker.set_history(history_key, history);
         }
         picker.location_preview_overrides = location_preview_contents;
         picker.content_sizing = content_sizing;
         picker.status_on_query_line = status_on_query_line;
         picker.item_layout = item_layout;
-        picker.resize_to_viewport(editor.vwidth(), editor.vheight());
+        picker.resize_to_viewport(view.surface.width, view.surface.height);
 
         picker
     }
@@ -4556,16 +4349,17 @@ mod tests {
         PICKER_ICON_WIDTH,
     };
     use crate::{
+        action::{Action, KeyAction},
         buffer::Buffer,
         color::{contrast_ratio, Color},
-        config::{Config, KeyAction, PickerIconStyle, PickerInputPosition},
-        editor::{Action, Editor, PickerCallback, RenderBuffer},
+        config::{Config, PickerIconStyle, PickerInputPosition},
+        editor::Editor,
         lsp::LspManager,
-        plugin::PickerHandle,
+        plugin_contract::dialogs::{PickerCallback, PickerHandle},
         theme::{SelectionForegroundPriority, Style, Theme, TokenStyle},
         ui::{
             Component, LegacyPickerOptions, Picker, PickerIcon, PickerItem, PickerOptions,
-            PickerPresentation, PickerPreview, PickerUpdate,
+            PickerPresentation, PickerPreview, PickerUpdate, RenderBuffer,
         },
         unicode_utils::display_width,
     };
@@ -6220,7 +6014,7 @@ mod tests {
         assert_eq!(picker.search, "lack");
         assert_eq!(border.style.fg, Some(border_fg));
         assert_eq!(prompt.style.fg, Some(prompt_fg));
-        assert_eq!(picker.dialog.style.bg, Some(popup_bg));
+        assert_eq!(picker.theme.ui_style.popup.bg, Some(popup_bg));
     }
 
     #[test]

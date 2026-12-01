@@ -12,7 +12,7 @@ use crate::{
     config::{AppearanceConfig, AppearanceMode, Config},
     highlighter::Highlighter,
     notification::NotificationSource,
-    plugin::PickerHandle,
+    plugin_contract::dialogs::PickerHandle,
     theme::ThemeMode,
     ui::{ThemeBrowser, ThemeCatalogEntry, ThemeSettings},
 };
@@ -120,15 +120,14 @@ impl Editor {
     ) -> anyhow::Result<()> {
         if self.apply_terminal_preference() {
             let name = self.committed_theme.clone();
-            self.notify_theme_browser_change(runtime, &name, false)
-                .await?;
+            self.notify_theme_change(runtime, &name, false).await?;
         }
         self.render(buffer)
     }
 
     // Keep plugin activation and notification state out of nested editor futures.
     #[inline(never)]
-    pub(super) fn notify_theme_browser_change<'a>(
+    pub(super) fn notify_theme_change<'a>(
         &'a mut self,
         runtime: &'a mut Runtime,
         name: &'a str,
@@ -296,7 +295,11 @@ impl Editor {
         Ok(())
     }
 
-    fn save_theme_choice(&mut self, name: &str, slot: Option<ThemeMode>) -> anyhow::Result<bool> {
+    pub(super) fn save_theme_choice(
+        &mut self,
+        name: &str,
+        slot: Option<ThemeMode>,
+    ) -> anyhow::Result<bool> {
         let (theme, highlighter) = self.prepare_theme(name)?;
         let path = &self.config_path;
         match slot {
@@ -373,7 +376,7 @@ impl Editor {
                         self.theme_preview_base = Some(self.theme.clone());
                     }
                     self.install_theme(theme, highlighter);
-                    self.notify_theme_browser_change(runtime, name, false).await
+                    self.notify_theme_change(runtime, name, false).await
                 }
                 Err(error) => {
                     restored = self.restore_theme_preview();
@@ -427,8 +430,7 @@ impl Editor {
         }
         if persisted || restored || previous != self.committed_theme {
             let name = self.committed_theme.clone();
-            self.notify_theme_browser_change(runtime, &name, persisted)
-                .await?;
+            self.notify_theme_change(runtime, &name, persisted).await?;
         }
         self.render(buffer)
     }
@@ -516,6 +518,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plugin_theme_choice_updates_the_active_config_and_preserves_its_comments() {
+        let mut test = ThemeTest::new("latte.json");
+        let original = r#""theme" = "latte.json" # user choice
+"#;
+        std::fs::write(&test.editor.config_path, original).unwrap();
+        test.editor
+            .execute(
+                &Action::SetTheme("red.json".into()),
+                &mut test.buffer,
+                &mut test.runtime,
+            )
+            .await
+            .unwrap();
+        assert_eq!(test.saved(), original.replace("latte.json", "red.json"));
+        assert_eq!(test.editor.committed_theme, "red.json");
+
+        let malformed = "[unfinished";
+        std::fs::write(&test.editor.config_path, malformed).unwrap();
+        test.editor
+            .execute(
+                &Action::SetTheme("latte.json".into()),
+                &mut test.buffer,
+                &mut test.runtime,
+            )
+            .await
+            .unwrap();
+        assert_eq!(test.saved(), malformed);
+        assert_eq!(test.editor.committed_theme, "red.json");
+    }
+
+    #[tokio::test]
     async fn theme_browser_keeps_default_fixed_until_the_checkbox_is_enabled() {
         let mut test = ThemeTest::new("latte.json");
         #[cfg(unix)]
@@ -565,10 +598,7 @@ mod tests {
         test.event(Event::TerminalAppearance(TerminalAppearance::Dark))
             .await;
         test.runtime
-            .load_plugin(
-                "theme_browser",
-                include_str!("../../plugins/theme_browser.hk"),
-            )
+            .load_bundled_plugin("theme_browser")
             .await
             .unwrap();
         test.runtime.execute_command("ThemeBrowser").await.unwrap();
@@ -670,7 +700,7 @@ mod tests {
 
     #[tokio::test]
     async fn detached_theme_browser_forgets_appearance_when_the_attachment_ends() {
-        use crate::headless::InputEvent;
+        use crate::session_ipc::InputEvent;
         let mut test = ThemeTest::new("red.json");
         test.editor.toggle_theme_switching().unwrap();
         let mut core = super::super::DetachedEditorCore::new(test.editor)

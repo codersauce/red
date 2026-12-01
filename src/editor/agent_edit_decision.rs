@@ -15,18 +15,6 @@ use crate::ui::{Confirmation, ConfirmationChoice};
 /// Input pause before the question may interrupt the user.
 const TYPING_PAUSE: Duration = Duration::from_millis(700);
 
-/// What the user decided about an agent edit to a buffer with unsaved changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentUnsavedChoice {
-    /// Apply the edit and leave the buffer unsaved.
-    KeepUnsaved,
-    /// Apply the edit and save the buffer, including the user's changes.
-    SaveAll,
-    /// Leave the buffer alone; the agent is told the user declined.
-    Decline,
-}
-
 /// An agent write held until the user answers.
 pub(super) struct PendingAgentEditDecision {
     tool: PendingEditorTool,

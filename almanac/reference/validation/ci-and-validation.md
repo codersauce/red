@@ -108,7 +108,7 @@ operating system; release builds use separate target-specific caches [@ci].
 | Job | Main checks |
 | --- | --- |
 | `workflow-lint` | Validates GitHub Actions workflows, checks the README release version, validates the main-branch ruleset recipe that requires `CI Gate`, validates the reviewed release campaign, and runs release-campaign, Discord announcement, social-release, and test-tooling unit tests [@ci] [@main-ruleset]. |
-| `test` | Runs `cargo test --all-targets --all-features --verbose` with stable Rust on Ubuntu, macOS, and Windows; then checks the bundled content search fixtures and runs the vendored Crossterm keyboard decoder tests and, outside Windows, builds `red` and exercises the terminal keyboard protocol in a Unix PTY [@ci] [@keyboard-protocol]. |
+| `test` | Runs `cargo test --locked --workspace --exclude 'husk*' --all-targets --all-features --verbose` with stable Rust on Ubuntu, macOS, and Windows; then checks the bundled content search fixtures and runs the vendored Crossterm keyboard decoder tests and, outside Windows, builds `red` and exercises the terminal keyboard protocol in a Unix PTY [@ci] [@keyboard-protocol]. |
 | `clippy` | Denies every all-target, all-feature clippy warning on Ubuntu for code pull requests and manual runs; post-merge pushes and documentation-only pull requests skip it [@ci]. |
 | `fmt` | Runs `cargo fmt --all -- --check` [@ci]. |
 | `self-check` | Runs `cargo run --locked -- --self-check` to initialize and validate bundled runtime state [@ci]. |
@@ -155,8 +155,8 @@ The Husk Plugin Check workflow is path-filtered to plugin, Husk, asset, configur
 
 The `bundled-plugins` job runs Husk and plugin runtime test filters in one
 root-package invocation, then runs
-`cargo test --workspace --exclude red --all-features --tests` to cover every
-Husk workspace crate. It executes locked Husk CLI tests for bundled `git_core`
+`cargo test --locked -p 'husk*' --all-features --tests` to cover every
+Husk workspace crate. The standalone smoke build reconstructs the Husk workspace with the production dependency specifications. It executes locked Husk CLI tests for bundled `git_core`
 and `neotree_core` plugins, validates example plugin metadata with
 `python3 -m json.tool`, and initializes the bundled runtime with
 `cargo run --all-features -- --self-check` [@plugin-check].
@@ -164,7 +164,7 @@ and `neotree_core` plugins, validates example plugin metadata with
 ## Performance And Runner Benchmarks
 
 The path-filtered Performance workflow runs the release-mode
-`husk_cursor_bench` example with `--assert` as a deterministic performance
+`plugin_cursor_bench` example with `--assert` as a deterministic performance
 gate [@performance]. The separate manually dispatched Rust Test Performance
 workflow compares `cargo test` and `cargo-nextest` on Linux, macOS, or Windows,
 records Cargo build timings and JSON results, uploads optional nextest JUnit

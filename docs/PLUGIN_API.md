@@ -30,6 +30,23 @@ Host API `0.23.0` retains the complete `0.4.0`, `0.6.0`, `0.7.0`,
 `0.20.0`, `0.21.0`, and `0.22.0` contracts, so existing packages that declare those minors
 continue to load. Packages using the theme browser action should target `"red_api_version": "^0.23.0"`.
 
+## Host API 0.23.0
+
+This pending release adds the [theme browser](#theme-browser) and [Lua packages](#lua-plugins), along with explicit
+[native Husk plugin profiles](EXTERNAL_PLUGINS.md#husk-language-profile).
+A native plugin can use `HostValue {}` to create a dictionary for arbitrary
+host data. A script-defined record keeps its nominal identity.
+
+## Lua plugins
+
+Host API 0.23.0 includes Lua source entrypoints in external packages.
+Each existing host call retains its introduction version and has a Lua
+binding in the same schema. Use `red plugin api describe NAME` to look up
+the Lua method by the existing action name. The schema also describes
+common observed fields for the listed events. See the [author guide](PLUGIN_SYSTEM.md)
+and [Husk port guide](HUSK_TO_LUA.md) for lifecycle, fixture and compatibility
+details. The Husk examples in this reference describe the compatibility adapter.
+
 ## Theme browser
 
 `red::execute("OpenThemeBrowser")` opens Red’s compact theme picker using the
