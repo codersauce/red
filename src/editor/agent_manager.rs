@@ -122,6 +122,7 @@ impl AgentManager {
         self.tool_requests
             .as_mut()
             .and_then(|requests| requests.try_recv().ok())
+            .filter(|tool| !tool.response.is_closed())
     }
 
     pub fn has_playback_work(&self) -> bool {
@@ -139,7 +140,9 @@ impl AgentManager {
             .is_some_and(|deadline| now >= deadline)
         {
             self.playback_ready_at = None;
-            self.playback_tool.take()
+            self.playback_tool
+                .take()
+                .filter(|tool| !tool.response.is_closed())
         } else {
             None
         }

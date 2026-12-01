@@ -18,6 +18,7 @@
 mod agent_annotations;
 mod agent_continuity;
 mod agent_edit_decision;
+use agent_edit_decision::{AgentEditAnswer, AgentWrite};
 mod agent_lsp;
 mod save;
 pub use crate::action::{
@@ -152,8 +153,8 @@ use crate::{
     action::KeyAction,
     agent_tools::{
         apply_text_edits, editor_tool_channel, utf16_byte_offset, EditorActionName,
-        EditorOpenTarget, EditorSelectionKind, EditorToolCall, EditorToolHost, EditorToolRequest,
-        PendingEditorTool, PendingEditorToolResponse, MAX_AGENT_READ_BYTES,
+        EditorOpenTarget, EditorSelectionKind, EditorToolCall, EditorToolHost, EditorToolReply,
+        EditorToolRequest, PendingEditorTool, PendingEditorToolResponse, MAX_AGENT_READ_BYTES,
     },
     buffer::{Buffer, BufferId, ExternalFileChange, SearchMatch, SyntaxSelection},
     clipboard::{ClipboardProvider, CopyOutcome, DisabledClipboardProvider, SessionClipboard},
@@ -8640,7 +8641,7 @@ impl Editor {
 
     async fn apply_agent_contents(
         &mut self,
-        session_id: &str,
+        write: AgentWrite<'_>,
         path: &Path,
         expected_revision: u64,
         contents: String,
@@ -8686,8 +8687,10 @@ impl Editor {
                 }));
             }
         }
-        let unsaved_choice = self.agent_unsaved_choice(session_id, path);
+        let session_id = write.session_id;
+        let unsaved_choice = self.agent_unsaved_choice(&write, path)?;
         if unsaved_choice == AgentUnsavedChoice::Decline {
+            self.remember_agent_edit_answer(&write, path);
             return Ok(json!({
                 "ok": false,
                 "applied": false,
@@ -8709,6 +8712,10 @@ impl Editor {
             .turn_id(session_id)
             .unwrap_or("unattributed")
             .to_string();
+        anyhow::ensure!(
+            !write.reply.is_closed(),
+            "the tool call ended before the edit"
+        );
         self.begin_transaction_with_origin(
             format!("agent edit {}", path.display()),
             EditOrigin::Agent {
@@ -8730,7 +8737,10 @@ impl Editor {
             .to_path_buf();
         let notification_error = self.notify_change(runtime).await.err();
         let keep_unsaved = unsaved_choice == AgentUnsavedChoice::KeepUnsaved;
-        let persistence = if keep_unsaved {
+        let expired = write.reply.is_closed();
+        let persistence = if expired {
+            json!({ "saved": false, "error": "the tool call ended before the save" })
+        } else if keep_unsaved {
             json!({
                 "saved": false,
                 "message": "Applied; left unsaved at the user's request because the buffer also holds the user's unsaved changes",
@@ -8738,6 +8748,7 @@ impl Editor {
         } else {
             self.save_current_agent_buffer(&root, path, runtime).await
         };
+        self.remember_agent_edit_answer(&write, path);
         if before != contents {
             if let Some(transaction_id) = transaction_id {
                 self.record_edit_preview(&transaction_id, &before, &contents);
@@ -8760,7 +8771,7 @@ impl Editor {
             .map(|error| format!("change notification failed: {error}"))
             .or_else(|| render_error.map(|error| format!("render failed: {error}")));
         Ok(json!({
-            "ok": (keep_unsaved || persistence["saved"].as_bool().unwrap_or(false)) && operational_error.is_none(),
+            "ok": !expired && (keep_unsaved || persistence["saved"].as_bool().unwrap_or(false)) && operational_error.is_none(),
             "applied": true,
             "saved": persistence["saved"],
             "message": persistence["message"],
@@ -8773,6 +8784,8 @@ impl Editor {
     async fn dispatch_agent_editor_tool(
         &mut self,
         request: EditorToolRequest,
+        reply: &EditorToolReply,
+        answer: Option<AgentEditAnswer>,
         render_buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<Value> {
@@ -8789,6 +8802,11 @@ impl Editor {
         let allow_sensitive_paths = self.config.agent.allow_sensitive_paths;
         let resolve_path = |path: &str| -> anyhow::Result<PathBuf> {
             resolve_agent_tool_path_with_policy(&root, path, allow_sensitive_paths)
+        };
+        let write = AgentWrite {
+            session_id: &request.session_id,
+            reply,
+            answer,
         };
 
         match request.call {
@@ -8868,7 +8886,7 @@ impl Editor {
                 let path = resolve_path(&path)?;
                 ensure_agent_writable_path(&root, &path)?;
                 self.apply_agent_contents(
-                    &request.session_id,
+                    write,
                     &path,
                     expected_revision,
                     content,
@@ -9055,7 +9073,7 @@ impl Editor {
                 );
                 let contents = apply_text_edits(&self.current_buffer().contents(), &edits)?;
                 self.apply_agent_contents(
-                    &request.session_id,
+                    write,
                     &path,
                     expected_revision,
                     contents,
@@ -9814,6 +9832,7 @@ impl Editor {
     async fn run_staged_agent_tool(
         &mut self,
         pending: PendingEditorTool,
+        answer: Option<AgentEditAnswer>,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> Result<Value, String> {
@@ -9831,7 +9850,7 @@ impl Editor {
             ))
         .then(|| self.buffer_manager.active_index());
         let mut result = self
-            .dispatch_agent_editor_tool(pending.request, buffer, runtime)
+            .dispatch_agent_editor_tool(pending.request, &pending.response, answer, buffer, runtime)
             .await
             .map_err(|error| error.to_string());
         if let Some(index) =
@@ -9922,10 +9941,12 @@ impl Editor {
             }
         }
         if let Some(pending) = self.agent_manager.take_ready_playback_tool(Instant::now()) {
-            if let Some(path) = self.agent_write_needing_decision(&pending.request) {
-                self.hold_agent_write_for_decision(pending, path);
+            if let Some((path, buffer_id)) = self.agent_write_needing_decision(&pending.request) {
+                self.hold_agent_write_for_decision(pending, path, buffer_id);
             } else {
-                let _ = self.run_staged_agent_tool(pending, buffer, runtime).await;
+                let _ = self
+                    .run_staged_agent_tool(pending, None, buffer, runtime)
+                    .await;
             }
         }
         self.service_agent_edit_decision(buffer)?;
@@ -31003,8 +31024,8 @@ impl Editor {
             &Style::default(),
         );
         let mut runtime = Runtime::new();
+        let (response, mut receiver) = tokio::sync::oneshot::channel();
         if request.call.is_lsp() {
-            let (response, mut receiver) = tokio::sync::oneshot::channel();
             self.dispatch_agent_lsp(
                 crate::agent_tools::PendingEditorTool { request, response },
                 &mut render_buffer,
@@ -31030,7 +31051,7 @@ impl Editor {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }
-        self.dispatch_agent_editor_tool(request, &mut render_buffer, &mut runtime)
+        self.dispatch_agent_editor_tool(request, &response, None, &mut render_buffer, &mut runtime)
             .await
     }
 
@@ -32931,8 +32952,15 @@ mod test {
                 .unwrap(),
             Duration::ZERO
         );
+        let (reply, _receiver) = tokio::sync::oneshot::channel();
         assert!(editor
-            .dispatch_agent_editor_tool(request.clone(), &mut render_buffer, &mut runtime)
+            .dispatch_agent_editor_tool(
+                request.clone(),
+                &reply,
+                None,
+                &mut render_buffer,
+                &mut runtime
+            )
             .await
             .is_err());
         assert!(!root.path().join("go").exists());
@@ -33457,6 +33485,118 @@ mod test {
             (json!(false), json!(true))
         );
         assert_eq!(editor.current_buffer().contents(), "xmore human one\n2\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_expired_agent_write_cannot_be_approved_before_the_next_tick() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("document.rs");
+        let (mut editor, sender) = unsaved_document_editor(root.path()).await;
+        let response = send_agent_line_edit(&editor, &sender, 1, 3, "TWO").await;
+        editor.test_service_background().await.unwrap();
+        assert!(editor.agent_edit_decisions.is_waiting());
+        drop(response);
+        editor
+            .test_execute_production_action(Action::AgentUnsavedEditChoice(
+                AgentUnsavedChoice::SaveAll,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+        assert_eq!(editor.current_buffer().contents(), "human one\ntwo\n");
+
+        let _retry = send_agent_line_edit(&editor, &sender, 1, 3, "TWO").await;
+        editor.test_service_background().await.unwrap();
+        assert!(
+            editor.agent_edit_decisions.is_waiting(),
+            "the expired choice must not authorize the retry"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn reopen_agent_document(editor: &mut Editor, path: &Path) {
+        let id = editor.current_buffer().id();
+        editor
+            .test_execute_production_action(Action::DeleteBuffer(true))
+            .await
+            .unwrap();
+        editor
+            .test_execute_production_action(Action::OpenFile(path.to_string_lossy().into_owned()))
+            .await
+            .unwrap();
+        assert_ne!(editor.current_buffer().id(), id);
+        editor.current_buffer_mut().insert_str(0, 0, "private ");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn held_agent_decision_cannot_target_reopened_buffer() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("document.rs");
+        let (mut editor, sender) = unsaved_document_editor(root.path()).await;
+        let response = send_agent_line_edit(&editor, &sender, 1, 3, "TWO").await;
+        editor.test_service_background().await.unwrap();
+        assert!(editor.agent_edit_decisions.is_waiting());
+
+        reopen_agent_document(&mut editor, &path).await;
+
+        editor
+            .test_execute_production_action(Action::AgentUnsavedEditChoice(
+                AgentUnsavedChoice::SaveAll,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+        assert_eq!(editor.current_buffer().contents(), "private one\ntwo\n");
+
+        assert!(response
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("closed or renamed"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_expired_queued_tool_leaves_the_saved_file_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("document.rs");
+        let (mut editor, sender) = unsaved_document_editor(root.path()).await;
+        editor.current_buffer_mut().save().unwrap();
+        drop(send_agent_line_edit(&editor, &sender, 1, 3, "TWO").await);
+        editor.test_service_background().await.unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "human one\ntwo\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reopening_a_file_requires_a_fresh_agent_edit_decision() {
+        for (choice, saved) in [
+            (AgentUnsavedChoice::SaveAll, "human one\nTWO\n"),
+            (AgentUnsavedChoice::KeepUnsaved, "one\ntwo\n"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("document.rs");
+            let (mut editor, sender) = unsaved_document_editor(root.path()).await;
+            let result = send_agent_line_edit(&editor, &sender, 1, 3, "TWO").await;
+            editor.test_service_background().await.unwrap();
+            editor
+                .test_execute_production_action(Action::AgentUnsavedEditChoice(choice))
+                .await
+                .unwrap();
+            assert_eq!(result.await.unwrap().unwrap()["applied"], true);
+            assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+            reopen_agent_document(&mut editor, &path).await;
+            let _result = send_agent_line_edit(&editor, &sender, 1, 3, "new").await;
+            editor.test_service_background().await.unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), saved);
+            assert_eq!(
+                editor.current_buffer().contents(),
+                format!("private {saved}")
+            );
+            assert!(editor.agent_edit_decisions.is_waiting());
+        }
     }
 
     #[tokio::test]

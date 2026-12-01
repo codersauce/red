@@ -488,19 +488,22 @@ impl CodexToolHost for EditorToolHost {
     }
 }
 
+/// Reply channel for an editor tool. The worker drops its receiver when the call expires.
+pub type EditorToolReply = oneshot::Sender<Result<Value, String>>;
+
 /// One bounded request waiting for the editor main loop to produce a result.
 #[derive(Debug)]
 pub struct PendingEditorTool {
     /// Request to execute on the editor owner task.
     pub request: EditorToolRequest,
     /// One-shot result channel back to the Codex worker.
-    pub response: oneshot::Sender<Result<Value, String>>,
+    pub response: EditorToolReply,
 }
 
 /// Completed editor tool held briefly so its visible result can be followed.
 #[derive(Debug)]
 pub struct PendingEditorToolResponse {
-    pub response: oneshot::Sender<Result<Value, String>>,
+    pub response: EditorToolReply,
     pub result: Result<Value, String>,
 }
 
