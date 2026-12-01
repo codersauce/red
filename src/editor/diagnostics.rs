@@ -726,7 +726,7 @@ mod tests {
         restarted.enable_diagnostic_cache(cache);
         assert!(restarted.diagnostics.is_empty());
 
-        restarted.buffer_manager.add_buffer(Buffer::new(
+        restarted.add_test_buffer(Buffer::new(
             Some(file.to_string_lossy().into_owned()),
             "x\n".to_string(),
         ));

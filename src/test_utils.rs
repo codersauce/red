@@ -5,7 +5,7 @@
 //! interactively. They are hidden from generated public documentation and are not a
 //! supported embedding API.
 
-use crate::editor::{Action, Editor, Mode};
+use crate::{action::Action, editing::Mode, editor::Editor};
 
 /// Extension trait for Editor that provides test-specific functionality
 #[allow(async_fn_in_trait)]

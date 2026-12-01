@@ -79,12 +79,12 @@ fn assert_matches_full_frame(editor: &mut Editor, buffer: &RenderBuffer) {
 fn revealing_a_wrapped_cursor_in_the_top_margin_scrolls_up_one_row() {
     let (mut editor, _, _) = workspace(false, false, true);
     editor.config.scrolloff = Some(3);
-    editor.vtop = 100;
-    editor.cy = 3;
-    editor.cx = 0;
-    editor.sync_to_window();
+    let focused = editor.window_mut();
+    focused.vtop = 100;
+    focused.cy = 3;
+    focused.cx = 0;
     editor.reveal_cursor_destination(102);
-    assert_eq!((editor.vtop, editor.buffer_line()), (99, 102));
+    assert_eq!((editor.window().vtop, editor.buffer_line()), (99, 102));
 }
 
 #[tokio::test]
@@ -104,13 +104,12 @@ async fn keyboard_edge_frame_matches_full_frame() {
             .keys
             .normal
             .insert("k".into(), KeyAction::Single(Action::MoveUp));
-        editor.vtop = 100;
-        editor.cy = if down { editor.vheight() - 1 } else { 0 };
-        editor.cx = 0;
-        editor.sync_to_window();
+        editor.window_mut().vtop = 100;
+        editor.window_mut().cy = if down { editor.vheight() - 1 } else { 0 };
+        editor.window_mut().cx = 0;
         editor.render(&mut buffer).unwrap();
         assert!(editor.can_render_cursor_motion_delta());
-        let old_vtop = editor.vtop;
+        let old_vtop = editor.window().vtop;
         editor
             .process_editor_event(
                 Event::Key(KeyEvent::new(
@@ -123,7 +122,7 @@ async fn keyboard_edge_frame_matches_full_frame() {
             )
             .await
             .unwrap();
-        assert_ne!(old_vtop, editor.vtop);
+        assert_ne!(old_vtop, editor.window().vtop);
         let mut full = buffer.clone();
         editor.render(&mut full).unwrap();
         let different_rows = buffer
@@ -137,7 +136,7 @@ async fn keyboard_edge_frame_matches_full_frame() {
             "direction={} viewport={}→{} stale_rows={different_rows:?}",
             if down { "down" } else { "up" },
             old_vtop,
-            editor.vtop
+            editor.window().vtop
         );
         if !different_rows.is_empty() {
             failures.push((down, different_rows));
@@ -202,9 +201,9 @@ async fn keyboard_batch(
 async fn keyboard_batches_preserve_every_key_and_stop_at_direction_boundaries() {
     let (mut editor, mut buffer, mut runtime) = workspace(false, false, false);
     bind_keyboard_motions(&mut editor);
-    editor.vtop = 100;
-    editor.cy = 3;
-    editor.sync_to_window();
+    let focused = editor.window_mut();
+    focused.vtop = 100;
+    focused.cy = 3;
     editor.render(&mut buffer).unwrap();
     let start = editor.buffer_line();
     let mut pending = VecDeque::from([key('j'), key('j'), key('k'), key('j'), key('k')]);
@@ -372,9 +371,9 @@ async fn keyboard_scrolling_matches_full_frames_with_wrapping_and_comments() {
                 }
                 editor.layout_cache.borrow_mut().clear();
             }
-            editor.vtop = 100;
-            editor.cy = 0;
-            editor.sync_to_window();
+            let focused = editor.window_mut();
+            focused.vtop = 100;
+            focused.cy = 0;
             editor.render(&mut buffer).unwrap();
             let source = editor.current_buffer().contents();
             for direction in ['j', 'k'] {
@@ -395,7 +394,7 @@ async fn ignored_mouse_flood_does_not_render_or_mutate_editor_state() {
     let generation = editor.render_generation;
     let flushes = editor.terminal_flush_generation;
     let cells = buffer.cells.clone();
-    let view = editor.editor_view_state();
+    let view = editor.window().view();
     for index in 0..200 {
         editor
             .process_editor_event(
@@ -409,7 +408,7 @@ async fn ignored_mouse_flood_does_not_render_or_mutate_editor_state() {
     }
     assert_eq!(editor.render_generation, generation);
     assert_eq!(editor.terminal_flush_generation, flushes);
-    assert_eq!(editor.editor_view_state(), view);
+    assert_eq!(editor.window().view(), view);
     assert_eq!(buffer.cells, cells);
 }
 
@@ -429,7 +428,7 @@ async fn wheel_batch_preserves_scroll_distance_and_reuses_unchanged_surfaces() {
                 .process_scroll_batch(events, &mut buffer, &mut runtime)
                 .await
                 .unwrap());
-            assert_eq!(editor.vtop, 30);
+            assert_eq!(editor.window().vtop, 30);
             assert_eq!(editor.render_generation, generation + 1);
             assert_eq!(editor.full_render_count, full_renders);
             assert_matches_full_frame(&mut editor, &buffer);
@@ -454,16 +453,16 @@ async fn wheel_batches_keep_inline_comments_identical_to_a_full_frame() {
             }
             editor.layout_cache.borrow_mut().clear();
             editor.render(&mut buffer).unwrap();
-            let window = editor.active_window_with_editor_view().unwrap();
-            assert!(!editor.layout_for_window(&window).inline_comments.is_empty());
-            let annotated_gutter = editor.gutter_width_for_window(&window);
+            let window = editor.window_manager.active_window().unwrap();
+            assert!(!editor.layout_for_window(window).inline_comments.is_empty());
+            let annotated_gutter = editor.gutter_width_for_window(window);
 
             for kind in [
                 MouseEventKind::ScrollDown,
                 MouseEventKind::ScrollDown,
                 MouseEventKind::ScrollUp,
             ] {
-                let old_top = editor.vtop;
+                let old_top = editor.window().vtop;
                 let expected_top = if kind == MouseEventKind::ScrollUp {
                     old_top.saturating_sub(12)
                 } else {
@@ -477,15 +476,15 @@ async fn wheel_batches_keep_inline_comments_identical_to_a_full_frame() {
                     .process_scroll_batch(events, &mut buffer, &mut runtime)
                     .await
                     .unwrap();
-                assert_eq!(editor.vtop, expected_top);
+                assert_eq!(editor.window().vtop, expected_top);
                 assert_eq!(editor.full_render_count, full_renders);
                 assert_matches_full_frame(&mut editor, &buffer);
             }
 
             editor.clear_inline_comments();
             editor.render(&mut buffer).unwrap();
-            let window = editor.active_window_with_editor_view().unwrap();
-            assert!(editor.gutter_width_for_window(&window) < annotated_gutter);
+            let window = editor.window_manager.active_window().unwrap();
+            assert!(editor.gutter_width_for_window(window) < annotated_gutter);
             assert_eq!(editor.current_buffer().contents(), original);
             assert_matches_full_frame(&mut editor, &buffer);
         }

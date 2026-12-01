@@ -1,21 +1,23 @@
 //! Branded, responsive release announcements over the existing Markdown renderer.
 
+#[cfg(test)]
+use crate::editor::Editor;
+use crate::ui::SurfaceView;
 use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind};
 use tokio::sync::oneshot;
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor, RenderBuffer},
+    action::{Action, KeyAction},
     highlighter::{Highlighter, LanguageRegistry},
     log,
-    plugin::{
-        markdown::{render_markdown_lines_with_highlighter, RenderedTextLine, RenderedTextSpan},
-        TextPanelLinkTarget,
-    },
     splash::{self, Role},
     theme::{Style, Theme},
+    ui::{
+        markdown::{render_markdown_lines_with_highlighter, RenderedTextLine, RenderedTextSpan},
+        RenderBuffer, TextPanelLinkTarget,
+    },
     unicode_utils::{display_width, truncate_display_width},
     whats_new::ReleaseNotes,
 };
@@ -120,27 +122,26 @@ impl WhatsNewPanel {
         viewport_width >= MIN_PANEL_WIDTH && viewport_height >= MIN_PANEL_HEIGHT
     }
 
-    pub(crate) fn new(
-        editor: &Editor,
+    pub(crate) fn for_view(
+        view: SurfaceView<'_>,
+        registry: Arc<LanguageRegistry>,
         notes: ReleaseNotes,
         refresh: Option<ReleaseRefresh>,
     ) -> Self {
-        let viewport_width = editor.vwidth();
-        let viewport_height = editor.vheight();
+        let viewport_width = view.width;
+        let viewport_height = view.height;
         let (x, y, width, height) = geometry(viewport_width, viewport_height, 0);
-        let theme = editor.theme.clone();
-        let style = theme.ui_style.dialog.clone();
+        let theme = view.theme.clone();
         let mut dialog = Dialog::new(
             Some("RELEASE NOTES".to_string()),
             x,
             y,
             width,
             height,
-            &style,
             BorderStyle::Rounded,
-            &theme,
+            SurfaceRole::Dialog,
         )
-        .with_surface_theme(&theme, SurfaceRole::Dialog)
+        .with_uniform_background()
         .with_left_aligned_title();
         dialog.set_header_status(Some(format!("v{}", notes.version)));
 
@@ -153,12 +154,11 @@ impl WhatsNewPanel {
             selected_link: None,
             links: Vec::new(),
             theme,
-            registry: editor.language_registry(),
+            registry,
             viewport_width,
             viewport_height,
             refresh,
         };
-        panel.normalize_surface();
         panel.reflow();
         panel
     }
@@ -211,15 +211,8 @@ impl WhatsNewPanel {
         self.update_chrome();
     }
 
-    fn normalize_surface(&mut self) {
-        let background = self.dialog.style.bg;
-        self.dialog.border_draw_style = self.dialog.border_draw_style.with_bg(background);
-        self.dialog.title_style = self.dialog.title_style.with_bg(background);
-        self.dialog.footer_style = self.dialog.footer_style.with_bg(background);
-    }
-
     fn surface_style(&self, style: &Style) -> Style {
-        style.with_bg(self.dialog.style.bg)
+        style.with_bg(self.theme.ui_style.dialog.bg)
     }
 
     fn update_chrome(&mut self) {
@@ -487,7 +480,7 @@ impl Component for WhatsNewPanel {
         self.dialog.actions()
     }
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         self.draw_hero(buffer);
         self.draw_body(buffer);
         self.draw_scroll_indicator(buffer);
@@ -589,10 +582,10 @@ impl Component for WhatsNewPanel {
                     } else if let Some(link) = self.link_at(column, row) {
                         self.selected_link = Some(link);
                         self.open_selected_link()
-                    } else if !(self.dialog.x..self.dialog.x + self.dialog.width + 2)
-                        .contains(&(mouse.column as usize))
-                        || !(self.dialog.y..self.dialog.y + self.dialog.height + 2)
-                            .contains(&(mouse.row as usize))
+                    } else if !self
+                        .dialog
+                        .bounds()
+                        .contains(mouse.column as usize, mouse.row as usize)
                     {
                         Some(KeyAction::Single(Action::CloseDialog))
                     } else {
@@ -614,8 +607,7 @@ impl Component for WhatsNewPanel {
 
     fn set_theme(&mut self, theme: &Theme) {
         self.theme = theme.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
-        self.normalize_surface();
+
         self.reflow();
     }
 }
@@ -680,7 +672,12 @@ mod tests {
     fn release_panel_renders_brand_version_and_markdown_highlights() {
         let editor = editor(100, 28);
         let notes = test_release_notes();
-        let panel = WhatsNewPanel::new(&editor, notes, None);
+        let panel = WhatsNewPanel::for_view(
+            crate::ui::SurfaceSource::surface_view(&editor),
+            editor.language_registry(),
+            notes,
+            None,
+        );
         let mut buffer = RenderBuffer::new(100, 28, &Style::default());
 
         panel.draw(&mut buffer).unwrap();
@@ -708,7 +705,12 @@ mod tests {
             release_url: "https://github.com/codersauce/red/releases/tag/v1.0.0".to_string(),
             published_at: None,
         };
-        let mut panel = WhatsNewPanel::new(&editor, notes, None);
+        let mut panel = WhatsNewPanel::for_view(
+            crate::ui::SurfaceSource::surface_view(&editor),
+            editor.language_registry(),
+            notes,
+            None,
+        );
 
         assert!(!panel
             .lines
@@ -735,7 +737,12 @@ mod tests {
     fn mouse_clicks_switch_between_release_views() {
         let editor = editor(100, 35);
         let notes = ReleaseNotes::bundled(env!("CARGO_PKG_VERSION"), None);
-        let mut panel = WhatsNewPanel::new(&editor, notes, None);
+        let mut panel = WhatsNewPanel::for_view(
+            crate::ui::SurfaceSource::surface_view(&editor),
+            editor.language_registry(),
+            notes,
+            None,
+        );
         let tabs = panel.tabs_layout();
 
         let result = panel.handle_event(&Event::Mouse(crossterm::event::MouseEvent {
@@ -763,7 +770,12 @@ mod tests {
     fn spacious_layout_leaves_balanced_header_and_body_padding() {
         let editor = editor(180, 70);
         let notes = test_release_notes();
-        let panel = WhatsNewPanel::new(&editor, notes, None);
+        let panel = WhatsNewPanel::for_view(
+            crate::ui::SurfaceSource::surface_view(&editor),
+            editor.language_registry(),
+            notes,
+            None,
+        );
         let layout = panel.layout();
         let mut buffer = RenderBuffer::new(180, 70, &Style::default());
 
@@ -795,7 +807,12 @@ mod tests {
             release_url: "https://github.com/codersauce/red/releases/tag/v1.0.0".to_string(),
             published_at: Some("Aug 13, 2026".to_string()),
         };
-        let mut panel = WhatsNewPanel::new(&editor, notes, None);
+        let mut panel = WhatsNewPanel::for_view(
+            crate::ui::SurfaceSource::surface_view(&editor),
+            editor.language_registry(),
+            notes,
+            None,
+        );
 
         for theme_path in ["themes/red.json", "themes/github-light.json"] {
             let theme = crate::theme::parse_vscode_theme(theme_path).unwrap();
@@ -807,7 +824,7 @@ mod tests {
                 for x in panel.dialog.x..=panel.dialog.x + panel.dialog.width + 1 {
                     let cell = &buffer.cells[y * buffer.width + x];
                     assert_eq!(
-                        cell.style.bg, panel.dialog.style.bg,
+                        cell.style.bg, panel.theme.ui_style.dialog.bg,
                         "{theme_path} paints an inconsistent background at {x},{y}"
                     );
                 }
@@ -828,7 +845,12 @@ mod tests {
             release_url: "https://github.com/codersauce/red/releases/tag/v1.0.0".to_string(),
             published_at: None,
         };
-        let mut panel = WhatsNewPanel::new(&editor, notes, None);
+        let mut panel = WhatsNewPanel::for_view(
+            crate::ui::SurfaceSource::surface_view(&editor),
+            editor.language_registry(),
+            notes,
+            None,
+        );
         panel.switch_view();
 
         assert_eq!(panel.dialog.height, MAX_PANEL_HEIGHT);
@@ -858,7 +880,12 @@ mod tests {
             release_url: "https://github.com/codersauce/red/releases/tag/v1.0.0".to_string(),
             published_at: None,
         };
-        let mut panel = WhatsNewPanel::new(&editor, notes, None);
+        let mut panel = WhatsNewPanel::for_view(
+            crate::ui::SurfaceSource::surface_view(&editor),
+            editor.language_registry(),
+            notes,
+            None,
+        );
         let mut buffer = RenderBuffer::new(120, 35, &Style::default());
         panel.draw(&mut buffer).unwrap();
 
@@ -877,7 +904,12 @@ mod tests {
     fn release_panel_reflows_after_resize_without_overflowing() {
         let editor = editor(100, 30);
         let notes = ReleaseNotes::bundled(env!("CARGO_PKG_VERSION"), None);
-        let mut panel = WhatsNewPanel::new(&editor, notes, None);
+        let mut panel = WhatsNewPanel::for_view(
+            crate::ui::SurfaceSource::surface_view(&editor),
+            editor.language_registry(),
+            notes,
+            None,
+        );
 
         panel.resize(38, 12);
 
@@ -891,7 +923,12 @@ mod tests {
     fn compact_release_panel_preserves_both_rounded_border_corners() {
         let editor = editor(26, 10);
         let notes = ReleaseNotes::bundled(env!("CARGO_PKG_VERSION"), None);
-        let panel = WhatsNewPanel::new(&editor, notes, None);
+        let panel = WhatsNewPanel::for_view(
+            crate::ui::SurfaceSource::surface_view(&editor),
+            editor.language_registry(),
+            notes,
+            None,
+        );
         let mut buffer = RenderBuffer::new(26, 10, &Style::default());
 
         panel.draw(&mut buffer).unwrap();
@@ -910,7 +947,12 @@ mod tests {
         let editor = editor(90, 26);
         let initial = ReleaseNotes::bundled(env!("CARGO_PKG_VERSION"), None);
         let (sender, receiver) = oneshot::channel();
-        let mut panel = WhatsNewPanel::new(&editor, initial.clone(), Some(receiver));
+        let mut panel = WhatsNewPanel::for_view(
+            crate::ui::SurfaceSource::surface_view(&editor),
+            editor.language_registry(),
+            initial.clone(),
+            Some(receiver),
+        );
         let updated = ReleaseNotes {
             markdown: "### Features\n\n- Fresh GitHub release".to_string(),
             published_at: Some("Aug 13, 2026".to_string()),

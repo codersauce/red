@@ -11,6 +11,42 @@ use futures::future::BoxFuture;
 
 use super::{Action, Content, ContentKind, Editor, Mode, RenderBuffer, Runtime};
 
+#[derive(Clone, Copy)]
+struct Piece<'a> {
+    text: &'a str,
+    chars: usize,
+}
+
+impl<'a> Piece<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            chars: text.chars().count(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Placement {
+    Insert,
+    Select,
+    Paste(MultiCursorPasteAnchor),
+    FirstLine,
+}
+
+impl Placement {
+    fn range(self, start: usize, piece: Piece<'_>) -> CharRange {
+        let offset = match self {
+            Self::Select => return CharRange::new(start, start + piece.chars),
+            Self::Insert => piece.chars,
+            Self::Paste(MultiCursorPasteAnchor::Before) => 0,
+            Self::Paste(MultiCursorPasteAnchor::After) => piece.chars.saturating_sub(1),
+            Self::FirstLine => usize::from(piece.text.starts_with('\n')),
+        };
+        CharRange::new(start + offset, start + offset)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum VerticalCursorDirection {
     Up,
@@ -209,49 +245,48 @@ impl Editor {
         })
     }
 
-    pub(super) fn has_multi_cursor_session(&self) -> bool {
+    fn cursor_selections(&self) -> &SelectionSet {
+        &self
+            .multi_cursor
+            .as_ref()
+            .expect("current multi-cursor session")
+            .selections
+    }
+
+    fn current_multi_cursor(&self) -> Option<&MultiCursorSession> {
         self.multi_cursor
             .as_ref()
-            .is_some_and(|session| session.belongs_to(self))
+            .filter(|session| session.belongs_to(self))
+    }
+
+    pub(super) fn has_multi_cursor_session(&self) -> bool {
+        self.current_multi_cursor().is_some()
     }
 
     pub(super) fn can_navigate_multi_cursor_occurrences(&self) -> bool {
-        self.multi_cursor.as_ref().is_some_and(|session| {
-            session.belongs_to(self)
-                && session.occurrence_navigation
+        self.current_multi_cursor().is_some_and(|session| {
+            session.occurrence_navigation
                 && session.phase == MultiCursorPhase::Selecting
-                && session
-                    .selections
-                    .ranges()
-                    .iter()
-                    .all(|range| !range.is_empty())
+                && session.selections.ranges().all(|range| !range.is_empty())
         })
     }
 
     pub(super) fn has_multi_cursor_selections(&self) -> bool {
-        self.multi_cursor.as_ref().is_some_and(|session| {
-            session.belongs_to(self)
-                && session.phase == MultiCursorPhase::Selecting
-                && session
-                    .selections
-                    .ranges()
-                    .iter()
-                    .all(|range| !range.is_empty())
+        self.current_multi_cursor().is_some_and(|session| {
+            session.phase == MultiCursorPhase::Selecting
+                && session.selections.ranges().all(|range| !range.is_empty())
         })
     }
 
     pub(super) fn multi_cursor_is_extending(&self) -> bool {
-        self.multi_cursor.as_ref().is_some_and(|session| {
-            session.belongs_to(self)
-                && session.phase == MultiCursorPhase::Selecting
-                && session.extend_selections.is_some()
+        self.current_multi_cursor().is_some_and(|session| {
+            session.phase == MultiCursorPhase::Selecting && session.extend_selections.is_some()
         })
     }
 
     pub(super) fn multi_cursor_is_inserting(&self) -> bool {
-        self.multi_cursor.as_ref().is_some_and(|session| {
-            session.belongs_to(self) && session.phase == MultiCursorPhase::Inserting
-        })
+        self.current_multi_cursor()
+            .is_some_and(|session| session.phase == MultiCursorPhase::Inserting)
     }
 
     pub(super) fn clear_multi_cursor(&mut self) {
@@ -328,7 +363,6 @@ impl Editor {
         let revision = self.current_buffer().revision();
         let extend_selections = selections
             .ranges()
-            .iter()
             .copied()
             .map(|range| self.multi_cursor_selection_from_range(range))
             .collect();
@@ -345,14 +379,9 @@ impl Editor {
     }
 
     fn has_collapsed_multi_cursor_session(&self) -> bool {
-        self.multi_cursor.as_ref().is_some_and(|session| {
-            session.belongs_to(self)
-                && session.phase == MultiCursorPhase::Selecting
-                && session
-                    .selections
-                    .ranges()
-                    .iter()
-                    .all(|range| range.is_empty())
+        self.current_multi_cursor().is_some_and(|session| {
+            session.phase == MultiCursorPhase::Selecting
+                && session.selections.ranges().all(|range| range.is_empty())
         })
     }
 
@@ -361,17 +390,10 @@ impl Editor {
             .multi_cursor
             .as_ref()
             .expect("collapsed session was checked above");
-        let active_range = session.selections.active_range();
-        let active = session
-            .selections
-            .ranges()
-            .iter()
-            .position(|range| *range == active_range)
-            .unwrap_or(0);
+        let active = session.selections.active_index();
         let ranges = session
             .selections
             .ranges()
-            .iter()
             .map(|cursor| {
                 let position = self.current_buffer().char_idx_to_position(cursor.start);
                 SelectionSet::range_at_cursor(self.current_buffer(), position).unwrap_or(*cursor)
@@ -392,15 +414,10 @@ impl Editor {
     }
 
     pub(super) fn add_vertical_cursor(&mut self, direction: VerticalCursorDirection) {
-        let compatible_session = self.multi_cursor.as_ref().is_some_and(|session| {
-            session.belongs_to(self)
-                && session.phase == MultiCursorPhase::Selecting
+        let compatible_session = self.current_multi_cursor().is_some_and(|session| {
+            session.phase == MultiCursorPhase::Selecting
                 && session.extend_selections.is_none()
-                && session
-                    .selections
-                    .ranges()
-                    .iter()
-                    .all(|range| range.is_empty())
+                && session.selections.ranges().all(|range| range.is_empty())
         });
         if self.has_multi_cursor_session() && !compatible_session {
             return;
@@ -524,13 +541,7 @@ impl Editor {
             .multi_cursor
             .as_ref()
             .expect("session was checked above");
-        let active_range = session.selections.active_range();
-        let active = session
-            .selections
-            .ranges()
-            .iter()
-            .position(|range| *range == active_range)
-            .unwrap_or(0);
+        let active = session.selections.active_index();
         let mut selections = session
             .extend_selections
             .clone()
@@ -578,14 +589,8 @@ impl Editor {
             .multi_cursor
             .as_ref()
             .expect("multi-cursor extend requires a session");
-        let active_range = session.selections.active_range();
-        let active = session
-            .selections
-            .ranges()
-            .iter()
-            .position(|range| *range == active_range)
-            .unwrap_or(0);
-        let ranges = session.selections.ranges().to_vec();
+        let active = session.selections.active_index();
+        let ranges = session.selections.selected_ranges();
         let selections = ranges
             .iter()
             .map(|range| self.multi_cursor_selection_from_range(*range))
@@ -610,13 +615,7 @@ impl Editor {
             .multi_cursor
             .as_ref()
             .expect("multi-cursor collapse requires a session");
-        let active_range = session.selections.active_range();
-        let active = session
-            .selections
-            .ranges()
-            .iter()
-            .position(|range| *range == active_range)
-            .unwrap_or(0);
+        let active = session.selections.active_index();
         let cursors = session
             .extend_selections
             .as_ref()
@@ -692,15 +691,7 @@ impl Editor {
                 head: range.start,
             };
         }
-        let last_character = range.end - 1;
-        let position = self.current_buffer().char_idx_to_position(last_character);
-        let grapheme = self.char_to_grapheme_on_line(position.character, position.line);
-        let head = self
-            .current_buffer()
-            .position_to_char_idx(TextPosition::new(
-                position.line,
-                self.grapheme_to_char_on_line(grapheme, position.line),
-            ));
+        let head = self.before_multi_cursor(range.end);
         MultiCursorSelection {
             anchor: range.start,
             head,
@@ -711,7 +702,7 @@ impl Editor {
         let Some(ranges) = self
             .multi_cursor
             .as_ref()
-            .map(|session| session.selections.ranges().to_vec())
+            .map(|session| session.selections.selected_ranges())
         else {
             return;
         };
@@ -777,13 +768,7 @@ impl Editor {
             self.multi_cursor = None;
             return false;
         }
-        let ranges = self
-            .multi_cursor
-            .as_ref()
-            .expect("session was checked above")
-            .selections
-            .ranges()
-            .to_vec();
+        let ranges = self.cursor_selections().selected_ranges();
         if ranges.is_empty() {
             return false;
         }
@@ -822,11 +807,7 @@ impl Editor {
             .multi_cursor
             .as_mut()
             .expect("multi-cursor collapse requires a session");
-        let active_range = session.selections.active_range();
-        let active = ranges
-            .iter()
-            .position(|range| *range == active_range)
-            .unwrap_or(0);
+        let active = session.selections.active_index();
         let cursors = ranges
             .iter()
             .map(|range| {
@@ -843,13 +824,7 @@ impl Editor {
         if !self.multi_cursor_is_inserting() {
             return false;
         }
-        let targets = self
-            .multi_cursor
-            .as_ref()
-            .expect("session was checked above")
-            .selections
-            .ranges()
-            .to_vec();
+        let targets = self.cursor_selections().selected_ranges();
         self.replace_multi_cursor_targets(targets, text);
         self.move_to_active_multi_cursor(true);
         true
@@ -860,13 +835,9 @@ impl Editor {
             return false;
         }
         let targets = self
-            .multi_cursor
-            .as_ref()
-            .expect("session was checked above")
-            .selections
+            .cursor_selections()
             .ranges()
-            .iter()
-            .map(|cursor| CharRange::new(cursor.start.saturating_sub(1), cursor.start))
+            .map(|cursor| CharRange::new(self.before_multi_cursor(cursor.start), cursor.start))
             .collect::<Vec<_>>();
         self.replace_multi_cursor_targets(targets, "");
         self.move_to_active_multi_cursor(true);
@@ -893,25 +864,10 @@ impl Editor {
         if !self.has_multi_cursor_selections() {
             return false;
         }
-        let targets = self
-            .multi_cursor
-            .as_ref()
-            .expect("session was checked above")
-            .selections
-            .ranges()
-            .to_vec();
-        let deleted = targets
-            .iter()
-            .map(|range| {
-                self.current_buffer().text_in_range(TextRange::new(
-                    self.current_buffer().char_idx_to_position(range.start),
-                    self.current_buffer().char_idx_to_position(range.end),
-                ))
-            })
-            .collect::<Vec<_>>();
-
+        let targets = self.cursor_selections().selected_ranges();
         self.begin_transaction("delete multi-cursor selections");
         if !preserve_register {
+            let deleted = self.text_at_multi_cursor_ranges(&targets);
             self.set_default_register(Content::multi_cursor_blockwise(deleted));
         }
         self.replace_multi_cursor_targets(targets, "");
@@ -920,27 +876,20 @@ impl Editor {
         true
     }
 
+    fn text_at_multi_cursor_ranges(&self, ranges: &[CharRange]) -> Vec<String> {
+        let buffer = self.current_buffer();
+        ranges
+            .iter()
+            .map(|range| buffer.text_in_range(range.text_range(buffer)))
+            .collect()
+    }
+
     pub(super) fn yank_multi_cursor_selections(&mut self) -> bool {
         if !self.has_multi_cursor_selections() {
             return false;
         }
-        let ranges = self
-            .multi_cursor
-            .as_ref()
-            .expect("session was checked above")
-            .selections
-            .ranges()
-            .to_vec();
-        let yanked = ranges
-            .iter()
-            .map(|range| {
-                self.current_buffer().text_in_range(TextRange::new(
-                    self.current_buffer().char_idx_to_position(range.start),
-                    self.current_buffer().char_idx_to_position(range.end),
-                ))
-            })
-            .collect();
-
+        let ranges = self.cursor_selections().selected_ranges();
+        let yanked = self.text_at_multi_cursor_ranges(&ranges);
         self.set_default_register(Content::multi_cursor_blockwise(yanked));
         self.collapse_multi_cursor_ranges(&ranges, |range| range.start);
         self.move_to_active_multi_cursor(false);
@@ -955,13 +904,7 @@ impl Editor {
         let Some(content) = self.registers.get(&super::DEFAULT_REGISTER).cloned() else {
             return false;
         };
-        let targets = self
-            .multi_cursor
-            .as_ref()
-            .expect("session was checked above")
-            .selections
-            .ranges()
-            .to_vec();
+        let targets = self.cursor_selections().selected_ranges();
         if targets.is_empty() || content.text.is_empty() {
             return false;
         }
@@ -971,34 +914,36 @@ impl Editor {
         }
 
         let selecting = targets.iter().any(|range| !range.is_empty());
-        let replaced = targets
-            .iter()
-            .map(|range| {
-                self.current_buffer().text_in_range(TextRange::new(
-                    self.current_buffer().char_idx_to_position(range.start),
-                    self.current_buffer().char_idx_to_position(range.end),
-                ))
-            })
-            .collect::<Vec<_>>();
-        let replacements =
-            self.multi_cursor_paste_replacements(&content, &replaced, targets.len(), selecting);
-
+        let replacements = if content.kind == ContentKind::Charwise {
+            vec![Piece::new(&content.text); targets.len()]
+        } else if content.multi_cursor_segments.is_empty() {
+            content
+                .text
+                .lines()
+                .take(targets.len())
+                .map(Piece::new)
+                .collect()
+        } else {
+            content
+                .multi_cursor_segments
+                .iter()
+                .take(targets.len())
+                .map(|text| Piece::new(text))
+                .collect()
+        };
         self.begin_transaction("paste at multi-cursors");
         if selecting {
-            self.apply_multi_cursor_replacements(targets, replacements, |start, replacement| {
-                CharRange::new(start, start + replacement.chars().count())
-            });
+            self.apply_multi_cursor_replacements(targets, replacements, Placement::Select);
         } else {
             let insertion_targets = targets
                 .iter()
                 .map(|range| {
                     let cursor = self.normal_multi_cursor_index(range.start);
-                    let position = self.current_buffer().char_idx_to_position(cursor);
-                    let line_len = self.line_character_len(position.line);
                     let insertion = match anchor {
                         MultiCursorPasteAnchor::Before => cursor,
-                        MultiCursorPasteAnchor::After if line_len == 0 => cursor,
-                        MultiCursorPasteAnchor::After => cursor + 1,
+                        MultiCursorPasteAnchor::After => {
+                            self.multi_cursor_grapheme_end(cursor).unwrap_or(cursor)
+                        }
                     };
                     CharRange::new(insertion, insertion)
                 })
@@ -1006,14 +951,7 @@ impl Editor {
             self.apply_multi_cursor_replacements(
                 insertion_targets,
                 replacements,
-                |start, replacement| {
-                    let replacement_len = replacement.chars().count();
-                    let cursor = match anchor {
-                        MultiCursorPasteAnchor::Before => start,
-                        MultiCursorPasteAnchor::After => start + replacement_len.saturating_sub(1),
-                    };
-                    CharRange::new(cursor, cursor)
-                },
+                Placement::Paste(anchor),
             );
         }
         if selecting && extending {
@@ -1023,33 +961,6 @@ impl Editor {
         self.commit_transaction(self.cursor_snapshot());
         self.cancel_transaction_if_empty();
         true
-    }
-
-    fn multi_cursor_paste_replacements(
-        &self,
-        content: &Content,
-        replaced: &[String],
-        count: usize,
-        selecting: bool,
-    ) -> Vec<String> {
-        if content.kind == ContentKind::Charwise {
-            return vec![content.text.clone(); count];
-        }
-
-        let mut replacements = if content.multi_cursor_segments.is_empty() {
-            content.text.lines().map(str::to_string).collect::<Vec<_>>()
-        } else {
-            content.multi_cursor_segments.clone()
-        };
-        replacements.truncate(count);
-        if replacements.len() < count {
-            if selecting {
-                replacements.extend(replaced.iter().skip(replacements.len()).cloned());
-            } else {
-                replacements.resize(count, String::new());
-            }
-        }
-        replacements
     }
 
     fn paste_linewise_at_multi_cursors(
@@ -1062,66 +973,43 @@ impl Editor {
             return false;
         }
         let selecting = targets.iter().any(|range| !range.is_empty());
-        let active_range = self
-            .multi_cursor
-            .as_ref()
-            .expect("session was checked above")
-            .selections
-            .active_range();
-        let active = targets
-            .iter()
-            .position(|range| *range == active_range)
-            .unwrap_or(0);
+        let active = self.cursor_selections().active_index();
         let source_lines = targets
             .iter()
-            .map(|range| {
-                let cursor = self.normal_multi_cursor_index(range.start);
-                self.current_buffer().char_idx_to_position(cursor).line
-            })
+            .map(|range| self.current_buffer().char_idx_to_position(range.start).line)
             .collect::<Vec<_>>();
         let active_source_line = source_lines.get(active).copied();
+        let prefixed = format!("\n{lines}");
+        let suffixed = format!("{lines}\n");
+        let prefix = Piece::new(&prefixed);
+        let suffix = Piece::new(&suffixed);
         let mut replacements = Vec::with_capacity(targets.len());
-        let insertion_targets = targets
-            .into_iter()
-            .map(|range| {
-                let cursor = self.normal_multi_cursor_index(range.start);
-                let position = self.current_buffer().char_idx_to_position(cursor);
-                let last_unterminated_line = position.line == self.current_buffer().len()
-                    && self
-                        .current_buffer()
-                        .get(position.line)
-                        .is_some_and(|line| !line.ends_with('\n'));
-                if last_unterminated_line {
-                    replacements.push(format!("\n{lines}"));
-                    let end = self.current_buffer().contents().chars().count();
+        let last = self.current_buffer().len();
+        let unterminated = self
+            .current_buffer()
+            .get(last)
+            .is_some_and(|line| !line.ends_with('\n'));
+        let insertion_targets = source_lines
+            .iter()
+            .map(|&line| {
+                if line == last && unterminated {
+                    replacements.push(prefix);
+                    let end = self.current_buffer().char_len();
                     CharRange::new(end, end)
                 } else {
-                    replacements.push(format!("{lines}\n"));
+                    replacements.push(suffix);
                     let start = self
                         .current_buffer()
-                        .position_to_char_idx(crate::undo::TextPosition::new(position.line + 1, 0));
+                        .position_to_char_idx(crate::undo::TextPosition::new(line + 1, 0));
                     CharRange::new(start, start)
                 }
             })
             .collect();
 
         self.begin_transaction("paste lines at multi-cursors");
-        self.apply_multi_cursor_replacements(
-            insertion_targets,
-            replacements,
-            |start, replacement| {
-                let cursor = start + usize::from(replacement.starts_with('\n'));
-                CharRange::new(cursor, cursor)
-            },
-        );
+        self.apply_multi_cursor_replacements(insertion_targets, replacements, Placement::FirstLine);
         if selecting {
-            let updated = self
-                .multi_cursor
-                .as_ref()
-                .expect("multi-cursor replacement requires a session")
-                .selections
-                .ranges()
-                .to_vec();
+            let updated = self.cursor_selections().selected_ranges();
             let mut retained_lines = Vec::new();
             let mut retained = Vec::new();
             let mut active = 0;
@@ -1146,127 +1034,110 @@ impl Editor {
         true
     }
 
+    fn before_multi_cursor(&self, index: usize) -> usize {
+        let buffer = self.current_buffer();
+        let pos = buffer.char_idx_to_position(index);
+        let before = if pos.character == 0 {
+            if pos.line == 0 {
+                return 0;
+            }
+            TextPosition::new(pos.line - 1, usize::MAX)
+        } else {
+            let grapheme = self.char_to_grapheme_on_line(pos.character, pos.line);
+            TextPosition::new(
+                pos.line,
+                self.grapheme_to_char_on_line(grapheme.saturating_sub(1), pos.line),
+            )
+        };
+        buffer.position_to_char_idx(before)
+    }
+
     fn normal_multi_cursor_index(&self, index: usize) -> usize {
         let position = self.current_buffer().char_idx_to_position(index);
         let line_len = self.line_character_len(position.line);
-        let character = if line_len == 0 {
-            0
-        } else {
-            position.character.min(line_len - 1)
-        };
-        self.current_buffer()
-            .position_to_char_idx(crate::undo::TextPosition::new(position.line, character))
+        if line_len == 0 {
+            return self
+                .current_buffer()
+                .position_to_char_idx(TextPosition::new(position.line, 0));
+        }
+        let after = self
+            .current_buffer()
+            .position_to_char_idx(TextPosition::new(
+                position.line,
+                (position.character + 1).min(line_len),
+            ));
+        self.before_multi_cursor(after)
     }
 
-    fn apply_multi_cursor_replacements(
+    fn replace_multi_cursor_targets(&mut self, targets: Vec<CharRange>, text: &str) {
+        self.apply_multi_cursor_replacements(
+            targets,
+            std::iter::repeat(Piece::new(text)),
+            Placement::Insert,
+        );
+    }
+
+    fn apply_multi_cursor_replacements<'a>(
         &mut self,
         targets: Vec<CharRange>,
-        replacements: Vec<String>,
-        result_range: impl Fn(usize, &str) -> CharRange,
+        pieces: impl IntoIterator<Item = Piece<'a>>,
+        placement: Placement,
     ) {
-        let active_range = self
-            .multi_cursor
-            .as_ref()
-            .expect("multi-cursor replacement requires a session")
-            .selections
-            .active_range();
-        let active = self
-            .multi_cursor
-            .as_ref()
-            .expect("multi-cursor replacement requires a session")
-            .selections
-            .ranges()
+        let selected = self.cursor_selections().active_index();
+        let mut pieces = pieces.into_iter();
+        let mut order = targets
             .iter()
-            .position(|range| *range == active_range)
-            .unwrap_or(0);
-        let edits = targets
-            .iter()
-            .zip(&replacements)
-            .map(|(range, replacement)| {
-                (
-                    TextRange::new(
-                        self.current_buffer().char_idx_to_position(range.start),
-                        self.current_buffer().char_idx_to_position(range.end),
-                    ),
-                    replacement,
-                )
-            })
+            .copied()
+            .enumerate()
+            .map(|(index, range)| (index, range, pieces.next()))
             .collect::<Vec<_>>();
-        for (range, replacement) in edits.into_iter().rev() {
-            self.replace_range(range, replacement);
-        }
-
+        order.sort_by_key(|(_, range, _)| range.start);
+        let mut updated = targets;
+        let mut edits = Vec::with_capacity(order.len());
         let mut shift = 0isize;
-        let updated = targets
-            .into_iter()
-            .zip(replacements)
-            .map(|(target, replacement)| {
-                let start = target.start.saturating_add_signed(shift);
-                shift +=
-                    replacement.chars().count() as isize - (target.end - target.start) as isize;
-                result_range(start, &replacement)
-            })
-            .collect();
-        let revision = self.current_buffer().revision();
-        let session = self
-            .multi_cursor
-            .as_mut()
-            .expect("multi-cursor replacement requires a session");
-        session.revision = revision;
-        session.selections.replace_ranges(updated, active);
-        session.extend_selections = None;
-        session.occurrence_navigation = false;
-    }
-
-    fn replace_multi_cursor_targets(&mut self, targets: Vec<CharRange>, replacement: &str) {
-        let active_range = self
-            .multi_cursor
-            .as_ref()
-            .expect("multi-cursor replacement requires a session")
-            .selections
-            .active_range();
-        let active = self
-            .multi_cursor
-            .as_ref()
-            .expect("multi-cursor replacement requires a session")
-            .selections
-            .ranges()
-            .iter()
-            .position(|range| *range == active_range)
-            .unwrap_or(0);
-        let text_ranges = targets
-            .iter()
-            .map(|range| {
-                TextRange::new(
-                    self.current_buffer().char_idx_to_position(range.start),
-                    self.current_buffer().char_idx_to_position(range.end),
-                )
-            })
-            .collect::<Vec<_>>();
-
-        for range in text_ranges.into_iter().rev() {
-            self.replace_range(range, replacement);
-        }
-
-        let replacement_len = replacement.chars().count();
-        let mut shift = 0isize;
-        let mut updated = Vec::with_capacity(targets.len());
-        for target in targets {
+        let mut covered = 0;
+        for (index, range, piece) in order {
+            // Consume each source scalar once even if selections overlap.
+            // Every supplied paste segment still has its own output position.
+            let target = CharRange::new(range.start.max(covered), range.end.max(covered));
             let start = target.start.saturating_add_signed(shift);
-            let cursor = start + replacement_len;
-            updated.push(CharRange::new(cursor, cursor));
-            shift += replacement_len as isize - (target.end - target.start) as isize;
+            if let Some(piece) = piece {
+                covered = target.end;
+                edits.push((target.text_range(self.current_buffer()), piece.text));
+                updated[index] = placement.range(start, piece);
+                shift += piece.chars as isize - (target.end - target.start) as isize;
+            } else {
+                // A short block register leaves the unmatched source intact.
+                updated[index] = CharRange::new(start, start + (target.end - target.start));
+            }
         }
-        let active_range = updated.get(active).copied();
-        updated.dedup();
-        let active = active_range
-            .and_then(|active_range| updated.iter().position(|range| *range == active_range))
-            .unwrap_or(0);
+        for (range, text) in edits.into_iter().rev() {
+            self.replace_range(range, text);
+        }
+        // The inserted scalars may compose with their neighbors. Resolve
+        // normal-mode paste carets against the final grapheme boundaries.
+        if matches!(placement, Placement::Paste(_)) && !self.current_buffer().is_ascii() {
+            for range in &mut updated {
+                let pos = self.current_buffer().char_idx_to_position(range.start);
+                if pos.character < self.line_character_len(pos.line) {
+                    let start = self.before_multi_cursor(range.start + 1);
+                    *range = CharRange::new(start, start);
+                }
+            }
+        }
+        let mut active = selected;
+        if matches!(placement, Placement::Insert) {
+            active = updated[..=selected]
+                .windows(2)
+                .filter(|p| p[0] != p[1])
+                .count();
+            updated.dedup();
+        }
         let revision = self.current_buffer().revision();
         let session = self
             .multi_cursor
             .as_mut()
-            .expect("multi-cursor replacement requires a session");
+            .expect("current multi-cursor session");
         session.revision = revision;
         session.selections.replace_ranges(updated, active);
         session.extend_selections = None;
@@ -1274,21 +1145,16 @@ impl Editor {
     }
 
     fn move_to_active_multi_cursor(&mut self, insert: bool) {
-        let Some((range, extend_head)) = self
-            .multi_cursor
-            .as_ref()
-            .filter(|session| session.belongs_to(self))
-            .map(|session| {
-                let range = session.selections.active_range();
-                let active = session.selections.active_selection().0.saturating_sub(1);
-                let extend_head = session
-                    .extend_selections
-                    .as_ref()
-                    .and_then(|selections| selections.get(active))
-                    .map(|selection| selection.head);
-                (range, extend_head)
-            })
-        else {
+        let Some((range, extend_head)) = self.current_multi_cursor().map(|session| {
+            let range = session.selections.active_range();
+            let active = session.selections.active_index();
+            let extend_head = session
+                .extend_selections
+                .as_ref()
+                .and_then(|selections| selections.get(active))
+                .map(|selection| selection.head);
+            (range, extend_head)
+        }) else {
             return;
         };
         let index = if let Some(head) = extend_head {
@@ -1296,7 +1162,7 @@ impl Editor {
         } else if insert || range.is_empty() {
             range.end
         } else {
-            range.end.saturating_sub(1)
+            self.before_multi_cursor(range.end)
         };
         let position = self.current_buffer().char_idx_to_position(index);
         if insert {
@@ -1316,11 +1182,7 @@ impl Editor {
             .as_ref()
             .map(|session| {
                 let collapsed = session.phase == MultiCursorPhase::Inserting
-                    || session
-                        .selections
-                        .ranges()
-                        .iter()
-                        .all(|range| range.is_empty());
+                    || session.selections.ranges().all(|range| range.is_empty());
                 session
                     .ranges_for_buffer(self, buffer_id, window_id)
                     .into_iter()
@@ -1331,10 +1193,7 @@ impl Editor {
     }
 
     pub(super) fn multi_cursor_status_label(&self) -> Option<String> {
-        let session = self
-            .multi_cursor
-            .as_ref()
-            .filter(|session| session.belongs_to(self))?;
+        let session = self.current_multi_cursor()?;
         let (current, total) = session.selections.active_selection();
         let mode = match session.phase {
             MultiCursorPhase::Selecting => "MULTI",

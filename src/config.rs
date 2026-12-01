@@ -17,11 +17,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+pub use crate::action::{KeyAction, Keys};
 use crate::assets;
-use crate::editor::Action;
+pub use crate::clipboard::ClipboardConfig;
+pub use crate::lsp::config::{
+    default_language_servers, rust_analyzer_initialization_options, LanguageDocumentConfig,
+    LanguageServerConfig, LspConfig,
+};
+pub use crate::theme::layout::{
+    PickerIconStyle, PickerIconsConfig, StatuslineConfig, StatuslineSection,
+};
 
 #[path = "config_override.rs"]
 mod config_override;
@@ -445,6 +453,9 @@ impl AgentCodexFeature {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
+    /// Explicitly granted read-only Lua commands, in plugin-id/Command form.
+    #[serde(default)]
+    pub plugin_commands: Vec<String>,
     /// Codex executable override. Red uses `codex` from PATH when absent.
     pub command: Option<String>,
     /// Additional arguments appended to the Codex command.
@@ -479,6 +490,7 @@ impl Default for AgentConfig {
             follow_tool_calls: false,
             auto_apply_inline_edits: true,
             allow_sensitive_paths: false,
+            plugin_commands: Vec::new(),
             enabled_mcp_servers: Vec::new(),
             enabled_codex_features: Vec::new(),
         }
@@ -519,34 +531,6 @@ pub struct PickerConfig {
     pub icons: PickerIconsConfig,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct PickerIconsConfig {
-    #[serde(default)]
-    pub style: PickerIconStyle,
-    #[serde(default = "default_true")]
-    pub color: bool,
-}
-
-impl Default for PickerIconsConfig {
-    fn default() -> Self {
-        Self {
-            style: PickerIconStyle::NerdFont,
-            color: true,
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum PickerIconStyle {
-    Unicode,
-    #[default]
-    NerdFont,
-    Ascii,
-    None,
-}
-
 /// Configuration for the delayed keymap-prefix guide.
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub struct KeyHintsConfig {
@@ -577,171 +561,6 @@ impl Default for PickerConfig {
             input_position: PickerInputPosition::Bottom,
             tree_guides: true,
             icons: PickerIconsConfig::default(),
-        }
-    }
-}
-
-/// Configurable status-line layout.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct StatuslineConfig {
-    /// Sections rendered from the left edge toward the center.
-    #[serde(default = "default_statusline_left")]
-    pub left: Vec<StatuslineSection>,
-    /// Sections rendered from the right edge toward the center.
-    #[serde(default = "default_statusline_right")]
-    pub right: Vec<StatuslineSection>,
-    /// Icon style shared by Git and syntax sections.
-    #[serde(default)]
-    pub icons: PickerIconsConfig,
-}
-
-impl Default for StatuslineConfig {
-    fn default() -> Self {
-        Self {
-            left: default_statusline_left(),
-            right: default_statusline_right(),
-            icons: PickerIconsConfig::default(),
-        }
-    }
-}
-
-fn default_statusline_left() -> Vec<StatuslineSection> {
-    vec![
-        StatuslineSection::Mode,
-        StatuslineSection::Diagnostics,
-        StatuslineSection::GitBranch,
-        StatuslineSection::Filename,
-    ]
-}
-
-fn default_statusline_right() -> Vec<StatuslineSection> {
-    vec![
-        StatuslineSection::Position,
-        StatuslineSection::Syntax,
-        StatuslineSection::AgentActivity,
-    ]
-}
-
-/// A piece of editor context that can be placed on either status-line side.
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum StatuslineSection {
-    Mode,
-    GitBranch,
-    Filename,
-    Syntax,
-    Position,
-    Diagnostics,
-    GitChanges,
-    LspStatus,
-    CurrentSymbol,
-    Selection,
-    Recording,
-    SearchMatches,
-    Indentation,
-    Encoding,
-    LineEndings,
-    ReadOnly,
-    Modified,
-    Workspace,
-    RelativePath,
-    BufferIndex,
-    WindowIndex,
-    FileSize,
-    AgentActivity,
-    Formatter,
-    Clock,
-}
-
-impl StatuslineSection {
-    pub const ALL: [Self; 25] = [
-        Self::Mode,
-        Self::GitBranch,
-        Self::Filename,
-        Self::Syntax,
-        Self::Position,
-        Self::Diagnostics,
-        Self::GitChanges,
-        Self::LspStatus,
-        Self::CurrentSymbol,
-        Self::Selection,
-        Self::Recording,
-        Self::SearchMatches,
-        Self::Indentation,
-        Self::Encoding,
-        Self::LineEndings,
-        Self::ReadOnly,
-        Self::Modified,
-        Self::Workspace,
-        Self::RelativePath,
-        Self::BufferIndex,
-        Self::WindowIndex,
-        Self::FileSize,
-        Self::AgentActivity,
-        Self::Formatter,
-        Self::Clock,
-    ];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Mode => "mode",
-            Self::GitBranch => "git_branch",
-            Self::Filename => "filename",
-            Self::Syntax => "syntax",
-            Self::Position => "position",
-            Self::Diagnostics => "diagnostics",
-            Self::GitChanges => "git_changes",
-            Self::LspStatus => "lsp_status",
-            Self::CurrentSymbol => "current_symbol",
-            Self::Selection => "selection",
-            Self::Recording => "recording",
-            Self::SearchMatches => "search_matches",
-            Self::Indentation => "indentation",
-            Self::Encoding => "encoding",
-            Self::LineEndings => "line_endings",
-            Self::ReadOnly => "read_only",
-            Self::Modified => "modified",
-            Self::Workspace => "workspace",
-            Self::RelativePath => "relative_path",
-            Self::BufferIndex => "buffer_index",
-            Self::WindowIndex => "window_index",
-            Self::FileSize => "file_size",
-            Self::AgentActivity => "agent_activity",
-            Self::Formatter => "formatter",
-            Self::Clock => "clock",
-        }
-    }
-
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Mode => "Mode",
-            Self::GitBranch => "Git branch",
-            Self::Filename => "Filename",
-            Self::Syntax => "Syntax",
-            Self::Position => "Cursor position",
-            Self::Diagnostics => "Diagnostics",
-            Self::GitChanges => "Git changes",
-            Self::LspStatus => "LSP status",
-            Self::CurrentSymbol => "Current symbol",
-            Self::Selection => "Selection",
-            Self::Recording => "Macro recording",
-            Self::SearchMatches => "Search matches",
-            Self::Indentation => "Indentation",
-            Self::Encoding => "Encoding",
-            Self::LineEndings => "Line endings",
-            Self::ReadOnly => "Read-only",
-            Self::Modified => "Modified",
-            Self::Workspace => "Workspace",
-            Self::RelativePath => "Relative path",
-            Self::BufferIndex => "Buffer index",
-            Self::WindowIndex => "Window index",
-            Self::FileSize => "File size",
-            Self::AgentActivity => "Agent activity",
-            Self::Formatter => "Formatter",
-            Self::Clock => "Clock",
         }
     }
 }
@@ -789,41 +608,6 @@ pub enum MarkdownLinkSplitFocus {
     Source,
     /// Inspect the opened destination immediately.
     Target,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
-/// System clipboard synchronization policy.
-pub struct ClipboardConfig {
-    /// Master switch for system clipboard access.
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Copy yanked editor text to the system clipboard.
-    #[serde(default = "default_true")]
-    pub sync_on_yank: bool,
-    /// Prefer system clipboard text for paste operations.
-    #[serde(default = "default_true")]
-    pub sync_on_paste: bool,
-    /// Delivery transport, resolved again for each attached terminal.
-    #[serde(default)]
-    pub backend: crate::clipboard::ClipboardBackend,
-    /// Largest OSC 52 payload in UTF-8 bytes; native clipboard behavior is unchanged.
-    #[serde(
-        default = "crate::clipboard::default_max_bytes",
-        deserialize_with = "crate::clipboard::deserialize_max_bytes"
-    )]
-    pub max_bytes: usize,
-}
-
-impl Default for ClipboardConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            sync_on_yank: true,
-            sync_on_paste: true,
-            backend: crate::clipboard::ClipboardBackend::Auto,
-            max_bytes: crate::clipboard::default_max_bytes(),
-        }
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -1138,24 +922,6 @@ fn cursor_shape_steady_underscore() -> CursorShape {
     CursorShape::SteadyUnderscore
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(deny_unknown_fields)]
-/// Language-server subsystem configuration.
-pub struct LspConfig {
-    /// Master switch for all language-server activity.
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Legacy alias for formatting.on_save, normalized by the config loaders.
-    #[serde(default)]
-    pub format_on_save: bool,
-    /// Named language-server launch and routing definitions.
-    #[serde(
-        default = "default_language_servers",
-        deserialize_with = "deserialize_language_servers"
-    )]
-    pub servers: HashMap<String, LanguageServerConfig>,
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 /// Selects the formatting backend used for explicit and save-time formatting.
@@ -1463,124 +1229,6 @@ pub struct LanguageLspConfig {
     pub workspace_name: Option<String>,
 }
 
-impl Default for LspConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            format_on_save: false,
-            servers: default_language_servers(),
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
-/// Launch, routing, and initialization settings for one language server.
-pub struct LanguageServerConfig {
-    /// Executable launched without a shell.
-    pub command: String,
-    /// Command arguments.
-    #[serde(default)]
-    pub args: Vec<String>,
-    /// Legacy single-document-selector language identifier.
-    #[serde(default)]
-    pub language_id: String,
-    /// Legacy single-document-selector extensions.
-    #[serde(default)]
-    pub file_extensions: Vec<String>,
-    /// Legacy single-document-selector exact file names.
-    #[serde(default)]
-    pub filenames: Vec<String>,
-    /// Preferred set of document selectors sharing this server.
-    #[serde(default)]
-    pub documents: Vec<LanguageDocumentConfig>,
-    /// Files or directories searched upward to select a workspace root.
-    #[serde(default)]
-    pub root_markers: Vec<String>,
-    /// Environment additions supplied only to the server process.
-    #[serde(default)]
-    pub env: HashMap<String, String>,
-    /// JSON passed as LSP initialization options.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_toml_compatible_json"
-    )]
-    pub initialization_options: Option<Value>,
-    /// JSON settings returned to server `workspace/configuration` requests.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub settings: Option<Value>,
-    /// Optional display name reported for the workspace folder.
-    pub workspace_name: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-/// Language identifier and extensions routed to a server.
-pub struct LanguageDocumentConfig {
-    /// LSP language identifier.
-    pub language_id: String,
-    /// File extensions, with or without leading dots.
-    #[serde(default)]
-    pub file_extensions: Vec<String>,
-    /// Case-sensitive exact file names routed independently of extensions.
-    #[serde(default)]
-    pub filenames: Vec<String>,
-}
-
-fn serialize_toml_compatible_json<S>(
-    value: &Option<Value>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    let mut value = value.clone();
-    if let Some(value) = &mut value {
-        remove_json_nulls(value);
-    }
-    value.serialize(serializer)
-}
-
-fn remove_json_nulls(value: &mut Value) {
-    match value {
-        Value::Object(values) => {
-            values.retain(|_, value| !value.is_null());
-            for value in values.values_mut() {
-                remove_json_nulls(value);
-            }
-        }
-        Value::Array(values) => {
-            values.retain(|value| !value.is_null());
-            for value in values {
-                remove_json_nulls(value);
-            }
-        }
-        _ => {}
-    }
-}
-
-impl LanguageServerConfig {
-    /// Returns normalized selectors, adapting the legacy single-selector fields.
-    pub fn documents(&self) -> Vec<LanguageDocumentConfig> {
-        if !self.documents.is_empty() {
-            return self.documents.clone();
-        }
-
-        if self.language_id.is_empty()
-            || (self.file_extensions.is_empty() && self.filenames.is_empty())
-        {
-            return Vec::new();
-        }
-
-        vec![LanguageDocumentConfig {
-            language_id: self.language_id.clone(),
-            file_extensions: self.file_extensions.clone(),
-            filenames: self.filenames.clone(),
-        }]
-    }
-}
-
 impl Config {
     /// Materializes language-local comment templates and LSP document selectors.
     pub fn apply_language_definitions(
@@ -1670,262 +1318,13 @@ impl Config {
     }
 }
 
-/// Returns Red's embedded language-server definitions.
-pub fn default_language_servers() -> HashMap<String, LanguageServerConfig> {
-    HashMap::from([
-        (
-            "rust".to_string(),
-            LanguageServerConfig {
-                command: "rust-analyzer".to_string(),
-                args: vec!["-v".to_string()],
-                language_id: "rust".to_string(),
-                file_extensions: vec!["rs".to_string()],
-                filenames: Vec::new(),
-                documents: Vec::new(),
-                root_markers: vec!["Cargo.toml".to_string(), ".git".to_string()],
-                env: HashMap::new(),
-                initialization_options: Some(rust_analyzer_initialization_options()),
-                settings: None,
-                workspace_name: Some("red".to_string()),
-            },
-        ),
-        (
-            "husk".to_string(),
-            LanguageServerConfig {
-                command: std::env::current_exe()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| "red".to_string()),
-                args: vec!["husk".to_string(), "lsp".to_string(), "--stdio".to_string()],
-                language_id: String::new(),
-                file_extensions: Vec::new(),
-                filenames: Vec::new(),
-                documents: vec![document("husk", &["hk", "husk"])],
-                root_markers: vec!["Husk.toml".to_string(), ".git".to_string()],
-                env: HashMap::new(),
-                initialization_options: Some(json!({
-                    "looseSemanticProfile": "legacyJavaScript",
-                    "declarations": [crate::plugin::husk_lsp_declarations()]
-                })),
-                settings: None,
-                workspace_name: Some("husk".to_string()),
-            },
-        ),
-        (
-            "fish".to_string(),
-            server(
-                "fish-lsp",
-                &["start"],
-                &[document("fish", &["fish"])],
-                &["config.fish", ".git"],
-            ),
-        ),
-        (
-            "typescript".to_string(),
-            server(
-                "typescript-language-server",
-                &["--stdio"],
-                &[
-                    document("typescript", &["ts"]),
-                    document("typescriptreact", &["tsx"]),
-                    document("javascript", &["js", "mjs", "cjs"]),
-                    document("javascriptreact", &["jsx"]),
-                ],
-                &["package.json", "tsconfig.json", "jsconfig.json", ".git"],
-            ),
-        ),
-        (
-            "markdown".to_string(),
-            server(
-                "marksman",
-                &["server"],
-                &[document("markdown", &["md", "markdown"])],
-                &[".marksman.toml", ".git"],
-            ),
-        ),
-        (
-            "json".to_string(),
-            server(
-                "vscode-json-language-server",
-                &["--stdio"],
-                &[document("json", &["json"])],
-                &["package.json", ".git"],
-            ),
-        ),
-        (
-            "toml".to_string(),
-            server(
-                "taplo",
-                &["lsp", "stdio"],
-                &[document("toml", &["toml"])],
-                &["taplo.toml", "Cargo.toml", ".git"],
-            ),
-        ),
-        (
-            "yaml".to_string(),
-            server(
-                "yaml-language-server",
-                &["--stdio"],
-                &[document("yaml", &["yaml", "yml"])],
-                &[".git"],
-            ),
-        ),
-        (
-            "lua".to_string(),
-            server(
-                "lua-language-server",
-                &[],
-                &[document("lua", &["lua"])],
-                &[
-                    ".luarc.json",
-                    ".luarc.jsonc",
-                    ".luacheckrc",
-                    ".stylua.toml",
-                    ".git",
-                ],
-            ),
-        ),
-    ])
-}
-
-fn server(
-    command: &str,
-    args: &[&str],
-    documents: &[LanguageDocumentConfig],
-    root_markers: &[&str],
-) -> LanguageServerConfig {
-    LanguageServerConfig {
-        command: command.to_string(),
-        args: args.iter().map(|arg| arg.to_string()).collect(),
-        language_id: String::new(),
-        file_extensions: Vec::new(),
-        filenames: Vec::new(),
-        documents: documents.to_vec(),
-        root_markers: root_markers
-            .iter()
-            .map(|marker| marker.to_string())
-            .collect(),
-        env: HashMap::new(),
-        initialization_options: None,
-        settings: None,
-        workspace_name: None,
-    }
-}
-
-fn document(language_id: &str, file_extensions: &[&str]) -> LanguageDocumentConfig {
-    LanguageDocumentConfig {
-        language_id: language_id.to_string(),
-        file_extensions: file_extensions
-            .iter()
-            .map(|extension| extension.to_string())
-            .collect(),
-        filenames: Vec::new(),
-    }
-}
-
-fn deserialize_language_servers<'de, D>(
-    deserializer: D,
-) -> Result<HashMap<String, LanguageServerConfig>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let user_servers = HashMap::<String, LanguageServerConfig>::deserialize(deserializer)?;
-    let mut servers = default_language_servers();
-    servers.extend(user_servers);
-    Ok(servers)
-}
-
-/// Returns Red's default rust-analyzer initialization options.
-pub fn rust_analyzer_initialization_options() -> Value {
-    json!({
-      "restartServerOnConfigChange": false,
-      "showUnlinkedFileNotification": true,
-      "showRequestFailedErrorNotification": true,
-      "showDependenciesExplorer": true,
-      "testExplorer": false,
-      "initializeStopped": false,
-      "runnables": {
-        "extraEnv": null,
-        "problemMatcher": [
-          "$rustc"
-        ],
-        "askBeforeUpdateTest": true,
-        "command": null,
-        "extraArgs": [],
-        "extraTestBinaryArgs": [
-          "--show-output"
-        ]
-      },
-      "statusBar": {
-        "clickAction": "openLogs",
-        "showStatusBar": {
-          "documentSelector": [
-            {
-              "language": "rust"
-            },
-            {
-              "pattern": "**/Cargo.toml"
-            },
-            {
-              "pattern": "**/Cargo.lock"
-            }
-          ]
-        }
-      },
-      "server": {
-        "path": null,
-        "extraEnv": null
-      },
-      "trace": {
-        "server": "verbose",
-        "extension": false
-      },
-      "debug": {
-        "engine": "auto",
-        "sourceFileMap": {
-          "/rustc/<id>": "${env:USERPROFILE}/.rustup/toolchains/<toolchain-id>/lib/rustlib/src/rust"
-        },
-        "openDebugPane": false,
-        "buildBeforeRestart": false,
-        "engineSettings": {}
-      },
-      "typing": {
-        "continueCommentsOnNewline": true,
-        "excludeChars": "|<"
-      },
-      "diagnostics": {
-        "previewRustcOutput": false,
-        "useRustcErrorCode": false,
-        "disabled": [],
-        "enable": true,
-        "experimental": {
-          "enable": false
-        },
-        "remapPrefix": {},
-      }
-    })
-}
-
 impl Config {
     /// Returns Red's platform configuration directory.
     ///
     /// `XDG_CONFIG_HOME` takes precedence; otherwise Red uses
     /// `$HOME/.config/red`.
     pub fn config_dir() -> PathBuf {
-        if let Some(config_home) =
-            std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
-        {
-            return PathBuf::from(config_home).join("red");
-        }
-
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                #[allow(deprecated)]
-                std::env::home_dir()
-            })
-            .expect("home directory must be available to locate red config");
-
-        home.join(".config").join("red")
+        crate::assets::config_dir()
     }
 
     /// Resolves a configuration-relative path.
@@ -2112,28 +1511,27 @@ impl Config {
 
     /// Persists the selected theme without rewriting unrelated user settings.
     pub fn persist_theme(theme_name: &str) -> anyhow::Result<()> {
-        let config_path = Self::path("config.toml");
-        let contents = fs::read_to_string(&config_path).unwrap_or_default();
-        fs::write(
-            config_path,
-            update_theme_config_contents(&contents, theme_name)?,
-        )?;
-        Ok(())
+        Self::persist_appearance(
+            &Self::path("config.toml"),
+            Some(theme_name),
+            None,
+            None,
+            None,
+        )
     }
 
     /// Persists the status-line table without rewriting unrelated user configuration.
     pub fn persist_statusline(statusline: &StatuslineConfig) -> anyhow::Result<()> {
-        let config_path = Self::path("config.toml");
-        let contents = match fs::read_to_string(&config_path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error.into()),
-        };
-        fs::write(
-            config_path,
-            update_statusline_config_contents(&contents, statusline)?,
-        )?;
-        Ok(())
+        Self::persist_statusline_at(&Self::path("config.toml"), statusline)
+    }
+
+    pub(crate) fn persist_statusline_at(
+        path: &Path,
+        statusline: &StatuslineConfig,
+    ) -> anyhow::Result<()> {
+        write_config_atomically(path, |contents| {
+            update_statusline_config_contents(contents, statusline)
+        })
     }
 
     /// Saves Copilot consent without replacing unrelated settings or a config symlink.
@@ -2257,7 +1655,7 @@ fn try_merge_valid_user_config(base: &toml::Value, user: &toml::Value) -> Option
     }
 
     let mut candidate = base.clone();
-    merge_config_values(&mut candidate, user.clone(), &[]);
+    Merge::Root.apply(&mut candidate, user.clone());
     deserialize_config(candidate).ok()
 }
 
@@ -2481,6 +1879,7 @@ fn known_schema_path(path: &[String]) -> bool {
                 | "follow_tool_calls"
                 | "auto_apply_inline_edits"
                 | "allow_sensitive_paths"
+                | "plugin_commands"
                 | "enabled_mcp_servers"
                 | "enabled_codex_features"
         ),
@@ -2718,38 +2117,12 @@ fn merge_key_action_at_path(
     match (existing_action, action) {
         (Some(KeyAction::Nested(_)), KeyAction::Nested(_)) => {
             let mut merged = existing;
-            merge_key_action_values(&mut merged, value);
+            Merge::Actions.apply(&mut merged, value);
             merge_at_path(base, path, merged);
         }
         _ => merge_at_path(base, path, value),
     }
     true
-}
-
-fn merge_key_action_values(base: &mut toml::Value, value: toml::Value) {
-    match (base, value) {
-        (toml::Value::Table(base), toml::Value::Table(value)) => {
-            for (key, child) in value {
-                match base.get_mut(&key) {
-                    Some(existing) => {
-                        let old = existing.clone().try_into::<KeyAction>().ok();
-                        let new = child.clone().try_into::<KeyAction>().ok();
-                        if matches!(old, Some(KeyAction::Nested(_)))
-                            && matches!(new, Some(KeyAction::Nested(_)))
-                        {
-                            merge_key_action_values(existing, child);
-                        } else {
-                            *existing = child;
-                        }
-                    }
-                    None => {
-                        base.insert(key, child);
-                    }
-                }
-            }
-        }
-        (base, value) => *base = value,
-    }
 }
 
 fn merge_at_path(base: &mut toml::Value, path: &[String], value: toml::Value) {
@@ -2832,7 +2205,7 @@ fn apply_strict_overrides(config: &mut Config, overrides: &[String]) -> anyhow::
             allowed_servers.extend(servers.keys().cloned());
         }
         normalize_format_on_save_alias(&mut override_value);
-        merge_config_values(&mut value, override_value, &[]);
+        Merge::Root.apply(&mut value, override_value);
         *config = deserialize_config(value.clone()).map_err(|error| {
             anyhow::anyhow!(
                 "invalid config override #{} (-c/--config {}): value does not match the expected type for {key_label}: {}",
@@ -2875,34 +2248,53 @@ fn first_unknown_path(value: &toml::Value, path: &[String]) -> Option<Vec<String
     })
 }
 
-fn merge_config_values(base: &mut toml::Value, value: toml::Value, path: &[String]) {
-    match (base, value) {
-        (toml::Value::Table(base), toml::Value::Table(value)) => {
-            for (key, child) in value {
-                let mut child_path = path.to_vec();
-                child_path.push(key.clone());
-                match base.get_mut(&key) {
-                    Some(existing) if child_path.first().is_some_and(|part| part == "keys") => {
-                        let old = existing.clone().try_into::<KeyAction>().ok();
-                        let new = child.clone().try_into::<KeyAction>().ok();
-                        if matches!(old, Some(KeyAction::Nested(_)))
-                            && matches!(new, Some(KeyAction::Nested(_)))
-                        {
-                            merge_key_action_values(existing, child);
-                        } else if new.is_some() {
-                            *existing = child;
+#[derive(Clone, Copy)]
+enum Merge {
+    Root,
+    Settings,
+    Bindings,
+    Actions,
+}
+
+impl Merge {
+    fn apply(self, base: &mut toml::Value, value: toml::Value) {
+        match (base, value) {
+            (toml::Value::Table(base), toml::Value::Table(table)) => {
+                for (key, child) in table {
+                    if let Some(existing) = base.get_mut(&key) {
+                        if let Some(mode) = self.descend(&key, existing, &child) {
+                            mode.apply(existing, child);
                         } else {
-                            merge_config_values(existing, child, &child_path);
+                            *existing = child;
                         }
-                    }
-                    Some(existing) => merge_config_values(existing, child, &child_path),
-                    None => {
+                    } else {
                         base.insert(key, child);
                     }
                 }
             }
+            (base, value) => *base = value,
         }
-        (base, value) => *base = value,
+    }
+
+    /// A binding is replaced as a unit except when both sides are
+    /// nested maps. Settings above a binding still merge as TOML tables.
+    fn descend(self, key: &str, old: &toml::Value, new: &toml::Value) -> Option<Self> {
+        match self {
+            Self::Root if key == "keys" => Self::Bindings.descend(key, old, new),
+            Self::Root | Self::Settings => Some(Self::Settings),
+            Self::Bindings | Self::Actions => match new.clone().try_into::<KeyAction>() {
+                Ok(KeyAction::Nested(_))
+                    if matches!(
+                        old.clone().try_into::<KeyAction>(),
+                        Ok(KeyAction::Nested(_))
+                    ) =>
+                {
+                    Some(Self::Actions)
+                }
+                Err(_) if matches!(self, Self::Bindings) => Some(Self::Bindings),
+                _ => None,
+            },
+        }
     }
 }
 
@@ -3135,72 +2527,23 @@ fn sanitize_deserialize_error(_error: &anyhow::Error) -> String {
     "value does not match the expected configuration type".to_string()
 }
 
-fn update_theme_config_contents(contents: &str, theme_name: &str) -> anyhow::Result<String> {
-    #[derive(Serialize)]
-    struct ThemeConfig<'a> {
-        theme: &'a str,
-    }
-
-    let replacement = toml::to_string(&ThemeConfig { theme: theme_name })?;
-    let mut updated = String::with_capacity(contents.len().max(replacement.len()));
-    let mut replaced = false;
-
-    let mut in_top_level = true;
-    for line in contents.split_inclusive('\n') {
-        if !replaced && in_top_level && is_theme_assignment(line) {
-            updated.push_str(&replacement);
-            replaced = true;
-        } else {
-            updated.push_str(line);
-        }
-
-        if starts_table_header(line) {
-            in_top_level = false;
-        }
-    }
-
-    if !replaced {
-        updated = format!("{replacement}{contents}");
-    }
-
-    Ok(updated)
+fn parse_config_for_update(contents: &str) -> anyhow::Result<toml_edit::DocumentMut> {
+    use anyhow::Context;
+    contents.parse().context("could not update config.toml")
 }
 
 fn update_statusline_config_contents(
     contents: &str,
     statusline: &StatuslineConfig,
 ) -> anyhow::Result<String> {
-    use toml_edit::{Array, DocumentMut, Item, Table, Value as EditValue};
-
-    let mut document = if contents.trim().is_empty() {
-        DocumentMut::new()
-    } else {
-        contents
-            .parse::<DocumentMut>()
-            .map_err(|error| anyhow::anyhow!("could not update config.toml: {error}"))?
-    };
-    let section_array = |sections: &[StatuslineSection]| {
-        let mut array = Array::new();
-        for section in sections {
-            array.push(section.as_str());
-        }
-        array
-    };
-
-    let mut table = Table::new();
-    table["left"] = Item::Value(EditValue::Array(section_array(&statusline.left)));
-    table["right"] = Item::Value(EditValue::Array(section_array(&statusline.right)));
-    let mut icons = Table::new();
-    icons["style"] = toml_edit::value(match statusline.icons.style {
-        PickerIconStyle::Unicode => "unicode",
-        PickerIconStyle::NerdFont => "nerd_font",
-        PickerIconStyle::Ascii => "ascii",
-        PickerIconStyle::None => "none",
-    });
-    icons["color"] = toml_edit::value(statusline.icons.color);
-    table["icons"] = Item::Table(icons);
-    document["statusline"] = Item::Table(table);
-
+    let mut document = parse_config_for_update(contents)?;
+    let mut layout = toml_edit::ser::to_document(statusline)?;
+    // Keep the editable [statusline.icons] subsection in the saved file.
+    let icons = std::mem::take(&mut layout["icons"])
+        .into_table()
+        .map_err(|_| anyhow::anyhow!("invalid statusline icons"))?;
+    layout["icons"] = toml_edit::Item::Table(icons);
+    document["statusline"] = layout.into_item();
     Ok(document.to_string())
 }
 
@@ -3211,32 +2554,76 @@ fn write_config_atomically(
     use std::io::Write;
 
     let target = match fs::symlink_metadata(path) {
+        Ok(_) if path.is_dir() => anyhow::bail!("config path is a directory"),
         Ok(_) => fs::canonicalize(path)?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
         Err(error) => return Err(error.into()),
     };
-    let contents = match fs::read_to_string(&target) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error.into()),
-    };
-    let updated = update(&contents)?;
-    if updated == contents {
-        return Ok(());
-    }
     let parent = target
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    if let Ok(metadata) = fs::metadata(&target) {
-        temporary
-            .as_file()
-            .set_permissions(metadata.permissions())?;
+    // The lock name stays stable across atomic replacement. Holding a
+    // handle to the target through persist prevents replacement on Windows.
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(
+        target
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("missing config file name"))?,
+    );
+    lock_name.push(".red-lock");
+    let _lock = crate::private_storage::WorkspaceLock::try_acquire(&parent.join(lock_name))?
+        .ok_or_else(|| anyhow::anyhow!("config.toml is being updated, try again"))?;
+    let (contents, permissions) = match fs::File::open(&target) {
+        Ok(file) => {
+            let permissions = file.metadata()?.permissions();
+            (std::io::read_to_string(file)?, Some(permissions))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (String::new(), None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut updated = update(&contents)?;
+    if contents.contains("\r\n")
+        && contents
+            .split_inclusive('\n')
+            .all(|line| !line.ends_with('\n') || line.ends_with("\r\n"))
+    {
+        updated = updated.replace('\n', "\r\n");
     }
+    if updated == contents {
+        return Ok(());
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(updated.as_bytes())?;
-    temporary.persist(&target)?;
+    if let Some(permissions) = permissions {
+        // Honor write access to the file itself as well as its directory.
+        fs::OpenOptions::new().write(true).open(&target)?;
+        temporary.as_file().set_permissions(permissions)?;
+        temporary.persist(&target)?;
+    } else {
+        temporary.persist_noclobber(&target)?;
+    }
+    Ok(())
+}
+
+fn set_config_value(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    new_value: impl Into<toml_edit::Value>,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use toml_edit::Item;
+    let mut replacement = new_value.into();
+    if let Some(item) = table.get_mut(key) {
+        let value = item
+            .as_value_mut()
+            .with_context(|| format!("{key} is not a value"))?;
+        *replacement.decor_mut() = value.decor().clone();
+        *value = replacement;
+    } else {
+        table.insert(key, Item::Value(replacement));
+    }
     Ok(())
 }
 
@@ -3248,27 +2635,11 @@ fn update_appearance_config(
     dark_theme: Option<&str>,
 ) -> anyhow::Result<String> {
     use anyhow::Context;
-    use toml_edit::{DocumentMut, Item, Table, Value};
+    use toml_edit::{Item, Table};
 
-    fn set(table: &mut dyn toml_edit::TableLike, key: &str, text: &str) -> anyhow::Result<()> {
-        let mut replacement = Value::from(text);
-        if let Some(item) = table.get_mut(key) {
-            let value = item
-                .as_value_mut()
-                .with_context(|| format!("{key} is not a value"))?;
-            *replacement.decor_mut() = value.decor().clone();
-            *value = replacement;
-        } else {
-            table.insert(key, Item::Value(replacement));
-        }
-        Ok(())
-    }
-
-    let mut document = contents
-        .parse::<DocumentMut>()
-        .context("could not update config.toml")?;
+    let mut document = parse_config_for_update(contents)?;
     if let Some(theme) = fixed_theme {
-        set(document.as_table_mut(), "theme", theme)?;
+        set_config_value(document.as_table_mut(), "theme", theme)?;
     }
     if mode.is_some() || light_theme.is_some() || dark_theme.is_some() {
         if !document.contains_key("appearance") {
@@ -3278,7 +2649,7 @@ fn update_appearance_config(
             .as_table_like_mut()
             .context("appearance is not a table")?;
         if let Some(mode) = mode {
-            set(
+            set_config_value(
                 appearance,
                 "mode",
                 match mode {
@@ -3288,10 +2659,10 @@ fn update_appearance_config(
             )?;
         }
         if let Some(theme) = light_theme {
-            set(appearance, "light_theme", theme)?;
+            set_config_value(appearance, "light_theme", theme)?;
         }
         if let Some(theme) = dark_theme {
-            set(appearance, "dark_theme", theme)?;
+            set_config_value(appearance, "dark_theme", theme)?;
         }
     }
     Ok(document.to_string())
@@ -3299,43 +2670,18 @@ fn update_appearance_config(
 
 fn update_copilot_config_contents(contents: &str, enabled: bool) -> anyhow::Result<String> {
     use anyhow::Context;
-    use toml_edit::{DocumentMut, Item, Table, Value};
+    use toml_edit::{Item, Table};
 
-    let mut document = contents
-        .parse::<DocumentMut>()
-        .context("could not update config.toml")?;
+    let mut document = parse_config_for_update(contents)?;
     if !document.contains_key("copilot") {
         document["copilot"] = Item::Table(Table::new());
     }
     let table = document["copilot"]
         .as_table_like_mut()
         .context("could not update config.toml: copilot is not a table")?;
-    if let Some(item) = table.get_mut("enabled") {
-        let value = item
-            .as_value_mut()
-            .context("could not update config.toml: copilot.enabled is not a value")?;
-        let mut replacement = Value::from(enabled);
-        *replacement.decor_mut() = value.decor().clone();
-        *value = replacement;
-    } else {
-        table.insert("enabled", toml_edit::value(enabled));
-    }
+    set_config_value(table, "enabled", enabled)
+        .context("could not update config.toml: copilot.enabled is not a value")?;
     Ok(document.to_string())
-}
-
-fn is_theme_assignment(line: &str) -> bool {
-    let line = line.trim_start();
-    if line.starts_with('#') {
-        return false;
-    }
-
-    line.strip_prefix("theme")
-        .is_some_and(|rest| rest.trim_start().starts_with('='))
-}
-
-fn starts_table_header(line: &str) -> bool {
-    let line = line.trim_start();
-    !line.starts_with('#') && line.starts_with('[')
 }
 
 /// Serde default helper for options that are enabled by default.
@@ -3348,48 +2694,14 @@ pub fn default_false() -> bool {
     false
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-#[serde(untagged)]
-/// One configured key mapping, including prefixes and repeat counts.
-pub enum KeyAction {
-    /// Explicitly consume the mapping without an editor action.
-    None,
-    /// Execute one editor action.
-    Single(Action),
-    /// Execute actions in order.
-    Multiple(Vec<Action>),
-    /// Continue resolving a key-prefix map.
-    Nested(HashMap<String, KeyAction>),
-    /// Execute a mapping a fixed number of times.
-    Repeating(u16, Box<KeyAction>),
-}
-
-#[derive(Debug, Serialize, Deserialize, Default)]
-/// Key mappings grouped by editor mode.
-pub struct Keys {
-    /// Normal-mode mappings.
-    #[serde(default)]
-    pub normal: HashMap<String, KeyAction>,
-    /// Insert-mode mappings.
-    #[serde(default)]
-    pub insert: HashMap<String, KeyAction>,
-    /// Command-line-mode mappings.
-    #[serde(default)]
-    pub command: HashMap<String, KeyAction>,
-    /// Characterwise visual-mode mappings.
-    #[serde(default)]
-    pub visual: HashMap<String, KeyAction>,
-    /// Linewise visual-mode mappings.
-    #[serde(default)]
-    pub visual_line: HashMap<String, KeyAction>,
-    /// Blockwise visual-mode mappings.
-    #[serde(default)]
-    pub visual_block: HashMap<String, KeyAction>,
-}
-
 #[cfg(test)]
 mod test {
-    use crate::editor::{Action, Mode, SearchDirection};
+    use crate::lsp::config::document;
+    use crate::{
+        action::{Action, SearchDirection},
+        editing::Mode,
+    };
+    use serde_json::json;
 
     use super::*;
 
@@ -3428,7 +2740,7 @@ mod test {
         assert_eq!(
             loaded.config.keys.normal.get("/"),
             Some(&KeyAction::Single(Action::EnterMode(
-                crate::editor::Mode::Search
+                crate::editing::Mode::Search
             )))
         );
         let leader = loaded.config.keys.normal.get(" ").unwrap();
@@ -3873,7 +3185,8 @@ theme = "mocha.json"
 "t" = { PluginCommand = "ThemeBrowser" }
 "#;
 
-        let updated = update_theme_config_contents(contents, "kanso-zen.json").unwrap();
+        let updated =
+            update_appearance_config(contents, Some("kanso-zen.json"), None, None, None).unwrap();
 
         assert_eq!(
             updated,
@@ -3889,7 +3202,14 @@ theme = "kanso-zen.json"
 
     #[test]
     fn update_theme_config_appends_theme_when_missing() {
-        let updated = update_theme_config_contents("[keys.normal]\n", "kanso-pearl.json").unwrap();
+        let updated = update_appearance_config(
+            "[keys.normal]\n",
+            Some("kanso-pearl.json"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(updated, "theme = \"kanso-pearl.json\"\n[keys.normal]\n");
     }
@@ -3935,6 +3255,30 @@ color = false
         );
         assert_eq!(value["statusline"]["icons"]["color"].as_bool(), Some(true));
         assert_eq!(updated.matches("[statusline]").count(), 1);
+        assert!(updated.contains("[statusline.icons]"));
+    }
+
+    #[test]
+    fn config_updates_preserve_crlf_and_detect_competing_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let initial = "theme = 'red.json'\r\n# keep\r\n";
+        let first_write = write_config_atomically(&path, |_| {
+            fs::write(&path, initial)?;
+            Ok("stale".into())
+        });
+        assert!(first_write.is_err());
+        write_config_atomically(&path, |contents| {
+            assert_eq!(contents, initial);
+            assert!(Config::persist_copilot_enabled(&path, true).is_err());
+            update_appearance_config(contents, Some("latte.json"), None, None, None)
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "theme = \"latte.json\"\r\n# keep\r\n"
+        );
+        Config::persist_copilot_enabled(&path, true).unwrap();
     }
 
     #[test]
@@ -4115,12 +3459,12 @@ mouse_scroll_lines = 3
 "Ctrl-p" = "FilePicker"
 
 [plugins]
-buffer_picker = "buffer_picker.hk"
+buffer_picker = "buffer_picker.lua"
 "#,
             &[
                 r#"theme = "nightfox.json""#.to_string(),
                 r#"keys.normal."Ctrl-t" = { PluginCommand = "LspDocumentSymbols" }"#.to_string(),
-                r#"plugins.lsp_symbols = "/tmp/lsp_symbols.hk""#.to_string(),
+                r#"plugins.lsp_symbols = "/tmp/lsp_symbols.lua""#.to_string(),
             ],
         )
         .unwrap();
@@ -4139,11 +3483,11 @@ buffer_picker = "buffer_picker.hk"
         );
         assert_eq!(
             config.plugins.get("buffer_picker").map(String::as_str),
-            Some("buffer_picker.hk")
+            Some("buffer_picker.lua")
         );
         assert_eq!(
             config.plugins.get("lsp_symbols").map(String::as_str),
-            Some("/tmp/lsp_symbols.hk")
+            Some("/tmp/lsp_symbols.lua")
         );
     }
 
@@ -4539,7 +3883,10 @@ left = ["mode", "weather"]
         )
         .unwrap();
 
-        assert_eq!(loaded.config.statusline.left, default_statusline_left());
+        assert_eq!(
+            loaded.config.statusline.left,
+            StatuslineConfig::default().left
+        );
         assert!(loaded
             .diagnostics
             .iter()
@@ -4929,15 +4276,15 @@ groups = [["\\bif\\b", "\\belse\\b", "\\bendif\\b"]]
         );
         assert_eq!(
             config.plugins.get("lsp_symbols").map(String::as_str),
-            Some("lsp_symbols.hk")
+            Some("lsp_symbols.lua")
         );
         assert_eq!(
             config.plugins.get("cool_search").map(String::as_str),
-            Some("cool_search.hk")
+            Some("cool_search.lua")
         );
         assert_eq!(
             config.plugins.get("inlay_hints").map(String::as_str),
-            Some("inlay_hints.hk")
+            Some("inlay_hints.lua")
         );
 
         let Some(KeyAction::Nested(leader)) = config.keys.normal.get(" ") else {
@@ -5296,7 +4643,7 @@ max_buffer_words = 20
         );
         assert_eq!(
             config.plugins.get("project_search").map(String::as_str),
-            Some("project_search.hk")
+            Some("project_search.lua")
         );
         assert!(!config.plugin_permissions.contains_key("project_search"));
         assert_eq!(config.log_file.as_deref(), Some("red.log"));
@@ -5308,7 +4655,7 @@ max_buffer_words = 20
 
         assert_eq!(
             config.plugins.get("session_restore").map(String::as_str),
-            Some("session_restore.hk")
+            Some("session_restore.lua")
         );
     }
 

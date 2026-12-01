@@ -63,7 +63,7 @@ jobs:
           save-if: false
 
       - name: Run tests
-        run: cargo test --all-targets --all-features --verbose
+        run: cargo test --locked --workspace --exclude 'husk*' --all-targets --all-features --verbose
 
       - name: Test platform keyboard decoder
         run: cargo test --locked --manifest-path vendor/crossterm/Cargo.toml --lib red_

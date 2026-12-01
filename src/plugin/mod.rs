@@ -1,7 +1,7 @@
-//! Versioned Husk plugin platform and plugin-owned editor presentation resources.
+//! Versioned Lua and Husk plugin platform and plugin-owned editor presentation resources.
 //!
 //! The registry owns discovery, compatibility, status, activation, and hot reload.
-//! [`Runtime`] owns the Husk VM and implements the Rust side of the host boundary.
+//! [`Runtime`] owns plugin instances and implements the Rust side of the host boundary.
 //! Feature modules model resources such as panels, overlays, gutter signs, decorations,
 //! workspaces, window bars, and permitted child processes; the editor remains the sole
 //! authority that applies their requested effects.
@@ -11,6 +11,7 @@
 //! schema, but must not independently redefine its version.
 
 mod api;
+pub mod author;
 pub mod catalog;
 pub mod companion;
 pub mod decoration;
@@ -18,17 +19,26 @@ pub mod document;
 mod document_symbols;
 pub(crate) mod filesystem;
 pub mod gutter;
-pub mod location;
-pub(crate) mod markdown;
+pub(crate) mod host;
+pub use crate::plugin_contract::location;
 mod metadata;
 pub mod overlay;
 pub mod package;
 pub mod panel;
 pub mod process;
+/// Project settings for the embedded Husk language server.
+pub fn language_host() -> husk_cli::LanguageHost {
+    husk_cli::LanguageHost {
+        select: registry::declared_profile,
+        declarations: crate::assets::host_declarations,
+    }
+}
+
 mod registry;
 pub mod rpc;
 mod runtime;
-mod text_link;
+pub(crate) use runtime::lua::module_root as lua_module_root;
+mod source;
 pub mod timer_stats;
 mod tree;
 pub mod window_bar;
@@ -57,15 +67,6 @@ pub use runtime::{
 };
 pub use tree::{TreePanelChildren, TreePanelModel, TreePanelSpec};
 
-pub(crate) fn husk_lsp_declarations() -> &'static str {
-    runtime::RED_HOST_DECLARATIONS
-}
-#[cfg(test)]
-pub(crate) use text_link::markdown_link_target;
-pub(crate) use text_link::{
-    annotation_link_destination, parse_source_location, TextPanelFileLocation, TextPanelLink,
-    TextPanelLinkTarget,
-};
 pub use window_bar::{
     RenderedWindowBar, WindowBarConfig, WindowBarEdge, WindowBarHitRegion, WindowBarManager,
     WindowBarOverflow, WindowBarSegment, WindowBarSemanticStyle, WindowBarStyle,

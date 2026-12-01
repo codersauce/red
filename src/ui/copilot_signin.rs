@@ -1,5 +1,6 @@
 //! Stateful GitHub Copilot device-flow dialog.
 
+use crate::ui::SurfaceSource;
 use std::{
     sync::{Arc, Mutex},
     time::Instant,
@@ -9,9 +10,9 @@ use crossterm::event::{Event, KeyCode, KeyModifiers};
 use serde_json::Value;
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor, RenderBuffer},
-    theme::{Style, Theme},
+    action::{Action, KeyAction},
+    theme::Theme,
+    ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 
@@ -45,22 +46,25 @@ pub(crate) struct CopilotSignInDialog {
     accept_selected: bool,
     spinner_started: Option<Instant>,
     spinner_frame: u64,
-    style: Style,
     theme: Theme,
     viewport_width: usize,
     viewport_height: usize,
 }
 
 impl CopilotSignInDialog {
-    pub(crate) fn new(editor: &Editor, model: Arc<Mutex<CopilotSignInModel>>) -> Self {
-        let style = editor.theme.ui_style.dialog.clone();
+    pub(crate) fn new(
+        host: &(impl SurfaceSource + ?Sized),
+        model: Arc<Mutex<CopilotSignInModel>>,
+    ) -> Self {
+        let view = host.surface_view();
+
         let snapshot = model
             .lock()
             .map(|model| model.clone())
             .unwrap_or_else(|_| unavailable_model());
-        let (width, height) = dialog_size(editor.vwidth(), editor.vheight(), &snapshot);
-        let x = editor.vwidth().saturating_sub(width + 2) / 2;
-        let y = editor.vheight().saturating_sub(height + 2) / 2;
+        let (width, height) = dialog_size(view.width, view.height, &snapshot);
+        let x = view.width.saturating_sub(width + 2) / 2;
+        let y = view.height.saturating_sub(height + 2) / 2;
         let spinner_started = model.lock().ok().and_then(|model| {
             matches!(
                 model.phase,
@@ -75,19 +79,16 @@ impl CopilotSignInDialog {
                 y,
                 width,
                 height,
-                &style,
                 BorderStyle::Single,
-                &editor.theme,
-            )
-            .with_surface_theme(&editor.theme, SurfaceRole::Dialog),
+                SurfaceRole::Dialog,
+            ),
             model,
             accept_selected: true,
             spinner_started,
             spinner_frame: 0,
-            style,
-            theme: editor.theme.clone(),
-            viewport_width: editor.vwidth(),
-            viewport_height: editor.vheight(),
+            theme: view.theme.clone(),
+            viewport_width: view.width,
+            viewport_height: view.height,
         }
     }
 
@@ -176,8 +177,6 @@ impl CopilotSignInDialog {
 
 impl Component for CopilotSignInDialog {
     fn set_theme(&mut self, theme: &Theme) {
-        self.style = theme.ui_style.dialog.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Dialog);
         self.theme = theme.clone();
     }
 
@@ -189,7 +188,7 @@ impl Component for CopilotSignInDialog {
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         let model = self.snapshot();
         let spinner = self
             .spinner_started
@@ -206,7 +205,7 @@ impl Component for CopilotSignInDialog {
                 self.dialog.x + 1,
                 self.dialog.y + 1 + offset,
                 &truncate_display_width(row, self.dialog.width),
-                &self.style,
+                &self.theme.ui_style.dialog,
             );
         }
 
@@ -217,7 +216,7 @@ impl Component for CopilotSignInDialog {
         let button_x = self.dialog.x + 1 + self.dialog.width.saturating_sub(buttons_width) / 2;
         let button_y = self.dialog.y + self.dialog.height;
         let selected = self.theme.selected_style(
-            &self.style,
+            &self.theme.ui_style.dialog,
             &self.theme.ui_style.picker_selected_item,
             crate::theme::SelectionForegroundPriority::Selection,
         );
@@ -228,7 +227,7 @@ impl Component for CopilotSignInDialog {
             if self.accept_selected {
                 &selected
             } else {
-                &self.style
+                &self.theme.ui_style.dialog
             },
         );
         buffer.set_text(
@@ -236,7 +235,7 @@ impl Component for CopilotSignInDialog {
             button_y,
             &cancel,
             if self.accept_selected {
-                &self.style
+                &self.theme.ui_style.dialog
             } else {
                 &selected
             },
@@ -332,21 +331,9 @@ fn dialog_size(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{buffer::Buffer, config::Config, lsp::LspManager};
+    use crate::theme::Style;
+    use crate::ui::SurfaceView;
     use crossterm::event::KeyEvent;
-
-    fn editor() -> Editor {
-        let config = Config::from_user_toml_with_overrides("", &[]).unwrap();
-        Editor::with_size(
-            Box::new(LspManager::new(config.lsp.clone())),
-            80,
-            20,
-            config,
-            Theme::default(),
-            vec![Buffer::new(None, String::new())],
-        )
-        .unwrap()
-    }
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
@@ -364,7 +351,8 @@ mod tests {
     #[test]
     fn opening_github_keeps_the_dialog_open_and_switches_to_waiting() {
         let state = model(CopilotSignInPhase::Ready);
-        let mut dialog = CopilotSignInDialog::new(&editor(), state.clone());
+        let mut dialog =
+            CopilotSignInDialog::new(&SurfaceView::test_terminal(80, 20), state.clone());
 
         assert_eq!(dialog.dialog.height, 3);
 
@@ -379,7 +367,7 @@ mod tests {
     #[test]
     fn waiting_dialog_keeps_the_code_visible_and_can_copy_it_again() {
         let state = model(CopilotSignInPhase::Waiting);
-        let mut dialog = CopilotSignInDialog::new(&editor(), state);
+        let mut dialog = CopilotSignInDialog::new(&SurfaceView::test_terminal(80, 20), state);
         let mut buffer = RenderBuffer::new(80, 20, &Style::default());
 
         dialog.draw(&mut buffer).unwrap();
@@ -402,7 +390,7 @@ mod tests {
     #[test]
     fn waiting_spinner_advances_on_the_shared_interval() {
         let state = model(CopilotSignInPhase::Waiting);
-        let mut dialog = CopilotSignInDialog::new(&editor(), state);
+        let mut dialog = CopilotSignInDialog::new(&SurfaceView::test_terminal(80, 20), state);
         dialog.spinner_started =
             Some(Instant::now() - std::time::Duration::from_millis(SPINNER_FRAME_INTERVAL_MS));
 
@@ -420,7 +408,8 @@ mod tests {
     #[test]
     fn failed_sign_in_can_request_a_fresh_code() {
         let state = model(CopilotSignInPhase::Failed("expired".into()));
-        let mut dialog = CopilotSignInDialog::new(&editor(), state.clone());
+        let mut dialog =
+            CopilotSignInDialog::new(&SurfaceView::test_terminal(80, 20), state.clone());
 
         assert_eq!(
             dialog.handle_event(&key(KeyCode::Enter)),

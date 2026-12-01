@@ -5,33 +5,32 @@
 //! implementation details while remaining independent from Red and the
 //! standalone CLI.
 
+mod compile;
+use compile::FunctionScope;
 mod embedding;
 mod stdlib;
 
 use std::{
-    borrow::Cow,
-    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
     sync::Arc,
 };
 
 use husk_ast::{
-    EnumVariantFields, File, FormatSegment, FormatSpec, Ident, ImplItemKind, ItemKind, Param,
-    SelfReceiver, Span, TypeExpr, TypeExprKind, Visibility,
+    File, FormatSegment, FormatSpec, ItemKind, SelfReceiver, Span, TypeExpr, TypeExprKind,
 };
 use husk_diagnostics::{CallFrame, Diagnostic, Report, SourceFile, SourceMap};
 use husk_hir::{
     AssignOp, BinaryOp, Block, CallTarget, Expr, ExprKind, Function as HirFunction, LiteralKind,
-    MethodTarget, PatternKind, Stmt, StmtKind, UnaryOp, lower_function,
+    MethodTarget, PatternKind, Stmt, StmtKind, UnaryOp,
 };
-use husk_semantic::{SemanticOptions, SemanticResult};
+use husk_semantic::SemanticResult;
 use husk_stdlib::{
     ArrayHigherOrderIntrinsic, ArrayIntrinsic, FunctionIntrinsic, FunctionResolution, StdIntrinsic,
 };
 
 pub use embedding::{
-    CallContext, CompiledModule, ConversionError, Engine, EngineBuilder, FromHusk, HuskType,
+    CallContext, Calls, CompiledModule, ConversionError, Engine, EngineBuilder, FromHusk, HuskType,
     Instance, IntoHusk, Limits, NativeError, NativeModule, NativeModuleBuilder, ReplOutcome,
     ReplSession, ScriptResult,
 };
@@ -41,6 +40,7 @@ pub use husk_package::{
     LockedExtension, LockedPackage, MANIFEST_FILE, PackageError, PackageLimits, PackageLock,
     PackageManifest, PackageSection, PathExtensionSource, ResolvedExtension, ResolvedPackage,
     SourceModule, VENDOR_DIRECTORY, discover_manifest, installed_extension_path,
+    module_declaration_ast, module_declaration_source, source_module_descriptors,
     vendored_extension_path,
 };
 pub use husk_semantic::SemanticProfile;
@@ -56,212 +56,11 @@ pub use husk_wasm::{
     normalize_wit_name,
 };
 
-/// A dynamically typed value crossing the Husk/host boundary.
-#[derive(Debug, Clone)]
-pub enum Value {
-    /// Husk's no-value result.
-    Unit,
-    /// Explicit JSON-like null.
-    Null,
-    /// Boolean value.
-    Bool(bool),
-    /// Signed integer value.
-    Int(i64),
-    /// Floating-point value.
-    Float(f64),
-    /// Owned UTF-8 string.
-    String(String),
-    /// Shared array whose cloning does not recursively clone its elements.
-    Array(Arc<Vec<Value>>),
-    Tuple(Arc<Vec<Value>>),
-    Range {
-        start: i64,
-        end: i64,
-        inclusive: bool,
-    },
-    /// Shared string-keyed object whose cloning does not recursively clone its fields.
-    Object(Arc<BTreeMap<String, Value>>),
-    Struct {
-        type_name: String,
-        fields: Arc<BTreeMap<String, Value>>,
-    },
-    Variant {
-        type_name: String,
-        case: String,
-        fields: Arc<Vec<Value>>,
-    },
-    /// Opaque handle to a resource owned by one extension instance.
-    Resource {
-        type_name: String,
-        handle: ResourceHandle,
-    },
-    /// Opaque JSON from legacy host paths. New runtime values use `Array` and
-    /// `Object` so cloning plugin state does not recursively clone JSON.
-    Json(serde_json::Value),
-    /// Reference to a loaded plugin function.
-    Callback(Callback),
-    /// A closure owned by this runtime instance.
-    Closure(FunctionHandle),
-    /// Deferred missing-field value that preserves diagnostic context.
-    Missing(MissingValue),
-}
-
-/// A missing JSON field that remains null-like until code tries to use it as a
-/// value. Keeping its origin makes chained field failures point at the first
-/// wrong field instead of a later access on `null`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissingValue {
-    field: String,
-    span: Span,
-    available_fields: Vec<String>,
-}
-
-impl PartialEq for Value {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Unit, Self::Unit)
-            | (Self::Null, Self::Null)
-            | (Self::Unit, Self::Null)
-            | (Self::Null, Self::Unit) => true,
-            (Self::Missing(_), Self::Null)
-            | (Self::Null, Self::Missing(_))
-            | (Self::Missing(_), Self::Unit)
-            | (Self::Unit, Self::Missing(_))
-            | (Self::Missing(_), Self::Missing(_)) => true,
-            (Self::Bool(left), Self::Bool(right)) => left == right,
-            (Self::Int(left), Self::Int(right)) => left == right,
-            (Self::Float(left), Self::Float(right)) => left == right,
-            (Self::String(left), Self::String(right)) => left == right,
-            (Self::Array(left), Self::Array(right)) => left == right,
-            (Self::Tuple(left), Self::Tuple(right)) => left == right,
-            (
-                Self::Range {
-                    start: left_start,
-                    end: left_end,
-                    inclusive: left_inclusive,
-                },
-                Self::Range {
-                    start: right_start,
-                    end: right_end,
-                    inclusive: right_inclusive,
-                },
-            ) => {
-                left_start == right_start
-                    && left_end == right_end
-                    && left_inclusive == right_inclusive
-            }
-            (Self::Object(left), Self::Object(right)) => left == right,
-            (
-                Self::Struct {
-                    type_name: left_name,
-                    fields: left_fields,
-                },
-                Self::Struct {
-                    type_name: right_name,
-                    fields: right_fields,
-                },
-            ) => left_name == right_name && left_fields == right_fields,
-            (
-                Self::Variant {
-                    type_name: left_type,
-                    case: left_case,
-                    fields: left_fields,
-                },
-                Self::Variant {
-                    type_name: right_type,
-                    case: right_case,
-                    fields: right_fields,
-                },
-            ) => left_type == right_type && left_case == right_case && left_fields == right_fields,
-            (
-                Self::Resource {
-                    type_name: left_type,
-                    handle: left_handle,
-                },
-                Self::Resource {
-                    type_name: right_type,
-                    handle: right_handle,
-                },
-            ) => left_type == right_type && left_handle == right_handle,
-            (Self::Json(left), Self::Json(right)) => left == right,
-            (Self::Callback(left), Self::Callback(right)) => left == right,
-            (Self::Closure(left), Self::Closure(right)) => left == right,
-            (
-                Self::Array(_)
-                | Self::Tuple(_)
-                | Self::Range { .. }
-                | Self::Object(_)
-                | Self::Struct { .. }
-                | Self::Variant { .. },
-                Self::Json(_),
-            )
-            | (
-                Self::Json(_),
-                Self::Array(_)
-                | Self::Tuple(_)
-                | Self::Range { .. }
-                | Self::Object(_)
-                | Self::Struct { .. }
-                | Self::Variant { .. },
-            ) => value_to_json(self) == value_to_json(other),
-            _ => false,
-        }
-    }
-}
-
-impl Value {
-    /// Returns the borrowed string when this value is [`Value::String`].
-    #[must_use]
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(value) => Some(value),
-            _ => None,
-        }
-    }
-
-    /// Returns the boolean when this value is [`Value::Bool`].
-    #[must_use]
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(value) => Some(*value),
-            _ => None,
-        }
-    }
-
-    fn kind_name(&self) -> &'static str {
-        match self {
-            Self::Unit => "unit",
-            Self::Null | Self::Missing(_) => "null",
-            Self::Bool(_) => "bool",
-            Self::Int(_) => "int",
-            Self::Float(_) => "float",
-            Self::String(_) => "string",
-            Self::Array(_) => "array",
-            Self::Tuple(_) => "tuple",
-            Self::Range { .. } => "range",
-            Self::Object(_) => "object",
-            Self::Struct { .. } => "struct",
-            Self::Variant { .. } => "enum variant",
-            Self::Resource { .. } => "resource",
-            Self::Json(serde_json::Value::Array(_)) => "array",
-            Self::Json(serde_json::Value::Object(_)) => "object",
-            Self::Json(_) => "JSON value",
-            Self::Callback(_) | Self::Closure(_) => "function",
-        }
-    }
-
-    /// Converts JSON into Husk's shared runtime representation.
-    #[must_use]
-    pub fn from_json(value: serde_json::Value) -> Self {
-        json_into_value(value)
-    }
-
-    /// Converts a runtime value into its JSON boundary representation.
-    #[must_use]
-    pub fn to_json(&self) -> serde_json::Value {
-        value_to_json(self)
-    }
-}
+mod functions;
+pub use functions::{FunctionRef, FunctionRetainer, RetainedValue};
+mod value;
+pub use value::{MissingValue, Value, char_at, join_values, slice_string};
+use value::{scalar_at, slice_bounds};
 
 /// A Husk function reference stored for commands and event listeners.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -270,6 +69,15 @@ pub struct Callback {
     function: String,
     function_id: Option<FunctionId>,
     program_generation: Option<u64>,
+}
+
+/// Allocations in a speculative copy must stay distinct from allocations in
+/// the live instance, even if both heaps choose the same slot.
+fn next_identity() -> anyhow::Result<u64> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| anyhow::anyhow!("Husk generation space is exhausted"))
 }
 
 /// Opaque identity of a closure allocated by a Husk runtime instance.
@@ -282,6 +90,7 @@ pub struct FunctionHandle {
     instance_generation: u64,
     slot: u32,
     slot_generation: u32,
+    allocation: u64,
 }
 
 impl FunctionHandle {
@@ -336,6 +145,8 @@ impl Callback {
 /// can safely retain it across transactional reloads.
 #[derive(Debug, Clone)]
 pub struct AnnotatedFunction {
+    module: Arc<str>,
+    parameter_types: Arc<[Option<husk_ast::TypeExpr>]>,
     callback: Callback,
     attributes: Vec<husk_ast::Attribute>,
     parameter_count: usize,
@@ -384,6 +195,16 @@ pub trait Host {
         _args: &[Value],
     ) -> Option<anyhow::Result<Value>> {
         None
+    }
+
+    /// Dispatch a host function with access to this instance’s callable roots.
+    fn call_with_functions(
+        &mut self,
+        functions: &mut FunctionRetainer<'_>,
+        path: &str,
+        args: &[Value],
+    ) -> Option<anyhow::Result<Value>> {
+        self.call_module(functions.program(), path, args)
     }
 
     /// Register static function annotations before the plugin's `activate` hook.
@@ -553,7 +374,6 @@ struct LoadedProgram {
     module_functions: Arc<HashMap<ModuleFunctionId, ModuleFunctionTarget>>,
     source: SourceFile,
     source_map: SourceMap,
-    semantic_profile: SemanticProfile,
     external_module_names: Arc<[String]>,
 }
 
@@ -570,7 +390,6 @@ impl From<CompiledProgram> for LoadedProgram {
             module_functions: program.module_functions,
             source: program.source,
             source_map: program.source_map,
-            semantic_profile: program.semantic_profile,
             external_module_names,
         }
     }
@@ -638,6 +457,7 @@ pub struct HirFunctionSummary {
     pub id: FunctionId,
     pub qualified_name: String,
     pub node_count: u32,
+    /// Number of lowered declarations, including parameters and closure locals.
     pub local_count: u32,
 }
 
@@ -657,448 +477,6 @@ pub struct TestDescriptor {
 }
 
 impl CompiledProgram {
-    /// Compile a Husk source file using explicit options.
-    ///
-    /// # Errors
-    ///
-    /// Returns one ordered, source-aware parser or semantic report.
-    pub fn compile(
-        name: impl Into<String>,
-        source: &str,
-        options: &CompileOptions,
-    ) -> anyhow::Result<Self> {
-        let name = name.into();
-        Self::compile_at(name.clone(), format!("plugins/{name}.hk"), source, options)
-    }
-
-    /// Compile a Husk source file with a specific diagnostic display path.
-    ///
-    /// # Errors
-    ///
-    /// Returns one ordered, source-aware parser or semantic report.
-    pub fn compile_at(
-        name: impl Into<String>,
-        path: impl Into<String>,
-        source: &str,
-        options: &CompileOptions,
-    ) -> anyhow::Result<Self> {
-        let name = name.into();
-        let path = path.into();
-        let source_file = SourceFile::new(path, source);
-        if source.len() > options.limits.max_source_bytes {
-            return Err(anyhow::Error::new(Report::new(
-                Diagnostic::new(
-                    "HUSK-C0001",
-                    format!(
-                        "Husk source is {} bytes; the compile limit is {} bytes",
-                        source.len(),
-                        options.limits.max_source_bytes
-                    ),
-                    source_file,
-                    Span {
-                        range: 0..source.len().min(1),
-                        file: None,
-                    },
-                    "source exceeds the configured compile limit",
-                )
-                .with_note(format!("while compiling `{name}`")),
-            )));
-        }
-
-        let parsed = husk_parser::parse_str(source);
-        if !parsed.errors.is_empty() {
-            let mut errors = parsed.errors;
-            errors.sort_by_key(|error| (error.span.range.start, error.span.range.end));
-            let diagnostics = errors
-                .into_iter()
-                .map(|error| {
-                    Diagnostic::new(
-                        "HUSK-P0001",
-                        error.message,
-                        source_file.clone(),
-                        error.span,
-                        "here",
-                    )
-                    .with_note(format!("while parsing plugin `{name}`"))
-                })
-                .collect::<Vec<_>>();
-            return Err(anyhow::Error::new(Report::from_diagnostics(diagnostics)));
-        }
-
-        let file = parsed
-            .file
-            .ok_or_else(|| anyhow::anyhow!("parser did not return a file for `{name}`"))?;
-        if file.items.len() > options.limits.max_top_level_items {
-            let span = file.items.get(options.limits.max_top_level_items).map_or(
-                Span {
-                    range: 0..source.len().min(1),
-                    file: None,
-                },
-                |item| item.span.clone(),
-            );
-            return Err(anyhow::Error::new(Report::new(
-                Diagnostic::new(
-                    "HUSK-C0002",
-                    format!(
-                        "Husk source has {} top-level items; the compile limit is {}",
-                        file.items.len(),
-                        options.limits.max_top_level_items
-                    ),
-                    source_file,
-                    span,
-                    "top-level item limit exceeded here",
-                )
-                .with_note(format!("while compiling `{name}`")),
-            )));
-        }
-
-        let mut declarations = Cow::Borrowed(options.declarations.as_slice());
-        for module in &options.modules {
-            module.validate()?;
-            declarations.to_mut().push(module_declaration_ast(module)?);
-        }
-
-        let semantic = if options.typecheck {
-            let result = husk_semantic::analyze_file_with_declarations_and_options(
-                &file,
-                &declarations,
-                SemanticOptions {
-                    prelude: options.prelude,
-                    cfg_flags: options.cfg_flags.clone(),
-                    profile: options.semantic_profile,
-                    module_path: Vec::new(),
-                },
-            );
-            let mut errors = result
-                .symbols
-                .errors
-                .iter()
-                .chain(&result.type_errors)
-                .cloned()
-                .collect::<Vec<_>>();
-            errors.sort_by(|left, right| {
-                (
-                    left.span.range.start,
-                    left.span.range.end,
-                    left.message.as_str(),
-                )
-                    .cmp(&(
-                        right.span.range.start,
-                        right.span.range.end,
-                        right.message.as_str(),
-                    ))
-            });
-            if !errors.is_empty() {
-                let diagnostics = errors
-                    .into_iter()
-                    .map(|error| {
-                        Diagnostic::new(
-                            "HUSK-T0001",
-                            error.message,
-                            source_file.clone(),
-                            error.span,
-                            "incompatible Husk expression",
-                        )
-                        .with_note(format!("while typechecking plugin `{name}`"))
-                    })
-                    .collect::<Vec<_>>();
-                return Err(anyhow::Error::new(Report::from_diagnostics(diagnostics)));
-            }
-            Some(Arc::new(result))
-        } else {
-            None
-        };
-
-        let mut functions = HashMap::new();
-        let empty_name_resolution = HashMap::new();
-        let name_resolution = semantic
-            .as_deref()
-            .map(|result| &result.name_resolution)
-            .unwrap_or(&empty_name_resolution);
-        let empty_type_resolution = HashMap::new();
-        let type_resolution = semantic
-            .as_deref()
-            .map(|result| &result.type_resolution)
-            .unwrap_or(&empty_type_resolution);
-        let empty_variant_calls = HashMap::new();
-        let variant_calls = semantic
-            .as_deref()
-            .map(|result| &result.variant_calls)
-            .unwrap_or(&empty_variant_calls);
-        let empty_variant_patterns = HashMap::new();
-        let variant_patterns = semantic
-            .as_deref()
-            .map(|result| &result.variant_patterns)
-            .unwrap_or(&empty_variant_patterns);
-        let imports = collect_function_imports(&file, &[]);
-        for item in &file.items {
-            if let ItemKind::Fn {
-                name,
-                params,
-                body,
-                ret_type,
-                ..
-            } = &item.kind
-            {
-                functions.insert(
-                    name.name.clone(),
-                    Function {
-                        qualified_name: name.name.clone(),
-                        hir: lower_function(
-                            params,
-                            body,
-                            name_resolution,
-                            type_resolution,
-                            variant_calls,
-                            variant_patterns,
-                        ),
-                        module_path: Vec::new(),
-                        imports: imports.clone(),
-                        test: test_descriptor(item, &name.name),
-                        receiver: None,
-                        attributes: item.attributes.clone(),
-                        return_type: ret_type.clone(),
-                        declaration_order: functions.len(),
-                    },
-                );
-            }
-        }
-        insert_impl_functions(&mut functions, &file, &[], &imports, semantic.as_deref())?;
-        let FinalizedCallTables {
-            functions,
-            module_functions,
-        } = finalize_function_table(functions, &options.modules, options.semantic_profile)?;
-        let source_map = SourceMap::single(source_file.clone());
-
-        Ok(Self {
-            name: name.into(),
-            functions: Arc::new(functions),
-            module_functions: module_functions.into(),
-            source: source_file,
-            source_map,
-            syntax: Arc::new(file),
-            semantic,
-            module_semantics: Arc::new(BTreeMap::new()),
-            semantic_profile: options.semantic_profile,
-            modules: options.modules.clone().into(),
-            source_modules: Arc::from([]),
-        })
-    }
-
-    /// Compile every source module in a deterministically resolved package.
-    ///
-    /// External native/Wasm modules come from `options.modules`; source-module
-    /// descriptors are derived from public declarations and are used only for
-    /// cross-file checking and local dispatch.
-    pub fn compile_package(
-        package: &ResolvedPackage,
-        options: &CompileOptions,
-    ) -> anyhow::Result<Self> {
-        let source_modules = source_module_descriptors(package)?;
-        let external_names = options
-            .modules
-            .iter()
-            .map(|module| module.name.as_str())
-            .collect::<HashSet<_>>();
-        for module in &source_modules {
-            if external_names.contains(module.name.as_str()) {
-                anyhow::bail!(
-                    "source module `{}` conflicts with a registered external module",
-                    module.name
-                );
-            }
-        }
-
-        let mut declarations = options.declarations.clone();
-        for module in options.modules.iter().chain(&source_modules) {
-            module.validate()?;
-            declarations.push(module_declaration_ast(module)?);
-        }
-
-        let mut functions = HashMap::new();
-        let mut sources = Vec::new();
-        let mut semantics = BTreeMap::new();
-        let mut root_source = None;
-        let mut root_syntax = None;
-        let mut root_semantic = None;
-        let mut diagnostics = Vec::new();
-
-        for module in &package.modules {
-            if module.source.len() > options.limits.max_source_bytes {
-                anyhow::bail!(
-                    "Husk module `{}` is {} bytes; the compile limit is {} bytes",
-                    module.display_path.display(),
-                    module.source.len(),
-                    options.limits.max_source_bytes
-                );
-            }
-            if module.syntax.items.len() > options.limits.max_top_level_items {
-                anyhow::bail!(
-                    "Husk module `{}` has {} top-level items; the compile limit is {}",
-                    module.display_path.display(),
-                    module.syntax.items.len(),
-                    options.limits.max_top_level_items
-                );
-            }
-            let source = SourceFile::new(
-                module.display_path.to_string_lossy().into_owned(),
-                Arc::clone(&module.source),
-            );
-            sources.push(source.clone());
-
-            let semantic = if options.typecheck {
-                let result = husk_semantic::analyze_file_with_declarations_and_options(
-                    &module.syntax,
-                    &declarations,
-                    SemanticOptions {
-                        prelude: options.prelude,
-                        cfg_flags: options.cfg_flags.clone(),
-                        profile: options.semantic_profile,
-                        module_path: module.module_path.clone(),
-                    },
-                );
-                let mut errors = result
-                    .symbols
-                    .errors
-                    .iter()
-                    .chain(&result.type_errors)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                errors.sort_by(|left, right| {
-                    (
-                        left.span.range.start,
-                        left.span.range.end,
-                        left.message.as_str(),
-                    )
-                        .cmp(&(
-                            right.span.range.start,
-                            right.span.range.end,
-                            right.message.as_str(),
-                        ))
-                });
-                diagnostics.extend(errors.into_iter().map(|error| {
-                    Diagnostic::new(
-                        "HUSK-T0001",
-                        error.message,
-                        source.clone(),
-                        error.span,
-                        "incompatible Husk expression",
-                    )
-                    .with_note(format!(
-                        "while typechecking module `{}`",
-                        display_source_module(&module.module_path)
-                    ))
-                }));
-                Some(Arc::new(result))
-            } else {
-                None
-            };
-
-            let empty_name_resolution = HashMap::new();
-            let name_resolution = semantic
-                .as_deref()
-                .map(|result| &result.name_resolution)
-                .unwrap_or(&empty_name_resolution);
-            let empty_type_resolution = HashMap::new();
-            let type_resolution = semantic
-                .as_deref()
-                .map(|result| &result.type_resolution)
-                .unwrap_or(&empty_type_resolution);
-            let empty_variant_calls = HashMap::new();
-            let variant_calls = semantic
-                .as_deref()
-                .map(|result| &result.variant_calls)
-                .unwrap_or(&empty_variant_calls);
-            let empty_variant_patterns = HashMap::new();
-            let variant_patterns = semantic
-                .as_deref()
-                .map(|result| &result.variant_patterns)
-                .unwrap_or(&empty_variant_patterns);
-            let imports = collect_function_imports(&module.syntax, &module.module_path);
-            for item in &module.syntax.items {
-                let ItemKind::Fn {
-                    name,
-                    params,
-                    body,
-                    ret_type,
-                    ..
-                } = &item.kind
-                else {
-                    continue;
-                };
-                let key = if module.module_path.is_empty() {
-                    name.name.clone()
-                } else {
-                    format!("{}::{}", module.module_path.join("::"), name.name)
-                };
-                let function = Function {
-                    qualified_name: key.clone(),
-                    hir: lower_function(
-                        params,
-                        body,
-                        name_resolution,
-                        type_resolution,
-                        variant_calls,
-                        variant_patterns,
-                    ),
-                    module_path: module.module_path.clone(),
-                    imports: imports.clone(),
-                    test: test_descriptor(item, &key),
-                    receiver: None,
-                    attributes: item.attributes.clone(),
-                    return_type: ret_type.clone(),
-                    declaration_order: functions.len(),
-                };
-                if functions.insert(key.clone(), function).is_some() {
-                    anyhow::bail!("duplicate package function `{key}`");
-                }
-            }
-            insert_impl_functions(
-                &mut functions,
-                &module.syntax,
-                &module.module_path,
-                &imports,
-                semantic.as_deref(),
-            )?;
-
-            let module_name = display_source_module(&module.module_path);
-            if let Some(semantic) = semantic {
-                if module.module_path.is_empty() {
-                    root_semantic = Some(Arc::clone(&semantic));
-                }
-                semantics.insert(module_name, semantic);
-            }
-            if module.module_path.is_empty() {
-                root_source = Some(source);
-                root_syntax = Some(Arc::new(module.syntax.clone()));
-            }
-        }
-
-        if !diagnostics.is_empty() {
-            return Err(anyhow::Error::new(Report::from_diagnostics(diagnostics)));
-        }
-        let FinalizedCallTables {
-            functions,
-            module_functions,
-        } = finalize_function_table(functions, &options.modules, options.semantic_profile)?;
-        let source = root_source.ok_or_else(|| anyhow::anyhow!("package has no entry module"))?;
-        let syntax = root_syntax.ok_or_else(|| anyhow::anyhow!("package has no entry syntax"))?;
-        let source_map = SourceMap::new(sources);
-        Ok(Self {
-            name: package.manifest.package.name.clone().into(),
-            functions: Arc::new(functions),
-            module_functions: module_functions.into(),
-            source,
-            source_map,
-            syntax,
-            semantic: root_semantic,
-            module_semantics: Arc::new(semantics),
-            semantic_profile: options.semantic_profile,
-            modules: options.modules.clone().into(),
-            source_modules: source_modules.into(),
-        })
-    }
-
     /// Parse a Husk source file into a program.
     ///
     /// # Errors
@@ -1222,613 +600,19 @@ impl CompiledProgram {
     /// Inspect the standalone entry point after semantic validation.
     #[must_use]
     pub fn main_signature(&self) -> Option<MainSignature> {
-        self.syntax.items.iter().find_map(|item| {
-            let ItemKind::Fn {
-                name,
-                params,
-                ret_type,
-                ..
-            } = &item.kind
-            else {
-                return None;
-            };
-            if name.name != "main" {
-                return None;
-            }
-
-            let arguments = if params.is_empty() {
-                MainArguments::None
-            } else {
-                MainArguments::Strings
-            };
-            let result = match ret_type.as_ref().map(|ty| &ty.kind) {
-                None => MainResult::Unit,
-                Some(TypeExprKind::Named(name)) if name.name == "i32" => MainResult::ExitCode,
-                Some(TypeExprKind::Generic { name, .. }) if name.name == "Result" => {
-                    MainResult::Result
-                }
-                _ => MainResult::Unit,
-            };
-            Some(MainSignature { arguments, result })
-        })
-    }
-}
-
-fn display_source_module(path: &[String]) -> String {
-    if path.is_empty() {
-        "crate".to_string()
-    } else {
-        format!("crate::{}", path.join("::"))
-    }
-}
-
-#[derive(Default)]
-struct SourceModuleDescriptorBuilder {
-    functions: Vec<FunctionDescriptor>,
-    types: Vec<TypeDefinitionDescriptor>,
-    interfaces: BTreeMap<String, SourceInterfaceDescriptorBuilder>,
-}
-
-#[derive(Default)]
-struct SourceInterfaceDescriptorBuilder {
-    functions: Vec<FunctionDescriptor>,
-    types: Vec<TypeDefinitionDescriptor>,
-}
-
-/// Derive typed descriptors for every public source module in a resolved package.
-///
-/// Language tooling uses the same descriptors as runtime compilation so that
-/// cross-file analysis cannot drift from executable package semantics.
-pub fn source_module_descriptors(
-    package: &ResolvedPackage,
-) -> anyhow::Result<Vec<ModuleDescriptor>> {
-    let mut named_types = HashMap::new();
-    for module in package
-        .modules
-        .iter()
-        .filter(|module| !module.module_path.is_empty())
-    {
-        for item in &module.syntax.items {
-            let (name, is_public) = match &item.kind {
-                ItemKind::Struct { name, .. }
-                | ItemKind::Enum { name, .. }
-                | ItemKind::TypeAlias { name, .. } => {
-                    (&name.name, item.visibility == Visibility::Public)
-                }
-                _ => continue,
-            };
-            if is_public {
-                named_types.insert(
-                    (module.module_path.clone(), name.clone()),
-                    package_type_name(package, &module.module_path, name),
-                );
-            }
-        }
-    }
-
-    let mut builders = BTreeMap::<String, SourceModuleDescriptorBuilder>::new();
-    for module in package
-        .modules
-        .iter()
-        .filter(|module| !module.module_path.is_empty())
-    {
-        let root = module.module_path[0].clone();
-        if root == "std" {
-            anyhow::bail!("`std` is reserved and cannot be a package source module");
-        }
-        let interface = (module.module_path.len() > 1).then(|| module.module_path[1..].join("_"));
-        let builder = builders.entry(root).or_default();
-
-        for item in &module.syntax.items {
-            if item.visibility != Visibility::Public {
-                continue;
-            }
-            match &item.kind {
-                ItemKind::Fn {
-                    name,
-                    type_params,
-                    params,
-                    ret_type,
-                    ..
-                } => {
-                    if !type_params.is_empty() {
-                        anyhow::bail!(
-                            "public package function `{}` cannot be generic yet",
-                            name.name
-                        );
-                    }
-                    let parameters = params
-                        .iter()
-                        .map(|parameter| {
-                            ParameterDescriptor::new(
-                                parameter.name.name.clone(),
-                                source_type_descriptor(
-                                    &parameter.ty,
-                                    &module.module_path,
-                                    &named_types,
-                                )?,
-                            )
-                            .map_err(anyhow::Error::from)
-                        })
-                        .collect::<anyhow::Result<Vec<_>>>()?;
-                    let result = ret_type
-                        .as_ref()
-                        .map(|ty| source_type_descriptor(ty, &module.module_path, &named_types))
-                        .transpose()?
-                        .unwrap_or(TypeDescriptor::Unit);
-                    let function = FunctionDescriptor::new(name.name.clone(), parameters, result)?;
-                    match &interface {
-                        Some(interface) => builder
-                            .interfaces
-                            .entry(interface.clone())
-                            .or_default()
-                            .functions
-                            .push(function),
-                        None => builder.functions.push(function),
-                    }
-                }
-                ItemKind::Struct { name, fields, .. } => {
-                    let definition = TypeDefinitionDescriptor::new(
-                        named_types
-                            .get(&(module.module_path.clone(), name.name.clone()))
-                            .expect("public type name was indexed")
-                            .clone(),
-                        TypeDefinitionKind::Record(
-                            fields
-                                .iter()
-                                .map(|field| {
-                                    FieldDescriptor::new(
-                                        field.name.name.clone(),
-                                        source_type_descriptor(
-                                            &field.ty,
-                                            &module.module_path,
-                                            &named_types,
-                                        )?,
-                                    )
-                                    .map_err(anyhow::Error::from)
-                                })
-                                .collect::<anyhow::Result<Vec<_>>>()?,
-                        ),
-                    )?;
-                    push_source_type(builder, interface.as_deref(), definition);
-                }
-                ItemKind::Enum { name, variants, .. } => {
-                    let cases = variants
-                        .iter()
-                        .map(|variant| {
-                            let payload = match &variant.fields {
-                                EnumVariantFields::Unit => None,
-                                EnumVariantFields::Tuple(types) if types.len() == 1 => Some(
-                                    source_type_descriptor(
-                                        &types[0],
-                                        &module.module_path,
-                                        &named_types,
-                                    )?,
-                                ),
-                                EnumVariantFields::Tuple(types) => Some(TypeDescriptor::Tuple(
-                                    types
-                                        .iter()
-                                        .map(|ty| {
-                                            source_type_descriptor(
-                                                ty,
-                                                &module.module_path,
-                                                &named_types,
-                                            )
-                                        })
-                                        .collect::<anyhow::Result<Vec<_>>>()?,
-                                )),
-                                EnumVariantFields::Struct(_) => {
-                                    anyhow::bail!(
-                                        "public struct-like enum variant `{}::{}` is not yet supported across modules",
-                                        name.name,
-                                        variant.name.name
-                                    )
-                                }
-                            };
-                            VariantCaseDescriptor::new(variant.name.name.clone(), payload)
-                                .map_err(anyhow::Error::from)
-                        })
-                        .collect::<anyhow::Result<Vec<_>>>()?;
-                    let definition = TypeDefinitionDescriptor::new(
-                        named_types
-                            .get(&(module.module_path.clone(), name.name.clone()))
-                            .expect("public type name was indexed")
-                            .clone(),
-                        TypeDefinitionKind::Variant(cases),
-                    )?;
-                    push_source_type(builder, interface.as_deref(), definition);
-                }
-                ItemKind::TypeAlias { name, ty } => {
-                    let definition = TypeDefinitionDescriptor::new(
-                        named_types
-                            .get(&(module.module_path.clone(), name.name.clone()))
-                            .expect("public type name was indexed")
-                            .clone(),
-                        TypeDefinitionKind::Alias(source_type_descriptor(
-                            ty,
-                            &module.module_path,
-                            &named_types,
-                        )?),
-                    )?;
-                    push_source_type(builder, interface.as_deref(), definition);
-                }
-                ItemKind::Mod { .. }
-                | ItemKind::ExternBlock { .. }
-                | ItemKind::Use { .. }
-                | ItemKind::Trait(_)
-                | ItemKind::Impl(_) => {}
-            }
-        }
-    }
-
-    builders
-        .into_iter()
-        .map(|(name, builder)| {
-            let interfaces = builder
-                .interfaces
-                .into_iter()
-                .map(|(name, interface)| {
-                    InterfaceDescriptor::new(name, interface.functions)?
-                        .with_types(interface.types)
-                        .map_err(anyhow::Error::from)
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            ModuleDescriptor::new(
-                name,
-                package.manifest.package.version.clone(),
-                builder.functions,
-                interfaces,
-            )?
-            .with_types(builder.types)
-            .map_err(Into::into)
-        })
-        .collect()
-}
-
-fn push_source_type(
-    builder: &mut SourceModuleDescriptorBuilder,
-    interface: Option<&str>,
-    definition: TypeDefinitionDescriptor,
-) {
-    match interface {
-        Some(interface) => builder
-            .interfaces
-            .entry(interface.to_string())
-            .or_default()
-            .types
-            .push(definition),
-        None => builder.types.push(definition),
-    }
-}
-
-fn package_type_name(package: &ResolvedPackage, module_path: &[String], name: &str) -> String {
-    let package = package
-        .manifest
-        .package
-        .name
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    format!("{package}_{}_{}", module_path.join("_"), name)
-}
-
-fn source_type_descriptor(
-    ty: &TypeExpr,
-    module_path: &[String],
-    named_types: &HashMap<(Vec<String>, String), String>,
-) -> anyhow::Result<TypeDescriptor> {
-    match &ty.kind {
-        TypeExprKind::Named(name) => match name.name.as_str() {
-            "i32" => Ok(TypeDescriptor::I32),
-            "i64" => Ok(TypeDescriptor::I64),
-            "f64" => Ok(TypeDescriptor::F64),
-            "bool" => Ok(TypeDescriptor::Bool),
-            "String" => Ok(TypeDescriptor::String),
-            "Json" | "JsValue" => Ok(TypeDescriptor::Json),
-            local => Ok(TypeDescriptor::Named(
-                named_types
-                    .get(&(module_path.to_vec(), local.to_string()))
-                    .cloned()
-                    .unwrap_or_else(|| local.to_string()),
-            )),
-        },
-        TypeExprKind::Array(element) => Ok(TypeDescriptor::list(source_type_descriptor(
-            element,
-            module_path,
-            named_types,
-        )?)),
-        TypeExprKind::Tuple(elements) if elements.is_empty() => Ok(TypeDescriptor::Unit),
-        TypeExprKind::Tuple(elements) => Ok(TypeDescriptor::Tuple(
-            elements
-                .iter()
-                .map(|element| source_type_descriptor(element, module_path, named_types))
-                .collect::<anyhow::Result<Vec<_>>>()?,
-        )),
-        TypeExprKind::Generic { name, args } if name.name == "Option" && args.len() == 1 => Ok(
-            TypeDescriptor::option(source_type_descriptor(&args[0], module_path, named_types)?),
-        ),
-        TypeExprKind::Generic { name, args } if name.name == "Result" && args.len() == 2 => {
-            Ok(TypeDescriptor::result(
-                source_type_descriptor(&args[0], module_path, named_types)?,
-                source_type_descriptor(&args[1], module_path, named_types)?,
-            ))
-        }
-        TypeExprKind::Generic { name, .. } => {
-            anyhow::bail!("unsupported public generic type `{}`", name.name)
-        }
-        TypeExprKind::Function { .. } => {
-            anyhow::bail!("function types cannot cross a package module boundary")
-        }
-        TypeExprKind::ImplTrait { .. } => {
-            anyhow::bail!("`impl Trait` cannot cross a package module boundary")
-        }
-    }
-}
-
-/// Render a typed module descriptor as a trusted Husk declaration source.
-pub fn module_declaration_source(module: &ModuleDescriptor) -> anyhow::Result<String> {
-    let mut source = String::new();
-    for definition in module.types.iter().chain(
-        module
-            .interfaces
-            .iter()
-            .flat_map(|interface| &interface.types),
-    ) {
-        push_type_definition(&mut source, definition);
-    }
-    source.push_str("extern \"husk\" {\n");
-    if module_uses_json(module) {
-        source.push_str("    struct Json;\n");
-    }
-    push_doc_comments(&mut source, "    ", module.documentation.as_deref());
-    source.push_str("    mod global ");
-    source.push_str(module.name.as_str());
-    source.push_str(" {\n");
-
-    let mut names = HashSet::new();
-    for function in &module.functions {
-        if !names.insert(function.name.as_str()) {
-            anyhow::bail!(
-                "duplicate dispatch name `{}` in module `{}`",
-                function.name,
-                module.name
-            );
-        }
-        push_function_declaration(&mut source, function);
-    }
-    for interface in &module.interfaces {
-        for function in &interface.functions {
-            if !names.insert(function.name.as_str()) {
-                anyhow::bail!(
-                    "qualified functions in module `{}` normalize to duplicate dispatch name `{}`",
-                    module.name,
-                    function.name
-                );
-            }
-            push_function_declaration(&mut source, function);
-        }
-    }
-    source.push_str("    }\n}\n");
-    Ok(source)
-}
-
-/// Parse a typed module descriptor into the declaration AST used by semantic analysis.
-pub fn module_declaration_ast(module: &ModuleDescriptor) -> anyhow::Result<File> {
-    let source = module_declaration_source(module)?;
-    let parsed = husk_parser::parse_str(&source);
-    if !parsed.errors.is_empty() {
-        let messages = parsed
-            .errors
-            .iter()
-            .map(|error| error.message.as_str())
-            .collect::<Vec<_>>()
-            .join("; ");
-        anyhow::bail!(
-            "module descriptor `{}` could not become a Husk declaration: {messages}",
-            module.name
-        );
-    }
-    parsed
-        .file
-        .ok_or_else(|| anyhow::anyhow!("module descriptor parser returned no declaration AST"))
-}
-
-fn push_type_definition(source: &mut String, definition: &TypeDefinitionDescriptor) {
-    match &definition.kind {
-        TypeDefinitionKind::Alias(ty) => {
-            source.push_str("type ");
-            source.push_str(&definition.name);
-            source.push_str(" = ");
-            push_type_declaration(source, ty);
-            source.push_str(";\n");
-        }
-        TypeDefinitionKind::Record(fields) => {
-            source.push_str("struct ");
-            source.push_str(&definition.name);
-            source.push_str(" {\n");
-            for field in fields {
-                source.push_str("    ");
-                source.push_str(&field.name);
-                source.push_str(": ");
-                push_type_declaration(source, &field.ty);
-                source.push_str(",\n");
-            }
-            source.push_str("}\n");
-        }
-        TypeDefinitionKind::Enum(cases) => {
-            source.push_str("enum ");
-            source.push_str(&definition.name);
-            source.push_str(" {\n");
-            for case in cases {
-                source.push_str("    ");
-                source.push_str(case);
-                source.push_str(",\n");
-            }
-            source.push_str("}\n");
-        }
-        TypeDefinitionKind::Variant(cases) => {
-            source.push_str("enum ");
-            source.push_str(&definition.name);
-            source.push_str(" {\n");
-            for case in cases {
-                source.push_str("    ");
-                source.push_str(&case.name);
-                if let Some(payload) = &case.payload {
-                    source.push('(');
-                    push_type_declaration(source, payload);
-                    source.push(')');
-                }
-                source.push_str(",\n");
-            }
-            source.push_str("}\n");
-        }
-        TypeDefinitionKind::Resource => {
-            source.push_str("struct ");
-            source.push_str(&definition.name);
-            source.push_str(" {}\n");
-        }
-    }
-}
-
-fn push_function_declaration(source: &mut String, function: &FunctionDescriptor) {
-    push_doc_comments(source, "        ", function.documentation.as_deref());
-    source.push_str("        fn ");
-    source.push_str(&function.name);
-    source.push('(');
-    for (index, parameter) in function.parameters.iter().enumerate() {
-        if index > 0 {
-            source.push_str(", ");
-        }
-        source.push_str(&parameter.name);
-        source.push_str(": ");
-        push_type_declaration(source, &parameter.ty);
-    }
-    source.push_str(") -> ");
-    push_type_declaration(source, &function.result);
-    source.push_str(";\n");
-}
-
-fn push_doc_comments(source: &mut String, indent: &str, documentation: Option<&str>) {
-    let Some(documentation) = documentation else {
-        return;
-    };
-    for line in documentation.lines() {
-        source.push_str(indent);
-        source.push_str("///");
-        if !line.is_empty() {
-            source.push(' ');
-            source.push_str(line);
-        }
-        source.push('\n');
-    }
-}
-
-fn push_type_declaration(source: &mut String, ty: &TypeDescriptor) {
-    match ty {
-        TypeDescriptor::Unit => source.push_str("()"),
-        TypeDescriptor::Bool => source.push_str("bool"),
-        TypeDescriptor::I32 => source.push_str("i32"),
-        TypeDescriptor::I64 => source.push_str("i64"),
-        TypeDescriptor::F64 => source.push_str("f64"),
-        TypeDescriptor::String => source.push_str("String"),
-        TypeDescriptor::Json => source.push_str("Json"),
-        TypeDescriptor::List(element) => {
-            source.push('[');
-            push_type_declaration(source, element);
-            source.push(']');
-        }
-        TypeDescriptor::Tuple(elements) => {
-            source.push('(');
-            for (index, element) in elements.iter().enumerate() {
-                if index > 0 {
-                    source.push_str(", ");
-                }
-                push_type_declaration(source, element);
-            }
-            source.push(')');
-        }
-        TypeDescriptor::Option(element) => {
-            source.push_str("Option<");
-            push_type_declaration(source, element);
-            source.push('>');
-        }
-        TypeDescriptor::Result { ok, error } => {
-            source.push_str("Result<");
-            push_type_declaration(source, ok);
-            source.push_str(", ");
-            push_type_declaration(source, error);
-            source.push('>');
-        }
-        TypeDescriptor::Named(name)
-        | TypeDescriptor::OwnResource(name)
-        | TypeDescriptor::BorrowResource(name) => source.push_str(name),
-    }
-}
-
-fn module_uses_json(module: &ModuleDescriptor) -> bool {
-    let function_uses_json = module
-        .functions
-        .iter()
-        .chain(
-            module
-                .interfaces
-                .iter()
-                .flat_map(|interface| &interface.functions),
-        )
-        .any(|function| {
-            type_uses_json(&function.result)
-                || function
-                    .parameters
-                    .iter()
-                    .any(|parameter| type_uses_json(&parameter.ty))
-        });
-    function_uses_json
-        || module
-            .types
-            .iter()
-            .chain(
-                module
-                    .interfaces
-                    .iter()
-                    .flat_map(|interface| &interface.types),
-            )
-            .any(type_definition_uses_json)
-}
-
-fn type_definition_uses_json(definition: &TypeDefinitionDescriptor) -> bool {
-    match &definition.kind {
-        TypeDefinitionKind::Alias(ty) => type_uses_json(ty),
-        TypeDefinitionKind::Record(fields) => fields.iter().any(|field| type_uses_json(&field.ty)),
-        TypeDefinitionKind::Enum(_) => false,
-        TypeDefinitionKind::Variant(cases) => cases
-            .iter()
-            .filter_map(|case| case.payload.as_ref())
-            .any(type_uses_json),
-        TypeDefinitionKind::Resource => false,
-    }
-}
-
-fn type_uses_json(ty: &TypeDescriptor) -> bool {
-    match ty {
-        TypeDescriptor::Json => true,
-        TypeDescriptor::List(element) | TypeDescriptor::Option(element) => type_uses_json(element),
-        TypeDescriptor::Tuple(elements) => elements.iter().any(type_uses_json),
-        TypeDescriptor::Result { ok, error } => type_uses_json(ok) || type_uses_json(error),
-        TypeDescriptor::Unit
-        | TypeDescriptor::Bool
-        | TypeDescriptor::I32
-        | TypeDescriptor::I64
-        | TypeDescriptor::F64
-        | TypeDescriptor::String
-        | TypeDescriptor::OwnResource(_)
-        | TypeDescriptor::BorrowResource(_)
-        | TypeDescriptor::Named(_) => false,
+        let main = self.functions.get_by_name("main")?;
+        let arguments = if main.hir.parameters.is_empty() {
+            MainArguments::None
+        } else {
+            MainArguments::Strings
+        };
+        let result = match main.return_type.as_ref().map(|ty| &ty.kind) {
+            None => MainResult::Unit,
+            Some(TypeExprKind::Named(name)) if name.name == "i32" => MainResult::ExitCode,
+            Some(TypeExprKind::Generic { name, .. }) if name.name == "Result" => MainResult::Result,
+            _ => MainResult::Unit,
+        };
+        Some(MainSignature { arguments, result })
     }
 }
 
@@ -1837,10 +621,10 @@ pub type Program = CompiledProgram;
 
 #[derive(Debug, Clone)]
 struct Function {
+    parameter_types: Arc<[Option<husk_ast::TypeExpr>]>,
     qualified_name: String,
     hir: HirFunction,
-    module_path: Vec<String>,
-    imports: HashMap<String, String>,
+    scope: Arc<FunctionScope>,
     test: Option<TestDescriptor>,
     receiver: Option<SelfReceiver>,
     attributes: Vec<husk_ast::Attribute>,
@@ -1860,8 +644,7 @@ struct ClosureObject {
     body: Expr,
     captures: HashMap<LocalId, CellHandle>,
     plugin: String,
-    module_path: Vec<String>,
-    imports: HashMap<String, String>,
+    scope: Arc<FunctionScope>,
 }
 
 #[derive(Debug, Clone)]
@@ -1870,10 +653,21 @@ enum HeapObject {
     Closure(Box<ClosureObject>),
 }
 
+/// A block can release its local cells immediately until a closure captures them.
+#[derive(Debug, Clone, Copy)]
+enum CellBinding {
+    Local(LocalId),
+    Captured,
+    /// The declaring scope has ended, or this slot holds a closure object.
+    Detached,
+}
+
 #[derive(Debug, Clone)]
 struct HeapSlot {
+    allocation: u64,
     generation: u32,
     marked: bool,
+    binding: CellBinding,
     object: Option<HeapObject>,
 }
 
@@ -2032,7 +826,7 @@ impl RuntimeHeap {
         self.max_bytes = max_bytes;
     }
 
-    fn allocate(&mut self, object: HeapObject) -> anyhow::Result<CellHandle> {
+    fn allocate(&mut self, object: HeapObject, binding: CellBinding) -> anyhow::Result<CellHandle> {
         if self.live_objects >= self.max_objects {
             anyhow::bail!(
                 "Husk heap object limit exceeded (maximum {})",
@@ -2056,6 +850,14 @@ impl RuntimeHeap {
                 self.max_bytes
             );
         }
+        if let HeapObject::Closure(closure) = &object {
+            for cell in closure.captures.values() {
+                let binding = &mut self.slots[cell.slot as usize].binding;
+                if matches!(binding, CellBinding::Local(_)) {
+                    *binding = CellBinding::Captured;
+                }
+            }
+        }
         self.live_objects += 1;
         self.live_bytes = next_bytes;
         if let Some(slot_index) = self.free.pop() {
@@ -2064,6 +866,7 @@ impl RuntimeHeap {
                 .get_mut(slot_index as usize)
                 .expect("free heap slot index is valid");
             debug_assert!(slot.object.is_none());
+            slot.binding = binding;
             slot.object = Some(object);
             return Ok(CellHandle {
                 slot: slot_index,
@@ -2074,8 +877,10 @@ impl RuntimeHeap {
         let slot = u32::try_from(self.slots.len())
             .map_err(|_| anyhow::anyhow!("Husk heap cannot address another object"))?;
         self.slots.push(HeapSlot {
+            allocation: 0,
             generation: 1,
             marked: false,
+            binding,
             object: Some(object),
         });
         Ok(CellHandle {
@@ -2084,8 +889,8 @@ impl RuntimeHeap {
         })
     }
 
-    fn allocate_cell(&mut self, value: Value) -> anyhow::Result<CellHandle> {
-        self.allocate(HeapObject::Cell(value))
+    fn allocate_cell(&mut self, local: LocalId, value: Value) -> anyhow::Result<CellHandle> {
+        self.allocate(HeapObject::Cell(value), CellBinding::Local(local))
     }
 
     fn allocate_closure(
@@ -2093,9 +898,15 @@ impl RuntimeHeap {
         instance_generation: u64,
         closure: ClosureObject,
     ) -> anyhow::Result<FunctionHandle> {
-        let handle = self.allocate(HeapObject::Closure(Box::new(closure)))?;
+        let allocation = next_identity()?;
+        let handle = self.allocate(
+            HeapObject::Closure(Box::new(closure)),
+            CellBinding::Detached,
+        )?;
         self.live_closures += 1;
+        self.slots[handle.slot as usize].allocation = allocation;
         Ok(FunctionHandle {
+            allocation,
             instance_generation,
             slot: handle.slot,
             slot_generation: handle.generation,
@@ -2157,7 +968,13 @@ impl RuntimeHeap {
             generation: handle.slot_generation,
         };
         match self.object(raw)? {
-            HeapObject::Closure(closure) => Ok(closure),
+            HeapObject::Closure(closure) => {
+                anyhow::ensure!(
+                    self.slots[handle.slot as usize].allocation == handle.allocation,
+                    "stale Husk closure allocation"
+                );
+                Ok(closure)
+            }
             HeapObject::Cell(_) => {
                 anyhow::bail!("Husk function handle does not refer to a closure")
             }
@@ -2188,6 +1005,25 @@ impl RuntimeHeap {
             .ok_or_else(|| anyhow::anyhow!("stale Husk heap handle refers to a freed object"))
     }
 
+    /// Recycle cells created in this scope. Captures stay owned by the frame
+    /// until it returns or the REPL traces its surviving top-level bindings.
+    fn end_scope(&mut self, frame: &mut Frame, start: usize) {
+        let mut index = start;
+        while index < frame.owned_cells.len() {
+            let handle = frame.owned_cells[index];
+            let slot = &mut self.slots[handle.slot as usize];
+            if let CellBinding::Local(local) = slot.binding {
+                frame.locals.remove(&local);
+                self.free_cell(handle);
+                frame.owned_cells.swap_remove(index);
+            } else {
+                // Keep the cell available when a loop revisits the same declaration.
+                slot.binding = CellBinding::Detached;
+                index += 1;
+            }
+        }
+    }
+
     fn free_cell(&mut self, handle: CellHandle) {
         let Some(slot) = self.slots.get_mut(handle.slot as usize) else {
             return;
@@ -2213,51 +1049,22 @@ impl RuntimeHeap {
         }
     }
 
-    fn reachable_handles(
-        &self,
-        function_roots: &[FunctionHandle],
-        cell_roots: impl IntoIterator<Item = CellHandle>,
-        instance_generation: u64,
-    ) -> HashSet<CellHandle> {
+    fn reachable_handles(&self, mut trace: HeapTrace) -> HashSet<CellHandle> {
         let mut reachable = HashSet::new();
-        let mut pending = function_roots
-            .iter()
-            .filter(|handle| handle.instance_generation == instance_generation)
-            .map(|handle| CellHandle {
-                slot: handle.slot,
-                generation: handle.slot_generation,
-            })
-            .chain(cell_roots)
-            .collect::<Vec<_>>();
-        while let Some(handle) = pending.pop() {
+        while let Some(handle) = trace.next(self) {
             if !reachable.insert(handle) {
                 continue;
             }
             let Ok(object) = self.object(handle) else {
                 continue;
             };
-            match object {
-                HeapObject::Cell(value) => {
-                    collect_heap_handles(value, instance_generation, &mut pending);
-                }
-                HeapObject::Closure(closure) => {
-                    pending.extend(closure.captures.values().copied());
-                }
-            }
+            trace.follow(object);
         }
         reachable
     }
 
-    fn collect(&mut self, roots: &[FunctionHandle], instance_generation: u64) {
-        let mut pending = roots
-            .iter()
-            .filter(|handle| handle.instance_generation == instance_generation)
-            .map(|handle| CellHandle {
-                slot: handle.slot,
-                generation: handle.slot_generation,
-            })
-            .collect::<Vec<_>>();
-        while let Some(handle) = pending.pop() {
+    fn collect(&mut self, mut trace: HeapTrace) {
+        while let Some(handle) = trace.next(self) {
             let Some(slot) = self.slots.get_mut(handle.slot as usize) else {
                 continue;
             };
@@ -2265,14 +1072,7 @@ impl RuntimeHeap {
                 continue;
             }
             slot.marked = true;
-            match slot.object.as_ref().expect("checked above") {
-                HeapObject::Cell(value) => {
-                    collect_heap_handles(value, instance_generation, &mut pending);
-                }
-                HeapObject::Closure(closure) => {
-                    pending.extend(closure.captures.values().copied());
-                }
-            }
+            trace.follow(slot.object.as_ref().expect("checked above"));
         }
 
         for (index, slot) in self.slots.iter_mut().enumerate() {
@@ -2319,14 +1119,7 @@ fn heap_object_size(object: &HeapObject) -> usize {
             closure
                 .plugin
                 .len()
-                .saturating_add(closure.module_path.iter().map(String::len).sum::<usize>())
-                .saturating_add(
-                    closure
-                        .imports
-                        .iter()
-                        .map(|(name, path)| name.len().saturating_add(path.len()))
-                        .sum::<usize>(),
-                )
+                .saturating_add(closure.scope.module.size_bytes())
                 .saturating_add(
                     closure
                         .parameters
@@ -2418,849 +1211,77 @@ fn heap_json_size(value: &serde_json::Value) -> usize {
     }
 }
 
-fn collect_heap_handles(value: &Value, instance_generation: u64, pending: &mut Vec<CellHandle>) {
-    match value {
-        Value::Closure(handle) if handle.instance_generation == instance_generation => {
-            pending.push(CellHandle {
-                slot: handle.slot,
-                generation: handle.slot_generation,
-            });
-        }
-        Value::Array(values) | Value::Tuple(values) => {
-            for value in values.iter() {
-                collect_heap_handles(value, instance_generation, pending);
-            }
-        }
-        Value::Object(values) | Value::Struct { fields: values, .. } => {
-            for value in values.values() {
-                collect_heap_handles(value, instance_generation, pending);
-            }
-        }
-        Value::Variant { fields, .. } => {
-            for value in fields.iter() {
-                collect_heap_handles(value, instance_generation, pending);
-            }
-        }
-        Value::Unit
-        | Value::Null
-        | Value::Bool(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::String(_)
-        | Value::Range { .. }
-        | Value::Json(_)
-        | Value::Resource { .. }
-        | Value::Callback(_)
-        | Value::Closure(_)
-        | Value::Missing(_) => {}
+/// Trace closure edges in one runtime generation. Container allocations
+/// are immutable during the walk, so shared descendants need one visit.
+#[derive(Default)]
+struct HeapTrace {
+    has_named: bool,
+    generation: u64,
+    pending: Vec<CellHandle>,
+    functions: Vec<FunctionHandle>,
+    visited: HashSet<usize>,
+}
+
+impl HeapTrace {
+    fn function(&mut self, handle: FunctionHandle) {
+        self.functions.push(handle);
     }
-}
 
-fn collect_function_roots(value: &Value, roots: &mut Vec<FunctionHandle>) {
-    match value {
-        Value::Closure(handle) => roots.push(*handle),
-        Value::Array(values) | Value::Tuple(values) => {
-            for value in values.iter() {
-                collect_function_roots(value, roots);
+    fn next(&mut self, heap: &RuntimeHeap) -> Option<CellHandle> {
+        while let Some(handle) = self.functions.pop() {
+            if heap.closure(handle, self.generation).is_ok() {
+                return Some(CellHandle {
+                    slot: handle.slot,
+                    generation: handle.slot_generation,
+                });
             }
         }
-        Value::Object(values) | Value::Struct { fields: values, .. } => {
-            for value in values.values() {
-                collect_function_roots(value, roots);
-            }
-        }
-        Value::Variant { fields, .. } => {
-            for value in fields.iter() {
-                collect_function_roots(value, roots);
-            }
-        }
-        Value::Unit
-        | Value::Null
-        | Value::Bool(_)
-        | Value::Int(_)
-        | Value::Float(_)
-        | Value::String(_)
-        | Value::Range { .. }
-        | Value::Json(_)
-        | Value::Resource { .. }
-        | Value::Callback(_)
-        | Value::Missing(_) => {}
+        self.pending.pop()
     }
-}
 
-fn test_descriptor(item: &husk_ast::Item, qualified_name: &str) -> Option<TestDescriptor> {
-    item.is_test().then(|| TestDescriptor {
-        qualified_name: qualified_name.to_string(),
-        ignored: item.is_ignored(),
-        expectation: if item.should_panic() {
-            TestExpectation::Panic {
-                expected: item.expected_panic_message().map(str::to_string),
-            }
-        } else {
-            TestExpectation::Pass
-        },
-    })
-}
-
-fn insert_impl_functions(
-    functions: &mut HashMap<String, Function>,
-    file: &File,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    semantic: Option<&SemanticResult>,
-) -> anyhow::Result<()> {
-    let empty_name_resolution = HashMap::new();
-    let name_resolution = semantic
-        .map(|result| &result.name_resolution)
-        .unwrap_or(&empty_name_resolution);
-    let empty_type_resolution = HashMap::new();
-    let type_resolution = semantic
-        .map(|result| &result.type_resolution)
-        .unwrap_or(&empty_type_resolution);
-    let empty_variant_calls = HashMap::new();
-    let variant_calls = semantic
-        .map(|result| &result.variant_calls)
-        .unwrap_or(&empty_variant_calls);
-    let empty_variant_patterns = HashMap::new();
-    let variant_patterns = semantic
-        .map(|result| &result.variant_patterns)
-        .unwrap_or(&empty_variant_patterns);
-    let traits = file
-        .items
-        .iter()
-        .filter_map(|item| {
-            let ItemKind::Trait(definition) = &item.kind else {
-                return None;
-            };
-            Some((definition.name.name.as_str(), definition))
-        })
-        .collect::<HashMap<_, _>>();
-
-    for item in &file.items {
-        let ItemKind::Impl(impl_block) = &item.kind else {
-            continue;
-        };
-        let type_name = runtime_type_name(&impl_block.self_ty)?;
-        let mut implemented_methods = HashSet::new();
-        for impl_item in &impl_block.items {
-            let ImplItemKind::Method(method) = &impl_item.kind else {
-                continue;
-            };
-            implemented_methods.insert(method.name.name.as_str());
-            if method.is_extern {
-                continue;
-            }
-            let mut parameters = method.params.clone();
-            if method.receiver.is_some() {
-                parameters.insert(
-                    0,
-                    Param {
-                        attributes: Vec::new(),
-                        name: Ident {
-                            name: "self".to_string(),
-                            span: method.name.span.clone(),
-                        },
-                        ty: impl_block.self_ty.clone(),
-                    },
-                );
-            }
-            let relative_name = format!("{type_name}::{}", method.name.name);
-            let key = if module_path.is_empty() {
-                relative_name
-            } else {
-                format!("{}::{relative_name}", module_path.join("::"))
-            };
-            let function = Function {
-                qualified_name: key.clone(),
-                hir: lower_function(
-                    &parameters,
-                    &method.body,
-                    name_resolution,
-                    type_resolution,
-                    variant_calls,
-                    variant_patterns,
-                ),
-                module_path: module_path.to_vec(),
-                imports: imports.clone(),
-                test: None,
-                receiver: method.receiver,
-                attributes: Vec::new(),
-                return_type: None,
-                declaration_order: usize::MAX,
-            };
-            if functions.insert(key.clone(), function).is_some() {
-                anyhow::bail!("duplicate package function or method `{key}`");
-            }
-        }
-
-        let Some(trait_ref) = &impl_block.trait_ref else {
-            continue;
-        };
-        let trait_name = runtime_type_name(trait_ref)?;
-        let Some(trait_definition) = traits.get(trait_name.as_str()) else {
-            continue;
-        };
-        for trait_item in &trait_definition.items {
-            let husk_ast::TraitItemKind::Method(method) = &trait_item.kind;
-            let Some(default_body) = &method.default_body else {
-                continue;
-            };
-            if implemented_methods.contains(method.name.name.as_str()) {
-                continue;
-            }
-            let mut parameters = method.params.clone();
-            if method.receiver.is_some() {
-                parameters.insert(
-                    0,
-                    Param {
-                        attributes: Vec::new(),
-                        name: Ident {
-                            name: "self".to_string(),
-                            span: method.name.span.clone(),
-                        },
-                        ty: impl_block.self_ty.clone(),
-                    },
-                );
-            }
-            let relative_name = format!("{type_name}::{}", method.name.name);
-            let key = if module_path.is_empty() {
-                relative_name
-            } else {
-                format!("{}::{relative_name}", module_path.join("::"))
-            };
-            let function = Function {
-                qualified_name: key.clone(),
-                hir: lower_function(
-                    &parameters,
-                    default_body,
-                    name_resolution,
-                    type_resolution,
-                    variant_calls,
-                    variant_patterns,
-                ),
-                module_path: module_path.to_vec(),
-                imports: imports.clone(),
-                test: None,
-                receiver: method.receiver,
-                attributes: Vec::new(),
-                return_type: None,
-                declaration_order: usize::MAX,
-            };
-            if functions.insert(key.clone(), function).is_some() {
-                anyhow::bail!("duplicate package function or method `{key}`");
-            }
+    fn follow(&mut self, object: &HeapObject) {
+        match object {
+            HeapObject::Cell(value) => self.value(value),
+            HeapObject::Closure(c) => self.pending.extend(c.captures.values().copied()),
         }
     }
-    Ok(())
-}
 
-fn runtime_type_name(ty: &TypeExpr) -> anyhow::Result<String> {
-    match &ty.kind {
-        TypeExprKind::Named(name) | TypeExprKind::Generic { name, .. } => Ok(name.name.clone()),
-        TypeExprKind::Array(_) => Ok("Array".to_string()),
-        TypeExprKind::Tuple(_) => Ok("Tuple".to_string()),
-        TypeExprKind::Function { .. } | TypeExprKind::ImplTrait { .. } => {
-            anyhow::bail!("methods cannot be implemented for this runtime type")
-        }
+    fn visit<T>(&mut self, items: &Arc<T>) -> bool {
+        Arc::strong_count(items) == 1 || self.visited.insert(shared_key(items))
     }
-}
 
-fn collect_function_imports(file: &File, module_path: &[String]) -> HashMap<String, String> {
-    let mut imports = HashMap::new();
-
-    for item in &file.items {
-        let ItemKind::Use { path, kind } = &item.kind else {
-            continue;
-        };
-
-        let mut segments = path
-            .iter()
-            .map(|segment| segment.name.clone())
-            .collect::<Vec<_>>();
-
-        match kind {
-            husk_ast::UseKind::Item => {
-                if let (Some(alias), Some(path)) =
-                    (path.last(), normalize_source_path(&segments, module_path))
-                {
-                    imports.insert(alias.name.clone(), path);
+    fn value(&mut self, value: &Value) {
+        match value {
+            Value::Closure(handle) => self.function(*handle),
+            Value::Callback(_) => self.has_named = true,
+            Value::Array(values) | Value::Tuple(values) | Value::Variant { fields: values, .. } => {
+                if !self.visit(values) {
+                    return;
+                }
+                for value in values.iter() {
+                    self.value(value);
                 }
             }
-            husk_ast::UseKind::Variants(items) => {
-                for item in items {
-                    segments.push(item.name.clone());
-                    if let Some(path) = normalize_source_path(&segments, module_path) {
-                        imports.insert(item.name.clone(), path);
-                    }
-                    segments.pop();
+            Value::Object(values) | Value::Struct { fields: values, .. } => {
+                if !self.visit(values) {
+                    return;
+                }
+                for value in values.values() {
+                    self.value(value);
                 }
             }
-            husk_ast::UseKind::Glob => {}
+            Value::Unit
+            | Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::Range { .. }
+            | Value::Json(_)
+            | Value::Resource { .. }
+            | Value::Missing(_) => {}
         }
     }
-
-    imports
-}
-
-fn normalize_source_path(segments: &[String], module_path: &[String]) -> Option<String> {
-    if segments.is_empty() {
-        return None;
-    }
-    let mut segments = segments.to_vec();
-    match segments.first().map(String::as_str) {
-        Some("crate") => {
-            segments.remove(0);
-        }
-        Some("self") => {
-            segments.remove(0);
-            let mut resolved = module_path.to_vec();
-            resolved.extend(segments);
-            segments = resolved;
-        }
-        Some("super") => {
-            let mut resolved = module_path.to_vec();
-            while segments.first().is_some_and(|segment| segment == "super") {
-                segments.remove(0);
-                resolved.pop();
-            }
-            resolved.extend(segments);
-            segments = resolved;
-        }
-        _ => {}
-    }
-    (!segments.is_empty()).then(|| segments.join("::"))
-}
-
-fn stable_callable_id(namespace: &str, name: &str) -> u64 {
-    // FNV-1a is deliberately simple and platform-independent. Compilation
-    // rejects the exceedingly unlikely collision instead of silently routing
-    // one callable to another.
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in namespace
-        .bytes()
-        .chain(std::iter::once(0))
-        .chain(name.bytes())
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-struct FinalizedCallTables {
-    functions: FunctionTable,
-    module_functions: HashMap<ModuleFunctionId, ModuleFunctionTarget>,
-}
-
-fn finalize_function_table(
-    functions: HashMap<String, Function>,
-    modules: &[ModuleDescriptor],
-    profile: SemanticProfile,
-) -> anyhow::Result<FinalizedCallTables> {
-    let mut entries = functions.into_iter().collect::<Vec<_>>();
-    entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-
-    let mut by_name = HashMap::with_capacity(entries.len());
-    let mut by_id = HashMap::with_capacity(entries.len());
-    for (index, (name, _)) in entries.iter().enumerate() {
-        let id = FunctionId::from_raw(stable_callable_id("script", name));
-        if let Some(previous) = by_id.insert(id, index) {
-            anyhow::bail!(
-                "stable Husk function ID collision between `{}` and `{name}`",
-                entries[previous].0
-            );
-        }
-        by_name.insert(name.clone(), id);
-    }
-
-    let mut module_paths = Vec::new();
-    for module in modules {
-        for function in &module.functions {
-            let path = format!("{}::{}", module.name, function.name);
-            module_paths.push((path.clone(), path));
-        }
-        for interface in &module.interfaces {
-            for function in &interface.functions {
-                let target = format!("{}::{}::{}", module.name, interface.name, function.name);
-                let path = if interface.name == module.name.as_str() {
-                    format!("{}::{}", module.name, function.name)
-                } else {
-                    target.clone()
-                };
-                module_paths.push((path, target));
-            }
-        }
-    }
-    module_paths.sort_unstable();
-    for paths in module_paths.windows(2) {
-        anyhow::ensure!(
-            paths[0].0 != paths[1].0,
-            "duplicate Husk module-function path `{}` targets both `{}` and `{}`",
-            paths[0].0,
-            paths[0].1,
-            paths[1].1
-        );
-    }
-    let mut module_functions = HashMap::with_capacity(module_paths.len());
-    let mut module_ids = HashMap::with_capacity(module_paths.len());
-    for (path, target) in module_paths {
-        let id = ModuleFunctionId::from_raw(stable_callable_id("module", &path));
-        if let Some(previous) = module_functions.insert(id, ModuleFunctionTarget { path: target }) {
-            anyhow::bail!(
-                "stable Husk module-function ID collision between `{}` and `{path}`",
-                previous.path
-            );
-        }
-        module_ids.insert(path, id);
-    }
-
-    for (_, function) in &mut entries {
-        let module_path = function.module_path.clone();
-        let imports = function.imports.clone();
-        resolve_hir_statements(
-            &mut function.hir.body,
-            &module_path,
-            &imports,
-            &by_name,
-            &module_ids,
-            profile,
-        )?;
-    }
-
-    Ok(FinalizedCallTables {
-        functions: FunctionTable {
-            entries: entries
-                .into_iter()
-                .map(|(_, function)| Arc::new(function))
-                .collect(),
-            by_name,
-            by_id,
-        },
-        module_functions,
-    })
-}
-
-// Resolution deliberately threads immutable declaration indexes through every
-// recursive HIR node. Native intrinsics resolve directly to typed operations.
-#[allow(clippy::too_many_arguments)]
-fn resolve_hir_statements(
-    statements: &mut [Stmt],
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    functions: &HashMap<String, FunctionId>,
-    modules: &HashMap<String, ModuleFunctionId>,
-    profile: SemanticProfile,
-) -> anyhow::Result<()> {
-    for statement in statements {
-        resolve_hir_statement(statement, module_path, imports, functions, modules, profile)?;
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_hir_statement(
-    statement: &mut Stmt,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    functions: &HashMap<String, FunctionId>,
-    modules: &HashMap<String, ModuleFunctionId>,
-    profile: SemanticProfile,
-) -> anyhow::Result<()> {
-    let resolve_expr =
-        |expr: &mut Expr| resolve_hir_expr(expr, module_path, imports, functions, modules, profile);
-    match &mut statement.kind {
-        StmtKind::Let {
-            value, else_block, ..
-        } => {
-            if let Some(value) = value {
-                resolve_expr(value)?;
-            }
-            if let Some(block) = else_block {
-                resolve_hir_statements(
-                    &mut block.statements,
-                    module_path,
-                    imports,
-                    functions,
-                    modules,
-                    profile,
-                )?;
-            }
-        }
-        StmtKind::Assign { target, value, .. } => {
-            resolve_expr(target)?;
-            resolve_expr(value)?;
-        }
-        StmtKind::Expr(expr) | StmtKind::Semi(expr) => resolve_expr(expr)?,
-        StmtKind::Return { value } => {
-            if let Some(value) = value {
-                resolve_expr(value)?;
-            }
-        }
-        StmtKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            resolve_expr(cond)?;
-            resolve_hir_statements(
-                &mut then_branch.statements,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-            if let Some(branch) = else_branch {
-                resolve_hir_statement(branch, module_path, imports, functions, modules, profile)?;
-            }
-        }
-        StmtKind::While { cond, body } => {
-            resolve_expr(cond)?;
-            resolve_hir_statements(
-                &mut body.statements,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-        }
-        StmtKind::Loop { body } | StmtKind::Block(body) => {
-            resolve_hir_statements(
-                &mut body.statements,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-        }
-        StmtKind::ForIn { iterable, body, .. } => {
-            resolve_expr(iterable)?;
-            resolve_hir_statements(
-                &mut body.statements,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-        }
-        StmtKind::IfLet {
-            scrutinee,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            resolve_expr(scrutinee)?;
-            resolve_hir_statements(
-                &mut then_branch.statements,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-            if let Some(branch) = else_branch {
-                resolve_hir_statement(branch, module_path, imports, functions, modules, profile)?;
-            }
-        }
-        StmtKind::Break | StmtKind::Continue => {}
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_hir_expr(
-    expr: &mut Expr,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    functions: &HashMap<String, FunctionId>,
-    modules: &HashMap<String, ModuleFunctionId>,
-    profile: SemanticProfile,
-) -> anyhow::Result<()> {
-    let is_constructor = expr.constructor.is_some();
-    match &mut expr.kind {
-        ExprKind::Call {
-            callee,
-            target,
-            args,
-            ..
-        } => {
-            resolve_hir_expr(callee, module_path, imports, functions, modules, profile)?;
-            for argument in args.iter_mut() {
-                resolve_hir_expr(argument, module_path, imports, functions, modules, profile)?;
-            }
-            *target = resolve_call_target(
-                callee,
-                args,
-                is_constructor,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-        }
-        ExprKind::MethodCall {
-            receiver,
-            method,
-            target,
-            args,
-            ..
-        } => {
-            resolve_hir_expr(receiver, module_path, imports, functions, modules, profile)?;
-            for argument in args {
-                resolve_hir_expr(argument, module_path, imports, functions, modules, profile)?;
-            }
-            *target = resolve_method_target(
-                receiver,
-                method,
-                module_path,
-                imports,
-                functions,
-                modules,
-                profile,
-            )?;
-        }
-        ExprKind::Field { base, .. }
-        | ExprKind::Unary { expr: base, .. }
-        | ExprKind::TupleField { base, .. }
-        | ExprKind::Try { expr: base }
-        | ExprKind::Cast { expr: base, .. } => {
-            resolve_hir_expr(base, module_path, imports, functions, modules, profile)?
-        }
-        ExprKind::Binary { left, right, .. }
-        | ExprKind::Index {
-            base: left,
-            index: right,
-        }
-        | ExprKind::Assign {
-            target: left,
-            value: right,
-            ..
-        } => {
-            resolve_hir_expr(left, module_path, imports, functions, modules, profile)?;
-            resolve_hir_expr(right, module_path, imports, functions, modules, profile)?;
-        }
-        ExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            for nested in [cond, then_branch, else_branch] {
-                resolve_hir_expr(nested, module_path, imports, functions, modules, profile)?;
-            }
-        }
-        ExprKind::Match { scrutinee, arms } => {
-            resolve_hir_expr(scrutinee, module_path, imports, functions, modules, profile)?;
-            for arm in arms {
-                resolve_hir_expr(
-                    &mut arm.expr,
-                    module_path,
-                    imports,
-                    functions,
-                    modules,
-                    profile,
-                )?;
-            }
-        }
-        ExprKind::Block(block) => resolve_hir_statements(
-            &mut block.statements,
-            module_path,
-            imports,
-            functions,
-            modules,
-            profile,
-        )?,
-        ExprKind::Struct { fields, .. } => {
-            for field in fields {
-                resolve_hir_expr(
-                    &mut field.value,
-                    module_path,
-                    imports,
-                    functions,
-                    modules,
-                    profile,
-                )?;
-            }
-        }
-        ExprKind::FormatPrint { args, .. }
-        | ExprKind::Format { args, .. }
-        | ExprKind::Array { elements: args }
-        | ExprKind::Tuple { elements: args } => {
-            for argument in args {
-                resolve_hir_expr(argument, module_path, imports, functions, modules, profile)?;
-            }
-        }
-        ExprKind::Closure { body, .. } => {
-            resolve_hir_expr(body, module_path, imports, functions, modules, profile)?
-        }
-        ExprKind::Range { start, end, .. } => {
-            if let Some(start) = start {
-                resolve_hir_expr(start, module_path, imports, functions, modules, profile)?;
-            }
-            if let Some(end) = end {
-                resolve_hir_expr(end, module_path, imports, functions, modules, profile)?;
-            }
-        }
-        ExprKind::Ident {
-            name,
-            local: None,
-            function,
-        } => {
-            *function = resolve_compiled_function_id(name, module_path, imports, functions);
-        }
-        ExprKind::Path { segments, function } => {
-            *function =
-                resolve_compiled_function_id(&segments.join("::"), module_path, imports, functions);
-        }
-        ExprKind::Literal(_)
-        | ExprKind::Ident { local: Some(_), .. }
-        | ExprKind::JsLiteral { .. } => {}
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_call_target(
-    callee: &Expr,
-    args: &[Expr],
-    is_constructor: bool,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    functions: &HashMap<String, FunctionId>,
-    modules: &HashMap<String, ModuleFunctionId>,
-    profile: SemanticProfile,
-) -> anyhow::Result<CallTarget> {
-    if is_constructor {
-        return Ok(CallTarget::Constructor);
-    }
-    let spelling = match &callee.kind {
-        ExprKind::Ident { local: Some(_), .. } => return Ok(CallTarget::Indirect),
-        ExprKind::Ident {
-            name, local: None, ..
-        } => name.clone(),
-        ExprKind::Path { segments, .. } => {
-            let path = segments.join("::");
-            if enum_constructor_path(&path).is_some() {
-                return Ok(CallTarget::Constructor);
-            }
-            path
-        }
-        _ => return Ok(CallTarget::Indirect),
-    };
-    if let Some(function) = resolve_compiled_function_id(&spelling, module_path, imports, functions)
-    {
-        return Ok(CallTarget::Script(function));
-    }
-    let resolved = resolve_compiled_path(&spelling, module_path, imports);
-    if let Some(module) = modules.get(&resolved).copied() {
-        return Ok(CallTarget::Module(module));
-    }
-    let argument_types = args
-        .iter()
-        .map(|argument| argument.ty.as_deref())
-        .collect::<Vec<_>>();
-    match StdIntrinsic::resolve_function(&spelling, &argument_types) {
-        FunctionResolution::Unique(intrinsic) => return Ok(CallTarget::Intrinsic(intrinsic)),
-        FunctionResolution::Ambiguous if profile == SemanticProfile::Native => {
-            anyhow::bail!("native Husk call `{spelling}` has ambiguous intrinsic overloads")
-        }
-        FunctionResolution::Missing | FunctionResolution::Ambiguous => {}
-    }
-    if profile == SemanticProfile::LegacyJavaScript {
-        Ok(CallTarget::LegacyDynamic)
-    } else {
-        anyhow::bail!("native Husk call `{spelling}` has no resolved callable target")
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_method_target(
-    receiver: &Expr,
-    method: &str,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    functions: &HashMap<String, FunctionId>,
-    modules: &HashMap<String, ModuleFunctionId>,
-    profile: SemanticProfile,
-) -> anyhow::Result<MethodTarget> {
-    if let ExprKind::Ident {
-        name, local: None, ..
-    } = &receiver.kind
-    {
-        let module_path = format!("{name}::{method}");
-        if let Some(module) = modules.get(&module_path).copied() {
-            return Ok(MethodTarget::Module(module));
-        }
-    }
-
-    let receiver_type = receiver.ty.clone().or_else(|| match &receiver.kind {
-        ExprKind::Struct { name, .. } | ExprKind::Path { segments: name, .. } => {
-            Some(name.join("::"))
-        }
-        _ => None,
-    });
-    if let Some(receiver_type) = &receiver_type {
-        let method_name = format!("{receiver_type}::{method}");
-        if let Some(function) =
-            resolve_compiled_function_id(&method_name, module_path, imports, functions)
-        {
-            return Ok(MethodTarget::Script(function));
-        }
-    }
-    if profile == SemanticProfile::LegacyJavaScript {
-        return Ok(MethodTarget::LegacyDynamic);
-    }
-
-    let receiver_type = receiver_type.as_deref().unwrap_or("<inferred>");
-    let intrinsic = StdIntrinsic::resolve_method(receiver_type, method).ok_or_else(|| {
-        anyhow::anyhow!("native Husk method `{receiver_type}::{method}` has no intrinsic target")
-    })?;
-    Ok(MethodTarget::Intrinsic(intrinsic))
-}
-
-fn resolve_compiled_function_id(
-    spelling: &str,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-    functions: &HashMap<String, FunctionId>,
-) -> Option<FunctionId> {
-    let resolved = resolve_compiled_path(spelling, module_path, imports);
-    if let Some(id) = functions.get(&resolved).copied() {
-        return Some(id);
-    }
-    if !spelling.contains("::") && !module_path.is_empty() {
-        let local = format!("{}::{spelling}", module_path.join("::"));
-        if let Some(id) = functions.get(&local).copied() {
-            return Some(id);
-        }
-    }
-    if spelling.contains("::")
-        && !matches!(
-            spelling.split("::").next(),
-            Some("crate" | "self" | "super")
-        )
-        && !module_path.is_empty()
-    {
-        let relative = format!("{}::{spelling}", module_path.join("::"));
-        if let Some(id) = functions.get(&relative).copied() {
-            return Some(id);
-        }
-    }
-    None
-}
-
-fn resolve_compiled_path(
-    spelling: &str,
-    module_path: &[String],
-    imports: &HashMap<String, String>,
-) -> String {
-    imports.get(spelling).cloned().unwrap_or_else(|| {
-        let segments = spelling.split("::").map(str::to_string).collect::<Vec<_>>();
-        normalize_source_path(&segments, module_path).unwrap_or_else(|| spelling.to_string())
-    })
 }
 
 /// Embedded Husk VM.
@@ -3268,7 +1289,6 @@ fn resolve_compiled_path(
 pub struct Vm {
     programs: HashMap<String, LoadedProgram>,
     program_generations: HashMap<String, u64>,
-    next_program_generation: u64,
     instruction_budget: usize,
     call_depth_limit: usize,
     host_call_budget: usize,
@@ -3276,6 +1296,7 @@ pub struct Vm {
     instance_generation: u64,
     heap: RuntimeHeap,
     rooted_functions: HashSet<FunctionHandle>,
+    leases: HashMap<FunctionHandle, std::sync::Weak<functions::Lease>>,
     max_function_roots: usize,
 }
 
@@ -3389,15 +1410,8 @@ impl Vm {
         host: &mut H,
     ) -> anyhow::Result<()> {
         let name = name.into();
-        let program_generation = self
-            .next_program_generation
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("Husk program generation space is exhausted"))?;
-        self.next_program_generation = program_generation;
-        self.program_generations
-            .insert(name.clone(), program_generation);
+        self.install_program(name.clone(), program)?;
         host.begin_reload_replacement(&name);
-        self.programs.insert(name.clone(), program.into());
         if let Err(error) = self.register_annotated_functions(&name, host) {
             self.unload_plugin(&name);
             return Err(error);
@@ -3420,11 +1434,26 @@ impl Vm {
         Ok(())
     }
 
+    fn install_program(&mut self, name: String, program: CompiledProgram) -> anyhow::Result<()> {
+        let program_generation = next_identity()?;
+        self.program_generations
+            .insert(name.clone(), program_generation);
+        self.programs.insert(name.clone(), program.into());
+        Ok(())
+    }
+
     fn register_annotated_functions<H: Host>(
         &self,
         plugin: &str,
         host: &mut H,
     ) -> anyhow::Result<()> {
+        for function in self.annotations(plugin)? {
+            host.register_annotated_function(plugin, &function)?;
+        }
+        Ok(())
+    }
+
+    fn annotations(&self, plugin: &str) -> anyhow::Result<Vec<AnnotatedFunction>> {
         let program = self
             .programs
             .get(plugin)
@@ -3448,7 +1477,9 @@ impl Vm {
                 Ok((
                     function.declaration_order,
                     AnnotatedFunction {
+                        module: function.scope.module.name().into(),
                         callback: self.resolved_callback(plugin, function_id)?,
+                        parameter_types: Arc::clone(&function.parameter_types),
                         attributes: function.attributes.clone(),
                         parameter_count: function.hir.parameters.len(),
                         return_type: function.return_type.clone(),
@@ -3457,10 +1488,7 @@ impl Vm {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         functions.sort_by_key(|(order, _)| *order);
-        for (_, function) in functions {
-            host.register_annotated_function(plugin, &function)?;
-        }
-        Ok(())
+        Ok(functions.into_iter().map(|(_, f)| f).collect())
     }
 
     /// Stage parse/activation/state migration and replace a loaded plugin only when all
@@ -3541,6 +1569,8 @@ impl Vm {
     /// This does not run plugin teardown code.
     pub fn unload_plugin(&mut self, name: &str) {
         self.programs.remove(name);
+        self.leases
+            .retain(|_, lease| lease.upgrade().is_some_and(|lease| lease.program != name));
         let owned_handles = self
             .rooted_functions
             .iter()
@@ -3608,14 +1638,7 @@ impl Vm {
             );
         };
         self.heap.closure(handle, self.instance_generation)?;
-        if !self.rooted_functions.contains(&handle)
-            && self.rooted_functions.len() >= self.max_function_roots
-        {
-            anyhow::bail!(
-                "Husk function root limit exceeded (maximum {})",
-                self.max_function_roots
-            );
-        }
+        self.check_root_limit(handle)?;
         self.rooted_functions.insert(handle);
         Ok(handle)
     }
@@ -3632,22 +1655,13 @@ impl Vm {
         if !self.rooted_functions.contains(&handle) {
             anyhow::bail!("Husk function handle has been released or was never retained");
         }
-        self.collect_heap_before_call(&[Value::Closure(handle)]);
+        self.collect_heap_before_call(&args);
         let plugin = self
             .heap
             .closure(handle, self.instance_generation)?
             .plugin
             .clone();
-        let mut frame = Frame {
-            plugin,
-            locals: HashMap::new(),
-            owned_cells: Vec::new(),
-            module_path: Vec::new(),
-            imports: HashMap::new(),
-            remaining: self.instruction_budget,
-            remaining_host_calls: self.host_call_budget,
-            call_depth: 0,
-        };
+        let mut frame = self.root_frame(plugin);
         self.call_closure_in_frame(handle, args, &mut frame, host)
     }
 
@@ -3697,6 +1711,7 @@ impl Vm {
             self.call_function(&callback, Vec::new(), host)?;
         }
         self.rooted_functions.clear();
+        self.leases.clear();
         Ok(())
     }
 
@@ -3737,15 +1752,58 @@ impl Vm {
         ))
     }
 
+    fn trace<'a>(&self, values: impl IntoIterator<Item = &'a Value>) -> HeapTrace {
+        let mut trace = HeapTrace {
+            generation: self.instance_generation,
+            ..HeapTrace::default()
+        };
+        for (&handle, lease) in &self.leases {
+            if lease.strong_count() > 0 {
+                trace.function(handle);
+            }
+        }
+        for &handle in &self.rooted_functions {
+            trace.function(handle);
+        }
+        for value in values {
+            trace.value(value);
+        }
+        trace
+    }
+
+    fn root_frame(&self, plugin: String) -> Frame {
+        Frame {
+            plugin,
+            locals: HashMap::new(),
+            owned_cells: Vec::new(),
+            scope: FunctionScope::root(),
+            remaining: self.instruction_budget,
+            remaining_host_calls: self.host_call_budget,
+            call_depth: 0,
+        }
+    }
+
     fn collect_heap_before_call(&mut self, args: &[Value]) {
+        self.leases.retain(|_, lease| lease.strong_count() > 0);
         if self.heap.live_objects == 0 {
             return;
         }
-        let mut roots = self.rooted_functions.iter().copied().collect::<Vec<_>>();
-        for value in args {
-            collect_function_roots(value, &mut roots);
-        }
-        self.heap.collect(&roots, self.instance_generation);
+        self.heap.collect(self.trace(args));
+    }
+
+    fn collect_session(&mut self, frame: &mut Frame) {
+        // Later submissions see top-level bindings and everything they capture.
+        frame.locals.retain(|_, handle| {
+            !matches!(
+                self.heap.slots[handle.slot as usize].binding,
+                CellBinding::Detached
+            )
+        });
+        let mut trace = self.trace(None);
+        trace.pending.extend(frame.locals.values().copied());
+        self.heap.collect(trace);
+        // A persistent root frame keeps all live bindings in locals.
+        frame.owned_cells.clear();
     }
 
     fn release_frame_cells(
@@ -3765,15 +1823,9 @@ impl Vm {
             }
             return;
         }
-        let mut function_roots = self.rooted_functions.iter().copied().collect::<Vec<_>>();
-        if let Some(result) = result {
-            collect_function_roots(result, &mut function_roots);
-        }
-        let reachable = self.heap.reachable_handles(
-            &function_roots,
-            parent.locals.values().copied(),
-            self.instance_generation,
-        );
+        let mut trace = self.trace(result);
+        trace.pending.extend(parent.locals.values().copied());
+        let reachable = self.heap.reachable_handles(trace);
         for handle in &finished.owned_cells {
             if reachable.contains(handle) {
                 if !parent.owned_cells.contains(handle) {
@@ -3783,6 +1835,17 @@ impl Vm {
                 self.heap.free_cell(*handle);
             }
         }
+    }
+
+    fn in_scope<R>(
+        &mut self,
+        frame: &mut Frame,
+        eval: impl FnOnce(&mut Self, &mut Frame) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        let start = frame.owned_cells.len();
+        let result = eval(self, frame);
+        self.heap.end_scope(frame, start);
+        result
     }
 
     fn bind_local(
@@ -3795,7 +1858,7 @@ impl Vm {
             self.heap.set_cell(handle, value)?;
             return Ok(handle);
         }
-        let handle = self.heap.allocate_cell(value)?;
+        let handle = self.heap.allocate_cell(local, value)?;
         frame.locals.insert(local, handle);
         frame.owned_cells.push(handle);
         Ok(handle)
@@ -3830,16 +1893,7 @@ impl Vm {
         host: &mut H,
     ) -> anyhow::Result<Value> {
         self.collect_heap_before_call(&args);
-        let mut frame = Frame {
-            plugin: callback.plugin.clone(),
-            locals: HashMap::new(),
-            owned_cells: Vec::new(),
-            module_path: Vec::new(),
-            imports: HashMap::new(),
-            remaining: self.instruction_budget,
-            remaining_host_calls: self.host_call_budget,
-            call_depth: 0,
-        };
+        let mut frame = self.root_frame(callback.plugin.clone());
 
         self.call_function_in_frame(callback, args, &mut frame, host)
     }
@@ -3970,10 +2024,7 @@ impl Vm {
                 function.qualified_name
             );
         }
-        let legacy_arity = self
-            .programs
-            .get(plugin)
-            .is_some_and(|program| program.semantic_profile == SemanticProfile::LegacyJavaScript);
+        let legacy_arity = function.scope.module.legacy();
         if !legacy_arity && args.len() != function.hir.parameters.len() {
             anyhow::bail!(
                 "Husk function `{}::{}` expects {} argument{}, got {}",
@@ -3988,38 +2039,45 @@ impl Vm {
                 args.len()
             );
         }
-        let mut frame = Frame {
-            plugin: plugin.to_string(),
-            locals: HashMap::new(),
-            owned_cells: Vec::new(),
-            module_path: function.module_path.clone(),
-            imports: function.imports.clone(),
-            remaining: parent_frame.remaining,
-            remaining_host_calls: parent_frame.remaining_host_calls,
-            call_depth: parent_frame.call_depth + 1,
+        let mut frame = parent_frame.child(&callback, Arc::clone(&function.scope), HashMap::new());
+        let alias = receiver_cell.filter(|_| function.receiver == Some(SelfReceiver::RefMut));
+        let params = function.hir.parameters.iter().map(|p| p.id);
+        let result = match self.bind_arguments(&mut frame, params, args, alias) {
+            Ok(()) => self.eval_statements(&function.hir.body, &mut frame, host),
+            Err(err) => Err(err),
         };
+        self.finish_child_frame(parent_frame, &frame, result, &callback)
+    }
 
-        for (index, (parameter, value)) in function.hir.parameters.iter().zip(args).enumerate() {
-            if index == 0
-                && function.receiver == Some(SelfReceiver::RefMut)
-                && let Some(receiver_cell) = receiver_cell
-            {
-                frame.locals.insert(parameter.id, receiver_cell);
+    fn bind_arguments(
+        &mut self,
+        frame: &mut Frame,
+        params: impl Iterator<Item = LocalId>,
+        args: Vec<Value>,
+        mut receiver: Option<CellHandle>,
+    ) -> anyhow::Result<()> {
+        for (param, arg) in params.zip(args) {
+            if let Some(alias) = receiver.take() {
+                frame.locals.insert(param, alias);
             } else {
-                self.bind_local(&mut frame, parameter.id, value)?;
+                self.bind_local(frame, param, arg)?;
             }
         }
+        Ok(())
+    }
 
-        let result = self
-            .eval_statements(&function.hir.body, &mut frame, host)
-            .or_else(|error| match error.downcast::<EarlyReturn>() {
-                Ok(early) => Ok(early.value),
-                Err(error) => Err(error),
-            })
-            .map_err(|error| with_call_frame(error, &callback));
+    /// Settle budgets and release cells even after a partial parameter bind.
+    fn finish_child_frame(
+        &mut self,
+        parent_frame: &mut Frame,
+        frame: &Frame,
+        result: anyhow::Result<Value>,
+        callback: &Callback,
+    ) -> anyhow::Result<Value> {
+        let result = finish_return(result).map_err(|error| with_call_frame(error, callback));
         parent_frame.remaining = frame.remaining;
         parent_frame.remaining_host_calls = frame.remaining_host_calls;
-        self.release_frame_cells(&frame, parent_frame, result.as_ref().ok());
+        self.release_frame_cells(frame, parent_frame, result.as_ref().ok());
         result
     }
 
@@ -4076,9 +2134,12 @@ impl Vm {
                 if let PatternKind::Binding(local) = &pattern.kind
                     && !frame.locals.contains_key(&local.id)
                 {
-                    // Reserving the cell before evaluating the initializer
-                    // lets a closure capture its own binding safely.
-                    self.bind_local(frame, local.id, Value::Unit)?;
+                    // Check the cell budget before any initializer effects.
+                    let cell = self.bind_local(frame, local.id, Value::Unit)?;
+                    if frame.scope.reservations.contains(&local.id) {
+                        // A later iteration can read the cell during initialization.
+                        self.heap.slots[cell.slot as usize].binding = CellBinding::Captured;
+                    }
                 }
                 let value = if let Some(value) = value {
                     self.eval_expr(value, frame, host)?
@@ -4172,8 +2233,11 @@ impl Vm {
                     frame.consume().map_err(|error| {
                         self.enrich_runtime_error(error, frame, &statement.span)
                     })?;
-                    self.bind_local(frame, binding.id, item)?;
-                    match self.eval_block(body, frame, host)? {
+                    let flow = self.in_scope(frame, |vm, frame| {
+                        vm.bind_local(frame, binding.id, item)?;
+                        vm.eval_block_body(body, frame, host)
+                    })?;
+                    match flow {
                         Flow::Continue(next) => value = next,
                         Flow::Return(result) => return Ok(Flow::Return(result)),
                         Flow::Break => break,
@@ -4193,8 +2257,10 @@ impl Vm {
                 let value = self.eval_expr(scrutinee, frame, host)?;
                 let mut bindings = Vec::new();
                 if match_pattern(pattern, &value, &mut bindings) {
-                    self.bind_locals(frame, bindings)?;
-                    self.eval_block(then_branch, frame, host)
+                    self.in_scope(frame, |vm, frame| {
+                        vm.bind_locals(frame, bindings)?;
+                        vm.eval_block_body(then_branch, frame, host)
+                    })
                 } else if let Some(else_branch) = else_branch {
                     self.eval_statement(else_branch, frame, host)
                 } else {
@@ -4205,6 +2271,15 @@ impl Vm {
     }
 
     fn eval_block<H: Host>(
+        &mut self,
+        block: &Block,
+        frame: &mut Frame,
+        host: &mut H,
+    ) -> anyhow::Result<Flow> {
+        self.in_scope(frame, |vm, frame| vm.eval_block_body(block, frame, host))
+    }
+
+    fn eval_block_body<H: Host>(
         &mut self,
         block: &Block,
         frame: &mut Frame,
@@ -4252,18 +2327,15 @@ impl Vm {
                     return self.local_value(frame, *local);
                 }
                 if name == "None" {
-                    return Ok(enum_variant_value("Option", "None", Vec::new()));
+                    return Ok(Value::option(None));
                 }
                 if let Some(function_id) = function {
                     return self
                         .resolved_callback(&frame.plugin, *function_id)
                         .map(Value::Callback);
                 }
-                if self.has_function(&frame.plugin, name) {
-                    return Ok(Value::Callback(Callback::new(
-                        frame.plugin.clone(),
-                        name.clone(),
-                    )));
+                if let Some(callback) = self.named_function(&frame.plugin, name) {
+                    return Ok(Value::Callback(callback));
                 }
                 Ok(Value::String(name.clone()))
             }
@@ -4272,7 +2344,7 @@ impl Vm {
                 if let Some((type_name, case)) = enum_constructor_path(&path) {
                     Ok(enum_variant_value(type_name, case, Vec::new()))
                 } else if path == "None" {
-                    Ok(enum_variant_value("Option", "None", Vec::new()))
+                    Ok(Value::option(None))
                 } else if let Some(function_id) = function {
                     self.resolved_callback(&frame.plugin, *function_id)
                         .map(Value::Callback)
@@ -4380,9 +2452,9 @@ impl Vm {
                         case,
                         vec![Value::Object(Arc::new(object))],
                     ))
-                } else if self.programs.get(&frame.plugin).is_some_and(|program| {
-                    program.semantic_profile == SemanticProfile::LegacyJavaScript
-                }) && !host.preserves_nominal_record(&frame.plugin, &type_path)
+                } else if frame.scope.module.host_payloads.contains(&type_path)
+                    || (frame.scope.module.legacy()
+                        && !host.preserves_nominal_record(&frame.plugin, &type_path))
                 {
                     Ok(Value::Object(Arc::new(object)))
                 } else {
@@ -4417,10 +2489,16 @@ impl Vm {
             }
             ExprKind::Unary { op, expr } => {
                 let value = self.eval_expr(expr, frame, host)?;
-                self.eval_unary(*op, value)
+                frame
+                    .scope
+                    .module
+                    .arithmetic(expr.ty.as_deref())
+                    .unary(*op, value)
             }
             ExprKind::Binary { op, left, right } => self.eval_binary(*op, left, right, frame, host),
-            ExprKind::Block(block) => self.eval_statements(&block.statements, frame, host),
+            ExprKind::Block(block) => self.in_scope(frame, |vm, frame| {
+                vm.eval_statements(&block.statements, frame, host)
+            }),
             ExprKind::If {
                 cond,
                 then_branch,
@@ -4438,8 +2516,10 @@ impl Vm {
                 for arm in arms {
                     let mut bindings = Vec::new();
                     if match_pattern(&arm.pattern, &value, &mut bindings) {
-                        self.bind_locals(frame, bindings)?;
-                        matched = Some(self.eval_expr(&arm.expr, frame, host));
+                        matched = Some(self.in_scope(frame, |vm, frame| {
+                            vm.bind_locals(frame, bindings)?;
+                            vm.eval_expr(&arm.expr, frame, host)
+                        }));
                         break;
                     }
                 }
@@ -4455,7 +2535,7 @@ impl Vm {
             } => self.eval_range(start.as_deref(), end.as_deref(), *inclusive, frame, host),
             ExprKind::Cast { expr, target_ty } => {
                 let value = self.eval_expr(expr, frame, host)?;
-                cast_value(value, target_ty)
+                cast_value(value, target_ty, !frame.scope.module.legacy())
             }
             ExprKind::Try { expr } => {
                 let value = self.eval_expr(expr, frame, host)?;
@@ -4514,8 +2594,7 @@ impl Vm {
                             body: (**body).clone(),
                             captures,
                             plugin: frame.plugin.clone(),
-                            module_path: frame.module_path.clone(),
-                            imports: frame.imports.clone(),
+                            scope: Arc::clone(&frame.scope),
                         },
                     )
                     .map(Value::Closure)
@@ -4607,10 +2686,12 @@ impl Vm {
             anyhow::bail!("an open-ended range needs a slicing context");
         };
         let start_value = self.eval_expr(start, frame, host)?;
-        let start = value_to_i64(&start_value)
+        let start = start_value
+            .coerce_i64()
             .ok_or_else(|| anyhow::anyhow!("range start must be an integer"))?;
         let end_value = self.eval_expr(end, frame, host)?;
-        let end = value_to_i64(&end_value)
+        let end = end_value
+            .coerce_i64()
             .ok_or_else(|| anyhow::anyhow!("range end must be an integer"))?;
         Ok(Value::Range {
             start,
@@ -4626,7 +2707,9 @@ impl Vm {
         host: &mut H,
     ) -> anyhow::Result<i64> {
         let value = self.eval_expr(bound, frame, host)?;
-        value_to_i64(&value).ok_or_else(|| anyhow::anyhow!("slice range bound must be an integer"))
+        value
+            .coerce_i64()
+            .ok_or_else(|| anyhow::anyhow!("slice range bound must be an integer"))
     }
 
     fn eval_assignment<H: Host>(
@@ -4638,12 +2721,13 @@ impl Vm {
         host: &mut H,
     ) -> anyhow::Result<Value> {
         let right = self.eval_expr(value, frame, host)?;
+        let arithmetic = frame.scope.module.arithmetic(target.ty.as_deref());
         match &target.kind {
             ExprKind::Ident {
                 local: Some(local), ..
             } => {
                 let left = self.local_value(frame, *local)?;
-                let assigned = self.assignment_value(op, left, right)?;
+                let assigned = arithmetic.assign(op, left, right)?;
                 self.set_local(frame, *local, assigned.clone())?;
                 Ok(assigned)
             }
@@ -4662,7 +2746,7 @@ impl Vm {
                         let assigned = {
                             let fields = Arc::make_mut(&mut object);
                             let left = fields.get(member).cloned().unwrap_or(Value::Unit);
-                            let assigned = self.assignment_value(op, left, right)?;
+                            let assigned = arithmetic.assign(op, left, right)?;
                             fields.insert(member.clone(), assigned.clone());
                             assigned
                         };
@@ -4676,7 +2760,7 @@ impl Vm {
                         let assigned = {
                             let fields = Arc::make_mut(&mut fields);
                             let left = fields.get(member).cloned().unwrap_or(Value::Unit);
-                            let assigned = self.assignment_value(op, left, right)?;
+                            let assigned = arithmetic.assign(op, left, right)?;
                             fields.insert(member.clone(), assigned.clone());
                             assigned
                         };
@@ -4684,9 +2768,12 @@ impl Vm {
                         Ok(assigned)
                     }
                     Value::Json(serde_json::Value::Object(mut object)) => {
-                        let left = object.get(member).map_or(Value::Unit, json_to_value);
-                        let assigned = self.assignment_value(op, left, right)?;
-                        object.insert(member.clone(), value_to_json(&assigned));
+                        let left = object
+                            .get_mut(member)
+                            .map(serde_json::Value::take)
+                            .map_or(Value::Unit, Value::from_json_member);
+                        let assigned = arithmetic.assign(op, left, right)?;
+                        object.insert(member.clone(), assigned.to_json());
                         self.set_local(
                             frame,
                             *local,
@@ -4716,7 +2803,7 @@ impl Vm {
                         let assigned = {
                             let items = Arc::make_mut(&mut values);
                             let left = items.get(index).cloned().unwrap_or(Value::Unit);
-                            let assigned = self.assignment_value(op, left, right)?;
+                            let assigned = arithmetic.assign(op, left, right)?;
                             let slot = items.get_mut(index).ok_or_else(|| {
                                 anyhow::anyhow!("array assignment index is out of bounds")
                             })?;
@@ -4729,7 +2816,7 @@ impl Vm {
                         let assigned = {
                             let fields = Arc::make_mut(&mut values);
                             let left = fields.get(&index).cloned().unwrap_or(Value::Unit);
-                            let assigned = self.assignment_value(op, left, right)?;
+                            let assigned = arithmetic.assign(op, left, right)?;
                             fields.insert(index, assigned.clone());
                             assigned
                         };
@@ -4739,18 +2826,24 @@ impl Vm {
                         let index = usize::try_from(index).map_err(|_| {
                             anyhow::anyhow!("array assignment index must be non-negative")
                         })?;
-                        let left = values.get(index).map_or(Value::Unit, json_to_value);
-                        let assigned = self.assignment_value(op, left, right)?;
+                        let left = values
+                            .get_mut(index)
+                            .map(serde_json::Value::take)
+                            .map_or(Value::Unit, Value::from_json_member);
+                        let assigned = arithmetic.assign(op, left, right)?;
                         let slot = values.get_mut(index).ok_or_else(|| {
                             anyhow::anyhow!("array assignment index is out of bounds")
                         })?;
-                        *slot = value_to_json(&assigned);
+                        *slot = assigned.to_json();
                         (Value::Json(serde_json::Value::Array(values)), assigned)
                     }
                     (Value::Json(serde_json::Value::Object(mut values)), Value::String(index)) => {
-                        let left = values.get(&index).map_or(Value::Unit, json_to_value);
-                        let assigned = self.assignment_value(op, left, right)?;
-                        values.insert(index, value_to_json(&assigned));
+                        let left = values
+                            .get_mut(&index)
+                            .map(serde_json::Value::take)
+                            .map_or(Value::Unit, Value::from_json_member);
+                        let assigned = arithmetic.assign(op, left, right)?;
+                        values.insert(index, assigned.to_json());
                         (Value::Json(serde_json::Value::Object(values)), assigned)
                     }
                     (base, index) => {
@@ -4764,19 +2857,6 @@ impl Vm {
         }
     }
 
-    fn assignment_value(&self, op: AssignOp, left: Value, right: Value) -> anyhow::Result<Value> {
-        if matches!(op, AssignOp::Assign) {
-            return Ok(right);
-        }
-        let binary = match op {
-            AssignOp::Assign => unreachable!(),
-            AssignOp::AddAssign => BinaryOp::Add,
-            AssignOp::SubAssign => BinaryOp::Sub,
-            AssignOp::ModAssign => BinaryOp::Mod,
-        };
-        self.eval_binary_values(binary, left, right)
-    }
-
     fn eval_condition<H: Host>(
         &mut self,
         expr: &Expr,
@@ -4787,19 +2867,6 @@ impl Vm {
         value
             .as_bool()
             .ok_or_else(|| anyhow::anyhow!("Husk condition must evaluate to a bool"))
-    }
-
-    fn eval_unary(&self, op: UnaryOp, value: Value) -> anyhow::Result<Value> {
-        match op {
-            UnaryOp::Not => Ok(Value::Bool(!value.as_bool().ok_or_else(|| {
-                anyhow::anyhow!("Husk `!` operator requires a bool operand")
-            })?)),
-            UnaryOp::Neg => match value {
-                Value::Int(value) => Ok(Value::Int(-value)),
-                Value::Float(value) => Ok(Value::Float(-value)),
-                _ => anyhow::bail!("Husk unary `-` operator requires a number operand"),
-            },
-        }
     }
 
     fn eval_binary<H: Host>(
@@ -4842,35 +2909,10 @@ impl Vm {
             | BinaryOp::Gt
             | BinaryOp::Le
             | BinaryOp::Ge => {
+                let arithmetic = frame.scope.module.arithmetic(left.ty.as_deref());
                 let left = self.eval_expr(left, frame, host)?;
                 let right = self.eval_expr(right, frame, host)?;
-                self.eval_binary_values(op, left, right)
-            }
-        }
-    }
-
-    fn eval_binary_values(&self, op: BinaryOp, left: Value, right: Value) -> anyhow::Result<Value> {
-        match op {
-            BinaryOp::Add
-                if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) =>
-            {
-                Ok(Value::String(format!(
-                    "{}{}",
-                    value_to_log_string(&left),
-                    value_to_log_string(&right)
-                )))
-            }
-            BinaryOp::Add => numeric_binary(left, right, |left, right| left + right),
-            BinaryOp::Sub => numeric_binary(left, right, |left, right| left - right),
-            BinaryOp::Mul => numeric_binary(left, right, |left, right| left * right),
-            BinaryOp::Div => divide_values(left, right),
-            BinaryOp::Mod => numeric_binary(left, right, |left, right| left % right),
-            BinaryOp::Lt => compare_values(left, right, |ordering| ordering.is_lt()),
-            BinaryOp::Gt => compare_values(left, right, |ordering| ordering.is_gt()),
-            BinaryOp::Le => compare_values(left, right, |ordering| !ordering.is_gt()),
-            BinaryOp::Ge => compare_values(left, right, |ordering| !ordering.is_lt()),
-            BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::And | BinaryOp::Or => {
-                anyhow::bail!("internal unsupported Husk binary operator")
+                arithmetic.binary(op, left, right)
             }
         }
     }
@@ -4882,41 +2924,26 @@ impl Vm {
         span: &Span,
         frame: &Frame,
     ) -> anyhow::Result<Value> {
+        let missing = |available_fields| {
+            Value::Missing(MissingValue {
+                field: member.to_owned(),
+                span: span.clone(),
+                available_fields,
+            })
+        };
         match base {
-            Value::Object(value) => {
-                let Some(field) = value.get(member) else {
-                    let available_fields = value.keys().cloned().collect::<Vec<_>>();
-                    return Ok(Value::Missing(MissingValue {
-                        field: member.to_string(),
-                        span: span.clone(),
-                        available_fields,
-                    }));
-                };
-                Ok(field.clone())
-            }
-            Value::Struct { fields, .. } => {
-                let Some(field) = fields.get(member) else {
-                    let available_fields = fields.keys().cloned().collect::<Vec<_>>();
-                    return Ok(Value::Missing(MissingValue {
-                        field: member.to_string(),
-                        span: span.clone(),
-                        available_fields,
-                    }));
-                };
-                Ok(field.clone())
-            }
-            Value::Json(serde_json::Value::Object(value)) => {
-                let Some(field) = value.get(member) else {
-                    let mut available_fields = value.keys().cloned().collect::<Vec<_>>();
-                    available_fields.sort();
-                    return Ok(Value::Missing(MissingValue {
-                        field: member.to_string(),
-                        span: span.clone(),
-                        available_fields,
-                    }));
-                };
-                Ok(json_to_value(field))
-            }
+            Value::Object(fields) | Value::Struct { fields, .. } => Ok(fields
+                .get(member)
+                .cloned()
+                .unwrap_or_else(|| missing(fields.keys().cloned().collect()))),
+            Value::Json(serde_json::Value::Object(mut fields)) => Ok(fields
+                .remove(member)
+                .map(Value::from_json_member)
+                .unwrap_or_else(|| {
+                    let mut names: Vec<_> = fields.keys().cloned().collect();
+                    names.sort();
+                    missing(names)
+                })),
             Value::Missing(missing) => Err(self.missing_field_error(&missing, frame)),
             value => Err(self.runtime_error(
                 "HUSK-R0005",
@@ -5013,24 +3040,24 @@ impl Vm {
             (Value::Object(values), Value::String(index)) => {
                 Ok(values.get(&index).cloned().unwrap_or(Value::Unit))
             }
-            (Value::Json(serde_json::Value::Array(values)), Value::Int(index)) => {
+            (Value::Json(serde_json::Value::Array(mut values)), Value::Int(index)) => {
                 let Ok(index) = usize::try_from(index) else {
                     return Ok(Value::Unit);
                 };
-                Ok(values.get(index).map_or(Value::Unit, json_to_value))
+                Ok(values
+                    .get_mut(index)
+                    .map(serde_json::Value::take)
+                    .map_or(Value::Unit, Value::from_json_member))
             }
-            (Value::Json(serde_json::Value::Object(values)), Value::String(index)) => {
-                Ok(values.get(&index).map_or(Value::Unit, json_to_value))
+            (Value::Json(serde_json::Value::Object(mut values)), Value::String(index)) => {
+                Ok(values
+                    .get_mut(&index)
+                    .map(serde_json::Value::take)
+                    .map_or(Value::Unit, Value::from_json_member))
             }
-            (Value::String(value), Value::Int(index)) => {
-                let Ok(index) = usize::try_from(index) else {
-                    return Ok(Value::Unit);
-                };
-                Ok(value
-                    .chars()
-                    .nth(index)
-                    .map_or(Value::Unit, |value| Value::String(value.to_string())))
-            }
+            (Value::String(value), Value::Int(index)) => Ok(
+                scalar_at(&value, index).map_or(Value::Unit, |ch| Value::String(ch.to_string()))
+            ),
             (base, index) => anyhow::bail!("cannot index Husk value `{base:?}` with `{index:?}`"),
         }
     }
@@ -5044,24 +3071,18 @@ impl Vm {
     ) -> anyhow::Result<Value> {
         match base {
             Value::Array(values) => {
-                let (start, end) = normalized_slice_bounds(values.len(), start, end, inclusive)?;
-                Ok(Value::Array(Arc::new(values[start..end].to_vec())))
+                let range = slice_bounds(values.len(), start, end, inclusive);
+                Ok(Value::Array(Arc::new(values[range].to_vec())))
             }
             Value::Tuple(values) => {
-                let (start, end) = normalized_slice_bounds(values.len(), start, end, inclusive)?;
-                Ok(Value::Tuple(Arc::new(values[start..end].to_vec())))
+                let range = slice_bounds(values.len(), start, end, inclusive);
+                Ok(Value::Tuple(Arc::new(values[range].to_vec())))
             }
-            Value::String(value) => {
-                let length = value.chars().count();
-                let (start, end) = normalized_slice_bounds(length, start, end, inclusive)?;
-                Ok(Value::String(
-                    value.chars().skip(start).take(end - start).collect(),
-                ))
-            }
+            Value::String(value) => Ok(Value::String(slice_string(&value, start, end, inclusive))),
             Value::Json(serde_json::Value::Array(values)) => {
-                let (start, end) = normalized_slice_bounds(values.len(), start, end, inclusive)?;
+                let range = slice_bounds(values.len(), start, end, inclusive);
                 Ok(Value::Json(serde_json::Value::Array(
-                    values[start..end].to_vec(),
+                    values[range].to_vec(),
                 )))
             }
             value => anyhow::bail!("cannot slice Husk {}", value.kind_name()),
@@ -5082,12 +3103,16 @@ impl Vm {
             .map(|function| function.path.clone())
             .ok_or_else(|| anyhow::anyhow!("unknown Husk module function ID {}", function.raw()))?;
         frame.consume_host_call()?;
-        host.call_module(&frame.plugin, &path, &args)
-            .unwrap_or_else(|| {
-                Err(anyhow::anyhow!(
-                    "registered Husk module function `{path}` has no runtime implementation"
-                ))
-            })
+        host.call_with_functions(
+            &mut FunctionRetainer::new(self, &frame.plugin),
+            &path,
+            &args,
+        )
+        .unwrap_or_else(|| {
+            Err(anyhow::anyhow!(
+                "registered Husk module function `{path}` has no runtime implementation"
+            ))
+        })
     }
 
     fn call_intrinsic_function<H: Host>(
@@ -5104,7 +3129,7 @@ impl Vm {
                 let value = args
                     .first()
                     .ok_or_else(|| anyhow::anyhow!("println expects one argument"))?;
-                host.log(&value_to_log_string(value));
+                host.log(&value.to_log_string());
                 Ok(Value::Unit)
             }
             FunctionIntrinsic::Assert => {
@@ -5313,11 +3338,7 @@ impl Vm {
         host: &mut H,
     ) -> anyhow::Result<Value> {
         match callee {
-            Value::String(name)
-                if self.programs.get(&frame.plugin).is_some_and(|program| {
-                    program.semantic_profile == SemanticProfile::LegacyJavaScript
-                }) =>
-            {
+            Value::String(name) if frame.scope.module.legacy() => {
                 self.call_legacy_named(&name, args, frame, host)
             }
             Value::Callback(callback) => self.call_function_in_frame(&callback, args, frame, host),
@@ -5370,7 +3391,7 @@ impl Vm {
                 if legacy {
                     value.ok_or_else(|| anyhow::anyhow!("cannot pop an empty Husk array"))?
                 } else {
-                    stdlib::option_value(value)
+                    Value::option(value)
                 }
             }
             ArrayIntrinsic::Shift => {
@@ -5378,7 +3399,7 @@ impl Vm {
                 if legacy {
                     value.ok_or_else(|| anyhow::anyhow!("cannot shift an empty Husk array"))?
                 } else {
-                    stdlib::option_value(value)
+                    Value::option(value)
                 }
             }
             ArrayIntrinsic::Unshift => {
@@ -5509,10 +3530,7 @@ impl Vm {
                         break;
                     }
                 }
-                found.map_or_else(
-                    || enum_variant_value("Option", "None", Vec::new()),
-                    |value| enum_variant_value("Option", "Some", vec![value]),
-                )
+                Value::option(found)
             }
             ArrayHigherOrderIntrinsic::FindIndex | ArrayHigherOrderIntrinsic::FindLastIndex => {
                 let reverse = operation == ArrayHigherOrderIntrinsic::FindLastIndex;
@@ -5552,7 +3570,7 @@ impl Vm {
                             frame,
                             host,
                         )?;
-                        let ordering = value_to_i64(&ordering).ok_or_else(|| {
+                        let ordering = ordering.coerce_i64().ok_or_else(|| {
                             anyhow::anyhow!(
                                 "array method `{}` comparator must return an integer",
                                 descriptor.name
@@ -5584,10 +3602,7 @@ impl Vm {
             anyhow::bail!("Husk call depth exceeded");
         }
         let closure = self.heap.closure(handle, self.instance_generation)?.clone();
-        let legacy_arity = self
-            .programs
-            .get(&closure.plugin)
-            .is_some_and(|program| program.semantic_profile == SemanticProfile::LegacyJavaScript);
+        let legacy_arity = closure.scope.module.legacy();
         if !legacy_arity && args.len() != closure.parameters.len() {
             anyhow::bail!(
                 "Husk closure expects {} argument{}, got {}",
@@ -5600,63 +3615,23 @@ impl Vm {
                 args.len()
             );
         }
-        let mut frame = Frame {
-            plugin: closure.plugin.clone(),
-            locals: closure.captures,
-            owned_cells: Vec::new(),
-            module_path: closure.module_path,
-            imports: closure.imports,
-            remaining: parent_frame.remaining,
-            remaining_host_calls: parent_frame.remaining_host_calls,
-            call_depth: parent_frame.call_depth + 1,
-        };
-        for (parameter, value) in closure.parameters.iter().zip(args) {
-            self.bind_local(&mut frame, parameter.local.id, value)?;
-        }
         let callback = Callback::new(closure.plugin, "<closure>");
-        let result = self
-            .eval_expr(&closure.body, &mut frame, host)
-            .or_else(|error| match error.downcast::<EarlyReturn>() {
-                Ok(early) => Ok(early.value),
-                Err(error) => Err(error),
-            })
-            .map_err(|error| with_call_frame(error, &callback));
-        parent_frame.remaining = frame.remaining;
-        parent_frame.remaining_host_calls = frame.remaining_host_calls;
-        self.release_frame_cells(&frame, parent_frame, result.as_ref().ok());
-        result
+        let mut frame = parent_frame.child(&callback, closure.scope, closure.captures);
+        let params = closure.parameters.iter().map(|p| p.local.id);
+        let result = match self.bind_arguments(&mut frame, params, args, None) {
+            Ok(()) => self.eval_expr(&closure.body, &mut frame, host),
+            Err(err) => Err(err),
+        };
+        self.finish_child_frame(parent_frame, &frame, result, &callback)
     }
 
     fn resolve_legacy_script_function_name(&self, name: &str, frame: &Frame) -> Option<String> {
-        let segments = name.split("::").map(str::to_string).collect::<Vec<_>>();
-        let resolved = frame
-            .imports
-            .get(name)
-            .cloned()
-            .or_else(|| normalize_source_path(&segments, &frame.module_path))
-            .unwrap_or_else(|| name.to_string());
-        if self.has_function(&frame.plugin, &resolved) {
-            return Some(resolved);
-        }
-        if !name.contains("::") && !frame.module_path.is_empty() {
-            let local = format!("{}::{name}", frame.module_path.join("::"));
-            if self.has_function(&frame.plugin, &local) {
-                return Some(local);
-            }
-        }
-        if name.contains("::")
-            && !matches!(
-                segments.first().map(String::as_str),
-                Some("crate" | "self" | "super")
-            )
-            && !frame.module_path.is_empty()
-        {
-            let relative = format!("{}::{name}", frame.module_path.join("::"));
-            if self.has_function(&frame.plugin, &relative) {
-                return Some(relative);
-            }
-        }
-        None
+        let names = &self.programs.get(&frame.plugin)?.functions.by_name;
+        frame
+            .scope
+            .module
+            .function(name, &frame.scope.module.resolve(name), names)
+            .map(|(key, _)| key.clone())
     }
 
     fn call_legacy_named<H: Host>(
@@ -5666,21 +3641,13 @@ impl Vm {
         frame: &mut Frame,
         host: &mut H,
     ) -> anyhow::Result<Value> {
-        let path_segments = name.split("::").map(str::to_string).collect::<Vec<_>>();
-        let mut resolved_name = frame
-            .imports
-            .get(name)
-            .cloned()
-            .or_else(|| normalize_source_path(&path_segments, &frame.module_path))
-            .unwrap_or_else(|| name.to_string());
+        let mut resolved_name = frame.scope.module.resolve(name);
         if !name.contains("::")
-            && !frame.imports.contains_key(name)
-            && !frame.module_path.is_empty()
+            && !frame.scope.module.is_import(name)
+            && let Some(local) = frame.scope.module.relative(name)
+            && self.has_function(&frame.plugin, &local)
         {
-            let local = format!("{}::{name}", frame.module_path.join("::"));
-            if self.has_function(&frame.plugin, &local) {
-                resolved_name = local;
-            }
+            resolved_name = local;
         }
         let module_root = resolved_name.split("::").next().unwrap_or_default();
         let registered_external = self.programs.get(&frame.plugin).is_some_and(|program| {
@@ -5692,14 +3659,22 @@ impl Vm {
         if registered_external {
             frame.consume_host_call()?;
             return host
-                .call_module(&frame.plugin, &resolved_name, &args)
+                .call_with_functions(
+                    &mut FunctionRetainer::new(self, &frame.plugin),
+                    &resolved_name,
+                    &args,
+                )
                 .unwrap_or_else(|| {
                     Err(anyhow::anyhow!(
                         "registered Husk module `{module_root}` has no runtime implementation"
                     ))
                 });
         }
-        if let Some(result) = host.call_module(&frame.plugin, &resolved_name, &args) {
+        if let Some(result) = host.call_with_functions(
+            &mut FunctionRetainer::new(self, &frame.plugin),
+            &resolved_name,
+            &args,
+        ) {
             // Compatibility hosts can expose modules without descriptors. They
             // remain charged, although descriptor-backed modules are checked
             // before entering host code above.
@@ -5707,21 +3682,15 @@ impl Vm {
             return result;
         }
         if name.contains("::")
-            && !matches!(
-                path_segments.first().map(String::as_str),
-                Some("crate" | "self" | "super")
-            )
-            && !frame.module_path.is_empty()
+            && let Some(relative) = frame.scope.module.relative(name)
+            && self.has_function(&frame.plugin, &relative)
         {
-            let relative_name = format!("{}::{name}", frame.module_path.join("::"));
-            if self.has_function(&frame.plugin, &relative_name) {
-                return self.call_function_in_frame(
-                    &Callback::new(frame.plugin.clone(), relative_name),
-                    args,
-                    frame,
-                    host,
-                );
-            }
+            return self.call_function_in_frame(
+                &Callback::new(frame.plugin.clone(), relative),
+                args,
+                frame,
+                host,
+            );
         }
         if let Some((type_name, case)) = match name {
             "Some" | "Option::Some" => Some(("Option", "Some")),
@@ -5756,7 +3725,7 @@ fn iterable_values(value: Value) -> anyhow::Result<Box<dyn Iterator<Item = Value
             ))
         }
         Value::Json(serde_json::Value::Array(values)) => {
-            Ok(Box::new(values.into_iter().map(json_into_value)))
+            Ok(Box::new(values.into_iter().map(Value::from_json)))
         }
         Value::String(value) => Ok(Box::new(
             value
@@ -5795,311 +3764,42 @@ fn enum_constructor_path(path: &str) -> Option<(&str, &str)> {
     (is_type && is_case).then_some((type_name, case))
 }
 
-const SCALAR_JSON_OBJECT_CACHE_SLOTS: usize = 32;
-
-type ScalarJsonObjectCacheEntry = (u64, Arc<BTreeMap<String, Value>>);
-
-thread_local! {
-    static SCALAR_JSON_OBJECT_CACHE: RefCell<[Option<ScalarJsonObjectCacheEntry>; SCALAR_JSON_OBJECT_CACHE_SLOTS]> =
-        const { RefCell::new([const { None }; SCALAR_JSON_OBJECT_CACHE_SLOTS]) };
-}
-
-fn scalar_json_object_fingerprint(
-    values: &serde_json::Map<String, serde_json::Value>,
-) -> Option<u64> {
-    if values.len() != 2 {
-        return None;
-    }
-
-    let mut fingerprint = 0xcbf2_9ce4_8422_2325_u64;
-    for (name, value) in values {
-        for byte in name.bytes() {
-            fingerprint ^= u64::from(byte);
-            fingerprint = fingerprint.wrapping_mul(0x0100_0000_01b3);
-        }
-        let encoded = match value {
-            serde_json::Value::Bool(value) => u64::from(*value),
-            serde_json::Value::Number(value) => value.as_i64()? as u64,
-            _ => return None,
-        };
-        fingerprint ^= encoded;
-        fingerprint = fingerprint.wrapping_mul(0x0100_0000_01b3);
-    }
-    Some(fingerprint)
-}
-
-fn cached_scalar_json_object(
-    values: &serde_json::Map<String, serde_json::Value>,
-    fingerprint: u64,
-) -> Option<Arc<BTreeMap<String, Value>>> {
-    SCALAR_JSON_OBJECT_CACHE.with(|cache| {
-        let cache = cache.borrow();
-        let (cached_fingerprint, cached) =
-            cache[(fingerprint as usize) & (SCALAR_JSON_OBJECT_CACHE_SLOTS - 1)].as_ref()?;
-        if *cached_fingerprint != fingerprint || cached.len() != values.len() {
-            return None;
-        }
-        cached
-            .iter()
-            .zip(values)
-            .all(|((cached_name, cached_value), (name, value))| {
-                cached_name == name
-                    && match (cached_value, value) {
-                        (Value::Bool(cached), serde_json::Value::Bool(value)) => cached == value,
-                        (Value::Int(cached), serde_json::Value::Number(value)) => {
-                            value.as_i64() == Some(*cached)
-                        }
-                        _ => false,
-                    }
-            })
-            .then(|| Arc::clone(cached))
-    })
-}
-
-fn json_into_value(value: serde_json::Value) -> Value {
-    match value {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(value) => Value::Bool(value),
-        serde_json::Value::Number(value) => {
-            if let Some(integer) = value.as_i64() {
-                Value::Int(integer)
-            } else if let Some(float) = value.as_f64() {
-                Value::Float(float)
-            } else {
-                Value::Json(serde_json::Value::Number(value))
-            }
-        }
-        serde_json::Value::String(value) => Value::String(value),
-        serde_json::Value::Array(values) => {
-            Value::Array(Arc::new(values.into_iter().map(json_into_value).collect()))
-        }
-        serde_json::Value::Object(values) => {
-            let fingerprint = scalar_json_object_fingerprint(&values);
-            if let Some(cached) =
-                fingerprint.and_then(|key| cached_scalar_json_object(&values, key))
-            {
-                return Value::Object(cached);
-            }
-            let mut object = BTreeMap::new();
-            for (key, value) in values {
-                object.insert(key, json_into_value(value));
-            }
-            let object = Arc::new(object);
-            if let Some(fingerprint) = fingerprint {
-                SCALAR_JSON_OBJECT_CACHE.with(|cache| {
-                    cache.borrow_mut()
-                        [(fingerprint as usize) & (SCALAR_JSON_OBJECT_CACHE_SLOTS - 1)] =
-                        Some((fingerprint, Arc::clone(&object)));
-                });
-            }
-            Value::Object(object)
-        }
-    }
-}
-
-fn json_to_value(value: &serde_json::Value) -> Value {
-    match value {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(value) => Value::Bool(*value),
-        serde_json::Value::Number(value) => {
-            if let Some(value) = value.as_i64() {
-                Value::Int(value)
-            } else if let Some(value) = value.as_f64() {
-                Value::Float(value)
-            } else {
-                Value::Json(serde_json::Value::Number(value.clone()))
-            }
-        }
-        serde_json::Value::String(value) => Value::String(value.clone()),
-        serde_json::Value::Array(values) => {
-            Value::Array(Arc::new(values.iter().map(json_to_value).collect()))
-        }
-        serde_json::Value::Object(values) => {
-            let mut object = BTreeMap::new();
-            for (key, value) in values {
-                object.insert(key.clone(), json_to_value(value));
-            }
-            Value::Object(Arc::new(object))
-        }
-    }
-}
-
-fn value_to_json(value: &Value) -> serde_json::Value {
-    match value {
-        Value::Unit | Value::Null | Value::Missing(_) => serde_json::Value::Null,
-        Value::Bool(value) => serde_json::Value::Bool(*value),
-        Value::Int(value) => serde_json::Value::Number((*value).into()),
-        Value::Float(value) => serde_json::Number::from_f64(*value)
-            .map_or(serde_json::Value::Null, serde_json::Value::Number),
-        Value::String(value) => serde_json::Value::String(value.clone()),
-        Value::Array(values) => {
-            serde_json::Value::Array(values.iter().map(value_to_json).collect())
-        }
-        Value::Tuple(values) => {
-            serde_json::Value::Array(values.iter().map(value_to_json).collect())
-        }
-        Value::Range {
-            start,
-            end,
-            inclusive,
-        } => serde_json::json!({
-            "$range": {
-                "start": start,
-                "end": end,
-                "inclusive": inclusive,
-            }
-        }),
-        Value::Object(values) => serde_json::Value::Object(
-            values
-                .iter()
-                .map(|(key, value)| (key.clone(), value_to_json(value)))
-                .collect(),
-        ),
-        Value::Struct { fields, .. } => serde_json::Value::Object(
-            fields
-                .iter()
-                .map(|(key, value)| (key.clone(), value_to_json(value)))
-                .collect(),
-        ),
-        Value::Variant {
-            type_name,
-            case,
-            fields,
-        } => serde_json::Value::Object(
-            [
-                (
-                    "$type".to_string(),
-                    serde_json::Value::String(type_name.clone()),
-                ),
-                ("$case".to_string(), serde_json::Value::String(case.clone())),
-                (
-                    "$fields".to_string(),
-                    serde_json::Value::Array(fields.iter().map(value_to_json).collect()),
-                ),
-            ]
-            .into_iter()
-            .collect(),
-        ),
-        Value::Resource { type_name, .. } => {
-            serde_json::Value::String(format!("<resource:{type_name}>"))
-        }
-        Value::Json(value) => value.clone(),
-        Value::Callback(callback) => {
-            serde_json::Value::String(format!("{}::{}", callback.plugin, callback.function))
-        }
-        Value::Closure(_) => serde_json::Value::String("<closure>".to_string()),
-    }
-}
-
-fn numeric_binary<F>(left: Value, right: Value, op: F) -> anyhow::Result<Value>
-where
-    F: FnOnce(f64, f64) -> f64,
-{
-    let Some(left_number) = value_to_f64(&left) else {
-        anyhow::bail!("Husk numeric operator requires numbers, got {left:?}");
-    };
-    let Some(right_number) = value_to_f64(&right) else {
-        anyhow::bail!("Husk numeric operator requires numbers, got {right:?}");
-    };
-    let result = op(left_number, right_number);
-    if matches!((&left, &right), (Value::Int(_), Value::Int(_))) && result.fract() == 0.0 {
-        Ok(Value::Int(result as i64))
-    } else {
-        Ok(Value::Float(result))
-    }
-}
-
-fn divide_values(left: Value, right: Value) -> anyhow::Result<Value> {
-    match (left, right) {
-        (Value::Int(_), Value::Int(0)) => anyhow::bail!("integer division by zero"),
-        (Value::Int(left), Value::Int(right)) => left
-            .checked_div(right)
-            .map(Value::Int)
-            .ok_or_else(|| anyhow::anyhow!("integer division overflow")),
-        (left, right) => numeric_binary(left, right, |left, right| left / right),
-    }
-}
-
-fn compare_values<F>(left: Value, right: Value, pred: F) -> anyhow::Result<Value>
-where
-    F: FnOnce(std::cmp::Ordering) -> bool,
-{
-    let ordering = match (&left, &right) {
-        (Value::String(left), Value::String(right)) => left.cmp(right),
-        _ => {
-            let Some(left_number) = value_to_f64(&left) else {
-                anyhow::bail!("Husk comparison requires comparable values, got {left:?}");
-            };
-            let Some(right_number) = value_to_f64(&right) else {
-                anyhow::bail!("Husk comparison requires comparable values, got {right:?}");
-            };
-            left_number
-                .partial_cmp(&right_number)
-                .ok_or_else(|| anyhow::anyhow!("Husk comparison cannot compare NaN"))?
-        }
-    };
-    Ok(Value::Bool(pred(ordering)))
-}
-
-fn value_to_f64(value: &Value) -> Option<f64> {
-    match value {
-        Value::Int(value) => Some(*value as f64),
-        Value::Float(value) => Some(*value),
-        _ => None,
-    }
-}
-
-fn value_to_i64(value: &Value) -> Option<i64> {
-    match value {
-        Value::Int(value) => Some(*value),
-        Value::Float(value) => Some(*value as i64),
-        Value::String(value) => value.parse().ok(),
-        Value::Json(serde_json::Value::Number(value)) => value.as_i64(),
-        Value::Json(serde_json::Value::String(value)) => value.parse().ok(),
-        _ => None,
-    }
-}
-
-fn normalize_string_index(index: i64, len: i64) -> i64 {
-    if index < 0 {
-        (len + index).clamp(0, len)
-    } else {
-        index.clamp(0, len)
-    }
-}
-
-fn normalized_slice_bounds(
-    length: usize,
-    start: Option<i64>,
-    end: Option<i64>,
-    inclusive: bool,
-) -> anyhow::Result<(usize, usize)> {
-    let length_i64 = i64::try_from(length).unwrap_or(i64::MAX);
-    let start = normalize_string_index(start.unwrap_or(0), length_i64);
-    let mut end = normalize_string_index(end.unwrap_or(length_i64), length_i64);
-    if inclusive && end < length_i64 {
-        end = end
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("inclusive slice end overflows"))?;
-    }
-    let start = usize::try_from(start).unwrap_or(0);
-    let end = usize::try_from(end).unwrap_or(length).max(start);
-    Ok((start.min(length), end.min(length)))
-}
-
 #[derive(Debug, Clone)]
 struct Frame {
     plugin: String,
     locals: HashMap<LocalId, CellHandle>,
     owned_cells: Vec<CellHandle>,
-    module_path: Vec<String>,
-    imports: HashMap<String, String>,
+    scope: Arc<FunctionScope>,
     remaining: usize,
     remaining_host_calls: usize,
     call_depth: usize,
 }
 
+fn finish_return(result: anyhow::Result<Value>) -> anyhow::Result<Value> {
+    result.or_else(|error| match error.downcast::<EarlyReturn>() {
+        Ok(early) => Ok(early.value),
+        Err(error) => Err(error),
+    })
+}
+
 impl Frame {
+    fn child(
+        &self,
+        callback: &Callback,
+        scope: Arc<FunctionScope>,
+        locals: HashMap<LocalId, CellHandle>,
+    ) -> Self {
+        Frame {
+            plugin: callback.plugin.clone(),
+            locals,
+            owned_cells: Vec::new(),
+            scope,
+            remaining: self.remaining,
+            remaining_host_calls: self.remaining_host_calls,
+            call_depth: self.call_depth + 1,
+        }
+    }
+
     fn consume(&mut self) -> anyhow::Result<()> {
         if self.remaining == 0 {
             anyhow::bail!("Husk instruction budget exhausted");
@@ -6240,7 +3940,7 @@ fn pattern_variant_matches(
     path.len() < 2 || path[path.len() - 2] == actual_type
 }
 
-fn cast_value(value: Value, target: &str) -> anyhow::Result<Value> {
+fn cast_value(value: Value, target: &str, native: bool) -> anyhow::Result<Value> {
     match (value, target) {
         (Value::Int(value), "i32") => i32::try_from(value)
             .map(i64::from)
@@ -6253,18 +3953,15 @@ fn cast_value(value: Value, target: &str) -> anyhow::Result<Value> {
         (Value::Float(value), "i64") => {
             checked_float_to_int(value, i64::MIN, i64::MAX).map(Value::Int)
         }
-        (Value::Int(value), "f64") => {
-            let converted = value as f64;
-            if converted < i64::MAX as f64 && converted as i64 == value {
-                Ok(Value::Float(converted))
-            } else {
-                anyhow::bail!("value {value} cannot be represented exactly as f64")
-            }
-        }
+        (Value::Int(value), "f64") => stdlib::exact_f64(value)
+            .map(Value::Float)
+            .map_err(|_| anyhow::anyhow!("value {value} cannot be represented exactly as f64")),
+        (Value::Bool(value), "i32" | "i64") if native => Ok(Value::Int(i64::from(value))),
+        (Value::Bool(value), "f64") if native => Ok(Value::Float(f64::from(u8::from(value)))),
         (Value::Float(value), "f64") if value.is_finite() => Ok(Value::Float(value)),
         (Value::String(value), "String") => Ok(Value::String(value)),
         (Value::Bool(value), "bool") => Ok(Value::Bool(value)),
-        (value, "String") => Ok(Value::String(value_to_log_string(&value))),
+        (value, "String") => Ok(Value::String(value.to_log_string())),
         (value, target) => {
             anyhow::bail!("cannot cast Husk {} value to `{target}`", value.kind_name())
         }
@@ -6304,11 +4001,7 @@ fn format_husk_values(format: &husk_ast::FormatString, values: &[Value]) -> anyh
                         "named format placeholder `{{{name}}}` is not supported without named arguments"
                     );
                 }
-                let index = placeholder.position.unwrap_or_else(|| {
-                    let index = next_argument;
-                    next_argument += 1;
-                    index
-                });
+                let index = placeholder.argument_index(&mut next_argument);
                 let value = values.get(index).ok_or_else(|| {
                     anyhow::anyhow!("format placeholder references missing argument {index}")
                 })?;
@@ -6321,7 +4014,7 @@ fn format_husk_values(format: &husk_ast::FormatString, values: &[Value]) -> anyh
 
 fn format_husk_value(value: &Value, spec: &FormatSpec) -> anyhow::Result<String> {
     let mut rendered = match spec.ty {
-        None => value_to_log_string(value),
+        None => value.to_log_string(),
         Some('?') => format!("{value:?}"),
         Some('x') => format!("{:x}", format_integer(value)?),
         Some('X') => format!("{:X}", format_integer(value)?),
@@ -6486,79 +4179,6 @@ fn saturating_i64(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-fn slice_string(value: &str, start: i64, end: i64) -> String {
-    let len = saturating_i64(value.chars().count());
-    let start = normalize_string_index(start, len);
-    let end = normalize_string_index(end, len);
-    let count = end.saturating_sub(start);
-    value
-        .chars()
-        .skip(usize::try_from(start).unwrap_or(0))
-        .take(usize::try_from(count).unwrap_or(0))
-        .collect()
-}
-
-fn value_to_log_string(value: &Value) -> String {
-    match value {
-        Value::Unit => "()".to_string(),
-        Value::Null | Value::Missing(_) => "null".to_string(),
-        Value::Bool(value) => value.to_string(),
-        Value::Int(value) => value.to_string(),
-        Value::Float(value) => value.to_string(),
-        Value::String(value) => value.clone(),
-        Value::Array(value) | Value::Tuple(value) => {
-            serde_json::Value::Array(value.iter().map(value_to_json).collect()).to_string()
-        }
-        Value::Range {
-            start,
-            end,
-            inclusive,
-        } => {
-            if *inclusive {
-                format!("{start}..={end}")
-            } else {
-                format!("{start}..{end}")
-            }
-        }
-        Value::Object(value) => serde_json::Value::Object(
-            value
-                .iter()
-                .map(|(key, value)| (key.clone(), value_to_json(value)))
-                .collect(),
-        )
-        .to_string(),
-        Value::Struct { type_name, fields } => format!(
-            "{type_name} {}",
-            serde_json::Value::Object(
-                fields
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value_to_json(value)))
-                    .collect(),
-            )
-        ),
-        Value::Variant {
-            type_name,
-            case,
-            fields,
-        } => {
-            let payload = fields
-                .iter()
-                .map(value_to_log_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            if fields.is_empty() {
-                format!("{type_name}::{case}")
-            } else {
-                format!("{type_name}::{case}({payload})")
-            }
-        }
-        Value::Resource { type_name, .. } => format!("<resource:{type_name}>"),
-        Value::Json(value) => value.to_string(),
-        Value::Callback(callback) => format!("{}::{}", callback.plugin, callback.function),
-        Value::Closure(_) => "<closure>".to_string(),
-    }
-}
-
 fn with_call_frame(error: anyhow::Error, callback: &Callback) -> anyhow::Error {
     match error.downcast::<Report>() {
         Ok(report) => anyhow::Error::new(report.with_frame(CallFrame {
@@ -6716,30 +4336,6 @@ mod tests {
     }
 
     #[test]
-    fn same_named_interface_rejects_colliding_root_function() {
-        let function = FunctionDescriptor::new("add", Vec::new(), TypeDescriptor::I32).unwrap();
-        let interface = InterfaceDescriptor::new("math", vec![function.clone()]).unwrap();
-        let module = ModuleDescriptor::new(
-            "math",
-            Version::new(1, 0, 0),
-            vec![function],
-            vec![interface],
-        )
-        .unwrap();
-
-        let error = finalize_function_table(HashMap::new(), &[module], SemanticProfile::Native)
-            .err()
-            .unwrap();
-
-        assert!(
-            error
-                .to_string()
-                .contains("duplicate Husk module-function path `math::add`"),
-            "{error}"
-        );
-    }
-
-    #[test]
     fn integer_division_truncates_toward_zero() {
         let source = r#"
             pub fn result() {
@@ -6783,7 +4379,9 @@ mod tests {
 
     #[test]
     fn integer_division_overflow_returns_error() {
-        let error = divide_values(Value::Int(i64::MIN), Value::Int(-1)).unwrap_err();
+        let error = stdlib::Arithmetic::new(SemanticProfile::LegacyJavaScript, None)
+            .binary(BinaryOp::Div, Value::Int(i64::MIN), Value::Int(-1))
+            .unwrap_err();
 
         assert_eq!(error.to_string(), "integer division overflow");
     }
@@ -7350,6 +4948,37 @@ mod tests {
             error.to_string().contains("heap byte limit exceeded"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn partial_parameter_binding_releases_cells_on_both_call_paths() {
+        let mut vm = Vm::new();
+        let mut host = TestHost;
+        vm.load_plugin(
+            "limit",
+            "fn take(a:i32,b:i32) {} fn closure() { |a:i32,b:i32| a+b }",
+            &mut host,
+        )
+        .unwrap();
+        let args = vec![Value::Int(1), Value::Int(2)];
+        vm.set_heap_limits(1, 1024 * 1024);
+        assert!(
+            vm.call_export("limit", "take", args.clone(), &mut host)
+                .is_err()
+        );
+        assert_eq!((vm.heap.live_objects, vm.heap.live_bytes), (0, 0));
+
+        let Value::Closure(handle) = vm
+            .call_export("limit", "closure", Vec::new(), &mut host)
+            .unwrap()
+        else {
+            panic!("expected a closure")
+        };
+        vm.rooted_functions.insert(handle);
+        let baseline = (vm.heap.live_objects, vm.heap.live_bytes);
+        vm.set_heap_limits(baseline.0 + 1, 1024 * 1024);
+        assert!(vm.invoke_function_handle(handle, args, &mut host).is_err());
+        assert_eq!((vm.heap.live_objects, vm.heap.live_bytes), baseline);
     }
 
     #[test]

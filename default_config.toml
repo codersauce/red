@@ -140,6 +140,8 @@ icon_style = "nerd_font"
 # Direct, reviewable integration with an installed Codex CLI.
 # Override `command` only when Codex is installed outside PATH.
 [agent]
+# Read-only Lua commands deliberately exposed to the agent, as "plugin-id/Command".
+plugin_commands = []
 # command = "/path/to/codex"
 # Run file tools immediately by default. Set this to true to reveal each target
 # and retain the deliberate playback pauses used by followed editing.
@@ -619,19 +621,19 @@ Esc = { EnterMode = "Normal" }
 [keys.visual_line]
 
 [plugins]
-agent = "agent.hk"
-barbecue = "barbecue.hk"
-buffer_picker = "buffer_picker.hk"
-cool_search = "cool_search.hk"
-fidget = "fidget.hk"
-git = "git.hk"
-indent_guides = "indent_guides.hk"
-inlay_hints = "inlay_hints.hk"
-lsp_symbols = "lsp_symbols.hk"
-neotree = "neotree.hk"
-project_search = "project_search.hk"
-session_restore = "session_restore.hk"
-theme_browser = "theme_browser.hk"
+agent = "agent.lua"
+barbecue = "barbecue.lua"
+buffer_picker = "buffer_picker.lua"
+cool_search = "cool_search.lua"
+fidget = "fidget.lua"
+git = "git.lua"
+indent_guides = "indent_guides.lua"
+inlay_hints = "inlay_hints.lua"
+lsp_symbols = "lsp_symbols.lua"
+neotree = "neotree.lua"
+project_search = "project_search.lua"
+session_restore = "session_restore.lua"
+theme_browser = "theme_browser.lua"
 
 # Breadcrumb text uses theme colors; file icons use nvim-web-devicons' light/dark palette.
 # Set nerd_font to false for a plain Unicode presentation.

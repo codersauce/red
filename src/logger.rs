@@ -5,15 +5,43 @@
 //! unavailable diagnostic sink cannot terminate an editor session; construction errors
 //! remain visible to startup configuration recovery.
 
-#![allow(unused)]
 use std::{
     fmt,
     fs::{File, OpenOptions},
     io::Write,
     path::Path,
     sync::Mutex,
-    time::SystemTime,
 };
+
+use once_cell::sync::OnceCell;
+
+/// Startup supplies the configured logger. Embedded hosts use a lazy default.
+pub static LOGGER: OnceCell<Option<Logger>> = OnceCell::new();
+
+#[doc(hidden)]
+pub fn global() -> Option<&'static Logger> {
+    LOGGER
+        .get_or_init(|| Logger::try_new("red.log").ok())
+        .as_ref()
+}
+
+#[macro_export]
+macro_rules! log {
+    ($($arg:tt)*) => {{
+        if let Some(logger) = $crate::logger::global() {
+            logger.log(&format!($($arg)*));
+        }
+    }};
+}
+
+#[macro_export]
+macro_rules! log_warn {
+    ($($arg:tt)*) => {{
+        if let Some(logger) = $crate::logger::global() {
+            logger.log_with_level($crate::logger::LogLevel::Warn, &format!($($arg)*));
+        }
+    }};
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LogLevel {

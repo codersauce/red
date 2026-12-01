@@ -5,6 +5,9 @@
 //! entries follow the configured walker policy; this feature is discovery UI rather than
 //! a security boundary for opening paths.
 
+#[cfg(test)]
+use crate::editor::Editor;
+use crate::ui::PickerView;
 mod index;
 mod search;
 
@@ -24,11 +27,11 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor, RenderBuffer},
-    plugin::{LocationColumnEncoding, OpenLocationTarget, PluginLocation},
+    action::{Action, KeyAction},
+    plugin_contract::location::{LocationColumnEncoding, OpenLocationTarget, PluginLocation},
     preferences::PickerFilterSlot,
     theme::Theme,
+    ui::RenderBuffer,
 };
 
 #[cfg(test)]
@@ -122,10 +125,14 @@ impl FilePickerVisibility {
 }
 
 impl FilePicker {
-    pub fn new(editor: &Editor, root_path: PathBuf) -> anyhow::Result<Self> {
-        let mut picker = Self::loading_with_root(editor, root_path);
+    pub(crate) fn for_view(
+        view: &PickerView<'_>,
+        cache: Arc<FilePickerCache>,
+        root_path: PathBuf,
+    ) -> Self {
+        let mut picker = Self::from_parts(view, cache, root_path);
         picker.start_load(false);
-        Ok(picker)
+        picker
     }
 
     #[cfg(test)]
@@ -133,7 +140,11 @@ impl FilePicker {
         Self::loading_with_root(editor, PathBuf::from("."))
     }
 
-    fn loading_with_root(editor: &Editor, root_path: PathBuf) -> Self {
+    pub(crate) fn from_parts(
+        view: &PickerView<'_>,
+        cache: Arc<FilePickerCache>,
+        root_path: PathBuf,
+    ) -> Self {
         #[cfg(test)]
         let (sender, receiver) = mpsc::channel();
         let score_matcher = SkimMatcherV2::default();
@@ -149,10 +160,13 @@ impl FilePicker {
             })
             .history_key("find_files")
             .select_action(Action::OpenFile)
-            .build(editor);
+            .build(view);
         picker.set_empty_message(Some("Loading files...".to_string()));
         picker.enable_filter_reset();
-        let filter_slot = editor.file_picker_filter_slot(&root_path);
+
+        let filter_slot = view
+            .preferences
+            .picker_filter_slot(&root_path, crate::preferences::PickerFilterKind::Files);
         let visibility = filter_slot
             .load()
             .and_then(|value| serde_json::from_value(value).ok())
@@ -160,7 +174,7 @@ impl FilePicker {
 
         FilePicker {
             picker,
-            cache: Arc::clone(&editor.file_picker_cache),
+            cache,
             lease: None,
             search: None,
             query_generation: 0,
@@ -506,9 +520,10 @@ mod tests {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     use crate::{
+        action::KeyAction,
         buffer::Buffer,
         color::Color,
-        config::{Config, KeyAction},
+        config::Config,
         editor::Editor,
         lsp::LspManager,
         theme::{Style, Theme},

@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::{plugin::PanelSide, tutorial::TutorialProgress, utils::git_checkout_root, LOGGER};
+use crate::{
+    plugin_contract::PanelSide, tutorial::TutorialProgress, utils::git_checkout_root, LOGGER,
+};
 
 const COMMAND_HISTORY_LIMIT: usize = 100;
 const SEARCH_HISTORY_LIMIT: usize = 100;

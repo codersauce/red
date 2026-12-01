@@ -439,6 +439,66 @@ async fn multi_cursor_a_appends_to_each_selection_end_as_one_undo() {
 }
 
 #[tokio::test]
+async fn overlapping_destructive_selections_edit_their_union_once() {
+    let config: Config = toml::from_str(include_str!("../default_config.toml")).unwrap();
+    let mut harness =
+        EditorHarness::with_config(Buffer::new(None, "foo foo xyz".to_string()), config);
+    for _ in 0..2 {
+        key(&mut harness, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+    }
+    key(&mut harness, KeyCode::Char('0'), KeyModifiers::NONE).await;
+    key(&mut harness, KeyCode::Char('d'), KeyModifiers::NONE).await;
+    harness.assert_buffer_contents("oo xyz");
+    harness.execute_action(Action::Undo).await.unwrap();
+    harness.assert_buffer_contents("foo foo xyz");
+}
+
+#[tokio::test]
+async fn multi_cursor_backspace_and_paste_respect_grapheme_boundaries() {
+    let config: Config = toml::from_str(include_str!("../default_config.toml")).unwrap();
+    let buffer = Buffer::new(None, "e\u{301}x\ne\u{301}x".into());
+    let mut harness = EditorHarness::with_config(buffer, config);
+    harness
+        .editor
+        .test_set_clipboard(Box::new(MemoryClipboardProvider::with_text("X")));
+    key(&mut harness, KeyCode::Down, KeyModifiers::CONTROL).await;
+    key(&mut harness, KeyCode::Char('p'), KeyModifiers::NONE).await;
+    harness.assert_buffer_contents("e\u{301}Xx\ne\u{301}Xx");
+    key(&mut harness, KeyCode::Char('i'), KeyModifiers::NONE).await;
+    key(&mut harness, KeyCode::Backspace, KeyModifiers::NONE).await;
+    harness.assert_buffer_contents("Xx\nXx");
+    key(&mut harness, KeyCode::Esc, KeyModifiers::NONE).await;
+    harness
+        .editor
+        .test_set_clipboard(Box::new(MemoryClipboardProvider::with_text("e\u{301}")));
+    key(&mut harness, KeyCode::Char('p'), KeyModifiers::NONE).await;
+    key(&mut harness, KeyCode::Char('i'), KeyModifiers::NONE).await;
+    harness.type_text("Y").await.unwrap();
+    harness.assert_buffer_contents("XYe\u{301}x\nXYe\u{301}x");
+}
+
+#[tokio::test]
+async fn extending_coincident_cursors_keeps_the_second_cursor_active() {
+    let config: Config = toml::from_str(include_str!("../default_config.toml")).unwrap();
+    let mut harness = EditorHarness::with_config(Buffer::new(None, "foo foo".to_string()), config);
+    for _ in 0..2 {
+        key(&mut harness, KeyCode::Char('n'), KeyModifiers::CONTROL).await;
+    }
+    for (code, modifiers) in [
+        (KeyCode::Char('$'), KeyModifiers::SHIFT),
+        (KeyCode::Tab, KeyModifiers::NONE),
+        (KeyCode::Tab, KeyModifiers::NONE),
+    ] {
+        key(&mut harness, code, modifiers).await;
+        assert!(
+            harness.statusline_row().contains("2/2"),
+            "{:?}",
+            harness.statusline_row()
+        );
+    }
+}
+
+#[tokio::test]
 async fn multi_cursor_navigation_wraps_and_reports_the_active_selection() {
     let config: Config = toml::from_str(include_str!("../default_config.toml")).unwrap();
     let buffer = Buffer::new(None, "foo foo foo foo".to_string());

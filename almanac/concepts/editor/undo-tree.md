@@ -1,8 +1,11 @@
 ---
 title: "Undo Tree"
-summary: "Red keeps a buffer-local branching undo history whose revisions drive dirty state and whose replay returns concrete edits for editor-side maintenance."
+summary: "Red keeps a buffer-local branching undo history whose replay returns concrete edits for editor-side maintenance."
 topics: [concepts, editor, undo, persistence, history]
 sources:
+  - id: history
+    type: file
+    path: src/buffer/history.rs
   - id: undo
     type: file
     path: src/undo.rs
@@ -17,13 +20,13 @@ sources:
     path: tests/editing.rs
 ---
 
-Red's undo tree is a buffer-local branching history of committed edit transactions. Each transaction records the origin of the change, a human label, ordered replacement edits, cursor snapshots before and after the change, and revisions before and after the transaction [@undo]. Editing after undo creates a sibling branch instead of deleting alternate history, while dirty state is computed by comparing the selected history revision with the saved revision [@undo].
+Red's undo tree is a buffer-local branching history of committed edit transactions. Each transaction records the origin of the change, a human label, ordered replacement edits, cursor snapshots before and after the change, and revisions before and after the transaction [@undo]. Editing after undo creates a sibling branch instead of deleting alternate history, while dirty state is computed by comparing current text with the saved baseline [@buffer].
 
 ## Transactions
 
 `UndoHistory` collects replacements inside one active transaction. `begin_transaction_with_origin` records the label, cursor snapshot, current revision, and origin, and nested begins keep the first active transaction rather than replacing its attribution [@undo]. `record_replace` ignores no-op replacements and records half-open `TextRange` values plus absolute Ropey character positions and old/new text for effective replacements [@undo].
 
-The editor enforces the transaction boundary. `Editor::replace_range` asserts that a transaction is active, mutates the buffer through `replace_range_raw`, updates marks and the special `.` mark, then records the replacement in the buffer's undo history [@editor-core]. A regression test panics when `replace_range` is called without an active transaction, which makes the mutation boundary an enforced runtime invariant rather than a style preference [@editor-core].
+`Editor::replace_range` calls `Buffer::apply_transactional_replacement`, then updates anchors and the special `.` mark [@history] [@editor-core]. A regression test panics when `replace_range` is called without an active transaction, which makes the mutation boundary an enforced runtime invariant rather than a style preference [@editor-core].
 
 ## Branches And Replay
 
@@ -33,9 +36,9 @@ Undo replays the current transaction backward, replacing each recorded new image
 
 ## Revisions And Dirty State
 
-Dirty state is revision-based. `UndoHistory::mark_saved` stores the current revision as the saved revision, and `is_dirty` compares the current revision with that saved revision [@undo]. `Buffer::mark_saved` delegates to the undo history and then refreshes the public dirty flag [@buffer]. Editor tests assert that undoing back to the clean revision clears dirty state, redo makes the buffer dirty again, saving moves the clean checkpoint forward, saving during insert stays clean after leaving insert mode, and undoing past the saved revision is dirty because the selected content no longer matches the saved revision [@editing-tests].
+`Buffer::mark_saved` remembers the saved contents and marks the history checkpoint. `Buffer::refresh_dirty` caches the content comparison by revision [@buffer]. Editor tests assert that undoing back to the clean revision clears dirty state, redo makes the buffer dirty again, saving moves the clean checkpoint forward, saving during insert stays clean after leaving insert mode, and undoing past the saved revision is dirty because the selected content no longer matches the saved revision [@editing-tests].
 
-This model lets saves preserve history. A saved buffer can still undo to an older state, but that older selected revision is dirty because it differs from the saved checkpoint [@editing-tests].
+A saved buffer retains all history branches. Returning to the same saved text through another branch also clears the dirty flag [@buffer].
 
 ## Coordinates And Limits
 

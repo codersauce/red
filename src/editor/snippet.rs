@@ -296,12 +296,7 @@ impl Editor {
         }
 
         let transform = |anchor: &mut EditAnchor| {
-            Self::transform_anchor_for_edit(
-                anchor,
-                edit.start_char,
-                edit.end_char,
-                edit.new_char_len,
-            );
+            (anchor).apply(edit);
         };
         for stop in &mut session.stops {
             transform(&mut stop.start);
@@ -394,7 +389,7 @@ impl Editor {
             || cursor > session.region_end.char_index
         {
             self.snippet_session = None;
-        } else if Self::action_is_pure_motion(action)
+        } else if action.is_pure_motion()
             || matches!(action, Action::SetCursor(..) | Action::MoveTo(..))
         {
             if let Some(session) = self.snippet_session.as_mut() {

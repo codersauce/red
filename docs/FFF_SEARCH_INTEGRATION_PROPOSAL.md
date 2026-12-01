@@ -38,7 +38,7 @@ current `rg` subprocess dependency.
 
 | Component | Behavior | Consequence for this work |
 | --- | --- | --- |
-| [`plugins/project_search.hk`](../plugins/project_search.hk) | The built-in `rg` invocation is in `run_search`. Queries debounce for 100 ms, cancel the old process, and consume `rg --json`. Defaults are regex and smart case; hidden, ignored, and symlink following are off. | This is the first migration target. |
+| [`plugins/project_search.lua`](../plugins/project_search.lua) | The built-in `rg` invocation is in `run_search`. Queries debounce for 100 ms, cancel the old process, and consume `rg --json`. Defaults are regex and smart case; hidden, ignored, and symlink following are off. | This is the first migration target. |
 | Project-search presentation | One row per matching line; 500-row cap; refreshes batched at 16 ms. External filtering is already enabled. It supports preview, split opening, history per cwd, and export. | Preserve this presentation; replace process events and rg JSON parsing. |
 | [`src/ui/file_picker`](../src/ui/file_picker) | Ctrl-P uses `ignore` and `SkimMatcherV2`, cached discovery, asynchronous matching, cancellation, and stale-result rejection. | Leave it in place for the first migration. |
 | [`src/workspace_paths.rs`](../src/workspace_paths.rs) | Neo-tree uses a separate path index, including directories and ancestor projections. | FFF's file index is not a direct replacement for this contract. |

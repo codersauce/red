@@ -94,16 +94,15 @@ impl Editor {
 
     pub(super) fn begin_rpc_document_mutation(&mut self, index: usize) -> RpcDocumentMutationState {
         let state = RpcDocumentMutationState {
-            index: self.buffer_manager.active_index(),
-            view: (self.cx, self.cy, self.vtop, self.vleft, self.skipcol),
+            view: self.active_buffer_view(),
             resume_insert: self.transaction_active(),
             terminal_output: self.terminal_output_enabled,
         };
-        if index != state.index {
-            self.select_buffer_for_lsp_edit(index);
+        if index != self.buffer_manager.active_index() {
+            self.select_buffer_for_edit(index);
             self.terminal_output_enabled = false;
         }
-        self.commit_active_transaction_before_save();
+        self.pause_edit_transaction();
         state
     }
 
@@ -112,11 +111,9 @@ impl Editor {
         state: RpcDocumentMutationState,
         buffer: &mut RenderBuffer,
     ) -> Result<(), plugin::rpc::RpcErrorObject> {
-        self.select_buffer_for_lsp_edit(state.index);
-        (self.cx, self.cy, self.vtop, self.vleft, self.skipcol) = state.view;
+        self.restore_active_view(state.view);
         self.terminal_output_enabled = state.terminal_output;
-        self.check_bounds();
-        self.resume_insert_transaction_after_save(state.resume_insert);
+        self.resume_insert_transaction(state.resume_insert);
         self.render(buffer)
             .map_err(|error| Self::rpc_error(-32003, error))
     }

@@ -3,6 +3,9 @@ title: "Plugin Host Requests"
 summary: "Plugin host requests are the typed message boundary that lets Husk plugins ask for editor effects while the editor remains the only mutator of buffers, windows, UI resources, LSP state, agent state, and filesystem reconciliation."
 topics: [architecture, editor, plugins, host-api]
 sources:
+  - id: host
+    type: file
+    path: src/plugin/host.rs
   - id: dispatcher
     type: file
     path: src/dispatcher.rs
@@ -20,9 +23,9 @@ Plugin host requests are Red's typed bridge from Husk plugin code into the edito
 
 The low-level dispatcher is a pair of synchronous request and response channels behind cloneable endpoints and a shared receiver lock [@dispatcher]. Its current process-lifetime assumptions are strict: sending to a disconnected receiver, blocking receive failures, and poisoned receiver locks panic rather than becoming ordinary plugin errors [@dispatcher]. `Runtime::try_new_with_permissions` creates a fresh dispatcher, stores it on the runtime, and gives the Red host a clone, so production request ownership is runtime-scoped rather than a process-global queue [@runtime].
 
-`ACTION_DISPATCHER` remains as a compatibility facade for tests and external harnesses that inject plugin requests directly. It is thread-local and binds to the current runtime dispatcher, which prevents independently running tests from draining or enqueueing requests for a runtime owned by another test thread [@editor].
+`ACTION_DISPATCHER` remains as a compatibility facade for tests and external harnesses that inject plugin requests directly. It is thread-local and binds to the current runtime dispatcher, which prevents independently running tests from draining or enqueueing requests for a runtime owned by another test thread [@host].
 
-The request enum is the Rust side of the plugin host contract. Its documentation states that the runtime may construct requests, but only the editor event loop mutates buffers, windows, UI resources, agent state, LSP state, or the filesystem [@editor]. Variants cover semantic editor actions, agent session operations, permission responses, edit-history requests, picker and composer resources, buffer edits, cursor queries, buffer text, selections, plugin storage, editor snapshots, LSP-backed symbol requests, decorations, gutters, overlays, panels, workspaces, window bars, directory listing, git status, filesystem operations, and directory watchers [@editor].
+The request enum is the Rust side of the plugin host contract. Its documentation states that the runtime may construct requests, but only the editor event loop mutates buffers, windows, UI resources, agent state, LSP state, or the filesystem [@host]. Variants cover semantic editor actions, agent session operations, permission responses, edit-history requests, picker and composer resources, buffer edits, cursor queries, buffer text, selections, plugin storage, editor snapshots, LSP-backed symbol requests, decorations, gutters, overlays, panels, workspaces, window bars, directory listing, git status, filesystem operations, and directory watchers [@host].
 
 ## Runtime Translation
 

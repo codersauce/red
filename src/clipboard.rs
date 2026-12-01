@@ -10,6 +10,37 @@ use std::sync::{Arc, Mutex};
 mod transport;
 pub use transport::{default_max_bytes, deserialize_max_bytes, ClipboardBackend, SessionClipboard};
 
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+/// System clipboard synchronization policy.
+#[serde(default)]
+pub struct ClipboardConfig {
+    /// Master switch for system clipboard access.
+    pub enabled: bool,
+    /// Copy yanked editor text to the system clipboard.
+    pub sync_on_yank: bool,
+    /// Prefer system clipboard text for paste operations.
+    pub sync_on_paste: bool,
+    /// Delivery transport, resolved again for each attached terminal.
+    pub backend: ClipboardBackend,
+    /// Largest OSC 52 payload in UTF-8 bytes; native clipboard behavior is unchanged.
+    #[serde(deserialize_with = "deserialize_max_bytes")]
+    pub max_bytes: usize,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sync_on_yank: true,
+            sync_on_paste: true,
+            backend: ClipboardBackend::Auto,
+            max_bytes: default_max_bytes(),
+        }
+    }
+}
+
 /// Detached clipboard IPC bound; preserves the existing plugin copy limit.
 pub const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
@@ -68,7 +99,7 @@ struct ClientClipboardState {
 pub(crate) type ClipboardReadRequest = tokio::sync::oneshot::Sender<Result<Option<String>, String>>;
 
 impl ClientClipboard {
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     pub fn set_reader(&self, reader: tokio::sync::mpsc::UnboundedSender<ClipboardReadRequest>) {
         self.state.lock().unwrap().reader = Some(reader);
     }

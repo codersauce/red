@@ -10,10 +10,10 @@ use std::{collections::HashMap, time::Instant};
 use serde::Deserialize;
 
 use crate::{
-    editor::{render_buffer::RenderBuffer, Point},
     theme::Style,
-    ui::{spinner_frame, SPINNER_FRAME_INTERVAL_MS},
+    ui::{render_buffer::RenderBuffer, spinner_frame, SPINNER_FRAME_INTERVAL_MS},
     unicode_utils::{display_width, truncate_display_width_with_marker, TruncationSide},
+    window::Point,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -347,9 +347,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::{
-        editor::{render_buffer::RenderBuffer, Point},
         plugin::{OverlayAlignment, OverlayConfig},
         theme::Style,
+        ui::render_buffer::RenderBuffer,
+        window::Point,
     };
 
     use super::{OverlayManager, OverlayOverflow, PluginOverlay, SPINNER_FRAME_INTERVAL_MS};

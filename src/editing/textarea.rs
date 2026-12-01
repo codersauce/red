@@ -2,17 +2,17 @@
 
 mod vim;
 
-use std::{borrow::Cow, cell::OnceCell};
+use crate::unicode_utils::normalize_newlines;
+use std::cell::OnceCell;
 
 use crossterm::event::Event;
 use vimlet::{Capabilities, EditingState, Lifecycle, Session};
 
-use super::apply_transactional_replacement;
 use crate::{
     buffer::Buffer,
-    editor::Mode,
+    editing::Mode,
     text_layout::LayoutOptions,
-    undo::{CursorSnapshot, TextPosition, TextRange},
+    undo::{CursorSnapshot, HistoryDirection, TextPosition, TextRange},
     unicode_utils::{char_to_grapheme, grapheme_len, grapheme_to_byte, previous_word_start},
 };
 
@@ -120,7 +120,7 @@ impl TextArea {
             ""
         };
         let mut area = Self {
-            buffer: unnamed_buffer(text),
+            buffer: Buffer::embedded(text),
             state: EditState {
                 cursor: grapheme_len(text),
                 ..EditState::default()
@@ -338,36 +338,27 @@ impl TextArea {
 
     /// Undoes one transaction and restores its exact grapheme cursor snapshot.
     pub fn undo(&mut self) -> bool {
-        self.close_transaction();
-        let mut history = std::mem::take(&mut self.buffer.undo_history);
-        let restored = history.undo(&mut self.buffer);
-        self.buffer.undo_history = history;
-        let Some((cursor, _)) = restored else {
-            return false;
-        };
-        self.restore_cursor(cursor);
-        self.buffer.refresh_dirty();
-        true
+        self.replay(HistoryDirection::Undo)
     }
 
     /// Redoes one transaction from the selected undo-tree branch.
     pub fn redo(&mut self) -> bool {
+        self.replay(HistoryDirection::Redo)
+    }
+
+    fn replay(&mut self, direction: HistoryDirection) -> bool {
         self.close_transaction();
-        let mut history = std::mem::take(&mut self.buffer.undo_history);
-        let restored = history.redo(&mut self.buffer);
-        self.buffer.undo_history = history;
-        let Some((cursor, _)) = restored else {
+        let Some(replayed) = self.buffer.replay(direction) else {
             return false;
         };
-        self.restore_cursor(cursor);
-        self.buffer.refresh_dirty();
+        self.restore_cursor(replayed.cursor);
         true
     }
 
     /// Clears text and pending commands while preserving the configured byte limit.
     pub fn clear(&mut self) {
         self.close_transaction();
-        self.buffer = unnamed_buffer("");
+        self.buffer = Buffer::embedded("");
         self.cursor_byte = vimlet::ByteOffset(0);
         self.state = EditState::default();
         self.search = None;
@@ -464,7 +455,8 @@ impl TextArea {
         self.close_transaction();
         let before = self.cursor_snapshot();
         self.buffer.undo_history.begin_transaction(label, before);
-        apply_transactional_replacement(&mut self.buffer, range, replacement);
+        self.buffer
+            .apply_transactional_replacement(range, replacement);
         self.state.cursor = if ascii {
             cursor.min(self.buffer.byte_len())
         } else {
@@ -541,26 +533,6 @@ fn capabilities() -> Capabilities {
         replace: false,
         ..Default::default()
     }
-}
-
-fn normalize_newlines(text: &str) -> Cow<'_, str> {
-    if !text.as_bytes().contains(&b'\r') {
-        return Cow::Borrowed(text);
-    }
-    Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
-}
-
-fn unnamed_buffer(text: &str) -> Buffer {
-    if !text.is_empty() {
-        return Buffer::new(None, text.to_string());
-    }
-    let mut buffer = Buffer::new(None, "\n".to_string());
-    buffer.replace_range_raw(
-        TextRange::new(TextPosition::new(0, 0), TextPosition::new(1, 0)),
-        "",
-    );
-    buffer.mark_saved();
-    buffer
 }
 
 #[cfg(test)]
@@ -835,7 +807,7 @@ mod tests {
 
         for sample in samples {
             let mut area = TextArea::new(sample);
-            area.set_mode(crate::editor::Mode::Normal);
+            area.set_mode(crate::editing::Mode::Normal);
             let text = area.text();
             let chars = text.chars().collect::<Vec<_>>();
             for offset in 0..=crate::unicode_utils::grapheme_len(&text) {
@@ -908,7 +880,7 @@ mod tests {
 
     #[test]
     fn empty_textarea_has_an_exact_clean_baseline() {
-        let mut buffer = super::unnamed_buffer("");
+        let mut buffer = crate::buffer::Buffer::embedded("");
         assert!(!buffer.is_dirty());
         buffer.insert_str(0, 0, "x");
         assert!(buffer.is_dirty());
@@ -920,7 +892,7 @@ mod tests {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     use super::{TextArea, TextAreaOutcome};
-    use crate::editor::Mode;
+    use crate::editing::Mode;
 
     fn keys(area: &mut TextArea, input: &str) {
         for character in input.chars() {

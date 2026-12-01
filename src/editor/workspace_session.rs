@@ -21,7 +21,7 @@ impl Editor {
         if let Some(snapshot) = snapshot.filter(|snapshot| !snapshot.buffers.is_empty()) {
             self.restore_session_layout(snapshot);
             self.recompute_window_cursor_goals();
-            self.sync_with_window();
+            self.select_window_buffer();
             self.check_bounds();
         }
     }
@@ -52,8 +52,7 @@ impl Editor {
         }
 
         let cwd = session.workspace().to_string_lossy().into_owned();
-        self.sync_to_window();
-        let positions = self.session_buffer_positions();
+        let positions = self.visible_buffer_positions();
         let buffers = self
             .buffer_manager
             .iter()

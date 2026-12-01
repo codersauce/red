@@ -1,3 +1,4 @@
+use super::publish_marker;
 use super::*;
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use red::{
@@ -168,10 +169,6 @@ fn default_buffers() -> Vec<Buffer> {
     ]
 }
 
-fn json_file_is_ready(path: &Path) -> bool {
-    fs::read(path).is_ok_and(|bytes| serde_json::from_slice::<Value>(&bytes).is_ok())
-}
-
 fn write_package(root: &Path, commands: &[&str]) -> Result<()> {
     fs::create_dir_all(root)?;
     let executable = env::current_exe()?;
@@ -273,14 +270,12 @@ async fn rpc_panel_actions_are_owner_routed() -> Result<()> {
             },
         })
         .await?;
-    h.until(|_| json_file_is_ready(&slow.join("panel-run.json")))
-        .await?;
+    h.until(|_| slow.join("panel-run.json").exists()).await?;
     let event: Value = serde_json::from_slice(&fs::read(slow.join("panel-run.json"))?)?;
     assert_eq!(event, json!({"id": "preview", "action": "run"}));
 
     h.key(KeyCode::Character('q')).await?;
-    h.until(|_| json_file_is_ready(&slow.join("panel-close.json")))
-        .await?;
+    h.until(|_| slow.join("panel-close.json").exists()).await?;
     let event: Value = serde_json::from_slice(&fs::read(slow.join("panel-close.json"))?)?;
     assert_eq!(event, json!({"id": "preview", "action": "close"}));
 
@@ -838,7 +833,7 @@ pub(super) fn fixture() -> Result<()> {
         fs::write(format!("generation-active-{generation}"), [])?;
     }
     let process_id = std::process::id().to_string();
-    fs::write("process-id", &process_id)?;
+    publish_marker("process-id", &process_id)?;
     let mut count = 0;
     let mut document_event_count = 0;
     loop {
@@ -861,20 +856,20 @@ pub(super) fn fixture() -> Result<()> {
                     }
                 };
                 write_message(&mut output, response.clone())?;
-                fs::write(format!("done-{count}"), serde_json::to_vec(&response)?)?;
+                publish_marker(format!("done-{count}"), serde_json::to_vec(&response)?)?;
             }
             Some("picker/event") => {
                 let event = request["params"]["event"]
                     .as_str()
                     .context("picker event")?;
-                fs::write(
+                publish_marker(
                     format!("picker-{event}"),
                     serde_json::to_vec(&request["params"])?,
                 )?;
             }
             Some("document/event") => {
                 document_event_count += 1;
-                fs::write(
+                publish_marker(
                     format!("document-event-{document_event_count}.json"),
                     serde_json::to_vec(&request["params"])?,
                 )?;
@@ -883,7 +878,7 @@ pub(super) fn fixture() -> Result<()> {
                 let action = request["params"]["action"]
                     .as_str()
                     .context("panel action")?;
-                fs::write(
+                publish_marker(
                     format!("panel-{action}.json"),
                     serde_json::to_vec(&request["params"])?,
                 )?;
@@ -928,7 +923,7 @@ fn fixture_command(
             "red/DocumentWatch",
             json!({"document_id":document["document_id"]}),
         )?;
-        fs::write(
+        publish_marker(
             "watched.json",
             serde_json::to_vec(&json!({
                 "document_id": document["document_id"],
@@ -1048,7 +1043,7 @@ fn fixture_command(
             params["path"] = json!("second.txt");
         }
         let applied = host_request(input, output, "red/DocumentApply", params)?;
-        fs::write(
+        publish_marker(
             "last-edit",
             serde_json::to_vec(
                 &json!({"document_id":document["document_id"], "transaction_id":applied["transaction_id"]}),

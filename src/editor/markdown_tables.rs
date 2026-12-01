@@ -305,8 +305,9 @@ impl super::Editor {
     }
 
     pub(super) fn active_has_markdown_tables(&self) -> bool {
-        self.active_window_with_editor_view()
-            .and_then(|window| self.markdown_table_layout(&window))
+        self.window_manager
+            .active_window()
+            .and_then(|window| self.markdown_table_layout(window))
             .is_some_and(|layout| !layout.lines.is_empty())
     }
 
@@ -315,7 +316,7 @@ impl super::Editor {
         line: usize,
         width: usize,
     ) -> Option<Vec<LineSegment>> {
-        let mut window = self.active_window_with_editor_view()?;
+        let mut window = self.window_manager.active_window()?.clone();
         // The helper is also used for offscreen screen-line motions.
         let gutter = self.gutter_width_for_window(&window) + 1;
         window.size.0 = width + gutter + window.size.0.saturating_sub(window.inner_width());
@@ -329,12 +330,12 @@ impl super::Editor {
     }
 
     pub(super) fn markdown_cursor_screen_row(&self) -> Option<usize> {
-        let window = self.active_window_with_editor_view()?;
-        let tables = self.markdown_table_layout(&window)?;
+        let window = self.window_manager.active_window()?;
+        let tables = self.markdown_table_layout(window)?;
         if !tables.lines.contains_key(&self.buffer_line()) {
             return None;
         }
-        self.layout_for_window(&window)
+        self.layout_for_window(window)
             .segment_for_cursor(self.buffer_line(), self.current_cursor_display_col())
             .map(|segment| segment.row)
     }
@@ -349,14 +350,15 @@ impl super::Editor {
         else {
             return;
         };
-        self.vtop = line;
-        self.cy = 0;
-        self.skipcol = segment.start_col;
+        let focused = self.window_mut();
+        focused.vtop = line;
+        focused.cy = 0;
+        focused.skipcol = segment.start_col;
         for _ in 0..screen_row {
             if !self.scroll_wrapped_viewport_up_one_screen_line() {
                 break;
             }
-            self.cy = line.saturating_sub(self.vtop);
+            self.window_mut().cy = line.saturating_sub(self.window().vtop);
         }
     }
 
@@ -368,7 +370,7 @@ impl super::Editor {
             } else {
                 self.scroll_wrapped_viewport_up_one_screen_line()
             };
-            self.cy = line.saturating_sub(self.vtop);
+            self.window_mut().cy = line.saturating_sub(self.window().vtop);
             if !moved {
                 break;
             }
@@ -392,12 +394,12 @@ impl super::Editor {
     }
 
     fn markdown_text_cursor_visible(&self) -> bool {
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return true;
         };
         let line = self.buffer_line();
         let column = self.current_cursor_display_col();
-        self.layout_for_window(&window).rows.iter().any(|segment| {
+        self.layout_for_window(window).rows.iter().any(|segment| {
             segment.line == line && segment.image.is_none() && segment.contains_cursor_col(column)
         })
     }
@@ -408,28 +410,30 @@ impl super::Editor {
         column: usize,
         width: usize,
     ) {
-        if line < self.vtop {
-            self.vtop = line;
-            self.skipcol = 0;
+        if line < self.window().vtop {
+            let focused = self.window_mut();
+            focused.vtop = line;
+            focused.skipcol = 0;
         }
-        self.cy = line.saturating_sub(self.vtop);
+        self.window_mut().cy = line.saturating_sub(self.window().vtop);
         if !self.visible_cursor_segment(line, column) {
-            let below = line > self.vtop || column >= self.skipcol;
+            let below = line > self.window().vtop || column >= self.window().skipcol;
             for _ in 0..self.vheight().max(1) {
                 let moved = if below {
                     self.scroll_wrapped_viewport_down_one_screen_line()
                 } else {
                     self.scroll_wrapped_viewport_up_one_screen_line()
                 };
-                self.cy = line.saturating_sub(self.vtop);
+                self.window_mut().cy = line.saturating_sub(self.window().vtop);
                 if !moved || self.visible_cursor_segment(line, column) {
                     break;
                 }
             }
             if !self.visible_cursor_segment(line, column) {
-                self.vtop = line;
-                self.cy = 0;
-                self.skipcol = self
+                let focused = self.window_mut();
+                focused.vtop = line;
+                focused.cy = 0;
+                self.window_mut().skipcol = self
                     .wrapped_line_segments_for_width(line, width)
                     .iter()
                     .find(|segment| segment.contains_cursor_col(column))
@@ -454,16 +458,16 @@ impl super::Editor {
             right_margin = right_margin.max(indicator + glyph_width.saturating_sub(1));
             (row.width > width).then_some(x)
         } else {
-            (!self.wrap).then_some(column)
+            (!self.window().wrap).then_some(column)
         };
         if let Some(column) = horizontal {
-            if column < self.vleft + left_margin {
-                self.vleft = column.saturating_sub(left_margin);
-            } else if column >= (self.vleft + width).saturating_sub(right_margin) {
-                self.vleft = (column + right_margin + 1).saturating_sub(width);
+            if column < self.window().vleft + left_margin {
+                self.window_mut().vleft = column.saturating_sub(left_margin);
+            } else if column >= (self.window().vleft + width).saturating_sub(right_margin) {
+                self.window_mut().vleft = (column + right_margin + 1).saturating_sub(width);
             }
         } else {
-            self.vleft = 0;
+            self.window_mut().vleft = 0;
         }
     }
 }
@@ -1163,7 +1167,7 @@ mod tests {
     }
 
     fn projected(editor: &Editor, line: usize) -> bool {
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         editor
             .layout_for_window(&window)
             .rows
@@ -1205,7 +1209,7 @@ mod tests {
             (40, false, false),
         ] {
             let mut editor = editor(source, width, 30);
-            editor.wrap = wrap;
+            editor.window_mut().wrap = wrap;
             editor.config.window_borders_ascii = ascii;
             let mut frame = RenderBuffer::new(width, 30, &Style::default());
             editor.render(&mut frame).unwrap();
@@ -1215,8 +1219,9 @@ mod tests {
             for line in [2, 3, 4, 5, 4, 3, 2, 1] {
                 let columns = source.lines().nth(line).unwrap().graphemes(true).count();
                 for column in (0..columns.max(1)).chain((0..columns).rev()) {
-                    editor.cy = line - editor.vtop;
-                    editor.cx = column;
+                    let focused = editor.window_mut();
+                    focused.cy = line - focused.vtop;
+                    focused.cx = column;
                     editor.refresh_cursor_goal();
                     editor.render_cursor_motion_delta(&mut frame).unwrap();
 
@@ -1410,7 +1415,7 @@ mod tests {
         assert!(
             !projected(&editor, 2),
             "the hidden search result must be readable: mode={:?}, term={:?}, cursor=({}, {}), cache={:?}",
-            editor.mode, editor.search_term, editor.cx, editor.buffer_line(), editor.search_match_cache
+            editor.mode, editor.search_term, editor.window().cx, editor.buffer_line(), editor.search_match_cache
         );
         assert!(render(&mut editor).contains("https://example.test"));
         key(&mut editor, KeyCode::Char('0')).await;
@@ -1428,8 +1433,9 @@ mod tests {
     async fn revealing_near_document_start_keeps_cursor_visible() {
         let source = format!("A | B\n--- | ---\n{} | tail\n", "words ".repeat(45));
         let mut editor = editor(&source, 36, 12);
-        editor.cy = 2;
-        editor.cx = 95;
+        let focused = editor.window_mut();
+        focused.cy = 2;
+        focused.cx = 95;
         render(&mut editor);
         for mode in [Mode::Insert, Mode::Normal] {
             editor
@@ -1445,8 +1451,9 @@ mod tests {
     async fn editor_mode_changes_preserve_bytes_revision_dirty_state_and_undo() {
         let source = "Before\n\n| Item | Count |\n|---|---:|\n|Apples|12|\n\nAfter\n";
         let mut editor = editor(source, 60, 20);
-        editor.cy = 4;
-        editor.cx = 2;
+        let focused = editor.window_mut();
+        focused.cy = 4;
+        focused.cx = 2;
         editor.refresh_cursor_goal();
         assert!(render(&mut editor).contains("│ Apples"));
         let revision = editor.current_buffer().revision();
@@ -1489,8 +1496,9 @@ mod tests {
     async fn pending_operators_and_replacement_reveal_source() {
         let source = "A | B\n--- | ---\napple | pear\n";
         let mut editor = editor(source, 60, 15);
-        editor.cy = 2;
-        editor.cx = 0;
+        let focused = editor.window_mut();
+        focused.cy = 2;
+        focused.cx = 0;
         render(&mut editor);
         key(&mut editor, KeyCode::Char('r')).await;
         assert!(!projected(&editor, 0));
@@ -1511,7 +1519,7 @@ mod tests {
     async fn multiple_cursors_reveal_all_tables_until_cleared() {
         let source = "A | B\n--- | ---\napple | pear\n\nC | D\n--- | ---\napple | plum\n";
         let mut editor = editor(source, 60, 20);
-        editor.cy = 2;
+        editor.window_mut().cy = 2;
         render(&mut editor);
         for _ in 0..2 {
             editor
@@ -1536,7 +1544,7 @@ mod tests {
         let source = "A | B\n--- | ---:\nshort | 12345\n";
         let mut editor = editor(source, 60, 15);
         render(&mut editor);
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let row = layout.rows.iter().find(|row| row.line == 2).unwrap();
         let glyph = row
@@ -1559,13 +1567,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(editor.buffer_line(), 2);
-        assert_eq!(editor.cx, 10, "click should hit source digit 3");
+        assert_eq!(editor.window().cx, 10, "click should hit source digit 3");
         let clicked_position = editor.render_cursor_position();
         key(&mut editor, KeyCode::Char('h')).await;
-        assert_eq!(editor.cx, 9);
+        assert_eq!(editor.window().cx, 9);
         assert_eq!(editor.render_cursor_position(), Some((x - 1, y)));
         key(&mut editor, KeyCode::Char('l')).await;
-        assert_eq!(editor.cx, 10);
+        assert_eq!(editor.window().cx, 10);
         assert_eq!(editor.render_cursor_position(), clicked_position);
         for motion in ['k', 'j'] {
             key(&mut editor, KeyCode::Char(motion)).await;
@@ -1578,7 +1586,7 @@ mod tests {
         let source = "A | B\n--- | ---:\nshort | 12345\n";
         let mut editor = editor(source, 60, 15);
         render(&mut editor);
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let row = layout.rows.iter().find(|row| row.line == 2).unwrap();
         let projection = row.projection.as_ref().unwrap();
@@ -1606,7 +1614,7 @@ mod tests {
         }
         assert!(editor.is_visual());
         assert!(!projected(&editor, 2));
-        assert_eq!(editor.cx, 10);
+        assert_eq!(editor.window().cx, 10);
         key(&mut editor, KeyCode::Char('y')).await;
         assert_eq!(editor.registers[&'"'].text, "123");
     }
@@ -1615,12 +1623,12 @@ mod tests {
     async fn clicking_visual_source_maps_before_restoring_the_grid() {
         let source = "A | B\n--- | ---:\nshort | 12345\n";
         let mut editor = editor(source, 60, 15);
-        editor.cy = 2;
+        editor.window_mut().cy = 2;
         editor
             .test_execute_production_action(Action::EnterMode(Mode::Visual))
             .await
             .unwrap();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let row = layout.rows.iter().find(|row| row.line == 2).unwrap();
         assert!(row.projection.is_none());
@@ -1636,7 +1644,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(editor.mode, Mode::Normal);
-        assert_eq!(editor.cx, 10, "the source digit 3 was under the pointer");
+        assert_eq!(
+            editor.window().cx,
+            10,
+            "the source digit 3 was under the pointer"
+        );
         assert!(projected(&editor, 2));
         assert_eq!(editor.current_buffer().contents(), source);
     }
@@ -1649,7 +1661,7 @@ mod tests {
             "bravo ".repeat(45)
         );
         let mut editor = editor(&source, 36, 12);
-        editor.cy = 2;
+        editor.window_mut().cy = 2;
         render(&mut editor);
         for _ in 0..8 {
             editor
@@ -1661,7 +1673,7 @@ mod tests {
                 "scroll left the cursor outside the projected viewport"
             );
         }
-        assert!(editor.skipcol > 0);
+        assert!(editor.window().skipcol > 0);
         assert_eq!(editor.current_buffer().contents(), source);
     }
 
@@ -1670,9 +1682,10 @@ mod tests {
         for tail in ["TAIL", "界🙂"] {
             let source = format!("A | B\n--- | ---\nleft | a long description ending in {tail}|\n");
             let mut editor = editor(&source, 30, 15);
-            editor.wrap = false;
-            editor.cy = 2;
-            editor.cx = source.lines().nth(2).unwrap().graphemes(true).count() - 2;
+            let focused = editor.window_mut();
+            focused.wrap = false;
+            focused.cy = 2;
+            focused.cx = source.lines().nth(2).unwrap().graphemes(true).count() - 2;
             editor.refresh_cursor_goal();
             let mut screen = RenderBuffer::new(30, 15, &Style::default());
             editor.render(&mut screen).unwrap();
@@ -1681,9 +1694,9 @@ mod tests {
                 screen.cells[y * screen.width + x].text,
                 tail.graphemes(true).next_back().unwrap()
             );
-            assert!(editor.vleft > 0);
+            assert!(editor.window().vleft > 0);
 
-            editor.cx += 1;
+            editor.window_mut().cx += 1;
             editor.refresh_cursor_goal();
             editor.render_cursor_motion_delta(&mut screen).unwrap();
             let (x, y) = editor.render_cursor_position().unwrap();
@@ -1695,13 +1708,13 @@ mod tests {
     fn reveal_changes_layout_only_for_intersected_markdown_tables() {
         let mut editor = editor("Intro\n\nA | B\n--- | ---\none | two\n", 60, 15);
         editor.mode = Mode::Insert;
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         assert_eq!(editor.markdown_reveal_range(&window), None);
-        editor.cy = 3;
-        let window = editor.active_window_with_editor_view().unwrap();
+        editor.window_mut().cy = 3;
+        let window = editor.window_manager.active_window().unwrap().clone();
         assert_eq!(editor.markdown_reveal_range(&window), Some(2..5));
-        editor.cy = 4;
-        let window = editor.active_window_with_editor_view().unwrap();
+        editor.window_mut().cy = 4;
+        let window = editor.window_manager.active_window().unwrap().clone();
         assert_eq!(editor.markdown_reveal_range(&window), Some(2..5));
         editor.current_buffer_mut().file = Some("example.rs".into());
         assert_eq!(editor.markdown_reveal_range(&window), None);
@@ -1744,9 +1757,10 @@ mod tests {
             "words ".repeat(45)
         );
         let mut editor = editor(&source, 36, 12);
-        editor.vtop = 18;
-        editor.cy = 4;
-        editor.cx = 95;
+        let focused = editor.window_mut();
+        focused.vtop = 18;
+        focused.cy = 4;
+        focused.cx = 95;
         editor.refresh_cursor_goal();
         render(&mut editor);
         let before = editor
@@ -1784,7 +1798,7 @@ mod tests {
         let source = "Short | B\n--- | ---\nx | value\na much wider value | z\n";
         let mut editor = editor(source, 50, 12);
         render(&mut editor);
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let first = editor.layout_for_window(&window);
         let width = first
             .rows
@@ -1795,10 +1809,11 @@ mod tests {
             .as_ref()
             .unwrap()
             .width;
-        editor.vtop = 2;
-        editor.cy = 0;
+        let focused = editor.window_mut();
+        focused.vtop = 2;
+        focused.cy = 0;
         render(&mut editor);
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let scrolled = editor.layout_for_window(&window);
         assert_eq!(scrolled.rows[0].projection.as_ref().unwrap().width, width);
         editor.test_set_size(24, 12);

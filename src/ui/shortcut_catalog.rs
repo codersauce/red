@@ -135,8 +135,8 @@ pub(crate) fn surface_reference_actions(mode: &str) -> Vec<UiAction> {
         .collect()
 }
 
-pub(crate) fn prompt_reference_actions(mode: crate::editor::Mode) -> Vec<UiAction> {
-    use crate::editor::Mode;
+pub(crate) fn prompt_reference_actions(mode: crate::editing::Mode) -> Vec<UiAction> {
+    use crate::editing::Mode;
     let mode = match mode {
         Mode::Normal => "NORMAL",
         Mode::Visual | Mode::VisualLine | Mode::VisualBlock => "VISUAL",
@@ -244,9 +244,9 @@ pub(crate) fn common_shortcut_entries() -> Vec<ShortcutEntry> {
             .map(|entry| entry.in_context("Completions")),
     );
     for mode in [
-        crate::editor::Mode::Insert,
-        crate::editor::Mode::Normal,
-        crate::editor::Mode::Visual,
+        crate::editing::Mode::Insert,
+        crate::editing::Mode::Normal,
+        crate::editing::Mode::Visual,
     ] {
         let context = format!("Composer · {mode:?}");
         entries.extend(

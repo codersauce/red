@@ -44,9 +44,9 @@ use red::logger::Logger;
 use red::lsp::{LspClient, LspManager};
 use red::preferences::PreferencesStore;
 use red::session::{SessionStore, WorkspaceSession};
-use red::theme::{parse_vscode_theme, parse_vscode_theme_contents, Theme};
+use red::theme::{parse_vscode_theme_contents, Theme};
 use red::utils::expand_user_path;
-use red::{log, run_self_check, LOGGER};
+use red::{log, run_self_check_with_typecheck, LOGGER};
 
 #[cfg(unix)]
 const DETACHED_PASTE_CHUNK_BYTES: usize = 128 * 1024;
@@ -58,7 +58,7 @@ const DETACHED_RENDER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
     if let Some(arguments) = forwarded_husk_arguments() {
-        return husk_cli::run_from(arguments);
+        return husk_cli::run_from_with_host(arguments, Some(red::plugin::language_host()));
     }
     if let Err(error) = run().await {
         print_error(&error);
@@ -130,7 +130,9 @@ async fn run() -> anyhow::Result<()> {
         Some(RootCommand::Keys(keys)) => {
             return red::keyboard::inspect_keys(keys.protocol, keys.count);
         }
-        Some(RootCommand::Plugin(plugin)) => return run_plugin_command(&plugin.command).await,
+        Some(RootCommand::Plugin(plugin)) => {
+            return Box::pin(run_plugin_command(&plugin.command)).await
+        }
         Some(RootCommand::Language(language)) => {
             return run_language_command(&language.command, &args.config_overrides)
         }
@@ -159,7 +161,7 @@ async fn run() -> anyhow::Result<()> {
     }
 
     if args.self_check {
-        let report = run_self_check().await?;
+        let report = Box::pin(run_self_check_with_typecheck(!args.no_typecheck)).await?;
         let color = cli_style::stdout_color_enabled();
         cli_style::print_line(&report.render(color));
         cli_style::print_line(&cli_style::paint(
@@ -446,6 +448,8 @@ async fn run_plugin_command(command: &PluginCommand) -> anyhow::Result<()> {
     let manager = PluginPackageManager::new(Config::config_dir());
     let color = cli_style::stdout_color_enabled();
     match command {
+        PluginCommand::Worker { input } => return red::run_plugin_worker(input).await,
+        PluginCommand::Author(cmd) => return red::plugin::author::run(cmd).await,
         PluginCommand::Install(arguments) => {
             let installed = if let Some(path) = &arguments.path {
                 manager
@@ -718,15 +722,10 @@ fn run_language_command(command: &LanguageCommand, overrides: &[String]) -> anyh
         .transpose()?;
     if path.is_none() {
         let manager = red::plugin::package::PluginPackageManager::new(&config_dir);
-        for installed in manager
-            .list()?
-            .into_iter()
-            .filter(|plugin| plugin.enabled && plugin.compatible)
-        {
-            let manifest =
-                red::plugin::package::PluginPackageManifest::load(&installed.package_root)?;
+        for package in manager.active_packages()? {
+            let manifest = package.manifest;
             if let Some(language) = manifest.languages.get(value) {
-                path = manifest.grammar_path(&installed.package_root, value, language);
+                path = manifest.grammar_path(&package.root, value, language);
                 if path.is_some() {
                     break;
                 }
@@ -1346,39 +1345,19 @@ fn format_error(error: &anyhow::Error, color: bool) -> String {
     }
 }
 
-fn load_theme(theme_name: &str) -> anyhow::Result<Theme> {
-    let Some(theme_asset) = assets::resolve_theme(theme_name, &Config::config_dir()) else {
-        anyhow::bail!("Theme file {} not found", theme_name);
-    };
-
-    if let Some(path) = theme_asset.path() {
-        parse_vscode_theme(&path.to_string_lossy())
-    } else {
-        parse_vscode_theme_contents(&theme_asset.read_to_string()?)
-    }
-}
-
 fn finalize_runtime_config(
     mut loaded: LoadedConfig,
 ) -> anyhow::Result<(LoadedConfig, Theme, Option<Logger>)> {
     let config_dir = Config::config_dir();
     let package_manager = red::plugin::package::PluginPackageManager::new(&config_dir);
-    for installed in package_manager
-        .list()?
-        .into_iter()
-        .filter(|plugin| plugin.enabled && plugin.compatible)
-    {
-        let manifest = red::plugin::package::PluginPackageManifest::load(&installed.package_root)?;
+    let packages = package_manager.active_packages()?;
+    for package in &packages {
+        let manifest = &package.manifest;
         apply_plugin_default_keymaps(&mut loaded.config.keys, &manifest.keymaps);
-        red::language::merge_package_languages(
-            &mut loaded.config,
-            &manifest,
-            &installed.package_root,
-        );
-        let entrypoint = manifest.husk_entry(&installed.package_root).or_else(|| {
+        let entrypoint = manifest.script_entry(&package.root).or_else(|| {
             manifest.rpc.is_some().then(|| {
-                installed
-                    .package_root
+                package
+                    .root
                     .join(red::plugin::package::PLUGIN_MANIFEST_FILE)
             })
         });
@@ -1388,10 +1367,14 @@ fn finalize_runtime_config(
         loaded
             .config
             .plugins
-            .entry(installed.id.to_string())
+            .entry(manifest.plugin.id.to_string())
             .or_insert_with(|| entrypoint.to_string_lossy().into_owned());
     }
-    red::language::finalize_language_configuration(&mut loaded, &config_dir)?;
+    red::language::finalize_language_configuration_with_packages(
+        &mut loaded,
+        &config_dir,
+        &packages,
+    )?;
     for plugin in loaded.config.missing_plugins(&config_dir) {
         loaded.config.plugins.remove(&plugin);
         loaded.add_runtime_diagnostic(
@@ -1403,7 +1386,24 @@ fn finalize_runtime_config(
         );
     }
 
-    let theme = match load_theme(&loaded.config.theme) {
+    let entries = loaded
+        .config
+        .plugins
+        .values()
+        .map(|v| Config::resolve_plugin_path(v))
+        .filter(|s| !assets::is_bundled_plugin_specifier(s) && !s.ends_with(".lua"))
+        .collect::<Vec<_>>();
+    for server in loaded.config.lsp.servers.values_mut() {
+        if let Some(options) = server
+            .initialization_options
+            .as_mut()
+            .filter(|v| v["useLanguageHost"] == true)
+        {
+            options["legacyEntries"] = serde_json::json!(entries);
+        }
+    }
+
+    let theme = match red::theme::load(&loaded.config.theme, &config_dir) {
         Ok(theme) => theme,
         Err(error) => {
             loaded.add_runtime_diagnostic(
@@ -2025,7 +2025,7 @@ mod tests {
 
     #[test]
     fn structured_husk_errors_do_not_get_a_rust_error_prefix() {
-        let error = husk_runtime::CompiledProgram::parse("broken", "fn activate( {").unwrap_err();
+        let error = husk::CompiledProgram::parse("broken", "fn activate( {").unwrap_err();
 
         let rendered = format_error(&error, false);
 

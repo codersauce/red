@@ -14,6 +14,15 @@ use super::package::PluginPackageManifest;
 /// Plugin metadata structure based on package.json format
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginMetadata {
+    /// Language semantics of this plugin’s Husk entry point.
+    #[serde(
+        default,
+        with = "profile",
+        skip_serializing_if = "profile::is_legacy",
+        alias = "semanticProfile"
+    )]
+    pub semantic_profile: husk::SemanticProfile,
+
     /// Plugin name (required)
     pub name: String,
 
@@ -110,6 +119,28 @@ fn default_main() -> String {
     "index.hk".to_string()
 }
 
+pub(super) mod profile {
+    use husk::SemanticProfile;
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn is_legacy(profile: &SemanticProfile) -> bool {
+        *profile == SemanticProfile::LegacyJavaScript
+    }
+    pub fn serialize<S: Serializer>(
+        profile: &SemanticProfile,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(profile.as_str())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<SemanticProfile, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        SemanticProfile::parse(&name)
+            .ok_or_else(|| D::Error::unknown_variant(&name, &["legacyJavaScript", "native"]))
+    }
+}
+
 impl PluginMetadata {
     /// Load metadata from a package.json file
     pub fn from_file(path: &std::path::Path) -> anyhow::Result<Self> {
@@ -121,6 +152,7 @@ impl PluginMetadata {
     /// Adapts the external package manifest to the legacy registry metadata view.
     pub fn from_package(package: &PluginPackageManifest) -> Self {
         Self {
+            semantic_profile: package.plugin.semantic_profile,
             name: package.plugin.id.to_string(),
             version: package.plugin.version.to_string(),
             description: package.plugin.description.clone(),
@@ -169,6 +201,7 @@ impl PluginMetadata {
     pub fn minimal(name: String) -> Self {
         Self {
             name,
+            semantic_profile: husk::SemanticProfile::default(),
             version: default_version(),
             description: None,
             author: None,

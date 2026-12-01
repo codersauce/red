@@ -34,6 +34,10 @@
 //! ```
 
 pub use husk_runtime::{
+    AnnotatedFunction, Calls, FunctionRef, FunctionRetainer, RetainedValue, Value as HostValue,
+    char_at, heap_cell_size, heap_value_size, join_values, slice_string,
+};
+pub use husk_runtime::{
     CallContext, CompileLimits, CompileOptions, CompiledModule, CompiledProgram, ConversionError,
     CrateExtensionSource, DescriptorError, DescriptorHash, Engine, EngineBuilder, ExtensionSource,
     FieldDescriptor, FromHusk, FunctionDescriptor, FunctionHandle, FunctionId, HirFunctionSummary,
