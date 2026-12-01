@@ -194,7 +194,8 @@ impl Component for InputPrompt {
             return Some(KeyAction::Single(Action::Refresh));
         }
         if self.selected
-            && (inserted_len > 0 || matches!(key, Key::Backspace | Key::Delete | Key::Ctrl('w')))
+            && (inserted_len > 0
+                || matches!(key, Key::Backspace | Key::Delete | Key::Ctrl('h' | 'w')))
         {
             self.selected = false;
             self.prompt = vimlet::CommandLine::empty(PromptKind::Field);
@@ -286,6 +287,22 @@ mod tests {
             assert_eq!(prompt.prompt.caret().0, "one 👨‍👩‍👧".len());
             assert!(prompt.is_sensitive_input());
             assert!(!format!("{:?}", prompt.prompt).contains("rest"));
+        }
+    }
+
+    #[test]
+    fn delete_keys_clear_the_selected_initial_value() {
+        let view = SurfaceView::test_terminal(50, 12);
+        for event in [
+            key(KeyCode::Backspace),
+            key(KeyCode::Delete),
+            Event::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+        ] {
+            let mut prompt = InputPrompt::new(&view, "Rename", "previous value", Action::Print);
+            prompt.handle_event(&event);
+            assert_eq!(prompt.prompt.text(), "", "{event:?}");
+            assert!(!prompt.selected);
         }
     }
 
