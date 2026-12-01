@@ -19,14 +19,29 @@ pub struct WorkspaceSession {
     lock: Option<WorkspaceLock>,
 }
 
-struct WorkspaceLock(File);
+pub(crate) struct WorkspaceLock(File);
+
+impl WorkspaceLock {
+    pub(crate) fn try_acquire(file: File) -> std::io::Result<Option<Self>> {
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn duplicate_descriptor(&self) -> File {
+        self.0.try_clone().unwrap()
+    }
+}
 
 impl Drop for WorkspaceLock {
     fn drop(&mut self) {
         // A child process can still have the descriptor open between fork and exec.
         // Release the lock without waiting for every copy of the descriptor to close.
         if let Err(error) = self.0.unlock() {
-            crate::log!("Could not release workspace session lock: {error}");
+            crate::log!("Could not release workspace lock: {error}");
         }
     }
 }
@@ -127,11 +142,7 @@ impl WorkspaceSession {
             !super::portable_session_reparse_point(&metadata),
             "workspace lock must not be a reparse point"
         );
-        match lock.try_lock() {
-            Ok(()) => Ok(Some(WorkspaceLock(lock))),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(error.into()),
-        }
+        Ok(WorkspaceLock::try_acquire(lock)?)
     }
 
     pub(crate) fn save(
@@ -228,7 +239,7 @@ mod tests {
         let workspace = config.path().canonicalize().unwrap();
         let mut primary = WorkspaceSession::new(config.path(), workspace.clone());
         assert!(primary.claim().unwrap());
-        let duplicate = primary.lock.as_ref().unwrap().0.try_clone().unwrap();
+        let duplicate = primary.lock.as_ref().unwrap().duplicate_descriptor();
 
         let mut secondary = WorkspaceSession::new(config.path(), workspace);
         assert!(!secondary.claim().unwrap());

@@ -16,6 +16,7 @@ use std::path::Component;
 use serde::{Deserialize, Serialize};
 
 mod workspace;
+pub(crate) use workspace::WorkspaceLock;
 pub use workspace::WorkspaceSession;
 
 use crate::{
