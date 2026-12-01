@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use husk_stdlib::ArrayIntrinsic;
 
-use super::{StdCall, option_value};
-use crate::{Value, normalize_string_index, saturating_i64, value_to_log_string};
+use super::StdCall;
+use crate::{Value, join_values, saturating_i64, slice_bounds};
 
 pub(super) fn call(operation: ArrayIntrinsic, call: &StdCall<'_>) -> anyhow::Result<Value> {
     let values = call.array_receiver()?;
@@ -17,26 +17,20 @@ pub(super) fn call(operation: ArrayIntrinsic, call: &StdCall<'_>) -> anyhow::Res
                 .ok()
                 .and_then(|index| values.get(index))
                 .cloned();
-            Ok(option_value(value))
+            Ok(Value::option(value))
         }
-        ArrayIntrinsic::First => Ok(option_value(values.first().cloned())),
-        ArrayIntrinsic::Last => Ok(option_value(values.last().cloned())),
+        ArrayIntrinsic::First => Ok(Value::option(values.first().cloned())),
+        ArrayIntrinsic::Last => Ok(Value::option(values.last().cloned())),
         ArrayIntrinsic::Slice => {
-            let length = saturating_i64(values.len());
-            let start = normalize_string_index(call.integer(0)?, length);
-            let end = normalize_string_index(call.integer(1)?, length);
-            let start = usize::try_from(start).unwrap_or(0);
-            let end = usize::try_from(end.max(i64::try_from(start).unwrap_or(i64::MAX)))
-                .unwrap_or(values.len());
-            Ok(Value::Array(Arc::new(values[start..end].to_vec())))
+            let range = slice_bounds(
+                values.len(),
+                Some(call.integer(0)?),
+                Some(call.integer(1)?),
+                false,
+            );
+            Ok(Value::Array(Arc::new(values[range].to_vec())))
         }
-        ArrayIntrinsic::Join => Ok(Value::String(
-            values
-                .iter()
-                .map(value_to_log_string)
-                .collect::<Vec<_>>()
-                .join(call.string(0)?),
-        )),
+        ArrayIntrinsic::Join => Ok(Value::String(join_values(values, call.string(0)?))),
         ArrayIntrinsic::IndexOf => {
             let needle = call.argument(0)?;
             Ok(Value::Int(

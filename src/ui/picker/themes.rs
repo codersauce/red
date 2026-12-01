@@ -1,10 +1,11 @@
 //! Theme selection surfaces built on the standard compact picker.
 
+use crate::ui::PickerSource;
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 
 use super::*;
 use crate::{
-    config::AppearanceConfig, editor::ThemeBrowserAction as ThemeAction, theme::ThemeMode,
+    action::ThemeBrowserAction as ThemeAction, config::AppearanceConfig, theme::ThemeMode,
     ui::ActionBarRole,
 };
 
@@ -34,7 +35,7 @@ fn theme_action(action: ThemeAction) -> Option<KeyAction> {
 
 impl ThemeBrowser {
     pub(crate) fn new(
-        editor: &Editor,
+        host: &(impl PickerSource + ?Sized),
         mut catalog: Vec<ThemeCatalogEntry>,
         slot: Option<ThemeMode>,
         return_to_settings: bool,
@@ -46,7 +47,7 @@ impl ThemeBrowser {
         let mut browser = Self {
             picker: Picker::new_dynamic(
                 Some("Themes".into()),
-                editor,
+                host,
                 Vec::new(),
                 THEME_PICKER_ID,
                 PickerOptions {
@@ -291,18 +292,20 @@ pub(crate) struct ThemeSettings {
 
 impl ThemeSettings {
     pub(crate) fn new(
-        editor: &Editor,
+        host: &(impl PickerSource + ?Sized),
         enabled: bool,
         light: String,
         dark: String,
         appearance: Option<ThemeMode>,
         handle: Option<PickerHandle>,
     ) -> Self {
-        let mut picker = Picker::new(Some(SETTINGS_TITLE.into()), editor, &[], None);
+        let view = host.picker_view();
+
+        let mut picker = Picker::new(Some(SETTINGS_TITLE.into()), &view, &[], None);
         picker.set_presentation_for_viewport(
             PickerPresentation::Compact,
-            editor.vwidth(),
-            editor.vheight(),
+            view.surface.width,
+            view.surface.height,
         );
         let mut settings = Self {
             picker,
@@ -371,7 +374,7 @@ impl Component for ThemeSettings {
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
         let picker = &self.picker;
         let layout = picker.layout();
-        picker.dialog.draw(buffer)?;
+        picker.dialog.draw(buffer, &picker.theme);
         let rows = [
             "Use different light and dark themes.".to_string(),
             format!(

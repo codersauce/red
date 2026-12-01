@@ -59,11 +59,12 @@ impl Editor {
         if let OperationKind::History { command, count } = op.kind {
             self.snippet_session = None;
             for _ in 0..count {
-                match command {
-                    vimlet::HistoryCommand::Undo => self.undo_transaction(buffer, runtime).await?,
-                    vimlet::HistoryCommand::Redo => self.redo_transaction(buffer, runtime).await?,
+                let direction = match command {
+                    vimlet::HistoryCommand::Undo => crate::undo::HistoryDirection::Undo,
+                    vimlet::HistoryCommand::Redo => crate::undo::HistoryDirection::Redo,
                     vimlet::HistoryCommand::UndoLine => return Ok(HostOutcome::Rejected),
                 };
+                self.replay_transaction(direction, buffer, runtime).await?;
             }
             return Ok(HostOutcome::Applied {
                 edits: vec![],
@@ -185,7 +186,7 @@ impl Editor {
                     .current_buffer()
                     .byte_idx_to_position(selection.anchor.0)
                     .unwrap();
-                self.selection_start = Some(crate::editor::Point::new(
+                self.selection_start = Some(crate::window::Point::new(
                     self.char_to_grapheme_on_line(anchor.character, anchor.line),
                     anchor.line,
                 ));
@@ -327,7 +328,8 @@ impl Editor {
                     self.move_to_insert_text_position(pos);
                 } else {
                     self.move_to_text_position(pos);
-                    self.cx = self.cx.min(self.line_length().saturating_sub(1));
+                    self.window_mut().cx =
+                        self.window().cx.min(self.line_length().saturating_sub(1));
                 }
             }
             if *transaction == Transaction::Begin && !self.is_insert() {

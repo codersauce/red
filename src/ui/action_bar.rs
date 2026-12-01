@@ -8,8 +8,8 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    editor::RenderBuffer,
     theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 

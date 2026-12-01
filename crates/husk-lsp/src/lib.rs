@@ -5,4 +5,5 @@ mod protocol;
 mod server;
 mod uri;
 
-pub use server::{ServerOptions, run_stdio};
+pub use husk_analysis::LanguageHost;
+pub use server::{ServerOptions, run_stdio, run_stdio_with_host};

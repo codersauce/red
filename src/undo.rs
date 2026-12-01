@@ -12,7 +12,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::buffer::Buffer;
+/// Which edge to follow in a document's branching history.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HistoryDirection {
+    Undo,
+    Redo,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
@@ -128,6 +133,31 @@ pub struct AppliedTextEdit {
     pub end_char: usize,
     /// Unicode scalar length of the inserted text.
     pub new_char_len: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnchorAffinity {
+    Left,
+    Right,
+}
+
+impl AppliedTextEdit {
+    /// Move an old scalar offset through this replacement. Affinity selects
+    /// the edge for insertions at the anchor and replacements covering it.
+    pub(crate) fn transform(self, index: usize, affinity: AnchorAffinity) -> usize {
+        if index < self.start_char {
+            index
+        } else if index >= self.end_char && index != self.start_char {
+            index
+                .saturating_sub(self.end_char.saturating_sub(self.start_char))
+                .saturating_add(self.new_char_len)
+        } else {
+            match affinity {
+                AnchorAffinity::Left => self.start_char,
+                AnchorAffinity::Right => self.start_char.saturating_add(self.new_char_len),
+            }
+        }
+    }
 }
 
 /// Cursor and viewport state restored around an undo-tree transaction.
@@ -748,15 +778,10 @@ impl UndoHistory {
         self.select_branch(/*delta*/ -1)
     }
 
-    /// Prepares inverse edits when a committed transaction still matches the current text.
-    ///
-    /// The method does not mutate the buffer. If later edits overlap the transaction's
-    /// post-image, it returns the current conflicting text so review UI can avoid
-    /// overwriting newer work.
-    pub fn prepare_revert(
+    pub(crate) fn prepare_checked_revert(
         &self,
         transaction_id: &str,
-        buffer: &Buffer,
+        matches: impl Fn(usize, usize, &str) -> bool,
     ) -> anyhow::Result<Vec<RevertEdit>> {
         let target = self
             .nodes
@@ -822,7 +847,7 @@ impl UndoHistory {
                 );
             }
             anyhow::ensure!(
-                buffer.text_in_char_range_matches(start, end, new_text),
+                matches(start, end, new_text),
                 "transaction post-image no longer matches the buffer"
             );
             revert.push(RevertEdit {
@@ -856,70 +881,31 @@ impl UndoHistory {
         parent.map_or(&self.root_children, |index| &self.nodes[index].children)
     }
 
-    /// Replays the current transaction backward and selects its parent.
-    ///
-    /// Returns the cursor to restore and concrete replacements for anchor maintenance.
-    /// External notifications and rendering remain the editor's responsibility.
-    pub fn undo(&mut self, buffer: &mut Buffer) -> Option<(CursorSnapshot, Vec<AppliedTextEdit>)> {
-        let index = self.current?;
-        let transaction = &self.nodes[index].transaction;
-        let mut applied_edits = Vec::with_capacity(transaction.edits.len());
-        for edit in transaction.edits.iter().rev() {
-            match edit {
-                TextEdit::Replace {
-                    range,
-                    old_text,
-                    new_text,
-                    ..
-                } => {
-                    let current_range = buffer.range_for_text(range.start, new_text);
-                    applied_edits.push(AppliedTextEdit {
-                        start_char: buffer.position_to_char_idx(current_range.start),
-                        end_char: buffer.position_to_char_idx(current_range.end),
-                        new_char_len: old_text.chars().count(),
-                    });
-                    buffer.replace_range_raw(current_range, old_text);
-                }
+    /// Commits the history cursor after the document applies the selected transaction.
+    pub(crate) fn replay_with<T>(
+        &mut self,
+        direction: HistoryDirection,
+        apply: impl FnOnce(&EditTransaction) -> T,
+    ) -> Option<T> {
+        let index = match direction {
+            HistoryDirection::Undo => self.current?,
+            HistoryDirection::Redo => {
+                let children = self.children_for(self.current);
+                let selected = self
+                    .branch_selection
+                    .get(&branch_key(self.current))
+                    .copied()
+                    .unwrap_or_else(|| children.len().saturating_sub(1));
+                *children.get(selected)?
             }
-        }
-        let cursor = transaction.before_cursor;
-        self.current_revision = transaction.before_revision;
-        self.current = self.nodes[index].parent;
-        Some((cursor, applied_edits))
-    }
-
-    /// Replays the selected child transaction and makes it current.
-    ///
-    /// Returns the cursor to restore and concrete replacements for anchor maintenance.
-    /// External notifications and rendering remain the editor's responsibility.
-    pub fn redo(&mut self, buffer: &mut Buffer) -> Option<(CursorSnapshot, Vec<AppliedTextEdit>)> {
-        let children = self.children_for(self.current);
-        let selected = self
-            .branch_selection
-            .get(&branch_key(self.current))
-            .copied()
-            .unwrap_or_else(|| children.len().saturating_sub(1));
-        let index = *children.get(selected)?;
-        let transaction = &self.nodes[index].transaction;
-        let mut applied_edits = Vec::with_capacity(transaction.edits.len());
-        for edit in &transaction.edits {
-            match edit {
-                TextEdit::Replace {
-                    range, new_text, ..
-                } => {
-                    applied_edits.push(AppliedTextEdit {
-                        start_char: buffer.position_to_char_idx(range.start),
-                        end_char: buffer.position_to_char_idx(range.end),
-                        new_char_len: new_text.chars().count(),
-                    });
-                    buffer.replace_range_raw(*range, new_text);
-                }
-            }
-        }
-        let cursor = transaction.after_cursor;
-        self.current_revision = transaction.after_revision;
-        self.current = Some(index);
-        Some((cursor, applied_edits))
+        };
+        let node = &self.nodes[index];
+        let result = apply(&node.transaction);
+        (self.current, self.current_revision) = match direction {
+            HistoryDirection::Undo => (node.parent, node.transaction.before_revision),
+            HistoryDirection::Redo => (Some(index), node.transaction.after_revision),
+        };
+        Some(result)
     }
 }
 

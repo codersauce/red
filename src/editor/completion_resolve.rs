@@ -367,8 +367,9 @@ mod tests {
         .unwrap();
         editor.test_disable_terminal_output();
         editor.mode = Mode::Insert;
-        editor.cy = 1;
-        editor.cx = 3;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 3;
         editor
     }
 
@@ -523,7 +524,7 @@ mod tests {
     #[tokio::test]
     async fn resolved_import_after_passthrough_typing_uses_current_server_ranges() {
         let mut editor = editor("mod symbols;\nGala\n");
-        editor.cx = 4;
+        editor.window_mut().cx = 4;
         let revision = editor.current_buffer().revision();
         let snapshot = CompletionSnapshot {
             buffer_id: editor.current_buffer().id(),
@@ -595,7 +596,7 @@ mod tests {
     fn resolved_completion_is_ignored_after_the_cursor_moves() {
         let mut editor = editor("mod symbols;\nGal\n");
         pending(&mut editor, 19);
-        editor.cx = 2;
+        editor.window_mut().cx = 2;
         let response = InboundMessage::Message(ResponseMessage {
             id: 19,
             result: serde_json::to_value(completion()).unwrap(),
@@ -688,8 +689,9 @@ mod tests {
         .unwrap();
         editor.test_disable_terminal_output();
         editor.mode = Mode::Insert;
-        editor.cy = 3;
-        editor.cx = 8;
+        let focused = editor.window_mut();
+        focused.cy = 3;
+        focused.cx = 8;
         editor.ensure_buffer_lsp_opened(0).await.unwrap();
         editor.request_completion(None).await.unwrap();
 

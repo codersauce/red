@@ -41,6 +41,43 @@ fn err(value: &str) -> OwnedValue {
 }
 
 #[test]
+fn array_callback_aliases_share_inference() {
+    for (snake, camel) in [
+        ("find_index", "findIndex"),
+        ("find_last_index", "findLastIndex"),
+    ] {
+        let mut vm = instance(&format!(
+            "fn a()->i32{{ [1,2,2].{snake}(|x|x==2) }} fn b()->i32{{ [1,2,2].{camel}(|x|x==2) }}"
+        ));
+        assert_eq!(vm.call("a", &[]).unwrap(), vm.call("b", &[]).unwrap());
+    }
+}
+
+#[test]
+fn fallible_string_methods_agree_with_the_static_numeric_conversions() {
+    let mut computed = instance(
+        r#"
+        fn literal()->Result<i32,String> { "42".parse() }
+        fn trimmed()->Result<i32,String> { " 42 ".trim().try_into() }
+    "#,
+    );
+    for method in ["literal", "trimmed"] {
+        assert_eq!(computed.call(method, &[]).unwrap(), ok(OwnedValue::I64(42)));
+    }
+    for ty in ["i32", "i64", "f64"] {
+        let mut instance = instance(&format!(
+            "fn a(x:String)->Result<{ty},String>{{x.try_into()}} fn b(x:String)->Result<{ty},String>{{x.parse::<{ty}>()}} fn c(x:String)->Result<{ty},String>{{{ty}::try_from(x)}}"
+        ));
+        for input in ["-42", "bad", "4294967296", "1.25"] {
+            let args = [OwnedValue::String(input.into())];
+            let expected = instance.call("c", &args).unwrap();
+            assert_eq!(instance.call("a", &args).unwrap(), expected);
+            assert_eq!(instance.call("b", &args).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
 fn parses_complete_signed_numbers_and_exposes_result_helpers() {
     let mut instance = instance(
         r#"

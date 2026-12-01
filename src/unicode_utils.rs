@@ -11,7 +11,27 @@
 //! fail only for combining marks, CJK text, or emoji, so callers should never rely on
 //! coincident numeric values.
 
+pub(crate) mod edits;
+
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
+
+pub(crate) fn normalize_newlines(text: &str) -> Cow<'_, str> {
+    if !text.as_bytes().contains(&b'\r') {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// Keeps multiline paste from submitting or executing a single-line prompt.
+#[must_use]
+pub(crate) fn first_prompt_line(text: &str) -> String {
+    text.split(['\n', '\r'])
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
 use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
@@ -451,6 +471,10 @@ fn printable_ascii_coordinate(line: &str, position: usize, reverse: bool) -> Opt
     };
     let prefix = line.get(..end)?;
     is_printable_ascii(prefix).then_some(cursor)
+}
+
+pub(crate) fn is_keyword_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 #[cfg(test)]

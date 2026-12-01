@@ -10,13 +10,57 @@
 //! module only owns per-window presentation and split topology.
 
 use crate::{
-    buffer::BufferId,
-    editor::{CursorGoal, Point},
-    undo::TextPosition,
+    buffer::{Buffer, BufferId},
+    undo::{AnchorAffinity, AppliedTextEdit, TextPosition},
+    unicode_utils::{
+        char_to_grapheme, column_to_grapheme_with_tabs, grapheme_to_char,
+        grapheme_to_column_with_tabs, trim_line_ending,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Zero-based column and row, ordered by row first. The view supplies the units.
+pub struct Point {
+    /// Horizontal coordinate.
+    pub x: usize,
+    /// Vertical coordinate.
+    pub y: usize,
+}
+
+impl Point {
+    /// Creates a point from a column and row.
+    pub fn new(x: usize, y: usize) -> Self {
+        Self { x, y }
+    }
+}
+
+impl PartialOrd for Point {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some((self.y, self.x).cmp(&(other.y, other.x)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CursorGoal {
+    DisplayCol(usize),
+    /// Keep the requested screen column even when a short row clamps the cursor.
+    /// Physical-line motions use the most recent source display column instead.
+    ScreenCol {
+        screen_col: usize,
+        display_col: usize,
+    },
+    LineEnd,
+}
+
+impl Default for CursorGoal {
+    fn default() -> Self {
+        Self::DisplayCol(0)
+    }
+}
 
 static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -134,6 +178,14 @@ impl DividerSpan {
     }
 }
 
+type Bounds = (Point, (usize, usize));
+
+struct Partition {
+    first: Bounds,
+    second: Bounds,
+    divider: DividerSpan,
+}
+
 /// Represents a single window displaying a buffer
 #[derive(Debug, Clone)]
 pub struct Window {
@@ -190,7 +242,7 @@ pub struct Window {
     pub vx: usize,
 
     /// Cursor locations remembered for CTRL-O/CTRL-I navigation in this window.
-    pub(crate) jump_list: Box<JumpList>,
+    pub(crate) jump_list: Arc<JumpList>,
 }
 
 /// One edit-tracked destination in a window's jumplist.
@@ -210,20 +262,92 @@ pub(crate) struct JumpList {
     pub(crate) previous_context: Option<JumpEntry>,
 }
 
-impl Window {
-    /// Creates a new window with the given buffer index and dimensions
-    pub fn new(buffer_index: usize, position: Point, size: (usize, usize)) -> Self {
-        Self::new_with_id(WindowId::next(), buffer_index, position, size)
+impl JumpList {
+    pub(crate) fn positions(&self) -> impl Iterator<Item = &JumpEntry> {
+        self.entries.iter().chain(self.previous_context.iter())
     }
 
-    fn new_with_id(
-        id: WindowId,
-        buffer_index: usize,
-        position: Point,
-        size: (usize, usize),
-    ) -> Self {
+    pub(crate) fn positions_mut(&mut self) -> impl Iterator<Item = &mut JumpEntry> {
+        self.entries
+            .iter_mut()
+            .chain(self.previous_context.iter_mut())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WindowView {
+    cx: usize,
+    vx: usize,
+    cursor_goal: CursorGoal,
+    vtop: usize,
+    vleft: usize,
+    skipcol: usize,
+    cy: usize,
+    wrap: bool,
+}
+
+impl WindowView {
+    pub(crate) fn restore(&self, window: &mut Window) {
+        window.vtop = self.vtop;
+        window.vleft = self.vleft;
+        window.skipcol = self.skipcol;
+        window.wrap = self.wrap;
+        window.cx = self.cx;
+        window.cy = self.cy;
+        window.cursor_goal = self.cursor_goal;
+        window.vx = self.vx;
+    }
+}
+
+impl Window {
+    pub(crate) fn cursor_line(&self) -> usize {
+        self.vtop.saturating_add(self.cy)
+    }
+
+    pub(crate) fn position_in_buffer(&self) -> (usize, usize, usize) {
+        (self.cx, self.cursor_line(), self.vtop)
+    }
+
+    pub(crate) fn show_buffer(
+        &mut self,
+        index: usize,
+        pos: (usize, usize),
+        vtop: usize,
+        vx: usize,
+    ) {
+        self.buffer_index = index;
+        (self.cx, self.cy) = pos;
+        self.cursor_goal = CursorGoal::default();
+        self.vtop = vtop;
+        self.vleft = 0;
+        self.skipcol = 0;
+        self.vx = vx;
+    }
+
+    pub(crate) fn view(&self) -> WindowView {
+        WindowView {
+            cx: self.cx,
+            vx: self.vx,
+            cursor_goal: self.cursor_goal,
+            vtop: self.vtop,
+            vleft: self.vleft,
+            skipcol: self.skipcol,
+            cy: self.cy,
+            wrap: self.wrap,
+        }
+    }
+}
+
+impl Window {
+    /// Render projections and fresh splits borrow history until it changes.
+    pub(crate) fn jump_list_mut(&mut self) -> &mut JumpList {
+        Arc::make_mut(&mut self.jump_list)
+    }
+
+    /// Creates a new window with the given buffer index and dimensions
+    pub fn new(buffer_index: usize, position: Point, size: (usize, usize)) -> Self {
         Self {
-            id,
+            id: WindowId::next(),
             buffer_index,
             position,
             size,
@@ -240,7 +364,7 @@ impl Window {
             cursor_goal: CursorGoal::default(),
             active: false,
             vx: 0,
-            jump_list: Box::default(),
+            jump_list: Arc::default(),
         }
     }
 
@@ -561,6 +685,20 @@ mod tests {
 
         assert_eq!(manager.windows().len(), 1);
         assert_eq!(manager.active_window_id(), 0);
+    }
+
+    #[test]
+    fn closing_a_nested_window_balances_the_remaining_layout() {
+        let mut windows = WindowManager::new(0, (80, 24));
+        windows.split_vertical(1).unwrap();
+        windows.resize_window(Direction::Left, 4).unwrap();
+        windows.split_horizontal(2).unwrap();
+        windows.close_window().unwrap();
+        let Split::Vertical { ratio, .. } = windows.root else {
+            panic!("expected the outer split")
+        };
+        assert_eq!(ratio, 0.5);
+        assert_eq!(windows.active_window().unwrap().buffer_index, 1);
     }
 
     #[test]
@@ -1066,35 +1204,65 @@ impl Split {
 
     /// Recalculates window positions and sizes based on the split tree
     pub fn layout(&mut self, position: Point, size: (usize, usize)) {
-        match self {
-            Split::Window(w) => {
-                w.position = position;
-                w.size = size;
-            }
-            Split::Horizontal { top, bottom, ratio } => {
-                // Reserve 1 row for the horizontal separator
-                let available_height = size.1.saturating_sub(1);
-                let split_y = (available_height as f32 * *ratio) as usize;
+        if let Split::Window(window) = self {
+            window.position = position;
+            window.size = size;
+            return;
+        }
+        if let Some(layout) = self.partition(position, size) {
+            let (first, second) = match self {
+                Self::Horizontal { top, bottom, .. } => (top, bottom),
+                Self::Vertical { left, right, .. } => (left, right),
+                Self::Window(_) => unreachable!("a leaf has no partition"),
+            };
+            first.layout(layout.first.0, layout.first.1);
+            second.layout(layout.second.0, layout.second.1);
+        }
+    }
 
-                top.layout(position, (size.0, split_y));
-                // Bottom window starts after the separator
-                bottom.layout(
-                    Point::new(position.x, position.y + split_y + 1),
-                    (size.0, available_height - split_y),
-                );
-            }
-            Split::Vertical { left, right, ratio } => {
-                // Reserve 1 column for the vertical separator
-                let available_width = size.0.saturating_sub(1);
-                let split_x = (available_width as f32 * *ratio) as usize;
+    /// Reserve one separator cell and assign the rounding remainder to the second child.
+    fn partition(&self, origin: Point, (width, height): (usize, usize)) -> Option<Partition> {
+        let (axis, extent, ratio) = match self {
+            Self::Window(_) => return None,
+            Self::Vertical { ratio, .. } => (DividerAxis::Vertical, width, *ratio),
+            Self::Horizontal { ratio, .. } => (DividerAxis::Horizontal, height, *ratio),
+        };
+        let available = extent.saturating_sub(1);
+        let first = (available as f32 * ratio) as usize;
+        let second = available.saturating_sub(first);
+        let (first_size, divider_origin, length, second_size) = match axis {
+            DividerAxis::Vertical => (
+                (first, height),
+                Point::new(origin.x.saturating_add(first), origin.y),
+                height,
+                (second, height),
+            ),
+            DividerAxis::Horizontal => (
+                (width, first),
+                Point::new(origin.x, origin.y.saturating_add(first)),
+                width,
+                (width, second),
+            ),
+        };
+        let divider = DividerSpan {
+            axis,
+            origin: divider_origin,
+            length,
+        };
+        Some(Partition {
+            first: (origin, first_size),
+            second: (divider.moved_by(1), second_size),
+            divider,
+        })
+    }
 
-                left.layout(position, (split_x, size.1));
-                // Right window starts after the separator
-                right.layout(
-                    Point::new(position.x + split_x + 1, position.y),
-                    (available_width - split_x, size.1),
-                );
-            }
+    fn child(&self, branch: SplitBranch) -> Option<&Split> {
+        match (self, branch) {
+            (Self::Window(_), _) => None,
+            (Self::Horizontal { top, .. }, SplitBranch::First)
+            | (Self::Vertical { left: top, .. }, SplitBranch::First) => Some(top),
+            (Self::Horizontal { bottom, .. }, SplitBranch::Second)
+            | (Self::Vertical { right: bottom, .. }, SplitBranch::Second) => Some(bottom),
         }
     }
 
@@ -1244,11 +1412,166 @@ pub struct WindowManager {
     presentation: WindowPresentation,
 }
 
+/// Track a document's ordered replacements against the view each sibling
+/// still displays. The rope snapshot shares its storage until text is changed.
+pub(crate) struct SiblingViews {
+    before: ropey::Rope,
+    edits: Vec<AppliedTextEdit>,
+    tabs: usize,
+    heights: Vec<usize>,
+}
+
+impl SiblingViews {
+    pub(crate) fn observe(&mut self, edit: AppliedTextEdit, before: &str, after: &str) {
+        if before.is_empty()
+            || after.is_empty()
+            || edit.end_char - edit.start_char == 1 && edit.new_char_len == 1
+        {
+            self.edits.push(edit);
+        } else {
+            self.edits
+                .extend(crate::editing::anchor_edits(edit.start_char, before, after));
+        }
+    }
+
+    fn offset(&self, start: usize) -> usize {
+        self.edits
+            .iter()
+            .fold(start, |n, edit| edit.transform(n, AnchorAffinity::Right))
+    }
+
+    /// Shift an unaffected line by offset alone. Typing in one window should
+    /// never require segmenting a huge Unicode line elsewhere in the document.
+    fn shifted_line(&self, row: usize, buffer: &Buffer) -> Option<usize> {
+        let line = self.before.get_line(row)?;
+        let mut start = self.before.line_to_char(row);
+        let mut end = start + line.len_chars();
+        for edit in &self.edits {
+            if edit.end_char >= start && edit.start_char <= end {
+                return None;
+            }
+            start = edit.transform(start, AnchorAffinity::Right);
+            end = edit.transform(end, AnchorAffinity::Right);
+        }
+        Some(buffer.contents_snapshot().char_to_line(start))
+    }
+
+    fn map(&self, row: usize, column: impl FnOnce(&str) -> usize, buffer: &Buffer) -> TextPosition {
+        let row = row.min(self.before.len_lines() - 1);
+        let text = self.before.line(row).to_string();
+        let line = trim_line_ending(&text);
+        let at = self.before.line_to_char(row) + grapheme_to_char(line, column(line));
+        buffer.char_idx_to_position(self.offset(at))
+    }
+}
+
+impl Window {
+    pub(crate) fn fit_height(&mut self, height: usize) {
+        let new_row = self.cy.min(height.saturating_sub(1));
+        if self.cy != new_row {
+            self.vtop = self.cursor_line() - new_row;
+            self.cy = new_row;
+            self.skipcol = 0;
+        }
+    }
+
+    fn follow_edits(&mut self, views: &SiblingViews, buffer: &Buffer, height: usize) {
+        let original = self.cursor_line();
+        let last_row = buffer.navigable_line_count().saturating_sub(1);
+        let row = if let Some(row) = views
+            .shifted_line(original, buffer)
+            .filter(|row| *row <= last_row)
+        {
+            row
+        } else {
+            let pos = views.map(original, |_| self.cx, buffer);
+            let row = pos.line.min(last_row);
+            let text = buffer.get(row).unwrap_or_default();
+            let line = trim_line_ending(&text);
+            let last = crate::unicode_utils::grapheme_len(line).saturating_sub(1);
+            self.cx = char_to_grapheme(line, pos.character).min(last);
+            if self.cursor_goal == CursorGoal::LineEnd {
+                self.cx = last;
+            } else if !views
+                .before
+                .get_line(original)
+                .is_some_and(|old| old == text.as_str())
+            {
+                self.cursor_goal =
+                    CursorGoal::DisplayCol(grapheme_to_column_with_tabs(line, self.cx, views.tabs));
+            }
+            row
+        };
+        let top = if self.skipcol == 0 {
+            let index = views
+                .before
+                .line_to_char(self.vtop.min(views.before.len_lines() - 1));
+            buffer.contents_snapshot().char_to_line(views.offset(index))
+        } else if let Some(top) = views.shifted_line(self.vtop, buffer) {
+            top
+        } else {
+            let pos = views.map(
+                self.vtop,
+                |line| column_to_grapheme_with_tabs(line, self.skipcol, views.tabs),
+                buffer,
+            );
+            let text = buffer.get(pos.line).unwrap_or_default();
+            let line = trim_line_ending(&text);
+            self.skipcol = grapheme_to_column_with_tabs(
+                line,
+                char_to_grapheme(line, pos.character),
+                views.tabs,
+            );
+            pos.line
+        };
+        self.vtop = top.min(row);
+        self.cy = row - self.vtop;
+        self.fit_height(height);
+    }
+}
+
+impl WindowManager {
+    pub(crate) fn track_siblings(
+        &self,
+        buffer: &Buffer,
+        tab_width: impl FnOnce() -> usize,
+        height: impl Fn(&Window) -> usize,
+    ) -> Option<SiblingViews> {
+        if matches!(self.root, Split::Window(_)) {
+            return None;
+        }
+        let index = self.active_window()?.buffer_index;
+        let heights = self
+            .windows()
+            .into_iter()
+            .filter(|w| !w.active && w.buffer_index == index)
+            .map(height)
+            .collect::<Vec<_>>();
+        (!heights.is_empty()).then(|| SiblingViews {
+            before: buffer.contents_snapshot(),
+            edits: Vec::new(),
+            tabs: tab_width(),
+            heights,
+        })
+    }
+
+    pub(crate) fn adjust_siblings(&mut self, buffer: &Buffer, views: SiblingViews) {
+        let index = self.active_window().expect("focused window").buffer_index;
+        for (window, &height) in self
+            .windows_mut()
+            .into_iter()
+            .filter(|w| !w.active && w.buffer_index == index)
+            .zip(&views.heights)
+        {
+            window.follow_edits(&views, buffer, height);
+        }
+    }
+}
+
 impl WindowManager {
     /// Creates a new WindowManager with a single window
     pub fn new(buffer_index: usize, terminal_size: (usize, usize)) -> Self {
-        let mut root = Split::Window(Window::new_with_id(
-            WindowId::next(),
+        let mut root = Split::Window(Window::new(
             buffer_index,
             Point::new(0, 0),
             (terminal_size.0, terminal_size.1.saturating_sub(2)), // Leave room for status/command line
@@ -1298,9 +1621,6 @@ impl WindowManager {
         if window_count == 0 {
             return None;
         }
-        for window in manager.root.windows_mut() {
-            window.id = WindowId::next();
-        }
         manager.set_active(snapshot.active_window_id.min(window_count - 1));
         Some(manager)
     }
@@ -1312,8 +1632,7 @@ impl WindowManager {
 
     /// Returns the currently active window (mutable)
     pub fn active_window_mut(&mut self) -> Option<&mut Window> {
-        let mut current_id = 0;
-        Self::get_window_mut_recursive(&mut self.root, &mut current_id, self.active_window_id)
+        self.window_at_index_mut(self.active_window_id)
     }
 
     /// Returns the stable identity of the active window.
@@ -1388,32 +1707,35 @@ impl WindowManager {
         }
     }
 
-    fn get_window_mut_recursive<'a>(
+    fn window_at_index_mut(&mut self, index: usize) -> Option<&mut Window> {
+        match Self::leaf_mut(&mut self.root, &mut 0, index)? {
+            Split::Window(window) => Some(window),
+            _ => None,
+        }
+    }
+
+    fn leaf_mut<'a>(
         node: &'a mut Split,
-        current_id: &mut usize,
-        target_id: usize,
-    ) -> Option<&'a mut Window> {
+        current: &mut usize,
+        index: usize,
+    ) -> Option<&'a mut Split> {
         match node {
-            Split::Window(window) => {
-                if *current_id == target_id {
-                    Some(window)
-                } else {
-                    *current_id += 1;
-                    None
-                }
+            Split::Window(_) => {
+                let selected = *current == index;
+                *current += 1;
+                selected.then_some(node)
             }
-            Split::Horizontal { top, bottom, .. } => {
-                if let Some(window) = Self::get_window_mut_recursive(top, current_id, target_id) {
-                    return Some(window);
-                }
-                Self::get_window_mut_recursive(bottom, current_id, target_id)
+            Split::Horizontal {
+                top: first,
+                bottom: second,
+                ..
             }
-            Split::Vertical { left, right, .. } => {
-                if let Some(window) = Self::get_window_mut_recursive(left, current_id, target_id) {
-                    return Some(window);
-                }
-                Self::get_window_mut_recursive(right, current_id, target_id)
-            }
+            | Split::Vertical {
+                left: first,
+                right: second,
+                ..
+            } => Self::leaf_mut(first, current, index)
+                .or_else(|| Self::leaf_mut(second, current, index)),
         }
     }
 
@@ -1454,8 +1776,7 @@ impl WindowManager {
         self.root.layout(position, size);
         if let WindowPresentation::Zoomed(id) = self.presentation {
             if let Some(index) = self.window_index(id) {
-                if let Some(window) = Self::get_window_mut_recursive(&mut self.root, &mut 0, index)
-                {
+                if let Some(window) = self.window_at_index_mut(index) {
                     window.position = position;
                     window.size = size;
                 }
@@ -1648,65 +1969,29 @@ impl WindowManager {
             return None;
         }
 
-        match node {
-            Split::Window(_) => None,
-            Split::Vertical { left, right, ratio } => {
-                let available_width = size.0.saturating_sub(1);
-                let split_x = (available_width as f32 * *ratio) as usize;
-                let separator_x = origin.x.saturating_add(split_x);
-                if x == separator_x {
-                    return Some(WindowDivider {
-                        axis: DividerAxis::Vertical,
-                        path: path.clone(),
-                        origin,
-                        size,
-                    });
-                }
-
-                let (branch, child, child_origin, child_size) = if x < separator_x {
-                    (SplitBranch::First, left.as_ref(), origin, (split_x, size.1))
-                } else {
-                    (
-                        SplitBranch::Second,
-                        right.as_ref(),
-                        Point::new(separator_x.saturating_add(1), origin.y),
-                        (available_width.saturating_sub(split_x), size.1),
-                    )
-                };
-                path.push(branch);
-                let found = Self::find_divider(child, child_origin, child_size, x, y, path);
-                path.pop();
-                found
-            }
-            Split::Horizontal { top, bottom, ratio } => {
-                let available_height = size.1.saturating_sub(1);
-                let split_y = (available_height as f32 * *ratio) as usize;
-                let separator_y = origin.y.saturating_add(split_y);
-                if y == separator_y {
-                    return Some(WindowDivider {
-                        axis: DividerAxis::Horizontal,
-                        path: path.clone(),
-                        origin,
-                        size,
-                    });
-                }
-
-                let (branch, child, child_origin, child_size) = if y < separator_y {
-                    (SplitBranch::First, top.as_ref(), origin, (size.0, split_y))
-                } else {
-                    (
-                        SplitBranch::Second,
-                        bottom.as_ref(),
-                        Point::new(origin.x, separator_y.saturating_add(1)),
-                        (size.0, available_height.saturating_sub(split_y)),
-                    )
-                };
-                path.push(branch);
-                let found = Self::find_divider(child, child_origin, child_size, x, y, path);
-                path.pop();
-                found
-            }
+        let layout = node.partition(origin, size)?;
+        let axis = layout.divider.axis;
+        if layout.divider.contains(x, y) {
+            return Some(WindowDivider {
+                axis,
+                path: path.clone(),
+                origin,
+                size,
+            });
         }
+        let in_first = match axis {
+            DividerAxis::Vertical => x < layout.divider.origin.x,
+            DividerAxis::Horizontal => y < layout.divider.origin.y,
+        };
+        let (branch, (origin, size)) = if in_first {
+            (SplitBranch::First, layout.first)
+        } else {
+            (SplitBranch::Second, layout.second)
+        };
+        path.push(branch);
+        let found = Self::find_divider(node.child(branch)?, origin, size, x, y, path);
+        path.pop();
+        found
     }
 
     fn find_divider_span(
@@ -1716,69 +2001,20 @@ impl WindowManager {
         path: &[SplitBranch],
         axis: DividerAxis,
     ) -> Option<DividerSpan> {
-        match node {
-            Split::Window(_) => None,
-            Split::Vertical { left, right, ratio } => {
-                let available_width = size.0.saturating_sub(1);
-                let split_x = (available_width as f32 * *ratio) as usize;
-                let separator_x = origin.x.saturating_add(split_x);
-
-                if let Some((branch, remaining)) = path.split_first() {
-                    let (child, child_origin, child_size) = match branch {
-                        SplitBranch::First => (left.as_ref(), origin, (split_x, size.1)),
-                        SplitBranch::Second => (
-                            right.as_ref(),
-                            Point::new(separator_x.saturating_add(1), origin.y),
-                            (available_width.saturating_sub(split_x), size.1),
-                        ),
-                    };
-                    return Self::find_divider_span(
-                        child,
-                        child_origin,
-                        child_size,
-                        remaining,
-                        axis,
-                    );
-                }
-
-                (axis == DividerAxis::Vertical && size.0 > 1 && size.1 > 0).then_some(DividerSpan {
-                    axis,
-                    origin: Point::new(separator_x, origin.y),
-                    length: size.1,
-                })
-            }
-            Split::Horizontal { top, bottom, ratio } => {
-                let available_height = size.1.saturating_sub(1);
-                let split_y = (available_height as f32 * *ratio) as usize;
-                let separator_y = origin.y.saturating_add(split_y);
-
-                if let Some((branch, remaining)) = path.split_first() {
-                    let (child, child_origin, child_size) = match branch {
-                        SplitBranch::First => (top.as_ref(), origin, (size.0, split_y)),
-                        SplitBranch::Second => (
-                            bottom.as_ref(),
-                            Point::new(origin.x, separator_y.saturating_add(1)),
-                            (size.0, available_height.saturating_sub(split_y)),
-                        ),
-                    };
-                    return Self::find_divider_span(
-                        child,
-                        child_origin,
-                        child_size,
-                        remaining,
-                        axis,
-                    );
-                }
-
-                (axis == DividerAxis::Horizontal && size.0 > 0 && size.1 > 1).then_some(
-                    DividerSpan {
-                        axis,
-                        origin: Point::new(origin.x, separator_y),
-                        length: size.0,
-                    },
-                )
-            }
+        let layout = node.partition(origin, size)?;
+        if let Some((branch, remaining)) = path.split_first() {
+            let (origin, size) = match branch {
+                SplitBranch::First => layout.first,
+                SplitBranch::Second => layout.second,
+            };
+            return Self::find_divider_span(node.child(*branch)?, origin, size, remaining, axis);
         }
+        let extent = match axis {
+            DividerAxis::Vertical => size.0,
+            DividerAxis::Horizontal => size.1,
+        };
+        (axis == layout.divider.axis && extent > 1 && layout.divider.length > 0)
+            .then_some(layout.divider)
     }
 
     fn divider_ratio_mut<'a>(
@@ -1804,76 +2040,48 @@ impl WindowManager {
         Self::divider_ratio_mut(child, remaining, axis)
     }
 
-    /// Splits the active window horizontally
+    /// Splits the active window horizontally.
     pub fn split_horizontal(&mut self, new_buffer_index: usize) -> Option<()> {
-        use crate::log;
-        log!(
-            "WindowManager::split_horizontal called with buffer {}",
-            new_buffer_index
-        );
-
-        // Get the current terminal bounds from the root split
-        let (origin, (width, height)) = self.layout_geometry()?;
-        log!("Terminal bounds: {}x{}", width, height);
-        log!("Active window id before split: {}", self.active_window_id);
-
-        let new_window_id = WindowId::next();
-        let new_root = self.split_node(
-            &self.root,
-            self.active_window_id,
-            new_window_id,
-            new_buffer_index,
-            true,
-        )?;
-        self.root = new_root;
-        self.root.layout(origin, (width, height));
-
-        // Update active window to the new window
-        let windows = self.root.windows();
-        log!("Window count after split: {}", windows.len());
-
-        // The new window should be the bottom one in the split we just created
-        // Since we're doing a depth-first traversal, it should be right after the original window
-        self.active_window_id += 1;
-        self.set_active(self.active_window_id);
-        log!("Active window id after split: {}", self.active_window_id);
-
-        Some(())
+        self.split_active(new_buffer_index, DividerAxis::Horizontal)
     }
 
-    /// Splits the active window vertically
+    /// Splits the active window vertically.
     pub fn split_vertical(&mut self, new_buffer_index: usize) -> Option<()> {
-        use crate::log;
-        log!(
-            "WindowManager::split_vertical called with buffer {}",
-            new_buffer_index
+        self.split_active(new_buffer_index, DividerAxis::Vertical)
+    }
+
+    fn split_active(&mut self, new_buffer_index: usize, axis: DividerAxis) -> Option<()> {
+        let (origin, size) = self.layout_geometry()?;
+        let leaf = Self::leaf_mut(&mut self.root, &mut 0, self.active_window_id)?;
+        let Split::Window(window) = leaf else {
+            return None;
+        };
+        let mut new_window = Window::new(new_buffer_index, window.position, window.size);
+        new_window.wrap = window.wrap;
+        new_window.markdown_tables = window.markdown_tables;
+        new_window.markdown_conceal = window.markdown_conceal;
+        new_window.jump_list = window.jump_list.clone();
+
+        let first = Box::new(Split::Window(window.clone()));
+        let second = Box::new(Split::Window(new_window));
+        *leaf = match axis {
+            DividerAxis::Horizontal => Split::Horizontal {
+                top: first,
+                bottom: second,
+                ratio: 0.5,
+            },
+            DividerAxis::Vertical => Split::Vertical {
+                left: first,
+                right: second,
+                ratio: 0.5,
+            },
+        };
+        self.root.layout(origin, size);
+        self.set_active(self.active_window_id + 1);
+        crate::log!(
+            "Split {axis:?}, active window {} with buffer {new_buffer_index}",
+            self.active_window_id
         );
-
-        // Get the current terminal bounds from the root split
-        let (origin, (width, height)) = self.layout_geometry()?;
-        log!("Active window id before split: {}", self.active_window_id);
-
-        let new_window_id = WindowId::next();
-        let new_root = self.split_node(
-            &self.root,
-            self.active_window_id,
-            new_window_id,
-            new_buffer_index,
-            false,
-        )?;
-        self.root = new_root;
-        self.root.layout(origin, (width, height));
-
-        // Update active window to the new window
-        let windows = self.root.windows();
-        log!("Window count after split: {}", windows.len());
-
-        // The new window should be the right one in the split we just created
-        // Since we're doing a depth-first traversal, it should be right after the original window
-        self.active_window_id += 1;
-        self.set_active(self.active_window_id);
-        log!("Active window id after split: {}", self.active_window_id);
-
         Some(())
     }
 
@@ -1905,36 +2113,8 @@ impl WindowManager {
             return None;
         }
 
-        let windows = self.root.windows();
-        let origin_x = windows.iter().map(|window| window.position.x).min()?;
-        let origin_y = windows.iter().map(|window| window.position.y).min()?;
-        let max_x = windows
-            .iter()
-            .map(|window| window.position.x.saturating_add(window.size.0))
-            .max()?;
-        let max_y = windows
-            .iter()
-            .map(|window| window.position.y.saturating_add(window.size.1))
-            .max()?;
-        let origin = Point::new(origin_x, origin_y);
-        let size = (
-            max_x.saturating_sub(origin_x),
-            max_y.saturating_sub(origin_y),
-        );
-
-        let placeholder = Split::Window(active_window.clone());
-        let root = std::mem::replace(&mut self.root, placeholder);
-        let (remaining, window) = match root.detach_window(active_id) {
-            Ok((Some(remaining), window)) => (remaining, window),
-            Ok((None, window)) => {
-                self.root = Split::Window(window);
-                return None;
-            }
-            Err(root) => {
-                self.root = *root;
-                return None;
-            }
-        };
+        let (origin, size) = self.layout_geometry()?;
+        let (remaining, window) = self.detach_active()?;
 
         self.root = match direction {
             Direction::Left => Split::Vertical {
@@ -1983,96 +2163,30 @@ impl WindowManager {
         // Get the terminal bounds before modification
         let (origin, (width, height)) = self.layout_geometry()?;
 
-        // Remove the window from the tree
-        if let Some(new_root) = self.remove_window(&self.root, self.active_window_id) {
-            self.root = new_root;
-            self.root.layout(origin, (width, height));
-
-            // Update active window ID
-            let new_window_count = self.root.windows().len();
-            if self.active_window_id >= new_window_count {
-                self.active_window_id = new_window_count - 1;
-            }
-            self.set_active(self.active_window_id);
-
-            log!("Window closed. New window count: {}", new_window_count);
-            Some(())
-        } else {
-            log!("Failed to close window");
-            None
-        }
+        let (mut remaining, _) = self.detach_active()?;
+        // Closing a split balances the surviving layout.
+        Self::balance_split(&mut remaining);
+        self.root = remaining;
+        self.root.layout(origin, (width, height));
+        self.set_active(self.active_window_id.min(window_count - 2));
+        log!("Window closed. New window count: {}", window_count - 1);
+        Some(())
     }
 
-    /// Removes a window from the split tree and returns the new root
-    fn remove_window(&self, node: &Split, target_id: usize) -> Option<Split> {
-        let mut current_id = 0;
-        self.remove_window_recursive(node, &mut current_id, target_id)
-    }
-
-    fn remove_window_recursive(
-        &self,
-        node: &Split,
-        current_id: &mut usize,
-        target_id: usize,
-    ) -> Option<Split> {
-        #[allow(clippy::only_used_in_recursion)]
-        let _ = &self; // Clippy false positive - we need &self for method access
-        match node {
-            Split::Window(_) => {
-                if *current_id == target_id {
-                    // This window should be removed - return None to signal removal
-                    *current_id += 1;
-                    None
-                } else {
-                    *current_id += 1;
-                    Some(node.clone())
-                }
+    fn detach_active(&mut self) -> Option<(Split, Window)> {
+        let active_window = self.active_window()?;
+        let active_id = active_window.id;
+        let placeholder = Split::Window(active_window.clone());
+        let root = std::mem::replace(&mut self.root, placeholder);
+        match root.detach_window(active_id) {
+            Ok((Some(remaining), window)) => Some((remaining, window)),
+            Ok((None, window)) => {
+                self.root = Split::Window(window);
+                None
             }
-            Split::Horizontal { top, bottom, .. } => {
-                let new_top = self.remove_window_recursive(top, current_id, target_id);
-                let new_bottom = self.remove_window_recursive(bottom, current_id, target_id);
-
-                match (new_top, new_bottom) {
-                    (Some(t), Some(b)) => {
-                        // Both children remain - keep the split
-                        Some(Split::Horizontal {
-                            top: Box::new(t),
-                            bottom: Box::new(b),
-                            ratio: 0.5, // Reset ratio for simplicity
-                        })
-                    }
-                    (Some(remaining), None) | (None, Some(remaining)) => {
-                        // One child was removed - replace this split with the remaining child
-                        Some(remaining)
-                    }
-                    (None, None) => {
-                        // Both children removed (shouldn't happen)
-                        None
-                    }
-                }
-            }
-            Split::Vertical { left, right, .. } => {
-                let new_left = self.remove_window_recursive(left, current_id, target_id);
-                let new_right = self.remove_window_recursive(right, current_id, target_id);
-
-                match (new_left, new_right) {
-                    (Some(l), Some(r)) => {
-                        // Both children remain - keep the split
-                        Some(Split::Vertical {
-                            left: Box::new(l),
-                            right: Box::new(r),
-                            ratio: 0.5, // Reset ratio for simplicity
-                        })
-                    }
-                    (Some(remaining), None) | (None, Some(remaining)) => {
-                        // One child was removed - replace this split with the remaining child
-                        Some(remaining)
-                    }
-                    (None, None) => {
-                        // Both children removed (shouldn't happen)
-                        None
-                    }
-                }
+            Err(root) => {
+                self.root = *root;
+                None
             }
         }
     }
@@ -2113,7 +2227,7 @@ impl WindowManager {
             window_info.3
         );
 
-        if Self::adjust_split_ratio(&mut self.root, active_id, direction, amount, window_info) {
+        if Self::adjust_split_ratio(&mut self.root, active_id, direction, amount) {
             // Recalculate layout after adjusting ratios
             self.root.layout(origin, (width, height));
             log!(
@@ -2234,195 +2348,34 @@ impl WindowManager {
         Some(())
     }
 
-    /// Adjust the split ratio for the window in the given direction
+    /// Adjusts the outermost split on the requested axis containing a valid leaf index.
     fn adjust_split_ratio(
         node: &mut Split,
-        target_id: usize,
-        direction: Direction,
-        amount: usize,
-        _window_info: (usize, usize, usize, usize),
-    ) -> bool {
-        let mut current_id = 0;
-        Self::adjust_split_ratio_recursive(node, &mut current_id, target_id, direction, amount)
-    }
-
-    fn adjust_split_ratio_recursive(
-        node: &mut Split,
-        current_id: &mut usize,
-        target_id: usize,
+        index: usize,
         direction: Direction,
         amount: usize,
     ) -> bool {
-        use crate::log;
-
-        match node {
-            Split::Window(_) => {
-                *current_id += 1;
-                false
+        let step = amount as f32 * 0.05;
+        let (first, second) = match (node, direction) {
+            (Split::Window(_), _) => return false,
+            (Split::Horizontal { ratio, .. }, Direction::Down)
+            | (Split::Vertical { ratio, .. }, Direction::Right) => {
+                *ratio = (*ratio + step).min(0.9);
+                return true;
             }
-            Split::Horizontal { top, bottom, ratio } => {
-                log!("Found horizontal split with ratio {}", ratio);
-
-                // Check if target window is in top
-                let subtree_start = *current_id;
-                let in_top = Self::window_in_subtree_from(top, subtree_start, target_id);
-
-                if in_top {
-                    log!(
-                        "Target window {} is in top half of horizontal split",
-                        target_id
-                    );
-                    // Target is in top, check if we should adjust this split
-                    match direction {
-                        Direction::Down => {
-                            // User wants to expand window downward, increase top size
-                            let new_ratio = (*ratio + amount as f32 * 0.05).min(0.9);
-                            log!("Expanding top window downward: {} -> {}", ratio, new_ratio);
-                            *ratio = new_ratio;
-                            return true; // Successfully adjusted
-                        }
-                        Direction::Up => {
-                            // User wants to shrink window upward, decrease top size
-                            let new_ratio = (*ratio - amount as f32 * 0.05).max(0.1);
-                            log!("Shrinking top window upward: {} -> {}", ratio, new_ratio);
-                            *ratio = new_ratio;
-                            return true; // Successfully adjusted
-                        }
-                        _ => {
-                            log!("Direction {:?} doesn't apply to horizontal split, searching subtree", direction);
-                            // Try to adjust within the top subtree
-                            let mut child_id = subtree_start;
-                            return Self::adjust_split_ratio_recursive(
-                                top,
-                                &mut child_id,
-                                target_id,
-                                direction,
-                                amount,
-                            );
-                        }
-                    }
-                }
-
-                *current_id = subtree_start + Self::count_windows(top);
-
-                let bottom_start = *current_id;
-                let in_bottom = Self::window_in_subtree_from(bottom, bottom_start, target_id);
-
-                if in_bottom {
-                    // Target is in bottom, check if we should adjust this split
-                    match direction {
-                        Direction::Up => {
-                            // User wants to expand window upward, decrease top size (increase bottom)
-                            *ratio = (*ratio - amount as f32 * 0.05).max(0.1);
-                            return true; // Successfully adjusted
-                        }
-                        Direction::Down => {
-                            // User wants to shrink window downward, increase top size (decrease bottom)
-                            *ratio = (*ratio + amount as f32 * 0.05).min(0.9);
-                            return true; // Successfully adjusted
-                        }
-                        _ => {
-                            // Try to adjust within the bottom subtree
-                            let mut child_id = bottom_start;
-                            return Self::adjust_split_ratio_recursive(
-                                bottom,
-                                &mut child_id,
-                                target_id,
-                                direction,
-                                amount,
-                            );
-                        }
-                    }
-                }
-
-                *current_id = bottom_start + Self::count_windows(bottom);
-                false
+            (Split::Horizontal { ratio, .. }, Direction::Up)
+            | (Split::Vertical { ratio, .. }, Direction::Left) => {
+                *ratio = (*ratio - step).max(0.1);
+                return true;
             }
-            Split::Vertical { left, right, ratio } => {
-                log!("Found vertical split with ratio {}", ratio);
-
-                // Check if target window is in left
-                let subtree_start = *current_id;
-                let in_left = Self::window_in_subtree_from(left, subtree_start, target_id);
-
-                if in_left {
-                    log!(
-                        "Target window {} is in left half of vertical split",
-                        target_id
-                    );
-                    // Target is in left, check if we should adjust this split
-                    match direction {
-                        Direction::Right => {
-                            // User wants to expand window rightward, increase left size
-                            let new_ratio = (*ratio + amount as f32 * 0.05).min(0.9);
-                            log!(
-                                "Expanding left window rightward: {} -> {}",
-                                ratio,
-                                new_ratio
-                            );
-                            *ratio = new_ratio;
-                            return true; // Successfully adjusted
-                        }
-                        Direction::Left => {
-                            // User wants to shrink window leftward, decrease left size
-                            let new_ratio = (*ratio - amount as f32 * 0.05).max(0.1);
-                            log!("Shrinking left window leftward: {} -> {}", ratio, new_ratio);
-                            *ratio = new_ratio;
-                            return true; // Successfully adjusted
-                        }
-                        _ => {
-                            log!(
-                                "Direction {:?} doesn't apply to vertical split, searching subtree",
-                                direction
-                            );
-                            // Try to adjust within the left subtree
-                            let mut child_id = subtree_start;
-                            return Self::adjust_split_ratio_recursive(
-                                left,
-                                &mut child_id,
-                                target_id,
-                                direction,
-                                amount,
-                            );
-                        }
-                    }
-                }
-
-                *current_id = subtree_start + Self::count_windows(left);
-
-                let right_start = *current_id;
-                let in_right = Self::window_in_subtree_from(right, right_start, target_id);
-
-                if in_right {
-                    // Target is in right, check if we should adjust this split
-                    match direction {
-                        Direction::Left => {
-                            // User wants to expand window leftward, decrease left size (increase right)
-                            *ratio = (*ratio - amount as f32 * 0.05).max(0.1);
-                            return true; // Successfully adjusted
-                        }
-                        Direction::Right => {
-                            // User wants to shrink window rightward, increase left size (decrease right)
-                            *ratio = (*ratio + amount as f32 * 0.05).min(0.9);
-                            return true; // Successfully adjusted
-                        }
-                        _ => {
-                            // Try to adjust within the right subtree
-                            let mut child_id = right_start;
-                            return Self::adjust_split_ratio_recursive(
-                                right,
-                                &mut child_id,
-                                target_id,
-                                direction,
-                                amount,
-                            );
-                        }
-                    }
-                }
-
-                *current_id = right_start + Self::count_windows(right);
-                false
-            }
+            (Split::Horizontal { top, bottom, .. }, _) => (top, bottom),
+            (Split::Vertical { left, right, .. }, _) => (left, right),
+        };
+        let count = Self::count_windows(first);
+        if index < count {
+            Self::adjust_split_ratio(first, index, direction, amount)
+        } else {
+            Self::adjust_split_ratio(second, index - count, direction, amount)
         }
     }
 
@@ -2435,34 +2388,6 @@ impl WindowManager {
                 right: bottom,
                 ..
             } => Self::count_windows(top) + Self::count_windows(bottom),
-        }
-    }
-
-    fn window_in_subtree_from(node: &Split, start_id: usize, target_id: usize) -> bool {
-        let mut current_id = start_id;
-        Self::window_in_subtree(node, &mut current_id, target_id)
-    }
-
-    /// Check if a window with the given ID is in the subtree
-    fn window_in_subtree(node: &Split, current_id: &mut usize, target_id: usize) -> bool {
-        match node {
-            Split::Window(_) => {
-                let found = *current_id == target_id;
-                *current_id += 1;
-                found
-            }
-            Split::Horizontal { top, bottom, .. } => {
-                if Self::window_in_subtree(top, current_id, target_id) {
-                    return true;
-                }
-                Self::window_in_subtree(bottom, current_id, target_id)
-            }
-            Split::Vertical { left, right, .. } => {
-                if Self::window_in_subtree(left, current_id, target_id) {
-                    return true;
-                }
-                Self::window_in_subtree(right, current_id, target_id)
-            }
         }
     }
 
@@ -2638,130 +2563,5 @@ impl WindowManager {
             Point::new(min_x, min_y),
             (max_x.saturating_sub(min_x), max_y.saturating_sub(min_y)),
         ))
-    }
-
-    /// Helper method to split a node in the tree
-    fn split_node(
-        &self,
-        node: &Split,
-        target_window_id: usize,
-        new_window_id: WindowId,
-        new_buffer_index: usize,
-        horizontal: bool,
-    ) -> Option<Split> {
-        let mut current_id = 0;
-        self.split_node_recursive(
-            node,
-            &mut current_id,
-            target_window_id,
-            new_window_id,
-            new_buffer_index,
-            horizontal,
-        )
-    }
-
-    fn split_node_recursive(
-        &self,
-        node: &Split,
-        current_id: &mut usize,
-        target_window_id: usize,
-        new_window_id: WindowId,
-        new_buffer_index: usize,
-        horizontal: bool,
-    ) -> Option<Split> {
-        #[allow(clippy::only_used_in_recursion)]
-        let _ = &self; // Clippy false positive - we need &self for method access
-        use crate::log;
-        match node {
-            Split::Window(window) => {
-                log!(
-                    "split_node_recursive: Checking window {} (target: {})",
-                    *current_id,
-                    target_window_id
-                );
-                if *current_id == target_window_id {
-                    log!("  Found target window to split!");
-                    *current_id += 1;
-                    // This is the window to split
-                    let mut new_window = Window::new_with_id(
-                        new_window_id,
-                        new_buffer_index,
-                        window.position,
-                        window.size,
-                    );
-                    new_window.active = false;
-                    new_window.wrap = window.wrap;
-                    new_window.markdown_tables = window.markdown_tables;
-                    new_window.markdown_conceal = window.markdown_conceal;
-                    new_window.jump_list = window.jump_list.clone();
-
-                    let mut old_window = window.clone();
-                    old_window.active = false;
-
-                    if horizontal {
-                        Some(Split::Horizontal {
-                            top: Box::new(Split::Window(old_window)),
-                            bottom: Box::new(Split::Window(new_window)),
-                            ratio: 0.5,
-                        })
-                    } else {
-                        Some(Split::Vertical {
-                            left: Box::new(Split::Window(old_window)),
-                            right: Box::new(Split::Window(new_window)),
-                            ratio: 0.5,
-                        })
-                    }
-                } else {
-                    *current_id += 1;
-                    Some(Split::Window(window.clone()))
-                }
-            }
-            Split::Horizontal { top, bottom, ratio } => {
-                let new_top = self.split_node_recursive(
-                    top,
-                    current_id,
-                    target_window_id,
-                    new_window_id,
-                    new_buffer_index,
-                    horizontal,
-                )?;
-                let new_bottom = self.split_node_recursive(
-                    bottom,
-                    current_id,
-                    target_window_id,
-                    new_window_id,
-                    new_buffer_index,
-                    horizontal,
-                )?;
-                Some(Split::Horizontal {
-                    top: Box::new(new_top),
-                    bottom: Box::new(new_bottom),
-                    ratio: *ratio,
-                })
-            }
-            Split::Vertical { left, right, ratio } => {
-                let new_left = self.split_node_recursive(
-                    left,
-                    current_id,
-                    target_window_id,
-                    new_window_id,
-                    new_buffer_index,
-                    horizontal,
-                )?;
-                let new_right = self.split_node_recursive(
-                    right,
-                    current_id,
-                    target_window_id,
-                    new_window_id,
-                    new_buffer_index,
-                    horizontal,
-                )?;
-                Some(Split::Vertical {
-                    left: Box::new(new_left),
-                    right: Box::new(new_right),
-                    ratio: *ratio,
-                })
-            }
-        }
     }
 }

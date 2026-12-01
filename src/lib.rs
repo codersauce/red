@@ -13,6 +13,7 @@
 
 #![recursion_limit = "256"]
 
+mod action;
 pub mod agent_check;
 pub mod agent_conversation;
 pub mod agent_tools;
@@ -30,10 +31,14 @@ mod comment;
 pub mod config;
 pub mod copilot;
 pub mod dispatcher;
+mod download;
 pub mod editing;
 pub mod editor;
 pub mod explore;
+mod file_io;
 pub mod formatter;
+mod framing;
+mod grammar;
 pub mod headless;
 pub mod highlighter;
 mod indent;
@@ -48,10 +53,14 @@ pub mod lsp;
 pub mod matchit;
 pub mod notification;
 pub mod onboarding;
+mod perf;
 pub mod plugin;
+mod plugin_contract;
 pub mod preferences;
+mod private_storage;
 mod self_check;
 pub mod session;
+mod session_ipc;
 pub mod splash;
 pub mod sync;
 pub mod syntax_indent;
@@ -68,48 +77,18 @@ pub mod update;
 pub mod utils;
 pub mod whats_new;
 pub mod window;
+mod workspace_access;
 mod workspace_paths;
 
 // Test utilities for integration tests
 #[doc(hidden)]
 pub mod test_utils;
 
-use once_cell::sync::OnceCell;
-
-pub use logger::Logger;
+#[doc(hidden)]
+pub use editor::plugin_fixture::run_plugin_worker;
+pub use logger::{Logger, LOGGER};
 pub use lsp::{LspManager, RealLspClient};
 #[doc(hidden)]
-pub use self_check::{run as run_self_check, SelfCheckReport};
-
-#[allow(unused)]
-pub static LOGGER: OnceCell<Option<Logger>> = OnceCell::new();
-
-#[macro_export]
-macro_rules! log {
-    ($($arg:tt)*) => {
-        {
-            if let Some(logger) = $crate::LOGGER
-                .get_or_init(|| $crate::Logger::try_new("red.log").ok())
-                .as_ref()
-            {
-                let log_message = format!($($arg)*);
-                logger.log(&log_message);
-            }
-        }
-    };
-}
-
-#[macro_export]
-macro_rules! log_warn {
-    ($($arg:tt)*) => {
-        {
-            if let Some(logger) = $crate::LOGGER
-                .get_or_init(|| $crate::Logger::try_new("red.log").ok())
-                .as_ref()
-            {
-                let log_message = format!($($arg)*);
-                logger.log_with_level($crate::logger::LogLevel::Warn, &log_message);
-            }
-        }
-    };
-}
+pub use self_check::{
+    run as run_self_check, run_with_typecheck as run_self_check_with_typecheck, SelfCheckReport,
+};

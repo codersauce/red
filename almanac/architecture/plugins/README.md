@@ -59,7 +59,7 @@ Use [Resource Ownership](resource-ownership) when plugin work touches panels, wo
 
 [Command Discovery And Dispatch](../commands/command-discovery) covers plugin command metadata, palette rows, colon command collisions, keymap shortcuts, command routing, and panel-global command scope.
 
-[Bundled Husk Plugins](../../concepts/plugins/bundled-husk-plugins) explains how shipped plugins relate to embedded runtime assets and pure Husk packages. [Callback-Scoped Dialogs](../../concepts/plugins/callback-scoped-dialogs) explains the handle-based picker and composer model used by plugin callbacks.
+[Bundled Lua Plugins](../../concepts/plugins/bundled-lua-plugins) explains how shipped plugins relate to embedded runtime assets and pure Husk packages. [Callback-Scoped Dialogs](../../concepts/plugins/callback-scoped-dialogs) explains the handle-based picker and composer model used by plugin callbacks.
 
 Use [Git Workspace](git-workspace) when changing the bundled Git dashboard,
 status polling, structured diffs, gutter signs, hunk actions, commit buffers,

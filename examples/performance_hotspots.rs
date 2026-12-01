@@ -1075,7 +1075,7 @@ fn benchmark_json_conversion() -> serde_json::Value {
 
     let started = Instant::now();
     for payload in payloads {
-        black_box(husk_runtime::Value::from_json(black_box(payload)));
+        black_box(husk::HostValue::from_json(black_box(payload)));
     }
     report("husk_json_conversion", started, JSON_CONVERSIONS)
 }
@@ -2306,13 +2306,13 @@ fn benchmark_tree_panel_selection() -> Result<serde_json::Value> {
         })
         .collect::<Vec<_>>();
     let model = TreePanelModel::from_husk_values(&[
-        husk_runtime::Value::String("/repo".to_string()),
-        husk_runtime::Value::from_json(json!([{ "path": ".", "entries": entries }])),
-        husk_runtime::Value::from_json(json!(["."])),
-        husk_runtime::Value::from_json(json!([])),
-        husk_runtime::Value::from_json(json!([])),
-        husk_runtime::Value::String(String::new()),
-        husk_runtime::Value::from_json(json!([])),
+        husk::HostValue::String("/repo".to_string()),
+        husk::HostValue::from_json(json!([{ "path": ".", "entries": entries }])),
+        husk::HostValue::from_json(json!(["."])),
+        husk::HostValue::from_json(json!([])),
+        husk::HostValue::from_json(json!([])),
+        husk::HostValue::String(String::new()),
+        husk::HostValue::from_json(json!([])),
     ])?;
     let mut panels = PanelManager::default();
     panels.create_panel("tree".to_string(), PanelConfig::default());

@@ -4,8 +4,8 @@
     {
       "version": "0.23.0",
       "kind": "introduced",
-      "symbols": ["OpenThemeBrowser"],
-      "migration_note": "docs/PLUGIN_API.md#theme-browser"
+      "symbols": ["OpenThemeBrowser", "red-plugin.toml plugin.entry Lua", "Red Lua SDK", "semantic_profile", "HostValue"],
+      "migration_note": "docs/PLUGIN_API.md#host-api-0230"
     },
     {
       "version": "0.22.0",

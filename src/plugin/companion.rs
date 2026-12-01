@@ -1,6 +1,6 @@
 //! Lazy, supervised native companion processes for trusted external plugins.
 //!
-//! A companion is started only after its owning Husk plugin issues its first RPC
+//! A companion is started only after its owning plugin issues its first RPC
 //! request. Messages are newline-delimited JSON with bounded frame sizes. Red supplies
 //! monotonically increasing request IDs, enforces timeouts, validates response
 //! ownership, and tears children down with the editor.
@@ -17,13 +17,13 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
+    io::{AsyncReadExt as _, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::Mutex,
     time::timeout,
 };
 
-use super::package::{PluginId, PluginPackageManager, PluginPackageManifest};
+use super::package::{PluginId, PluginPackageManager};
 
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
@@ -100,41 +100,53 @@ impl CompanionManager {
                 progress: Vec::new(),
             });
         }
-        if !self.processes.contains_key(&owner) {
-            let process = self.spawn(&owner).await?;
-            self.processes.insert(owner.clone(), process);
+        if let Some(process) = self.processes.get_mut(&owner) {
+            if process.child.try_wait()?.is_some() {
+                self.processes.remove(&owner);
+            }
         }
-        let process = self
-            .processes
-            .get_mut(&owner)
-            .ok_or_else(|| anyhow::anyhow!("companion process disappeared"))?;
-        let request_id = process.next_request_id;
-        process.next_request_id = process.next_request_id.saturating_add(1).max(1);
-        let frame = serde_json::to_vec(&CompanionRequest {
+        let request_id = self.processes.get(&owner).map_or(1, |p| p.next_request_id);
+        let frame = crate::framing::json_line(&CompanionRequest {
             id: request_id,
             method,
             params: &params,
         })?;
         anyhow::ensure!(
-            frame.len() <= MAX_FRAME_BYTES,
+            frame.len() <= MAX_FRAME_BYTES + 1,
             "companion request exceeds {MAX_FRAME_BYTES} bytes"
         );
-        process.stdin.write_all(&frame).await?;
-        process.stdin.write_all(b"\n").await?;
-        process.stdin.flush().await?;
-
+        // The request owns its stream until it receives a terminal response.
+        // Cancellation drops the child (kill_on_drop), so a later request
+        // cannot consume an earlier request's progress or terminal frame.
+        let mut process = match self.processes.remove(&owner) {
+            Some(process) => process,
+            None => self.spawn(&owner).await?,
+        };
+        process.next_request_id = request_id.saturating_add(1);
         let duration = timeout_duration.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
-        let response = timeout(duration, read_response(process, request_id)).await;
-        match response {
-            Ok(result) => result,
+        let terminal = timeout(duration, async {
+            crate::framing::write_frame(&mut process.stdin, &frame).await?;
+            read_response(&mut process, request_id).await
+        })
+        .await;
+        let response = match terminal {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                let _ = process.stop().await;
+                return Err(error);
+            }
             Err(_) => {
-                self.stop(&owner).await?;
+                process.stop().await?;
                 anyhow::bail!(
                     "companion request `{method}` timed out after {} ms",
                     duration.as_millis()
                 )
             }
+        };
+        if response.reusable {
+            self.processes.insert(owner, process);
         }
+        response.result
     }
 
     /// Stops all children owned by this editor instance.
@@ -146,12 +158,8 @@ impl CompanionManager {
     }
 
     async fn spawn(&self, owner: &PluginId) -> Result<CompanionProcess> {
-        let installed = self
-            .packages
-            .installed(owner)?
-            .ok_or_else(|| anyhow::anyhow!("plugin `{owner}` is not installed"))?;
+        let (installed, manifest) = self.packages.require_package(owner)?;
         anyhow::ensure!(installed.enabled, "plugin `{owner}` is disabled");
-        let manifest = PluginPackageManifest::load(&installed.package_root)?;
         let command = manifest
             .companion_command(&installed.package_root)
             .ok_or_else(|| {
@@ -163,7 +171,7 @@ impl CompanionManager {
             .await
             .with_context(|| format!("failed to create {}", data_dir.display()))?;
 
-        let mut child = Command::new(&command)
+        let child = Command::new(&command)
             .current_dir(&installed.package_root)
             .env("RED_PLUGIN_ID", owner.as_str())
             .env("RED_PLUGIN_PROTOCOL", "1")
@@ -179,6 +187,19 @@ impl CompanionManager {
                     command.display()
                 )
             })?;
+        CompanionProcess::new(child)
+    }
+
+    async fn stop(&mut self, owner: &PluginId) -> Result<()> {
+        let Some(process) = self.processes.remove(owner) else {
+            return Ok(());
+        };
+        process.stop().await
+    }
+}
+
+impl CompanionProcess {
+    fn new(mut child: Child) -> Result<Self> {
         let stdin = child
             .stdin
             .take()
@@ -216,31 +237,35 @@ impl CompanionManager {
         })
     }
 
-    async fn stop(&mut self, owner: &PluginId) -> Result<()> {
-        let Some(mut process) = self.processes.remove(owner) else {
-            return Ok(());
-        };
-        if process.child.try_wait()?.is_none() {
-            process.child.start_kill()?;
-            let _ = timeout(Duration::from_secs(2), process.child.wait()).await;
+    async fn stop(mut self) -> Result<()> {
+        if self.child.try_wait()?.is_none() {
+            self.child.start_kill()?;
+            let _ = timeout(Duration::from_secs(2), self.child.wait()).await;
         }
         Ok(())
     }
 }
 
+struct TerminalResponse {
+    result: Result<CompanionCallResult>,
+    reusable: bool,
+}
+
 async fn read_response(
     process: &mut CompanionProcess,
     request_id: u64,
-) -> Result<CompanionCallResult> {
+) -> Result<TerminalResponse> {
     let mut progress = Vec::new();
+    let mut line = Vec::new();
     loop {
-        let mut line = Vec::new();
-        let read = process
-            .stdout
-            .read_until(b'\n', &mut line)
+        line.clear();
+        let end = crate::framing::read_line(&mut process.stdout, &mut line, MAX_FRAME_BYTES)
             .await
             .context("failed to read companion response")?;
-        if read == 0 {
+        if end == crate::framing::LineEnd::Limit {
+            anyhow::bail!("companion response exceeds {MAX_FRAME_BYTES} bytes");
+        }
+        if line.is_empty() {
             let diagnostics = process.diagnostics.lock().await;
             let message = String::from_utf8_lossy(&diagnostics).trim().to_string();
             if message.is_empty() {
@@ -248,10 +273,6 @@ async fn read_response(
             }
             anyhow::bail!("companion exited before responding: {message}");
         }
-        anyhow::ensure!(
-            line.len() <= MAX_FRAME_BYTES,
-            "companion response exceeds {MAX_FRAME_BYTES} bytes"
-        );
         let response: CompanionResponse =
             serde_json::from_slice(&line).context("companion returned invalid JSON")?;
         anyhow::ensure!(
@@ -263,13 +284,19 @@ async fn read_response(
             progress.push(value);
             continue;
         }
-        if let Some(error) = response.error {
-            let code = error.code.unwrap_or_else(|| "companion_error".to_string());
-            anyhow::bail!("{code}: {}", error.message);
-        }
-        return Ok(CompanionCallResult {
-            result: response.result,
-            progress,
+        let result = match response.error {
+            Some(error) => {
+                let code = error.code.as_deref().unwrap_or("companion_error");
+                Err(anyhow::anyhow!("{code}: {}", error.message))
+            }
+            None => Ok(CompanionCallResult {
+                result: response.result,
+                progress,
+            }),
+        };
+        return Ok(TerminalResponse {
+            result,
+            reusable: end == crate::framing::LineEnd::Newline,
         });
     }
 }
@@ -292,6 +319,72 @@ fn ensure_executable_in_package(command: &Path, package_root: &Path) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_terminal_responses_allow_companion_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = CompanionManager::new(dir.path());
+        let owner = PluginId::parse("test").unwrap();
+        let process = |script: &str| {
+            let child = Command::new("sh")
+                .args(["-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            CompanionProcess::new(child).unwrap()
+        };
+        let script = format!(
+            r#"read -r request
+            echo '{{"id":1,"error":{{"message":"unavailable"}}}}'
+            read -r request
+            echo '{{"id":2,"progress":1}}'
+            echo '{{"id":2,"result":2}}'
+            read -r request
+            printf '{{"id":3,"progress":"%{MAX_FRAME_BYTES}s"}}\n' x
+            echo '{{"id":3,"result":3}}'
+        "#
+        );
+        manager.processes.insert(owner.clone(), process(&script));
+        let err = manager
+            .call("test", "first", Value::Null, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "companion_error: unavailable");
+        let result = manager
+            .call("test", "second", Value::Null, None)
+            .await
+            .unwrap();
+        assert_eq!(result.progress, vec![Value::from(1)]);
+        assert_eq!(result.result, 2);
+        let err = manager
+            .call("test", "third", Value::Null, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        assert!(manager.processes.is_empty());
+
+        manager.processes.insert(
+            owner.clone(),
+            process(r#"read request; printf '{"id":1,"result":4}'"#),
+        );
+        let final_reply = manager
+            .call("test", "last", Value::Null, None)
+            .await
+            .unwrap();
+        assert_eq!(final_reply.result, 4);
+        assert!(manager.processes.is_empty());
+
+        manager
+            .processes
+            .insert(owner, process("read request; read next"));
+        let call = manager.call("test", "cancel", Value::Null, None);
+        assert!(timeout(Duration::from_millis(20), call).await.is_err());
+        assert!(manager.processes.is_empty());
+    }
 
     #[test]
     fn companion_paths_cannot_escape_the_package() {

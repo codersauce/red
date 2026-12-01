@@ -1,0 +1,29 @@
+struct BufferSummary {
+    id: i64,
+    name: String,
+}
+
+struct BufferList {
+    buffers: [BufferSummary],
+}
+
+#[red::command(name = "HuskBuffers", title = "Choose an open buffer")]
+fn show_buffers() {
+    red::request("GetEditorInfo", buffers_loaded);
+}
+
+fn buffers_loaded(info: BufferList) {
+    let items: [PickerItem] = [];
+    for buffer in info.buffers {
+        items = red::push(items, PickerItem {
+            id: "buffer:" + buffer.id,
+            label: buffer.name,
+            data: buffer.id,
+        });
+    }
+    red::execute("OpenPicker", "Open buffers", items, PickerOptions {}, PickerHandlers {
+        selected: |item: PickerItem| {
+            red::execute("OpenBufferById", item.data);
+        },
+    });
+}

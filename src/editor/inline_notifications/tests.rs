@@ -429,11 +429,10 @@ async fn inline_completion_jump_commits_an_in_progress_insert_before_switching_b
     let mut editor = editor();
     start(&mut editor, "first", "one", 0);
     editor.park_inline_assist();
-    editor.buffer_manager.add_buffer(Buffer::new(
+    editor.add_test_buffer(Buffer::new(
         Some("/workspace/other.c".into()),
         "other\n".into(),
     ));
-    editor.sync_to_window();
     action(&mut editor, Action::EnterMode(Mode::Insert)).await;
     action(&mut editor, Action::InsertCharAtCursorPos('x')).await;
     finish(&mut editor, "one", None);

@@ -248,11 +248,11 @@ impl Editor {
         );
     }
 
-    pub(super) fn report_save_failure(&mut self, message: String) {
-        let id = self.current_buffer().id();
+    pub(super) fn report_save_failure(&mut self, index: usize, message: String) {
+        let id = self.buffer_manager[index].id();
         self.report_issue(
             format!("save:{}", id.as_u64()),
-            format!("{} was not saved: {message}. Retry :w, use :saveas <file>, or discard the buffer deliberately.", self.current_buffer().name()),
+            format!("{} was not saved: {message}. Retry :w, use :saveas <file>, or discard the buffer deliberately.", self.buffer_manager[index].name()),
         );
         self.set_notification_message(Severity::Error, Some(message));
     }
@@ -980,7 +980,7 @@ mod tests {
             recovered.notifications.inbox_counts(Instant::now()).total,
             2
         );
-        recovered.buffer_manager.set_active_index(1);
+        recovered.select_buffer(1);
         recovered
             .test_execute_production_action(Action::DeleteBuffer(true))
             .await

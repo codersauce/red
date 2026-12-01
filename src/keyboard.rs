@@ -239,7 +239,9 @@ pub(crate) fn modal_key(key: KeyEvent) -> Option<vimlet::Key> {
 pub(crate) fn prompt_key(event: &crossterm::event::Event) -> Option<vimlet::Key> {
     use crossterm::event::{Event, KeyEventKind};
     match event {
-        Event::Paste(text) => Some(vimlet::Key::Text(text.clone())),
+        Event::Paste(text) => Some(vimlet::Key::Text(crate::unicode_utils::first_prompt_line(
+            text,
+        ))),
         Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
             KeyCode::BackTab => Some(vimlet::Key::Named("BackTab".into())),
             _ => modal_key(*key),

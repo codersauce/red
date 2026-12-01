@@ -12,14 +12,7 @@ pub struct AgentModelSelection {
     pub effort: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentModelInfo {
-    pub model: String,
-    #[serde(default)]
-    pub provider: Option<String>,
-    #[serde(default)]
-    pub effort: Option<String>,
-}
+pub use crate::agent_conversation::AgentModelInfo;
 
 impl AgentModelInfo {
     pub(super) fn from_response(value: &Value) -> Option<Self> {

@@ -1,0 +1,7 @@
+{
+  "buffers": [
+    { "name": "first.rs" },
+    { "name": "snow.lua", "text": "雪" }
+  ],
+  "steps": [ { "key": "s" }, { "key": "n" }, { "key": "Enter" } ]
+}

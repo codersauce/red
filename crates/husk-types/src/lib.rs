@@ -670,7 +670,8 @@ fn validate_function_set(functions: &[FunctionDescriptor]) -> Result<(), Descrip
     Ok(())
 }
 
-fn validate_identifier(name: &str, kind: &'static str) -> Result<(), DescriptorError> {
+/// Validate an identifier crossing a typed module boundary.
+pub fn validate_identifier(name: &str, kind: &'static str) -> Result<(), DescriptorError> {
     let mut characters = name.chars();
     let valid_start = characters
         .next()

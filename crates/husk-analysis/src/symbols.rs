@@ -3,10 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use husk_ast::{
-    EnumVariantFields, ExternItemKind, File, Ident, ImplItemKind, ItemKind, Pattern, PatternKind,
-    TypeExpr, TypeExprKind,
-};
+use husk_ast::{EnumVariantFields, ExternItemKind, File, Ident, ImplItemKind, ItemKind, TypeExpr};
 use husk_semantic::{ReferenceKind, SemanticResult};
 
 /// A language-level symbol category.
@@ -62,6 +59,7 @@ pub(crate) fn extract_symbols(
     source: &str,
     file: &File,
     semantic: &SemanticResult,
+    local_syntax: &husk_semantic::NavigationSyntax,
 ) -> (Vec<Symbol>, Vec<SymbolOccurrence>) {
     let module = module_name(path, module_path);
     let context = SymbolContext {
@@ -99,7 +97,7 @@ pub(crate) fn extract_symbols(
                     function_detail(
                         &name.name,
                         params.iter().map(|parameter| {
-                            (parameter.name.name.as_str(), type_name(&parameter.ty))
+                            (parameter.name.name.as_str(), parameter.ty.to_string())
                         }),
                         ret_type.as_ref(),
                     ),
@@ -107,23 +105,12 @@ pub(crate) fn extract_symbols(
                 for type_parameter in type_params {
                     push_nested_symbol(
                         &mut symbols,
-                        source,
-                        &module,
+                        &context,
+                        None,
                         &name.name,
                         &type_parameter.name,
                         SymbolKind::TypeParameter,
                         "type parameter".to_string(),
-                    );
-                }
-                for parameter in params {
-                    push_nested_symbol(
-                        &mut symbols,
-                        source,
-                        &module,
-                        &name.name,
-                        &parameter.name,
-                        SymbolKind::Parameter,
-                        format!("{}: {}", parameter.name.name, type_name(&parameter.ty)),
                     );
                 }
             }
@@ -144,8 +131,8 @@ pub(crate) fn extract_symbols(
                 for parameter in type_params {
                     push_nested_symbol(
                         &mut symbols,
-                        source,
-                        &module,
+                        &context,
+                        None,
                         &name.name,
                         parameter,
                         SymbolKind::TypeParameter,
@@ -155,12 +142,12 @@ pub(crate) fn extract_symbols(
                 for field in fields {
                     push_nested_symbol(
                         &mut symbols,
-                        source,
-                        &module,
+                        &context,
+                        None,
                         &name.name,
                         &field.name,
                         SymbolKind::Field,
-                        format!("{}: {}", field.name.name, type_name(&field.ty)),
+                        format!("{}: {}", field.name.name, field.ty),
                     );
                 }
             }
@@ -181,8 +168,8 @@ pub(crate) fn extract_symbols(
                 for parameter in type_params {
                     push_nested_symbol(
                         &mut symbols,
-                        source,
-                        &module,
+                        &context,
+                        None,
                         &name.name,
                         parameter,
                         SymbolKind::TypeParameter,
@@ -198,7 +185,11 @@ pub(crate) fn extract_symbols(
                             "{}::{}({})",
                             name.name,
                             variant.name.name,
-                            types.iter().map(type_name).collect::<Vec<_>>().join(", ")
+                            types
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         ),
                         EnumVariantFields::Struct(fields) => format!(
                             "{}::{} {{ {} }}",
@@ -206,19 +197,15 @@ pub(crate) fn extract_symbols(
                             variant.name.name,
                             fields
                                 .iter()
-                                .map(|field| format!(
-                                    "{}: {}",
-                                    field.name.name,
-                                    type_name(&field.ty)
-                                ))
+                                .map(|field| format!("{}: {}", field.name.name, field.ty))
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         ),
                     };
                     push_nested_symbol(
                         &mut symbols,
-                        source,
-                        &module,
+                        &context,
+                        None,
                         &name.name,
                         &variant.name,
                         SymbolKind::Variant,
@@ -233,7 +220,7 @@ pub(crate) fn extract_symbols(
                 name,
                 item.span.range.clone(),
                 SymbolKind::TypeAlias,
-                format!("type {} = {}", name.name, type_name(ty)),
+                format!("type {} = {}", name.name, ty),
             ),
             ItemKind::Trait(definition) => {
                 push_symbol(
@@ -249,15 +236,15 @@ pub(crate) fn extract_symbols(
                     let husk_ast::TraitItemKind::Method(method) = &trait_item.kind;
                     push_nested_symbol(
                         &mut symbols,
-                        source,
-                        &module,
+                        &context,
+                        Some(&trait_item.span),
                         &definition.name.name,
                         &method.name,
                         SymbolKind::Method,
                         function_detail(
                             &method.name.name,
                             method.params.iter().map(|parameter| {
-                                (parameter.name.name.as_str(), type_name(&parameter.ty))
+                                (parameter.name.name.as_str(), parameter.ty.to_string())
                             }),
                             method.ret_type.as_ref(),
                         ),
@@ -265,32 +252,32 @@ pub(crate) fn extract_symbols(
                 }
             }
             ItemKind::Impl(block) => {
-                let container = type_name(&block.self_ty);
+                let container = block.self_ty.to_string();
                 for impl_item in &block.items {
                     match &impl_item.kind {
                         ImplItemKind::Method(method) => push_nested_symbol(
                             &mut symbols,
-                            source,
-                            &module,
+                            &context,
+                            Some(&impl_item.span),
                             &container,
                             &method.name,
                             SymbolKind::Method,
                             function_detail(
                                 &method.name.name,
                                 method.params.iter().map(|parameter| {
-                                    (parameter.name.name.as_str(), type_name(&parameter.ty))
+                                    (parameter.name.name.as_str(), parameter.ty.to_string())
                                 }),
                                 method.ret_type.as_ref(),
                             ),
                         ),
                         ImplItemKind::Property(property) => push_nested_symbol(
                             &mut symbols,
-                            source,
-                            &module,
+                            &context,
+                            None,
                             &container,
                             &property.name,
                             SymbolKind::Property,
-                            format!("{}: {}", property.name.name, type_name(&property.ty)),
+                            format!("{}: {}", property.name.name, property.ty),
                         ),
                     }
                 }
@@ -302,7 +289,6 @@ pub(crate) fn extract_symbols(
         }
     }
 
-    collect_local_definitions(path, &module, source, file, semantic, &mut symbols);
     let mut occurrences = symbols
         .iter()
         .map(|symbol| SymbolOccurrence {
@@ -313,42 +299,82 @@ pub(crate) fn extract_symbols(
         })
         .collect::<Vec<_>>();
 
+    let mut seen: std::collections::HashSet<_> = occurrences
+        .iter()
+        .map(|o| (o.id.clone(), o.span.clone()))
+        .collect();
+    let mut locals = Vec::new();
+    let source_path = path.to_string_lossy();
     for ((name, kind), references) in &semantic.references {
         let symbol_kind = semantic_kind(*kind);
         for reference in references {
-            if reference.span.range.end > source.len() {
+            // Imported signatures carry offsets into their declaring source.
+            if reference.span.file.as_deref() != Some(source_path.as_ref()) {
                 continue;
             }
+            let range = &reference.span.range;
+            let mut definition = false;
             let id = if *kind == ReferenceKind::Variable {
-                semantic
-                    .name_resolution
-                    .get(&(reference.span.range.start, reference.span.range.end))
-                    .map_or_else(
-                        || SymbolId(format!("{module}::local::{name}")),
-                        |resolved| SymbolId(format!("{module}::local::{resolved}")),
-                    )
+                let Some(hover) = semantic.hover_info.get(&(range.start, range.end)) else {
+                    continue;
+                };
+                let Some(span) = &hover.definition_span else {
+                    continue;
+                };
+                let decl = &span.range;
+                if source.get(decl.clone()) != Some(name.as_str()) {
+                    continue;
+                }
+                let id = SymbolId(format!("{path:?}::local@{}", decl.start));
+                if !seen.insert((id.clone(), range.clone())) {
+                    continue;
+                }
+                definition = decl == range;
+                if definition {
+                    let parameter = local_syntax.parameters.get(range);
+                    let container = parameter.cloned().flatten();
+                    locals.push(Symbol {
+                        id: id.clone(),
+                        name: name.clone(),
+                        qualified_name: container
+                            .as_ref()
+                            .map_or_else(|| name.clone(), |f| format!("{f}::{name}")),
+                        kind: if parameter.is_some() {
+                            SymbolKind::Parameter
+                        } else {
+                            SymbolKind::Variable
+                        },
+                        span: range.clone(),
+                        full_span: range.clone(),
+                        detail: hover.signature.clone(),
+                        documentation: documentation_before(source, range.start),
+                        container,
+                        external: false,
+                    });
+                }
+                id
             } else {
-                definition_ids
+                let id = definition_ids
                     .get(&(name.clone(), symbol_kind))
                     .cloned()
-                    .unwrap_or_else(|| SymbolId(format!("{module}::{symbol_kind:?}::{name}")))
+                    .unwrap_or_else(|| SymbolId(format!("{module}::{symbol_kind:?}::{name}")));
+                if !seen.insert((id.clone(), range.clone())) {
+                    continue;
+                }
+                id
             };
-            if occurrences.iter().any(|occurrence| {
-                occurrence.id == id
-                    && occurrence.span == reference.span.range
-                    && occurrence.path == path
-            }) {
-                continue;
-            }
             occurrences.push(SymbolOccurrence {
                 id,
                 path: path.to_path_buf(),
-                span: reference.span.range.clone(),
-                is_definition: false,
+                span: range.clone(),
+                is_definition: definition,
             });
         }
     }
 
+    locals.sort_by_key(|s| s.span.start);
+    symbols.extend(locals);
+    occurrences.sort_by_key(|o| (o.span.start, o.span.end, !o.is_definition));
     (symbols, occurrences)
 }
 
@@ -385,13 +411,15 @@ fn push_symbol(
 
 fn push_nested_symbol(
     symbols: &mut Vec<Symbol>,
-    source: &str,
-    module: &str,
+    context: &SymbolContext,
+    full_span: Option<&husk_ast::Span>,
     container: &str,
     ident: &Ident,
     kind: SymbolKind,
     detail: String,
 ) {
+    let module = context.module;
+    let source = context.source;
     let qualified_name = format!("{container}::{}", ident.name);
     symbols.push(Symbol {
         id: SymbolId(format!("{module}::{kind:?}::{qualified_name}")),
@@ -399,7 +427,7 @@ fn push_nested_symbol(
         qualified_name,
         kind,
         span: ident.span.range.clone(),
-        full_span: ident.span.range.clone(),
+        full_span: full_span.unwrap_or(&ident.span).range.clone(),
         detail,
         documentation: documentation_before(source, ident.span.range.start),
         container: Some(container.to_string()),
@@ -432,7 +460,7 @@ fn extract_extern_symbols(
                     &name.name,
                     params
                         .iter()
-                        .map(|parameter| (parameter.name.name.as_str(), type_name(&parameter.ty))),
+                        .map(|parameter| (parameter.name.name.as_str(), parameter.ty.to_string())),
                     ret_type.as_ref(),
                 ),
             ),
@@ -454,15 +482,15 @@ fn extract_extern_symbols(
                     } = &nested.kind;
                     push_nested_symbol(
                         symbols,
-                        source,
-                        module,
+                        &context,
+                        Some(&nested.span),
                         &binding.name,
                         name,
                         SymbolKind::Function,
                         function_detail(
                             &name.name,
                             params.iter().map(|parameter| {
-                                (parameter.name.name.as_str(), type_name(&parameter.ty))
+                                (parameter.name.name.as_str(), parameter.ty.to_string())
                             }),
                             ret_type.as_ref(),
                         ),
@@ -486,36 +514,36 @@ fn extract_extern_symbols(
                     name,
                     item.span.range.clone(),
                     SymbolKind::Constant,
-                    format!("{}: {}", name.name, type_name(ty)),
+                    format!("{}: {}", name.name, ty),
                 );
             }
             ExternItemKind::Impl { self_ty, items, .. } => {
-                let container = type_name(self_ty);
+                let container = self_ty.to_string();
                 for nested in items {
                     match &nested.kind {
                         ImplItemKind::Method(method) => push_nested_symbol(
                             symbols,
-                            source,
-                            module,
+                            &context,
+                            None,
                             &container,
                             &method.name,
                             SymbolKind::Method,
                             function_detail(
                                 &method.name.name,
                                 method.params.iter().map(|parameter| {
-                                    (parameter.name.name.as_str(), type_name(&parameter.ty))
+                                    (parameter.name.name.as_str(), parameter.ty.to_string())
                                 }),
                                 method.ret_type.as_ref(),
                             ),
                         ),
                         ImplItemKind::Property(property) => push_nested_symbol(
                             symbols,
-                            source,
-                            module,
+                            &context,
+                            None,
                             &container,
                             &property.name,
                             SymbolKind::Property,
-                            format!("{}: {}", property.name.name, type_name(&property.ty)),
+                            format!("{}: {}", property.name.name, property.ty),
                         ),
                     }
                 }
@@ -524,202 +552,11 @@ fn extract_extern_symbols(
     }
 }
 
-fn collect_local_definitions(
-    path: &Path,
-    module: &str,
-    source: &str,
-    file: &File,
-    semantic: &SemanticResult,
-    symbols: &mut Vec<Symbol>,
-) {
-    for item in &file.items {
-        let ItemKind::Fn { params, body, .. } = &item.kind else {
-            continue;
-        };
-        for parameter in params {
-            push_local_symbol(
-                path,
-                module,
-                source,
-                &parameter.name,
-                SymbolKind::Parameter,
-                semantic,
-                symbols,
-            );
-        }
-        visit_statements_for_bindings(path, module, source, body, semantic, symbols);
+impl Symbol {
+    /// Whether this declaration is scoped to a function or block.
+    pub fn is_local(&self) -> bool {
+        matches!(self.kind, SymbolKind::Variable | SymbolKind::Parameter)
     }
-}
-
-fn visit_statements_for_bindings(
-    path: &Path,
-    module: &str,
-    source: &str,
-    statements: &[husk_ast::Stmt],
-    semantic: &SemanticResult,
-    symbols: &mut Vec<Symbol>,
-) {
-    for statement in statements {
-        match &statement.kind {
-            husk_ast::StmtKind::Let {
-                pattern,
-                else_block,
-                ..
-            } => {
-                visit_pattern_bindings(path, module, source, pattern, semantic, symbols);
-                if let Some(block) = else_block {
-                    visit_statements_for_bindings(
-                        path,
-                        module,
-                        source,
-                        &block.stmts,
-                        semantic,
-                        symbols,
-                    );
-                }
-            }
-            husk_ast::StmtKind::If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                visit_statements_for_bindings(
-                    path,
-                    module,
-                    source,
-                    &then_branch.stmts,
-                    semantic,
-                    symbols,
-                );
-                if let Some(branch) = else_branch {
-                    visit_statements_for_bindings(
-                        path,
-                        module,
-                        source,
-                        std::slice::from_ref(branch),
-                        semantic,
-                        symbols,
-                    );
-                }
-            }
-            husk_ast::StmtKind::While { body, .. }
-            | husk_ast::StmtKind::Loop { body }
-            | husk_ast::StmtKind::Block(body) => {
-                visit_statements_for_bindings(path, module, source, &body.stmts, semantic, symbols)
-            }
-            husk_ast::StmtKind::ForIn { binding, body, .. } => {
-                push_local_symbol(
-                    path,
-                    module,
-                    source,
-                    binding,
-                    SymbolKind::Variable,
-                    semantic,
-                    symbols,
-                );
-                visit_statements_for_bindings(path, module, source, &body.stmts, semantic, symbols);
-            }
-            husk_ast::StmtKind::IfLet {
-                pattern,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                visit_pattern_bindings(path, module, source, pattern, semantic, symbols);
-                visit_statements_for_bindings(
-                    path,
-                    module,
-                    source,
-                    &then_branch.stmts,
-                    semantic,
-                    symbols,
-                );
-                if let Some(branch) = else_branch {
-                    visit_statements_for_bindings(
-                        path,
-                        module,
-                        source,
-                        std::slice::from_ref(branch),
-                        semantic,
-                        symbols,
-                    );
-                }
-            }
-            husk_ast::StmtKind::Assign { .. }
-            | husk_ast::StmtKind::Expr(_)
-            | husk_ast::StmtKind::Semi(_)
-            | husk_ast::StmtKind::Return { .. }
-            | husk_ast::StmtKind::Break
-            | husk_ast::StmtKind::Continue => {}
-        }
-    }
-}
-
-fn visit_pattern_bindings(
-    path: &Path,
-    module: &str,
-    source: &str,
-    pattern: &Pattern,
-    semantic: &SemanticResult,
-    symbols: &mut Vec<Symbol>,
-) {
-    match &pattern.kind {
-        PatternKind::Binding(ident) => push_local_symbol(
-            path,
-            module,
-            source,
-            ident,
-            SymbolKind::Variable,
-            semantic,
-            symbols,
-        ),
-        PatternKind::EnumTuple { fields, .. } | PatternKind::Tuple { fields } => {
-            for field in fields {
-                visit_pattern_bindings(path, module, source, field, semantic, symbols);
-            }
-        }
-        PatternKind::EnumStruct { fields, .. } => {
-            for (_, field) in fields {
-                visit_pattern_bindings(path, module, source, field, semantic, symbols);
-            }
-        }
-        PatternKind::Wildcard | PatternKind::EnumUnit { .. } => {}
-    }
-}
-
-fn push_local_symbol(
-    _path: &Path,
-    module: &str,
-    source: &str,
-    ident: &Ident,
-    kind: SymbolKind,
-    semantic: &SemanticResult,
-    symbols: &mut Vec<Symbol>,
-) {
-    let resolved = semantic
-        .name_resolution
-        .get(&(ident.span.range.start, ident.span.range.end))
-        .cloned()
-        .unwrap_or_else(|| format!("{}@{}", ident.name, ident.span.range.start));
-    let id = SymbolId(format!("{module}::local::{resolved}"));
-    if symbols
-        .iter()
-        .any(|symbol| symbol.id == id && symbol.span == ident.span.range)
-    {
-        return;
-    }
-    symbols.push(Symbol {
-        id,
-        name: ident.name.clone(),
-        qualified_name: resolved,
-        kind,
-        span: ident.span.range.clone(),
-        full_span: ident.span.range.clone(),
-        detail: ident.name.clone(),
-        documentation: documentation_before(source, ident.span.range.start),
-        container: None,
-        external: false,
-    });
 }
 
 fn module_name(path: &Path, module_path: &[String]) -> String {
@@ -764,34 +601,8 @@ fn function_detail<'a>(
         .map(|(name, ty)| format!("{name}: {ty}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let result = ret_type.map_or_else(|| "()".to_string(), type_name);
+    let result = ret_type.map_or_else(|| "()".to_string(), ToString::to_string);
     format!("fn {name}({parameters}) -> {result}")
-}
-
-pub(crate) fn type_name(ty: &TypeExpr) -> String {
-    match &ty.kind {
-        TypeExprKind::Named(name) => name.name.clone(),
-        TypeExprKind::Generic { name, args } => format!(
-            "{}<{}>",
-            name.name,
-            args.iter().map(type_name).collect::<Vec<_>>().join(", ")
-        ),
-        TypeExprKind::Function { params, ret } => format!(
-            "fn({}) -> {}",
-            params.iter().map(type_name).collect::<Vec<_>>().join(", "),
-            type_name(ret)
-        ),
-        TypeExprKind::Array(element) => format!("[{}]", type_name(element)),
-        TypeExprKind::Tuple(elements) => format!(
-            "({})",
-            elements
-                .iter()
-                .map(type_name)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        TypeExprKind::ImplTrait { trait_ty } => format!("impl {}", type_name(trait_ty)),
-    }
 }
 
 fn documentation_before(source: &str, offset: usize) -> Option<String> {

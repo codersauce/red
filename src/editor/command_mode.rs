@@ -25,7 +25,7 @@ impl Editor {
         let mappings = match mode {
             Mode::Normal => &self.config.keys.normal,
             Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
-                visual = self.visual_key_mappings_for_mode(mode);
+                visual = self.config.keys.visual_mappings(mode);
                 &visual
             }
             Mode::Insert | Mode::Command | Mode::Search => return None,
@@ -181,7 +181,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(editor.mode, Mode::Normal);
-        assert_eq!(editor.cx, 3);
+        assert_eq!(editor.window().cx, 3);
         editor.mode = Mode::Command;
         assert_eq!(dispatch(&mut editor, KeyCode::Char(';')), None);
         assert_eq!(editor.command.text(), ";");

@@ -11,6 +11,8 @@
 
 use std::{collections::HashMap, path::Path};
 
+use crate::unicode_utils::edits::{CoincidentInsertions, Replacement, ResolvedTextEdits};
+use husk_ast::source::{utf16_byte_ranges, PositionError};
 use path_absolutize::Absolutize;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -112,6 +114,24 @@ struct DeleteFileOptions {
     ignore_if_not_exists: bool,
 }
 
+impl crate::buffer::Buffer {
+    /// Returns a file URI for named buffers and `None` for unnamed buffers.
+    ///
+    /// Invalid or non-absolute file paths are reported as conversion errors.
+    pub fn uri(&self) -> anyhow::Result<Option<String>> {
+        let Some(file) = &self.file else {
+            return Ok(None);
+        };
+        let file = crate::utils::expand_user_path(file)?;
+        Ok(Some(file_uri(&file)?))
+    }
+
+    pub(crate) fn position_to_lsp(&self, position: crate::undo::TextPosition) -> Position {
+        let (line, character) = self.position_to_utf16(position);
+        Position { line, character }
+    }
+}
+
 pub fn file_uri(path: impl AsRef<Path>) -> Result<String, LspError> {
     let path = path.as_ref();
     let path = if path.is_absolute() {
@@ -119,80 +139,22 @@ pub fn file_uri(path: impl AsRef<Path>) -> Result<String, LspError> {
     } else {
         path.absolutize()?
     };
-    let path = path.to_string_lossy();
-    #[cfg(windows)]
-    let path = {
-        let path = path.replace('\\', "/");
-        let path = path.strip_prefix("//?/").unwrap_or(&path).to_string();
-        if path.starts_with("UNC/") || path.starts_with("//") {
-            return Err(LspError::ProtocolError(
-                "UNC paths are not supported as LSP document URIs".to_string(),
-            ));
-        }
-        path
-    };
-
-    let mut uri = String::with_capacity(path.len() + 8);
-    uri.push_str("file://");
-    if !path.starts_with('/') {
-        uri.push('/');
-    }
-    for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
-            uri.push(char::from(byte));
-        } else {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            uri.push('%');
-            uri.push(char::from(HEX[(byte >> 4) as usize]));
-            uri.push(char::from(HEX[(byte & 0x0f) as usize]));
-        }
-    }
-    Ok(uri)
+    husk_ast::source::uri::encode(&path).ok_or_else(|| {
+        LspError::ProtocolError("UNC paths are not supported as LSP document URIs".into())
+    })
 }
 
 pub fn file_path(uri: &str) -> Result<String, LspError> {
-    let path = uri
-        .strip_prefix("file://")
-        .ok_or_else(|| LspError::ProtocolError(format!("unsupported LSP document URI: {uri}")))?;
-    let path = path.strip_prefix("localhost").unwrap_or(path);
-    if !path.starts_with('/') {
-        return Err(LspError::ProtocolError(format!(
-            "unsupported LSP document URI authority: {uri}"
-        )));
-    }
-
-    let bytes = path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'%' {
-            decoded.push(bytes[index]);
-            index += 1;
-            continue;
-        }
-        let Some(value) = bytes
-            .get(index + 1..index + 3)
-            .and_then(|hex| std::str::from_utf8(hex).ok())
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-        else {
-            return Err(LspError::ProtocolError(format!(
-                "invalid percent escape in LSP document URI: {uri}"
-            )));
+    use husk_ast::source::uri::{decode, DecodeError};
+    decode(uri).map_err(|error| {
+        let message = match error {
+            DecodeError::Scheme => "unsupported LSP document URI",
+            DecodeError::Authority => "unsupported LSP document URI authority",
+            DecodeError::Escape => "invalid percent escape in LSP document URI",
+            DecodeError::Utf8 => "LSP document URI is not valid UTF-8",
         };
-        decoded.push(value);
-        index += 3;
-    }
-
-    let path = String::from_utf8(decoded).map_err(|_| {
-        LspError::ProtocolError(format!("LSP document URI is not valid UTF-8: {uri}"))
-    })?;
-    #[cfg(windows)]
-    let path = path
-        .strip_prefix('/')
-        .filter(|path| path.as_bytes().get(1) == Some(&b':'))
-        .map(|path| path.replace('/', "\\"))
-        .unwrap_or(path);
-    Ok(path)
+        LspError::ProtocolError(format!("{message}: {uri}"))
+    })
 }
 
 pub fn workspace_edit_operations(value: &Value) -> Result<Vec<WorkspaceEditOperation>, LspError> {
@@ -325,123 +287,63 @@ fn optional_options<T: for<'de> Deserialize<'de> + Default>(value: &Value) -> Re
 }
 
 pub fn apply_text_edits(contents: &str, edits: &[TextEdit]) -> Result<String, LspError> {
-    let mut starts = Vec::with_capacity(
-        contents
-            .as_bytes()
+    Ok(prepare_text_edits(contents, edits)?.apply())
+}
+
+pub(super) fn prepare_text_edits<'a>(
+    contents: &'a str,
+    edits: &'a [TextEdit],
+) -> Result<ResolvedTextEdits<'a>, LspError> {
+    let ranges = utf16_byte_ranges(
+        contents,
+        edits
             .iter()
-            .filter(|byte| **byte == b'\n')
-            .count()
-            + 1,
+            .map(|edit| [edit.range.start, edit.range.end].map(|p| (p.line, p.character))),
     );
-    starts.push(0);
-    starts.extend(
-        contents
-            .as_bytes()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, byte)| (*byte == b'\n').then_some(index + 1)),
-    );
-
-    let mut ranges = edits
-        .iter()
-        .enumerate()
-        .map(|(index, edit)| {
-            let start = byte_offset(contents, &starts, edit.range.start)?;
-            let end = byte_offset(contents, &starts, edit.range.end)?;
-            if start > end {
-                return Err(LspError::ProtocolError(format!(
-                    "LSP text edit {index} ends before it starts"
-                )));
-            }
-            Ok((start, end, index, edit.new_text.as_str()))
-        })
-        .collect::<Result<Vec<_>, LspError>>()?;
-    ranges.sort_by_key(|(start, end, index, _)| (*start, *end, *index));
-
-    if ranges.windows(2).any(|ranges| ranges[0].1 > ranges[1].0) {
-        return Err(LspError::ProtocolError(
-            "LSP text edits overlap".to_string(),
-        ));
+    let mut replacements = Vec::with_capacity(edits.len());
+    for (index, (edit, [start, end])) in edits.iter().zip(ranges).enumerate() {
+        let start = start.map_err(|error| position_error(edit.range.start, error))?;
+        let end = end.map_err(|error| position_error(edit.range.end, error))?;
+        if start > end {
+            return Err(LspError::ProtocolError(format!(
+                "LSP text edit {index} ends before it starts"
+            )));
+        }
+        replacements.push(Replacement {
+            bytes: start..end,
+            text: &edit.new_text,
+        });
     }
-
-    let mut result = contents.to_string();
-    for (start, end, _, text) in ranges.into_iter().rev() {
-        result.replace_range(start..end, text);
-    }
-    Ok(result)
+    ResolvedTextEdits::prepare(contents, replacements, CoincidentInsertions::InOrder)
+        .ok_or_else(|| LspError::ProtocolError("LSP text edits overlap".to_owned()))
 }
 
 pub fn text_edit_char_range(contents: &str, range: &Range) -> Result<(usize, usize), LspError> {
-    let mut starts = Vec::with_capacity(
-        contents
-            .as_bytes()
-            .iter()
-            .filter(|byte| **byte == b'\n')
-            .count()
-            + 1,
-    );
-    starts.push(0);
-    starts.extend(
-        contents
-            .as_bytes()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, byte)| (*byte == b'\n').then_some(index + 1)),
-    );
-    let start = byte_offset(contents, &starts, range.start)?;
-    let end = byte_offset(contents, &starts, range.end)?;
+    let offset = |p: Position| {
+        husk_ast::source::utf16_byte_offset(contents, p.line, p.character)
+            .map_err(|err| position_error(p, err))
+    };
+    let start = offset(range.start)?;
+    let end = offset(range.end)?;
     if start > end {
         return Err(LspError::ProtocolError(
-            "LSP text edit ends before it starts".to_string(),
+            "LSP text edit ends before it starts".to_owned(),
         ));
     }
-    Ok((
-        contents[..start].chars().count(),
-        contents[..end].chars().count(),
-    ))
+    let scalar = contents[..start].chars().count();
+    Ok((scalar, scalar + contents[start..end].chars().count()))
 }
 
-fn byte_offset(contents: &str, starts: &[usize], position: Position) -> Result<usize, LspError> {
-    let Some(&start) = starts.get(position.line) else {
-        return Err(LspError::ProtocolError(format!(
-            "LSP position line {} is outside the document",
-            position.line
-        )));
-    };
-    let mut end = starts
-        .get(position.line + 1)
-        .copied()
-        .unwrap_or(contents.len());
-    // The final newline creates an empty EOF line. Never trim into the previous line.
-    if end > start && contents.as_bytes()[end - 1] == b'\n' {
-        end -= 1;
-    }
-    if end > start && contents.as_bytes()[end - 1] == b'\r' {
-        end -= 1;
-    }
-
-    let line = &contents[start..end];
-    let mut units = 0;
-    for (offset, character) in line.char_indices() {
-        if units == position.character {
-            return Ok(start + offset);
+fn position_error(Position { line, character }: Position, error: PositionError) -> LspError {
+    LspError::ProtocolError(match error {
+        PositionError::MissingLine => format!("LSP position line {line} is outside the document"),
+        PositionError::OutsideLine => {
+            format!("LSP position {line}:{character} is outside its line")
         }
-        let next = units + character.len_utf16();
-        if next > position.character {
-            return Err(LspError::ProtocolError(format!(
-                "LSP position {}:{} splits a UTF-16 character",
-                position.line, position.character
-            )));
+        PositionError::SplitSurrogate => {
+            format!("LSP position {line}:{character} splits a UTF-16 character")
         }
-        units = next;
-    }
-    if units == position.character {
-        return Ok(end);
-    }
-    Err(LspError::ProtocolError(format!(
-        "LSP position {}:{} is outside its line",
-        position.line, position.character
-    )))
+    })
 }
 
 #[cfg(test)]

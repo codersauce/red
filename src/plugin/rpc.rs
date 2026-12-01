@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
+    io::{AsyncBufRead, AsyncReadExt as _, BufReader},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     sync::{mpsc, oneshot, watch, Mutex, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
@@ -124,8 +124,8 @@ impl RpcHostRequest {
         match result {
             Ok(result) => {
                 let id = self.id;
-                let response = RpcWriter::serialize(
-                    json!({"jsonrpc": "2.0", "id": id.clone(), "result": result}),
+                let response = crate::framing::json_line(
+                    &json!({"jsonrpc": "2.0", "id": id.clone(), "result": result}),
                 )?;
                 if response.len() > MAX_FRAME_BYTES {
                     let error = RpcErrorObject::response_too_large(&self.method);
@@ -354,14 +354,8 @@ struct RpcWriter {
 }
 
 impl RpcWriter {
-    fn serialize(value: Value) -> Result<Vec<u8>> {
-        let mut bytes = serde_json::to_vec(&value)?;
-        bytes.push(b'\n');
-        Ok(bytes)
-    }
-
     fn encode(value: Value) -> Result<Vec<u8>> {
-        let bytes = Self::serialize(value)?;
+        let bytes = crate::framing::json_line(&value)?;
         anyhow::ensure!(
             bytes.len() <= MAX_FRAME_BYTES,
             "RPC frame exceeds {MAX_FRAME_BYTES} bytes"
@@ -755,10 +749,7 @@ async fn write_messages(
     state: Arc<ConnectionState>,
 ) {
     while let Some(frame) = frames.recv().await {
-        let write = async {
-            stdin.write_all(&frame.bytes).await?;
-            stdin.flush().await
-        };
+        let write = crate::framing::write_frame(&mut stdin, &frame.bytes);
         let result = match timeout(WRITE_TIMEOUT, write).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(format!("failed to write RPC frame: {error}")),
@@ -825,23 +816,12 @@ async fn read_bounded_frame<R: AsyncBufRead + Unpin>(
     frame: &mut Vec<u8>,
     limit: usize,
 ) -> Result<Option<usize>> {
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            anyhow::ensure!(frame.is_empty(), "RPC frame ended before a newline");
-            return Ok(None);
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let consumed = newline.map_or(available.len(), |index| index + 1);
-        anyhow::ensure!(
-            frame.len().saturating_add(consumed) <= limit,
-            "RPC frame exceeds {limit} bytes"
-        );
-        frame.extend_from_slice(&available[..consumed]);
-        reader.consume(consumed);
-        if newline.is_some() {
-            return Ok(Some(frame.len()));
-        }
+    use crate::framing::{read_line, LineEnd};
+    match read_line(reader, frame, limit).await? {
+        LineEnd::Eof if frame.is_empty() => Ok(None),
+        LineEnd::Eof => anyhow::bail!("RPC frame ended before a newline"),
+        LineEnd::Limit => anyhow::bail!("RPC frame exceeds {limit} bytes"),
+        LineEnd::Newline => Ok(Some(frame.len())),
     }
 }
 
@@ -1107,7 +1087,7 @@ fn format_close_message(reason: &str, diagnostics: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::duplex;
+    use tokio::io::{duplex, AsyncWriteExt as _};
 
     #[tokio::test]
     async fn bounded_reader_rejects_a_frame_before_growing_past_the_limit() {

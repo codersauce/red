@@ -4,15 +4,15 @@ use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    config::KeyAction,
-    editor::RenderBuffer,
+    action::KeyAction,
     theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 
 use super::{
     dialog::{BorderStyle, Dialog, SurfaceRole},
-    Component, ScreenRect, UiAction,
+    ScreenRect, UiAction,
 };
 
 /// Alternate help chord. Shift is allowed for layouts that need it to type `/`.
@@ -376,16 +376,14 @@ impl KeyboardShortcuts {
             rect.y,
             inner,
             rect.height - 2,
-            &palette.surface,
             BorderStyle::Rounded,
-            theme,
+            SurfaceRole::Dialog,
         )
-        .with_surface_theme(theme, SurfaceRole::Dialog)
         .with_left_aligned_title();
         if inner > display_width(" Keyboard shortcuts ") + display_width(" F1 or Alt+/ ") {
             dialog.set_header_status(Some("F1 or Alt+/".to_owned()));
         }
-        dialog.draw(buffer)?;
+        dialog.draw(buffer, theme);
         let paint = |buffer: &mut RenderBuffer, row: usize, text: &str, style: &Style| {
             if row < rect.height - 1 {
                 buffer.set_text(

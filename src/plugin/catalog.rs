@@ -3,10 +3,13 @@
 //! A catalog is discovery metadata, not native-code approval. Entries resolve a stable
 //! package id to one immutable, checksummed release bundle for each supported host target.
 
-use std::{collections::BTreeMap, path::PathBuf};
-
+use crate::plugin_contract::catalog::{
+    valid_identifier, validate_relative_path, validate_release_url, validate_repository,
+};
+pub use crate::plugin_contract::catalog::{
+    CatalogArtifact, CatalogPackage, CatalogRequirement, CatalogTier,
+};
 use anyhow::{Context, Result};
-use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -35,68 +38,6 @@ pub struct PluginCatalog {
     pub packages: Vec<CatalogPackage>,
 }
 
-/// Catalog review tier displayed to users without implying native-code trust.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CatalogTier {
-    Official,
-    Curated,
-}
-
-impl CatalogTier {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Official => "Official",
-            Self::Curated => "Curated",
-        }
-    }
-}
-
-/// One independently versioned language package in the catalog.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CatalogPackage {
-    pub id: PluginId,
-    pub name: String,
-    pub version: Version,
-    pub red_api: VersionReq,
-    pub description: String,
-    pub repository: String,
-    pub source_path: PathBuf,
-    pub resolved_commit: String,
-    pub license: String,
-    pub tier: CatalogTier,
-    #[serde(default)]
-    pub languages: Vec<String>,
-    #[serde(default)]
-    pub requirements: Vec<CatalogRequirement>,
-    #[serde(default)]
-    pub artifacts: BTreeMap<String, CatalogArtifact>,
-}
-
-/// External command needed for optional or complete language intelligence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CatalogRequirement {
-    pub command: String,
-    pub purpose: String,
-    #[serde(default)]
-    pub optional: bool,
-}
-
-/// Immutable package bundle for one Red host target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CatalogArtifact {
-    pub url: String,
-    pub sha256: String,
-    pub size: u64,
-    /// Native grammar digests keyed by language id.
-    #[serde(default)]
-    pub grammars: BTreeMap<String, String>,
-}
-
 impl PluginCatalog {
     /// Parses and validates one complete catalog snapshot.
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
@@ -114,25 +55,17 @@ impl PluginCatalog {
     /// Fetches one bounded HTTPS catalog snapshot.
     pub async fn fetch(url: &str) -> Result<Self> {
         validate_catalog_url(url)?;
-        let mut response = reqwest::get(url)
+        let response = reqwest::get(url)
             .await
             .with_context(|| format!("failed to download plugin catalog from {url}"))?
             .error_for_status()
             .with_context(|| format!("plugin catalog download failed for {url}"))?;
-        if let Some(length) = response.content_length() {
-            anyhow::ensure!(
-                length <= MAX_CATALOG_BYTES as u64,
-                "plugin catalog exceeds the {MAX_CATALOG_BYTES} byte safety limit"
-            );
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            anyhow::ensure!(
-                bytes.len().saturating_add(chunk.len()) <= MAX_CATALOG_BYTES,
-                "plugin catalog exceeds the {MAX_CATALOG_BYTES} byte safety limit"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = crate::download::bytes(
+            response,
+            MAX_CATALOG_BYTES as u64,
+            &format!("plugin catalog exceeds the {MAX_CATALOG_BYTES} byte safety limit"),
+        )
+        .await?;
         Self::from_slice(&bytes)
     }
 
@@ -206,8 +139,8 @@ impl CatalogPackage {
             "catalog package `{}` has an empty license",
             self.id
         );
-        validate_repository(&self.repository)?;
-        validate_relative_path(&self.source_path)?;
+        validate_repository(&self.repository, "catalog repository")?;
+        validate_relative_path(&self.source_path, "catalog source")?;
         anyhow::ensure!(
             self.resolved_commit.len() == 40
                 && self
@@ -258,7 +191,7 @@ impl CatalogPackage {
                 !target.trim().is_empty(),
                 "catalog artifact target is empty"
             );
-            validate_release_url(&artifact.url)?;
+            validate_release_url(&artifact.url, "catalog")?;
             validate_digest(&artifact.sha256, "catalog artifact")?;
             anyhow::ensure!(
                 artifact.size > 0,
@@ -287,47 +220,6 @@ pub(crate) fn validate_catalog_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_release_url(url: &str) -> Result<()> {
-    anyhow::ensure!(
-        url.starts_with("https://github.com/") || url.starts_with("https://api.github.com/"),
-        "catalog artifacts must use a GitHub HTTPS URL"
-    );
-    Ok(())
-}
-
-fn validate_repository(repository: &str) -> Result<()> {
-    let parts = repository.split('/').collect::<Vec<_>>();
-    anyhow::ensure!(
-        parts.len() == 2
-            && parts.iter().all(|part| {
-                !part.is_empty()
-                    && part.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-                    })
-            }),
-        "catalog repository must be `owner/repository`"
-    );
-    Ok(())
-}
-
-fn validate_relative_path(path: &std::path::Path) -> Result<()> {
-    anyhow::ensure!(!path.as_os_str().is_empty(), "catalog source path is empty");
-    anyhow::ensure!(!path.is_absolute(), "catalog source path must be relative");
-    anyhow::ensure!(
-        path.components()
-            .all(|component| matches!(component, std::path::Component::Normal(_))),
-        "catalog source path contains an unsafe component"
-    );
-    Ok(())
-}
-
-fn valid_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-        })
-}
-
 fn valid_command(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -337,7 +229,7 @@ fn valid_command(value: &str) -> bool {
 
 fn validate_digest(digest: &str, label: &str) -> Result<()> {
     anyhow::ensure!(
-        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        crate::download::valid_sha256(digest),
         "{label} has an invalid SHA-256 digest"
     );
     Ok(())

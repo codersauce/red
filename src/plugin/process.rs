@@ -1,4 +1,4 @@
-//! Permission-checked child-process lifecycle for bundled and user Husk plugins.
+//! Permission-checked child-process lifecycle for bundled and user plugins.
 //!
 //! [`ProcessManager`] starts only executables allowed for the requesting plugin, applies
 //! bounded output handling, strips unapproved environment variables, and returns events

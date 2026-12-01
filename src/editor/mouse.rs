@@ -246,7 +246,7 @@ impl Editor {
 
     fn mouse_extension_anchor(&self, clicked: Point) -> Point {
         let Some(selection) = self.selection else {
-            return Point::new(self.cx, self.buffer_line());
+            return Point::new(self.window().cx, self.buffer_line());
         };
         let first = Point::new(selection.x0, selection.y0);
         let last = Point::new(selection.x1, selection.y1);
@@ -288,7 +288,7 @@ impl Editor {
             let previous_anchor = if modifiers.contains(KeyModifiers::SHIFT) && same_window {
                 self.mouse_extension_anchor(self.mouse_buffer_point(&window, pointer))
             } else {
-                Point::new(self.cx, self.buffer_line())
+                Point::new(self.window().cx, self.buffer_line())
             };
             // Leaving Visual mode can collapse source back into a table. Hit
             // test the layout visible at the time of the press, before that
@@ -420,7 +420,7 @@ impl Editor {
                     _ => SelectionUnit::Character,
                 }
             };
-            let pressed = Point::new(self.cx, self.buffer_line());
+            let pressed = Point::new(self.window().cx, self.buffer_line());
             let (anchor, anchor_end, reverse_initial) = if extends && same_window {
                 (previous_anchor, previous_anchor, false)
             } else if unit == SelectionUnit::Word {
@@ -475,13 +475,13 @@ impl Editor {
             // Entering Visual mode reveals a Markdown table. Resolve the first
             // drag against the grid that was actually under the pointer.
             let initial_table_point = (!gesture.started && self.active_has_markdown_tables())
-                .then(|| self.active_window_with_editor_view())
+                .then(|| self.window_manager.active_window())
                 .flatten()
                 .filter(|window| {
                     let top = window.position.y + self.window_content_top(window);
                     (top..top + self.window_content_height(window)).contains(&pointer.y)
                 })
-                .map(|window| self.mouse_buffer_point(&window, pointer));
+                .map(|window| self.mouse_buffer_point(window, pointer));
             if !gesture.started {
                 if self.is_insert() {
                     self.execute_enter_mode(Mode::Normal, buffer, runtime)
@@ -496,7 +496,7 @@ impl Editor {
                     runtime,
                 )
                 .await?;
-                gesture.anchor = Point::new(self.cx, self.buffer_line());
+                gesture.anchor = Point::new(self.window().cx, self.buffer_line());
                 gesture.revision = self.current_buffer().revision();
                 gesture.started = true;
                 if gesture.from_insert {
@@ -511,12 +511,12 @@ impl Editor {
                 self.scroll_mouse_selection(pointer);
                 gesture.last_scroll = Instant::now();
             }
-            let Some(window) = self.active_window_with_editor_view() else {
+            let Some(window) = self.window_manager.active_window() else {
                 self.mouse_selection.gesture = None;
                 return Ok(());
             };
             let mut point =
-                initial_table_point.unwrap_or_else(|| self.mouse_buffer_point(&window, pointer));
+                initial_table_point.unwrap_or_else(|| self.mouse_buffer_point(window, pointer));
             let anchor = if gesture.unit == SelectionUnit::Word {
                 let (start, end, _) = self.mouse_word_span(point);
                 if gesture.reverse_initial && pointer == gesture.press_pointer {
@@ -532,13 +532,13 @@ impl Editor {
             } else {
                 gesture.anchor
             };
-            self.cx = point.x;
-            self.cy = point.y.saturating_sub(self.vtop);
+            let focused = self.window_mut();
+            focused.cx = point.x;
+            focused.cy = point.y.saturating_sub(focused.vtop);
             self.check_bounds();
             self.selection_start = Some(anchor);
-            self.update_selection_end(Point::new(self.cx, self.buffer_line()));
+            self.update_selection_end(Point::new(self.window().cx, self.buffer_line()));
             self.refresh_cursor_goal();
-            self.sync_to_window();
             self.mouse_selection.gesture = (!finish).then_some(gesture);
             self.render(buffer)?;
             Ok(())
@@ -560,7 +560,7 @@ impl Editor {
         } else {
             0
         };
-        let horizontal = if self.wrap {
+        let horizontal = if self.window().wrap {
             0
         } else if pointer.x < left {
             -1
@@ -574,21 +574,25 @@ impl Editor {
 
     fn scroll_mouse_selection(&mut self, pointer: Point) {
         let (horizontal, vertical) = self.mouse_scroll_direction(pointer);
-        if self.wrap {
+        if self.window().wrap {
             if vertical < 0 {
                 self.scroll_wrapped_viewport_up_one_screen_line();
             } else if vertical > 0 {
                 self.scroll_wrapped_viewport_down_one_screen_line();
             }
         } else {
-            self.vtop = self
+            self.window_mut().vtop = self
+                .window()
                 .vtop
                 .saturating_add_signed(vertical)
                 .min(self.last_navigable_line());
             let longest = self.line_display_width();
-            self.vleft = self.vleft.saturating_add_signed(horizontal).min(longest);
+            self.window_mut().vleft = self
+                .window()
+                .vleft
+                .saturating_add_signed(horizontal)
+                .min(longest);
         }
-        self.sync_to_window();
     }
 
     pub(super) async fn service_mouse_selection(

@@ -10,9 +10,17 @@ mod surface;
 mod vscode;
 pub(crate) use surface::{DiffPalette, SurfaceCardColors, SurfaceCardPalette, SurfacePalette};
 
+pub(crate) mod layout;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+/// Loads a named theme from configured, installed or embedded assets.
+pub fn load(name: &str, config_dir: &std::path::Path) -> anyhow::Result<Theme> {
+    let asset = crate::assets::resolve_theme(name, config_dir)
+        .ok_or_else(|| anyhow::anyhow!("Theme file {name} not found"))?;
+    parse_vscode_theme_contents(&asset.read_to_string()?)
+}
+
 pub use vscode::parse_vscode_theme;
 pub use vscode::parse_vscode_theme_contents;
 

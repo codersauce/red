@@ -1,6 +1,6 @@
 //! Bounded, order-preserving terminal event collection shared by both clients.
 
-use crate::editor::perf;
+use crate::perf;
 use crossterm::event::{self, Event};
 use std::{
     collections::VecDeque,
