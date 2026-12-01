@@ -885,43 +885,43 @@ mod tests {
 
     /// Produces minisign-compatible prehashed signatures without the minisign CLI.
     struct TestKey {
-        signing: ed25519_dalek::SigningKey,
+        signing: ring::signature::Ed25519KeyPair,
         id: [u8; 8],
     }
 
     impl TestKey {
         fn new(seed: u8) -> Self {
             Self {
-                signing: ed25519_dalek::SigningKey::from_bytes(&[seed; 32]),
+                signing: ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap(),
                 id: [seed; 8],
             }
         }
 
         fn public_key(&self) -> String {
             use base64::Engine as _;
+            use ring::signature::KeyPair as _;
 
             let mut key = b"Ed".to_vec();
             key.extend_from_slice(&self.id);
-            key.extend_from_slice(self.signing.verifying_key().as_bytes());
+            key.extend_from_slice(self.signing.public_key().as_ref());
             base64::engine::general_purpose::STANDARD.encode(key)
         }
 
         fn sign(&self, data: &[u8], trusted_comment: &str) -> Vec<u8> {
             use base64::Engine as _;
-            use ed25519_dalek::Signer as _;
 
             let signature = self.signing.sign(&blake2::Blake2b512::digest(data));
             let mut encoded = b"ED".to_vec();
             encoded.extend_from_slice(&self.id);
-            encoded.extend_from_slice(&signature.to_bytes());
-            let mut global = signature.to_bytes().to_vec();
+            encoded.extend_from_slice(signature.as_ref());
+            let mut global = signature.as_ref().to_vec();
             global.extend_from_slice(trusted_comment.as_bytes());
             let global = self.signing.sign(&global);
             let engine = base64::engine::general_purpose::STANDARD;
             format!(
                 "untrusted comment: test signature\n{}\ntrusted comment: {trusted_comment}\n{}\n",
                 engine.encode(encoded),
-                engine.encode(global.to_bytes())
+                engine.encode(global.as_ref())
             )
             .into_bytes()
         }
