@@ -30,6 +30,8 @@ mod agent_manager;
 use agent_callbacks::CallbackKind;
 pub(crate) mod agent_pane;
 pub(crate) mod agent_pane_host;
+#[cfg(test)]
+mod agent_payload_goldens;
 mod buffer_actions;
 mod buffer_do;
 mod buffer_manager;
@@ -1243,8 +1245,8 @@ fn render_marked_string(marked: MarkedString) -> String {
     }
 }
 
-fn agent_event_payload(event: CodexEvent) -> (&'static str, Value) {
-    match event {
+fn agent_event_payload(event: CodexEvent) -> Option<(&'static str, Value)> {
+    Some(match event {
         CodexEvent::InlineContextRead { request_id, .. } => (
             "inline_assist:context_read",
             json!({ "request_id": request_id }),
@@ -1275,15 +1277,12 @@ fn agent_event_payload(event: CodexEvent) -> (&'static str, Value) {
             "inline_assist:error",
             json!({ "request_id": request_id, "session_id": session_id, "message": message }),
         ),
-        CodexEvent::ModelRequestCompleted { .. } => {
-            unreachable!("model results use private callbacks")
-        }
-        CodexEvent::SessionListCompleted { .. } => {
-            unreachable!("session-list results use private callbacks")
-        }
-        CodexEvent::SessionPreviewCompleted { .. } => {
-            unreachable!("session-preview results use private callbacks")
-        }
+        // The editor settles these through private callbacks or a reconciled snapshot.
+        CodexEvent::ModelRequestCompleted { .. }
+        | CodexEvent::SessionListCompleted { .. }
+        | CodexEvent::SessionPreviewCompleted { .. }
+        | CodexEvent::CommitMessageGenerated { .. }
+        | CodexEvent::SessionRestored { .. } => return None,
         CodexEvent::SessionModelRerouted { session_id, model } => (
             "agent:model_rerouted",
             json!({"session_id": session_id, "model": model}),
@@ -1298,18 +1297,6 @@ fn agent_event_payload(event: CodexEvent) -> (&'static str, Value) {
         CodexEvent::SessionCreated { session_id } => (
             "agent:session_created",
             json!({ "session_id": session_id.to_string() }),
-        ),
-        CodexEvent::CommitMessageGenerated { request_id, result } => (
-            "agent:error",
-            json!({
-                "message": format!(
-                    "commit-message generation result {request_id} escaped its private callback: {result:?}"
-                )
-            }),
-        ),
-        CodexEvent::SessionRestored { session_id, thread } => (
-            "agent:session_restored",
-            json!({ "session_id": session_id, "thread": plugin_json(thread) }),
         ),
         CodexEvent::SessionRestoreFailed {
             session_id,
@@ -1328,7 +1315,7 @@ fn agent_event_payload(event: CodexEvent) -> (&'static str, Value) {
         ),
         CodexEvent::Activity { session_id, update } => (
             "agent:activity",
-            json!({ "session_id": session_id.to_string(), "update": plugin_json(update) }),
+            json!({ "session_id": session_id, "update": update }),
         ),
         CodexEvent::Completed {
             session_id,
@@ -1375,7 +1362,7 @@ fn agent_event_payload(event: CodexEvent) -> (&'static str, Value) {
                 "message": message,
             }),
         ),
-    }
+    })
 }
 
 fn bounded_agent_failure_message(message: &str) -> String {
@@ -9815,7 +9802,7 @@ impl Editor {
         self.fail_running_inline_jobs(&message);
         for (id, kind) in self.agent_manager.drain_callbacks() {
             if let Err(error) = self
-                .resolve_agent_callback(runtime, id, kind, Err(message.clone()))
+                .resolve_agent_callback(runtime, id, kind.failure(message.clone()))
                 .await
             {
                 failure.get_or_insert(error);
@@ -9987,9 +9974,17 @@ impl Editor {
                 break;
             };
             let event = match event {
-                CodexEvent::ModelRequestCompleted { request_id, result }
-                | CodexEvent::SessionListCompleted { request_id, result }
-                | CodexEvent::SessionPreviewCompleted { request_id, result } => {
+                CodexEvent::ModelRequestCompleted { request_id, result } => {
+                    self.complete_agent_callback(runtime, request_id, result)
+                        .await?;
+                    continue;
+                }
+                CodexEvent::SessionListCompleted { request_id, result } => {
+                    self.complete_agent_callback(runtime, request_id, result)
+                        .await?;
+                    continue;
+                }
+                CodexEvent::SessionPreviewCompleted { request_id, result } => {
                     self.complete_agent_callback(runtime, request_id, result)
                         .await?;
                     continue;
@@ -10328,7 +10323,9 @@ impl Editor {
                 }
                 _ => None,
             };
-            let (name, mut payload) = agent_event_payload(event);
+            let Some((name, mut payload)) = agent_event_payload(event) else {
+                continue;
+            };
             if let (Some(elapsed_ms), Some(object)) = (turn_elapsed_ms, payload.as_object_mut()) {
                 object.insert("elapsed_ms".to_string(), json!(elapsed_ms));
             }
@@ -10936,8 +10933,7 @@ impl Editor {
                             self.resolve_agent_callback(
                                 runtime,
                                 request_id,
-                                kind,
-                                Err(error.to_string()),
+                                kind.failure(error.to_string()),
                             )
                             .await?
                         }
@@ -34187,20 +34183,27 @@ mod test {
     }
 
     #[test]
-    fn agent_activity_payload_keeps_structured_updates_and_normalizes_keys() {
+    fn agent_activity_payload_keeps_structured_updates_with_plugin_keys() {
+        use crate::agent_backend::types::{Activity, ToolActivity, ToolKind, ToolStatus};
+
         let (name, payload) = agent_event_payload(CodexEvent::Activity {
             session_id: ("session-1").to_string(),
-            update: json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "tool-1",
-                "status": "in_progress"
+            update: Activity::ToolFinished(ToolActivity {
+                tool_call_id: "tool-1".into(),
+                kind: ToolKind::Read,
+                title: "Reading main.rs".into(),
+                full_title: "Reading /workspace/main.rs".into(),
+                status: ToolStatus::InProgress,
+                detail: String::new(),
             }),
-        });
+        })
+        .unwrap();
 
         assert_eq!(name, "agent:activity");
         assert_eq!(payload["session_id"], "session-1");
         assert_eq!(payload["update"]["session_update"], "tool_call_update");
         assert_eq!(payload["update"]["tool_call_id"], "tool-1");
+        assert_eq!(payload["update"]["status"], "in_progress");
     }
 
     #[tokio::test]

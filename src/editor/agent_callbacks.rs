@@ -1,7 +1,7 @@
 //! Dispatch and settlement of one-shot plugin requests to the agent bridge.
 
 use super::*;
-use crate::codex::ModelRequest;
+use crate::agent_backend::types::ModelQuery;
 
 /// Unknown or obsolete tool catalogs must be replaced by a fresh Red thread.
 pub(super) fn session_switch_command(
@@ -26,20 +26,25 @@ pub(super) enum CallbackKind {
 
 impl CallbackKind {
     /// Preserve the backend's protocol field names, including camelCase.
-    fn payload(self, result: Result<Value, String>) -> Value {
+    pub(super) fn payload(self, result: Result<impl Serialize, String>) -> Value {
         match result {
-            Ok(mut payload) => {
+            Ok(value) => {
+                let mut payload = json!(value);
                 payload["error"] = json!("");
                 payload
             }
-            Err(error) => match self {
-                Self::Model => json!({"error":error}),
-                Self::SessionList => json!({"sessions":[],"error":error}),
-                Self::SessionPreview => {
-                    json!({"session_id":"","prompt":"","response":"","error":error})
-                }
-                Self::CommitMessage => json!({"message":"","error":error}),
-            },
+            Err(error) => self.failure(error),
+        }
+    }
+
+    pub(super) fn failure(self, error: String) -> Value {
+        match self {
+            Self::Model => json!({"error":error}),
+            Self::SessionList => json!({"sessions":[],"error":error}),
+            Self::SessionPreview => {
+                json!({"session_id":"","prompt":"","response":"","error":error})
+            }
+            Self::CommitMessage => json!({"message":"","error":error}),
         }
     }
 }
@@ -73,7 +78,7 @@ impl Editor {
                 Ok(())
             }
             Err(error) => {
-                self.resolve_agent_callback(runtime, request_id, kind, Err(error.to_string()))
+                self.resolve_agent_callback(runtime, request_id, kind.failure(error.to_string()))
                     .await
             }
         }
@@ -83,11 +88,10 @@ impl Editor {
         &mut self,
         runtime: &mut Runtime,
         id: RequestId,
-        kind: CallbackKind,
-        result: Result<Value, String>,
+        payload: Value,
     ) -> anyhow::Result<()> {
         self.plugin_registry
-            .resolve_request(runtime, id, kind.payload(result))
+            .resolve_request(runtime, id, payload)
             .await?;
         Ok(())
     }
@@ -96,11 +100,11 @@ impl Editor {
         &mut self,
         runtime: &mut Runtime,
         id: i64,
-        result: Result<Value, String>,
+        result: Result<impl Serialize, String>,
     ) -> anyhow::Result<()> {
         let id = RequestId::from_raw(id);
         if let Some(kind) = self.agent_manager.take_callback(id) {
-            self.resolve_agent_callback(runtime, id, kind, result)
+            self.resolve_agent_callback(runtime, id, kind.payload(result))
                 .await?;
         }
         Ok(())
@@ -110,9 +114,9 @@ impl Editor {
         &mut self,
         runtime: &mut Runtime,
         request_id: RequestId,
-        request: ModelRequest,
+        request: ModelQuery,
     ) -> anyhow::Result<()> {
-        if let ModelRequest::Set {
+        if let ModelQuery::Set {
             session_id,
             selection,
         } = &request

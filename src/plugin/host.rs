@@ -63,15 +63,15 @@ named_requests! {
         Action(Action),
         AgentModelRequest {
             request_id: RequestId,
-            request: crate::codex::ModelRequest,
+            request: crate::agent_backend::types::ModelQuery,
         },
         AgentSessionRequest {
             request_id: RequestId,
-            request: crate::codex::AgentSessionListRequest,
+            request: crate::agent_backend::types::SessionQuery,
         },
         AgentSessionPreview {
             request_id: RequestId,
-            request: crate::codex::AgentSessionPreviewRequest,
+            request: crate::agent_backend::types::SessionPreviewRequest,
         },
         SetTextPanelHeaderDetail {
             id: String,

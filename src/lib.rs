@@ -14,6 +14,7 @@
 #![recursion_limit = "256"]
 
 mod action;
+pub mod agent_backend;
 pub mod agent_check;
 pub mod agent_conversation;
 pub mod agent_tools;
