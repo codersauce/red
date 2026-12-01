@@ -20,9 +20,11 @@ pub(crate) use self::tty::UnixInternalEventSource;
 #[cfg(not(feature = "use-dev-tty"))]
 pub(crate) use self::mio::UnixInternalEventSource;
 
-// A terminal reply, Escape, and Alt+] can all start with the same bytes.
-// Wait briefly only while another byte could still distinguish them.
+// Escape and Alt+] are complete keys, so keep the wait for another byte short.
 const ESCAPE_TIMEOUT: Duration = Duration::from_millis(25);
+// Once the OSC number starts, allow a delayed terminal reply to continue.
+// Still replay Alt+] and the digits if the sender stops mid-number.
+const BACKGROUND_REPORT_TIMEOUT: Duration = Duration::from_secs(1);
 
 struct Parser {
     buffer: Vec<u8>,
@@ -72,10 +74,11 @@ impl Parser {
         }
 
         self.lone_escape = !more && self.buffer == b"\x1b";
-        self.prefix_deadline = (!self.buffer.is_empty()
-            && self.buffer.len() < BACKGROUND_REPORT_PREFIX.len()
-            && BACKGROUND_REPORT_PREFIX.starts_with(&self.buffer))
-        .then(|| Instant::now() + ESCAPE_TIMEOUT);
+        self.prefix_deadline = match self.buffer.as_slice() {
+            b"\x1b" | b"\x1b]" => Some(Instant::now() + ESCAPE_TIMEOUT),
+            b"\x1b]1" | b"\x1b]11" => Some(Instant::now() + BACKGROUND_REPORT_TIMEOUT),
+            _ => None,
+        };
     }
 
     // Replay an ambiguous prefix as the original Esc or Alt+] key, followed
@@ -105,10 +108,16 @@ impl Parser {
         }
     }
 
-    fn next(&mut self) -> Option<InternalEvent> {
+    // Poll the terminal before replaying bytes. The rest of the reply may
+    // already be readable when a busy application returns to its input loop.
+    fn next_after_timeout(&mut self) -> Option<InternalEvent> {
         if matches!(self.prefix_deadline, Some(deadline) if Instant::now() >= deadline) {
             self.emit_prefix_keys();
         }
+        self.next()
+    }
+
+    fn next(&mut self) -> Option<InternalEvent> {
         self.internal_events.pop_front()
     }
 }
@@ -148,6 +157,7 @@ mod tests {
                 assert!(parser.prefix_deadline.is_some());
                 if expired {
                     parser.prefix_deadline = Some(Instant::now());
+                    assert_eq!(parser.next(), None);
                 } else {
                     parser.advance(b"x", false);
                 }
@@ -156,7 +166,12 @@ mod tests {
                 } else {
                     alt_bracket.clone()
                 };
-                assert_eq!(parser.next(), Some(first));
+                let event = if expired {
+                    parser.next_after_timeout()
+                } else {
+                    parser.next()
+                };
+                assert_eq!(event, Some(first));
                 for _ in 2..prefix.len() {
                     assert_eq!(parser.next(), Some(key(KeyCode::Char('1'))));
                 }

@@ -15,7 +15,7 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def run_case(binary, name, protocol, chunks, expected, reply=None):
+def run_case(binary, name, protocol, chunks, expected, reply=None, chunk_interval=0.01):
     master, slave = pty.openpty()
     process = subprocess.Popen(
         [str(binary), "keys", "--protocol", protocol, "--count", "1"],
@@ -34,10 +34,10 @@ def run_case(binary, name, protocol, chunks, expected, reply=None):
                 os.write(master, reply)
                 sent_reply = True
             if not sent_keys and b"Text is not recorded." in output:
-                for chunk in chunks:
+                for index, chunk in enumerate(chunks):
+                    if index:
+                        time.sleep(chunk_interval)
                     os.write(master, chunk)
-                    if len(chunks) > 1:
-                        time.sleep(0.01)
                 sent_keys = True
             if select.select([master], [], [], 0.05)[0]:
                 try:
@@ -89,7 +89,8 @@ def main():
         ("xterm Ctrl+Enter", "xterm", [b"\x1b[27;5;13~"], "code=Enter modifiers=KeyModifiers(CONTROL)", None),
         ("fragmented CSI-u", "legacy", [b"\x1b[13;", b"3u"], "code=Enter modifiers=KeyModifiers(ALT)", None),
         ("fragmented xterm", "legacy", [b"\x1b[27;", b"2;13~"], "code=Enter modifiers=KeyModifiers(SHIFT)", None),
-        ("split background reply", "legacy", [b"\x1b]1", b"1;rgb:1e1e/1e1e/2e2e\x1b\\\r"], "code=Enter", None),
+        # Each gap in the OSC number exceeds the 25 ms standalone key timeout.
+        ("split background reply", "legacy", [b"\x1b]1", b"1", b";rgb:1e1e/1e1e/2e2e\x1b\\\r"], "code=Enter", None, 0.05),
         ("standalone Alt+]", "legacy", [b"\x1b]"], "code=other key (hidden) modifiers=KeyModifiers(ALT)", None),
         ("key repeat", "kitty", [b"\x1b[13;1:2u"], "kind=Repeat", None),
         ("key release", "kitty", [b"\x1b[13;1:3u"], "kind=Release", None),

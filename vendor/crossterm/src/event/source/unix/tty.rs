@@ -136,6 +136,7 @@ impl EventSource for UnixInternalEventSource {
                         format!("got unexpected error while polling: {:?}", e),
                     ))
                 }
+                Ok(0) => return Ok(self.parser.next_after_timeout()),
                 Ok(_) => (),
             };
             if fds[0].revents & POLLIN != 0 {

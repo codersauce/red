@@ -87,7 +87,7 @@ impl EventSource for UnixInternalEventSource {
             };
 
             if self.events.is_empty() {
-                return Ok(self.parser.next());
+                return Ok(self.parser.next_after_timeout());
             }
 
             for token in self.events.iter().map(|x| x.token()) {
