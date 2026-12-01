@@ -1376,6 +1376,20 @@ mod tests {
     }
 
     #[test]
+    fn a_continue_lost_before_codex_saw_it_is_resent_in_full() {
+        let mut pane = crashed_mid_turn();
+        pane.resolve_interruption(AgentInterruptionChoice::Continue, "");
+        let first = dispatched(&pane.restored("s1"));
+        assert!(first[0].starts_with("Codex stopped unexpectedly"));
+        assert_eq!(pane.session_lost(true), [AgentPaneEffect::StartSession]);
+        let retry = dispatched(&pane.session_created("s2"));
+        assert!(
+            retry[0].ends_with(&first[0]),
+            "the retry must carry the full instruction: {retry:?}"
+        );
+    }
+
+    #[test]
     fn dismissing_an_interrupted_turn_keeps_follow_ups_paused() {
         let mut pane = crashed_mid_turn();
         pane.restored("s1");
