@@ -1,14 +1,14 @@
 ---
 title: "Git Workspace"
-summary: "The bundled Git workspace is a Husk plugin workflow for status polling, dashboard rendering, structured diffs, hunk actions, commits, push previews, and guarded Git operations."
+summary: "The bundled Git workspace is a Lua plugin workflow for status polling, dashboard rendering, structured diffs, hunk actions, commits, push previews, and guarded Git operations."
 topics: [architecture, plugins, ui, safety]
 sources:
   - id: git-plugin
     type: file
-    path: plugins/git.hk
+    path: plugins/git.lua
   - id: git-core
     type: file
-    path: plugins/git_core/
+    path: plugins/git/
   - id: runtime-tests
     type: file
     path: src/plugin/runtime.rs
@@ -22,7 +22,7 @@ sources:
 
 # Git Workspace
 
-The bundled Git workspace is Red's source-control UI implemented as a Husk plugin. `plugins/git.hk` owns the editor-facing workflow: background status polling, gutter signs, the full-screen Git dashboard, structured diff detail documents, hunk actions, commit buffers, push previews, and guarded operations such as pull, merge, rebase, revert, stash, branch, tag, remote, and worktree actions [@git-plugin]. Pure parsing and command construction live in `plugins/git_core/`, so the plugin shell can stay focused on Red events, host calls, process orchestration, and user interaction [@git-plugin] [@git-core].
+The bundled Git workspace is Red's source-control UI implemented as a Lua plugin. `plugins/git.lua` owns the editor-facing workflow: background status polling, gutter signs, the full-screen Git dashboard, structured diff detail documents, hunk actions, commit buffers, push previews, and guarded operations such as pull, merge, rebase, revert, stash, branch, tag, remote, and worktree actions [@git-plugin]. Pure parsing and command construction live in `plugins/git/`, so the plugin shell can stay focused on Red events, host calls, process orchestration, and user interaction [@git-plugin] [@git-core].
 
 ## Status And Refresh Ownership
 
@@ -52,4 +52,4 @@ Runtime tests cover hunk navigation targets, end-of-range warnings, and the "no 
 
 The plugin's opening comment states the boundary that future changes should preserve: Git commands run through the plugin process permission boundary without a shell; destructive and history-changing actions require explicit confirmation; operation responses are correlated by plugin-owned process state; unsaved hunk work uses editor text; and deactivation cancels watchers, processes, timers, panels, workspace state, and gutter namespaces [@git-plugin]. This places the Git workspace inside the broader [process and filesystem boundaries](process-and-filesystem-boundaries) and [resource ownership](resource-ownership) contracts rather than making it a privileged editor subsystem.
 
-Read [Bundled Husk Plugins](../../concepts/plugins/bundled-husk-plugins) for the shell-versus-core-package split, [Red Host API](red-host-api) for the calls that let the plugin request editor-owned resources, and [Command Discovery And Dispatch](../commands/command-discovery) for how `GitDashboard` and hunk commands appear in command surfaces.
+Read [Bundled Lua Plugins](../../concepts/plugins/bundled-lua-plugins) for the plugin modules, [Red Host API](red-host-api) for the calls that let the plugin request editor-owned resources, and [Command Discovery And Dispatch](../commands/command-discovery) for how `GitDashboard` and hunk commands appear in command surfaces.

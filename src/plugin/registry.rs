@@ -56,7 +56,7 @@ const MAX_RPC_DOCUMENT_WATCHES: usize = 2;
 const RPC_DOCUMENT_EVENT_INTERVAL: Duration = Duration::from_millis(50);
 type RpcInbox = Arc<Mutex<mpsc::Receiver<RpcIncoming>>>;
 
-/// Lifecycle authority for configured Husk plugins.
+/// Lifecycle authority for configured plugins.
 pub struct PluginRegistry {
     plugins: Vec<(String, String)>,
     metadata: HashMap<String, PluginMetadata>,
@@ -749,6 +749,8 @@ impl PluginRegistry {
                 .par_iter()
                 .filter(|(name, path)| {
                     !is_husk_package(path)
+                        && (!super::runtime::lua::is_entry(path)
+                            || crate::assets::is_bundled_plugin_specifier(path))
                         && !is_rpc_package(path)
                         && matches!(self.statuses.get(name), Some(PluginStatus::Pending))
                         && self
@@ -760,7 +762,7 @@ impl PluginRegistry {
                     let source = plugin_source(path).and_then(|source| {
                         super::runtime::compile_startup_plugin(
                             name,
-                            &plugin_display_path(path),
+                            path,
                             &source,
                             typecheck_enabled,
                         )
@@ -1067,7 +1069,7 @@ impl PluginRegistry {
         name: &str,
         path: &str,
     ) -> anyhow::Result<()> {
-        load_husk_plugin(runtime, name, path).await
+        load_script_plugin(runtime, name, path).await
     }
 
     fn prepare_rpc_plugin(
@@ -1195,14 +1197,19 @@ impl PluginRegistry {
         })
     }
 
-    fn retain_active_rpc_after_reload_error(
+    fn retain_active_after_reload_error(
         &mut self,
         name: &str,
         path: &str,
         previous_metadata: Option<PluginMetadata>,
         diagnostic: String,
     ) -> bool {
-        if !self.rpc_plugins.contains_key(name) {
+        let lua_active = super::runtime::lua::is_entry(path)
+            && matches!(
+                self.statuses.get(name),
+                Some(PluginStatus::Active | PluginStatus::ActiveWithReloadError { .. })
+            );
+        if !self.rpc_plugins.contains_key(name) && !lua_active {
             return false;
         }
         if let Some(metadata) = previous_metadata {
@@ -1260,12 +1267,7 @@ impl PluginRegistry {
             path.to_string(),
             previous_metadata.clone(),
         ) {
-            self.retain_active_rpc_after_reload_error(
-                name,
-                path,
-                previous_metadata,
-                error.to_string(),
-            );
+            self.retain_active_after_reload_error(name, path, previous_metadata, error.to_string());
         }
     }
 
@@ -1349,12 +1351,8 @@ impl PluginRegistry {
         previous_metadata: Option<PluginMetadata>,
         error: anyhow::Error,
     ) {
-        if !self.retain_active_rpc_after_reload_error(
-            name,
-            path,
-            previous_metadata,
-            error.to_string(),
-        ) {
+        if !self.retain_active_after_reload_error(name, path, previous_metadata, error.to_string())
+        {
             self.quarantine(
                 runtime,
                 name,
@@ -2357,8 +2355,7 @@ impl PluginRegistry {
                 let previous = self
                     .cancel_rpc_activation(&name)
                     .or_else(|| previous_metadata.get(&name).cloned());
-                if !self.retain_active_rpc_after_reload_error(&name, &path, previous, error.clone())
-                {
+                if !self.retain_active_after_reload_error(&name, &path, previous, error.clone()) {
                     self.quarantine(runtime, &name, &path, "metadata", error);
                 }
                 continue;
@@ -2427,7 +2424,7 @@ impl PluginRegistry {
                 .modified_at
                 .get(&name)
                 .is_none_or(|previous| modified != *previous);
-            if changed {
+            if changed || runtime.modules_changed(&name) {
                 self.modified_at.insert(name.clone(), modified);
                 affected.insert(name);
             }
@@ -2474,12 +2471,8 @@ impl PluginRegistry {
             Some(PluginStatus::Active | PluginStatus::ActiveWithReloadError { .. })
         );
         if let Err(error) = self.refresh_metadata(name, path) {
-            if !self.retain_active_rpc_after_reload_error(
-                name,
-                path,
-                previous_metadata,
-                error.clone(),
-            ) {
+            if !self.retain_active_after_reload_error(name, path, previous_metadata, error.clone())
+            {
                 self.quarantine(runtime, name, path, "metadata", error);
             }
             return;
@@ -2490,7 +2483,7 @@ impl PluginRegistry {
             .cloned()
             .unwrap_or_else(|| PluginMetadata::minimal(name.to_string()));
         if let Some((stage, diagnostic)) = self.activation_error(&metadata) {
-            if !self.retain_active_rpc_after_reload_error(
+            if !self.retain_active_after_reload_error(
                 name,
                 path,
                 previous_metadata,
@@ -2513,7 +2506,7 @@ impl PluginRegistry {
                 return;
             }
             Err(error)
-                if self.retain_active_rpc_after_reload_error(
+                if self.retain_active_after_reload_error(
                     name,
                     path,
                     previous_metadata.clone(),
@@ -2524,15 +2517,7 @@ impl PluginRegistry {
             }
             Ok(None) | Err(_) => {}
         }
-        let source = plugin_source(path);
-        let result = match source {
-            Ok(source) => {
-                runtime
-                    .load_plugin_at(name, plugin_display_path(path), &source)
-                    .await
-            }
-            Err(error) => Err(error),
-        };
+        let result = load_script_plugin(runtime, name, path).await;
         match result {
             Ok(()) => {
                 self.set_status(name.to_string(), PluginStatus::Active);
@@ -2772,7 +2757,7 @@ fn is_rpc_plugin_path(path: &str) -> bool {
     Path::new(path).ends_with(PLUGIN_MANIFEST_FILE)
 }
 
-fn external_plugin_package(
+pub(super) fn external_plugin_package(
     plugin: &str,
 ) -> anyhow::Result<Option<(std::path::PathBuf, PluginPackageManifest)>> {
     if crate::assets::is_bundled_plugin_specifier(plugin) {
@@ -2791,7 +2776,7 @@ fn external_plugin_package(
         if matches_rpc {
             return Ok(Some((root.to_path_buf(), package)));
         }
-        let Some(entry) = package.husk_entry(root) else {
+        let Some(entry) = package.script_entry(root) else {
             continue;
         };
         if plugin_paths_match(plugin_path, canonical_plugin.as_deref(), &entry) {
@@ -2879,7 +2864,9 @@ pub(crate) fn host_api_requirement_requires_at_least(
 }
 
 fn diagnostic_stage(error: &anyhow::Error) -> &'static str {
-    if error.downcast_ref::<husk_diagnostics::Report>().is_some() {
+    if error.downcast_ref::<husk_diagnostics::Report>().is_some()
+        || error.to_string().contains("syntax error")
+    {
         "compile"
     } else if error.downcast_ref::<std::io::Error>().is_some() {
         "source"
@@ -2895,17 +2882,20 @@ fn plugin_source(plugin: &str) -> anyhow::Result<Cow<'static, str>> {
             .ok_or_else(|| anyhow::anyhow!("bundled plugin `{plugin}` was not found"));
     }
 
+    if super::runtime::lua::is_entry(plugin) {
+        return Ok(Cow::Owned(super::runtime::lua::read_entry(Path::new(
+            plugin,
+        ))?));
+    }
     Ok(Cow::Owned(fs::read_to_string(plugin)?))
 }
 
-async fn load_husk_plugin(runtime: &mut Runtime, name: &str, plugin: &str) -> anyhow::Result<()> {
+async fn load_script_plugin(runtime: &mut Runtime, name: &str, plugin: &str) -> anyhow::Result<()> {
     if is_husk_package(plugin) {
         return runtime.load_plugin_package(name, Path::new(plugin)).await;
     }
     let source = plugin_source(plugin)?;
-    runtime
-        .load_plugin_at(name, plugin_display_path(plugin), &source)
-        .await
+    runtime.load_plugin_at(name, plugin, &source).await
 }
 
 fn is_rpc_package(plugin: &str) -> bool {
@@ -2984,7 +2974,7 @@ mod tests {
 
     #[test]
     fn bundled_plugin_sources_borrow_immutable_embedded_assets() {
-        let specifier = crate::assets::bundled_plugin_specifier("agent.hk").unwrap();
+        let specifier = crate::assets::bundled_plugin_specifier("agent.lua").unwrap();
         let source = plugin_source(&specifier).unwrap();
 
         assert!(matches!(source, Cow::Borrowed(_)));
@@ -3156,7 +3146,7 @@ mod tests {
         let invalid = invalid_directory.join("plugin.hk");
         fs::write(&invalid, "pub fn activate() {}\n").unwrap();
         fs::write(invalid_directory.join("package.json"), "invalid metadata").unwrap();
-        let lazy = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/example-plugin/index.hk");
+        let lazy = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/example-plugin/index.lua");
 
         let mut registry = PluginRegistry::new();
         registry.add("invalid", invalid.to_str().unwrap());
@@ -4068,15 +4058,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn example_package_metadata_and_husk_entrypoint_activate_together() {
+    async fn example_package_metadata_and_lua_entrypoint_activate_together() {
         drain_requests();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/example-plugin");
-        let entrypoint = root.join("index.hk");
+        let entrypoint = root.join("index.lua");
         let mut registry = PluginRegistry::new();
         registry.add("example-plugin", entrypoint.to_str().unwrap());
 
         let metadata = registry.get_metadata("example-plugin").unwrap();
-        assert_eq!(metadata.main, "index.hk");
+        assert_eq!(metadata.main, "index.lua");
         assert!(metadata.capabilities.commands);
         assert!(metadata.capabilities.events);
 
@@ -4097,7 +4087,7 @@ mod tests {
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
             PluginRequest::Action(Action::Print(message))
-                if message == "Hello from the example Husk plugin!"
+                if message == "Hello from the example Lua plugin!"
         ));
     }
 

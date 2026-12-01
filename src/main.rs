@@ -130,7 +130,9 @@ async fn run() -> anyhow::Result<()> {
         Some(RootCommand::Keys(keys)) => {
             return red::keyboard::inspect_keys(keys.protocol, keys.count);
         }
-        Some(RootCommand::Plugin(plugin)) => return run_plugin_command(&plugin.command).await,
+        Some(RootCommand::Plugin(plugin)) => {
+            return Box::pin(run_plugin_command(&plugin.command)).await
+        }
         Some(RootCommand::Language(language)) => {
             return run_language_command(&language.command, &args.config_overrides)
         }
@@ -159,7 +161,7 @@ async fn run() -> anyhow::Result<()> {
     }
 
     if args.self_check {
-        let report = run_self_check().await?;
+        let report = Box::pin(run_self_check()).await?;
         let color = cli_style::stdout_color_enabled();
         cli_style::print_line(&report.render(color));
         cli_style::print_line(&cli_style::paint(
@@ -446,6 +448,7 @@ async fn run_plugin_command(command: &PluginCommand) -> anyhow::Result<()> {
     let manager = PluginPackageManager::new(Config::config_dir());
     let color = cli_style::stdout_color_enabled();
     match command {
+        PluginCommand::Author(cmd) => return red::plugin::author::run(cmd).await,
         PluginCommand::Install(arguments) => {
             let installed = if let Some(path) = &arguments.path {
                 manager
@@ -1375,7 +1378,7 @@ fn finalize_runtime_config(
             &manifest,
             &installed.package_root,
         );
-        let entrypoint = manifest.husk_entry(&installed.package_root).or_else(|| {
+        let entrypoint = manifest.script_entry(&installed.package_root).or_else(|| {
             manifest.rpc.is_some().then(|| {
                 installed
                     .package_root

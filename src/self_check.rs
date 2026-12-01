@@ -1,4 +1,4 @@
-//! Non-interactive validation of the embedded themes and bundled Husk plugin corpus.
+//! Non-interactive validation of the embedded themes and bundled Lua plugin corpus.
 //!
 //! Self-check constructs production-equivalent plugin snapshots without entering raw
 //! terminal mode, activates every configured bundled plugin, and reports quarantine

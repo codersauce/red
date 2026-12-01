@@ -2,7 +2,7 @@
 
 Red launches the installed Codex CLI as an app-server and speaks its JSONL
 protocol directly. There is no ACP client, adapter, or companion executable.
-The bundled Husk plugin owns the terminal UI; Rust core owns the Codex process,
+The bundled Lua plugin owns the terminal UI; Rust core owns the Codex process,
 thread and turn lifecycle, dynamic tools, optional followed playback, saving, and attributed
 application.
 
@@ -445,6 +445,9 @@ Codex receives these bounded dynamic tools:
 
 | Tool | Behavior |
 | --- | --- |
+| `plugin_help` | Finds version-matched Lua API descriptions, workflow guides, and source and test examples. |
+| `plugin_check` | Checks a workspace plugin with current buffer revisions and optionally runs its tests in a disposable worker. |
+| `plugin_command` | Lists and invokes explicitly granted read-only Lua commands against a filtered snapshot. See the [plugin guide](PLUGIN_SYSTEM.md#skills-and-agent-access). |
 | `list_files` | Lists sorted workspace files in pages of up to 4,096 while respecting ignore and sensitive-path policy; `next_offset` continues the walk result. |
 | `search_files` | Searches bounded text content, reports truncation, and returns at most 200 matches. |
 | `read_file` | Reads an authoritative Red-buffer page of up to 1,000 lines and 256 KiB, using one-based file line numbers and returning its revision and `next_line`. Any valid page may start a fresh read without `expected_revision`; continuations that must share one snapshot pass the first page's revision and restart if it changes. A single line over 256 KiB returns an explicit error rather than partial source. |

@@ -16,7 +16,7 @@ pub(crate) const RECAP_FOLLOW_UP: &str = "\n\nFollow-up:\n";
 /// Codex app-server does not accept a replacement dynamic-tool catalog when a
 /// persisted thread is resumed. A recovered conversation created by another
 /// version must therefore remain readable but start a fresh compatible thread.
-pub const AGENT_TOOL_CONTRACT_VERSION: u32 = 1;
+pub const AGENT_TOOL_CONTRACT_VERSION: u32 = 2;
 
 /// Maximum source annotations retained with one Agent conversation.
 pub const MAX_AGENT_ANNOTATIONS: usize = 512;

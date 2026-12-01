@@ -2017,6 +2017,7 @@ pub enum PluginRequest {
     ClosePicker {
         id: i32,
     },
+    CloseComposer(ComposerHandle),
     /// The registry stopped `plugin` for the session; tell the user and close
     /// the dialogs whose callbacks it can no longer answer.
     PluginQuarantined {
@@ -2442,6 +2443,7 @@ impl PluginRequest {
             Self::UpdatePickerBusy { .. } => "UpdatePickerBusy",
             Self::UpdatePickerPreview { .. } => "UpdatePickerPreview",
             Self::ClosePicker { .. } => "ClosePicker",
+            Self::CloseComposer(_) => "CloseComposer",
             Self::PluginQuarantined { .. } => "PluginQuarantined",
             Self::PluginResultDropped { .. } => "PluginResultDropped",
             Self::BufferInsert { .. } => "BufferInsert",
@@ -10865,6 +10867,11 @@ impl Editor {
         };
 
         match request.call {
+            EditorToolCall::PluginCommand { .. }
+            | EditorToolCall::PluginHelp { .. }
+            | EditorToolCall::PluginCheck { .. } => {
+                self.prepare_agent_plugin(&request, runtime)?.await
+            }
             EditorToolCall::LspStatus { .. }
             | EditorToolCall::LspDiagnostics { .. }
             | EditorToolCall::LspPrepareRename { .. }
@@ -11286,9 +11293,11 @@ impl Editor {
                 false,
                 Duration::from_millis(300),
             ),
-            EditorToolCall::GetEditorState {} | EditorToolCall::RunEditorAction { .. } => {
-                (None, None, false, Duration::ZERO)
-            }
+            EditorToolCall::PluginCommand { .. }
+            | EditorToolCall::PluginHelp { .. }
+            | EditorToolCall::PluginCheck { .. }
+            | EditorToolCall::GetEditorState {}
+            | EditorToolCall::RunEditorAction { .. } => (None, None, false, Duration::ZERO),
         };
         let Some(path) = path else {
             return Ok(delay);
@@ -11964,6 +11973,13 @@ impl Editor {
             if let Some(pending) = self.agent_manager.try_recv_tool_request() {
                 if matches!(pending.request.call, EditorToolCall::InlineContext { .. }) {
                     self.dispatch_inline_context_request(pending);
+                } else if matches!(
+                    pending.request.call,
+                    EditorToolCall::PluginCommand { .. }
+                        | EditorToolCall::PluginHelp { .. }
+                        | EditorToolCall::PluginCheck { .. }
+                ) {
+                    self.dispatch_agent_plugin(pending, runtime);
                 } else if pending.request.call.is_lsp() {
                     self.dispatch_agent_lsp(pending, buffer, runtime).await;
                 } else if self.config.agent.follow_tool_calls {
@@ -13304,6 +13320,18 @@ impl Editor {
                             self.current_dialog = None;
                             needs_render = true;
                         }
+                    }
+                }
+                PluginRequest::CloseComposer(handle) => {
+                    if self
+                        .current_dialog
+                        .as_ref()
+                        .and_then(|d| d.composer_handle())
+                        == Some(handle)
+                    {
+                        self.release_current_dialog_callbacks(runtime).await;
+                        self.current_dialog = None;
+                        needs_render = true;
                     }
                 }
                 PluginRequest::PluginQuarantined {
@@ -36297,6 +36325,7 @@ mod test {
             enabled: true,
             compatible: true,
             has_companion: false,
+            has_lua: false,
             has_husk: false,
             has_rpc: false,
             has_languages: true,
@@ -36333,6 +36362,7 @@ mod test {
             enabled: true,
             compatible: true,
             has_companion: false,
+            has_lua: false,
             has_husk: false,
             has_rpc: false,
             has_languages: true,
@@ -36376,6 +36406,7 @@ mod test {
             enabled: true,
             compatible: true,
             has_companion: false,
+            has_lua: false,
             has_husk: false,
             has_rpc: true,
             has_languages: true,
@@ -39973,10 +40004,7 @@ builtin = "rust"
         let mut buffer =
             RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("fidget", include_str!("../plugins/fidget.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("fidget").await.unwrap();
         editor
             .service_background(&mut buffer, &mut runtime)
             .await
@@ -46722,10 +46750,7 @@ builtin = "rust"
             "editor_info",
             json!({ "theme": { "style": { "bg": "#111111" } } }),
         );
-        runtime
-            .load_plugin("barbecue", include_str!("../plugins/barbecue.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("barbecue").await.unwrap();
         let mut symbols_request = None;
         while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
             match request {
@@ -54163,3 +54188,6 @@ while True:
     //         // log!("{}", buffer1.dump());
     //     }
 }
+
+mod agent_plugins;
+pub(crate) mod plugin_fixture;

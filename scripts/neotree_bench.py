@@ -26,7 +26,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parent.parent
-TIMING = re.compile(r"\[PERF\] (\S+)(?: (.*?))?: (\d+)us")
+TIMING = re.compile(r"\[PERF\] (?:end id=\d+ t=\d+us )?(\S+)(?: (.*?))?: (\d+)us")
 TARGET = "zz-final-target.rs"
 
 
@@ -54,7 +54,7 @@ def timing_samples(contents):
         if not match:
             continue
         label, detail, micros = match.group(1), match.group(2) or "", int(match.group(3))
-        if label in ("drain", "notify", "husk:notify") and detail:
+        if label in ("drain", "notify", "husk:notify", "plugin:notify") and detail:
             label = f"{label} {detail.split()[0]}"
         samples[label].append(micros)
     return dict(samples)
@@ -134,7 +134,7 @@ class Driver:
         os.close(slave)
         threading.Thread(target=self.drain, daemon=True).start()
         self.wait_for(
-            lambda: "[PERF] startup:interactive:" in self.read_log(),
+            lambda: " startup:interactive:" in self.read_log(),
             timeout,
             "first editor frame",
         )
@@ -184,11 +184,11 @@ class Driver:
         def opened():
             content = self.read_log()[before_log:]
             directory_finished = (
-                "[PERF] drain ListDirectory:" in content
-                or "[PERF] drain DirectoryListed:" in content
+                " drain ListDirectory:" in content
+                or " drain DirectoryListed:" in content
             )
-            updates = content.count("[PERF] drain UpdatePanel:")
-            updates += content.count("[PERF] drain UpdateTreePanel:")
+            updates = content.count(" drain UpdatePanel:")
+            updates += content.count(" drain UpdateTreePanel:")
             populated = b"item-000000.rs" in self.capture[before_capture:]
             return directory_finished and updates >= 2 and populated
 

@@ -144,10 +144,7 @@ async fn inline_handoff_reopens_a_restored_hidden_agent_pane_without_losing_its_
     editor.panel_manager.stage_restore(saved);
 
     let mut runtime = Runtime::new();
-    runtime
-        .load_plugin("agent", include_str!("../../../plugins/agent.hk"))
-        .await
-        .unwrap();
+    runtime.load_bundled_plugin("agent").await.unwrap();
     let mut frame = RenderBuffer::new(100, 30, &Style::default());
     begin(
         &mut editor,

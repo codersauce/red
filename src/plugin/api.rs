@@ -26,12 +26,26 @@ use super::runtime::CommandScope;
 
 #[derive(Debug, Deserialize)]
 pub struct HostApiSchema {
+    pub lua_helpers: Vec<LuaHelper>,
+    pub events: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     pub version: String,
     pub calls: Vec<HostCall>,
 }
 
 #[derive(Debug, Deserialize)]
+pub struct LuaHelper {
+    pub name: String,
+    pub native: Option<String>,
+    pub params: String,
+    pub returns: String,
+    pub phase: String,
+    pub description: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct HostCall {
+    pub lua: String,
+    pub description: String,
     pub name: String,
     pub kind: String,
     pub signature: String,
@@ -1133,7 +1147,7 @@ fn reject_red_attributes(attributes: &[Attribute], errors: &mut Vec<RedAnnotatio
     }
 }
 
-fn signature_parameters(signature: &str) -> Vec<(&str, &str, bool)> {
+pub(super) fn signature_parameters(signature: &str) -> Vec<(&str, &str, bool)> {
     let body = signature
         .strip_prefix('(')
         .and_then(|body| body.strip_suffix(')'))

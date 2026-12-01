@@ -2480,6 +2480,7 @@ async fn handle_tool_call<H: CodexToolHost>(
                 | "create_directory"
                 | "add_annotations"
                 | "dismiss_annotations"
+                | "plugin_command" | "plugin_check" | "plugin_help"
                 | "run_editor_action"
                 | "lsp_status"
                 | "lsp_diagnostics"

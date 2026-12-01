@@ -29,7 +29,7 @@ sources:
     path: almanac/concepts/lsp/capabilities.md
   - id: bundled-plugins
     type: file
-    path: almanac/concepts/plugins/bundled-husk-plugins.md
+    path: almanac/concepts/plugins/bundled-lua-plugins.md
   - id: language-packs
     type: file
     path: almanac/concepts/plugins/language-packs.md
@@ -74,7 +74,7 @@ for buffer-local branching history, dirty revisions, and edit replay contracts
 
 [Husk language](husk-language) explains the embedded scripting language, its
 standalone CLI, packages, runtime, language server, semantic tooling, and
-extension boundary [@husk]. [Bundled Husk plugins](plugins/bundled-husk-plugins)
+extension boundary [@husk]. [Bundled Husk plugins](plugins/bundled-lua-plugins)
 then narrows that model to Red's embedded plugin assets and the native packages
 that supply pure logic for some plugins [@bundled-plugins].
 

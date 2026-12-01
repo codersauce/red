@@ -20,7 +20,7 @@ sources:
     path: docs/PLUGIN_API.md
   - id: git-plugin
     type: file
-    path: plugins/git.hk
+    path: plugins/git.lua
 ---
 
 Callback-scoped dialogs are Red's newer picker and composer contract for Husk plugins. Instead of asking plugins to invent numeric IDs and subscribe to synthetic global events, the host allocates an opaque picker or composer handle, stores the callback functions under the plugin that opened the dialog, and routes terminal results back only to that owner [@runtime]. The public API names are `OpenPicker`, `OpenComposer`, `OpenInput`, and `OpenConfirm`; legacy `OpenDynamicPicker`, `OpenAgentComposer`, and `composer:*:<id>` events remain for compatibility, but new plugin code is expected to use handler records [@api-doc].

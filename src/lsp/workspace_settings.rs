@@ -25,6 +25,17 @@ pub(super) fn apply_workspace_settings(
     workspace_root: &Path,
     language_id: &str,
 ) {
+    if language_id == "lua"
+        && workspace_root.join("red-plugin.toml").is_file()
+        && Path::new(&config.command)
+            .file_stem()
+            .is_some_and(|name| name == "lua-language-server")
+    {
+        if let Ok(path) = crate::plugin::author::catalog::sdk_path() {
+            let settings = config.settings.get_or_insert_with(|| serde_json::json!({}));
+            apply_lua_library(settings, path);
+        }
+    }
     if language_id != "rust" || !is_rust_analyzer(config) {
         return;
     }
@@ -111,6 +122,34 @@ pub(super) fn apply_fast_startup_defaults(config: &mut LanguageServerConfig, lan
 }
 
 /// Recognize direct and rustup launches without guessing what arbitrary wrappers run.
+fn apply_lua_library(settings: &mut Value, path: std::path::PathBuf) {
+    let Some(root) = settings.as_object_mut() else {
+        return;
+    };
+    let lua = root.entry("Lua").or_insert_with(|| serde_json::json!({}));
+    let Some(lua) = lua.as_object_mut() else {
+        return;
+    };
+    let rt = lua
+        .entry("runtime")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(map) = rt.as_object_mut() {
+        map.entry("version")
+            .or_insert_with(|| serde_json::json!("Lua 5.5"));
+    }
+    let ws = lua
+        .entry("workspace")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(ws) = ws.as_object_mut() else { return };
+    let lib = ws.entry("library").or_insert_with(|| serde_json::json!([]));
+    if let Some(lib) = lib.as_array_mut() {
+        let path = serde_json::json!(path);
+        if !lib.contains(&path) {
+            lib.push(path);
+        }
+    }
+}
+
 fn is_rust_analyzer(config: &LanguageServerConfig) -> bool {
     fn executable_name(command: &str) -> Option<&str> {
         Path::new(command).file_name()?.to_str()
