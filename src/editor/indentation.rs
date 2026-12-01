@@ -7,7 +7,7 @@ pub(super) struct Indentation {
     pub tab_stops: TabStops,
     pub expand_tab: bool,
     soft_stops: Option<TabStops>,
-    shift_stops: TabStops,
+    pub shift_stops: TabStops,
     soft_stops_configured: bool,
     smart_tab: bool,
     round_shifts: bool,
@@ -50,13 +50,18 @@ impl Indentation {
         }
     }
 
-    pub fn shift_width_at(&self, column: usize) -> usize {
-        self.shift_stops.interval_width(column)
-    }
-
-    pub fn shift(&self, column: usize, count: u16, right: bool) -> usize {
+    pub fn shift(&self, mut column: usize, count: u16, right: bool) -> usize {
+        let mut levels = count.max(1) as isize;
+        if self.round_shifts {
+            let base = self.shift_stops.at_or_before(column);
+            // For a left shift, aligning an in-between column completes the first level.
+            if !right && column > base {
+                levels -= 1;
+            }
+            column = base;
+        }
         self.shift_stops
-            .shift_indent(column, count, right, self.round_shifts)
+            .shift_indent(column, if right { levels } else { -levels })
     }
 
     pub fn editing_stops(&self, leading: bool) -> Option<TabStops> {

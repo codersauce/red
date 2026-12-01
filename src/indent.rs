@@ -45,11 +45,11 @@ pub(crate) fn indent_for_line(
     language_id: Option<&str>,
     document: &str,
     target_line: usize,
-    shift_width: impl Fn(usize) -> usize,
+    shift_stops: &TabStops,
     tab_width: &TabStops,
 ) -> IndentDecision {
     match language_id {
-        Some("python") => python_indent_for_line(document, target_line, shift_width, tab_width),
+        Some("python") => python_indent_for_line(document, target_line, shift_stops, tab_width),
         _ => IndentDecision::Keep,
     }
 }
@@ -75,7 +75,7 @@ pub(crate) fn should_reindent_after(
 fn python_indent_for_line(
     document: &str,
     target_line: usize,
-    shift_width: impl Fn(usize) -> usize,
+    shift_stops: &TabStops,
     tab_width: &TabStops,
 ) -> IndentDecision {
     // `split` preserves the implicit final empty line after a trailing newline,
@@ -102,7 +102,6 @@ fn python_indent_for_line(
         return IndentDecision::Columns(0);
     };
     let previous_indent = indentation_columns(lines[previous_line], tab_width);
-    let shift_width = shift_width(previous_indent);
     let previous_code = analysis[previous_line].code.trim_end();
 
     // Explicit backslash continuations use two shift widths for their first line,
@@ -114,7 +113,7 @@ fn python_indent_for_line(
         if previous_previous.is_some_and(|line| analysis[line].code.trim_end().ends_with('\\')) {
             return IndentDecision::Columns(previous_indent);
         }
-        return IndentDecision::Columns(previous_indent + shift_width * 2);
+        return IndentDecision::Columns(shift_stops.shift_indent(previous_indent, 2));
     }
 
     // Work from the unmatched opener visible immediately before the target line.
@@ -135,7 +134,7 @@ fn python_indent_for_line(
             return preserve_manual_dedent(
                 target_indent,
                 indentation_columns(lines[opener.line], tab_width),
-                shift_width,
+                shift_stops,
             );
         }
 
@@ -153,18 +152,14 @@ fn python_indent_for_line(
         }
 
         let opener_indent = indentation_columns(lines[opener.line], tab_width);
-        let continuation = if target.stack_before.len() > 1 {
-            shift_width
-        } else {
-            shift_width * 2
-        };
-        return IndentDecision::Columns(opener_indent + continuation);
+        let levels = if target.stack_before.len() > 1 { 1 } else { 2 };
+        return IndentDecision::Columns(shift_stops.shift_indent(opener_indent, levels));
     }
 
     // A colon in code opens a Python suite. Comments and strings were blanked by
     // the lexical pass, so `# note:` and `"value:"` do not trigger this rule.
     if previous_code.ends_with(':') {
-        return IndentDecision::Columns(previous_indent + shift_width);
+        return IndentDecision::Columns(shift_stops.shift_indent(previous_indent, 1));
     }
 
     let target_code = target.code.trim_start();
@@ -173,7 +168,7 @@ fn python_indent_for_line(
             let code = analysis[line].code.trim_start();
             if starts_with_any_keyword(code, &["try", "except"]) {
                 let expected = indentation_columns(lines[line], tab_width);
-                return preserve_manual_dedent(target_indent, expected, shift_width);
+                return preserve_manual_dedent(target_indent, expected, shift_stops);
             }
         }
         return IndentDecision::Keep;
@@ -185,8 +180,8 @@ fn python_indent_for_line(
         }
         return preserve_manual_dedent(
             target_indent,
-            previous_indent.saturating_sub(shift_width),
-            shift_width,
+            shift_stops.shift_indent(previous_indent, -1),
+            shift_stops,
         );
     }
 
@@ -196,8 +191,8 @@ fn python_indent_for_line(
     ) {
         return preserve_manual_dedent(
             target_indent,
-            previous_indent.saturating_sub(shift_width),
-            shift_width,
+            shift_stops.shift_indent(previous_indent, -1),
+            shift_stops,
         );
     }
 
@@ -210,7 +205,7 @@ fn python_indent_for_line(
             return preserve_manual_dedent(
                 target_indent,
                 indentation_columns(lines[opener.line], tab_width),
-                shift_width,
+                shift_stops,
             );
         }
     }
@@ -218,8 +213,12 @@ fn python_indent_for_line(
     IndentDecision::Keep
 }
 
-fn preserve_manual_dedent(current: usize, expected: usize, shift_width: usize) -> IndentDecision {
-    if current == expected || current + shift_width <= expected {
+fn preserve_manual_dedent(
+    current: usize,
+    expected: usize,
+    shift_stops: &TabStops,
+) -> IndentDecision {
+    if current == expected || shift_stops.shift_indent(current, 1) <= expected {
         IndentDecision::Keep
     } else {
         IndentDecision::Columns(expected)
@@ -365,7 +364,7 @@ mod tests {
     use super::{indent_for_line, should_reindent_after, IndentDecision};
 
     fn python(document: &str, line: usize) -> IndentDecision {
-        indent_for_line(Some("python"), document, line, |_| 4, &4.into())
+        indent_for_line(Some("python"), document, line, &4.into(), &4.into())
     }
 
     #[test]

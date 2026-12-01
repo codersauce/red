@@ -6057,6 +6057,41 @@ async fn python_enter_indents_a_suite_and_dedents_after_return() {
 }
 
 #[tokio::test]
+async fn language_indentation_follows_variable_tab_stops_in_both_directions() {
+    for (file, source, typed, expected) in [
+        (
+            "sample.py",
+            "def f():\n    if ready:\n            return x",
+            "",
+            "    ",
+        ),
+        (
+            "sample.py",
+            "def f():\n    if ready:\n            work()",
+            "else:",
+            "    else:",
+        ),
+        ("sample.py", "items = [", "", "            "),
+        (
+            "main.rs",
+            "fn f() {\n    outer(\n            inner(\n              value,\n            ));",
+            "",
+            "    ",
+        ),
+    ] {
+        let mut config = python_pack_config();
+        config.indentation.shiftwidth = Some(0);
+        config.indentation.vartabstop = Some(vec![4, 8, 2]);
+        let buffer = Buffer::new(Some(file.into()), source.to_string());
+        let mut harness = EditorHarness::with_config(buffer, config);
+        type_normal_keys(&mut harness, "GA").await;
+        command_key(&mut harness, KeyCode::Enter).await;
+        harness.type_text(typed).await.unwrap();
+        harness.assert_buffer_contents(&format!("{source}\n{expected}"));
+    }
+}
+
+#[tokio::test]
 async fn python_ignores_colons_in_comments_and_strings() {
     for source in ["value = 1  # note:", "value = \"note:\""] {
         let mut harness = python_harness(source);

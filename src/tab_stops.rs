@@ -55,24 +55,10 @@ impl TabStops {
         column - (column - start) % width
     }
 
-    /// Shift by whole indentation levels, optionally aligning to the first stop
-    /// in the requested direction before traversing the remaining intervals.
-    pub(crate) fn shift_indent(
-        &self,
-        mut column: usize,
-        count: u16,
-        right: bool,
-        round: bool,
-    ) -> usize {
-        let mut levels = usize::from(count.max(1));
-        if round {
-            let base = self.at_or_before(column);
-            if !right && column > base {
-                levels -= 1;
-            }
-            column = base;
-        }
-
+    /// Move by whole indentation levels, retaining the offset within the starting level.
+    pub(crate) fn shift_indent(&self, mut column: usize, levels: isize) -> usize {
+        let right = levels > 0;
+        let count = levels.unsigned_abs();
         let move_by = |column: usize, amount| {
             if right {
                 column.saturating_add(amount)
@@ -81,9 +67,9 @@ impl TabStops {
             }
         };
         if self.boundaries.is_none() {
-            return move_by(column, self.width.saturating_mul(levels));
+            return move_by(column, self.width.saturating_mul(count));
         }
-        for _ in 0..levels {
+        for _ in 0..count {
             // An unrounded shift retains its offset from the current stop.
             // For a left shift, the distance is the width *before* that stop.
             let at = if right {

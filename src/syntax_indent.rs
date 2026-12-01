@@ -39,7 +39,7 @@ pub(crate) struct IndentRequest<'a> {
     pub language: &'a str,
     pub source: &'a str,
     pub line: usize,
-    pub shift_width: &'a dyn Fn(usize) -> usize,
+    pub shift_stops: &'a TabStops,
     pub tab_width: &'a TabStops,
     pub reason: IndentReason,
 }
@@ -153,7 +153,7 @@ impl SyntaxIndentation {
             language,
             source,
             line,
-            shift_width,
+            shift_stops,
             tab_width,
             reason,
         } = request;
@@ -219,12 +219,10 @@ impl SyntaxIndentation {
                 anchor -= 1;
             }
             let column = columns(lines[anchor], tab_width);
-            let extra = if continued(previous) {
-                shift_width(column)
-            } else {
-                0
-            };
-            return Ok(IndentDecision::Columns(column.saturating_add(extra)));
+            let levels = if continued(previous) { 1 } else { 0 };
+            return Ok(IndentDecision::Columns(
+                shift_stops.shift_indent(column, levels),
+            ));
         }
         let previous_start = lines[..previous].iter().map(|s| s.len() + 1).sum::<usize>();
         let previous_first =
@@ -248,9 +246,9 @@ impl SyntaxIndentation {
         }
         let delta = target_depth as isize - depth(&stack) as isize;
         let column = columns(lines[previous], tab_width);
-        let expected =
-            column.saturating_add_signed(delta.saturating_mul(shift_width(column) as isize));
-        Ok(IndentDecision::Columns(expected))
+        Ok(IndentDecision::Columns(
+            shift_stops.shift_indent(column, delta),
+        ))
     }
 
     /// Only split an empty, syntactically recognized pair. Never split string text.
@@ -558,7 +556,7 @@ fn check_fixture_text(source: &str, registry: Arc<LanguageRegistry>) -> anyhow::
             language: &fixture.language,
             source: &fixture.source,
             line: fixture.line,
-            shift_width: &|_| fixture.width,
+            shift_stops: &fixture.width.into(),
             tab_width: &fixture.width.into(),
             reason: IndentReason::NewLine,
         });
@@ -567,7 +565,7 @@ fn check_fixture_text(source: &str, registry: Arc<LanguageRegistry>) -> anyhow::
                 Some(&fixture.language),
                 &fixture.source,
                 fixture.line,
-                |_| fixture.width,
+                &fixture.width.into(),
                 &fixture.width.into(),
             );
         }
@@ -636,7 +634,7 @@ mod tests {
             language: "rust",
             source,
             line,
-            shift_width: &|_| 4,
+            shift_stops: &4.into(),
             tab_width: &4.into(),
             reason: IndentReason::NewLine,
         })
@@ -737,7 +735,7 @@ mod tests {
                     language: "rust",
                     source,
                     line: 2,
-                    shift_width: &|_| 4,
+                    shift_stops: &4.into(),
                     tab_width: &4.into(),
                     reason: IndentReason::NewLine
                 }),

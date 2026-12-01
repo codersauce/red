@@ -18407,7 +18407,7 @@ impl Editor {
                     language,
                     source: &document,
                     line,
-                    shift_width: &|column| indentation.shift_width_at(column),
+                    shift_stops: &indentation.shift_stops,
                     tab_width: &indentation.tab_stops,
                     reason,
                 });
@@ -18419,7 +18419,7 @@ impl Editor {
             language.as_deref(),
             &document,
             line,
-            |column| indentation.shift_width_at(column),
+            &indentation.shift_stops,
             &indentation.tab_stops,
         )
     }
