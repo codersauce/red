@@ -173,7 +173,9 @@ impl Editor {
                     return Ok(std::ops::ControlFlow::Break(false));
                 };
                 let scope = assist.scope.clone();
-                if range != assist.range || !self.inline_target_matches(assist) {
+                if !self.agent_manager.has_ended()
+                    && (range != assist.range || !self.inline_target_matches(assist))
+                {
                     if let Some(id) = self
                         .inline_assist
                         .as_mut()
@@ -182,9 +184,15 @@ impl Editor {
                         self.agent_manager.close_session(id);
                     }
                 }
-                // Closing can discover a dead worker. Cleanup clears all old
-                // inline session IDs and fails jobs that are still pending.
-                self.settle_before_conversation(runtime).await?;
+                // Closing can discover a dead worker. Process its final events
+                // before registering new work so the pane can resume its own
+                // conversation and only the old inline jobs fail.
+                while self.agent_manager.has_ended() {
+                    let Some(event) = self.agent_manager.agents_mut().poll() else {
+                        break;
+                    };
+                    Box::pin(self.handle_agent_event(buffer, runtime, event)).await?;
+                }
                 let existing_session = self
                     .inline_assist
                     .as_ref()
