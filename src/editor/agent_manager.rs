@@ -119,10 +119,27 @@ impl AgentManager {
     }
 
     pub fn try_recv_tool_request(&mut self) -> Option<PendingEditorTool> {
-        self.tool_requests
-            .as_mut()
-            .and_then(|requests| requests.try_recv().ok())
-            .filter(|tool| !tool.response.is_closed())
+        let requests = self.tool_requests.as_mut()?;
+        if requests.is_empty() {
+            return None;
+        }
+        // Events and tools arrive on separate channels. A tool queued just
+        // after an interrupt rejection must see the resumed turn on dispatch.
+        if self
+            .bridge
+            .as_ref()
+            .is_some_and(CodexBridge::has_pending_events)
+            && self
+                .turn_phases
+                .values()
+                .any(|phase| *phase == AgentTurnPhase::Stopping)
+        {
+            return None;
+        }
+        requests
+            .try_recv()
+            .ok()
+            .filter(|tool| !tool.response.is_expired())
     }
 
     pub fn has_playback_work(&self) -> bool {
@@ -142,7 +159,7 @@ impl AgentManager {
             self.playback_ready_at = None;
             self.playback_tool
                 .take()
-                .filter(|tool| !tool.response.is_closed())
+                .filter(|tool| !tool.response.is_expired())
         } else {
             None
         }
@@ -225,6 +242,13 @@ impl AgentManager {
         }
     }
 
+    /// A rejected stop resumes the same turn with its queued prompts still held.
+    pub fn interrupt_rejected(&mut self, session_id: &str) {
+        if let Some(phase @ AgentTurnPhase::Stopping) = self.turn_phases.get_mut(session_id) {
+            *phase = AgentTurnPhase::Running;
+        }
+    }
+
     /// Returns whether a new turn must wait for this session's current turn.
     pub fn is_session_busy(&self, session_id: &str) -> bool {
         self.turn_phases.contains_key(session_id)
@@ -251,6 +275,8 @@ impl AgentManager {
 
     /// Drops busy state and queued prompts for a session that is being closed.
     pub fn discard_session_queue(&mut self, session_id: &str) -> usize {
+        self.active_turn_ids.remove(session_id);
+        self.turn_started_at.remove(session_id);
         self.turn_phases.remove(session_id);
         self.queued_prompts
             .remove(session_id)
@@ -571,7 +597,7 @@ mod tests {
         let now = Instant::now();
         manager.stage_playback_response(
             PendingEditorToolResponse {
-                response,
+                response: response.into(),
                 result: Ok(json!({ "saved": true })),
             },
             now + Duration::from_millis(700),

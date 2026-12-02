@@ -357,7 +357,7 @@ pub enum CodexEvent {
         /// Bounded, human-readable progress for one step of the turn.
         update: Activity,
     },
-    /// Active turn reached a terminal success state.
+    /// Active turn reached a terminal state reported by the provider.
     Completed {
         /// Owning session.
         session_id: String,
@@ -477,6 +477,13 @@ struct Session {
     kind: SessionKind,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Detached tool tasks can outlive their session or the whole worker.
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug)]
 enum SessionKind {
     Agent,
@@ -592,6 +599,7 @@ enum InternalEvent {
         id: Value,
         session_id: String,
         turn_id: String,
+        cancelled: Arc<AtomicBool>,
         tool: String,
         error_context: Value,
         duration_ms: u128,
@@ -765,6 +773,7 @@ async fn run<H: CodexToolHost>(
                     id,
                     session_id,
                     turn_id,
+                    cancelled,
                     tool,
                     error_context,
                     duration_ms,
@@ -775,7 +784,7 @@ async fn run<H: CodexToolHost>(
                 };
                 let active = sessions.get(&session_id).is_some_and(|session| {
                     session.active_turn.as_deref() == Some(&turn_id)
-                        && !session.cancelled.load(Ordering::Relaxed)
+                        && !cancelled.load(Ordering::Relaxed)
                 });
                 let result = if active {
                     result
@@ -1209,7 +1218,7 @@ async fn start_turn(
             .ok();
         return Ok(());
     }
-    session.cancelled.store(false, Ordering::Relaxed);
+    session.cancelled = Arc::new(AtomicBool::new(false));
     session.pending_interrupt_turn_id = None;
     if let SessionKind::Inline { result, .. } = &mut session.kind {
         *result = None;
@@ -1506,6 +1515,7 @@ async fn handle_message<H: CodexToolHost>(
             let mut completed_event = None;
             if let Some(session) = sessions.get_mut(&session_id) {
                 if session.active_turn.as_deref() == Some(turn_id) {
+                    let was_cancelled = session.cancelled.swap(true, Ordering::Relaxed);
                     session.active_turn = None;
                     session.pending_interrupt_turn_id = None;
                     completed_event = Some(match &mut session.kind {
@@ -1514,7 +1524,7 @@ async fn handle_message<H: CodexToolHost>(
                             stop_reason: status.clone(),
                         },
                         SessionKind::Inline { request_id, result } => {
-                            match result.take().filter(|_| status == "completed" && !session.cancelled.load(Ordering::Relaxed)) {
+                            match result.take().filter(|_| status == "completed" && !was_cancelled) {
                                 Some(result) => CodexEvent::InlineResult {
                                     request_id: request_id.clone(),
                                     session_id: session_id.clone(),
@@ -2201,6 +2211,8 @@ async fn send_pending_failure(
         // it without ending the turn, so queued prompts keep waiting for it.
         session.pending_interrupt_turn_id = None;
         if matches!(session.kind, SessionKind::Agent) {
+            // Resume new work while requests issued before the stop stay revoked.
+            session.cancelled = Arc::new(AtomicBool::new(false));
             events
                 .send(CodexEvent::CancelFailed {
                     session_id: session_id.clone(),
@@ -2250,6 +2262,24 @@ async fn send_pending_failure(
         sessions.remove(session_id);
     }
     events.send(event).await.ok();
+}
+
+async fn dispatch_turn_tool<H: CodexToolHost>(
+    host: &Mutex<H>,
+    cancelled: &Arc<AtomicBool>,
+    session_id: &str,
+    call: EditorToolCall,
+) -> Result<Value> {
+    let mut host = host.lock().await;
+    anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "inactive Codex turn");
+    host.editor_tool_for_turn(
+        EditorToolRequest {
+            session_id: session_id.to_string(),
+            call,
+        },
+        Arc::clone(cancelled),
+    )
+    .await
 }
 
 async fn handle_tool_call<H: CodexToolHost>(
@@ -2361,15 +2391,9 @@ async fn handle_tool_call<H: CodexToolHost>(
     tokio::spawn(async move {
         let started_at = Instant::now();
         let result = timeout(tool_timeout, async {
+            let dispatch = |call| dispatch_turn_tool(host.as_ref(), &cancelled, &session_id, call);
             if let Some(call) = inline_call {
-                return host
-                    .lock()
-                    .await
-                    .editor_tool(EditorToolRequest {
-                        session_id: session_id.clone(),
-                        call,
-                    })
-                    .await;
+                return dispatch(call).await;
             }
             match tool.as_str() {
                 "list_files" => {
@@ -2383,6 +2407,7 @@ async fn handle_tool_call<H: CodexToolHost>(
                         (1..=MAX_FILES).contains(&limit),
                         "invalid file-list page size"
                     );
+                    let cancelled = Arc::clone(&cancelled);
                     tokio::task::spawn_blocking(move || {
                         list_files(&cwd, offset, limit, &cancelled, allow_sensitive_paths)
                     })
@@ -2391,6 +2416,7 @@ async fn handle_tool_call<H: CodexToolHost>(
                 }
                 "search_files" => {
                     let query = required_string(&arguments, "query")?.to_string();
+                    let cancelled = Arc::clone(&cancelled);
                     tokio::task::spawn_blocking(move || {
                         search_files(&cwd, &query, &cancelled, allow_sensitive_paths)
                     })
@@ -2438,11 +2464,11 @@ async fn handle_tool_call<H: CodexToolHost>(
                     };
                     let expected_revision =
                         arguments.get("expected_revision").and_then(Value::as_u64);
-                    let page = host
-                        .lock()
-                        .await
-                        .read_file(&session_id, path, start_line, line_count)
-                        .await?;
+                    let page = dispatch(EditorToolCall::ReadFile {
+                        path: path.to_string(),
+                        start_line,
+                        line_count,
+                    }).await?;
                     if let Some(expected_revision) = expected_revision {
                         anyhow::ensure!(
                             page["revision"].as_u64() == Some(expected_revision),
@@ -2458,10 +2484,11 @@ async fn handle_tool_call<H: CodexToolHost>(
                         .and_then(Value::as_u64)
                         .ok_or_else(|| anyhow::anyhow!("write_file requires expected_revision"))?;
                     let content = required_string(&arguments, "content")?.to_string();
-                    host.lock()
-                        .await
-                        .write_file(&session_id, path, expected_revision, content)
-                        .await
+                    dispatch(EditorToolCall::WriteFile {
+                        path: path.to_string(),
+                        expected_revision,
+                        content,
+                    }).await
                 }
                 "get_editor_state"
                 | "open_file"
@@ -2477,14 +2504,7 @@ async fn handle_tool_call<H: CodexToolHost>(
                 | "lsp_prepare_rename"
                 | "lsp_preview_rename"
                 | "lsp_apply_edit" => {
-                    let call = EditorToolCall::parse(&tool, arguments)?;
-                    host.lock()
-                        .await
-                        .editor_tool(EditorToolRequest {
-                            session_id: session_id.clone(),
-                            call,
-                        })
-                        .await
+                    dispatch(EditorToolCall::parse(&tool, arguments)?).await
                 }
                 _ => anyhow::bail!("unsupported Codex dynamic tool"),
             }
@@ -2505,6 +2525,7 @@ async fn handle_tool_call<H: CodexToolHost>(
                 id,
                 session_id,
                 turn_id,
+                cancelled,
                 tool,
                 error_context,
                 duration_ms,
@@ -3154,6 +3175,24 @@ mod tests {
                 if session_id == "agent" && message.contains("previous turn")
         ));
 
+        // A tool admitted before the interrupt can still be waiting on another call.
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let host = Arc::new(Mutex::new(InlineReadHost(Arc::clone(&calls))));
+        let guard = host.lock().await;
+        let (internal, mut results) = mpsc::channel(1);
+        let tool = json!({"id":"mkdir","params":{
+            "threadId":"agent","turnId":"turn","tool":"create_directory",
+            "arguments":{"path":"subdir"}
+        }});
+        handle_tool_call(
+            tool.clone(),
+            &mut output,
+            &mut sessions,
+            Arc::clone(&host),
+            internal.clone(),
+        )
+        .await
+        .unwrap();
         stop_session(
             "agent".into(),
             false,
@@ -3191,6 +3230,21 @@ mod tests {
             "a rejected interrupt must not look like the turn ended"
         );
         assert_eq!(sessions["agent"].active_turn.as_deref(), Some("turn"));
+
+        drop(guard);
+        let InternalEvent::ToolResult { result, .. } = results.recv().await.unwrap();
+        assert!(result.is_err());
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "the cancelled tool reached the host"
+        );
+        assert!(!sessions["agent"].cancelled.load(Ordering::Relaxed));
+        handle_tool_call(tool, &mut output, &mut sessions, host, internal)
+            .await
+            .unwrap();
+        let InternalEvent::ToolResult { result, .. } = results.recv().await.unwrap();
+        assert!(result.is_ok(), "the resumed turn must admit new calls");
+        assert_eq!(calls.lock().unwrap().len(), 1);
 
         stop_session(
             "agent".into(),
