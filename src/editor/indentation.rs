@@ -1,4 +1,95 @@
-use crate::{config::IndentationConfig, tab_stops::TabStops};
+use crate::{
+    config::{Config, IndentationConfig},
+    tab_stops::TabStops,
+};
+use std::collections::HashMap;
+
+/// Resolved settings from language definitions and built-in widths, each with
+/// the global indentation options applied.
+pub(super) struct IndentationRules {
+    configured: HashMap<String, Indentation>,
+    builtin: HashMap<String, Indentation>,
+    pub fallback: Indentation,
+}
+
+impl IndentationRules {
+    pub fn new(config: &Config) -> Self {
+        let widths = HashMap::from([
+            ("rs", 4),
+            ("rust", 4),
+            ("js", 2),
+            ("javascript", 2),
+            ("jsx", 2),
+            ("mjs", 2),
+            ("cjs", 2),
+            ("ts", 2),
+            ("typescript", 2),
+            ("tsx", 2),
+            ("json", 2),
+            ("jsonc", 2),
+            ("toml", 2),
+            ("yaml", 2),
+            ("yml", 2),
+            ("sh", 2),
+            ("bash", 2),
+            ("zsh", 2),
+            ("fish", 4),
+        ]);
+        let mut configured = HashMap::new();
+        let mut languages = config.languages.iter().collect::<Vec<_>>();
+        languages.sort_unstable_by_key(|(id, _)| *id);
+        for (language, definition) in languages {
+            if definition.indent_width.is_none() && definition.indentation == Default::default() {
+                continue;
+            }
+            let options = config.indentation.overlay(&definition.indentation);
+            let baseline = definition
+                .indent_width
+                .or_else(|| widths.get(language.as_str()).copied())
+                .or_else(|| {
+                    definition.extensions.iter().find_map(|ext| {
+                        widths
+                            .get(ext.trim_start_matches('.').to_ascii_lowercase().as_str())
+                            .copied()
+                    })
+                })
+                .unwrap_or(4);
+            let settings = Indentation::resolve(baseline, &options);
+            for extension in &definition.extensions {
+                configured
+                    .entry(extension.trim_start_matches('.').to_ascii_lowercase())
+                    .or_insert_with(|| settings.clone());
+            }
+            configured.insert(language.clone(), settings);
+        }
+        let builtin = widths
+            .into_iter()
+            .map(|(name, width)| {
+                (
+                    name.to_owned(),
+                    Indentation::resolve(width, &config.indentation),
+                )
+            })
+            .collect();
+        Self {
+            configured,
+            builtin,
+            fallback: Indentation::resolve(4, &config.indentation),
+        }
+    }
+
+    pub fn get(&self, language: Option<&str>, extension: Option<&str>) -> &Indentation {
+        for rules in [&self.configured, &self.builtin] {
+            if let Some(settings) = language
+                .and_then(|key| rules.get(key))
+                .or_else(|| extension.and_then(|key| rules.get(key)))
+            {
+                return settings;
+            }
+        }
+        &self.fallback
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct Indentation {

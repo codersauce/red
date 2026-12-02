@@ -91,7 +91,7 @@ mod workspace_search;
 mod workspace_session;
 
 use crate::tab_stops::TabStops;
-use indentation::Indentation;
+use indentation::{Indentation, IndentationRules};
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -2216,8 +2216,7 @@ pub struct Editor {
     agent_continuity_adopted_age: Option<String>,
 
     /// Indentation rules per file type
-    indentation: HashMap<String, Indentation>,
-    default_indentation: Indentation,
+    indentation: IndentationRules,
 
     /// Pending render commands from plugins
     render_commands: VecDeque<RenderCommand>,
@@ -3404,7 +3403,7 @@ impl Editor {
             &config_dir,
         )?);
         let highlighter = Highlighter::with_registry(&self.theme, Arc::clone(&registry))?;
-        let (indentation, default_indentation) = Self::configured_indentation(&loaded.config);
+        let indentation = IndentationRules::new(&loaded.config);
         let previous_routing = crate::lsp::LspManager::new(self.config.lsp.clone());
         let updated_routing = crate::lsp::LspManager::new(loaded.config.lsp.clone());
         let changed_servers = self
@@ -3531,7 +3530,6 @@ impl Editor {
         self.syntax_textobjects.reset(Arc::clone(&registry));
         self.syntax_indentation.reset(Arc::clone(&registry));
         self.indentation = indentation;
-        self.default_indentation = default_indentation;
         self.config.indentation = loaded.config.indentation;
         self.layout_cache.borrow_mut().clear();
         self.highlight_cache.clear();
@@ -3809,7 +3807,7 @@ impl Editor {
         let syntax_textobjects = SyntaxTextObjectService::new(registry);
 
         let plugin_registry = PluginRegistry::new();
-        let (indentation, default_indentation) = Self::configured_indentation(&config);
+        let indentation = IndentationRules::new(&config);
 
         let mut window_manager = WindowManager::new(0, (width, height));
         let wrap = config.wrap.unwrap_or(true);
@@ -4005,7 +4003,6 @@ impl Editor {
             agent_continuity_workspace: None,
             agent_continuity_adopted_age: None,
             indentation,
-            default_indentation,
             render_commands: VecDeque::new(),
             overlay_manager: plugin::OverlayManager::new(),
             decoration_manager: plugin::DecorationManager::default(),
@@ -5347,83 +5344,11 @@ impl Editor {
         self.indentation_for_buffer_index(self.buffer_manager.active_index())
     }
 
-    fn configured_indentation(config: &Config) -> (HashMap<String, Indentation>, Indentation) {
-        let widths = HashMap::from([
-            ("rs", 4),
-            ("rust", 4),
-            ("js", 2),
-            ("javascript", 2),
-            ("jsx", 2),
-            ("mjs", 2),
-            ("cjs", 2),
-            ("ts", 2),
-            ("typescript", 2),
-            ("tsx", 2),
-            ("json", 2),
-            ("jsonc", 2),
-            ("toml", 2),
-            ("yaml", 2),
-            ("yml", 2),
-            ("sh", 2),
-            ("bash", 2),
-            ("zsh", 2),
-            ("fish", 4),
-        ]);
-        let mut indentation = HashMap::new();
-        let mut languages = config.languages.iter().collect::<Vec<_>>();
-        languages.sort_unstable_by_key(|(id, _)| *id);
-        for (language, definition) in languages {
-            if definition.indent_width.is_none() && definition.indentation == Default::default() {
-                continue;
-            }
-            let options = config.indentation.overlay(&definition.indentation);
-            let baseline = definition
-                .indent_width
-                .or_else(|| widths.get(language.as_str()).copied())
-                .or_else(|| {
-                    definition.extensions.iter().find_map(|ext| {
-                        widths
-                            .get(ext.trim_start_matches('.').to_ascii_lowercase().as_str())
-                            .copied()
-                    })
-                })
-                .unwrap_or(4);
-            let settings = Indentation::resolve(baseline, &options);
-            for extension in &definition.extensions {
-                indentation.insert(
-                    extension.trim_start_matches('.').to_ascii_lowercase(),
-                    settings.clone(),
-                );
-            }
-            indentation.insert(language.clone(), settings);
-        }
-        for (kind, width) in widths {
-            indentation
-                .entry(kind.to_owned())
-                .or_insert_with(|| Indentation::resolve(width, &config.indentation));
-        }
-        (indentation, Indentation::resolve(4, &config.indentation))
-    }
-
     fn indentation_for_buffer_index(&self, buffer_index: usize) -> &Indentation {
-        if let Some(language) = self.highlight_language_id_for_buffer_index(buffer_index) {
-            if let Some(indentation) = self.indentation.get(&language).filter(|_| {
-                self.config
-                    .languages
-                    .get(&language)
-                    .is_some_and(|definition| {
-                        definition.indent_width.is_some()
-                            || definition.indentation != Default::default()
-                    })
-            }) {
-                return indentation;
-            }
-        }
-        self.buffer_manager
-            .get(buffer_index)
-            .and_then(|buffer| buffer.file_type())
-            .and_then(|file_type| self.indentation.get(&file_type))
-            .unwrap_or(&self.default_indentation)
+        let buffer = self.buffer_manager.get(buffer_index);
+        let language = buffer.and_then(|buffer| self.buffer_language_id(buffer));
+        let extension = buffer.and_then(Buffer::file_type);
+        self.indentation.get(language, extension.as_deref())
     }
 
     fn tab_stops_for_buffer_index(&self, buffer_index: usize) -> &TabStops {
@@ -6049,19 +5974,22 @@ impl Editor {
 
     fn highlight_language_id_for_buffer_index(&self, buffer_index: usize) -> Option<String> {
         let buffer = self.buffer_manager.get(buffer_index)?;
+        if matches!(buffer.syntax_selection(), SyntaxSelection::Off) {
+            return None;
+        }
+        self.buffer_language_id(buffer).map(str::to_owned)
+    }
+
+    /// Language for editing settings, including while highlighting is disabled.
+    fn buffer_language_id(&self, buffer: &Buffer) -> Option<&str> {
         match buffer.syntax_selection() {
-            SyntaxSelection::Auto => self
-                .highlighter
-                .language_id_for_source(
+            SyntaxSelection::Auto | SyntaxSelection::Off => {
+                self.highlighter.language_id_for_source(
                     buffer.file.as_deref(),
                     &buffer.line_prefix_contents(0, crate::highlighter::MAX_SHEBANG_CHARS + 1),
                 )
-                .map(ToString::to_string),
-            SyntaxSelection::Off => None,
-            SyntaxSelection::Language(language) => self
-                .highlighter
-                .language_id_for_name(language)
-                .map(ToString::to_string),
+            }
+            SyntaxSelection::Language(language) => self.highlighter.language_id_for_name(language),
         }
     }
 
@@ -7320,7 +7248,7 @@ impl Editor {
             let buffer_y = window.vtop + window.cy;
             let tab_width = tab_widths
                 .get(window.buffer_index)
-                .unwrap_or(&self.default_indentation.tab_stops);
+                .unwrap_or(&self.indentation.fallback.tab_stops);
             let display_col = buffers
                 .get(window.buffer_index)
                 .and_then(|buffer| buffer.get(buffer_y))
@@ -18353,12 +18281,7 @@ impl Editor {
     }
 
     fn leading_indentation_text(line: &str) -> &str {
-        let line = line.trim_end_matches(&['\r', '\n'][..]);
-        let end = line
-            .char_indices()
-            .find(|(_, character)| !character.is_whitespace())
-            .map_or(line.len(), |(index, _)| index);
-        &line[..end]
+        &line[..line.len() - line.trim_start_matches(indent::is_indentation).len()]
     }
 
     fn indentation_columns_for_line(&self, line: usize) -> usize {
@@ -18367,20 +18290,7 @@ impl Editor {
         let Some(line) = contents.get_line(line) else {
             return 0;
         };
-        let mut length = line.len_chars();
-        while length > 0
-            && line
-                .get_char(length - 1)
-                .is_some_and(|character| matches!(character, '\r' | '\n'))
-        {
-            length -= 1;
-        }
-        let prefix = line
-            .slice(..length)
-            .chars()
-            .take_while(|character| character.is_whitespace())
-            .collect::<String>();
-        display_width_with_tabs(&prefix, &indentation.tab_stops)
+        indent::indentation_columns(line.chars(), &indentation.tab_stops)
     }
 
     fn indentation_decision_for_line(&mut self, line: usize) -> IndentDecision {
@@ -18578,7 +18488,7 @@ impl Editor {
             return false;
         };
         let line = contents.trim_end_matches(&['\r', '\n'][..]);
-        if line.is_empty() || !line.chars().all(char::is_whitespace) {
+        if line.is_empty() || !line.chars().all(indent::is_indentation) {
             return false;
         }
 

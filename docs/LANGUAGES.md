@@ -40,6 +40,11 @@ global options override that baseline, and explicit per-language options take
 precedence over global options. An override containing only these tab options
 inherits the rest of an installed language pack's definition.
 
+Red looks for configured indentation by language, then by file extension.
+It falls back to the detected language's built-in defaults. For example,
+an extensionless script starting with `#!/bin/bash` uses two-column indentation.
+`:syntax off` uses the detected language for tab and shift settings.
+
 With `vartabstop = [4, 8]` and `shiftwidth = 0`, two right shifts from
 column zero reach column 12. Visual `2>` applies both levels in one undo
 step. In Insert mode, `softtabstop = -1` and leading `smarttab` use the first

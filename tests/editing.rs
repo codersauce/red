@@ -6237,6 +6237,50 @@ async fn independent_tab_settings_edit_whitespace_at_the_target_column() {
 }
 
 #[tokio::test]
+async fn tab_settings_prefer_explicit_rules_then_detected_language_defaults() {
+    for (file, source, rules, width) in [
+        ("script", "#!/bin/bash\nword", &[][..], 2),
+        ("sample.rs", "word", &[("rs", 7)][..], 7),
+        ("sample.rs", "word", &[("rs", 7), ("rust", 2)][..], 2),
+    ] {
+        let mut config = default_key_config();
+        for &(name, width) in rules {
+            config
+                .languages
+                .entry(name.to_string())
+                .or_default()
+                .indent_width = Some(width);
+        }
+        let mut harness = EditorHarness::with_config(
+            Buffer::new(Some(file.to_string()), source.to_string()),
+            config,
+        );
+        type_normal_keys(&mut harness, "G>>").await;
+        let indented = source.replace("word", &format!("{}word", " ".repeat(width)));
+        harness.assert_buffer_contents(&indented);
+        harness.execute_action(Action::Undo).await.unwrap();
+        harness
+            .execute_action(Action::SetSyntax("off".into()))
+            .await
+            .unwrap();
+        type_normal_keys(&mut harness, "Gi").await;
+        command_key(&mut harness, KeyCode::Tab).await;
+        harness.assert_buffer_contents(&indented);
+    }
+}
+
+#[tokio::test]
+async fn tab_shifts_preserve_leading_unicode_spaces() {
+    let source = "\u{3000}word\n\u{a0}tag";
+    let mut harness =
+        EditorHarness::with_config(Buffer::new(None, source.into()), default_key_config());
+    type_normal_keys(&mut harness, "Vj>").await;
+    harness.assert_buffer_contents("    \u{3000}word\n    \u{a0}tag");
+    type_normal_keys(&mut harness, "Vj<").await;
+    harness.assert_buffer_contents(source);
+}
+
+#[tokio::test]
 async fn tab_settings_zero_soft_stop_uses_hard_stops_and_character_backspace() {
     for (expandtab, after_tab, after_backspace) in
         [(true, "        x", "       x"), (false, "   \tx", "   x")]

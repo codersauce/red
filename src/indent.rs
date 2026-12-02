@@ -94,14 +94,14 @@ fn python_indent_for_line(
         return IndentDecision::Keep;
     }
 
-    let target_indent = indentation_columns(lines[target_line], tab_width);
+    let target_indent = indentation_columns(lines[target_line].chars(), tab_width);
     let Some(previous_line) = (0..target_line)
         .rev()
         .find(|line| !lines[*line].trim().is_empty())
     else {
         return IndentDecision::Columns(0);
     };
-    let previous_indent = indentation_columns(lines[previous_line], tab_width);
+    let previous_indent = indentation_columns(lines[previous_line].chars(), tab_width);
     let previous_code = analysis[previous_line].code.trim_end();
 
     // Explicit backslash continuations use two shift widths for their first line,
@@ -133,7 +133,7 @@ fn python_indent_for_line(
         {
             return preserve_manual_dedent(
                 target_indent,
-                indentation_columns(lines[opener.line], tab_width),
+                indentation_columns(lines[opener.line].chars(), tab_width),
                 shift_stops,
             );
         }
@@ -151,7 +151,7 @@ fn python_indent_for_line(
             return IndentDecision::Columns(previous_indent);
         }
 
-        let opener_indent = indentation_columns(lines[opener.line], tab_width);
+        let opener_indent = indentation_columns(lines[opener.line].chars(), tab_width);
         let levels = if target.stack_before.len() > 1 { 1 } else { 2 };
         return IndentDecision::Columns(shift_stops.shift_indent(opener_indent, levels));
     }
@@ -167,7 +167,7 @@ fn python_indent_for_line(
         for line in (0..target_line).rev() {
             let code = analysis[line].code.trim_start();
             if starts_with_any_keyword(code, &["try", "except"]) {
-                let expected = indentation_columns(lines[line], tab_width);
+                let expected = indentation_columns(lines[line].chars(), tab_width);
                 return preserve_manual_dedent(target_indent, expected, shift_stops);
             }
         }
@@ -204,7 +204,7 @@ fn python_indent_for_line(
         {
             return preserve_manual_dedent(
                 target_indent,
-                indentation_columns(lines[opener.line], tab_width),
+                indentation_columns(lines[opener.line].chars(), tab_width),
                 shift_stops,
             );
         }
@@ -225,12 +225,22 @@ fn preserve_manual_dedent(
     }
 }
 
-fn indentation_columns(line: &str, tab_width: &TabStops) -> usize {
-    let whitespace = line
-        .char_indices()
-        .find(|(_, character)| !character.is_whitespace())
-        .map_or(line, |(index, _)| &line[..index]);
-    display_width_with_tabs(whitespace, tab_width)
+/// Only spaces and tabs are editable indentation. Keep other Unicode
+/// whitespace in the text following the indentation.
+pub(crate) fn is_indentation(character: char) -> bool {
+    matches!(character, ' ' | '\t')
+}
+
+pub(crate) fn indentation_columns(chars: impl Iterator<Item = char>, stops: &TabStops) -> usize {
+    chars
+        .take_while(|ch| is_indentation(*ch))
+        .fold(0, |column, ch| {
+            if ch == '\t' {
+                stops.next(column)
+            } else {
+                column.saturating_add(1)
+            }
+        })
 }
 
 fn starts_with_any_keyword(line: &str, keywords: &[&str]) -> bool {

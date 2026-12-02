@@ -17,10 +17,7 @@ use tree_sitter::{
     ParseOptions, Parser, Query, QueryCursor, QueryCursorOptions, StreamingIterator, Tree,
 };
 
-use crate::{
-    buffer::BufferId, highlighter::LanguageRegistry, indent::IndentDecision,
-    unicode_utils::display_width_with_tabs,
-};
+use crate::{buffer::BufferId, highlighter::LanguageRegistry, indent::IndentDecision};
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EVENTS: usize = 100_000;
@@ -510,8 +507,7 @@ fn depth(stack: &[&Event]) -> usize {
 }
 
 fn columns(line: &str, tab_width: &TabStops) -> usize {
-    let whitespace = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
-    display_width_with_tabs(whitespace, tab_width)
+    crate::indent::indentation_columns(line.chars(), tab_width)
 }
 
 /// Runs portable indentation fixtures against the same provider used by the editor.
