@@ -46,6 +46,7 @@ mod edit_history;
 mod explore_ui;
 mod file_vim;
 mod file_watch;
+mod indentation;
 mod inline_actions;
 mod inline_agent_outcomes;
 mod inline_changes;
@@ -92,6 +93,8 @@ mod update;
 mod workspace_search;
 mod workspace_session;
 
+use crate::tab_stops::TabStops;
+use indentation::{Indentation, IndentationRules};
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -1997,6 +2000,8 @@ pub struct Editor {
     /// The final snapshot is read when the batch flushes, so state events are
     /// delivered once with the final cursor/viewport position.
     deferred_plugin_event: Option<(EditorEventSnapshot, String)>,
+    /// Rules can change viewport geometry while its coordinates and text stay fixed.
+    viewport_rules_changed: bool,
 
     /// Nesting depth for visual-block replay. Replay edits should update the
     /// buffer and current transaction without repainting or notifying per row.
@@ -2201,7 +2206,7 @@ pub struct Editor {
     agent_continuity_adopted_age: Option<String>,
 
     /// Indentation rules per file type
-    indentation: HashMap<String, Indentation>,
+    indentation: IndentationRules,
 
     /// Pending render commands from plugins
     render_commands: VecDeque<RenderCommand>,
@@ -3287,36 +3292,6 @@ impl HistoryEntry {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Indentation {
-    shift_width: usize,
-    soft_tab_stop: usize,
-    tab_width: usize,
-    expand_tab: bool,
-}
-
-impl Indentation {
-    fn new(shift_width: usize, soft_tab_stop: usize, expand_tab: bool) -> Self {
-        Self {
-            shift_width,
-            soft_tab_stop,
-            tab_width: shift_width,
-            expand_tab,
-        }
-    }
-
-    fn whitespace_for_columns(self, columns: usize) -> String {
-        if self.expand_tab {
-            return " ".repeat(columns);
-        }
-
-        let tab_width = self.tab_width.max(1);
-        let tabs = columns / tab_width;
-        let spaces = columns % tab_width;
-        format!("{}{}", "\t".repeat(tabs), " ".repeat(spaces))
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
 struct GeneratedIndent {
     buffer_id: BufferId,
     line: usize,
@@ -3419,7 +3394,7 @@ impl Editor {
             &config_dir,
         )?);
         let highlighter = Highlighter::with_registry(&self.theme, Arc::clone(&registry))?;
-        let indentation = Self::configured_indentation(&loaded.config);
+        let indentation = IndentationRules::new(&loaded.config);
         let previous_routing = crate::lsp::LspManager::new(self.config.lsp.clone());
         let updated_routing = crate::lsp::LspManager::new(loaded.config.lsp.clone());
         let changed_servers = self
@@ -3546,6 +3521,9 @@ impl Editor {
         self.syntax_textobjects.reset(Arc::clone(&registry));
         self.syntax_indentation.reset(Arc::clone(&registry));
         self.indentation = indentation;
+        self.config.indentation = loaded.config.indentation;
+        self.viewport_rules_changed = true;
+        self.layout_cache.borrow_mut().clear();
         self.highlight_cache.clear();
         self.bracket_match_cache = None;
         self.workspace_manager
@@ -3821,7 +3799,7 @@ impl Editor {
         let syntax_textobjects = SyntaxTextObjectService::new(registry);
 
         let plugin_registry = PluginRegistry::new();
-        let indentation = Self::configured_indentation(&config);
+        let indentation = IndentationRules::new(&config);
 
         let mut window_manager = WindowManager::new(0, (width, height));
         let wrap = config.wrap.unwrap_or(true);
@@ -3933,6 +3911,7 @@ impl Editor {
             edit_batch: edit_batch::EditBatch::default(),
             deferred_motion_render: MotionRender::None,
             deferred_plugin_event: None,
+            viewport_rules_changed: false,
             block_replay_depth: 0,
             block_replay_change_deferred: false,
             size,
@@ -5354,78 +5333,23 @@ impl Editor {
         (reserved_top, reserved_bottom)
     }
 
-    fn indentation(&self) -> Indentation {
+    fn indentation(&self) -> &Indentation {
         self.indentation_for_buffer_index(self.buffer_manager.active_index())
     }
 
-    fn configured_indentation(config: &Config) -> HashMap<String, Indentation> {
-        let mut indentation = HashMap::from_iter(
-            [
-                ("rs", 4),
-                ("js", 2),
-                ("jsx", 2),
-                ("mjs", 2),
-                ("cjs", 2),
-                ("ts", 2),
-                ("tsx", 2),
-                ("json", 2),
-                ("jsonc", 2),
-                ("toml", 2),
-                ("yaml", 2),
-                ("yml", 2),
-                ("sh", 2),
-                ("bash", 2),
-                ("zsh", 2),
-                ("fish", 4),
-            ]
-            .map(|(file_type, shift_width)| {
-                (
-                    file_type.to_string(),
-                    Indentation::new(shift_width, shift_width, true),
-                )
-            }),
-        );
-        for (language, definition) in &config.languages {
-            if let Some(width) = definition.indent_width {
-                let settings = Indentation::new(width, width, true);
-                indentation.insert(language.clone(), settings);
-                for extension in &definition.extensions {
-                    indentation.insert(extension.trim_start_matches('.').to_string(), settings);
-                }
-            }
-        }
-        indentation
+    fn indentation_for_buffer_index(&self, buffer_index: usize) -> &Indentation {
+        let buffer = self.buffer_manager.get(buffer_index);
+        let language = buffer.and_then(|buffer| self.buffer_language_id(buffer));
+        let extension = buffer.and_then(Buffer::file_type);
+        self.indentation.get(language, extension.as_deref())
     }
 
-    fn indentation_for_buffer_index(&self, buffer_index: usize) -> Indentation {
-        if let Some(language) = self.highlight_language_id_for_buffer_index(buffer_index) {
-            if let Some(indentation) = self.indentation.get(&language) {
-                return *indentation;
-            }
-        }
-        let file_type = self
-            .buffer_manager
-            .get(buffer_index)
-            .and_then(|buffer| buffer.file_type());
-
-        let Some(file_type) = file_type.as_deref() else {
-            return Indentation::new(4, 4, true);
-        };
-
-        self.indentation
-            .get(file_type)
-            .copied()
-            .unwrap_or_else(|| Indentation::new(4, 4, true))
+    fn tab_stops_for_buffer_index(&self, buffer_index: usize) -> &TabStops {
+        &self.indentation_for_buffer_index(buffer_index).tab_stops
     }
 
-    fn tab_width_for_buffer_index(&self, buffer_index: usize) -> usize {
-        self.indentation_for_buffer_index(buffer_index)
-            .tab_width
-            .max(1)
-    }
-
-    fn active_tab_width(&self) -> usize {
-        self.tab_width_for_buffer_index(self.buffer_manager.active_index())
+    fn active_tab_stops(&self) -> &TabStops {
+        self.tab_stops_for_buffer_index(self.buffer_manager.active_index())
     }
 
     fn relative_line_numbers_enabled(&self) -> bool {
@@ -5435,10 +5359,7 @@ impl Editor {
     fn break_indent_options_for_buffer_index(&self, buffer_index: usize) -> BreakIndentOptions {
         BreakIndentOptions {
             enabled: self.config.breakindent.unwrap_or(true),
-            tab_width: self
-                .indentation_for_buffer_index(buffer_index)
-                .tab_width
-                .max(1),
+            tab_width: self.tab_stops_for_buffer_index(buffer_index).clone(),
         }
     }
 
@@ -5488,7 +5409,7 @@ impl Editor {
         let display_col = grapheme_to_column_with_tabs(
             line.trim_end_matches('\n'),
             buf_x,
-            self.tab_width_for_buffer_index(window.buffer_index),
+            self.tab_stops_for_buffer_index(window.buffer_index),
         );
         let layout = self.layout_for_window(window);
         let segment = layout.segment_for_cursor(buf_y, display_col)?;
@@ -5563,7 +5484,7 @@ impl Editor {
             content_width: self.window_content_width(window),
             content_height: self.window_content_height(window),
             line_count_override,
-            break_indent,
+            break_indent: break_indent.clone(),
             inline_prediction: prediction.map(|suggestion| suggestion.snapshot.generation),
             markdown_tables: self.markdown_tables_enabled(window),
             markdown_reveal: self.markdown_reveal_range(window),
@@ -5607,7 +5528,7 @@ impl Editor {
         let mut layout = display_layout::layout_lines_with_tables(
             &lines,
             line_count,
-            layout_config,
+            layout_config.clone(),
             tables.as_deref(),
             key.markdown_reveal.as_ref(),
             concealments.as_deref(),
@@ -5659,6 +5580,13 @@ impl Editor {
         let content_start = gutter_width + 1;
         let content_width = self.window_content_width(window);
         let indentation = self.indentation();
+        let mut indentation_payload = json!({
+            "shift_width": indentation.shift_width,
+            "tab_width": indentation.tab_width,
+        });
+        if let Some(stops) = indentation.shift_stops.variable_stops() {
+            indentation_payload["shift_stops"] = json!(stops);
+        }
         let mut indentation_key = String::with_capacity(layout.rows.len() * 8);
         let rows = layout
             .rows
@@ -5674,8 +5602,7 @@ impl Editor {
                     buffer.get(segment.line).unwrap_or_default()
                 };
                 let text = text.trim_end_matches(['\r', '\n']);
-                let indent_width =
-                    leading_whitespace_display_width(text, indentation.tab_width.max(1));
+                let indent_width = leading_whitespace_display_width(text, &indentation.tab_stops);
                 if segment.first_segment {
                     append_viewport_indentation_key(
                         &mut indentation_key,
@@ -5712,10 +5639,7 @@ impl Editor {
             "skipcol": window.skipcol,
             "wrap": window.wrap,
             "cursor":self.plugin_cursor(window).viewport(window.cy),
-            "indentation": {
-                "shift_width": indentation.shift_width,
-                "tab_width": indentation.tab_width,
-            },
+            "indentation": indentation_payload,
             "indentation_key": indentation_key,
             "line_count": buffer.navigable_line_count(),
             "revision": buffer.revision(),
@@ -5950,7 +5874,7 @@ impl Editor {
     fn line_display_width(&self) -> usize {
         if let Some(line) = self.viewport_line(self.window().cy) {
             let line = line.trim_end_matches('\n');
-            return display_width_with_tabs(line, self.active_tab_width());
+            return display_width_with_tabs(line, self.active_tab_stops());
         }
         0
     }
@@ -6047,19 +5971,22 @@ impl Editor {
 
     fn highlight_language_id_for_buffer_index(&self, buffer_index: usize) -> Option<String> {
         let buffer = self.buffer_manager.get(buffer_index)?;
+        if matches!(buffer.syntax_selection(), SyntaxSelection::Off) {
+            return None;
+        }
+        self.buffer_language_id(buffer).map(str::to_owned)
+    }
+
+    /// Language for editing settings, including while highlighting is disabled.
+    fn buffer_language_id(&self, buffer: &Buffer) -> Option<&str> {
         match buffer.syntax_selection() {
-            SyntaxSelection::Auto => self
-                .highlighter
-                .language_id_for_source(
+            SyntaxSelection::Auto | SyntaxSelection::Off => {
+                self.highlighter.language_id_for_source(
                     buffer.file.as_deref(),
                     &buffer.line_prefix_contents(0, crate::highlighter::MAX_SHEBANG_CHARS + 1),
                 )
-                .map(ToString::to_string),
-            SyntaxSelection::Off => None,
-            SyntaxSelection::Language(language) => self
-                .highlighter
-                .language_id_for_name(language)
-                .map(ToString::to_string),
+            }
+            SyntaxSelection::Language(language) => self.highlighter.language_id_for_name(language),
         }
     }
 
@@ -6257,7 +6184,7 @@ impl Editor {
         };
 
         let x = self.gutter_width()
-            + display_width_with_tabs(line.trim_end_matches('\n'), self.active_tab_width())
+            + display_width_with_tabs(line.trim_end_matches('\n'), self.active_tab_stops())
             + 5;
 
         // otherwise, clear the line
@@ -6430,7 +6357,7 @@ impl Editor {
             return grapheme_to_column_with_tabs(
                 trim_line_ending(&line),
                 self.window().cx,
-                self.active_tab_width(),
+                self.active_tab_stops(),
             );
         }
 
@@ -6442,7 +6369,7 @@ impl Editor {
     }
 
     fn line_goal_limit(&self, line: &str) -> usize {
-        let line_width = display_width_with_tabs(line, self.active_tab_width());
+        let line_width = display_width_with_tabs(line, self.active_tab_stops());
         if self.is_insert() {
             line_width
         } else {
@@ -6454,11 +6381,11 @@ impl Editor {
         match goal {
             CursorGoal::DisplayCol(display_col) | CursorGoal::ScreenCol { display_col, .. } => {
                 let required_width = display_col.saturating_add(usize::from(!self.is_insert()));
-                let tab_width = self.active_tab_width();
+                let tab_width = self.active_tab_stops();
                 let mut width = 0;
                 for grapheme in line.graphemes(true) {
                     width += if grapheme == "\t" {
-                        tab_width - (width % tab_width)
+                        tab_width.advance(width)
                     } else {
                         display_width(grapheme)
                     };
@@ -6481,7 +6408,7 @@ impl Editor {
         match goal {
             CursorGoal::DisplayCol(display_col) | CursorGoal::ScreenCol { display_col, .. } => {
                 let max_cursor_x = self.max_cursor_x_for_line_length(grapheme_len(line));
-                column_to_grapheme_with_tabs(line, display_col, self.active_tab_width())
+                column_to_grapheme_with_tabs(line, display_col, self.active_tab_stops())
                     .min(max_cursor_x)
             }
             CursorGoal::LineEnd => self.max_cursor_x_for_line_length(grapheme_len(line)),
@@ -6503,7 +6430,7 @@ impl Editor {
         let line = self.current_line_contents()?;
         let line = trim_line_ending(&line);
         let display_col =
-            grapheme_to_column_with_tabs(line, self.window().cx, self.active_tab_width());
+            grapheme_to_column_with_tabs(line, self.window().cx, self.active_tab_stops());
         let window = self.window_manager.active_window()?;
         let layout = self.layout_for_window(window);
         layout.segment_for_cursor(line_index, display_col).cloned()
@@ -6529,7 +6456,7 @@ impl Editor {
                 line_index,
                 usize::MAX,
                 0,
-                self.active_tab_width(),
+                self.active_tab_stops(),
             );
         }
         let line = trim_line_ending(&line);
@@ -6585,7 +6512,7 @@ impl Editor {
                 line_index,
                 usize::MAX,
                 0,
-                self.active_tab_width(),
+                self.active_tab_stops(),
             );
         }
         let break_indent =
@@ -7029,7 +6956,7 @@ impl Editor {
                 grapheme_to_column_with_tabs(
                     trim_line_ending(&line),
                     self.window().cx,
-                    self.active_tab_width(),
+                    self.active_tab_stops(),
                 )
             })
             .unwrap_or(self.window().cx);
@@ -7283,7 +7210,7 @@ impl Editor {
             .graphemes(true)
             .enumerate()
             .find_map(|(index, grapheme)| {
-                let col = grapheme_to_column_with_tabs(line, index, self.active_tab_width());
+                let col = grapheme_to_column_with_tabs(line, index, self.active_tab_stops());
                 (col >= segment.start_col
                     && col < segment.end_col
                     && !segment.hides_source_column(col)
@@ -7330,11 +7257,13 @@ impl Editor {
     fn recompute_window_cursor_goals(&mut self) {
         let buffers = &self.buffer_manager;
         let tab_widths = (0..buffers.len())
-            .map(|buffer_index| self.tab_width_for_buffer_index(buffer_index))
+            .map(|buffer_index| self.tab_stops_for_buffer_index(buffer_index).clone())
             .collect::<Vec<_>>();
         for window in self.window_manager.windows_mut() {
             let buffer_y = window.vtop + window.cy;
-            let tab_width = tab_widths.get(window.buffer_index).copied().unwrap_or(4);
+            let tab_width = tab_widths
+                .get(window.buffer_index)
+                .unwrap_or(&self.indentation.fallback.tab_stops);
             let display_col = buffers
                 .get(window.buffer_index)
                 .and_then(|buffer| buffer.get(buffer_y))
@@ -7485,7 +7414,8 @@ impl Editor {
             || before.y != after.y
             || before.vtop != after.vtop
             || buffer_changed;
-        let viewport_changed = before.vtop != after.vtop
+        let viewport_changed = std::mem::take(&mut self.viewport_rules_changed)
+            || before.vtop != after.vtop
             || before.vleft != after.vleft
             || before.skipcol != after.skipcol
             || before.wrap != after.wrap
@@ -11330,7 +11260,7 @@ impl Editor {
                         grapheme_to_column_with_tabs(
                             line,
                             self.window().cx,
-                            self.active_tab_width(),
+                            self.active_tab_stops(),
                         )
                     } else {
                         self.window().cx
@@ -11372,7 +11302,7 @@ impl Editor {
                     if let Some(line) = self.viewport_line(y.saturating_sub(self.window().vtop)) {
                         let line = line.trim_end_matches('\n');
                         self.window_mut().cx =
-                            column_to_grapheme_with_tabs(line, column, self.active_tab_width());
+                            column_to_grapheme_with_tabs(line, column, self.active_tab_stops());
                     }
                     let viewport_height = self.vheight().max(1);
                     // Adjust viewport if needed
@@ -18344,16 +18274,7 @@ impl Editor {
     }
 
     fn leading_indentation_text(line: &str) -> &str {
-        let line = line.trim_end_matches(&['\r', '\n'][..]);
-        let end = line
-            .char_indices()
-            .find(|(_, character)| !character.is_whitespace())
-            .map_or(line.len(), |(index, _)| index);
-        &line[..end]
-    }
-
-    fn leading_indentation(line: &str) -> usize {
-        Self::leading_indentation_text(line).chars().count()
+        &line[..line.len() - line.trim_start_matches(indent::is_indentation).len()]
     }
 
     fn indentation_columns_for_line(&self, line: usize) -> usize {
@@ -18362,20 +18283,7 @@ impl Editor {
         let Some(line) = contents.get_line(line) else {
             return 0;
         };
-        let mut length = line.len_chars();
-        while length > 0
-            && line
-                .get_char(length - 1)
-                .is_some_and(|character| matches!(character, '\r' | '\n'))
-        {
-            length -= 1;
-        }
-        let prefix = line
-            .slice(..length)
-            .chars()
-            .take_while(|character| character.is_whitespace())
-            .collect::<String>();
-        display_width_with_tabs(&prefix, indentation.tab_width.max(1))
+        indent::indentation_columns(line.chars(), &indentation.tab_stops)
     }
 
     fn indentation_decision_for_line(&mut self, line: usize) -> IndentDecision {
@@ -18387,7 +18295,7 @@ impl Editor {
         line: usize,
         reason: crate::syntax_indent::IndentReason,
     ) -> IndentDecision {
-        let indentation = self.indentation();
+        let indentation = self.indentation().clone();
         let language =
             self.highlight_language_id_for_buffer_index(self.buffer_manager.active_index());
         let document = self.current_buffer().contents();
@@ -18402,8 +18310,8 @@ impl Editor {
                     language,
                     source: &document,
                     line,
-                    shift_width: indentation.shift_width,
-                    tab_width: indentation.tab_width,
+                    shift_stops: &indentation.shift_stops,
+                    tab_width: &indentation.tab_stops,
                     reason,
                 });
             if decision != IndentDecision::Keep {
@@ -18414,14 +18322,19 @@ impl Editor {
             language.as_deref(),
             &document,
             line,
-            indentation.shift_width,
-            indentation.tab_width,
+            &indentation.shift_stops,
+            &indentation.tab_stops,
         )
     }
 
     /// Applies a display-column indentation target and preserves the cursor's
     /// offset into non-whitespace content when the target is the active line.
-    fn apply_indentation_to_line(&mut self, line: usize, decision: IndentDecision) -> usize {
+    fn apply_indentation_to_line(
+        &mut self,
+        line: usize,
+        decision: IndentDecision,
+        autoindent: bool,
+    ) -> usize {
         let IndentDecision::Columns(columns) = decision else {
             return self.indentation_columns_for_line(line);
         };
@@ -18429,7 +18342,9 @@ impl Editor {
             return 0;
         };
         let old_indentation = Self::leading_indentation_text(&contents).to_string();
-        let new_indentation = self.indentation().whitespace_for_columns(columns);
+        let new_indentation =
+            self.indentation()
+                .update_indent(&old_indentation, columns, autoindent);
         let old_graphemes = grapheme_len(&old_indentation);
         let cursor_offset =
             (self.buffer_line() == line).then(|| self.window().cx.saturating_sub(old_graphemes));
@@ -18493,9 +18408,9 @@ impl Editor {
             IndentDecision::Keep => return,
         };
 
-        let tab_width = self.indentation().tab_width.max(1);
+        let tab_width = self.active_tab_stops().clone();
         let anchor_columns =
-            display_width_with_tabs(Self::leading_indentation_text(anchor), tab_width);
+            display_width_with_tabs(Self::leading_indentation_text(anchor), &tab_width);
         let source = starts_document.then(|| self.current_buffer().contents());
         let buffer_id = self.current_buffer().id();
         let revision = self.current_buffer().revision();
@@ -18511,7 +18426,7 @@ impl Editor {
                 }
 
                 let source_columns =
-                    display_width_with_tabs(Self::leading_indentation_text(line), tab_width);
+                    display_width_with_tabs(Self::leading_indentation_text(line), &tab_width);
                 let columns = if source_columns >= anchor_columns {
                     destination_columns.saturating_add(source_columns - anchor_columns)
                 } else {
@@ -18542,7 +18457,7 @@ impl Editor {
             .collect::<Vec<_>>();
 
         for (line, columns) in lines_to_indent {
-            self.apply_indentation_to_line(line, IndentDecision::Columns(columns));
+            self.apply_indentation_to_line(line, IndentDecision::Columns(columns), false);
         }
     }
 
@@ -18566,7 +18481,7 @@ impl Editor {
             return false;
         };
         let line = contents.trim_end_matches(&['\r', '\n'][..]);
-        if line.is_empty() || !line.chars().all(char::is_whitespace) {
+        if line.is_empty() || !line.chars().all(indent::is_indentation) {
             return false;
         }
 
@@ -18583,10 +18498,6 @@ impl Editor {
         true
     }
 
-    fn current_line_indentation(&self) -> usize {
-        Self::leading_indentation(&self.current_line_contents().unwrap_or_default())
-    }
-
     fn indent_selection(&mut self, count: u16) -> Option<usize> {
         let selection = self.selection?;
         let first_line = selection.y0.min(selection.y1);
@@ -18597,21 +18508,9 @@ impl Editor {
     }
 
     fn indent_line_range(&mut self, first_line: usize, last_line: usize, count: u16) -> bool {
-        let indentation = self.indentation();
-        let columns = indentation
-            .shift_width
-            .saturating_mul(usize::from(count.max(1)));
-        let prefix = indentation.whitespace_for_columns(columns);
-
         self.begin_transaction("indent selection");
         for line in first_line..=last_line {
-            let Some(contents) = self.current_buffer().get(line) else {
-                continue;
-            };
-            if trim_line_ending(&contents).is_empty() {
-                continue;
-            }
-            self.replace_range(TextRange::insertion(TextPosition::new(line, 0)), &prefix);
+            self.shift_line_indentation(line, count, true);
         }
         self.move_to_text_position(TextPosition::new(first_line, 0));
         self.selection = None;
@@ -18629,36 +18528,36 @@ impl Editor {
     }
 
     fn unindent_line_range(&mut self, first_line: usize, last_line: usize, count: u16) -> bool {
-        let indentation = self.indentation();
-        let columns = indentation
-            .shift_width
-            .saturating_mul(usize::from(count.max(1)));
-
         self.begin_transaction("unindent selection");
         for line in first_line..=last_line {
-            let Some(contents) = self.current_buffer().get(line) else {
-                continue;
-            };
-            let old_indentation = Self::leading_indentation_text(&contents).to_string();
-            if old_indentation.is_empty() {
-                continue;
-            }
-            let old_columns =
-                display_width_with_tabs(&old_indentation, indentation.tab_width.max(1));
-            let new_indentation =
-                indentation.whitespace_for_columns(old_columns.saturating_sub(columns));
-            self.replace_range(
-                TextRange::new(
-                    TextPosition::new(line, 0),
-                    TextPosition::new(line, old_indentation.chars().count()),
-                ),
-                &new_indentation,
-            );
+            self.shift_line_indentation(line, count, false);
         }
         self.move_to_text_position(TextPosition::new(first_line, 0));
         self.selection = None;
         self.selection_start = None;
         self.commit_transaction(self.cursor_snapshot())
+    }
+
+    fn shift_line_indentation(&mut self, line: usize, count: u16, right: bool) {
+        let Some(contents) = self.current_buffer().get(line) else {
+            return;
+        };
+        if trim_line_ending(&contents).is_empty() {
+            return;
+        }
+        let indent = Self::leading_indentation_text(&contents);
+        let settings = self.indentation();
+        let column = display_width_with_tabs(indent, &settings.tab_stops);
+        let target = settings.shift(column, count, right);
+        if target != column {
+            self.apply_indentation_to_line(line, IndentDecision::Columns(target), false);
+        }
+    }
+
+    fn autoindent_prefix(&self, source_line: usize) -> String {
+        let contents = self.current_buffer().get(source_line).unwrap_or_default();
+        self.indentation()
+            .autoindent(Self::leading_indentation_text(&contents))
     }
 
     #[inline(never)]
@@ -19247,7 +19146,7 @@ impl Editor {
                 if should_reindent {
                     let decision =
                         self.indentation_decision(line, crate::syntax_indent::IndentReason::Typed);
-                    self.apply_indentation_to_line(line, decision);
+                    self.apply_indentation_to_line(line, decision, false);
                 }
                 if !c.is_whitespace() {
                     self.auto_wrap_current_comment_line();
@@ -19330,23 +19229,20 @@ impl Editor {
                 } else {
                     *range
                 };
-                let indentation = self
-                    .current_buffer()
-                    .get(line)
-                    .map(|contents| Self::leading_indentation(&contents))
-                    .unwrap_or(0);
+                let indentation = self.autoindent_prefix(line);
+                let cursor = indentation.chars().count();
                 if self.begin_change_range(range, "change lines", true) {
-                    if indentation > 0 {
+                    if !indentation.is_empty() {
                         self.replace_range(
                             TextRange::insertion(TextPosition::new(line, 0)),
-                            &" ".repeat(indentation),
+                            &indentation,
                         );
                     }
                     self.notify_change(runtime).await?;
                 }
                 self.execute(&Action::EnterMode(Mode::Insert), buffer, runtime)
                     .await?;
-                self.move_to_insert_text_position(TextPosition::new(line, indentation));
+                self.move_to_insert_text_position(TextPosition::new(line, cursor));
                 self.render(buffer)?;
             }
             Action::YankLinewiseRange(range) => {
@@ -19371,21 +19267,22 @@ impl Editor {
             }
             Action::ChangeCurrentLines(count) => {
                 let range = self.current_line_range(*count, false);
-                let indentation = self.current_line_indentation();
                 let line = range.start.line;
+                let indentation = self.autoindent_prefix(line);
+                let cursor = indentation.chars().count();
                 if self.begin_change_range(range, "change lines", true) {
-                    if indentation > 0 {
+                    if !indentation.is_empty() {
                         self.replace_range(
                             TextRange::insertion(TextPosition::new(line, 0)),
-                            &" ".repeat(indentation),
+                            &indentation,
                         );
-                        self.move_to_insert_text_position(TextPosition::new(line, indentation));
+                        self.move_to_insert_text_position(TextPosition::new(line, cursor));
                     }
                     self.notify_change(runtime).await?;
                 }
                 self.execute(&Action::EnterMode(Mode::Insert), buffer, runtime)
                     .await?;
-                self.move_to_insert_text_position(TextPosition::new(line, indentation));
+                self.move_to_insert_text_position(TextPosition::new(line, cursor));
                 self.render(buffer)?;
             }
             Action::DeleteToLineEnd(count) => {
@@ -19665,7 +19562,7 @@ impl Editor {
                     self.begin_transaction("insert newline");
                 }
                 let source_line = self.buffer_line();
-                let fallback_columns = self.indentation_columns_for_line(source_line);
+                let fallback_indent = self.autoindent_prefix(source_line);
                 self.cleanup_generated_indent();
 
                 let current_line = self.current_line_contents().unwrap_or_default();
@@ -19709,7 +19606,6 @@ impl Editor {
                 };
 
                 let line = self.buffer_line();
-                let fallback_indent = self.indentation().whitespace_for_columns(fallback_columns);
                 let (replacement, inserted_prefix) = if split_pair {
                     (
                         format!(
@@ -19751,10 +19647,10 @@ impl Editor {
 
                 let target_line = line + 1;
                 let decision = self.indentation_decision_for_line(target_line);
-                let target_columns = self.apply_indentation_to_line(target_line, decision);
+                let target_columns = self.apply_indentation_to_line(target_line, decision, true);
                 if split_pair {
                     let closer = self.indentation_decision_for_line(target_line + 1);
-                    self.apply_indentation_to_line(target_line + 1, closer);
+                    self.apply_indentation_to_line(target_line + 1, closer, true);
                 }
                 self.mark_generated_indent(target_line, target_columns);
                 self.notify_change(runtime).await?;
@@ -20063,7 +19959,7 @@ impl Editor {
             Action::InsertLineBelowCursor => {
                 let leading_columns = self.indentation_columns_for_line(self.buffer_line());
                 let line = self.buffer_line();
-                let fallback_indent = self.indentation().whitespace_for_columns(leading_columns);
+                let fallback_indent = self.autoindent_prefix(line);
                 let comment_prefix = self
                     .config
                     .commenting
@@ -20105,7 +20001,7 @@ impl Editor {
                 self.insert_entry_cursor = Some(self.cursor_snapshot());
                 let target_line = line + 1;
                 let decision = self.indentation_decision_for_line(target_line);
-                let target_columns = self.apply_indentation_to_line(target_line, decision);
+                let target_columns = self.apply_indentation_to_line(target_line, decision, true);
                 self.mark_generated_indent(target_line, target_columns);
                 self.notify_change(runtime).await?;
                 self.refresh_cursor_goal();
@@ -20119,21 +20015,16 @@ impl Editor {
                 self.render(buffer)?;
             }
             Action::InsertLineAtCursor => {
-                // if the current line is empty, let's use the indentation from the line above
-                let leading_columns = if let Some(contents) = self.current_line_contents() {
-                    if contents.is_empty() {
-                        let previous_line = self.buffer_line().saturating_sub(1);
-                        self.indentation_columns_for_line(previous_line)
-                    } else {
-                        self.indentation_columns_for_line(self.buffer_line())
-                    }
-                } else {
-                    let previous_line = self.buffer_line().saturating_sub(1);
-                    self.indentation_columns_for_line(previous_line)
-                };
-
                 let line = self.buffer_line();
-                let fallback_indent = self.indentation().whitespace_for_columns(leading_columns);
+                let source_line = if self
+                    .current_line_contents()
+                    .is_none_or(|contents| contents.is_empty())
+                {
+                    line.saturating_sub(1)
+                } else {
+                    line
+                };
+                let fallback_indent = self.autoindent_prefix(source_line);
                 let comment_prefix = self
                     .config
                     .commenting
@@ -20157,7 +20048,7 @@ impl Editor {
                 self.mode = Mode::Insert;
                 self.insert_entry_cursor = Some(self.cursor_snapshot());
                 let decision = self.indentation_decision_for_line(line);
-                let target_columns = self.apply_indentation_to_line(line, decision);
+                let target_columns = self.apply_indentation_to_line(line, decision, true);
                 self.mark_generated_indent(line, target_columns);
                 self.notify_change(runtime).await?;
                 self.refresh_cursor_goal();
@@ -20216,40 +20107,56 @@ impl Editor {
                 if self.window().cx > 0 {
                     if let Some(line) = self.current_line_contents() {
                         let line = line.trim_end_matches('\n');
-                        let prefix = line
-                            .graphemes(true)
-                            .take(self.window().cx)
-                            .collect::<String>();
+                        let cursor = grapheme_to_char(line, self.window().cx);
+                        let prefix = char_prefix(line, cursor);
+                        let text = prefix.trim_end_matches([' ', '\t']);
+                        let settings = self.indentation();
                         let line_num = self.buffer_line();
-                        if prefix.chars().all(char::is_whitespace) {
-                            let indentation = self.indentation();
-                            let current_column =
-                                display_width_with_tabs(&prefix, indentation.tab_width.max(1));
-                            let stop = indentation.soft_tab_stop.max(1);
-                            let target_column = current_column.saturating_sub(1) / stop * stop;
-                            let replacement = indentation.whitespace_for_columns(target_column);
+                        let stops = (text.len() < prefix.len())
+                            .then(|| {
+                                let column = display_width_with_tabs(prefix, &settings.tab_stops);
+                                settings
+                                    .backspace_stops(text.is_empty())
+                                    .map(|stops| (column, stops))
+                            })
+                            .flatten();
+                        if let Some((column, stops)) = stops {
+                            let mut start = display_width_with_tabs(text, &settings.tab_stops);
+                            let target = stops.at_or_before(column.saturating_sub(1)).max(start);
+                            let mut keep = text.len();
+                            for byte in prefix[keep..].bytes() {
+                                let next = if byte == b'\t' {
+                                    settings.tab_stops.next(start)
+                                } else {
+                                    start + 1
+                                };
+                                if next > target {
+                                    break;
+                                }
+                                start = next;
+                                keep += 1;
+                            }
+                            let replacement = settings.whitespace(start, target);
+                            let kept = &prefix[..keep];
                             self.replace_range(
                                 TextRange::new(
-                                    TextPosition::new(line_num, 0),
-                                    TextPosition::new(line_num, prefix.chars().count()),
+                                    TextPosition::new(line_num, kept.chars().count()),
+                                    TextPosition::new(line_num, cursor),
                                 ),
                                 &replacement,
                             );
-                            self.window_mut().cx = grapheme_len(&replacement);
-                        } else {
-                            let prev_grapheme_idx = self.window().cx - 1;
-                            if let Some((start_char, end_char)) =
-                                grapheme_char_range(line, prev_grapheme_idx)
-                            {
-                                self.replace_range(
-                                    TextRange::new(
-                                        TextPosition::new(line_num, start_char),
-                                        TextPosition::new(line_num, end_char),
-                                    ),
-                                    "",
-                                );
-                                self.window_mut().cx = prev_grapheme_idx;
-                            }
+                            self.window_mut().cx = grapheme_len(kept) + grapheme_len(&replacement);
+                        } else if let Some((start, end)) =
+                            grapheme_char_range(line, self.window().cx - 1)
+                        {
+                            self.replace_range(
+                                TextRange::new(
+                                    TextPosition::new(line_num, start),
+                                    TextPosition::new(line_num, end),
+                                ),
+                                "",
+                            );
+                            self.window_mut().cx -= 1;
                         }
 
                         self.notify_change(runtime).await?;
@@ -21283,33 +21190,37 @@ impl Editor {
                     }
                 }
                 Action::InsertTab => {
-                    let indentation = self.indentation();
-                    let cx = self.window().cx;
+                    let settings = self.indentation();
                     let line = self.buffer_line();
                     let contents = self.current_line_contents().unwrap_or_default();
-                    let contents = contents.trim_end_matches(&['\r', '\n'][..]);
-                    let current_column =
-                        grapheme_to_column_with_tabs(contents, cx, indentation.tab_width.max(1));
-                    let stop = indentation.soft_tab_stop.max(1);
-                    let target_column = (current_column / stop + 1) * stop;
-                    let inserted_columns = target_column - current_column;
-                    let inserted = if indentation.expand_tab {
-                        " ".repeat(inserted_columns)
+                    let contents = trim_line_ending(&contents);
+                    let cursor = grapheme_to_char(contents, self.window().cx);
+                    let prefix = char_prefix(contents, cursor);
+                    let text = prefix.trim_end_matches([' ', '\t']);
+                    let column = display_width_with_tabs(prefix, &settings.tab_stops);
+                    let stops = settings.editing_stops(text.is_empty());
+                    let start = if !settings.expand_tab && stops.is_some() {
+                        text
                     } else {
-                        "\t".to_string()
+                        prefix
                     };
-                    let char_cx = self.grapheme_to_char_on_line(cx, line);
+                    let start_column = display_width_with_tabs(start, &settings.tab_stops);
+                    let target = stops.as_ref().unwrap_or(&settings.tab_stops).next(column);
+                    let inserted = settings.whitespace(start_column, target);
                     let started_transaction = !self.transaction_active();
                     if started_transaction {
                         self.begin_transaction("insert tab");
                     }
                     self.replace_range(
-                        TextRange::insertion(TextPosition::new(line, char_cx)),
+                        TextRange::new(
+                            TextPosition::new(line, start.chars().count()),
+                            TextPosition::new(line, cursor),
+                        ),
                         &inserted,
                     );
                     self.generated_indent = None;
                     self.notify_change(runtime).await?;
-                    self.window_mut().cx += grapheme_len(&inserted);
+                    self.window_mut().cx = grapheme_len(start) + grapheme_len(&inserted);
                     self.refresh_cursor_goal();
                     if started_transaction {
                         self.commit_transaction(self.cursor_snapshot());
@@ -21678,6 +21589,7 @@ impl Editor {
                         }
                     };
                     self.current_buffer_mut().set_syntax_selection(selection);
+                    self.viewport_rules_changed = true;
                     self.highlight_cache
                         .remove(&self.buffer_manager.active_index());
                     self.syntax_textobjects
@@ -22518,14 +22430,8 @@ impl Editor {
                     }
                 }
                 Action::IndentLine => {
-                    let indent = self.indentation();
-                    let line = self.buffer_line();
-
                     self.begin_transaction("indent line");
-                    self.replace_range(
-                        TextRange::insertion(TextPosition::new(line, 0)),
-                        &" ".repeat(indent.shift_width),
-                    );
+                    self.shift_line_indentation(self.buffer_line(), 1, true);
                     self.commit_transaction(self.cursor_snapshot());
                     self.notify_change(runtime).await?;
                     self.render(buffer)?;
@@ -22540,18 +22446,8 @@ impl Editor {
                     .await?;
                 }
                 Action::UnindentLine => {
-                    let spaces = self.current_line_indentation();
-                    let chars_to_remove = std::cmp::min(spaces, self.indentation().shift_width);
-                    let line = self.buffer_line();
-
                     self.begin_transaction("unindent line");
-                    self.replace_range(
-                        TextRange::new(
-                            TextPosition::new(line, 0),
-                            TextPosition::new(line, chars_to_remove),
-                        ),
-                        "",
-                    );
+                    self.shift_line_indentation(self.buffer_line(), 1, false);
                     self.commit_transaction(self.cursor_snapshot());
                     self.notify_change(runtime).await?;
                     self.render(buffer)?;
@@ -26461,7 +26357,7 @@ impl Editor {
     fn sibling_views(&self) -> Option<crate::window::SiblingViews> {
         self.window_manager.track_siblings(
             self.current_buffer(),
-            || self.active_tab_width(),
+            || self.active_tab_stops().clone(),
             |w| self.window_content_height(w),
         )
     }
@@ -26821,7 +26717,7 @@ impl Editor {
         let source = trim_line_ending(&original_line);
         if self.window().cx != grapheme_len(source)
             || syntax.continuation_prefix(source).is_none()
-            || display_width_with_tabs(source, self.active_tab_width()) <= width
+            || display_width_with_tabs(source, self.active_tab_stops()) <= width
         {
             return false;
         }
@@ -26835,7 +26731,7 @@ impl Editor {
             )
         };
         let original = self.current_buffer().text_in_range(range);
-        let formatted = reflow_text(&original, width, self.active_tab_width(), |line| {
+        let formatted = reflow_text(&original, width, self.active_tab_stops(), |line| {
             syntax.reflow_line(line).unwrap_or_else(|| plain_line(line))
         });
         if formatted == original {
@@ -26959,7 +26855,7 @@ impl Editor {
         let formatted = reflow_text(
             &original,
             self.comment_text_width(),
-            self.active_tab_width(),
+            self.active_tab_stops(),
             |line| {
                 syntax
                     .as_ref()
@@ -28637,7 +28533,7 @@ impl Editor {
         let line = self.current_line_contents().unwrap_or_default();
         let line = line.trim_end_matches('\n');
         let display_col =
-            grapheme_to_column_with_tabs(line, self.window().cx, self.active_tab_width());
+            grapheme_to_column_with_tabs(line, self.window().cx, self.active_tab_stops());
 
         // Image scrolling stores the visible image row in skipcol. Showing the
         // source again must not treat that row index as a horizontal offset.
@@ -34295,6 +34191,43 @@ mod test {
     }
 
     #[tokio::test]
+    async fn tab_options_reload_per_buffer_and_keep_the_widths_independent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+tabstop = 8
+shiftwidth = 0
+expandtab = false
+
+[languages.rust]
+shiftwidth = 2
+
+[languages.javascript]
+tabstop = 6
+"#,
+        )
+        .unwrap();
+        let mut editor = test_editor(80, 12);
+        editor.buffer_manager[0] = Buffer::new(Some("first.rs".into()), "\t界".into());
+        let other = editor
+            .buffer_manager
+            .add_buffer(Buffer::new(Some("second.js".into()), "\t界".into()));
+        editor.set_language_reload_source(path, vec!["languages.rust.tabstop=10".into()]);
+        editor.reload_languages().await.unwrap();
+
+        let rust = editor.indentation_for_buffer_index(0);
+        assert_eq!(
+            (rust.tab_width, rust.shift_width, rust.expand_tab),
+            (10, 2, false)
+        );
+        assert_eq!(grapheme_to_column_with_tabs("\t界", 2, &rust.tab_stops), 12);
+        let js = editor.indentation_for_buffer_index(other);
+        assert_eq!((js.tab_width, js.shift_width, js.expand_tab), (6, 6, false));
+    }
+
+    #[tokio::test]
     async fn explicit_language_reload_updates_detection_and_preserves_dirty_buffer() {
         let directory = tempfile::tempdir().unwrap();
         let config_path = directory.path().join("config.toml");
@@ -39772,6 +39705,63 @@ builtin = "rust"
             .all(|row| row["text"].as_str() == Some("")));
     }
 
+    #[tokio::test]
+    async fn indent_guides_follow_variable_shift_stops_and_refresh_when_they_change() {
+        drain_plugin_requests();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let mut editor = test_editor(80, 24);
+        editor.set_language_reload_source(path.clone(), Vec::new());
+        editor.buffer_manager[0] = Buffer::new(
+            None,
+            "root\n \t        first\n\n\t\tsecond\n\t\t\tthird".into(),
+        );
+        editor.window_mut().cy = 2;
+        let mut screen = RenderBuffer::new(80, 24, &Style::default());
+        let mut runtime = Runtime::new();
+        for (shift_width, expected, column, deep) in [
+            (0, "│   │       ", 4, "│   │       │       "),
+            (4, "│   │   │   ", 8, "│   │   │   │   │   "),
+        ] {
+            std::fs::write(
+                &path,
+                format!("vartabstop = [4, 8]\nshiftwidth = {shift_width}\n"),
+            )
+            .unwrap();
+            editor
+                .execute(&Action::ReloadLanguages, &mut screen, &mut runtime)
+                .await
+                .unwrap();
+            let layout = editor.plugin_viewport_layout_payload();
+            if shift_width == 0 {
+                assert_eq!(layout["indentation"]["shift_stops"], json!([4, 12]));
+                runtime.load_bundled_plugin("indent_guides").await.unwrap();
+            } else {
+                assert_eq!(
+                    layout["indentation"],
+                    json!({"shift_width":4, "tab_width":4})
+                );
+            }
+            let Some(PluginRequest::SetDecorations { decorations, .. }) =
+                ACTION_DISPATCHER.try_recv_request()
+            else {
+                panic!("the guide geometry changed");
+            };
+            for row in 1..=4 {
+                let guide = decorations
+                    .iter()
+                    .find(|d| d.line == row && d.priority == 1)
+                    .unwrap();
+                assert_eq!(guide.text, if row == 4 { deep } else { expected });
+                let active = decorations
+                    .iter()
+                    .find(|d| d.line == row && d.priority == 1024)
+                    .unwrap();
+                assert_eq!(active.column, column);
+            }
+        }
+    }
+
     #[test]
     fn plugin_viewport_indentation_key_ignores_text_but_tracks_guide_geometry() {
         let config = Config::default();
@@ -41033,7 +41023,7 @@ builtin = "rust"
                             grapheme_to_column_with_tabs(
                                 trim_line_ending(text),
                                 column,
-                                editor.active_tab_width(),
+                                editor.active_tab_stops(),
                             )
                         })
                         .unwrap_or(column);
@@ -41179,7 +41169,7 @@ builtin = "rust"
                     .map(|text| {
                         display_width_with_tabs(
                             Editor::leading_indentation_text(text),
-                            editor.indentation().tab_width.max(1),
+                            editor.active_tab_stops(),
                         )
                     })
                     .unwrap_or_default();
@@ -49342,7 +49332,7 @@ while True:
             editor.refresh_cursor_goal();
             let (initial_screen_x, expected_screen_y) = editor.render_cursor_position().unwrap();
             let initial_display_col =
-                grapheme_to_column_with_tabs(contents, initial_x, editor.active_tab_width());
+                grapheme_to_column_with_tabs(contents, initial_x, editor.active_tab_stops());
             let content_screen_x = initial_screen_x - initial_display_col;
             let expected_position = (content_screen_x + expected_display_col, expected_screen_y);
             let mut render_buffer = RenderBuffer::new(20, 5, &Style::default());
@@ -49447,7 +49437,7 @@ while True:
             editor.refresh_cursor_goal();
             let (initial_screen_x, expected_screen_y) = editor.render_cursor_position().unwrap();
             let initial_display_col =
-                grapheme_to_column_with_tabs(contents, initial_x, editor.active_tab_width());
+                grapheme_to_column_with_tabs(contents, initial_x, editor.active_tab_stops());
             let content_screen_x = initial_screen_x - initial_display_col;
             let mut render_buffer = RenderBuffer::new(20, 5, &Style::default());
             let mut runtime = Runtime::new();
@@ -49489,7 +49479,7 @@ while True:
         editor.refresh_cursor_goal();
         let (initial_screen_x, expected_screen_y) = editor.render_cursor_position().unwrap();
         let initial_display_col =
-            grapheme_to_column_with_tabs(contents, editor.window().cx, editor.active_tab_width());
+            grapheme_to_column_with_tabs(contents, editor.window().cx, editor.active_tab_stops());
         let content_screen_x = initial_screen_x - initial_display_col;
         let expected_position = (content_screen_x + 4, expected_screen_y);
         let mut render_buffer = RenderBuffer::new(20, 5, &Style::default());

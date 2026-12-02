@@ -4,6 +4,7 @@
 //! the editor's existing transaction boundary. Unknown query features are rejected.
 
 use crate::highlighter::{replacement_edit, validate_indent_query};
+use crate::tab_stops::TabStops;
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -16,10 +17,7 @@ use tree_sitter::{
     ParseOptions, Parser, Query, QueryCursor, QueryCursorOptions, StreamingIterator, Tree,
 };
 
-use crate::{
-    buffer::BufferId, highlighter::LanguageRegistry, indent::IndentDecision,
-    unicode_utils::display_width_with_tabs,
-};
+use crate::{buffer::BufferId, highlighter::LanguageRegistry, indent::IndentDecision};
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EVENTS: usize = 100_000;
@@ -38,8 +36,8 @@ pub(crate) struct IndentRequest<'a> {
     pub language: &'a str,
     pub source: &'a str,
     pub line: usize,
-    pub shift_width: usize,
-    pub tab_width: usize,
+    pub shift_stops: &'a TabStops,
+    pub tab_width: &'a TabStops,
     pub reason: IndentReason,
 }
 
@@ -152,11 +150,10 @@ impl SyntaxIndentation {
             language,
             source,
             line,
-            shift_width,
+            shift_stops,
             tab_width,
             reason,
         } = request;
-        let widths = (shift_width, tab_width);
         if source.len() > MAX_BYTES {
             return Ok(IndentDecision::Keep);
         }
@@ -198,7 +195,7 @@ impl SyntaxIndentation {
             if let Some(opener) = stack.iter().rev().find(|e| e.key == closer.key) {
                 return Ok(IndentDecision::Columns(columns(
                     lines[opener.line],
-                    widths.1,
+                    tab_width,
                 )));
             }
             return Ok(IndentDecision::Keep);
@@ -218,13 +215,10 @@ impl SyntaxIndentation {
             while anchor > 0 && continued(anchor - 1) {
                 anchor -= 1;
             }
-            let extra = if continued(previous) {
-                widths.0.max(1)
-            } else {
-                0
-            };
+            let column = columns(lines[anchor], tab_width);
+            let levels = if continued(previous) { 1 } else { 0 };
             return Ok(IndentDecision::Columns(
-                columns(lines[anchor], widths.1) + extra,
+                shift_stops.shift_indent(column, levels),
             ));
         }
         let previous_start = lines[..previous].iter().map(|s| s.len() + 1).sum::<usize>();
@@ -248,9 +242,10 @@ impl SyntaxIndentation {
             }
         }
         let delta = target_depth as isize - depth(&stack) as isize;
-        let expected = columns(lines[previous], widths.1)
-            .saturating_add_signed(delta.saturating_mul(widths.0.max(1) as isize));
-        Ok(IndentDecision::Columns(expected))
+        let column = columns(lines[previous], tab_width);
+        Ok(IndentDecision::Columns(
+            shift_stops.shift_indent(column, delta),
+        ))
     }
 
     /// Only split an empty, syntactically recognized pair. Never split string text.
@@ -511,9 +506,8 @@ fn depth(stack: &[&Event]) -> usize {
     stack.iter().map(|e| e.line).collect::<HashSet<_>>().len()
 }
 
-fn columns(line: &str, tab_width: usize) -> usize {
-    let whitespace = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
-    display_width_with_tabs(whitespace, tab_width.max(1))
+fn columns(line: &str, tab_width: &TabStops) -> usize {
+    crate::indent::indentation_columns(line.chars(), tab_width)
 }
 
 /// Runs portable indentation fixtures against the same provider used by the editor.
@@ -558,8 +552,8 @@ fn check_fixture_text(source: &str, registry: Arc<LanguageRegistry>) -> anyhow::
             language: &fixture.language,
             source: &fixture.source,
             line: fixture.line,
-            shift_width: fixture.width,
-            tab_width: fixture.width,
+            shift_stops: &fixture.width.into(),
+            tab_width: &fixture.width.into(),
             reason: IndentReason::NewLine,
         });
         if decision == IndentDecision::Keep {
@@ -567,8 +561,8 @@ fn check_fixture_text(source: &str, registry: Arc<LanguageRegistry>) -> anyhow::
                 Some(&fixture.language),
                 &fixture.source,
                 fixture.line,
-                fixture.width,
-                fixture.width,
+                &fixture.width.into(),
+                &fixture.width.into(),
             );
         }
         if decision == IndentDecision::Keep {
@@ -577,7 +571,7 @@ fn check_fixture_text(source: &str, registry: Arc<LanguageRegistry>) -> anyhow::
                 .split('\n')
                 .nth(fixture.line)
                 .ok_or_else(|| anyhow!("{}: target line is out of range", fixture.name))?;
-            decision = IndentDecision::Columns(columns(line, fixture.width));
+            decision = IndentDecision::Columns(columns(line, &fixture.width.into()));
         }
         anyhow::ensure!(
             decision == IndentDecision::Columns(fixture.expected),
@@ -636,8 +630,8 @@ mod tests {
             language: "rust",
             source,
             line,
-            shift_width: 4,
-            tab_width: 4,
+            shift_stops: &4.into(),
+            tab_width: &4.into(),
             reason: IndentReason::NewLine,
         })
     }
@@ -737,8 +731,8 @@ mod tests {
                     language: "rust",
                     source,
                     line: 2,
-                    shift_width: 4,
-                    tab_width: 4,
+                    shift_stops: &4.into(),
+                    tab_width: &4.into(),
                     reason: IndentReason::NewLine
                 }),
                 IndentDecision::Columns(expected)

@@ -6059,6 +6059,41 @@ async fn python_enter_indents_a_suite_and_dedents_after_return() {
 }
 
 #[tokio::test]
+async fn language_indentation_follows_variable_tab_stops_in_both_directions() {
+    for (file, source, typed, expected) in [
+        (
+            "sample.py",
+            "def f():\n    if ready:\n            return x",
+            "",
+            "    ",
+        ),
+        (
+            "sample.py",
+            "def f():\n    if ready:\n            work()",
+            "else:",
+            "    else:",
+        ),
+        ("sample.py", "items = [", "", "            "),
+        (
+            "main.rs",
+            "fn f() {\n    outer(\n            inner(\n              value,\n            ));",
+            "",
+            "    ",
+        ),
+    ] {
+        let mut config = python_pack_config();
+        config.indentation.shiftwidth = Some(0);
+        config.indentation.vartabstop = Some(vec![4, 8, 2]);
+        let buffer = Buffer::new(Some(file.into()), source.to_string());
+        let mut harness = EditorHarness::with_config(buffer, config);
+        type_normal_keys(&mut harness, "GA").await;
+        command_key(&mut harness, KeyCode::Enter).await;
+        harness.type_text(typed).await.unwrap();
+        harness.assert_buffer_contents(&format!("{source}\n{expected}"));
+    }
+}
+
+#[tokio::test]
 async fn python_ignores_colons_in_comments_and_strings() {
     for source in ["value = 1  # note:", "value = \"note:\""] {
         let mut harness = python_harness(source);
@@ -6174,6 +6209,210 @@ async fn tab_advances_to_the_next_soft_tab_stop() {
 
     harness.assert_cursor_at(4, 0);
     harness.assert_buffer_contents("    value");
+}
+
+#[tokio::test]
+async fn independent_tab_settings_edit_whitespace_at_the_target_column() {
+    for (initial, expandtab, first, second) in [
+        ("", false, "    \n", "\t\n"),
+        ("", true, "    \n", "        \n"),
+        ("界", false, "界  ", "界\t"),
+    ] {
+        let mut config = default_key_config();
+        config.indentation.tabstop = Some(8);
+        config.indentation.shiftwidth = Some(4);
+        config.indentation.softtabstop = Some(-1);
+        config.indentation.expandtab = Some(expandtab);
+        let mut harness = EditorHarness::with_config(Buffer::new(None, initial.into()), config);
+        type_normal_keys(&mut harness, "A").await;
+        harness.execute_action(Action::InsertTab).await.unwrap();
+        harness.assert_buffer_contents(first);
+        harness.execute_action(Action::InsertTab).await.unwrap();
+        harness.assert_buffer_contents(second);
+        harness
+            .execute_action(Action::DeletePreviousChar)
+            .await
+            .unwrap();
+        harness.assert_buffer_contents(first);
+        harness.assert_cursor_at(first.trim_end_matches('\n').chars().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn tab_settings_prefer_explicit_rules_then_detected_language_defaults() {
+    for (file, source, rules, width) in [
+        ("script", "#!/bin/bash\nword", &[][..], 2),
+        ("sample.rs", "word", &[("rs", 7)][..], 7),
+        ("sample.rs", "word", &[("rs", 7), ("rust", 2)][..], 2),
+    ] {
+        let mut config = default_key_config();
+        for &(name, width) in rules {
+            config
+                .languages
+                .entry(name.to_string())
+                .or_default()
+                .indent_width = Some(width);
+        }
+        let mut harness = EditorHarness::with_config(
+            Buffer::new(Some(file.to_string()), source.to_string()),
+            config,
+        );
+        type_normal_keys(&mut harness, "G>>").await;
+        let indented = source.replace("word", &format!("{}word", " ".repeat(width)));
+        harness.assert_buffer_contents(&indented);
+        harness.execute_action(Action::Undo).await.unwrap();
+        harness
+            .execute_action(Action::SetSyntax("off".into()))
+            .await
+            .unwrap();
+        type_normal_keys(&mut harness, "Gi").await;
+        command_key(&mut harness, KeyCode::Tab).await;
+        harness.assert_buffer_contents(&indented);
+    }
+}
+
+#[tokio::test]
+async fn tab_shifts_preserve_leading_unicode_spaces() {
+    let source = "\u{3000}word\n\u{a0}tag";
+    let mut harness =
+        EditorHarness::with_config(Buffer::new(None, source.into()), default_key_config());
+    type_normal_keys(&mut harness, "Vj>").await;
+    harness.assert_buffer_contents("    \u{3000}word\n    \u{a0}tag");
+    type_normal_keys(&mut harness, "Vj<").await;
+    harness.assert_buffer_contents(source);
+}
+
+#[tokio::test]
+async fn tab_settings_zero_soft_stop_uses_hard_stops_and_character_backspace() {
+    for (expandtab, after_tab, after_backspace) in
+        [(true, "        x", "       x"), (false, "   \tx", "   x")]
+    {
+        let mut config = default_key_config();
+        config.indentation.tabstop = Some(8);
+        config.indentation.shiftwidth = Some(0);
+        config.indentation.softtabstop = Some(0);
+        config.indentation.expandtab = Some(expandtab);
+        let mut harness = EditorHarness::with_config(Buffer::new(None, "   x".into()), config);
+        harness
+            .execute_action(Action::EnterMode(Mode::Insert))
+            .await
+            .unwrap();
+        harness
+            .execute_action(Action::SetCursor(3, 0))
+            .await
+            .unwrap();
+        harness.execute_action(Action::InsertTab).await.unwrap();
+        harness.assert_buffer_contents(after_tab);
+        harness
+            .execute_action(Action::DeletePreviousChar)
+            .await
+            .unwrap();
+        harness.assert_buffer_contents(after_backspace);
+    }
+}
+
+#[tokio::test]
+async fn tab_settings_round_shifts_and_preserve_existing_whitespace() {
+    let mut config = default_key_config();
+    config.indentation.tabstop = Some(8);
+    config.indentation.shiftwidth = Some(4);
+    config.indentation.shiftround = Some(true);
+    config.indentation.preserveindent = Some(true);
+    let mut harness =
+        EditorHarness::with_config(Buffer::new(None, "      one\n \t two".into()), config);
+    type_normal_keys(&mut harness, ">>").await;
+    harness.assert_buffer_contents("        one\n \t two");
+    type_normal_keys(&mut harness, "Vj>").await;
+    harness.assert_buffer_contents("            one\n \t    two");
+    harness.execute_action(Action::Undo).await.unwrap();
+    harness.assert_buffer_contents("        one\n \t two");
+}
+
+#[tokio::test]
+async fn counted_shifts_follow_variable_tab_stops_at_each_level() {
+    for (start, target, counted, repeated) in [
+        (0, 12, "V2>", ">>>>"),
+        (3, 15, "V2>", ">>>>"),
+        (14, 4, "V2<", "<<<<"),
+        (13, 1, "V2<", "<<<<"),
+    ] {
+        let mut config = default_key_config();
+        config.indentation.vartabstop = Some(vec![4, 8, 2]);
+        config.indentation.shiftwidth = Some(0);
+        let initial = format!("{}word", " ".repeat(start));
+        let expected = format!("{}word", " ".repeat(target));
+        let mut harness = EditorHarness::with_config(Buffer::new(None, initial.clone()), config);
+        type_normal_keys(&mut harness, counted).await;
+        harness.assert_buffer_contents(&expected);
+        harness.execute_action(Action::Undo).await.unwrap();
+        harness.assert_buffer_contents(&initial);
+        type_normal_keys(&mut harness, repeated).await;
+        harness.assert_buffer_contents(&expected);
+    }
+}
+
+#[tokio::test]
+async fn insert_mode_tabs_follow_the_first_shift_width_with_variable_hard_stops() {
+    for (soft, smart) in [(-1, false), (0, true)] {
+        let mut config = default_key_config();
+        config.indentation.vartabstop = Some(vec![4, 8]);
+        config.indentation.shiftwidth = Some(0);
+        config.indentation.softtabstop = Some(soft);
+        config.indentation.smarttab = Some(smart);
+        let mut harness = EditorHarness::with_config(Buffer::new(None, "word".into()), config);
+        type_normal_keys(&mut harness, "i").await;
+        for _ in 0..3 {
+            harness.execute_action(Action::InsertTab).await.unwrap();
+        }
+        harness.assert_buffer_contents("            word");
+        harness
+            .execute_action(Action::DeletePreviousChar)
+            .await
+            .unwrap();
+        harness.assert_buffer_contents("        word");
+    }
+}
+
+#[tokio::test]
+async fn tab_settings_copy_indent_and_use_smart_tab_only_in_leading_whitespace() {
+    let mut config = default_key_config();
+    config.indentation.tabstop = Some(8);
+    config.indentation.shiftwidth = Some(2);
+    config.indentation.softtabstop = Some(4);
+    config.indentation.copyindent = Some(true);
+    config.indentation.smarttab = Some(true);
+    let mut harness = EditorHarness::with_config(Buffer::new(None, " \tx\n".into()), config);
+    type_normal_keys(&mut harness, "o").await;
+    harness.execute_action(Action::InsertTab).await.unwrap();
+    harness.type_text("y").await.unwrap();
+    harness.execute_action(Action::InsertTab).await.unwrap();
+    harness.assert_buffer_contents(" \tx\n \t  y \n");
+}
+
+#[tokio::test]
+async fn variable_tab_stops_control_soft_edits_and_mouse_positions() {
+    let mut config = mouse_selection_config();
+    config.indentation.vartabstop = Some(vec![4, 8]);
+    config.indentation.varsofttabstop = Some(vec![4, 8]);
+    config.indentation.shiftwidth = Some(0);
+    config.indentation.softtabstop = Some(0);
+    config.indentation.expandtab = Some(false);
+    let mut harness =
+        EditorHarness::with_config_and_size(Buffer::new(None, "界\t\tZ".into()), config, 16, 8);
+    // The second tab ends at logical column 12, putting Z on the wrapped row.
+    select_with_mouse(&mut harness, (6, 0), (4, 1)).await;
+    assert_eq!(harness.selection(), Some((1, 0, 3, 0)));
+    command_key(&mut harness, KeyCode::Esc).await;
+    type_normal_keys(&mut harness, "o").await;
+    for expected in ["界\t\tZ\n\t", "界\t\tZ\n\t\t", "界\t\tZ\n\t\t\t"] {
+        harness.execute_action(Action::InsertTab).await.unwrap();
+        harness.assert_buffer_contents(expected);
+    }
+    harness
+        .execute_action(Action::DeletePreviousChar)
+        .await
+        .unwrap();
+    harness.assert_buffer_contents("界\t\tZ\n\t\t");
 }
 
 #[tokio::test]

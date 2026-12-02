@@ -65,6 +65,7 @@ mod session_ipc;
 pub mod splash;
 pub mod sync;
 pub mod syntax_indent;
+pub mod tab_stops;
 pub mod terminal_input;
 pub mod terminal_output;
 pub mod text_layout;

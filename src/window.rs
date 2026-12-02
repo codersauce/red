@@ -1417,7 +1417,7 @@ pub struct WindowManager {
 pub(crate) struct SiblingViews {
     before: ropey::Rope,
     edits: Vec<AppliedTextEdit>,
-    tabs: usize,
+    tabs: crate::tab_stops::TabStops,
     heights: Vec<usize>,
 }
 
@@ -1497,8 +1497,11 @@ impl Window {
                 .get_line(original)
                 .is_some_and(|old| old == text.as_str())
             {
-                self.cursor_goal =
-                    CursorGoal::DisplayCol(grapheme_to_column_with_tabs(line, self.cx, views.tabs));
+                self.cursor_goal = CursorGoal::DisplayCol(grapheme_to_column_with_tabs(
+                    line,
+                    self.cx,
+                    &views.tabs,
+                ));
             }
             row
         };
@@ -1512,7 +1515,7 @@ impl Window {
         } else {
             let pos = views.map(
                 self.vtop,
-                |line| column_to_grapheme_with_tabs(line, self.skipcol, views.tabs),
+                |line| column_to_grapheme_with_tabs(line, self.skipcol, &views.tabs),
                 buffer,
             );
             let text = buffer.get(pos.line).unwrap_or_default();
@@ -1520,7 +1523,7 @@ impl Window {
             self.skipcol = grapheme_to_column_with_tabs(
                 line,
                 char_to_grapheme(line, pos.character),
-                views.tabs,
+                &views.tabs,
             );
             pos.line
         };
@@ -1534,7 +1537,7 @@ impl WindowManager {
     pub(crate) fn track_siblings(
         &self,
         buffer: &Buffer,
-        tab_width: impl FnOnce() -> usize,
+        tab_stops: impl FnOnce() -> crate::tab_stops::TabStops,
         height: impl Fn(&Window) -> usize,
     ) -> Option<SiblingViews> {
         if matches!(self.root, Split::Window(_)) {
@@ -1550,7 +1553,7 @@ impl WindowManager {
         (!heights.is_empty()).then(|| SiblingViews {
             before: buffer.contents_snapshot(),
             edits: Vec::new(),
-            tabs: tab_width(),
+            tabs: tab_stops(),
             heights,
         })
     }

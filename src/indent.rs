@@ -4,6 +4,7 @@
 //! display-column target. The editor remains responsible for applying whitespace
 //! through its undoable text-mutation boundary.
 
+use crate::tab_stops::TabStops;
 use crate::unicode_utils::display_width_with_tabs;
 
 const PYTHON_BRACKET_LOOKBACK_LINES: usize = 50;
@@ -44,11 +45,11 @@ pub(crate) fn indent_for_line(
     language_id: Option<&str>,
     document: &str,
     target_line: usize,
-    shift_width: usize,
-    tab_width: usize,
+    shift_stops: &TabStops,
+    tab_width: &TabStops,
 ) -> IndentDecision {
     match language_id {
-        Some("python") => python_indent_for_line(document, target_line, shift_width, tab_width),
+        Some("python") => python_indent_for_line(document, target_line, shift_stops, tab_width),
         _ => IndentDecision::Keep,
     }
 }
@@ -74,11 +75,9 @@ pub(crate) fn should_reindent_after(
 fn python_indent_for_line(
     document: &str,
     target_line: usize,
-    shift_width: usize,
-    tab_width: usize,
+    shift_stops: &TabStops,
+    tab_width: &TabStops,
 ) -> IndentDecision {
-    let shift_width = shift_width.max(1);
-    let tab_width = tab_width.max(1);
     // `split` preserves the implicit final empty line after a trailing newline,
     // which is exactly the line `o` or Enter asks us to indent at EOF.
     let lines = document
@@ -95,14 +94,14 @@ fn python_indent_for_line(
         return IndentDecision::Keep;
     }
 
-    let target_indent = indentation_columns(lines[target_line], tab_width);
+    let target_indent = indentation_columns(lines[target_line].chars(), tab_width);
     let Some(previous_line) = (0..target_line)
         .rev()
         .find(|line| !lines[*line].trim().is_empty())
     else {
         return IndentDecision::Columns(0);
     };
-    let previous_indent = indentation_columns(lines[previous_line], tab_width);
+    let previous_indent = indentation_columns(lines[previous_line].chars(), tab_width);
     let previous_code = analysis[previous_line].code.trim_end();
 
     // Explicit backslash continuations use two shift widths for their first line,
@@ -114,7 +113,7 @@ fn python_indent_for_line(
         if previous_previous.is_some_and(|line| analysis[line].code.trim_end().ends_with('\\')) {
             return IndentDecision::Columns(previous_indent);
         }
-        return IndentDecision::Columns(previous_indent + shift_width * 2);
+        return IndentDecision::Columns(shift_stops.shift_indent(previous_indent, 2));
     }
 
     // Work from the unmatched opener visible immediately before the target line.
@@ -134,8 +133,8 @@ fn python_indent_for_line(
         {
             return preserve_manual_dedent(
                 target_indent,
-                indentation_columns(lines[opener.line], tab_width),
-                shift_width,
+                indentation_columns(lines[opener.line].chars(), tab_width),
+                shift_stops,
             );
         }
 
@@ -152,19 +151,15 @@ fn python_indent_for_line(
             return IndentDecision::Columns(previous_indent);
         }
 
-        let opener_indent = indentation_columns(lines[opener.line], tab_width);
-        let continuation = if target.stack_before.len() > 1 {
-            shift_width
-        } else {
-            shift_width * 2
-        };
-        return IndentDecision::Columns(opener_indent + continuation);
+        let opener_indent = indentation_columns(lines[opener.line].chars(), tab_width);
+        let levels = if target.stack_before.len() > 1 { 1 } else { 2 };
+        return IndentDecision::Columns(shift_stops.shift_indent(opener_indent, levels));
     }
 
     // A colon in code opens a Python suite. Comments and strings were blanked by
     // the lexical pass, so `# note:` and `"value:"` do not trigger this rule.
     if previous_code.ends_with(':') {
-        return IndentDecision::Columns(previous_indent + shift_width);
+        return IndentDecision::Columns(shift_stops.shift_indent(previous_indent, 1));
     }
 
     let target_code = target.code.trim_start();
@@ -172,8 +167,8 @@ fn python_indent_for_line(
         for line in (0..target_line).rev() {
             let code = analysis[line].code.trim_start();
             if starts_with_any_keyword(code, &["try", "except"]) {
-                let expected = indentation_columns(lines[line], tab_width);
-                return preserve_manual_dedent(target_indent, expected, shift_width);
+                let expected = indentation_columns(lines[line].chars(), tab_width);
+                return preserve_manual_dedent(target_indent, expected, shift_stops);
             }
         }
         return IndentDecision::Keep;
@@ -185,8 +180,8 @@ fn python_indent_for_line(
         }
         return preserve_manual_dedent(
             target_indent,
-            previous_indent.saturating_sub(shift_width),
-            shift_width,
+            shift_stops.shift_indent(previous_indent, -1),
+            shift_stops,
         );
     }
 
@@ -196,8 +191,8 @@ fn python_indent_for_line(
     ) {
         return preserve_manual_dedent(
             target_indent,
-            previous_indent.saturating_sub(shift_width),
-            shift_width,
+            shift_stops.shift_indent(previous_indent, -1),
+            shift_stops,
         );
     }
 
@@ -209,8 +204,8 @@ fn python_indent_for_line(
         {
             return preserve_manual_dedent(
                 target_indent,
-                indentation_columns(lines[opener.line], tab_width),
-                shift_width,
+                indentation_columns(lines[opener.line].chars(), tab_width),
+                shift_stops,
             );
         }
     }
@@ -218,20 +213,34 @@ fn python_indent_for_line(
     IndentDecision::Keep
 }
 
-fn preserve_manual_dedent(current: usize, expected: usize, shift_width: usize) -> IndentDecision {
-    if current == expected || current + shift_width <= expected {
+fn preserve_manual_dedent(
+    current: usize,
+    expected: usize,
+    shift_stops: &TabStops,
+) -> IndentDecision {
+    if current == expected || shift_stops.shift_indent(current, 1) <= expected {
         IndentDecision::Keep
     } else {
         IndentDecision::Columns(expected)
     }
 }
 
-fn indentation_columns(line: &str, tab_width: usize) -> usize {
-    let whitespace = line
-        .char_indices()
-        .find(|(_, character)| !character.is_whitespace())
-        .map_or(line, |(index, _)| &line[..index]);
-    display_width_with_tabs(whitespace, tab_width)
+/// Only spaces and tabs are editable indentation. Keep other Unicode
+/// whitespace in the text following the indentation.
+pub(crate) fn is_indentation(character: char) -> bool {
+    matches!(character, ' ' | '\t')
+}
+
+pub(crate) fn indentation_columns(chars: impl Iterator<Item = char>, stops: &TabStops) -> usize {
+    chars
+        .take_while(|ch| is_indentation(*ch))
+        .fold(0, |column, ch| {
+            if ch == '\t' {
+                stops.next(column)
+            } else {
+                column.saturating_add(1)
+            }
+        })
 }
 
 fn starts_with_any_keyword(line: &str, keywords: &[&str]) -> bool {
@@ -253,7 +262,7 @@ fn matching_brackets(open: char, close: char) -> bool {
     matches!((open, close), ('(', ')') | ('[', ']') | ('{', '}'))
 }
 
-fn analyze_python(lines: &[&str], tab_width: usize) -> Vec<PythonLineAnalysis> {
+fn analyze_python(lines: &[&str], tab_width: &TabStops) -> Vec<PythonLineAnalysis> {
     let mut analyses = Vec::with_capacity(lines.len());
     let mut stack = Vec::<OpenBracket>::new();
     let mut quote = None::<QuoteState>;
@@ -365,7 +374,7 @@ mod tests {
     use super::{indent_for_line, should_reindent_after, IndentDecision};
 
     fn python(document: &str, line: usize) -> IndentDecision {
-        indent_for_line(Some("python"), document, line, 4, 4)
+        indent_for_line(Some("python"), document, line, &4.into(), &4.into())
     }
 
     #[test]

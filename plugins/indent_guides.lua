@@ -36,6 +36,9 @@ function M.refresh(event)
         .. util.integer(layout.indentation.shift_width, -1)
         .. ":"
         .. util.integer(layout.indentation.tab_width, -1)
+    if layout.indentation.shift_stops then
+        key = key .. ":" .. table.concat(layout.indentation.shift_stops, ",")
+    end
     local cached = util.copy(red.state)
     local line = util.integer(layout.cursor.y)
     if key == cached.layout_key and line >= cached.first_line and line <= cached.last_line then
@@ -76,8 +79,29 @@ end
 
 red.lifecycle("deactivate", M.deactivate)
 
+-- Find the two stops enclosing a display column. The last interval repeats.
+local function interval(stops, column)
+    local last = stops[#stops]
+    if column >= last then
+        local width = last - (stops[#stops - 1] or 0)
+        local left = column - (column - last) % width
+        return left, left + width
+    end
+    local first, limit = 1, #stops
+    while first < limit do
+        local middle = (first + limit) // 2
+        if stops[middle] <= column then
+            first = middle + 1
+        else
+            limit = middle
+        end
+    end
+    return stops[first - 1] or 0, stops[first]
+end
+
 function M.render(layout, info, key)
     local shift_width = M.positive_or(util.integer(layout.indentation.shift_width, 4), 4)
+    local stops = layout.indentation.shift_stops or { shift_width }
     local tab_width =
         M.positive_or(util.integer(layout.indentation.tab_width, shift_width), shift_width)
     local buffer_index = util.integer(layout.buffer_index)
@@ -87,24 +111,24 @@ function M.render(layout, info, key)
     while index < #rows and rows[index + 1].line ~= cursor_line do
         index = index + 1
     end
-    local scope = M.active_scope(cursor_line, index, rows, shift_width)
+    local scope = M.active_scope(cursor_line, index, rows, stops)
     -- Adjacent rows at the same indentation level have the same active scope.
     -- A gap or a nested level must still trigger a fresh decoration set.
     local first = index
     local last = index
     if index < #rows then
-        local level = rows[index + 1].width // shift_width
+        local level = interval(stops, rows[index + 1].width)
         while
             first > 0
             and rows[first].line == rows[first + 1].line - 1
-            and rows[first].width // shift_width == level
+            and interval(stops, rows[first].width) == level
         do
             first = first - 1
         end
         while
             last + 1 < #rows
             and rows[last + 2].line == rows[last + 1].line + 1
-            and rows[last + 2].width // shift_width == level
+            and interval(stops, rows[last + 2].width) == level
         do
             last = last + 1
         end
@@ -119,13 +143,13 @@ function M.render(layout, info, key)
     local i = 0
     while i < #rows do
         local row = rows[i + 1]
-        if row.width >= shift_width then
+        if row.width >= stops[1] then
             table.insert(
                 decorations,
                 M.indent_decoration(
                     buffer_index,
                     row.line,
-                    M.guide_text(row.width, shift_width, guide),
+                    M.guide_text(row.width, stops, guide),
                     guide_style
                 )
             )
@@ -207,15 +231,15 @@ function M.append_blank_rows(rows, blanks, width)
     return result
 end
 
-function M.active_scope(cursor_line, cursor_index, rows, shift_width)
+function M.active_scope(cursor_line, cursor_index, rows, stops)
     if cursor_index >= #rows then
         return { active = false, column = 0, start = 0, ["end"] = 0 }
     end
     local current_indent = rows[cursor_index + 1].width
-    if current_indent < shift_width then
+    local level = interval(stops, current_indent)
+    if level == 0 then
         return { active = false, column = 0, start = 0, ["end"] = 0 }
     end
-    local level = current_indent // shift_width * shift_width
     local start = cursor_line
     local expected_line = cursor_line - 1
     local index = cursor_index - 1
@@ -240,7 +264,8 @@ function M.active_scope(cursor_line, cursor_index, rows, shift_width)
         expected_line = expected_line + 1
         index = index + 1
     end
-    return { active = true, column = level - shift_width, start = start, ["end"] = end_ }
+    local column = interval(stops, level - 1)
+    return { active = true, column = column, start = start, ["end"] = end_ }
 end
 
 function M.leading_indent_width(line, tab_width)
@@ -263,18 +288,16 @@ function M.leading_indent_width(line, tab_width)
     return width
 end
 
-function M.guide_text(indent_width, shift_width, guide)
-    local text = ""
+function M.guide_text(indent_width, stops, guide)
+    local parts = {}
     local column = 0
     while column < indent_width do
-        if column % shift_width == 0 then
-            text = text .. guide
-        else
-            text = text .. " "
-        end
-        column = column + 1
+        local _, next_stop = interval(stops, column)
+        local width = math.min(next_stop, indent_width) - column
+        parts[#parts + 1] = guide .. string.rep(" ", width - 1)
+        column = next_stop
     end
-    return text
+    return table.concat(parts)
 end
 
 function M.is_blank(text)

@@ -228,7 +228,7 @@ impl Editor {
                 self.lsp
                     .format_document_with_options(
                         &file,
-                        indentation.tab_width,
+                        indentation.shift_width,
                         indentation.expand_tab,
                     )
                     .await
@@ -389,7 +389,12 @@ impl Editor {
         let indentation = self.indentation();
         match self
             .lsp
-            .format_range_with_options(&file, range, indentation.tab_width, indentation.expand_tab)
+            .format_range_with_options(
+                &file,
+                range,
+                indentation.shift_width,
+                indentation.expand_tab,
+            )
             .await
         {
             Ok(request_id) if request_id > 0 => {
@@ -461,7 +466,7 @@ impl Editor {
         let indentation = self.indentation();
         let request_id = self
             .lsp
-            .format_document_with_options(&file, indentation.tab_width, indentation.expand_tab)
+            .format_document_with_options(&file, indentation.shift_width, indentation.expand_tab)
             .await?;
         if request_id > 0 {
             self.pending_lsp_edit_requests.insert(request_id, pending);
@@ -753,7 +758,7 @@ impl Editor {
         let indentation = self.indentation();
         let request = self
             .lsp
-            .format_document_with_options(&file, indentation.tab_width, indentation.expand_tab)
+            .format_document_with_options(&file, indentation.shift_width, indentation.expand_tab)
             .await;
         let request_id = match request {
             Ok(request_id) => request_id,
