@@ -370,9 +370,37 @@ impl Editor {
     ) -> anyhow::Result<bool> {
         for (index, action) in actions.iter().enumerate() {
             let checkpoint = self.rpc_command_checkpoint();
+            let write_before_quit = matches!(actions.get(index + 1), Some(Action::Quit(_)))
+                && matches!(
+                    action,
+                    Action::Save | Action::SaveAs(_) | Action::ForceSave | Action::ForceSaveAs(_)
+                );
+            let before_write = write_before_quit.then(|| {
+                self.deferred_quit = DeferredQuit::None;
+                let source = self.current_buffer();
+                (source.id(), source.save_generation())
+            });
             self.set_legacy_message(None);
             if self.execute(action, buffer, runtime).await? {
                 return Ok(true);
+            }
+            // A clean buffer can still fail to write. Only advance to Quit if
+            // this write committed or a matching format-on-save is pending.
+            if let Some((id, generation)) = before_write {
+                let source = self.current_buffer();
+                if source.id() != id {
+                    return Ok(false);
+                }
+                if generation == source.save_generation() {
+                    let pending = match (action, self.pending_format_save(id)) {
+                        (Action::Save, Some(_)) => true,
+                        (Action::SaveAs(path), Some(save)) => save.save_as.as_ref() == Some(path),
+                        _ => false,
+                    };
+                    if !pending {
+                        return Ok(false);
+                    }
+                }
             }
             if let Some(command) = self.rpc_command_started_since(checkpoint) {
                 self.defer_rpc_action(

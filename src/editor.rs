@@ -27291,28 +27291,33 @@ impl Editor {
             && !(self.workspace_session.is_some() && self.is_workspace_scratchpad(buffer))
     }
 
-    fn has_pending_format_save(&self, buffer_id: BufferId) -> bool {
+    fn pending_format_save(&self, buffer_id: BufferId) -> Option<&PendingLspFormatSave> {
         self.pending_lsp_edit_requests
             .values()
-            .any(|edit| edit.buffer_id == buffer_id && edit.save.is_some())
+            .filter(|edit| edit.buffer_id == buffer_id)
+            .find_map(|edit| edit.save.as_ref())
     }
 
-    /// Defers a quit when every unsaved buffer is waiting on its own
-    /// format-on-save, as after `:wq`, `:wqa`, or `:xa`; the quit then happens
-    /// once all of them are written.
+    fn has_pending_format_save(&self, buffer_id: BufferId) -> bool {
+        self.pending_format_save(buffer_id).is_some()
+    }
+
+    /// Wait for outstanding writes, including explicit writes of clean buffers.
+    /// An unsaved buffer without a pending write still blocks a normal quit.
     fn defer_quit_for_pending_save(&mut self) -> bool {
-        let dirty = self
-            .buffer_manager
-            .iter()
-            .filter(|buffer| self.buffer_blocks_quit(buffer))
-            .map(Buffer::id)
-            .collect::<Vec<_>>();
-        let should_defer =
-            !dirty.is_empty() && dirty.iter().all(|id| self.has_pending_format_save(*id));
-        if should_defer {
-            self.deferred_quit = DeferredQuit::AfterSaves(dirty);
+        let mut waiting = Vec::new();
+        for buffer in self.buffer_manager.iter() {
+            if self.has_pending_format_save(buffer.id()) {
+                waiting.push(buffer.id());
+            } else if self.buffer_blocks_quit(buffer) {
+                return false;
+            }
         }
-        should_defer
+        if waiting.is_empty() {
+            return false;
+        }
+        self.deferred_quit = DeferredQuit::AfterSaves(waiting);
+        true
     }
 
     fn finish_deferred_quit(&mut self, buffer_id: BufferId, saved: bool) {
@@ -46672,6 +46677,91 @@ while True:
         assert!(events.contains(&format!("textDocument/formatting {uri}")));
         assert_eq!(editor.buffer_manager[0].contents(), "value\n");
         assert!(!editor.buffer_manager[0].is_dirty());
+    }
+
+    #[tokio::test]
+    async fn wq_stays_open_when_a_synchronous_write_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let existing = root.path().join("existing");
+        std::fs::write(&source, "clean\n").unwrap();
+        std::fs::write(&existing, "another file\n").unwrap();
+        let buffer = Buffer::load_or_create(Some(source.to_string_lossy().into_owned()))
+            .await
+            .unwrap();
+        let mut editor = lsp_test_editor(vec![buffer]);
+        editor.config.formatting.on_save = false;
+        let mut frame = RenderBuffer::new(60, 12, &Style::default());
+        let mut runtime = Runtime::new();
+        for command in [
+            format!("wq {}", existing.display()),
+            format!("wq! {}", root.path().join("missing/file").display()),
+        ] {
+            let quit = editor
+                .execute(&Action::Command(command), &mut frame, &mut runtime)
+                .await
+                .unwrap();
+            assert!(
+                !quit,
+                "a failed write must keep the editor and its error visible"
+            );
+            assert!(editor.last_error.is_some());
+            assert_eq!(editor.current_buffer().file.as_deref(), source.to_str());
+        }
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "another file\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wq_waits_for_the_requested_write_even_when_the_buffer_is_clean() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("clean.rs");
+        std::fs::write(&path, "unformatted\n").unwrap();
+        let buffer = Buffer::load_or_create(Some(path.to_string_lossy().into_owned()))
+            .await
+            .unwrap();
+        let (mut editor, _, release, _) = delayed_formatter_editor(root.path(), buffer);
+        let mut frame = RenderBuffer::new(60, 12, &Style::default());
+        let mut runtime = Runtime::new();
+        let quit = editor
+            .execute(&Action::Command("wq".into()), &mut frame, &mut runtime)
+            .await
+            .unwrap();
+        assert!(!quit, "the event loop must service the pending write");
+        assert!(!editor.current_buffer().is_dirty());
+        std::fs::write(release, "release").unwrap();
+        complete_delayed_format_save(&mut editor, &path, "value\n").await;
+        assert!(editor.take_deferred_quit());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wq_to_another_path_cannot_quit_on_an_earlier_pending_write() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("original.rs");
+        let other = root.path().join("other.rs");
+        std::fs::write(&path, "original\n").unwrap();
+        let buffer = Buffer::load_or_create(Some(path.to_string_lossy().into_owned()))
+            .await
+            .unwrap();
+        let (mut editor, _, release, _) = delayed_formatter_editor(root.path(), buffer);
+        let mut frame = RenderBuffer::new(60, 12, &Style::default());
+        let mut runtime = Runtime::new();
+        for command in ["wq".into(), format!("wq {}", other.display())] {
+            assert!(!editor
+                .execute(&Action::Command(command), &mut frame, &mut runtime)
+                .await
+                .unwrap());
+        }
+        assert!(editor
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("already pending"));
+        std::fs::write(release, "release").unwrap();
+        complete_delayed_format_save(&mut editor, &path, "value\n").await;
+        assert!(!editor.take_deferred_quit());
+        assert!(!other.exists());
     }
 
     #[cfg(unix)]
