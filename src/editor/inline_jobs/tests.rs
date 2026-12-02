@@ -405,7 +405,10 @@ async fn inline_stale_result_is_retained_and_recheck_uses_tracked_source() {
 
 #[tokio::test]
 async fn inline_followup_survives_a_worker_lost_before_restart() {
-    for changed in [true, false] {
+    use crate::agent_conversation::AgentConversationSnapshot;
+    use crate::editor::test_agent::AgentCommand;
+
+    for (changed, saved_pane) in [(true, false), (true, true), (false, true)] {
         let mut editor = editor("alpha\nbeta\n");
         editor.current_buffer_mut().file = None;
         start(&mut editor, "first", Some("one"), range(0, 1));
@@ -414,16 +417,49 @@ async fn inline_followup_survives_a_worker_lost_before_restart() {
         editor.test_service_background().await.unwrap();
         action(&mut editor, Action::RefineInlineAssist).await;
 
+        let contract = editor.agent_manager.agents().contract().get();
+        if saved_pane {
+            let mut snapshot =
+                AgentConversationSnapshot::new("pane", get_workspace_path().to_string_lossy());
+            snapshot.tool_contract_version = contract;
+            editor.agent_manager.restore_conversation(snapshot);
+            editor
+                .agent_pane
+                .observe("agent:session_created", &json!({"session_id": "pane"}));
+            agent.open_session();
+        }
         if changed {
             editor.begin_transaction("insert above");
             editor.replace_range(TextRange::insertion(TextPosition::new(0, 0)), "new\n");
             assert!(editor.commit_transaction(editor.cursor_snapshot()));
             agent.fail_next_gone("worker exited while closing the old inline session");
         } else {
+            editor.agent_manager.mark_session_active("pane");
+            editor
+                .agent_manager
+                .set_turn_id("pane", agent.turn_of("pane").to_string());
+            agent.emit_update("pane", "last buffered text");
             agent.lose("worker exited before the follow-up");
         }
         action(&mut editor, Action::SubmitInlineAssist("Recheck".into())).await;
         editor.test_service_background().await.unwrap();
+        if saved_pane {
+            if !changed {
+                let conversation = editor.agent_manager.conversation_snapshot().unwrap();
+                assert_eq!(
+                    conversation.items.last().unwrap().text,
+                    "last buffered text"
+                );
+            }
+            assert_eq!(
+                editor.agent_pane.snapshot().session_id.as_deref(),
+                Some("pane")
+            );
+            assert!(agent.commands().contains(&AgentCommand::Restore {
+                session: "pane".into(),
+                contract: Some(contract),
+            }));
+        }
         assert_eq!(popup(&editor), InlineAssistPopupState::Working);
         assert_eq!(
             editor.agent_manager.root(),
