@@ -168,19 +168,27 @@ impl Editor {
                         return Ok(std::ops::ControlFlow::Break(false));
                     }
                 };
-                let Some((scope, existing_session, retired_session)) =
-                    self.inline_assist.as_ref().map(|assist| {
-                        let reuse = range == assist.range && self.inline_target_matches(assist);
-                        (
-                            assist.scope.clone(),
-                            reuse.then(|| assist.session_id.clone()).flatten(),
-                            (!reuse).then(|| assist.session_id.clone()).flatten(),
-                        )
-                    })
-                else {
+                let Some(assist) = self.inline_assist.as_ref() else {
                     self.set_legacy_message(Some("inline assist is no longer active".to_string()));
                     return Ok(std::ops::ControlFlow::Break(false));
                 };
+                let scope = assist.scope.clone();
+                if range != assist.range || !self.inline_target_matches(assist) {
+                    if let Some(id) = self
+                        .inline_assist
+                        .as_mut()
+                        .and_then(|a| a.session_id.take())
+                    {
+                        self.agent_manager.close_session(id);
+                    }
+                }
+                // Closing can discover a dead worker. Cleanup clears all old
+                // inline session IDs and fails jobs that are still pending.
+                self.settle_before_conversation(runtime).await?;
+                let existing_session = self
+                    .inline_assist
+                    .as_ref()
+                    .and_then(|a| a.session_id.clone());
                 let mut context = match self.inline_assist_context(range) {
                     Ok(context) => context,
                     Err(error) => {
@@ -199,9 +207,6 @@ impl Editor {
                     self.set_legacy_message(Some(error.to_string()));
                     self.render(buffer)?;
                     return Ok(std::ops::ControlFlow::Break(false));
-                }
-                if let Some(session_id) = retired_session {
-                    self.agent_manager.close_session(session_id);
                 }
                 let revision = self.current_buffer().revision();
                 let expected_text = self.current_buffer().text_in_range(range);
