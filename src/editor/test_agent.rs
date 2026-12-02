@@ -190,7 +190,7 @@ impl AgentTestHandle {
 
     /// The turn the editor started for `session`, or a turn opened here for a
     /// session the editor never prompted.
-    fn turn_of(&self, session: &str) -> TurnId {
+    pub(super) fn turn_of(&self, session: &str) -> TurnId {
         let prompted = self
             .script
             .calls()
