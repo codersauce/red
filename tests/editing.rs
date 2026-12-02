@@ -4,6 +4,8 @@ use common::{EditorHarness, LspEvent, MockLsp, RecordingLsp};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+#[cfg(unix)]
+use red::notification::{Notification, NotificationState, ProgressOutcome};
 use red::{
     agent_backend::ids::SessionId,
     agent_tools::{
@@ -16,10 +18,7 @@ use red::{
     config::{Config, KeyAction, LanguageConfig, MatchitLanguageConfig},
     editor::{Action, Content, Editor, Mode, SearchDirection},
     lsp::LspClient,
-    notification::{
-        MessageAction, Notice, Notification, NotificationSource, NotificationState,
-        ProgressOutcome, Severity,
-    },
+    notification::{MessageAction, Notice, NotificationSource, Severity},
     plugin::{
         PanelConfig, PanelRow, PanelRowKind, PanelSegment, PanelSide, Runtime, TextPanelBlock,
         TextPanelBlockFormat, TextPanelBlockKind, TextPanelComposerConfig,
@@ -3512,6 +3511,7 @@ fn command_completion_temp_dir(name: &str) -> (PathBuf, CurrentDirGuard) {
     (root, guard)
 }
 
+#[cfg(unix)]
 async fn wait_for_shell_command(harness: &mut EditorHarness) -> Notification {
     let result = tokio::time::timeout(Duration::from_secs(15), async {
         loop {

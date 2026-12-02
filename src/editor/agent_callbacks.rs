@@ -397,15 +397,21 @@ mod tests {
             (Some(current), true, Some(current)),
             (Some(current), false, None),
         ] {
-            let (_root, mut editor, mut runtime) = callback_fixture().await;
+            let (root, mut editor, mut runtime) = callback_fixture().await;
             let agent = AgentTestHandle::install(&mut editor);
             if let Some(stamp) = stamp {
-                let mut snapshot = AgentConversationSnapshot::new("old", "/workspace");
+                let mut snapshot =
+                    AgentConversationSnapshot::new("old", root.path().to_string_lossy());
                 snapshot.tool_contract_version = stamp;
                 editor.agent_manager.restore_conversation(snapshot);
             }
             editor
-                .agent_switch_session(&mut runtime, "/workspace".into(), "old".into(), resume)
+                .agent_switch_session(
+                    &mut runtime,
+                    root.path().to_path_buf(),
+                    "old".into(),
+                    resume,
+                )
                 .await
                 .unwrap();
             assert_eq!(

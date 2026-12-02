@@ -177,6 +177,7 @@ impl AgentTestHandle {
 
     /// Makes the editor's exit wait for the agent until the returned sender
     /// fires.
+    #[cfg(unix)]
     pub(crate) fn hold_exit(&self) -> tokio::sync::oneshot::Sender<()> {
         self.script.hold_exit()
     }
