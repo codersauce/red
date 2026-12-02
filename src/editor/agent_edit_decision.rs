@@ -101,7 +101,7 @@ impl Editor {
     /// Keep the explicit decision while the request and the unsaved buffer are current.
     pub(super) fn remember_agent_edit_answer(&mut self, write: &AgentWrite<'_>, path: &Path) {
         if let Some(answer) = write.answer {
-            if !write.reply.is_closed() && answer.matches(self.current_buffer()) {
+            if !write.reply.is_expired() && answer.matches(self.current_buffer()) {
                 self.agent_edit_decisions
                     .choices
                     .insert((write.session_id.to_owned(), path.to_owned()), answer);
@@ -183,7 +183,7 @@ impl Editor {
     /// Return the original buffer's current save generation, or retire the question.
     fn pending_agent_edit_generation(&mut self) -> Option<u64> {
         let pending = self.agent_edit_decisions.pending.as_ref()?;
-        if pending.tool.response.is_closed() {
+        if pending.tool.response.is_expired() {
             self.abandon_agent_edit_decision(None, "the tool call ended");
             return None;
         }

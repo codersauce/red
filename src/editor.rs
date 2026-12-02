@@ -8649,7 +8649,7 @@ impl Editor {
             .unwrap_or("unattributed")
             .to_string();
         anyhow::ensure!(
-            !write.reply.is_closed(),
+            !write.reply.is_expired(),
             "the tool call ended before the edit"
         );
         self.begin_transaction_with_origin(
@@ -8673,7 +8673,7 @@ impl Editor {
             .to_path_buf();
         let notification_error = self.notify_change(runtime).await.err();
         let keep_unsaved = unsaved_choice == AgentUnsavedChoice::KeepUnsaved;
-        let expired = write.reply.is_closed();
+        let expired = write.reply.is_expired();
         let persistence = if expired {
             json!({ "saved": false, "error": "the tool call ended before the save" })
         } else if keep_unsaved {
@@ -8725,6 +8725,7 @@ impl Editor {
         render_buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<Value> {
+        anyhow::ensure!(!reply.is_expired(), "the tool call ended before dispatch");
         anyhow::ensure!(
             self.agent_manager.is_session_active(&request.session_id),
             "editor tool references an inactive session"
@@ -10189,16 +10190,21 @@ impl Editor {
                 _ => {}
             }
             match &event {
-                CodexEvent::Completed { session_id, .. } => self.finish_inline_agent_outcome(
+                CodexEvent::Completed {
                     session_id,
-                    crate::inline_history::InlineAgentState::Completed,
-                    None,
-                ),
-                CodexEvent::Cancelled { session_id } => self.finish_inline_agent_outcome(
-                    session_id,
-                    crate::inline_history::InlineAgentState::Cancelled,
-                    Some("Agent turn cancelled; any completed writes remain applied."),
-                ),
+                    stop_reason,
+                } => {
+                    use crate::inline_history::InlineAgentState;
+                    let (state, message) = match stop_reason.as_str() {
+                        "completed" | "end_turn" | "" => (InlineAgentState::Completed, None),
+                        "interrupted" | "cancelled" => (
+                            InlineAgentState::Cancelled,
+                            Some("Agent turn cancelled. Any completed writes remain applied."),
+                        ),
+                        reason => (InlineAgentState::Failed, Some(reason)),
+                    };
+                    self.finish_inline_agent_outcome(session_id, state, message);
+                }
                 CodexEvent::Failed {
                     session_id: Some(session_id),
                     message,
@@ -10230,8 +10236,8 @@ impl Editor {
                         .finish_turn(session_id)
                         .map(|prompt| (session_id.clone(), prompt));
                 }
-                CodexEvent::Cancelled { session_id } => {
-                    self.agent_manager.mark_session_inactive(session_id);
+                CodexEvent::CancelFailed { session_id, .. } => {
+                    self.agent_manager.interrupt_rejected(session_id);
                 }
                 _ => {}
             }
@@ -30893,6 +30899,7 @@ impl Editor {
         );
         let mut runtime = Runtime::new();
         let (response, mut receiver) = tokio::sync::oneshot::channel();
+        let response = EditorToolReply::from(response);
         if request.call.is_lsp() {
             self.dispatch_agent_lsp(
                 crate::agent_tools::PendingEditorTool { request, response },
@@ -32826,7 +32833,7 @@ mod test {
         assert!(editor
             .dispatch_agent_editor_tool(
                 request.clone(),
-                &reply,
+                &reply.into(),
                 None,
                 &mut render_buffer,
                 &mut runtime
@@ -33235,7 +33242,7 @@ mod test {
                         }],
                     },
                 },
-                response,
+                response: response.into(),
             })
             .await
             .unwrap();
@@ -33382,6 +33389,45 @@ mod test {
             editor.agent_edit_decisions.is_waiting(),
             "the expired choice must not authorize the retry"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_turn_cannot_write_even_if_its_caller_is_still_waiting() {
+        use crate::agent_tools::CodexToolHost;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("document.rs");
+        let (mut editor, sender) = unsaved_document_editor(root.path()).await;
+        let mut host = EditorToolHost::new(sender);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let request = EditorToolRequest {
+            session_id: "session-1".into(),
+            call: EditorToolCall::WriteFile {
+                path: "document.rs".into(),
+                expected_revision: editor.current_buffer().revision(),
+                content: "human one\nstale\n".into(),
+            },
+        };
+        let (result, ()) = tokio::join!(
+            biased;
+            host.editor_tool_for_turn(request, Arc::clone(&cancelled)),
+            async {
+                editor.test_service_background().await.unwrap();
+                assert!(editor.agent_edit_decisions.is_waiting());
+                cancelled.store(true, Ordering::Relaxed);
+                editor.test_execute_production_action(Action::AgentUnsavedEditChoice(
+                    AgentUnsavedChoice::SaveAll,
+                )).await.unwrap();
+            }
+        );
+        assert!(result.is_err());
+        assert_eq!(editor.current_buffer().contents(), "human one\ntwo\n");
+        assert_eq!(fs::read_to_string(path).unwrap(), "one\ntwo\n");
     }
 
     #[cfg(unix)]
@@ -33938,7 +33984,7 @@ mod test {
                         line_count: 1,
                     },
                 },
-                response,
+                response: response.into(),
             })
             .await
             .unwrap();
@@ -33960,7 +34006,7 @@ mod test {
                         line_count: 1,
                     },
                 },
-                response,
+                response: response.into(),
             })
             .await
             .unwrap();
@@ -33987,7 +34033,7 @@ mod test {
                         target: EditorOpenTarget::Current,
                     },
                 },
-                response,
+                response: response.into(),
             })
             .await
             .unwrap();
@@ -36658,10 +36704,31 @@ builtin = "rust"
             })
             .await
             .unwrap();
+        // The next tool can arrive before Red consumes the rejection.
+        let root = tempfile::tempdir().unwrap();
+        editor.test_set_agent_root(root.path());
+        let (sender, requests) = editor_tool_channel(1);
+        editor.agent_manager.set_tool_requests(requests);
+        let (response, mut result) = tokio::sync::oneshot::channel();
+        sender
+            .send(PendingEditorTool {
+                request: EditorToolRequest {
+                    session_id: "session-1".into(),
+                    call: EditorToolCall::GetEditorState {},
+                },
+                response: response.into(),
+            })
+            .await
+            .unwrap();
         editor
             .service_background(&mut buffer, &mut runtime)
             .await
             .unwrap();
+        editor
+            .service_background(&mut buffer, &mut runtime)
+            .await
+            .unwrap();
+        assert!(result.try_recv().unwrap().is_ok());
         assert!(
             tokio::time::timeout(Duration::from_millis(20), worker.recv())
                 .await
@@ -36669,6 +36736,7 @@ builtin = "rust"
             "a failed cancel must not release the held follow-up"
         );
         assert!(editor.agent_manager.is_session_busy("session-1"));
+        assert!(editor.agent_manager.is_session_active("session-1"));
 
         worker
             .send(CodexEvent::Completed {

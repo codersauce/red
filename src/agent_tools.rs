@@ -4,7 +4,13 @@ use crate::unicode_utils::edits::{CoincidentInsertions, Replacement, ResolvedTex
 use husk_ast::source::{utf16_byte_ranges, PositionError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use tokio::{
@@ -33,6 +39,33 @@ pub trait CodexToolHost: Send + 'static {
     ) -> anyhow::Result<Value>;
     /// Dispatches an editor-owned semantic tool request.
     async fn editor_tool(&mut self, request: EditorToolRequest) -> anyhow::Result<Value>;
+
+    /// A queuing host must check the turn again before applying the call.
+    async fn editor_tool_for_turn(
+        &mut self,
+        request: EditorToolRequest,
+        _cancelled: Arc<AtomicBool>,
+    ) -> anyhow::Result<Value> {
+        match request.call {
+            EditorToolCall::ReadFile {
+                path,
+                start_line,
+                line_count,
+            } => {
+                self.read_file(&request.session_id, &path, start_line, line_count)
+                    .await
+            }
+            EditorToolCall::WriteFile {
+                path,
+                expected_revision,
+                content,
+            } => {
+                self.write_file(&request.session_id, &path, expected_revision, content)
+                    .await
+            }
+            _ => self.editor_tool(request).await,
+        }
+    }
 }
 
 /// Maximum number of edits accepted in one atomic editor operation.
@@ -420,7 +453,11 @@ impl EditorToolHost {
         Self { sender }
     }
 
-    async fn request(&self, request: EditorToolRequest) -> anyhow::Result<Value> {
+    async fn request(
+        &self,
+        request: EditorToolRequest,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> anyhow::Result<Value> {
         let response_timeout = if request.call.may_wait_for_user() {
             USER_DECISION_TOOL_TIMEOUT
         } else {
@@ -431,7 +468,10 @@ impl EditorToolHost {
             Duration::from_secs(30),
             self.sender.send(PendingEditorTool {
                 request,
-                response: response_tx,
+                response: EditorToolReply {
+                    sender: response_tx,
+                    cancelled,
+                },
             }),
         )
         .await
@@ -454,7 +494,7 @@ impl CodexToolHost for EditorToolHost {
         start_line: usize,
         line_count: usize,
     ) -> anyhow::Result<Value> {
-        self.request(EditorToolRequest {
+        self.editor_tool(EditorToolRequest {
             session_id: session_id.to_string(),
             call: EditorToolCall::ReadFile {
                 path: path.to_string(),
@@ -472,7 +512,7 @@ impl CodexToolHost for EditorToolHost {
         expected_revision: u64,
         content: String,
     ) -> anyhow::Result<Value> {
-        self.request(EditorToolRequest {
+        self.editor_tool(EditorToolRequest {
             session_id: session_id.to_string(),
             call: EditorToolCall::WriteFile {
                 path: path.to_string(),
@@ -484,12 +524,54 @@ impl CodexToolHost for EditorToolHost {
     }
 
     async fn editor_tool(&mut self, request: EditorToolRequest) -> anyhow::Result<Value> {
-        self.request(request).await
+        self.request(request, None).await
+    }
+
+    async fn editor_tool_for_turn(
+        &mut self,
+        request: EditorToolRequest,
+        cancelled: Arc<AtomicBool>,
+    ) -> anyhow::Result<Value> {
+        self.request(request, Some(cancelled)).await
     }
 }
 
-/// Reply channel for an editor tool. The worker drops its receiver when the call expires.
-pub type EditorToolReply = oneshot::Sender<Result<Value, String>>;
+/// A tool is live only while its caller is waiting and its turn accepts work.
+#[derive(Debug)]
+pub struct EditorToolReply {
+    sender: oneshot::Sender<Result<Value, String>>,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl From<oneshot::Sender<Result<Value, String>>> for EditorToolReply {
+    fn from(sender: oneshot::Sender<Result<Value, String>>) -> Self {
+        Self {
+            sender,
+            cancelled: None,
+        }
+    }
+}
+
+impl EditorToolReply {
+    /// Checked after queueing, after user approval and before committing an edit.
+    pub fn is_expired(&self) -> bool {
+        self.sender.is_closed()
+            || self
+                .cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// Wait for the caller to drop its reply channel.
+    pub async fn closed(&mut self) {
+        self.sender.closed().await;
+    }
+
+    /// Answer the worker waiting on this tool.
+    pub fn send(self, result: Result<Value, String>) -> Result<(), Result<Value, String>> {
+        self.sender.send(result)
+    }
+}
 
 /// One bounded request waiting for the editor main loop to produce a result.
 #[derive(Debug)]
