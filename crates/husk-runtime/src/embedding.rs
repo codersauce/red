@@ -420,7 +420,16 @@ impl<T> CallContext<'_, T> {
     }
 }
 
-type NativeHandler<T> = dyn for<'call> Fn(&mut CallContext<'call, T>, &[OwnedValue]) -> Result<OwnedValue, NativeError>
+type BorrowedHandler<T> = dyn Fn(&mut T, &mut crate::FunctionRetainer<'_>, &[Value]) -> anyhow::Result<Value>
+    + Send
+    + Sync;
+
+enum NativeHandler<T> {
+    Typed(Box<TypedHandler<T>>),
+    Borrowed(Box<BorrowedHandler<T>>),
+}
+
+type TypedHandler<T> = dyn for<'call> Fn(&mut CallContext<'call, T>, &[OwnedValue]) -> Result<OwnedValue, NativeError>
     + Send
     + Sync;
 
@@ -541,13 +550,15 @@ where
 
 /// A statically linked Rust module registered with an [`Engine`].
 pub struct NativeModule<T> {
+    legacy_fallback: bool,
     descriptor: Arc<ModuleDescriptor>,
-    handlers: Arc<HashMap<String, Arc<NativeHandler<T>>>>,
+    handlers: Arc<HashMap<String, NativeHandler<T>>>,
 }
 
 impl<T> Clone for NativeModule<T> {
     fn clone(&self) -> Self {
         Self {
+            legacy_fallback: self.legacy_fallback,
             descriptor: Arc::clone(&self.descriptor),
             handlers: Arc::clone(&self.handlers),
         }
@@ -555,6 +566,14 @@ impl<T> Clone for NativeModule<T> {
 }
 
 impl<T> NativeModule<T> {
+    /// Let same-name source modules take precedence in legacy packages.
+    /// Unresolved qualified calls still fall back to this host module.
+    #[must_use]
+    pub fn with_legacy_fallback(mut self) -> Self {
+        self.legacy_fallback = true;
+        self
+    }
+
     #[must_use]
     pub fn builder(name: impl Into<String>) -> NativeModuleBuilder<T> {
         NativeModuleBuilder {
@@ -575,20 +594,37 @@ impl<T> NativeModule<T> {
         &self,
         path: &str,
         data: &mut T,
-        arguments: &[OwnedValue],
-    ) -> Result<OwnedValue, NativeError> {
+        functions: &mut crate::FunctionRetainer<'_>,
+        args: &[Value],
+        max_bytes: usize,
+    ) -> anyhow::Result<Value> {
         let handler = self.handlers.get(path).ok_or_else(|| {
-            NativeError::new(format!(
-                "module `{}` has no function `{path}`",
-                self.descriptor.name
-            ))
+            anyhow::anyhow!("module `{}` has no function `{path}`", self.descriptor.name)
         })?;
-        let mut context = CallContext {
-            data,
-            module: self.descriptor.name.as_str(),
-            function: path,
-        };
-        handler(&mut context, arguments)
+        match handler {
+            NativeHandler::Borrowed(handler) => handler(data, functions, args),
+            NativeHandler::Typed(handler) => {
+                let mut context = CallContext {
+                    data,
+                    module: self.descriptor.name.as_str(),
+                    function: path,
+                };
+                let arguments = args
+                    .iter()
+                    .cloned()
+                    .map(runtime_to_owned)
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                ensure_owned_value_size(&arguments, max_bytes)?;
+                let value = handler(&mut context, &arguments).map_err(|error| {
+                    anyhow::anyhow!(
+                        "native module call `{}::{path}` failed: {error}",
+                        self.descriptor.name
+                    )
+                })?;
+                ensure_owned_value_size(std::slice::from_ref(&value), max_bytes)?;
+                owned_to_runtime(value)
+            }
+        }
     }
 }
 
@@ -597,7 +633,7 @@ pub struct NativeModuleBuilder<T> {
     name: String,
     version: Version,
     functions: Vec<FunctionDescriptor>,
-    handlers: HashMap<String, Arc<NativeHandler<T>>>,
+    handlers: HashMap<String, NativeHandler<T>>,
     error: Option<NativeError>,
 }
 
@@ -636,24 +672,13 @@ impl<T: 'static> NativeModuleBuilder<T> {
                 return self;
             }
         };
-        if self.handlers.contains_key(&name) {
-            self.error = Some(NativeError::new(format!(
-                "duplicate native function `{name}`"
-            )));
-            return self;
-        }
-        self.functions.push(descriptor);
-        self.handlers.insert(
-            name,
-            Arc::new(move |context, arguments| function.call(context, arguments)),
-        );
-        self
+        self.function(descriptor, move |ctx, args| function.call(ctx, args))
     }
 
     /// Register a low-level function with an explicit descriptor.
     #[must_use]
     pub fn function(
-        mut self,
+        self,
         descriptor: FunctionDescriptor,
         function: impl for<'call> Fn(
             &mut CallContext<'call, T>,
@@ -663,6 +688,26 @@ impl<T: 'static> NativeModuleBuilder<T> {
         + Sync
         + 'static,
     ) -> Self {
+        self.register(descriptor, NativeHandler::Typed(Box::new(function)))
+    }
+
+    /// Register an in-process handler that borrows shared runtime values.
+    /// Retain callable arguments through the supplied retainer before returning.
+    /// Values use the instance's heap limits during evaluation. This path avoids
+    /// materializing detached copies of large read-only snapshots.
+    #[must_use]
+    pub fn borrowing_function(
+        self,
+        descriptor: FunctionDescriptor,
+        handler: impl Fn(&mut T, &mut crate::FunctionRetainer<'_>, &[Value]) -> anyhow::Result<Value>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.register(descriptor, NativeHandler::Borrowed(Box::new(handler)))
+    }
+
+    fn register(mut self, descriptor: FunctionDescriptor, handler: NativeHandler<T>) -> Self {
         if self.handlers.contains_key(&descriptor.name) {
             self.error = Some(NativeError::new(format!(
                 "duplicate native function `{}`",
@@ -670,8 +715,7 @@ impl<T: 'static> NativeModuleBuilder<T> {
             )));
             return self;
         }
-        self.handlers
-            .insert(descriptor.name.clone(), Arc::new(function));
+        self.handlers.insert(descriptor.name.clone(), handler);
         self.functions.push(descriptor);
         self
     }
@@ -684,6 +728,7 @@ impl<T: 'static> NativeModuleBuilder<T> {
         let descriptor =
             ModuleDescriptor::new(self.name, self.version, self.functions, Vec::new())?;
         Ok(NativeModule {
+            legacy_fallback: false,
             descriptor: Arc::new(descriptor),
             handlers: Arc::new(self.handlers),
         })
@@ -741,6 +786,8 @@ const REPL_FUNCTION_NAME: &str = "__husk_repl_session";
 const REPL_DISPLAY_PATH: &str = "<repl>";
 
 struct EngineInner<T> {
+    logger: fn(&mut T, &str),
+    preserve_record: fn(&T, &str, &str) -> bool,
     modules: BTreeMap<String, NativeModule<T>>,
     #[cfg(feature = "wasm-extensions")]
     wasm_components: BTreeMap<String, WasmComponent>,
@@ -765,6 +812,8 @@ impl<T: 'static> Engine<T> {
     #[must_use]
     pub fn builder() -> EngineBuilder<T> {
         EngineBuilder {
+            logger: |_, _| {},
+            preserve_record: |_, _, _| false,
             modules: BTreeMap::new(),
             #[cfg(feature = "wasm-extensions")]
             wasm_components: BTreeMap::new(),
@@ -817,7 +866,22 @@ impl<T: 'static> Engine<T> {
                 self.inner.limits.max_modules
             );
         }
-        let options = self.compile_options();
+        let mut options = self.compile_options();
+        if options.semantic_profile == crate::SemanticProfile::LegacyJavaScript {
+            options.modules.retain(|descriptor| {
+                let name = descriptor.name.as_str();
+                let fallback = self
+                    .inner
+                    .modules
+                    .get(name)
+                    .is_some_and(|m| m.legacy_fallback);
+                !fallback
+                    || !package
+                        .modules
+                        .iter()
+                        .any(|source| source.module_path == [name])
+            });
+        }
         let program = CompiledProgram::compile_package(package, &options)?;
         Ok(CompiledModule {
             program: Arc::new(program),
@@ -842,16 +906,8 @@ impl<T: 'static> Engine<T> {
             .functions
             .get_by_name(REPL_FUNCTION_NAME)
             .ok_or_else(|| anyhow::anyhow!("compiled REPL is missing its session function"))?;
-        let frame = Frame {
-            plugin: instance.program_name.clone(),
-            locals: HashMap::new(),
-            owned_cells: Vec::new(),
-            module_path: function.module_path.clone(),
-            imports: function.imports.clone(),
-            remaining: self.inner.limits.instructions_per_call,
-            remaining_host_calls: self.inner.limits.native_calls_per_call,
-            call_depth: 0,
-        };
+        let mut frame = instance.vm.root_frame(instance.program_name.clone());
+        frame.scope = Arc::clone(&function.scope);
         Ok(ReplSession {
             instance,
             item_source: String::new(),
@@ -863,7 +919,10 @@ impl<T: 'static> Engine<T> {
 
     fn compile_options(&self) -> CompileOptions {
         let mut options = self.inner.compile_options.clone();
-        options.limits.max_source_bytes = self.inner.limits.max_source_bytes;
+        options.limits.max_source_bytes = options
+            .limits
+            .max_source_bytes
+            .min(self.inner.limits.max_source_bytes);
         options.modules = self
             .inner
             .modules
@@ -882,6 +941,38 @@ impl<T: 'static> Engine<T> {
 
     /// Create isolated mutable state from a reusable compiled module.
     pub fn instantiate(&self, compiled: CompiledModule, state: T) -> anyhow::Result<Instance<T>> {
+        let name = compiled.program.name().to_owned();
+        let mut instance = self.create(name, compiled, state)?;
+        let engine = Arc::clone(&instance.engine.inner);
+        let mut host = EngineHost {
+            engine: &engine,
+            state: &mut instance.state,
+            #[cfg(feature = "wasm-extensions")]
+            wasm_instances: &mut instance.wasm_instances,
+        };
+        if let Some(activate) = instance.vm.function_ref(&instance.program_name, "activate") {
+            instance.vm.invoke_ref(&activate, Vec::new(), &mut host)?;
+        }
+        Ok(instance)
+    }
+
+    /// Prepare an isolated instance whose host state is borrowed at each call.
+    /// The caller chooses a runtime name, inspects annotations and invokes lifecycle
+    /// functions explicitly. Preparation runs no script code.
+    pub fn prepare(
+        &self,
+        name: impl Into<String>,
+        compiled: CompiledModule,
+    ) -> anyhow::Result<Instance<T, ()>> {
+        self.create(name.into(), compiled, ())
+    }
+
+    fn create<S>(
+        &self,
+        program_name: String,
+        compiled: CompiledModule,
+        state: S,
+    ) -> anyhow::Result<Instance<T, S>> {
         for descriptor in compiled.program.modules() {
             if let Some(module) = self.inner.modules.get(descriptor.name.as_str()) {
                 if module.descriptor().stable_hash() != descriptor.stable_hash() {
@@ -935,9 +1026,11 @@ impl<T: 'static> Engine<T> {
             self.inner.limits.max_heap_bytes,
         );
         vm.set_function_root_limit(self.inner.limits.max_callback_roots);
-        let mut instance = Instance {
+        vm.set_instruction_budget(self.inner.limits.instructions_per_call);
+        vm.install_program(program_name.clone(), (*compiled.program).clone())?;
+        let instance = Instance {
             engine: self.clone(),
-            program_name: compiled.program.name().to_string(),
+            program_name,
             compiled,
             vm,
             state,
@@ -946,27 +1039,14 @@ impl<T: 'static> Engine<T> {
             generation,
             not_sync: PhantomData,
         };
-        instance
-            .vm
-            .set_instruction_budget(self.inner.limits.instructions_per_call);
-        let engine = Arc::clone(&instance.engine.inner);
-        let mut host = EngineHost {
-            engine: &engine,
-            state: &mut instance.state,
-            #[cfg(feature = "wasm-extensions")]
-            wasm_instances: &mut instance.wasm_instances,
-        };
-        instance.vm.load_compiled_plugin(
-            instance.program_name.clone(),
-            (*instance.compiled.program).clone(),
-            &mut host,
-        )?;
         Ok(instance)
     }
 }
 
 /// Builder for an immutable [`Engine`].
 pub struct EngineBuilder<T> {
+    logger: fn(&mut T, &str),
+    preserve_record: fn(&T, &str, &str) -> bool,
     modules: BTreeMap<String, NativeModule<T>>,
     #[cfg(feature = "wasm-extensions")]
     wasm_components: BTreeMap<String, WasmComponent>,
@@ -1004,6 +1084,28 @@ impl<T: 'static> EngineBuilder<T> {
             anyhow::bail!("duplicate Wasm component module `{name}`");
         }
         Ok(self)
+    }
+
+    /// Configure the output sink for script print operations.
+    #[must_use]
+    pub fn logger(mut self, f: fn(&mut T, &str)) -> Self {
+        self.logger = f;
+        self
+    }
+
+    /// Preserve selected host record types in a legacy program.
+    #[must_use]
+    pub fn preserve_record(mut self, f: fn(&T, &str, &str) -> bool) -> Self {
+        self.preserve_record = f;
+        self
+    }
+
+    /// Set compiler defaults, including trusted declaration sources. Registered modules
+    /// provide executable descriptors. Source limits use the tighter of both budgets.
+    #[must_use]
+    pub fn compile_options(mut self, options: CompileOptions) -> Self {
+        self.compile_options = options;
+        self
     }
 
     #[must_use]
@@ -1059,6 +1161,8 @@ impl<T: 'static> EngineBuilder<T> {
         }
         Ok(Engine {
             inner: Arc::new(EngineInner {
+                logger: self.logger,
+                preserve_record: self.preserve_record,
                 modules: self.modules,
                 #[cfg(feature = "wasm-extensions")]
                 wasm_components: self.wasm_components,
@@ -1076,6 +1180,11 @@ pub struct CompiledModule {
 }
 
 impl CompiledModule {
+    /// Discard syntax and semantic results after host-side preflight.
+    pub fn discard_analysis(&mut self) {
+        Arc::make_mut(&mut self.program).discard_analysis();
+    }
+
     #[must_use]
     pub fn program(&self) -> &CompiledProgram {
         &self.program
@@ -1085,16 +1194,120 @@ impl CompiledModule {
 static NEXT_INSTANCE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Isolated mutable execution state for one script.
-pub struct Instance<T> {
+pub struct Instance<T, State = T> {
     engine: Engine<T>,
     program_name: String,
     compiled: CompiledModule,
     vm: Vm,
-    state: T,
+    state: State,
     #[cfg(feature = "wasm-extensions")]
     wasm_instances: BTreeMap<String, WasmInstance>,
     generation: u64,
     not_sync: PhantomData<Cell<()>>,
+}
+
+/// A scoped view of a prepared instance. Its registered native handlers borrow
+/// the caller's host state for the duration of each invocation.
+pub struct Calls<'a, T> {
+    vm: &'a mut Vm,
+    name: &'a str,
+    engine: &'a EngineInner<T>,
+    #[cfg(feature = "wasm-extensions")]
+    wasm: &'a mut BTreeMap<String, WasmInstance>,
+}
+
+impl<T, S> Instance<T, S> {
+    /// Language profile baked into this generation’s compiled source.
+    pub fn semantic_profile(&self) -> SemanticProfile {
+        self.compiled.program.semantic_profile()
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl<T: 'static> Instance<T, ()> {
+    pub fn calls(&mut self) -> Calls<'_, T> {
+        Calls {
+            vm: &mut self.vm,
+            name: &self.program_name,
+            engine: &self.engine.inner,
+            #[cfg(feature = "wasm-extensions")]
+            wasm: &mut self.wasm_instances,
+        }
+    }
+
+    /// Execute against a private copy of script state for export and teardown.
+    /// The caller stages its own host effects. Wasm stores are not clonable.
+    pub fn with_snapshot<R>(
+        &self,
+        run: impl FnOnce(Calls<'_, T>) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
+        #[cfg(feature = "wasm-extensions")]
+        anyhow::ensure!(
+            self.wasm_instances.is_empty(),
+            "cannot snapshot an instance with Wasm stores"
+        );
+        run(Calls {
+            vm: &mut self.vm.clone(),
+            name: &self.program_name,
+            engine: &self.engine.inner,
+            #[cfg(feature = "wasm-extensions")]
+            wasm: &mut BTreeMap::new(),
+        })
+    }
+
+    pub fn available_heap_bytes(&mut self) -> usize {
+        self.vm.available_heap_bytes()
+    }
+}
+
+impl<T: 'static> Calls<'_, T> {
+    pub fn retain_value(&mut self, value: Value) -> anyhow::Result<crate::RetainedValue> {
+        crate::FunctionRetainer::new(self.vm, self.name).retain_value(value)
+    }
+    pub fn function(&self, name: &str) -> Option<crate::FunctionRef> {
+        self.vm.function_ref(self.name, name)
+    }
+    pub fn annotations(&self) -> anyhow::Result<Vec<crate::AnnotatedFunction>> {
+        self.vm.annotations(self.name)
+    }
+
+    pub fn invoke(
+        &mut self,
+        state: &mut T,
+        function: &crate::FunctionRef,
+        arguments: Vec<Value>,
+    ) -> anyhow::Result<Value> {
+        anyhow::ensure!(
+            function.plugin() == self.name,
+            "function belongs to another program"
+        );
+        let mut host = EngineHost {
+            engine: self.engine,
+            state,
+            #[cfg(feature = "wasm-extensions")]
+            wasm_instances: self.wasm,
+        };
+        self.vm.invoke_ref(function, arguments, &mut host)
+    }
+
+    /// Apply a lower instruction budget for a single call.
+    pub fn invoke_limited(
+        &mut self,
+        state: &mut T,
+        function: &crate::FunctionRef,
+        arguments: Vec<Value>,
+        budget: usize,
+    ) -> anyhow::Result<Value> {
+        let limit = self.vm.instruction_budget;
+        self.vm.instruction_budget = limit.min(budget);
+        let result = self.invoke(state, function, arguments);
+        self.vm.instruction_budget = limit;
+        result
+    }
 }
 
 /// Stateful interactive compiler and interpreter session.
@@ -1161,8 +1374,7 @@ impl<T: 'static> ReplSession<T> {
         if function.hir.body.len() != self.executed_statements {
             anyhow::bail!("REPL item changed the previously compiled statement sequence");
         }
-        self.frame.module_path = function.module_path.clone();
-        self.frame.imports = function.imports.clone();
+        self.frame.scope = Arc::clone(&function.scope);
         self.instance.vm.programs.insert(
             self.instance.program_name.clone(),
             compiled.program.as_ref().clone().into(),
@@ -1204,8 +1416,8 @@ impl<T: 'static> ReplSession<T> {
             compiled.program.as_ref().clone().into(),
         );
         let mut staged_frame = self.frame.clone();
-        staged_frame.module_path = function.module_path.clone();
-        staged_frame.imports = function.imports.clone();
+        staged_vm.collect_session(&mut staged_frame);
+        staged_frame.scope = Arc::clone(&function.scope);
         staged_frame.remaining = self.instance.engine.inner.limits.instructions_per_call;
         staged_frame.remaining_host_calls = self.instance.engine.inner.limits.native_calls_per_call;
         staged_frame.call_depth = 0;
@@ -1217,17 +1429,8 @@ impl<T: 'static> ReplSession<T> {
             #[cfg(feature = "wasm-extensions")]
             wasm_instances: &mut self.instance.wasm_instances,
         };
-        let value = staged_vm
-            .eval_statements(&new_statements, &mut staged_frame, &mut host)
-            .or_else(|error| match error.downcast::<crate::EarlyReturn>() {
-                Ok(early) => Ok(early.value),
-                Err(error) => Err(error),
-            })?;
-        let value = runtime_to_owned(value)?;
-        ensure_owned_value_size(
-            std::slice::from_ref(&value),
-            self.instance.engine.inner.limits.max_value_bytes,
-        )?;
+        let result = staged_vm.eval_statements(&new_statements, &mut staged_frame, &mut host);
+        let value = self.instance.detach_result(crate::finish_return(result)?)?;
 
         self.instance.vm = staged_vm;
         self.instance.compiled = compiled;
@@ -1240,11 +1443,6 @@ impl<T: 'static> ReplSession<T> {
 
 impl<T: 'static> Instance<T> {
     #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    #[must_use]
     pub fn data(&self) -> &T {
         &self.state
     }
@@ -1254,30 +1452,24 @@ impl<T: 'static> Instance<T> {
         &mut self.state
     }
 
+    /// Invoke a retained native-handler argument using this instance's owned host state.
+    pub fn invoke_retained(
+        &mut self,
+        function: &crate::FunctionRef,
+        args: &[OwnedValue],
+    ) -> anyhow::Result<OwnedValue> {
+        let result = self.call_with_host(args, |vm, _, args, host| {
+            vm.invoke_ref(function, args, host)
+        })?;
+        self.detach_result(result)
+    }
+
     /// Call one named script function and detach its result.
     pub fn call(&mut self, function: &str, arguments: &[OwnedValue]) -> anyhow::Result<OwnedValue> {
-        ensure_owned_value_size(arguments, self.engine.inner.limits.max_value_bytes)?;
-        let arguments = arguments
-            .iter()
-            .cloned()
-            .map(owned_to_runtime)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let engine = Arc::clone(&self.engine.inner);
-        let mut host = EngineHost {
-            engine: &engine,
-            state: &mut self.state,
-            #[cfg(feature = "wasm-extensions")]
-            wasm_instances: &mut self.wasm_instances,
-        };
-        let result = self
-            .vm
-            .call_export(&self.program_name, function, arguments, &mut host)?;
-        let result = runtime_to_owned(result)?;
-        ensure_owned_value_size(
-            std::slice::from_ref(&result),
-            self.engine.inner.limits.max_value_bytes,
-        )?;
-        Ok(result)
+        let value = self.call_with_host(arguments, |vm, program, args, host| {
+            vm.call_export(program, function, args, host)
+        })?;
+        self.detach_result(value)
     }
 
     /// Call a script factory function and retain the closure it returns.
@@ -1290,21 +1482,9 @@ impl<T: 'static> Instance<T> {
         function: &str,
         arguments: &[OwnedValue],
     ) -> anyhow::Result<FunctionHandle> {
-        ensure_owned_value_size(arguments, self.engine.inner.limits.max_value_bytes)?;
-        let arguments = arguments
-            .iter()
-            .cloned()
-            .map(owned_to_runtime)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        let engine = Arc::clone(&self.engine.inner);
-        let mut host = EngineHost {
-            engine: &engine,
-            state: &mut self.state,
-            #[cfg(feature = "wasm-extensions")]
-            wasm_instances: &mut self.wasm_instances,
-        };
-        self.vm
-            .capture_exported_function(&self.program_name, function, arguments, &mut host)
+        self.call_with_host(arguments, |vm, program, args, host| {
+            vm.capture_exported_function(program, function, args, host)
+        })
     }
 
     /// Invoke a retained closure in this instance.
@@ -1313,22 +1493,33 @@ impl<T: 'static> Instance<T> {
         handle: FunctionHandle,
         arguments: &[OwnedValue],
     ) -> anyhow::Result<OwnedValue> {
+        let value = self.call_with_host(arguments, |vm, _, args, host| {
+            vm.invoke_function_handle(handle, args, host)
+        })?;
+        self.detach_result(value)
+    }
+
+    fn call_with_host<R>(
+        &mut self,
+        arguments: &[OwnedValue],
+        call: impl FnOnce(&mut Vm, &str, Vec<Value>, &mut EngineHost<'_, '_, T>) -> anyhow::Result<R>,
+    ) -> anyhow::Result<R> {
         ensure_owned_value_size(arguments, self.engine.inner.limits.max_value_bytes)?;
         let arguments = arguments
             .iter()
             .cloned()
             .map(owned_to_runtime)
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let engine = Arc::clone(&self.engine.inner);
         let mut host = EngineHost {
-            engine: &engine,
+            engine: &self.engine.inner,
             state: &mut self.state,
             #[cfg(feature = "wasm-extensions")]
             wasm_instances: &mut self.wasm_instances,
         };
-        let value = self
-            .vm
-            .invoke_function_handle(handle, arguments, &mut host)?;
+        call(&mut self.vm, &self.program_name, arguments, &mut host)
+    }
+
+    fn detach_result(&self, value: Value) -> anyhow::Result<OwnedValue> {
         let value = runtime_to_owned(value)?;
         ensure_owned_value_size(
             std::slice::from_ref(&value),
@@ -1383,54 +1574,29 @@ struct EngineHost<'engine, 'state, T> {
 }
 
 impl<T: 'static> Host for EngineHost<'_, '_, T> {
-    fn log(&mut self, _message: &str) {}
+    fn log(&mut self, message: &str) {
+        (self.engine.logger)(self.state, message)
+    }
 
-    fn call_module(
+    fn preserves_nominal_record(&self, plugin: &str, name: &str) -> bool {
+        (self.engine.preserve_record)(self.state, plugin, name)
+    }
+
+    fn call_with_functions(
         &mut self,
-        _plugin: &str,
+        functions: &mut crate::FunctionRetainer<'_>,
         path: &str,
         args: &[Value],
     ) -> Option<anyhow::Result<Value>> {
-        let mut segments = path.split("::");
-        let module_name = segments.next()?;
-        let function = segments.collect::<Vec<_>>().join("::");
-        let owns_module = self.engine.modules.contains_key(module_name) || {
-            #[cfg(feature = "wasm-extensions")]
-            {
-                self.wasm_instances.contains_key(module_name)
-            }
-            #[cfg(not(feature = "wasm-extensions"))]
-            {
-                false
-            }
-        };
-        if !owns_module {
-            return None;
-        }
-        if function.is_empty() {
-            return Some(Err(anyhow::anyhow!(
-                "module `{module_name}` is not directly callable"
-            )));
-        }
+        let (module_name, function) = path.split_once("::")?;
         if let Some(module) = self.engine.modules.get(module_name) {
-            return Some((|| {
-                let arguments = args
-                    .iter()
-                    .cloned()
-                    .map(runtime_to_owned)
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                ensure_owned_value_size(&arguments, self.engine.limits.max_value_bytes)?;
-                let value = module
-                    .call(&function, self.state, &arguments)
-                    .map_err(|error| {
-                        anyhow::anyhow!("native module call `{path}` failed: {error}")
-                    })?;
-                ensure_owned_value_size(
-                    std::slice::from_ref(&value),
-                    self.engine.limits.max_value_bytes,
-                )?;
-                owned_to_runtime(value)
-            })());
+            return Some(module.call(
+                function,
+                self.state,
+                functions,
+                args,
+                self.engine.limits.max_value_bytes,
+            ));
         }
         #[cfg(feature = "wasm-extensions")]
         if let Some(instance) = self.wasm_instances.get_mut(module_name) {
@@ -1441,7 +1607,7 @@ impl<T: 'static> Host for EngineHost<'_, '_, T> {
                     .map(runtime_to_owned)
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 ensure_owned_value_size(&arguments, self.engine.limits.max_value_bytes)?;
-                let value = instance.call(&function, &arguments)?;
+                let value = instance.call(function, &arguments)?;
                 ensure_owned_value_size(
                     std::slice::from_ref(&value),
                     self.engine.limits.max_value_bytes,

@@ -315,6 +315,10 @@ impl<B: AgentBackend> AgentBackend for Ledger<B> {
         !self.lost && self.inner.is_running()
     }
 
+    fn has_pending_events(&self) -> bool {
+        !self.backlog.is_empty() || self.inner.has_pending_events()
+    }
+
     fn has_ended(&self) -> bool {
         self.inner.has_ended()
             || self.backlog.iter().any(|event| {

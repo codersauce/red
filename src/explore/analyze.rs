@@ -212,7 +212,7 @@ pub fn analyze(registry: &LanguageRegistry, language_id: &str, source: &str) -> 
     let Some(tree) = parser.parse(source, None) else {
         return Analysis::empty("tree-sitter parse failed");
     };
-    let line_starts = line_starts(source);
+    let line_starts: Vec<_> = husk_ast::source::line_starts(source).collect();
     let mut raw_functions = Vec::new();
     let mut calls = Vec::new();
     let mut definitions = Vec::new();
@@ -755,16 +755,6 @@ pub fn is_syscall_wrapper(path: &str, name: &str, is_macro: bool) -> bool {
             | "ioctl"
             | "fcntl"
     )
-}
-
-fn line_starts(source: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    for (index, byte) in source.bytes().enumerate() {
-        if byte == b'\n' {
-            starts.push(index + 1);
-        }
-    }
-    starts
 }
 
 fn span_of(node: Node<'_>, source: &str, line_starts: &[usize]) -> Span {

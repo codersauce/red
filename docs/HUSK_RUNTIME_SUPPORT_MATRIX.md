@@ -50,7 +50,7 @@ global, constant, or top-level-statement model in the production VM.
 | `loop` | Executed | Supports `break`, `continue`, early return, and the instruction budget. |
 | `for name in value` | Executed | Iterates arrays, JSON arrays, or Unicode scalar values of strings. |
 | `break`, `continue` | Executed | Control the nearest evaluated loop. Escaping a loop produces `HUSK-R0006` or `HUSK-R0007`. |
-| Block statement | Executed | Uses the same local map as its parent; current blocks do **not** create lexical scopes. |
+| Block statement | Executed | Uses declaration IDs in the current evaluation frame. Leaving a block releases its ordinary local cells. Closures retain captured cells. |
 | `if let` | Runtime gap | Produces `HUSK-R0002` when reached. |
 
 ## Expressions
@@ -66,10 +66,10 @@ global, constant, or top-level-statement model in the production VM.
 | Struct literal | Partial | Produces an anonymous object and discards the nominal struct path. |
 | Index read | Executed | Arrays and strings use integer indices; objects use string indices. A missing or negative index currently returns `Unit`. Strings are indexed by Unicode scalar value. |
 | Unary `!`, `-` | Executed | `!` requires bool. `-` accepts integer or float. |
-| Binary arithmetic | Executed | `+`, `-`, `*`, `/`, `%`. String involvement makes `+` concatenate display strings. Integer division is checked; other integer arithmetic currently passes through `f64`. |
+| Binary arithmetic | Executed | `+`, `-`, `*`, `/`, `%`. String involvement makes `+` concatenate display strings. Native integer arithmetic checks the resolved width and compares integer operands exactly. The legacy profile checks integer division and uses its historical floating-point conversion for other binary arithmetic and ordering. |
 | Comparison / equality | Executed | Numeric and string ordering is supported. Equality is structural for ordinary values; `Unit`, `Null`, and missing fields compare equal. |
 | `&&`, `||` | Executed | Require bool and short-circuit. |
-| Block expression | Executed | Uses the current frame without a lexical child scope. |
+| Block expression | Executed | Uses the same lexical binding and cleanup rules as a block statement. A returned closure can retain its captures. |
 | If expression | Executed | Requires an `else` branch at parse time and a bool condition at runtime. |
 | Assignment expression | Executed | Has the same restrictions as assignment statements and returns the assigned value. |
 | Method call | Runtime gap | Produces an unsupported-expression runtime error. |
@@ -98,8 +98,9 @@ Observable rules frozen by tests:
 - `Unit`, `Null`, and missing fields compare equal and all serialize to JSON
   `null`;
 - out-of-range reads return `Unit`, while out-of-range writes fail;
-- function locals currently have function scope rather than lexical block
-  scope;
+- lexical declarations have distinct identities in both profiles. Closures
+  over the same declaration share its cell across evaluation of that block
+  within one call. Two same-named declarations can consume two heap cells;
 - each top-level callback gets a fresh local frame and a shared per-callback
   instruction counter;
 - named calls are limited to 512 nested frames.

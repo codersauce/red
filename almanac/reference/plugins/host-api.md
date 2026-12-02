@@ -76,3 +76,7 @@ When changing host calls, update the schema, runtime dispatch, protocol document
 ## Related Pages
 
 Read [Red host API](../../architecture/plugins/red-host-api) for the architecture of validation and dispatch. Read [Plugin lifecycle and reload](../../architecture/plugins/lifecycle-and-reload) for how incompatible or failing plugins become quarantined. Read [Write a Husk plugin](../../guides/plugins/write-a-husk-plugin) for author-facing workflow once that guide is the relevant entrypoint.
+
+## Verifying the release boundary
+
+Run `python3 scripts/check_plugin_api.py` with GitHub CLI access and release tags fetched. CI compares the schema to the latest published stable release, checks the introduction versions of shipped calls, and requires one change entry for additions in the pending version. Supply `--released-tag v0.12.0` to reproduce the comparison with that release offline. Rust tests also check dispatch and the host version against the schema.

@@ -12,7 +12,9 @@ use crate::{
         ids::{SessionId, TurnId},
     },
     agent_conversation::{AgentAnnotationRecord, AgentConversationSnapshot},
-    agent_tools::{PendingEditorTool, PendingEditorToolResponse},
+    agent_tools::{
+        EditorToolReply, EditorToolRequest, PendingEditorTool, PendingEditorToolResponse,
+    },
 };
 
 /// Encapsulates the agent backend, active turn metrics, and the tool channel.
@@ -38,12 +40,6 @@ pub struct AgentManager {
     forgotten_conversations: HashSet<String>,
     /// Prompts submitted while their session was busy, sent once its turn ends.
     queued_prompts: HashMap<String, VecDeque<QueuedAgentPrompt>>,
-    /// The Agent pane's conversation lifecycle.
-    pane: super::agent_pane::AgentPaneLifecycle,
-    /// Effects returned by pane transitions, run at the editor's next drain point.
-    pane_effects: Vec<super::agent_pane::AgentPaneEffect>,
-    /// Last snapshot sent to the pane, so unchanged state is not re-sent.
-    published_pane: Option<super::agent_pane::AgentPaneSnapshot>,
 }
 
 /// Where a session's current turn is in its lifecycle.
@@ -53,52 +49,6 @@ pub enum AgentTurnPhase {
     Running,
     /// A cancel was sent; editor tools are refused until Codex reports the end.
     Stopping,
-}
-
-/// Return values of pane transitions that may carry effects for the editor.
-pub trait PaneTransition {
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect>;
-}
-
-impl PaneTransition for () {
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        Vec::new()
-    }
-}
-
-impl PaneTransition for usize {
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        Vec::new()
-    }
-}
-
-impl PaneTransition for bool {
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        Vec::new()
-    }
-}
-
-impl PaneTransition for Vec<super::agent_pane::AgentPaneEffect> {
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        self.clone()
-    }
-}
-
-impl PaneTransition for Option<Vec<super::agent_pane::AgentPaneEffect>> {
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        self.clone().unwrap_or_default()
-    }
-}
-
-impl PaneTransition
-    for (
-        super::agent_pane::AgentSubmitResult,
-        Vec<super::agent_pane::AgentPaneEffect>,
-    )
-{
-    fn effects(&self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        self.1.clone()
-    }
 }
 
 /// A prompt held until its session's previous turn has fully ended.
@@ -130,9 +80,6 @@ impl AgentManager {
             conversation_revision: 0,
             forgotten_conversations: HashSet::new(),
             queued_prompts: HashMap::new(),
-            pane: super::agent_pane::AgentPaneLifecycle::default(),
-            pane_effects: Vec::new(),
-            published_pane: None,
         }
     }
 
@@ -153,33 +100,6 @@ impl AgentManager {
     #[cfg(test)]
     pub fn set_tool_requests(&mut self, requests: tokio::sync::mpsc::Receiver<PendingEditorTool>) {
         self.tool_requests = requests;
-    }
-
-    /// Applies a pane transition and keeps its effects for the next drain.
-    pub fn update_pane<R>(
-        &mut self,
-        transition: impl FnOnce(&mut super::agent_pane::AgentPaneLifecycle) -> R,
-    ) -> R
-    where
-        R: PaneTransition,
-    {
-        let result = transition(&mut self.pane);
-        self.pane_effects.extend(result.effects());
-        result
-    }
-
-    pub fn take_pane_effects(&mut self) -> Vec<super::agent_pane::AgentPaneEffect> {
-        std::mem::take(&mut self.pane_effects)
-    }
-
-    /// Returns the pane snapshot when it differs from the last one published.
-    pub fn take_changed_pane_snapshot(&mut self) -> Option<super::agent_pane::AgentPaneSnapshot> {
-        let snapshot = self.pane.snapshot();
-        if self.published_pane.as_ref() == Some(&snapshot) {
-            return None;
-        }
-        self.published_pane = Some(snapshot.clone());
-        Some(snapshot)
     }
 
     /// The agent backend, for questions that do not change it.
@@ -238,7 +158,37 @@ impl AgentManager {
     }
 
     pub fn try_recv_tool_request(&mut self) -> Option<PendingEditorTool> {
-        self.tool_requests.try_recv().ok()
+        let requests = &mut self.tool_requests;
+        if requests.is_empty() {
+            return None;
+        }
+        // Events and tools arrive on separate channels. A tool queued just
+        // after an interrupt rejection must see the resumed turn on dispatch.
+        if self.agents.has_pending_events()
+            && self
+                .turn_phases
+                .values()
+                .any(|phase| *phase == AgentTurnPhase::Stopping)
+        {
+            return None;
+        }
+        requests
+            .try_recv()
+            .ok()
+            .filter(|tool| self.tool_is_live(&tool.request, &tool.response))
+    }
+
+    /// A resumed conversation can have the same session ID and a different turn.
+    /// Inline context calls have no editor turn and are checked by request ID.
+    pub(super) fn tool_is_live(
+        &self,
+        request: &EditorToolRequest,
+        reply: &EditorToolReply,
+    ) -> bool {
+        let session = request.session_id.as_str();
+        !reply.is_expired()
+            && request.turn == self.live_turn(session)
+            && (request.turn.is_none() || self.is_session_active(session))
     }
 
     pub fn has_playback_work(&self) -> bool {
@@ -256,7 +206,9 @@ impl AgentManager {
             .is_some_and(|deadline| now >= deadline)
         {
             self.playback_ready_at = None;
-            self.playback_tool.take()
+            self.playback_tool
+                .take()
+                .filter(|tool| self.tool_is_live(&tool.request, &tool.response))
         } else {
             None
         }
@@ -339,6 +291,13 @@ impl AgentManager {
         }
     }
 
+    /// A rejected stop resumes the same turn with its queued prompts still held.
+    pub fn interrupt_rejected(&mut self, session_id: &str) {
+        if let Some(phase @ AgentTurnPhase::Stopping) = self.turn_phases.get_mut(session_id) {
+            *phase = AgentTurnPhase::Running;
+        }
+    }
+
     /// Returns whether a new turn must wait for this session's current turn.
     pub fn is_session_busy(&self, session_id: &str) -> bool {
         self.turn_phases.contains_key(session_id)
@@ -365,6 +324,8 @@ impl AgentManager {
 
     /// Drops busy state and queued prompts for a session that is being closed.
     pub fn discard_session_queue(&mut self, session_id: &str) -> usize {
+        self.active_turn_ids.remove(session_id);
+        self.turn_started_at.remove(session_id);
         self.turn_phases.remove(session_id);
         self.queued_prompts
             .remove(session_id)
@@ -673,7 +634,7 @@ mod tests {
         let now = Instant::now();
         manager.stage_playback_response(
             PendingEditorToolResponse {
-                response,
+                response: response.into(),
                 result: Ok(json!({ "saved": true })),
             },
             now + Duration::from_millis(700),
@@ -728,7 +689,7 @@ mod turn_and_tool_tests {
                         line_count: 1,
                     },
                 },
-                response,
+                response: response.into(),
             })
             .await
             .unwrap();

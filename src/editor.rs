@@ -19,15 +19,20 @@ mod agent_annotations;
 mod agent_commands;
 mod agent_continuity;
 mod agent_edit_decision;
-mod agent_events;
+use agent_edit_decision::{AgentEditAnswer, AgentWrite};
 mod agent_lsp;
-pub use agent_edit_decision::AgentUnsavedChoice;
+mod save;
+pub use crate::action::{
+    Action, AgentUnsavedChoice, CaseTransform, GoToLinePosition, SearchDirection,
+    SubstituteCommand, SubstituteDecision, ThemeBrowserAction,
+};
+pub(crate) mod agent_callbacks;
+mod agent_events;
 pub(crate) mod agent_manager;
-pub(crate) mod agent_models;
-pub(crate) mod agent_pane;
-mod agent_pane_host;
 pub(crate) mod agent_payloads;
-pub(crate) mod agent_sessions;
+use agent_callbacks::CallbackKind;
+pub(crate) mod agent_pane;
+pub(crate) mod agent_pane_host;
 mod buffer_actions;
 mod buffer_do;
 mod buffer_manager;
@@ -40,7 +45,9 @@ mod display_layout;
 mod edit_batch;
 mod edit_history;
 mod explore_ui;
+mod file_vim;
 mod file_watch;
+mod indentation;
 mod inline_actions;
 mod inline_agent_outcomes;
 mod inline_changes;
@@ -66,9 +73,13 @@ mod multi_cursor;
 mod navigation_perf_tests;
 mod notifications;
 mod package_actions;
-pub(crate) mod perf;
+use crate::perf;
+use crate::workspace_access::{
+    agent_context_path_is_ignored, agent_context_path_is_sensitive, ensure_agent_writable_path,
+    resolve_agent_tool_path, resolve_agent_tool_path_kind, resolve_agent_tool_path_with_policy,
+};
 mod plugin_status;
-pub mod render_buffer;
+pub use crate::ui::render_buffer;
 pub mod rendering;
 #[cfg(test)]
 mod resize_tests;
@@ -77,11 +88,16 @@ mod session_manager;
 mod shell_command;
 mod signature_help;
 mod snippet;
+mod surfaces;
 #[cfg(test)]
 mod test_agent;
+mod theme_browser;
 mod update;
 mod workspace_search;
+mod workspace_session;
 
+use crate::tab_stops::TabStops;
+use indentation::{Indentation, IndentationRules};
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -122,14 +138,31 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::editing::ContentKind;
+pub use crate::editing::{Content, Mode};
+use crate::highlighter::style_info_to_highlight_spans;
+pub use crate::highlighter::{HighlightSpan, StyleInfo};
+pub use crate::plugin::host::{
+    ActionDispatcher, BufferStateSnapshot, CursorStateSnapshot, EditorStateSnapshot, PluginRequest,
+    PluginResponse, ACTION_DISPATCHER,
+};
+pub use crate::plugin_contract::dialogs::{
+    ComposerCallback, ComposerCallbackKind, PickerCallback, PickerCallbackKind,
+};
+use crate::window::CursorGoal;
+pub use crate::window::Point;
 pub use render_buffer::RenderBuffer;
 
+#[cfg(test)]
+use crate::theme::parse_vscode_theme;
+use crate::unicode_utils::is_keyword_char;
 use crate::{
+    action::KeyAction,
     agent_backend::ids::TurnId,
     agent_tools::{
         apply_text_edits, editor_tool_channel, utf16_byte_offset, EditorActionName,
-        EditorOpenTarget, EditorSelectionKind, EditorToolCall, EditorToolHost, EditorToolRequest,
-        PendingEditorTool, PendingEditorToolResponse, MAX_AGENT_READ_BYTES,
+        EditorOpenTarget, EditorSelectionKind, EditorToolCall, EditorToolHost, EditorToolReply,
+        EditorToolRequest, PendingEditorTool, PendingEditorToolResponse, MAX_AGENT_READ_BYTES,
     },
     buffer::{Buffer, BufferId, ExternalFileChange, SearchMatch, SyntaxSelection},
     clipboard::{ClipboardProvider, CopyOutcome, DisabledClipboardProvider, SessionClipboard},
@@ -140,12 +173,11 @@ use crate::{
     comment::CommentSyntax,
     config::{
         Config, ConfigDiagnostic, ConfigDiagnosticSource, ConfigRecovery, FormattingProvider,
-        KeyAction, LanguageFormatterConfig, MarkdownImagesMode, PickerIconStyle, StatuslineConfig,
+        LanguageFormatterConfig, MarkdownImagesMode, PickerIconStyle,
     },
-    dispatcher::Dispatcher,
     editing::{
-        apply_transactional_replacement, plain_line, reflow_text, text_object_kind_for_key,
-        CharacterMotion as ForwardCharacterMotion, MotionResolver, TextObjectKind, TextObjectScope,
+        plain_line, reflow_text, CharacterMotion as ForwardCharacterMotion, MotionResolver,
+        TextObjectScope,
     },
     highlighter::{Highlighter, LanguageRegistry},
     indent::{self, IndentDecision},
@@ -166,11 +198,11 @@ use crate::{
     },
     matchit::{self, MatchDirection, MatchMotion},
     notification::{
-        MessageAction, Notice, NotificationCenter, NotificationError, NotificationId,
-        NotificationSource, NotificationTime, Severity,
+        Notice, NotificationCenter, NotificationError, NotificationId, NotificationSource,
+        NotificationTime, Severity,
     },
-    plugin::{self, ComposerHandle, PickerHandle, PluginRegistry, RequestId, Runtime},
-    preferences::{PanelLayoutPreference, PreferencesStore},
+    plugin::{self, PluginRegistry, RequestId, Runtime},
+    preferences::{PanelLayoutPreference, PickerFilterKind, PickerFilterSlot, PreferencesStore},
     session::{
         capture_session_disk_fingerprint, detect_disk_divergence, read_session_disk_contents,
         RecoveryDivergence, SessionAnchorAffinity, SessionBufferSnapshot, SessionDiskFingerprint,
@@ -178,7 +210,7 @@ use crate::{
         SessionVisualSelection, SessionWindowJumps, SESSION_SCHEMA_VERSION,
     },
     textobjects::{ResolvedTextObject, SyntaxObjectKind, SyntaxTextObjectService},
-    theme::{parse_vscode_theme, parse_vscode_theme_contents, Style, Theme},
+    theme::{Style, Theme},
     tutorial::{
         TutorialController, TutorialLesson, TutorialObservation, TutorialProgress, TutorialTrack,
         PRACTICE_CONTENTS,
@@ -186,69 +218,26 @@ use crate::{
     ui::{
         AgentComposer, CompletionUI, Component, Confirmation, CopilotSignInDialog,
         CopilotSignInModel, CopilotSignInPhase, DiagnosticInfo, FilePicker, HoverInfo,
-        HoverInfoFormat, InlineAssistPopup, InlineAssistPopupState, InputPrompt,
-        LegacyPickerOptions, OverlayLayout, Picker, PickerItem, PickerItemLayout, PickerOptions,
-        PickerPreview, PickerUpdate, ScreenRect, StatuslineLayoutPanel, TutorialDemoKind,
-        TutorialDemoPanel, WelcomePanel, WhatsNewPanel,
+        HoverInfoFormat, InlineAssistPopup, InlineAssistPopupState, InputPrompt, OverlayLayout,
+        Picker, PickerItem, PickerItemLayout, PickerOptions, PickerPreview, PickerUpdate,
+        ScreenRect, StatuslineLayoutPanel, TutorialDemoKind, TutorialDemoPanel, WelcomePanel,
+        WhatsNewPanel,
     },
-    undo::{AppliedTextEdit, CursorSnapshot, EditOrigin, RevertEdit, TextPosition, TextRange},
-    utils::{expand_user_path, get_workspace_path, normalized_file_path, same_file_path},
+    undo::{
+        AnchorAffinity, AppliedTextEdit, CursorSnapshot, EditOrigin, HistoryDirection, RevertEdit,
+        TextPosition, TextRange,
+    },
+    utils::{
+        expand_user_path, get_workspace_path, git_checkout_root, normalized_file_path,
+        same_file_path, FileIdentities,
+    },
     whats_new::ReleaseNotes,
-    window::{
-        JumpEntry, JumpList, WindowDivider, WindowId, WindowManager, WindowManagerSnapshot,
-        WindowPresentation,
-    },
+    window::{JumpEntry, JumpList, WindowDivider, WindowId, WindowManager, WindowPresentation},
 };
 
 use self::display_layout::{
     leading_whitespace_display_width, BreakIndentOptions, DisplayLayout, LayoutConfig,
 };
-
-thread_local! {
-    static CURRENT_ACTION_DISPATCHER: RefCell<Option<Arc<Dispatcher<PluginRequest, PluginResponse>>>> =
-        const { RefCell::new(None) };
-}
-
-/// Compatibility facade for tests and external harnesses that inject plugin requests.
-///
-/// Production request ownership lives on [`Runtime`]. The facade is thread-scoped so
-/// independently running tests cannot drain or enqueue requests for another runtime.
-#[doc(hidden)]
-pub struct ActionDispatcher;
-
-#[doc(hidden)]
-pub static ACTION_DISPATCHER: ActionDispatcher = ActionDispatcher;
-
-impl ActionDispatcher {
-    pub(crate) fn bind(&self, dispatcher: Arc<Dispatcher<PluginRequest, PluginResponse>>) {
-        CURRENT_ACTION_DISPATCHER.with(|current| {
-            *current.borrow_mut() = Some(dispatcher);
-        });
-    }
-
-    fn with_dispatcher<T>(
-        &self,
-        callback: impl FnOnce(&Dispatcher<PluginRequest, PluginResponse>) -> T,
-    ) -> T {
-        CURRENT_ACTION_DISPATCHER.with(|current| {
-            let mut current = current.borrow_mut();
-            let dispatcher = current.get_or_insert_with(|| Arc::new(Dispatcher::new()));
-            callback(dispatcher)
-        })
-    }
-
-    pub fn send_request(&self, request: PluginRequest) {
-        self.with_dispatcher(|dispatcher| dispatcher.send_request(request));
-    }
-
-    pub fn recv_request(&self) -> PluginRequest {
-        self.with_dispatcher(Dispatcher::recv_request)
-    }
-
-    pub fn try_recv_request(&self) -> Option<PluginRequest> {
-        self.with_dispatcher(Dispatcher::try_recv_request)
-    }
-}
 
 pub const DEFAULT_REGISTER: char = '"';
 const JUMPLIST_SIZE: usize = 100;
@@ -304,31 +293,7 @@ fn diagnostic_gutter_glyph(
 }
 
 fn diagnostic_foreground(theme: &Theme, severity: Option<&DiagnosticSeverity>) -> Option<Color> {
-    let color = |keys: &[&str]| keys.iter().find_map(|key| theme.colors.get(*key).copied());
-    match severity {
-        Some(DiagnosticSeverity::Warning) => color(&[
-            "editorWarning.foreground",
-            "list.warningForeground",
-            "terminal.ansiYellow",
-        ]),
-        Some(DiagnosticSeverity::Information) => color(&[
-            "editorInfo.foreground",
-            "notificationsInfoIcon.foreground",
-            "terminal.ansiBlue",
-        ]),
-        Some(DiagnosticSeverity::Hint) => color(&[
-            "editorHint.foreground",
-            "editorInlayHint.foreground",
-            "descriptionForeground",
-        ]),
-        Some(DiagnosticSeverity::Error) | None => color(&[
-            "editorError.foreground",
-            "errorForeground",
-            "terminal.ansiRed",
-        ])
-        .or_else(|| theme.error_style.as_ref().and_then(|style| style.fg)),
-    }
-    .or(theme.style.fg)
+    crate::ui::diagnostic_color(theme, severity).or(theme.style.fg)
 }
 
 #[inline(never)]
@@ -721,12 +686,12 @@ fn native_grammar_consent_message(
     package: &plugin::catalog::CatalogPackage,
 ) -> anyhow::Result<String> {
     let artifact = package
-        .artifact(crate::language::host_target())
+        .artifact(crate::grammar::host_target())
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "language pack `{}` is unavailable for `{}`",
                 package.id,
-                crate::language::host_target()
+                crate::grammar::host_target()
             )
         })?;
     let digests = artifact
@@ -798,7 +763,7 @@ fn catalog_package_availability(
         );
     }
 
-    let host_target = crate::language::host_target();
+    let host_target = crate::grammar::host_target();
     if package.artifact(host_target).is_none() {
         return (
             "Unavailable on this platform".to_string(),
@@ -845,17 +810,14 @@ fn command_available(command: &str) -> bool {
     };
     std::env::split_paths(&path).any(|directory| {
         let candidate = directory.join(command);
-        if candidate.is_file() {
-            return true;
-        }
         #[cfg(windows)]
-        {
-            ["exe", "cmd", "bat"]
+        let executable = candidate.is_file()
+            || ["exe", "cmd", "bat"]
                 .iter()
-                .any(|extension| candidate.with_extension(extension).is_file())
-        }
+                .any(|extension| candidate.with_extension(extension).is_file());
         #[cfg(not(windows))]
-        false
+        let executable = candidate.is_file();
+        executable
     })
 }
 const MACRO_MAX_REPLAY_DEPTH: usize = 20;
@@ -866,20 +828,6 @@ const MIN_DOCKED_PANEL_WIDTH: usize = 12;
 const MIN_DOCKED_PANEL_HEIGHT: usize = 4;
 const SESSION_SNAPSHOT_WARNING: &str =
     "Crash recovery is not being saved; check free space and permissions or reduce open-buffer size";
-
-fn normalize_terminal_paste(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-/// Command lines, searches, and pickers are single-line inputs. Keep a pasted
-/// newline from accidentally accepting or executing their current contents.
-fn pasted_input_line(text: &str) -> String {
-    normalize_terminal_paste(text)
-        .split('\n')
-        .next()
-        .unwrap_or_default()
-        .to_string()
-}
 
 fn normalize_macro_register(register: char) -> Option<char> {
     (register.is_ascii_alphanumeric()).then(|| register.to_ascii_lowercase())
@@ -969,14 +917,10 @@ fn substitute_replacement_with_line_ending<'a>(
     }
 }
 
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EditorViewState {
-    vtop: usize,
-    vleft: usize,
-    skipcol: usize,
-    cy: usize,
-    wrap: bool,
+#[derive(Debug, Clone, Copy)]
+struct ActiveBufferView {
+    id: BufferId,
+    view: crate::window::WindowView,
 }
 
 /// Geometry and document identity represented by the last committed editor frame.
@@ -1000,6 +944,12 @@ struct RenderedViewport {
     markdown_images: MarkdownImagesMode,
     markdown_image_reveal: Option<(usize, usize)>,
     markdown_image_epoch: u64,
+}
+
+#[derive(Default)]
+struct FileMacroPlayback {
+    keys: vimlet::MacroPlayback<Event>,
+    previous_edit: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1033,6 +983,7 @@ enum VisualLineShiftDirection {
 
 #[derive(Debug)]
 struct PendingSemanticChange {
+    vimlet: bool,
     buffer_id: BufferId,
     base_revision: u64,
     events: Vec<Event>,
@@ -1054,22 +1005,10 @@ struct PendingSemanticRecipeToken {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingMacroAction {
-    Record,
-    Play,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingMarkAction {
     Set,
     JumpExact,
     JumpLine,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnchorAffinity {
-    Left,
-    Right,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1081,51 +1020,16 @@ struct EditAnchor {
     affinity: AnchorAffinity,
 }
 
-#[derive(Debug)]
-struct MacroRecording {
-    register: char,
-    events: Vec<Event>,
-}
-
-#[derive(Debug, Clone)]
-struct MacroReplayEvent {
-    event: Event,
-    depth: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-/// Parsed and line-resolved substitute command awaiting execution.
-pub struct SubstituteCommand {
-    start_line: usize,
-    end_line: usize,
-    pattern: String,
-    replacement: String,
-    replace_all: bool,
-    case_insensitive: bool,
-    confirm: bool,
-    #[serde(default)]
-    suppress_errors: bool,
+impl EditAnchor {
+    fn apply(&mut self, edit: AppliedTextEdit) {
+        self.char_index = edit.transform(self.char_index, self.affinity);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ExLineRange {
     start_line: usize,
     end_line: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-/// User response while confirming individual substitute matches.
-pub enum SubstituteDecision {
-    /// Replace this match.
-    Yes,
-    /// Skip this match.
-    No,
-    /// Replace this and every remaining match without prompting.
-    All,
-    /// Stop without replacing this or later matches.
-    Quit,
-    /// Replace this match and then stop.
-    Last,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1220,55 +1124,6 @@ struct PaneResizeMode {
 
 fn expanded_path_string(path: &str) -> anyhow::Result<String> {
     Ok(expand_user_path(path)?.to_string_lossy().into_owned())
-}
-
-#[derive(Default)]
-struct SnapshotFileIdentities {
-    paths: HashSet<PathBuf>,
-    #[cfg(unix)]
-    files: HashSet<(u64, u64)>,
-}
-
-impl SnapshotFileIdentities {
-    fn insert(&mut self, path: PathBuf) -> bool {
-        if self.paths.contains(&path) {
-            return false;
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-
-            if fs::metadata(&path)
-                .ok()
-                .is_some_and(|metadata| !self.files.insert((metadata.dev(), metadata.ino())))
-            {
-                return false;
-            }
-        }
-
-        #[cfg(not(unix))]
-        if self
-            .paths
-            .iter()
-            .any(|existing| same_file_path(existing, &path))
-        {
-            return false;
-        }
-
-        self.paths.insert(path)
-    }
-}
-
-fn snapshot_duplicate_file_count(snapshot: &SessionSnapshot) -> usize {
-    let mut unique_paths = SnapshotFileIdentities::default();
-    snapshot
-        .buffers
-        .iter()
-        .filter_map(|buffer| buffer.path.as_deref())
-        .filter_map(|path| normalized_file_path(path).ok())
-        .filter(|path| !unique_paths.insert(path.clone()))
-        .count()
 }
 
 fn open_external_url(url: &str) -> std::io::Result<tokio::process::Child> {
@@ -1473,129 +1328,6 @@ fn commit_message_prompt(
     ))
 }
 
-pub(crate) fn agent_context_path_is_sensitive(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-        return true;
-    };
-    let name = name.to_ascii_lowercase();
-    name == ".env"
-        || name.starts_with(".env.")
-        || name.contains("secret")
-        || name.contains("credential")
-        || matches!(name.as_str(), "id_rsa" | "id_ed25519")
-        || matches!(
-            path.extension()
-                .and_then(OsStr::to_str)
-                .map(|extension| extension.to_ascii_lowercase())
-                .as_deref(),
-            Some("pem" | "key" | "p12" | "pfx")
-        )
-}
-
-fn agent_context_path_is_ignored(path: &Path, root: &Path, is_dir: bool) -> bool {
-    let mut ignored = false;
-    let mut directories = path
-        .parent()
-        .into_iter()
-        .flat_map(Path::ancestors)
-        .take_while(|directory| directory.starts_with(root))
-        .collect::<Vec<_>>();
-    directories.reverse();
-    for directory in directories {
-        for name in [".gitignore", ".ignore"] {
-            let (matcher, _) = ignore::gitignore::Gitignore::new(directory.join(name));
-            match matcher.matched_path_or_any_parents(path, is_dir) {
-                ignore::Match::Ignore(_) => ignored = true,
-                ignore::Match::Whitelist(_) => ignored = false,
-                ignore::Match::None => {}
-            }
-        }
-    }
-    let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
-    builder.add(root.join(".git/info/exclude"));
-    if let Ok(exclude) = builder.build() {
-        match exclude.matched_path_or_any_parents(path, is_dir) {
-            ignore::Match::Ignore(_) => ignored = true,
-            ignore::Match::Whitelist(_) => ignored = false,
-            ignore::Match::None => {}
-        }
-    }
-    ignored
-}
-
-pub(crate) fn resolve_agent_tool_path(root: &Path, path: &str) -> anyhow::Result<PathBuf> {
-    resolve_agent_tool_path_with_policy(root, path, /*allow_sensitive_paths*/ false)
-}
-
-pub(crate) fn resolve_agent_tool_path_with_policy(
-    root: &Path,
-    path: &str,
-    allow_sensitive_paths: bool,
-) -> anyhow::Result<PathBuf> {
-    resolve_agent_tool_path_kind(root, path, /*is_dir*/ false, allow_sensitive_paths)
-}
-
-fn resolve_agent_tool_path_kind(
-    root: &Path,
-    path: &str,
-    is_dir: bool,
-    allow_sensitive_paths: bool,
-) -> anyhow::Result<PathBuf> {
-    anyhow::ensure!(!path.is_empty(), "editor tool path cannot be empty");
-    let path = Path::new(path);
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            std::path::Component::RootDir => normalized.push(component.as_os_str()),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                anyhow::ensure!(normalized.pop(), "agent path escapes filesystem root");
-            }
-            std::path::Component::Normal(value) => normalized.push(value),
-        }
-    }
-    anyhow::ensure!(
-        normalized.starts_with(root),
-        "agent path {} is outside workspace {}",
-        normalized.display(),
-        root.display()
-    );
-    let mut current = root.to_path_buf();
-    for component in normalized.strip_prefix(root)?.components() {
-        current.push(component.as_os_str());
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                anyhow::bail!(
-                    "agent path contains symlink component: {}",
-                    current.display()
-                )
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    anyhow::ensure!(
-        !crate::lsp::workspace_edit::is_vcs_metadata_path(normalized.strip_prefix(root)?),
-        "editor tool path is inside version-control metadata"
-    );
-    anyhow::ensure!(
-        allow_sensitive_paths || !agent_context_path_is_sensitive(&normalized),
-        "editor tool path is a sensitive file; set [agent] allow_sensitive_paths = true to opt in"
-    );
-    anyhow::ensure!(
-        !agent_context_path_is_ignored(&normalized, root, is_dir),
-        "editor tool path is ignored by the workspace"
-    );
-    Ok(normalized)
-}
-
 /// Marks revisions minted from disk contents for files the editor has not opened.
 /// Buffer revisions are edit counters and never reach this bit. Tokens stay below
 /// 2^53 because Codex runs tool calls through JavaScript, which rounds larger
@@ -1616,18 +1348,6 @@ pub(crate) fn agent_revision_matches(buffer: &Buffer, expected_revision: u64) ->
     buffer.revision() == expected_revision
         || (expected_revision & AGENT_DISK_REVISION_BIT != 0
             && agent_disk_revision(&buffer.contents()) == expected_revision)
-}
-
-/// Rejects agent writes to control or secret paths before any buffer changes, so
-/// a refused write never leaves a dirty buffer that a later user save could persist.
-fn ensure_agent_writable_path(root: &Path, path: &Path) -> anyhow::Result<()> {
-    let relative = path.strip_prefix(root)?;
-    anyhow::ensure!(
-        !crate::lsp::workspace_edit::is_protected_workspace_path(relative),
-        "editor tool cannot write protected control or secret path {}",
-        relative.display()
-    );
-    Ok(())
 }
 
 fn scoped_plugin_storage_key_for_workspace(plugin: &str, key: &str, workspace: &Path) -> String {
@@ -1703,702 +1423,6 @@ fn snake_case_key(key: &str) -> String {
     result
 }
 
-/// Effect requested by the Husk runtime for the editor owner to apply.
-///
-/// This enum is the typed Rust side of the plugin host contract. The runtime
-/// may construct requests, but only the editor event loop mutates buffers,
-/// windows, UI resources, agent state, LSP state, or the filesystem.
-pub enum PluginRequest {
-    Action(Action),
-    AgentModelRequest {
-        request_id: RequestId,
-        request: crate::agent_backend::types::ModelQuery,
-    },
-    AgentSessionRequest {
-        request_id: RequestId,
-        request: crate::agent_backend::types::SessionQuery,
-    },
-    AgentSessionPreview {
-        request_id: RequestId,
-        request: crate::agent_backend::types::SessionPreviewRequest,
-    },
-    SetTextPanelHeaderDetail {
-        id: String,
-        detail: Option<plugin::TextPanelHeaderDetail>,
-    },
-    AgentNewSession {
-        cwd: PathBuf,
-    },
-    AgentResumeSession {
-        cwd: PathBuf,
-        session_id: String,
-    },
-    AgentSwitchSession {
-        cwd: PathBuf,
-        session_id: String,
-        resume: bool,
-    },
-    AgentPrompt {
-        session_id: String,
-        text: String,
-    },
-    AgentPromptWithContext {
-        session_id: String,
-        text: String,
-        uri: String,
-        context: String,
-    },
-    AgentCancel {
-        session_id: String,
-    },
-    /// Agent pane intent: send a message, starting or queueing as needed.
-    AgentSubmit {
-        text: String,
-        transcript: String,
-    },
-    /// Agent pane intent: stop the running turn.
-    AgentStop,
-    /// Agent pane intent: resume follow-ups held after a stop or failure.
-    AgentSendQueued {
-        transcript: String,
-    },
-    /// Agent pane intent: drop follow-ups that were not sent.
-    AgentDiscardQueued,
-    /// Agent pane intent: forget the thread and optionally start a new one.
-    AgentReset {
-        start: bool,
-    },
-    /// Agent pane intent: the pane opened, so resume a saved thread now.
-    AgentPrepare,
-    /// Agent pane intent: what to do about a turn Codex stopped in the middle of
-    /// (`retry`, `continue`, or `dismiss`).
-    AgentResolveInterruption {
-        choice: String,
-        transcript: String,
-    },
-    AgentCloseSession {
-        session_id: String,
-    },
-    AgentArchiveSession {
-        session_id: String,
-    },
-    GenerateCommitMessage {
-        request_id: RequestId,
-        cwd: PathBuf,
-        branch: String,
-        staged_diff: String,
-        recent_commits: String,
-    },
-    AgentForgetSession {
-        session_id: String,
-    },
-    AgentPermissionResponse {
-        request_id: String,
-        option_id: Option<String>,
-    },
-    EditHistory {
-        request_id: RequestId,
-        /// `"workspace"` covers every open file; anything else the active buffer.
-        scope: Option<String>,
-    },
-    EditorInfo(RequestId),
-    OpenPicker(Option<String>, Option<i32>, Vec<Value>),
-    OpenLivePicker(Option<String>, Option<i32>, Vec<Value>, LegacyPickerOptions),
-    OpenLocation {
-        location: plugin::PluginLocation,
-        target: plugin::OpenLocationTarget,
-    },
-    OpenAgentComposer {
-        owner: String,
-        title: Option<String>,
-        id: i32,
-        query: String,
-        history: Vec<String>,
-    },
-    OpenCallbackComposer {
-        owner: String,
-        handle: ComposerHandle,
-        title: Option<String>,
-        query: String,
-        history: Vec<String>,
-    },
-    OpenCallbackInput {
-        owner: String,
-        handle: ComposerHandle,
-        title: String,
-        initial: String,
-    },
-    OpenDynamicPicker {
-        title: Option<String>,
-        id: i32,
-        items: Vec<PickerItem>,
-        options: PickerOptions,
-    },
-    OpenCallbackPicker {
-        owner: String,
-        handle: PickerHandle,
-        title: Option<String>,
-        items: Vec<PickerItem>,
-        options: PickerOptions,
-    },
-    OpenCallbackConfirmation {
-        owner: String,
-        handle: PickerHandle,
-        title: String,
-        message: String,
-        options: crate::ui::ConfirmationOptions,
-    },
-    UpdatePickerItems {
-        id: i32,
-        items: Vec<PickerItem>,
-    },
-    UpdatePickerQuery {
-        id: i32,
-        query: String,
-    },
-    UpdatePickerSelection {
-        id: i32,
-        selection: String,
-    },
-    UpdatePickerStatus {
-        id: i32,
-        status: Option<String>,
-    },
-    UpdatePickerBadges {
-        id: i32,
-        badges: Vec<String>,
-    },
-    UpdatePickerBusy {
-        id: i32,
-        busy: bool,
-    },
-    UpdatePickerPreview {
-        id: i32,
-        preview: Option<PickerPreview>,
-    },
-    ClosePicker {
-        id: i32,
-    },
-    /// The registry stopped `plugin` for the session; tell the user and close
-    /// the dialogs whose callbacks it can no longer answer.
-    PluginQuarantined {
-        plugin: String,
-        stage: String,
-        path: String,
-        diagnostic: String,
-        pickers: Vec<PickerHandle>,
-        composers: Vec<ComposerHandle>,
-    },
-    /// A `request` result did not fit in `plugin`'s free heap, so its callback
-    /// was skipped instead of failing inside the plugin.
-    PluginResultDropped {
-        plugin: String,
-        request: String,
-        needed: usize,
-        available: usize,
-    },
-    BufferInsert {
-        x: usize,
-        y: usize,
-        text: String,
-    },
-    BufferDelete {
-        x: usize,
-        y: usize,
-        length: usize,
-    },
-    BufferReplace {
-        x: usize,
-        y: usize,
-        length: usize,
-        text: String,
-    },
-    GetCursorPosition {
-        request_id: RequestId,
-    },
-    SetCursorPosition {
-        x: usize,
-        y: usize,
-        jump: bool,
-    },
-    GetCursorDisplayColumn {
-        request_id: RequestId,
-    },
-    SetCursorDisplayColumn {
-        column: usize,
-        y: usize,
-    },
-    GetBufferText {
-        request_id: RequestId,
-        start_line: Option<usize>,
-        end_line: Option<usize>,
-    },
-    GetSelection {
-        request_id: RequestId,
-    },
-    GetAgentContext {
-        request_id: RequestId,
-    },
-    OpenScratchBuffer {
-        request_id: RequestId,
-        name: String,
-        text: String,
-        syntax: Option<String>,
-        submit_command: Option<String>,
-        cancel_command: Option<String>,
-    },
-    CloseScratchBuffer {
-        buffer_index: usize,
-    },
-    GetViewportLayout {
-        request_id: RequestId,
-    },
-    GetWindows {
-        request_id: RequestId,
-    },
-    InlayHints {
-        request_id: RequestId,
-        range: Option<Range>,
-    },
-    SetDecorations {
-        namespace: String,
-        decorations: Vec<plugin::Decoration>,
-    },
-    ClearDecorations {
-        namespace: String,
-    },
-    SetGutterSigns {
-        namespace: String,
-        signs: Vec<plugin::GutterSign>,
-    },
-    ClearGutterSigns {
-        namespace: String,
-    },
-    GetConfig {
-        request_id: RequestId,
-        key: Option<String>,
-    },
-    GetPluginStorage {
-        plugin: String,
-        key: String,
-        request_id: RequestId,
-    },
-    SetPluginStorage {
-        plugin: String,
-        key: String,
-        value: serde_json::Value,
-    },
-    GetEditorState {
-        request_id: RequestId,
-    },
-    RestoreEditorState {
-        request_id: RequestId,
-        snapshot: EditorStateSnapshot,
-    },
-    DocumentSymbols {
-        request_id: RequestId,
-        buffer_index: Option<usize>,
-    },
-    ResolveThemeStyle {
-        request_id: RequestId,
-        spec: crate::theme::ThemeStyleSpec,
-    },
-    ListRuntimeAssets {
-        kind: crate::assets::RuntimeAssetKind,
-        request_id: RequestId,
-    },
-    WorkspaceSymbols {
-        request_id: RequestId,
-        query: String,
-    },
-    References {
-        request_id: RequestId,
-        include_declaration: bool,
-    },
-    GetTextDisplayWidth {
-        request_id: RequestId,
-        text: String,
-    },
-    CharIndexToDisplayColumn {
-        request_id: RequestId,
-        x: usize,
-        y: usize,
-    },
-    DisplayColumnToCharIndex {
-        request_id: RequestId,
-        column: usize,
-        y: usize,
-    },
-    IntervalCallback {
-        interval_id: String,
-    },
-    TimeoutCallback {
-        timer_id: String,
-    },
-    CreateOverlay {
-        id: String,
-        config: plugin::OverlayConfig,
-    },
-    UpdateOverlay {
-        id: String,
-        lines: Vec<(String, Style)>,
-    },
-    UpdateOverlayBusy {
-        id: String,
-        busy: bool,
-    },
-    RemoveOverlay {
-        id: String,
-    },
-    CreatePanel {
-        id: String,
-        config: plugin::PanelConfig,
-    },
-    UpdatePanel {
-        id: String,
-        rows: Vec<plugin::PanelRow>,
-    },
-    UpdateTreePanel {
-        id: String,
-        model: plugin::TreePanelModel,
-    },
-    OpenPanelSearch {
-        id: String,
-        initial: String,
-        prefix: String,
-    },
-    UpdatePanelSearch {
-        id: String,
-        status: String,
-    },
-    KeepPanelSearch {
-        id: String,
-    },
-    ClosePanelSearch {
-        id: String,
-    },
-    InvalidateWorkspacePaths {
-        path: String,
-    },
-    CreateTextPanel {
-        id: String,
-        config: plugin::PanelConfig,
-    },
-    UpdateTextPanel {
-        id: String,
-        blocks: Vec<plugin::TextPanelBlock>,
-    },
-    SetTextPanelActions {
-        id: String,
-        actions: Vec<plugin::TextPanelHeaderAction>,
-    },
-    AppendTextPanel {
-        id: String,
-        block_id: String,
-        delta: String,
-    },
-    FocusTextPanelComposer {
-        id: String,
-    },
-    SetTextPanelComposerState {
-        id: String,
-        enabled: bool,
-        status: Option<String>,
-    },
-    EnterTextPanelContext {
-        id: String,
-        placeholder: String,
-        options: plugin::TextPanelContextOptions,
-    },
-    ExitTextPanelContext {
-        id: String,
-    },
-    SetTextPanelPreview {
-        id: String,
-        preview: Option<plugin::TextPanelPreview>,
-    },
-    SetTextPanelComposerHistory {
-        id: String,
-        history: Vec<String>,
-    },
-    SetTextPanelStatus {
-        id: String,
-        status: Option<plugin::TextPanelStatus>,
-    },
-    ClearTextPanelComposer {
-        id: String,
-    },
-    SelectPanelRow {
-        id: String,
-        row_id: String,
-    },
-    FocusPanel {
-        id: String,
-    },
-    RestorePanelFocus {
-        id: String,
-    },
-    FocusEditor,
-    SetPanelVisible {
-        id: String,
-        visible: bool,
-    },
-    ClosePanel {
-        id: String,
-    },
-    OpenWorkspace {
-        id: String,
-        config: plugin::WorkspaceConfig,
-    },
-    UpdateWorkspace {
-        id: String,
-        model: plugin::WorkspaceModel,
-    },
-    CloseWorkspace {
-        id: String,
-    },
-    CreateWindowBar {
-        id: String,
-        config: plugin::WindowBarConfig,
-    },
-    UpdateWindowBar {
-        id: String,
-        window_id: u64,
-        segments: Vec<plugin::WindowBarSegment>,
-    },
-    CloseWindowBar {
-        id: String,
-        window_id: Option<u64>,
-    },
-    ListDirectory {
-        path: String,
-        request_id: RequestId,
-    },
-    DirectoryListed {
-        request_id: RequestId,
-        payload: Value,
-    },
-    SearchWorkspacePaths {
-        path: String,
-        query: String,
-        directories_only: bool,
-        request_id: RequestId,
-    },
-    WorkspacePathsSearched {
-        request_id: RequestId,
-        payload: Value,
-    },
-    SearchWorkspaceContent {
-        options: workspace_search::Options,
-        request_id: RequestId,
-    },
-    WorkspaceSearchFirstMatch {
-        request_id: RequestId,
-        item: Value,
-    },
-    WorkspaceContentSearched {
-        request_id: RequestId,
-        payload: Value,
-    },
-    CancelWorkspaceSearch {
-        request_id: RequestId,
-    },
-    GetGitStatus {
-        path: String,
-        request_id: RequestId,
-    },
-    GitStatusLoaded {
-        request_id: RequestId,
-        payload: Value,
-    },
-    CancelGitStatus {
-        request_id: RequestId,
-    },
-    SetPanelStatus {
-        id: String,
-        status: String,
-    },
-    FileOperation {
-        operation: Value,
-        request_id: RequestId,
-    },
-    WatchDirectory {
-        path: String,
-        watch_id: i32,
-        recursive: bool,
-        interval_ms: u64,
-    },
-    UnwatchDirectory {
-        watch_id: i32,
-    },
-    CompanionCall {
-        owner: String,
-        method: String,
-        params: Value,
-        timeout_ms: Option<u64>,
-        request_id: RequestId,
-    },
-    DocumentSnapshot {
-        path: Option<String>,
-        request_id: RequestId,
-    },
-    DocumentApply {
-        owner: String,
-        path: Option<String>,
-        expected_revision: u64,
-        label: String,
-        edits: Vec<plugin::DocumentEdit>,
-        request_id: RequestId,
-    },
-    DocumentUndo {
-        owner: String,
-        path: Option<String>,
-        transaction_id: String,
-        request_id: RequestId,
-    },
-}
-
-impl PluginRequest {
-    /// Variant name used by the `RED_PERF` instrumentation.
-    pub(crate) fn label(&self) -> &'static str {
-        match self {
-            Self::Action(_) => "Action",
-            Self::AgentModelRequest { .. } => "AgentModelRequest",
-            Self::AgentSessionRequest { .. } => "AgentSessionRequest",
-            Self::AgentSessionPreview { .. } => "AgentSessionPreview",
-            Self::SetTextPanelHeaderDetail { .. } => "SetTextPanelHeaderDetail",
-            Self::AgentNewSession { .. } => "AgentNewSession",
-            Self::AgentResumeSession { .. } => "AgentResumeSession",
-            Self::AgentSwitchSession { .. } => "AgentSwitchSession",
-            Self::AgentPrompt { .. } => "AgentPrompt",
-            Self::AgentPromptWithContext { .. } => "AgentPromptWithContext",
-            Self::AgentCancel { .. } => "AgentCancel",
-            Self::AgentSubmit { .. } => "AgentSubmit",
-            Self::AgentStop => "AgentStop",
-            Self::AgentSendQueued { .. } => "AgentSendQueued",
-            Self::AgentDiscardQueued => "AgentDiscardQueued",
-            Self::AgentReset { .. } => "AgentReset",
-            Self::AgentPrepare => "AgentPrepare",
-            Self::AgentResolveInterruption { .. } => "AgentResolveInterruption",
-            Self::AgentCloseSession { .. } => "AgentCloseSession",
-            Self::AgentArchiveSession { .. } => "AgentArchiveSession",
-            Self::GenerateCommitMessage { .. } => "GenerateCommitMessage",
-            Self::AgentForgetSession { .. } => "AgentForgetSession",
-            Self::AgentPermissionResponse { .. } => "AgentPermissionResponse",
-            Self::EditHistory { .. } => "EditHistory",
-            Self::EditorInfo(_) => "EditorInfo",
-            Self::OpenPicker(..) => "OpenPicker",
-            Self::OpenLivePicker(..) => "OpenLivePicker",
-            Self::OpenLocation { .. } => "OpenLocation",
-            Self::OpenAgentComposer { .. } => "OpenAgentComposer",
-            Self::OpenCallbackComposer { .. } => "OpenCallbackComposer",
-            Self::OpenCallbackInput { .. } => "OpenCallbackInput",
-            Self::OpenDynamicPicker { .. } => "OpenDynamicPicker",
-            Self::OpenCallbackPicker { .. } => "OpenCallbackPicker",
-            Self::OpenCallbackConfirmation { .. } => "OpenCallbackConfirmation",
-            Self::UpdatePickerItems { .. } => "UpdatePickerItems",
-            Self::UpdatePickerQuery { .. } => "UpdatePickerQuery",
-            Self::UpdatePickerSelection { .. } => "UpdatePickerSelection",
-            Self::UpdatePickerStatus { .. } => "UpdatePickerStatus",
-            Self::UpdatePickerBadges { .. } => "UpdatePickerBadges",
-            Self::UpdatePickerBusy { .. } => "UpdatePickerBusy",
-            Self::UpdatePickerPreview { .. } => "UpdatePickerPreview",
-            Self::ClosePicker { .. } => "ClosePicker",
-            Self::PluginQuarantined { .. } => "PluginQuarantined",
-            Self::PluginResultDropped { .. } => "PluginResultDropped",
-            Self::BufferInsert { .. } => "BufferInsert",
-            Self::BufferDelete { .. } => "BufferDelete",
-            Self::BufferReplace { .. } => "BufferReplace",
-            Self::GetCursorPosition { .. } => "GetCursorPosition",
-            Self::SetCursorPosition { .. } => "SetCursorPosition",
-            Self::GetCursorDisplayColumn { .. } => "GetCursorDisplayColumn",
-            Self::SetCursorDisplayColumn { .. } => "SetCursorDisplayColumn",
-            Self::GetBufferText { .. } => "GetBufferText",
-            Self::GetSelection { .. } => "GetSelection",
-            Self::GetAgentContext { .. } => "GetAgentContext",
-            Self::OpenScratchBuffer { .. } => "OpenScratchBuffer",
-            Self::CloseScratchBuffer { .. } => "CloseScratchBuffer",
-            Self::GetViewportLayout { .. } => "GetViewportLayout",
-            Self::GetWindows { .. } => "GetWindows",
-            Self::InlayHints { .. } => "InlayHints",
-            Self::SetDecorations { .. } => "SetDecorations",
-            Self::ClearDecorations { .. } => "ClearDecorations",
-            Self::SetGutterSigns { .. } => "SetGutterSigns",
-            Self::ClearGutterSigns { .. } => "ClearGutterSigns",
-            Self::GetConfig { .. } => "GetConfig",
-            Self::GetPluginStorage { .. } => "GetPluginStorage",
-            Self::SetPluginStorage { .. } => "SetPluginStorage",
-            Self::GetEditorState { .. } => "GetEditorState",
-            Self::RestoreEditorState { .. } => "RestoreEditorState",
-            Self::DocumentSymbols { .. } => "DocumentSymbols",
-            Self::ResolveThemeStyle { .. } => "ResolveThemeStyle",
-            Self::ListRuntimeAssets { .. } => "ListRuntimeAssets",
-            Self::WorkspaceSymbols { .. } => "WorkspaceSymbols",
-            Self::References { .. } => "References",
-            Self::GetTextDisplayWidth { .. } => "GetTextDisplayWidth",
-            Self::CharIndexToDisplayColumn { .. } => "CharIndexToDisplayColumn",
-            Self::DisplayColumnToCharIndex { .. } => "DisplayColumnToCharIndex",
-            Self::IntervalCallback { .. } => "IntervalCallback",
-            Self::TimeoutCallback { .. } => "TimeoutCallback",
-            Self::CompanionCall { .. } => "CompanionCall",
-            Self::DocumentSnapshot { .. } => "DocumentSnapshot",
-            Self::DocumentApply { .. } => "DocumentApply",
-            Self::DocumentUndo { .. } => "DocumentUndo",
-            Self::CreateOverlay { .. } => "CreateOverlay",
-            Self::UpdateOverlay { .. } => "UpdateOverlay",
-            Self::UpdateOverlayBusy { .. } => "UpdateOverlayBusy",
-            Self::RemoveOverlay { .. } => "RemoveOverlay",
-            Self::CreatePanel { .. } => "CreatePanel",
-            Self::UpdatePanel { .. } => "UpdatePanel",
-            Self::UpdateTreePanel { .. } => "UpdateTreePanel",
-            Self::OpenPanelSearch { .. } => "OpenPanelSearch",
-            Self::UpdatePanelSearch { .. } => "UpdatePanelSearch",
-            Self::KeepPanelSearch { .. } => "KeepPanelSearch",
-            Self::ClosePanelSearch { .. } => "ClosePanelSearch",
-            Self::InvalidateWorkspacePaths { .. } => "InvalidateWorkspacePaths",
-            Self::CreateTextPanel { .. } => "CreateTextPanel",
-            Self::UpdateTextPanel { .. } => "UpdateTextPanel",
-            Self::SetTextPanelActions { .. } => "SetTextPanelActions",
-            Self::AppendTextPanel { .. } => "AppendTextPanel",
-            Self::FocusTextPanelComposer { .. } => "FocusTextPanelComposer",
-            Self::SetTextPanelComposerState { .. } => "SetTextPanelComposerState",
-            Self::EnterTextPanelContext { .. } => "EnterTextPanelContext",
-            Self::ExitTextPanelContext { .. } => "ExitTextPanelContext",
-            Self::SetTextPanelPreview { .. } => "SetTextPanelPreview",
-            Self::SetTextPanelComposerHistory { .. } => "SetTextPanelComposerHistory",
-            Self::SetTextPanelStatus { .. } => "SetTextPanelStatus",
-            Self::ClearTextPanelComposer { .. } => "ClearTextPanelComposer",
-            Self::SelectPanelRow { .. } => "SelectPanelRow",
-            Self::FocusPanel { .. } => "FocusPanel",
-            Self::RestorePanelFocus { .. } => "RestorePanelFocus",
-            Self::FocusEditor => "FocusEditor",
-            Self::SetPanelVisible { .. } => "SetPanelVisible",
-            Self::ClosePanel { .. } => "ClosePanel",
-            Self::OpenWorkspace { .. } => "OpenWorkspace",
-            Self::UpdateWorkspace { .. } => "UpdateWorkspace",
-            Self::CloseWorkspace { .. } => "CloseWorkspace",
-            Self::CreateWindowBar { .. } => "CreateWindowBar",
-            Self::UpdateWindowBar { .. } => "UpdateWindowBar",
-            Self::CloseWindowBar { .. } => "CloseWindowBar",
-            Self::ListDirectory { .. } => "ListDirectory",
-            Self::DirectoryListed { .. } => "DirectoryListed",
-            Self::SearchWorkspacePaths { .. } => "SearchWorkspacePaths",
-            Self::WorkspacePathsSearched { .. } => "WorkspacePathsSearched",
-            Self::SearchWorkspaceContent { .. } => "SearchWorkspaceContent",
-            Self::WorkspaceSearchFirstMatch { .. } => "WorkspaceSearchFirstMatch",
-            Self::WorkspaceContentSearched { .. } => "WorkspaceContentSearched",
-            Self::CancelWorkspaceSearch { .. } => "CancelWorkspaceSearch",
-            Self::GetGitStatus { .. } => "GetGitStatus",
-            Self::GitStatusLoaded { .. } => "GitStatusLoaded",
-            Self::CancelGitStatus { .. } => "CancelGitStatus",
-            Self::SetPanelStatus { .. } => "SetPanelStatus",
-            Self::FileOperation { .. } => "FileOperation",
-            Self::WatchDirectory { .. } => "WatchDirectory",
-            Self::UnwatchDirectory { .. } => "UnwatchDirectory",
-        }
-    }
-}
-
 #[derive(Debug)]
 /// Low-level terminal painting command retained for plugin compatibility.
 pub enum RenderCommand {
@@ -2415,10 +1439,6 @@ pub enum RenderCommand {
     },
 }
 
-#[allow(unused)]
-/// JSON-compatible result returned to a synchronous plugin request.
-pub struct PluginResponse(serde_json::Value);
-
 struct DirectoryWatcher {
     path: String,
     snapshot: Value,
@@ -2427,872 +1447,10 @@ struct DirectoryWatcher {
     interval: Duration,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-/// Direction in which an editor search traverses the buffer.
-pub enum SearchDirection {
-    /// Search toward the end of the buffer.
-    Forward,
-    /// Search toward the beginning of the buffer.
-    Backward,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-/// Case transformation applied by an editor action.
-pub enum CaseTransform {
-    /// Convert cased characters to lowercase.
-    Lower,
-    /// Convert cased characters to uppercase.
-    Upper,
-    /// Invert the case of each cased character.
-    Toggle,
-}
-
-impl SearchDirection {
-    fn opposite(self) -> Self {
-        match self {
-            Self::Forward => Self::Backward,
-            Self::Backward => Self::Forward,
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-pub enum PickerCallbackKind {
-    Selected,
-    Cancelled,
-    Changed,
-    Query,
-    Action,
-}
-
-impl PickerCallbackKind {
-    pub(crate) const fn is_terminal(self) -> bool {
-        matches!(self, Self::Selected | Self::Cancelled)
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-pub enum PickerCallback {
-    Selected(PickerItem),
-    Cancelled,
-    Changed(PickerItem),
-    Query(String),
-    Action {
-        action: String,
-        item: Option<PickerItem>,
-        query: String,
-    },
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-pub enum ComposerCallbackKind {
-    Submitted,
-    Cancelled,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
-pub enum ComposerCallback {
-    Submitted(String),
-    Cancelled,
-}
-
-impl ComposerCallback {
-    pub(crate) const fn kind(&self) -> ComposerCallbackKind {
-        match self {
-            Self::Submitted(_) => ComposerCallbackKind::Submitted,
-            Self::Cancelled => ComposerCallbackKind::Cancelled,
-        }
-    }
-}
-
-impl PickerCallback {
-    pub(crate) const fn kind(&self) -> PickerCallbackKind {
-        match self {
-            Self::Selected(_) => PickerCallbackKind::Selected,
-            Self::Cancelled => PickerCallbackKind::Cancelled,
-            Self::Changed(_) => PickerCallbackKind::Changed,
-            Self::Query(_) => PickerCallbackKind::Query,
-            Self::Action { .. } => PickerCallbackKind::Action,
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-/// Semantic editor operation produced by keymaps, commands, UI, or plugins.
-///
-/// Actions describe intent but do not mutate state themselves. [`Editor`]
-/// serializes their execution through its event loop and canonical edit
-/// transaction boundary.
-pub enum Action {
-    /// Starts an editor-owned pointer gesture in terminal-cell coordinates.
-    MousePress {
-        column: u16,
-        row: u16,
-        modifiers: KeyModifiers,
-    },
-    /// Extends or releases the editor's captured pointer gesture.
-    MouseDrag {
-        column: u16,
-        row: u16,
-        finish: bool,
-    },
-    Quit(bool),
-    Save,
-    /// Overwrites the backing file after an explicit `:w!` or conflict confirmation.
-    ForceSave,
-    SaveAll,
-    /// Writes every modified buffer, overwriting changed files, after `:wqa!` or `:xa!`.
-    ForceSaveAll,
-    SaveAs(String),
-    /// Overwrites an explicitly selected destination after `:w! {file}`.
-    ForceSaveAs(String),
-    /// Shows the backing file beside the current buffer as a unified conflict diff.
-    CompareFileOnDisk,
-    EnterMode(Mode),
-    RestoreLastVisualSelection,
-    /// Opens a bounded inline edit for the enclosing function or exact selection.
-    InlineAssist,
-    /// Adds a temporary sample annotation for the current line or visual range.
-    AddSampleInlineComment,
-    /// Clears the current buffer's session-local inline annotations.
-    ClearInlineComments,
-    /// Shows the full annotation at the cursor.
-    ShowInlineComment,
-    /// Dismisses the selected annotation without changing source text.
-    DismissInlineComment,
-    NextInlineComment,
-    PreviousInlineComment,
-    NextOverlappingInlineComment,
-    PreviousOverlappingInlineComment,
-    /// Opens a live Agent-owned source annotation selected from transcript prose.
-    #[serde(skip)]
-    OpenAgentAnnotation(uuid::Uuid),
-    #[serde(skip)]
-    OpenInlineComment(uuid::Uuid),
-    #[serde(skip)]
-    FocusInlineComment(uuid::Uuid),
-    #[serde(skip)]
-    ChooseInlineComment(uuid::Uuid),
-    #[serde(skip)]
-    NavigateInlineCommentCard {
-        id: uuid::Uuid,
-        backwards: bool,
-    },
-    #[serde(skip)]
-    RefineInlineComment(uuid::Uuid),
-    #[serde(skip)]
-    ResolveInlineComment(uuid::Uuid),
-    #[serde(skip)]
-    DismissInlineCommentById(uuid::Uuid),
-    /// Starts a new discussion about the exact opened annotation.
-    #[serde(skip)]
-    AskInlineComment {
-        id: uuid::Uuid,
-        in_agent: bool,
-    },
-    #[serde(skip)]
-    NavigateOverlappingInlineComment {
-        id: uuid::Uuid,
-        backwards: bool,
-        open: bool,
-    },
-    /// Submits the current inline instruction.
-    SubmitInlineAssist(String),
-    /// Closes an empty prompt, confirms an unsent draft, or hides a running request.
-    HideInlineAssist,
-    SaveInlineAssistDraft,
-    DiscardInlineAssistDraft,
-    /// Compatibility alias for the unified InlineHistory surface.
-    OpenInlineActivity,
-    RestoreInlineAssistAnnotations,
-    OpenInlineJob(String),
-    /// Reopens the most recent background completion, even after its notice expires.
-    OpenLatestInlineCompletion,
-    OpenInlineCompletion(String),
-    ApplyPendingInlineAssist,
-    /// Approval emitted only by a request-bound code-edit review.
-    #[serde(skip)]
-    ApplyReviewedInlineAssist(String),
-    #[serde(skip)]
-    ViewInlineChanges {
-        request_id: String,
-        hunk: usize,
-    },
-    #[serde(skip)]
-    UndoInlineChange(String),
-    RejectPendingInlineAssist,
-    /// Cancels and destroys the ephemeral inline session.
-    CancelInlineAssist,
-    /// Leaves refinement and returns to the applied-result controls.
-    CancelInlineAssistRefine,
-    /// Keeps the unsaved inline edit and closes its ephemeral session.
-    KeepInlineAssist,
-    /// Undoes the latest inline-assist transaction.
-    UndoInlineAssist,
-    /// Opens a follow-up prompt scoped to the current inline result.
-    RefineInlineAssist,
-    /// Reads the full retained answer without closing its inline session.
-    ViewInlineAssistAnswer,
-    /// Hands the edited range and discussion to the full Agent workflow.
-    EscalateInlineAssist,
-    StageInlineAssistHandoff {
-        request_id: Option<String>,
-        #[serde(default)]
-        comment_followup: Option<Box<crate::inline_history::InlineCommentContext>>,
-        prompt: String,
-        expected_draft: Option<plugin::panel::TextPanelDraftRevision>,
-    },
-    ViewInlineAgentChanges {
-        request_id: String,
-        outcome: usize,
-        change: usize,
-    },
-    EnterSearch(SearchDirection),
-
-    Undo,
-    Redo,
-    SelectPreviousUndoBranch,
-    SelectNextUndoBranch,
-    RevertTransaction(String),
-    /// The user's answer about an agent edit to a buffer with unsaved changes.
-    AgentUnsavedEditChoice(AgentUnsavedChoice),
-    RepeatLastChange,
-    PlayMacro(char),
-    SetMark(char),
-    JumpToMark {
-        mark: char,
-        linewise: bool,
-    },
-    Substitute(SubstituteCommand),
-    ConfirmSubstitute(SubstituteDecision),
-    SetMacroRegister {
-        register: char,
-        keys: String,
-    },
-    PrintRegisters,
-    InsertString(String),
-    InsertPastedText(String),
-
-    FindNext,
-    FindPrevious,
-    FindCharForward {
-        target: char,
-        count: u16,
-    },
-    TillCharForward {
-        target: char,
-        count: u16,
-    },
-    FindCharBackward {
-        target: char,
-        count: u16,
-    },
-    TillCharBackward {
-        target: char,
-        count: u16,
-    },
-    RepeatCharSearch(u16),
-    RepeatCharSearchOpposite(u16),
-    RepeatSearch,
-    RepeatSearchOpposite,
-    CommitSearch,
-    CancelSearch,
-    ClearSearchHighlight,
-    SearchWordUnderCursor,
-    SelectNextOccurrence,
-    AddCursorUp,
-    AddCursorDown,
-    #[serde(skip)]
-    ToggleMultiCursorExtendMode,
-    #[serde(skip)]
-    ExtendMultiSelectionLeft,
-    #[serde(skip)]
-    ExtendMultiSelectionRight,
-    #[serde(skip)]
-    ExtendMultiSelectionWordForward,
-    #[serde(skip)]
-    ExtendMultiSelectionWordEnd,
-    #[serde(skip)]
-    ExtendMultiSelectionLineStart,
-    #[serde(skip)]
-    ExtendMultiSelectionLineEnd,
-    #[serde(skip)]
-    InvertMultiSelection,
-    #[serde(skip)]
-    SelectPreviousOccurrence,
-    #[serde(skip)]
-    SkipMultiSelection,
-    #[serde(skip)]
-    RemoveActiveMultiSelection,
-    #[serde(skip)]
-    ChangeMultiSelection,
-    #[serde(skip)]
-    InsertAtMultiSelectionStart,
-    #[serde(skip)]
-    AppendAtMultiSelectionEnd,
-    #[serde(skip)]
-    DeleteMultiSelection,
-    #[serde(skip)]
-    DeleteMultiSelectionBlackHole,
-    #[serde(skip)]
-    PasteAfterMultiSelection,
-    #[serde(skip)]
-    PasteBeforeMultiSelection,
-    #[serde(skip)]
-    YankMultiSelection,
-    #[serde(skip)]
-    ClearMultiSelection,
-
-    MoveUp,
-    MoveDown,
-    MoveLeft,
-    MoveRight,
-    MoveToLineEnd,
-    MoveToLineStart,
-    MoveToFirstLineChar,
-    MoveToLastLineChar,
-    MoveToViewportTop(u16),
-    MoveToViewportMiddle,
-    MoveToViewportBottom(u16),
-    MoveScreenLineUp,
-    MoveScreenLineDown,
-    MoveToScreenLineEnd,
-    MoveToScreenLineStart,
-    MoveToScreenLineFirstNonBlank,
-    MoveLineToViewportCenter,
-    MoveLineToViewportBottom,
-    MoveToBottom,
-    MoveToTop,
-    MoveTo(usize, usize),
-    MoveToFilePos(String, usize, usize),
-    OpenLocation(plugin::PluginLocation, plugin::OpenLocationTarget),
-    OpenExternalUrl(String),
-    /// Follows the Markdown link at the source cursor without requiring an LSP.
-    FollowLink,
-    /// Opens a Markdown link in a dedicated, reusable destination split.
-    FollowLinkInSplit,
-    /// Releases the current Markdown pane's destination without closing it.
-    ClearLinkDestination,
-    /// Toggles the Markdown task marker on the current source line.
-    ToggleMarkdownTask,
-    MoveToNextWord,
-    MoveToPreviousWord,
-    MoveToNextBigWord,
-    MoveToNextWordEnd,
-    MoveToPreviousWordEnd,
-    MoveToNextBigWordEnd,
-    MoveToPreviousBigWord,
-    MoveToPreviousBigWordEnd,
-    MoveToNextParagraph,
-    MoveToPreviousParagraph,
-    MoveToNextSentence,
-    MoveToPreviousSentence,
-    MoveToNextCall,
-    MoveToPreviousCall,
-    MoveToNextFunction,
-    MoveToPreviousFunction,
-    MoveToNextClass,
-    MoveToPreviousClass,
-    MoveToFilePercent(usize),
-    MatchitForward,
-    MatchitBackward,
-    MatchitPreviousUnmatched,
-    MatchitNextUnmatched,
-    MatchitSelectAround,
-
-    PageDown,
-    PageUp,
-    HalfPageDown(u16),
-    HalfPageUp(u16),
-    /// Scrolls the view up by `[count]` lines (default 1) and leaves the cursor
-    /// in place until it would leave the screen.
-    ScrollLineUp(u16),
-    /// Scrolls the view down by `[count]` lines (default 1). `Ctrl-E` stays the
-    /// file tree; the default binding is `Alt-e`.
-    ScrollLineDown(u16),
-    ScrollUp,
-    ScrollDown,
-    ScrollViewLeft,
-    ScrollViewRight,
-    ScrollViewHalfPageLeft,
-    ScrollViewHalfPageRight,
-    ScrollCursorToViewStart,
-    ScrollCursorToViewEnd,
-    ToggleWrap,
-    SetWrap(bool),
-    ToggleMarkdownTables,
-    /// Shows or hides inline Markdown syntax when measuring wrapped lines.
-    ToggleMarkdownConceal,
-    SetRelativeLineNumbers(bool),
-
-    DeletePreviousChar,
-    DeleteCharAtCursorPos,
-    DeleteCurrentLine,
-    DeleteCurrentLines(u16),
-    DeleteLineAt(usize),
-    DeleteCharAt(usize, usize),
-    DeleteRange(usize, usize, usize, usize),
-    DeleteTextRange(TextRange),
-    ChangeTextRange(TextRange),
-    YankTextRange(TextRange),
-    DeleteLinewiseRange(TextRange),
-    ChangeLinewiseRange(TextRange),
-    YankLinewiseRange(TextRange),
-    ChangeCurrentLine,
-    ChangeCurrentLines(u16),
-    DeleteWord,
-    DeleteToLineEnd(u16),
-    ChangeToLineEnd(u16),
-    YankToLineEnd(u16),
-    DeletePreviousChars(u16),
-    ChangeCharsAtCursor(u16),
-    JoinLines(u16),
-    JoinLinesKeepSpaces(u16),
-    JoinLinesInRange {
-        start_line: usize,
-        end_line: usize,
-        keep_spaces: bool,
-    },
-    ToggleCharCase(u16),
-    SwapNextParameter,
-    SwapPreviousParameter,
-    SwapNextFunction,
-    SwapPreviousFunction,
-    StartCommentOperator(u16),
-    ToggleCommentLines(u16),
-    ToggleCommentRange(TextRange),
-    ToggleCommentSelection,
-    StartFormatOperator(u16),
-    FormatTextRange(TextRange),
-    FormatSelection,
-    StartLowercaseOperator(u16),
-    StartUppercaseOperator(u16),
-    StartToggleCaseOperator(u16),
-    TransformTextRange {
-        range: TextRange,
-        transform: CaseTransform,
-    },
-    TransformSelection(CaseTransform),
-    ReplaceSelection(char),
-
-    InsertNewLine,
-    InsertCharAtCursorPos(char),
-    InsertLineAt(usize, Option<String>),
-    InsertLineBelowCursor,
-    InsertLineAtCursor,
-    InsertTab,
-
-    ReplaceCharsAtCursor {
-        character: char,
-        count: u16,
-    },
-
-    ReplaceLineAt(usize, String),
-
-    IndentLine,
-    IndentSelection(u16),
-    UnindentLine,
-    UnindentSelection(u16),
-
-    GoToLine(usize),
-    GoToDefinition,
-    /// Code-reading command. The string is a small verb such as `toggle` or `follow`.
-    ExploreCommand(String),
-
-    JumpBack,
-    JumpForward,
-
-    DumpHistory,
-    DumpBuffer,
-    DumpDiagnostics,
-    DumpCapabilities,
-    DumpTimers,
-    DoPing,
-    Command(String),
-    /// Executes one non-interactive built-in Ex command over a stable buffer-ID snapshot.
-    BufferDo {
-        command: String,
-        start: Option<u64>,
-        end: Option<u64>,
-    },
-    PluginCommand(String),
-    SetCursor(usize, usize),
-    SetWaitingKey(Box<KeyAction>),
-    /// Opens an empty, unnamed buffer in the active editor window.
-    NewBuffer,
-    /// Switches to the existing buffer selected by its stable process-local identity.
-    OpenBufferById(u64),
-    OpenBuffer(String),
-    /// Assigns a file path to the current buffer without writing it to disk.
-    SetBufferName(String),
-    OpenFile(String),
-    ReloadFile(bool),
-
-    NextBuffer,
-    PreviousBuffer,
-    /// Displays open buffers, stable numbers, active state, and unsaved markers.
-    ListBuffers,
-    /// Switches to the most recently used other buffer.
-    AlternateBuffer,
-    DeleteBuffer(bool),
-    FilePicker,
-    CommandPalette,
-    /// Opens contextual, searchable keyboard help without replacing the active surface.
-    KeyboardShortcuts,
-    OpenSyntaxPicker,
-    SetSyntax(String),
-    OpenWhatsNew,
-    UpdateRed,
-    OpenLearn,
-    StartLearnLesson,
-    StartLearnLessonAt(String),
-    ExitLearnLesson,
-    RestartLearnLesson,
-    FinishLearnLesson,
-    OpenWelcome,
-    DismissWelcome,
-    StartTutorial(TutorialTrack),
-    ResumeTutorial,
-    AdvanceTutorial,
-    ExitTutorial,
-    DismissTutorialDemo,
-    AcceptTutorialProposal,
-    RejectTutorialProposal,
-    CreateStarterConfig,
-    OpenStatuslineManager,
-    OpenDiagnosticsPicker,
-    OpenErrorDiagnosticsPicker,
-    PreviewStatuslineLayout(StatuslineConfig),
-    SaveStatuslineLayout(StatuslineConfig),
-    CancelStatuslineLayout(StatuslineConfig),
-    ConfigDiagnostics,
-    PluginStatus,
-    ReloadLanguages,
-    ShowDialog,
-    CloseDialog,
-    OpenInlineHistory,
-    InlineHistoryAction(crate::inline_history::HistoryAction),
-    ClearDiagnostics(String, Vec<usize>),
-    RefreshDiagnostics,
-    Refresh,
-    ShowLineDiagnostics,
-    NextDiagnostic,
-    PreviousDiagnostic,
-    Hover,
-    ExecuteLspCommand(Box<LspCommand>),
-    FormatDocument,
-    CodeAction,
-    SignatureHelp,
-    StartRename,
-    RenameSymbol(String),
-    ApplyLspWorkspaceEdit {
-        documents: Vec<LspDocumentEdit>,
-        expected_revisions: Vec<(String, u64)>,
-        command: Option<Box<LspCommand>>,
-        label: String,
-        source: Option<LspRequestSource>,
-    },
-    ApplyLspWorkspaceEditOperations {
-        operations: Vec<LspWorkspaceEditOperation>,
-        expected_revisions: Vec<(String, u64)>,
-        command: Option<Box<LspCommand>>,
-        label: String,
-        response: Option<Box<LspServerRequest>>,
-        save_after_uri: Option<String>,
-        save_as: Option<String>,
-        save_previous_file: Option<String>,
-        source: Option<LspRequestSource>,
-    },
-    CompleteLspFormatSave {
-        buffer_id: BufferId,
-        uri: String,
-        save_as: Option<String>,
-        previous_file: Option<String>,
-        warning: Option<String>,
-    },
-    RetryLspFormatSave {
-        buffer_id: BufferId,
-        uri: String,
-        save_as: Option<String>,
-        previous_file: Option<String>,
-    },
-    RestoreLspFormatSave {
-        buffer_id: BufferId,
-        uri: String,
-        previous_file: Option<String>,
-        warning: String,
-    },
-    RespondLspWorkspaceEdit {
-        request: Box<LspServerRequest>,
-        applied: bool,
-        failure_reason: Option<String>,
-    },
-    Print(String),
-    PrintWarning(String),
-    OpenMessages,
-    OpenTasks,
-    PublishIssue {
-        owner: String,
-        key: String,
-        message: String,
-        remedy: String,
-    },
-    ResolveIssue {
-        owner: String,
-        key: String,
-    },
-    MessageHistory(MessageAction),
-    /// Executes an explicit user-entered Ex shell command outside plugin APIs.
-    #[serde(skip)]
-    RunShell(String),
-    /// Filters an explicitly selected Ex line range through the user's shell.
-    #[serde(skip)]
-    RunShellFilter {
-        command: String,
-        start_line: usize,
-        end_line: usize,
-    },
-    /// Interrupts the shell command currently selected in message history.
-    #[serde(skip)]
-    CancelShellCommand,
-
-    OpenTextPanelTurnActions,
-    CopyTextPanelTurn {
-        panel_id: String,
-        prompt_id: String,
-        part: plugin::panel::TextPanelTurnPart,
-    },
-    ReuseTextPanelPrompt {
-        panel_id: String,
-        prompt_id: String,
-        expected_draft: Option<plugin::panel::TextPanelDraftRevision>,
-    },
-    OpenPicker(Option<String>, Vec<String>, Option<i32>),
-    OpenLivePicker(
-        Option<String>,
-        Vec<String>,
-        Option<i32>,
-        LegacyPickerOptions,
-    ),
-    Picked(String, Option<i32>),
-    RecordPickerHistory {
-        key: String,
-        query: String,
-    },
-    PreviewTheme(String),
-    SetTheme(String),
-    Suspend,
-
-    Yank,
-    YankCurrentLine,
-    YankCurrentLines(u16),
-    Delete,
-    ChangeSelection,
-    Paste,
-    PasteBefore,
-    InsertBlock,
-
-    InsertText {
-        x: usize,
-        y: usize,
-        content: Content,
-    },
-    BufferText(Value),
-
-    RequestCompletion,
-    Copilot(String),
-    CopilotEnableAndSignIn,
-    RequestInlineCompletion,
-    AcceptInlineCompletion,
-    DismissInlineCompletion,
-    CopilotFinishSignIn(Value),
-    CopilotCopySignInCode(String),
-    CopilotRetrySignIn,
-    CopilotDismissSignIn,
-    CopilotRespond {
-        id: Value,
-        result: Value,
-    },
-    RequestCompletionWithTrigger(char),
-    ApplyCompletion {
-        item: Box<CompletionResponseItem>,
-        commit_character: Option<char>,
-    },
-    /// Applies a selected item after its deferred language-server fields arrive.
-    #[serde(skip)]
-    ApplyResolvedCompletion {
-        item: Box<CompletionResponseItem>,
-        commit_character: Option<char>,
-    },
-    /// Advances to the next editable language-server snippet placeholder.
-    #[serde(skip)]
-    NextSnippetPlaceholder,
-    /// Returns to the preceding editable language-server snippet placeholder.
-    #[serde(skip)]
-    PreviousSnippetPlaceholder,
-    /// Removes the currently selected snippet placeholder without leaving insert mode.
-    #[serde(skip)]
-    DeleteSnippetPlaceholder,
-    ShowProgress(ProgressParams),
-    NotifyPlugins(String, Value),
-    NotifyPlugin(String, String, Value),
-    NotifyPicker(PickerHandle, Box<PickerCallback>),
-    NotifyComposer(ComposerHandle, Box<ComposerCallback>),
-    ResolvePluginRequest(i64, Value),
-    ViewLogs,
-    ListPlugins,
-    PluginManagerSelect(String),
-    PluginManagerCatalogLoaded {
-        catalog_url: String,
-        packages: Vec<plugin::catalog::CatalogPackage>,
-        error: Option<String>,
-    },
-    PluginManagerCatalogConsent {
-        catalog_url: String,
-        package: Box<plugin::catalog::CatalogPackage>,
-    },
-    PluginManagerTrustConsent(String),
-    PluginManagerTrustConfirmed {
-        package: String,
-        digests: BTreeMap<String, String>,
-    },
-    PluginManagerCatalogInstall {
-        catalog_url: String,
-        package: Box<plugin::catalog::CatalogPackage>,
-        trust_native_grammars: bool,
-    },
-    PluginManagerInstall(String),
-    PluginManagerAction(String),
-    PluginManagerFinished {
-        message: String,
-        reload_languages: bool,
-        restart_plugins: bool,
-    },
-
-    // Window management actions
-    SplitHorizontal,
-    SplitVertical,
-    /// Creates a horizontal split containing a fresh unnamed buffer.
-    SplitHorizontalNewBuffer,
-    /// Creates a vertical split containing a fresh unnamed buffer.
-    SplitVerticalNewBuffer,
-    SplitHorizontalWithFile(String),
-    SplitVerticalWithFile(String),
-    CloseWindow,
-    NextWindow,
-    PreviousWindow,
-    MoveWindowUp,
-    MoveWindowDown,
-    MoveWindowLeft,
-    MoveWindowRight,
-    MoveWindowToLeft,
-    MoveWindowToBottom,
-    MoveWindowToTop,
-    MoveWindowToRight,
-    EnterPaneResizeMode,
-    ExitPaneResizeMode,
-    MovePaneDividerUp(usize),
-    MovePaneDividerDown(usize),
-    MovePaneDividerLeft(usize),
-    MovePaneDividerRight(usize),
-    ResizeWindowUp(usize),
-    ResizeWindowDown(usize),
-    ResizeWindowLeft(usize),
-    ResizeWindowRight(usize),
-    BalanceWindows,
-    ResetPanelLayout(Option<String>),
-    MaximizeWindow,
-    TogglePaneZoom,
-    OnlyWindow,
-}
-
-#[allow(unused)]
-/// Viewport placement requested after jumping to a line.
-pub enum GoToLinePosition {
-    /// Place the target at the top of the viewport.
-    Top,
-    /// Place the target near the viewport center.
-    Center,
-    /// Place the target at the bottom of the viewport.
-    Bottom,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum CursorGoal {
-    DisplayCol(usize),
-    /// Keep the requested screen column even when a short row clamps the cursor.
-    /// Physical-line motions use the most recent source display column instead.
-    ScreenCol {
-        screen_col: usize,
-        display_col: usize,
-    },
-    LineEnd,
-}
-
-impl Default for CursorGoal {
-    fn default() -> Self {
-        Self::DisplayCol(0)
-    }
-}
-
 struct ScreenLineTarget {
     line: usize,
     display_col: usize,
     screen_col: usize,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-/// Editor interaction mode used by keymaps, cursor styling, and selection.
-pub enum Mode {
-    /// Command-oriented navigation mode.
-    Normal,
-    /// Direct text insertion mode.
-    Insert,
-    /// Colon-command prompt.
-    Command,
-    /// Incremental search prompt.
-    Search,
-    /// Characterwise selection.
-    Visual,
-    /// Linewise selection.
-    VisualLine,
-    /// Rectangular selection.
-    VisualBlock,
-}
-
-#[derive(Debug, Clone)]
-/// Concrete syntax style over a UTF-8 byte range.
-pub struct StyleInfo {
-    /// Inclusive byte offset.
-    pub start: usize,
-    /// Exclusive byte offset.
-    pub end: usize,
-    /// Resolved style for the range.
-    pub style: Style,
-}
-
-impl StyleInfo {
-    /// Returns whether `pos` lies in this half-open byte range.
-    pub fn contains(&self, pos: usize) -> bool {
-        pos >= self.start && pos < self.end
-    }
-}
-
-#[derive(Debug, Clone)]
-/// Ordered syntax-highlight candidate over a UTF-8 byte range.
-pub struct HighlightSpan {
-    /// Inclusive byte offset.
-    pub start: usize,
-    /// Exclusive byte offset.
-    pub end: usize,
-    /// Original capture order used as a stable tie-breaker.
-    pub order: usize,
-    /// Original capture length in bytes. Used to pick the most specific
-    /// (shortest) span; kept separate from start/end so spans clipped to a
-    /// viewport slice keep their true specificity.
-    pub priority: usize,
-    /// Concrete theme style selected for the capture.
-    pub style: Style,
 }
 
 /// Highlight spans for a parsed slice of a buffer (the viewport plus a
@@ -3416,31 +1574,6 @@ impl<'a> StyleCursor<'a> {
     }
 }
 
-fn style_info_to_highlight_spans(style_info: Vec<StyleInfo>) -> Vec<HighlightSpan> {
-    let mut spans = style_info
-        .into_iter()
-        .enumerate()
-        .filter_map(|(order, style_info)| {
-            (style_info.start < style_info.end).then_some(HighlightSpan {
-                start: style_info.start,
-                end: style_info.end,
-                order,
-                priority: style_info.end - style_info.start,
-                style: style_info.style,
-            })
-        })
-        .collect::<Vec<_>>();
-
-    spans.sort_by(|left, right| {
-        left.start
-            .cmp(&right.start)
-            .then_with(|| left.end.cmp(&right.end))
-            .then_with(|| left.order.cmp(&right.order))
-    });
-
-    spans
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Rect {
     x0: usize,
@@ -3464,37 +1597,6 @@ impl Rect {
 impl From<Rect> for (usize, usize, usize, usize) {
     fn from(rect: Rect) -> Self {
         (rect.x0, rect.y0, rect.x1, rect.y1)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-/// Zero-based terminal-cell point.
-pub struct Point {
-    /// Terminal column.
-    pub x: usize,
-    /// Terminal row.
-    pub y: usize,
-}
-
-impl Point {
-    /// Creates a terminal-cell point.
-    pub fn new(x: usize, y: usize) -> Self {
-        Self { x, y }
-    }
-}
-
-impl PartialEq for Point {
-    fn eq(&self, other: &Self) -> bool {
-        self.x == other.x && self.y == other.y
-    }
-}
-
-impl PartialOrd for Point {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        match self.y.cmp(&other.y) {
-            Ordering::Equal => self.x.partial_cmp(&other.x),
-            ordering => Some(ordering),
-        }
     }
 }
 
@@ -3567,15 +1669,18 @@ pub struct Editor {
     /// Native open-buffer watches plus a bounded fallback for dropped or unavailable events.
     open_file_watcher: Box<file_watch::OpenFileWatcher>,
 
+    tree_paths: crate::workspace_paths::TreePathCache,
     pub(crate) file_picker_cache: Arc<crate::ui::FilePickerCache>,
 
     /// Domain sub-controller managing session recovery and snapshots
     session_manager: session_manager::SessionManager,
+    workspace_session: Option<crate::session::WorkspaceSession>,
 
     /// Domain sub-controller coordinating LSP document state and notifications
     lsp_coordinator: lsp_coordinator::LspCoordinator,
 
     /// Domain sub-controller managing background AI agent state and tool channels
+    agent_pane: agent_pane_host::AgentPaneHost,
     agent_manager: agent_manager::AgentManager,
     /// Agent writes waiting for, and answers about, the user's unsaved changes.
     agent_edit_decisions: agent_edit_decision::AgentEditDecisions,
@@ -3607,8 +1712,8 @@ pub struct Editor {
     /// Recoverable configuration problems retained until explicitly acknowledged.
     config_diagnostics: Vec<ConfigDiagnostic>,
     config_diagnostics_acknowledged: bool,
-    /// Original configuration source and strict overrides reused by explicit language reloads.
-    language_config_path: PathBuf,
+    /// Original user configuration file, used by reloads and picker settings.
+    config_path: PathBuf,
     language_config_overrides: Vec<String>,
 
     /// Visual theme settings
@@ -3629,6 +1734,11 @@ pub struct Editor {
     /// Lazily spawned native companions owned by installed plugins.
     companion_manager: Arc<tokio::sync::Mutex<plugin::companion::CompanionManager>>,
 
+    terminal_appearance: Option<crate::theme::ThemeMode>,
+    committed_theme: String,
+    theme_preview_base: Option<Theme>,
+    terminal_theme_errors: [Option<String>; 2],
+
     /// Syntax highlighting engine
     highlighter: Highlighter,
 
@@ -3638,6 +1748,8 @@ pub struct Editor {
 
     /// Reading tools: symbol follow, skeleton dimming, and the context sidebar.
     explore: crate::explore::Session,
+    #[cfg(test)]
+    explore_index_pause: Option<std::sync::mpsc::Receiver<()>>,
     explore_index: Option<explore_ui::ExploreIndexRun>,
     explore_buffer_parse: Option<explore_ui::ExploreBufferParse>,
     explore_buffer_parse_next: Option<explore_ui::ExploreBufferSnapshot>,
@@ -3755,6 +1867,8 @@ pub struct Editor {
     /// The final snapshot is read when the batch flushes, so state events are
     /// delivered once with the final cursor/viewport position.
     deferred_plugin_event: Option<(EditorEventSnapshot, String)>,
+    /// Rules can change viewport geometry while its coordinates and text stay fixed.
+    viewport_rules_changed: bool,
 
     /// Nesting depth for visual-block replay. Replay edits should update the
     /// buffer and current transaction without repainting or notifying per row.
@@ -3766,36 +1880,12 @@ pub struct Editor {
     /// Terminal size (width, height)
     size: (u16, u16),
 
-    /// Top line of viewport (for vertical scrolling)
-    vtop: usize,
-
-    /// Left column of viewport (for horizontal scrolling)
-    vleft: usize,
-
-    /// First skipped display column for wrapped long-line scrolling.
-    skipcol: usize,
-
-    /// Whether the active window wraps long lines.
-    wrap: bool,
-
-    /// Cursor x position (column)
-    cx: usize,
-
-    /// Cursor y position (line)
-    cy: usize,
-
     /// `Ctrl-D`/`Ctrl-U` already placed the cursor. Skip the scrolloff pull so
     /// the cursor keeps its screen row through the post-action bounds check.
     half_page_keeps_screen_row: bool,
 
-    /// Display-column goal used when moving vertically.
-    cursor_goal: CursorGoal,
-
     /// Previous cursor y position (for line highlighting)
     prev_highlight_y: Option<usize>,
-
-    /// Visual x position (includes gutter width)
-    vx: usize,
 
     /// Current editor mode (normal, insert, visual, etc)
     mode: Mode,
@@ -3838,19 +1928,14 @@ pub struct Editor {
     pending_select_action: Option<ActionOnSelection>,
 
     /// Partially entered visual-mode text object, such as `i` in `viw`.
-    pending_visual_text_object_scope: Option<TextObjectScope>,
 
     /// Partially entered normal-mode Vim operator, such as `d` in `diw`.
-    pending_operator: Option<PendingOperator>,
 
     /// Partially entered character motion, such as f or F followed by a target.
-    pending_character_motion: Option<PendingCharacterMotion>,
 
     /// Last completed character search, used by the reverse-repeat binding.
-    last_character_motion: Option<(ForwardCharacterMotion, char)>,
 
     /// Whether Normal-mode `r` is waiting for its replacement character.
-    pending_replace: bool,
 
     /// Executed actions
     actions: Vec<Action>,
@@ -3861,16 +1946,12 @@ pub struct Editor {
     /// the edit transaction returns to a stable Normal-mode boundary.
     last_semantic_change: Option<SemanticChange>,
     pending_semantic_change: Option<PendingSemanticChange>,
+    file_vim: Box<file_vim::FileVim>,
     replaying_semantic_change: bool,
 
     /// Vim-style macro state. Register contents are stored as editable key notation;
     /// `events` is only the in-progress recording.
-    pending_macro_action: Option<PendingMacroAction>,
-    macro_recording: Option<MacroRecording>,
-    last_played_macro: Option<char>,
-    macro_replay_depth: usize,
-    macro_instructions_remaining: usize,
-    macro_replay_queue: VecDeque<MacroReplayEvent>,
+    macro_playback: Option<FileMacroPlayback>,
 
     /// Buffer-local, file-global, and special Vim marks. Anchors use flat Unicode
     /// character coordinates and are transformed at the canonical edit boundary.
@@ -3882,7 +1963,7 @@ pub struct Editor {
     substitute_confirmation: Option<SubstituteConfirmation>,
 
     /// Current command line content
-    command: String,
+    command: vimlet::CommandLine,
 
     /// Persistent preferences, including command-line history.
     preferences: PreferencesStore,
@@ -3992,7 +2073,7 @@ pub struct Editor {
     agent_continuity_adopted_age: Option<String>,
 
     /// Indentation rules per file type
-    indentation: HashMap<String, Indentation>,
+    indentation: IndentationRules,
 
     /// Pending render commands from plugins
     render_commands: VecDeque<RenderCommand>,
@@ -4026,7 +2107,6 @@ pub struct Editor {
     pending_code_action_request: Option<i64>,
     pending_code_action_requests: HashSet<i64>,
     pending_code_action_responses: Vec<ResponseMessage>,
-    pending_lsp_format_saves: HashMap<i64, PendingLspFormatSave>,
     deferred_quit: DeferredQuit,
     pending_lsp_revision_snapshots: HashMap<i64, Vec<(String, u64)>>,
     pending_completions: HashMap<i64, PendingCompletion>,
@@ -4054,7 +2134,7 @@ pub struct DetachedEditorCore {
     render_buffer: RenderBuffer,
     revision: u64,
     rows: Vec<String>,
-    row_spans: Vec<Vec<crate::headless::StyledSpan>>,
+    row_spans: Vec<Vec<crate::session_ipc::StyledSpan>>,
     serialized_render_generation: u64,
     serialized_width: usize,
     cursor: (usize, usize),
@@ -4073,25 +2153,8 @@ impl DetachedEditorCore {
         let client_clipboard = crate::clipboard::ClientClipboard::default();
         editor.clipboard = Box::new(client_clipboard.clone());
         editor.notification_exposure = None;
-        let mut runtime =
-            Runtime::try_new_with_permissions(editor.config.plugin_permissions.clone())?;
-        runtime.set_typecheck_enabled(!editor.config.disable_plugin_typecheck);
-        editor.refresh_plugin_snapshots(&mut runtime, true, true, true)?;
-        for (name, path) in &editor.config.plugins {
-            let path = Config::resolve_plugin_path(path);
-            editor.plugin_registry.add(name, path.as_str());
-        }
-        for (name, path) in &editor.config.disabled_plugin_paths {
-            let path = Config::resolve_plugin_path(path);
-            editor.plugin_registry.add_disabled(name, path.as_str());
-        }
-        editor.plugin_registry.initialize(&mut runtime).await?;
-        editor
-            .plugin_registry
-            .notify(&mut runtime, "editor:ready", json!({}))
-            .await?;
-        editor.restore_agent_plugin_state(&mut runtime).await?;
-        editor.notify_pane_restore_intents(&mut runtime).await?;
+        let mut runtime = editor.create_plugin_runtime()?;
+        editor.initialize_plugins(&mut runtime).await?;
         editor.ensure_current_buffer_lsp_opened().await?;
         let mut render_buffer = RenderBuffer::new(
             editor.size.0 as usize,
@@ -4103,7 +2166,7 @@ impl DetachedEditorCore {
         let row_spans = render_styled_rows(&render_buffer, &editor.theme.style);
         let cursor = editor
             .render_cursor_position()
-            .unwrap_or((editor.cx, editor.cy));
+            .unwrap_or((editor.window().cx, editor.window().cy));
         let cursor_state = editor.terminal_cursor_state();
         let serialized_render_generation = editor.render_generation;
         let serialized_width = render_buffer.width;
@@ -4133,8 +2196,8 @@ impl DetachedEditorCore {
     }
 
     #[must_use]
-    pub fn snapshot(&self, last_revision: Option<u64>) -> crate::headless::RenderDelta {
-        crate::headless::RenderDelta {
+    pub fn snapshot(&self, last_revision: Option<u64>) -> crate::session_ipc::RenderDelta {
+        crate::session_ipc::RenderDelta {
             revision: self.revision,
             lines: if last_revision == Some(self.revision) {
                 Vec::new()
@@ -4142,7 +2205,7 @@ impl DetachedEditorCore {
                 self.rows
                     .iter()
                     .enumerate()
-                    .map(|(row, text)| crate::headless::LinePatch {
+                    .map(|(row, text)| crate::session_ipc::LinePatch {
                         row,
                         text: text.clone(),
                         spans: self.row_spans.get(row).cloned().unwrap_or_default(),
@@ -4156,17 +2219,17 @@ impl DetachedEditorCore {
 
     pub async fn input(
         &mut self,
-        event: crate::headless::InputEvent,
-    ) -> anyhow::Result<crate::headless::RenderDelta> {
+        event: crate::session_ipc::InputEvent,
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         self.input_with_clipboard(event, None).await
     }
 
     /// Scope client clipboard reads to this input; writes remain transient attachment effects.
     pub async fn input_with_clipboard(
         &mut self,
-        event: crate::headless::InputEvent,
+        event: crate::session_ipc::InputEvent,
         clipboard: Option<String>,
-    ) -> anyhow::Result<crate::headless::RenderDelta> {
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         self.client_clipboard.begin_input(clipboard);
         let result = self.process_input(event).await;
         self.client_clipboard.finish_input();
@@ -4180,12 +2243,12 @@ impl DetachedEditorCore {
         self.client_clipboard.take_write()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, test))]
     pub(crate) async fn input_with_clipboard_reader(
         &mut self,
-        event: crate::headless::InputEvent,
+        event: crate::session_ipc::InputEvent,
         reader: tokio::sync::mpsc::UnboundedSender<crate::clipboard::ClipboardReadRequest>,
-    ) -> anyhow::Result<crate::headless::RenderDelta> {
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         self.client_clipboard.set_reader(reader);
         self.input_with_clipboard(event, None).await
     }
@@ -4197,7 +2260,7 @@ impl DetachedEditorCore {
     pub fn clipboard_result(
         &mut self,
         message: String,
-    ) -> anyhow::Result<crate::headless::RenderDelta> {
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         self.editor.set_quiet_message(Some(message));
         self.editor.render(&mut self.render_buffer)?;
         self.finish_render()
@@ -4207,17 +2270,17 @@ impl DetachedEditorCore {
     #[inline(never)]
     fn process_input(
         &mut self,
-        event: crate::headless::InputEvent,
-    ) -> futures::future::LocalBoxFuture<'_, anyhow::Result<crate::headless::RenderDelta>> {
+        event: crate::session_ipc::InputEvent,
+    ) -> futures::future::LocalBoxFuture<'_, anyhow::Result<crate::session_ipc::RenderDelta>> {
         Box::pin(async move {
             let event = match event {
-                crate::headless::InputEvent::PasteChunk { text, final_chunk } => {
+                crate::session_ipc::InputEvent::PasteChunk { text, final_chunk } => {
                     let next_size = self.pending_paste.len().saturating_add(text.len());
-                    if next_size > crate::headless::MAX_PENDING_PASTE_BYTES {
+                    if next_size > crate::session_ipc::MAX_PENDING_PASTE_BYTES {
                         self.pending_paste.clear();
                         anyhow::bail!(
                             "detach paste exceeds {} bytes before completion",
-                            crate::headless::MAX_PENDING_PASTE_BYTES
+                            crate::session_ipc::MAX_PENDING_PASTE_BYTES
                         );
                     }
                     self.pending_paste.push_str(&text);
@@ -4227,7 +2290,12 @@ impl DetachedEditorCore {
                     Event::Paste(std::mem::take(&mut self.pending_paste))
                 }
                 event => {
-                    self.pending_paste.clear();
+                    if !matches!(
+                        event,
+                        crate::session_ipc::InputEvent::TerminalAppearance { .. }
+                    ) {
+                        self.pending_paste.clear();
+                    }
                     detached_input_to_crossterm(event)
                 }
             };
@@ -4260,7 +2328,7 @@ impl DetachedEditorCore {
         &mut self,
         columns: u16,
         rows: u16,
-    ) -> anyhow::Result<crate::headless::RenderDelta> {
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         self.editor
             .process_editor_event(
                 Event::Resize(columns, rows),
@@ -4273,7 +2341,10 @@ impl DetachedEditorCore {
         self.finish_render()
     }
 
-    pub async fn focus(&mut self, focused: bool) -> anyhow::Result<crate::headless::RenderDelta> {
+    pub async fn focus(
+        &mut self,
+        focused: bool,
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         let event = if focused {
             Event::FocusGained
         } else {
@@ -4295,7 +2366,7 @@ impl DetachedEditorCore {
     ///
     /// This is the ownership guarantee behind detach: plugin processes, LSP messages,
     /// timers, directory watches, and agent events keep flowing in the core process.
-    pub async fn tick(&mut self) -> anyhow::Result<Option<crate::headless::RenderDelta>> {
+    pub async fn tick(&mut self) -> anyhow::Result<Option<crate::session_ipc::RenderDelta>> {
         let render_generation = self.editor.render_generation;
         self.service_background().await?;
         if self.editor.persist_session_snapshot(/*force*/ false) {
@@ -4336,7 +2407,7 @@ impl DetachedEditorCore {
     pub fn benchmark_incremental_frame(
         &mut self,
         iteration: usize,
-    ) -> anyhow::Result<crate::headless::RenderDelta> {
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         let row = self.render_buffer.height / 2;
         let text = if iteration.is_multiple_of(2) {
             "a"
@@ -4398,6 +2469,7 @@ impl DetachedEditorCore {
     }
 
     pub fn client_disconnected(&mut self) {
+        self.editor.set_terminal_appearance(None);
         self.client_clipboard.set_attached(false);
         self.editor.mouse_selection.gesture = None;
         self.editor.mouse_selection.last_click = None;
@@ -4409,12 +2481,12 @@ impl DetachedEditorCore {
         self.editor.shutdown_services(&mut self.runtime).await;
     }
 
-    fn finish_render(&mut self) -> anyhow::Result<crate::headless::RenderDelta> {
+    fn finish_render(&mut self) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         let _span = perf::PerfSpan::start("detach:serialize_frame");
         let next_cursor = self
             .editor
             .render_cursor_position()
-            .unwrap_or((self.editor.cx, self.editor.cy));
+            .unwrap_or((self.editor.window().cx, self.editor.window().cy));
         let next_cursor_state = self.editor.terminal_cursor_state();
         let generation_delta = self
             .editor
@@ -4441,7 +2513,7 @@ impl DetachedEditorCore {
         self.serialized_width = self.render_buffer.width;
         self.cursor = next_cursor;
         self.cursor_state = next_cursor_state;
-        Ok(crate::headless::RenderDelta {
+        Ok(crate::session_ipc::RenderDelta {
             revision: self.revision,
             lines,
             cursor: self.cursor,
@@ -4449,7 +2521,7 @@ impl DetachedEditorCore {
         })
     }
 
-    fn serialize_changed_rows(&mut self) -> Vec<crate::headless::LinePatch> {
+    fn serialize_changed_rows(&mut self) -> Vec<crate::session_ipc::LinePatch> {
         let mut lines = Vec::with_capacity(self.editor.last_detached_changed_rows.len());
         for &row in &self.editor.last_detached_changed_rows {
             let start = row.saturating_mul(self.render_buffer.width);
@@ -4464,12 +2536,12 @@ impl DetachedEditorCore {
             }
             self.rows[row].clone_from(&text);
             self.row_spans[row].clone_from(&spans);
-            lines.push(crate::headless::LinePatch { row, text, spans });
+            lines.push(crate::session_ipc::LinePatch { row, text, spans });
         }
         lines
     }
 
-    fn serialize_full_frame(&mut self) -> Vec<crate::headless::LinePatch> {
+    fn serialize_full_frame(&mut self) -> Vec<crate::session_ipc::LinePatch> {
         let next_rows = render_text_rows(&self.render_buffer);
         let next_row_spans = render_styled_rows(&self.render_buffer, &self.editor.theme.style);
         let lines = next_rows
@@ -4479,7 +2551,7 @@ impl DetachedEditorCore {
                 self.rows.get(*row) != Some(*text)
                     || self.row_spans.get(*row) != next_row_spans.get(*row)
             })
-            .map(|(row, text)| crate::headless::LinePatch {
+            .map(|(row, text)| crate::session_ipc::LinePatch {
                 row,
                 text: text.clone(),
                 spans: next_row_spans.get(row).cloned().unwrap_or_default(),
@@ -4512,7 +2584,7 @@ fn render_text_row(row: &[render_buffer::Cell]) -> String {
 fn render_styled_rows(
     buffer: &RenderBuffer,
     theme_style: &Style,
-) -> Vec<Vec<crate::headless::StyledSpan>> {
+) -> Vec<Vec<crate::session_ipc::StyledSpan>> {
     buffer
         .cells
         .chunks(buffer.width.max(1))
@@ -4523,8 +2595,8 @@ fn render_styled_rows(
 fn render_styled_row(
     row: &[render_buffer::Cell],
     theme_style: &Style,
-) -> Vec<crate::headless::StyledSpan> {
-    let mut spans: Vec<crate::headless::StyledSpan> = Vec::new();
+) -> Vec<crate::session_ipc::StyledSpan> {
+    let mut spans: Vec<crate::session_ipc::StyledSpan> = Vec::new();
     let mut column = 0;
     while let Some(cell) = row.get(column) {
         let (fg, bg) = rendering::resolve_cell_colors(&cell.style, theme_style);
@@ -4538,7 +2610,7 @@ fn render_styled_row(
         if let Some(span) = spans.last_mut().filter(|span| span.style == style) {
             span.text.push_str(&cell.text);
         } else {
-            spans.push(crate::headless::StyledSpan {
+            spans.push(crate::session_ipc::StyledSpan {
                 text: cell.text.clone(),
                 style,
             });
@@ -4548,45 +2620,48 @@ fn render_styled_row(
     spans
 }
 
-fn detached_input_to_crossterm(event: crate::headless::InputEvent) -> Event {
+fn detached_input_to_crossterm(event: crate::session_ipc::InputEvent) -> Event {
     match event {
-        crate::headless::InputEvent::Paste { text }
-        | crate::headless::InputEvent::PasteChunk { text, .. } => Event::Paste(text),
-        crate::headless::InputEvent::Mouse { event } => Event::Mouse(event),
-        crate::headless::InputEvent::Key {
+        crate::session_ipc::InputEvent::Paste { text }
+        | crate::session_ipc::InputEvent::PasteChunk { text, .. } => Event::Paste(text),
+        crate::session_ipc::InputEvent::Mouse { event } => Event::Mouse(event),
+        crate::session_ipc::InputEvent::TerminalAppearance { appearance } => {
+            Event::TerminalAppearance(appearance)
+        }
+        crate::session_ipc::InputEvent::Key {
             code,
             modifiers,
             key_kind,
         } => {
             let code = match code {
-                crate::headless::KeyCode::Character(character) => KeyCode::Char(character),
-                crate::headless::KeyCode::Enter => KeyCode::Enter,
-                crate::headless::KeyCode::Backspace => KeyCode::Backspace,
-                crate::headless::KeyCode::Escape => KeyCode::Esc,
-                crate::headless::KeyCode::Tab => KeyCode::Tab,
-                crate::headless::KeyCode::BackTab => KeyCode::BackTab,
-                crate::headless::KeyCode::Function(number) => KeyCode::F(number),
-                crate::headless::KeyCode::Delete => KeyCode::Delete,
-                crate::headless::KeyCode::Left => KeyCode::Left,
-                crate::headless::KeyCode::Right => KeyCode::Right,
-                crate::headless::KeyCode::Up => KeyCode::Up,
-                crate::headless::KeyCode::Down => KeyCode::Down,
-                crate::headless::KeyCode::Home => KeyCode::Home,
-                crate::headless::KeyCode::End => KeyCode::End,
-                crate::headless::KeyCode::PageUp => KeyCode::PageUp,
-                crate::headless::KeyCode::PageDown => KeyCode::PageDown,
+                crate::session_ipc::KeyCode::Character(character) => KeyCode::Char(character),
+                crate::session_ipc::KeyCode::Enter => KeyCode::Enter,
+                crate::session_ipc::KeyCode::Backspace => KeyCode::Backspace,
+                crate::session_ipc::KeyCode::Escape => KeyCode::Esc,
+                crate::session_ipc::KeyCode::Tab => KeyCode::Tab,
+                crate::session_ipc::KeyCode::BackTab => KeyCode::BackTab,
+                crate::session_ipc::KeyCode::Function(number) => KeyCode::F(number),
+                crate::session_ipc::KeyCode::Delete => KeyCode::Delete,
+                crate::session_ipc::KeyCode::Left => KeyCode::Left,
+                crate::session_ipc::KeyCode::Right => KeyCode::Right,
+                crate::session_ipc::KeyCode::Up => KeyCode::Up,
+                crate::session_ipc::KeyCode::Down => KeyCode::Down,
+                crate::session_ipc::KeyCode::Home => KeyCode::Home,
+                crate::session_ipc::KeyCode::End => KeyCode::End,
+                crate::session_ipc::KeyCode::PageUp => KeyCode::PageUp,
+                crate::session_ipc::KeyCode::PageDown => KeyCode::PageDown,
             };
             let mut key_modifiers = KeyModifiers::NONE;
             for modifier in modifiers {
                 key_modifiers |= match modifier {
-                    crate::headless::KeyModifier::Control => KeyModifiers::CONTROL,
-                    crate::headless::KeyModifier::Alt => KeyModifiers::ALT,
-                    crate::headless::KeyModifier::Shift => KeyModifiers::SHIFT,
+                    crate::session_ipc::KeyModifier::Control => KeyModifiers::CONTROL,
+                    crate::session_ipc::KeyModifier::Alt => KeyModifiers::ALT,
+                    crate::session_ipc::KeyModifier::Shift => KeyModifiers::SHIFT,
                 };
             }
             let kind = match key_kind {
-                crate::headless::KeyKind::Press => KeyEventKind::Press,
-                crate::headless::KeyKind::Repeat => KeyEventKind::Repeat,
+                crate::session_ipc::KeyKind::Press => KeyEventKind::Press,
+                crate::session_ipc::KeyKind::Repeat => KeyEventKind::Repeat,
             };
             Event::Key(KeyEvent::new_with_kind(code, key_modifiers, kind))
         }
@@ -4600,16 +2675,11 @@ struct HistoryEntry {
     y: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PromptHistoryDirection {
-    Previous,
-    Next,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PromptHistoryNavigation {
     prefix: String,
     original: String,
+    original_caret: vimlet::ByteOffset,
     position: usize,
 }
 
@@ -4617,12 +2687,13 @@ impl PromptHistoryNavigation {
     fn navigate(
         history: &[String],
         navigation: &mut Option<Self>,
-        text: &mut String,
-        direction: PromptHistoryDirection,
+        line: &mut vimlet::CommandLine,
+        direction: vimlet::PromptDirection,
     ) -> bool {
         let mut state = navigation.take().unwrap_or_else(|| Self {
-            prefix: text.clone(),
-            original: text.clone(),
+            prefix: line.text()[..line.caret().0].into(),
+            original: line.text().into(),
+            original_caret: line.caret(),
             position: history.len(),
         });
         let matches: Vec<_> = history
@@ -4635,11 +2706,11 @@ impl PromptHistoryNavigation {
         state.position = state.position.min(matches.len());
 
         let recalled = match direction {
-            PromptHistoryDirection::Previous => {
+            vimlet::PromptDirection::Previous => {
                 state.position = state.position.saturating_sub(1);
                 matches[state.position]
             }
-            PromptHistoryDirection::Next => {
+            vimlet::PromptDirection::Next => {
                 state.position = (state.position + 1).min(matches.len());
                 matches
                     .get(state.position)
@@ -4647,8 +2718,13 @@ impl PromptHistoryNavigation {
                     .unwrap_or(&state.original)
             }
         };
-        let changed = text.as_str() != recalled.as_str();
-        text.clone_from(recalled);
+        let caret = if state.position == matches.len() {
+            state.original_caret
+        } else {
+            vimlet::ByteOffset(recalled.len())
+        };
+        let changed = line.text() != recalled;
+        let _ = line.replace(recalled.clone(), caret);
         *navigation = Some(state);
         changed
     }
@@ -4660,7 +2736,7 @@ struct SearchSession {
     jump_origin: JumpEntry,
     origin_vtop: usize,
     direction: SearchDirection,
-    draft: String,
+    draft: vimlet::CommandLine,
     history_navigation: Option<PromptHistoryNavigation>,
     preview: Option<SearchMatch>,
 }
@@ -4709,31 +2785,30 @@ struct PendingDocumentSymbols {
 
 #[derive(Debug, Clone)]
 struct PendingLspEdit {
+    save: Option<PendingLspFormatSave>,
     buffer_id: BufferId,
     revision: u64,
     uri: String,
 }
 
-fn changed_char_range(before: &str, after: &str) -> Option<(usize, usize)> {
-    if before == after {
-        return None;
+impl PendingLspEdit {
+    fn new(buffer_id: BufferId, revision: u64, uri: String) -> Self {
+        Self {
+            buffer_id,
+            revision,
+            uri,
+            save: None,
+        }
     }
-    let prefix = before
-        .chars()
-        .zip(after.chars())
-        .take_while(|(before, after)| before == after)
-        .count();
-    let before_len = before.chars().count();
-    let after_len = after.chars().count();
-    let suffix_limit = before_len.min(after_len).saturating_sub(prefix);
-    let suffix = before
-        .chars()
-        .rev()
-        .zip(after.chars().rev())
-        .take(suffix_limit)
-        .take_while(|(before, after)| before == after)
-        .count();
-    Some((prefix, after_len.saturating_sub(suffix)))
+    fn with_save(mut self, save: PendingLspFormatSave) -> Self {
+        self.save = Some(save);
+        self
+    }
+}
+
+fn changed_char_range(before: &str, after: &str) -> Option<(usize, usize)> {
+    crate::editing::changed_span(before, after)
+        .map(|edit| (edit.start_char, edit.start_char + edit.new_char_len))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4850,8 +2925,7 @@ struct RpcDocumentUndoParams {
 }
 
 struct RpcDocumentMutationState {
-    index: usize,
-    view: (usize, usize, usize, usize, usize),
+    view: ActiveBufferView,
     resume_insert: bool,
     terminal_output: bool,
 }
@@ -5078,58 +3152,9 @@ enum DeferredQuit {
     Ready,
 }
 
-enum FormatOnSaveRequest {
-    Pending,
-    Save { warning: Option<String> },
-    Cancelled,
-}
-
-enum ExternalFormatOutcome {
-    NotConfigured,
-    Unavailable { name: String },
-    Unchanged { name: String },
-    Applied { name: String },
-}
-
-struct ExternalFormatOnSave {
-    use_lsp: bool,
-    warning: Option<String>,
-    changed: bool,
-}
-
 impl HistoryEntry {
     fn new(file: Option<String>, x: usize, y: usize) -> Self {
         Self { file, x, y }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Indentation {
-    shift_width: usize,
-    soft_tab_stop: usize,
-    tab_width: usize,
-    expand_tab: bool,
-}
-
-impl Indentation {
-    fn new(shift_width: usize, soft_tab_stop: usize, expand_tab: bool) -> Self {
-        Self {
-            shift_width,
-            soft_tab_stop,
-            tab_width: shift_width,
-            expand_tab,
-        }
-    }
-
-    fn whitespace_for_columns(self, columns: usize) -> String {
-        if self.expand_tab {
-            return " ".repeat(columns);
-        }
-
-        let tab_width = self.tab_width.max(1);
-        let tabs = columns / tab_width;
-        let spaces = columns % tab_width;
-        format!("{}{}", "\t".repeat(tabs), " ".repeat(spaces))
     }
 }
 
@@ -5147,78 +3172,6 @@ impl ServerCapabilities {
             }
         }
         false
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-enum ContentKind {
-    Charwise,  // from Visual mode
-    Linewise,  // from Visual Line mode
-    Blockwise, // from Visual Block mode
-}
-
-impl From<Mode> for ContentKind {
-    fn from(mode: Mode) -> Self {
-        match mode {
-            Mode::Visual => ContentKind::Charwise,
-            Mode::VisualLine => ContentKind::Linewise,
-            Mode::VisualBlock => ContentKind::Blockwise,
-            _ => ContentKind::Charwise,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EditOperator {
-    Delete,
-    Change,
-    Yank,
-    Comment,
-    Format,
-    Lowercase,
-    Uppercase,
-    ToggleCase,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingOperatorStep {
-    Operator,
-    GPrefix,
-    FindForward,
-    TillForward,
-    FindBackward,
-    TillBackward,
-    StructuralMotion { backward: bool },
-    TextObjectScope(TextObjectScope),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PendingOperator {
-    operator: EditOperator,
-    step: PendingOperatorStep,
-    operator_count: u16,
-    motion_count: Option<u16>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PendingCharacterMotion {
-    kind: ForwardCharacterMotion,
-    count: u16,
-}
-
-impl PendingOperator {
-    fn new(operator: EditOperator, operator_count: u16) -> Self {
-        Self {
-            operator,
-            step: PendingOperatorStep::Operator,
-            operator_count,
-            motion_count: None,
-        }
-    }
-
-    fn count(self) -> u16 {
-        self.operator_count
-            .saturating_mul(self.motion_count.unwrap_or(1))
     }
 }
 
@@ -5240,70 +3193,9 @@ fn structural_motion_label(key: char) -> &'static str {
     }
 }
 
-impl EditOperator {
-    fn as_str(self) -> &'static str {
-        match self {
-            EditOperator::Delete => "d",
-            EditOperator::Change => "c",
-            EditOperator::Yank => "y",
-            EditOperator::Comment => "gc",
-            EditOperator::Format => "gq",
-            EditOperator::Lowercase => "gu",
-            EditOperator::Uppercase => "gU",
-            EditOperator::ToggleCase => "g~",
-        }
-    }
-}
-
-fn is_keyword_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Content {
-    kind: ContentKind,
-    text: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    multi_cursor_segments: Vec<String>,
-}
-
 struct VisualPastePlan {
     text: String,
     cursor: TextPosition,
-}
-
-impl Content {
-    pub fn charwise(text: String) -> Self {
-        Self {
-            kind: ContentKind::Charwise,
-            text,
-            multi_cursor_segments: Vec::new(),
-        }
-    }
-
-    pub fn linewise(text: String) -> Self {
-        Self {
-            kind: ContentKind::Linewise,
-            text,
-            multi_cursor_segments: Vec::new(),
-        }
-    }
-
-    pub fn blockwise(text: String) -> Self {
-        Self {
-            kind: ContentKind::Blockwise,
-            text,
-            multi_cursor_segments: Vec::new(),
-        }
-    }
-
-    fn multi_cursor_blockwise(segments: Vec<String>) -> Self {
-        Self {
-            kind: ContentKind::Blockwise,
-            text: segments.join("\n"),
-            multi_cursor_segments: segments,
-        }
-    }
 }
 
 impl Editor {
@@ -5335,20 +3227,20 @@ impl Editor {
 
     /// Records the exact configuration inputs that explicit language reloads must reuse.
     pub fn set_language_reload_source(&mut self, path: PathBuf, overrides: Vec<String>) {
-        self.language_config_path = path;
+        self.config_path = path;
         self.language_config_overrides = overrides;
     }
 
     /// Atomically replaces language definitions while retaining unrelated live LSP clients.
     pub async fn reload_languages(&mut self) -> anyhow::Result<usize> {
         let mut loaded =
-            Config::load_user_file(&self.language_config_path, &self.language_config_overrides)?;
+            Config::load_user_file(&self.config_path, &self.language_config_overrides)?;
         anyhow::ensure!(
             loaded.recovery != ConfigRecovery::WholeFileFallback,
             "configuration is invalid; the previous languages remain active"
         );
         let config_dir = self
-            .language_config_path
+            .config_path
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(Config::config_dir);
@@ -5369,7 +3261,7 @@ impl Editor {
             &config_dir,
         )?);
         let highlighter = Highlighter::with_registry(&self.theme, Arc::clone(&registry))?;
-        let indentation = Self::configured_indentation(&loaded.config);
+        let indentation = IndentationRules::new(&loaded.config);
         let previous_routing = crate::lsp::LspManager::new(self.config.lsp.clone());
         let updated_routing = crate::lsp::LspManager::new(loaded.config.lsp.clone());
         let changed_servers = self
@@ -5496,6 +3388,9 @@ impl Editor {
         self.syntax_textobjects.reset(Arc::clone(&registry));
         self.syntax_indentation.reset(Arc::clone(&registry));
         self.indentation = indentation;
+        self.config.indentation = loaded.config.indentation;
+        self.viewport_rules_changed = true;
+        self.layout_cache.borrow_mut().clear();
         self.highlight_cache.clear();
         self.bracket_match_cache = None;
         self.workspace_manager
@@ -5647,11 +3542,7 @@ impl Editor {
 
     fn is_waiting_for_key_sequence(&self) -> bool {
         self.waiting_key_action.is_some()
-            || self.pending_operator.is_some()
-            || self.pending_character_motion.is_some()
-            || self.pending_replace
-            || self.pending_visual_text_object_scope.is_some()
-            || self.pending_macro_action.is_some()
+            || self.file_vim.pending()
             || self.pending_mark_action.is_some()
             || self.repeater.is_some()
     }
@@ -5775,11 +3666,12 @@ impl Editor {
         let syntax_textobjects = SyntaxTextObjectService::new(registry);
 
         let plugin_registry = PluginRegistry::new();
-        let indentation = Self::configured_indentation(&config);
+        let indentation = IndentationRules::new(&config);
 
         let mut window_manager = WindowManager::new(0, (width, height));
         let wrap = config.wrap.unwrap_or(true);
         for window in window_manager.windows_mut() {
+            window.vx = vx;
             window.wrap = wrap;
         }
         let lsp_coordinator = lsp_coordinator::LspCoordinator::with_buffers(&buffers);
@@ -5787,7 +3679,7 @@ impl Editor {
         let session_manager = session_manager::SessionManager::new();
         let (tool_sender, tool_requests) = editor_tool_channel(AGENT_TOOL_REQUEST_CAPACITY);
         let agent_manager = agent_manager::AgentManager::new(
-            crate::agent_backend::open(&config.agent, EditorToolHost::new(tool_sender)),
+            crate::agent_provider::open(&config.agent, EditorToolHost::new(tool_sender)),
             tool_requests,
         );
         let whats_new_startup_pending = preferences.is_persistent()
@@ -5798,9 +3690,12 @@ impl Editor {
             buffer_manager,
             scratch_buffers: HashMap::new(),
             open_file_watcher: Box::default(),
+            tree_paths: Default::default(),
             file_picker_cache: Arc::default(),
             session_manager,
+            workspace_session: None,
             lsp_coordinator,
+            agent_pane: Default::default(),
             agent_manager,
             agent_edit_decisions: Default::default(),
             last_user_input_at: None,
@@ -5815,10 +3710,14 @@ impl Editor {
             inline_history: InlineHistory::default(),
             inline_history_browser: None,
             lsp,
+            committed_theme: config.theme.clone(),
+            terminal_appearance: None,
+            theme_preview_base: None,
+            terminal_theme_errors: [None, None],
             config,
             config_diagnostics: Vec::new(),
             config_diagnostics_acknowledged: true,
-            language_config_path: Config::path("config.toml"),
+            config_path: Config::path("config.toml"),
             language_config_overrides: Vec::new(),
             theme,
             statusline_git_cache: StatuslineGitCache {
@@ -5837,6 +3736,8 @@ impl Editor {
             syntax_textobjects,
             syntax_indentation,
             explore: crate::explore::Session::default(),
+            #[cfg(test)]
+            explore_index_pause: None,
             explore_index: None,
             explore_buffer_parse: None,
             explore_buffer_parse_next: None,
@@ -5881,19 +3782,12 @@ impl Editor {
             edit_batch: edit_batch::EditBatch::default(),
             deferred_motion_render: MotionRender::None,
             deferred_plugin_event: None,
+            viewport_rules_changed: false,
             block_replay_depth: 0,
             block_replay_change_deferred: false,
             size,
-            vtop: 0,
-            vleft: 0,
-            skipcol: 0,
-            wrap,
-            cx: 0,
-            cy: 0,
             half_page_keeps_screen_row: false,
-            cursor_goal: CursorGoal::default(),
             prev_highlight_y: None,
-            vx,
             mode: Mode::Normal,
             multi_cursor: None,
             pane_resize_mode: None,
@@ -5908,28 +3802,19 @@ impl Editor {
             keymap_hint_deadline: None,
             keymap_hints_visible: false,
             pending_select_action: None,
-            pending_visual_text_object_scope: None,
-            pending_operator: None,
-            pending_character_motion: None,
-            last_character_motion: None,
-            pending_replace: false,
             actions: vec![],
             last_semantic_change: None,
             pending_semantic_change: None,
+            file_vim: Default::default(),
             replaying_semantic_change: false,
-            pending_macro_action: None,
-            macro_recording: None,
-            last_played_macro: None,
-            macro_replay_depth: 0,
-            macro_instructions_remaining: 0,
-            macro_replay_queue: VecDeque::new(),
+            macro_playback: None,
             pending_mark_action: None,
             local_marks: HashMap::new(),
             global_marks: HashMap::new(),
             special_marks: HashMap::new(),
             last_visual_selections: HashMap::new(),
             substitute_confirmation: None,
-            command: String::new(),
+            command: Default::default(),
             preferences,
             whats_new_startup_pending,
             learn_session: None,
@@ -6000,7 +3885,6 @@ impl Editor {
             pending_code_action_request: None,
             pending_code_action_requests: HashSet::new(),
             pending_code_action_responses: Vec::new(),
-            pending_lsp_format_saves: HashMap::new(),
             deferred_quit: DeferredQuit::None,
             pending_lsp_revision_snapshots: HashMap::new(),
             pending_completions: HashMap::new(),
@@ -6079,7 +3963,12 @@ impl Editor {
             None
         };
 
-        self.current_dialog = Some(Box::new(WhatsNewPanel::new(self, notes, refresh)));
+        self.current_dialog = Some(Box::new(WhatsNewPanel::for_view(
+            crate::ui::SurfaceSource::surface_view(self),
+            self.language_registry(),
+            notes,
+            refresh,
+        )));
         self.whats_new_startup_pending = false;
         self.whats_new_needs_persistence = true;
         true
@@ -6150,9 +4039,8 @@ impl Editor {
         }
 
         self.finish_welcome();
-        self.release_current_dialog_callbacks(runtime);
+        self.release_current_dialog_callbacks(runtime).await;
         self.current_dialog = None;
-        self.sync_to_window();
         let original_window_layout = self.window_manager.snapshot();
         let original_buffer_index = self.buffer_manager.active_index();
         let practice = Buffer::new(/*file*/ None, PRACTICE_CONTENTS.to_string());
@@ -6167,9 +4055,6 @@ impl Editor {
         ));
         self.mode = Mode::Normal;
         self.splash_dismissed = true;
-        if let Some(window) = self.window_manager.active_window_mut() {
-            window.buffer_index = practice_index;
-        }
         self.set_current_buffer(buffer, practice_index).await?;
         self.persist_tutorial_progress();
         self.render(buffer)
@@ -6196,7 +4081,7 @@ impl Editor {
             log!("could not persist guided-tour progress: {error}");
         }
 
-        self.release_current_dialog_callbacks(runtime);
+        self.release_current_dialog_callbacks(runtime).await;
         self.current_dialog = None;
         if let Some(index) = self
             .buffer_manager
@@ -6218,7 +4103,7 @@ impl Editor {
         }
         self.buffer_manager
             .set_active_index(tutorial.original_buffer_index);
-        self.sync_with_window();
+        self.select_window_buffer();
         self.mode = Mode::Normal;
         self.highlight_cache.clear();
         self.layout_cache.borrow_mut().clear();
@@ -6304,9 +4189,6 @@ impl Editor {
             return Ok(());
         };
         if index != self.buffer_manager.active_index() {
-            if let Some(window) = self.window_manager.active_window_mut() {
-                window.buffer_index = index;
-            }
             self.set_current_buffer(buffer, index).await?;
         }
         let contents = self.current_buffer().contents();
@@ -6330,47 +4212,40 @@ impl Editor {
         Ok(())
     }
 
-    /// Synchronizes the editor's state with the active window
-    fn sync_with_window(&mut self) {
-        if let Some(window) = self.window_manager.active_window() {
-            self.buffer_manager.set_active_index(window.buffer_index);
-            self.vtop = window.vtop;
-            self.vleft = window.vleft;
-            self.skipcol = window.skipcol;
-            self.wrap = window.wrap;
-            self.cx = window.cx;
-            self.cy = window.cy;
-            self.cursor_goal = window.cursor_goal;
-            self.vx = window.vx;
-        }
+    fn window(&self) -> &crate::window::Window {
+        self.window_manager
+            .active_window()
+            .expect("editor has a focused window")
+    }
+
+    fn window_mut(&mut self) -> &mut crate::window::Window {
+        self.window_manager
+            .active_window_mut()
+            .expect("editor has a focused window")
+    }
+
+    fn select_window_buffer(&mut self) {
+        self.buffer_manager
+            .set_active_index(self.window().buffer_index);
         self.reconcile_markdown_link_destinations();
     }
 
-    /// Synchronizes the active window with the editor's state
-    fn sync_to_window(&mut self) {
-        if let Some(window) = self.window_manager.active_window_mut() {
-            window.buffer_index = self.buffer_manager.active_index();
-            window.vtop = self.vtop;
-            window.vleft = self.vleft;
-            window.skipcol = self.skipcol;
-            window.wrap = self.wrap;
-            window.cx = self.cx;
-            window.cy = self.cy;
-            window.cursor_goal = self.cursor_goal;
-            window.vx = self.vx;
+    fn active_buffer_view(&self) -> ActiveBufferView {
+        ActiveBufferView {
+            id: self.current_buffer().id(),
+            view: self.window().view(),
         }
-        self.reconcile_markdown_link_destinations();
     }
 
-    #[cfg(test)]
-    fn editor_view_state(&self) -> EditorViewState {
-        EditorViewState {
-            vtop: self.vtop,
-            vleft: self.vleft,
-            skipcol: self.skipcol,
-            cy: self.cy,
-            wrap: self.wrap,
+    fn restore_active_view(&mut self, saved: ActiveBufferView) {
+        if self.current_buffer().id() != saved.id {
+            let Some(index) = self.buffer_manager.iter().position(|b| b.id() == saved.id) else {
+                return;
+            };
+            self.select_buffer_for_edit(index);
         }
+        saved.view.restore(self.window_mut());
+        self.check_bounds();
     }
 
     fn rendered_viewport(&self) -> Option<RenderedViewport> {
@@ -6378,10 +4253,10 @@ impl Editor {
         Some(RenderedViewport {
             buffer_id: self.current_buffer().id(),
             revision: self.current_buffer().revision(),
-            vtop: self.vtop,
-            vleft: self.vleft,
-            skipcol: self.skipcol,
-            wrap: self.wrap,
+            vtop: self.window().vtop,
+            vleft: self.window().vleft,
+            skipcol: self.window().skipcol,
+            wrap: self.window().wrap,
             terminal_size: self.size,
             bounds: (
                 window.position.x,
@@ -6407,20 +4282,6 @@ impl Editor {
         })
     }
 
-    fn active_window_with_editor_view(&self) -> Option<crate::window::Window> {
-        let mut window = self.window_manager.active_window()?.clone();
-        window.buffer_index = self.buffer_manager.active_index();
-        window.vtop = self.vtop;
-        window.vleft = self.vleft;
-        window.skipcol = self.skipcol;
-        window.wrap = self.wrap;
-        window.cx = self.cx;
-        window.cy = self.cy;
-        window.cursor_goal = self.cursor_goal;
-        window.vx = self.vx;
-        Some(window)
-    }
-
     fn finish_cursor_motion(
         &mut self,
         buffer: &mut RenderBuffer,
@@ -6434,7 +4295,6 @@ impl Editor {
         // instead of drawing a pre-scroll frame that check_bounds immediately
         // invalidates.
         self.check_bounds();
-        self.sync_to_window();
         let viewport_changed = self.last_rendered_viewport != self.rendered_viewport();
 
         if self.render_is_deferred() {
@@ -6470,9 +4330,10 @@ impl Editor {
         self.stdout.flush()?;
         if let Some(trace) = &mut self.input_trace {
             let buffer = self.buffer_manager.active_buffer().expect("active buffer");
+            let window = self.window_manager.active_window().expect("focused window");
             trace.flushed(
-                (self.cx, self.vtop + self.cy),
-                (self.vleft, self.vtop),
+                (window.cx, window.vtop + window.cy),
+                (window.vleft, window.vtop),
                 buffer.id().as_u64(),
                 buffer.revision(),
             );
@@ -6491,9 +4352,8 @@ impl Editor {
         }
 
         self.clear_pane_zoom();
-        self.sync_to_window();
         self.window_manager.set_active(window_id);
-        self.sync_with_window();
+        self.select_window_buffer();
         true
     }
 
@@ -6791,7 +4651,6 @@ impl Editor {
         }
         self.persist_panel_layout(id);
         self.apply_panel_layout();
-        self.sync_with_window();
         true
     }
 
@@ -6873,7 +4732,6 @@ impl Editor {
         }
         if live_changed {
             self.apply_panel_layout();
-            self.sync_with_window();
         }
         live_changed || preference_changed
     }
@@ -6994,18 +4852,13 @@ impl Editor {
                 self.set_panel_size(id, *side, current_size.saturating_add_signed(size_delta))
             }
             DividerResizeTarget::Window { divider } => {
-                self.sync_to_window();
                 let Some(span) = self.window_manager.divider_span(divider) else {
                     return false;
                 };
                 let position = span.moved_by(delta);
-                let resized = self
-                    .window_manager
-                    .resize_divider(divider, position.x, position.y);
-                if resized {
-                    self.sync_with_window();
-                }
-                resized
+
+                self.window_manager
+                    .resize_divider(divider, position.x, position.y)
             }
         }
     }
@@ -7086,7 +4939,7 @@ impl Editor {
         update: impl FnOnce(&mut WindowManager) -> Option<()>,
     ) -> bool {
         self.clear_pane_zoom();
-        self.sync_to_window();
+        self.remember_window_positions();
         let previous_windows = self
             .window_manager
             .windows()
@@ -7096,7 +4949,12 @@ impl Editor {
         let previous_buffer = self.current_buffer().id();
         let previous_inline = self.active_inline_comment();
         if update(&mut self.window_manager).is_some() {
-            self.sync_with_window();
+            self.select_window_buffer();
+            if !previous_windows.contains(&self.window().id)
+                && self.current_buffer().id() != previous_buffer
+            {
+                self.show_buffer_in_window();
+            }
             self.inline_comment_selections
                 .retain(|(window, buffer), _| {
                     self.window_manager.window(*window).is_some()
@@ -7238,7 +5096,6 @@ impl Editor {
         if self.resize_learn_layout(terminal_size) {
             return;
         }
-        self.sync_to_window();
         self.configure_pane_presentation(terminal_size);
         let (reserved_left, reserved_right) = self.reserved_panel_widths(terminal_size.0);
         let (reserved_top, reserved_bottom) = self.reserved_panel_heights(terminal_size.1);
@@ -7255,7 +5112,6 @@ impl Editor {
                     .saturating_sub(reserved_bottom),
             ),
         );
-        self.sync_with_window();
     }
 
     fn resize_terminal_surface(&mut self, width: u16, height: u16, buffer: &mut RenderBuffer) {
@@ -7269,21 +5125,14 @@ impl Editor {
         // A smaller viewport must scroll to the cursor, not move the cursor
         // to an earlier buffer line. Preserve inactive split positions too.
         for window in self.window_manager.windows_mut() {
-            let cursor_line = window.vtop.saturating_add(window.cy);
             let top = if self.buffer_manager[window.buffer_index].directory.is_some() {
                 crate::buffer::directory::Directory::header_height(window.inner_height())
             } else {
                 self.window_bar_manager.reserved_top_height(window.id)
             };
             let height = window.inner_height().saturating_sub(top);
-            let cursor_row = window.cy.min(height.saturating_sub(1));
-            if cursor_row != window.cy {
-                window.vtop = cursor_line.saturating_sub(cursor_row);
-                window.cy = cursor_row;
-                window.skipcol = 0;
-            }
+            window.fit_height(height);
         }
-        self.sync_with_window();
         self.invalidate_terminal_render_state(buffer);
 
         let viewport_width = self.vwidth();
@@ -7302,7 +5151,13 @@ impl Editor {
             .as_ref()
             .and_then(|dialog| dialog.inline_comment_id())
             .and_then(|id| self.inline_comment_overlay_layout(id))
-            .or_else(|| self.inline_assist_overlay_layout());
+            .or_else(|| self.inline_assist_overlay_layout())
+            .or_else(|| {
+                self.current_dialog
+                    .as_ref()?
+                    .anchors_to_cursor()
+                    .then(|| self.cursor_dialog_layout(None))
+            });
         let dialog_resized = if let Some(dialog) = &mut self.current_dialog {
             match overlay_layout {
                 Some(layout) => dialog.update_overlay_layout(layout),
@@ -7349,78 +5204,23 @@ impl Editor {
         (reserved_top, reserved_bottom)
     }
 
-    fn indentation(&self) -> Indentation {
+    fn indentation(&self) -> &Indentation {
         self.indentation_for_buffer_index(self.buffer_manager.active_index())
     }
 
-    fn configured_indentation(config: &Config) -> HashMap<String, Indentation> {
-        let mut indentation = HashMap::from_iter(
-            [
-                ("rs", 4),
-                ("js", 2),
-                ("jsx", 2),
-                ("mjs", 2),
-                ("cjs", 2),
-                ("ts", 2),
-                ("tsx", 2),
-                ("json", 2),
-                ("jsonc", 2),
-                ("toml", 2),
-                ("yaml", 2),
-                ("yml", 2),
-                ("sh", 2),
-                ("bash", 2),
-                ("zsh", 2),
-                ("fish", 4),
-            ]
-            .map(|(file_type, shift_width)| {
-                (
-                    file_type.to_string(),
-                    Indentation::new(shift_width, shift_width, true),
-                )
-            }),
-        );
-        for (language, definition) in &config.languages {
-            if let Some(width) = definition.indent_width {
-                let settings = Indentation::new(width, width, true);
-                indentation.insert(language.clone(), settings);
-                for extension in &definition.extensions {
-                    indentation.insert(extension.trim_start_matches('.').to_string(), settings);
-                }
-            }
-        }
-        indentation
+    fn indentation_for_buffer_index(&self, buffer_index: usize) -> &Indentation {
+        let buffer = self.buffer_manager.get(buffer_index);
+        let language = buffer.and_then(|buffer| self.buffer_language_id(buffer));
+        let extension = buffer.and_then(Buffer::file_type);
+        self.indentation.get(language, extension.as_deref())
     }
 
-    fn indentation_for_buffer_index(&self, buffer_index: usize) -> Indentation {
-        if let Some(language) = self.highlight_language_id_for_buffer_index(buffer_index) {
-            if let Some(indentation) = self.indentation.get(&language) {
-                return *indentation;
-            }
-        }
-        let file_type = self
-            .buffer_manager
-            .get(buffer_index)
-            .and_then(|buffer| buffer.file_type());
-
-        let Some(file_type) = file_type.as_deref() else {
-            return Indentation::new(4, 4, true);
-        };
-
-        self.indentation
-            .get(file_type)
-            .copied()
-            .unwrap_or_else(|| Indentation::new(4, 4, true))
+    fn tab_stops_for_buffer_index(&self, buffer_index: usize) -> &TabStops {
+        &self.indentation_for_buffer_index(buffer_index).tab_stops
     }
 
-    fn tab_width_for_buffer_index(&self, buffer_index: usize) -> usize {
-        self.indentation_for_buffer_index(buffer_index)
-            .tab_width
-            .max(1)
-    }
-
-    fn active_tab_width(&self) -> usize {
-        self.tab_width_for_buffer_index(self.buffer_manager.active_index())
+    fn active_tab_stops(&self) -> &TabStops {
+        self.tab_stops_for_buffer_index(self.buffer_manager.active_index())
     }
 
     fn relative_line_numbers_enabled(&self) -> bool {
@@ -7430,10 +5230,7 @@ impl Editor {
     fn break_indent_options_for_buffer_index(&self, buffer_index: usize) -> BreakIndentOptions {
         BreakIndentOptions {
             enabled: self.config.breakindent.unwrap_or(true),
-            tab_width: self
-                .indentation_for_buffer_index(buffer_index)
-                .tab_width
-                .max(1),
+            tab_width: self.tab_stops_for_buffer_index(buffer_index).clone(),
         }
     }
 
@@ -7452,10 +5249,6 @@ impl Editor {
         usize::from(self.size.1).saturating_sub(2)
     }
 
-    pub(crate) fn picker_input_position(&self) -> crate::config::PickerInputPosition {
-        self.config.picker.input_position
-    }
-
     /// Returns the immutable language snapshot shared by editor-owned render surfaces.
     pub(crate) fn language_registry(&self) -> Arc<LanguageRegistry> {
         self.highlighter.registry()
@@ -7463,14 +5256,6 @@ impl Editor {
 
     pub(crate) fn picker_icons(&self) -> crate::config::PickerIconsConfig {
         self.config.picker.icons
-    }
-
-    pub(crate) fn picker_tree_guides(&self) -> bool {
-        self.config.picker.tree_guides
-    }
-
-    pub(crate) fn statusline_config(&self) -> &StatuslineConfig {
-        &self.config.statusline
     }
 
     /// Window-aware coordinate transformation methods
@@ -7495,7 +5280,7 @@ impl Editor {
         let display_col = grapheme_to_column_with_tabs(
             line.trim_end_matches('\n'),
             buf_x,
-            self.tab_width_for_buffer_index(window.buffer_index),
+            self.tab_stops_for_buffer_index(window.buffer_index),
         );
         let layout = self.layout_for_window(window);
         let segment = layout.segment_for_cursor(buf_y, display_col)?;
@@ -7570,7 +5355,7 @@ impl Editor {
             content_width: self.window_content_width(window),
             content_height: self.window_content_height(window),
             line_count_override,
-            break_indent,
+            break_indent: break_indent.clone(),
             inline_prediction: prediction.map(|suggestion| suggestion.snapshot.generation),
             markdown_tables: self.markdown_tables_enabled(window),
             markdown_reveal: self.markdown_reveal_range(window),
@@ -7614,7 +5399,7 @@ impl Editor {
         let mut layout = display_layout::layout_lines_with_tables(
             &lines,
             line_count,
-            layout_config,
+            layout_config.clone(),
             tables.as_deref(),
             key.markdown_reveal.as_ref(),
             concealments.as_deref(),
@@ -7653,19 +5438,26 @@ impl Editor {
     }
 
     fn plugin_viewport_layout_payload(&self) -> Value {
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return json!({
                 "buffer_index": self.buffer_manager.active_index(),
                 "window_id": self.window_manager.active_stable_window_id().map(|id| id.0),
                 "rows": [],
             });
         };
-        let layout = self.layout_for_window(&window);
+        let layout = self.layout_for_window(window);
         let buffer = &self.buffer_manager[window.buffer_index];
-        let gutter_width = self.gutter_width_for_window(&window);
+        let gutter_width = self.gutter_width_for_window(window);
         let content_start = gutter_width + 1;
-        let content_width = self.window_content_width(&window);
+        let content_width = self.window_content_width(window);
         let indentation = self.indentation();
+        let mut indentation_payload = json!({
+            "shift_width": indentation.shift_width,
+            "tab_width": indentation.tab_width,
+        });
+        if let Some(stops) = indentation.shift_stops.variable_stops() {
+            indentation_payload["shift_stops"] = json!(stops);
+        }
         let mut indentation_key = String::with_capacity(layout.rows.len() * 8);
         let rows = layout
             .rows
@@ -7681,8 +5473,7 @@ impl Editor {
                     buffer.get(segment.line).unwrap_or_default()
                 };
                 let text = text.trim_end_matches(['\r', '\n']);
-                let indent_width =
-                    leading_whitespace_display_width(text, indentation.tab_width.max(1));
+                let indent_width = leading_whitespace_display_width(text, &indentation.tab_stops);
                 if segment.first_segment {
                     append_viewport_indentation_key(
                         &mut indentation_key,
@@ -7710,24 +5501,16 @@ impl Editor {
             "buffer_index": window.buffer_index,
             "window_id": window.id.0,
             "width": window.inner_width(),
-            "height": self.window_content_height(&window),
-            "content_top": self.window_content_top(&window),
+            "height": self.window_content_height(window),
+            "content_top": self.window_content_top(window),
             "content_start": content_start,
             "content_width": content_width,
             "vtop": window.vtop,
             "vleft": window.vleft,
             "skipcol": window.skipcol,
             "wrap": window.wrap,
-            "cursor": {
-                "x": window.cx,
-                "y": window.vtop + window.cy,
-                "lsp_character": self.lsp_character_for_cursor(window.buffer_index, window.vtop + window.cy, window.cx),
-                "screen_row": window.cy,
-            },
-            "indentation": {
-                "shift_width": indentation.shift_width,
-                "tab_width": indentation.tab_width,
-            },
+            "cursor":self.plugin_cursor(window).viewport(window.cy),
+            "indentation": indentation_payload,
             "indentation_key": indentation_key,
             "line_count": buffer.navigable_line_count(),
             "revision": buffer.revision(),
@@ -7755,6 +5538,15 @@ impl Editor {
         Ok(())
     }
 
+    fn plugin_cursor(&self, window: &crate::window::Window) -> plugin::host::PluginCursor {
+        let y = window.cursor_line();
+        plugin::host::PluginCursor {
+            x: window.cx,
+            y,
+            lsp_character: self.lsp_character_for_cursor(window.buffer_index, y, window.cx),
+        }
+    }
+
     fn plugin_windows_payload(&self) -> Value {
         let active_id = self.window_manager.active_stable_window_id();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -7765,9 +5557,7 @@ impl Editor {
             .into_iter()
             .filter_map(|window| {
                 let buffer = self.buffer_manager.get(window.buffer_index)?;
-                let cursor_y = window.vtop + window.cy;
-                let lsp_character =
-                    self.lsp_character_for_cursor(window.buffer_index, cursor_y, window.cx);
+                let cursor=self.plugin_cursor(window);
                 let content_top = self.window_content_top(window);
                 let content_width = self.window_content_width(window);
                 let content_height = self.window_content_height(window);
@@ -7814,15 +5604,8 @@ impl Editor {
                         "top": window.vtop,
                         "left": window.vleft,
                     },
-                    "cursor": {
-                        "x": window.cx,
-                        "y": cursor_y,
-                        "lsp_character": lsp_character,
-                    },
-                    "lsp_position": {
-                        "line": cursor_y,
-                        "character": lsp_character,
-                    },
+                    "cursor":cursor,
+                    "lsp_position":cursor.lsp_position(),
                 }))
             })
             .collect::<Vec<_>>();
@@ -7884,7 +5667,7 @@ impl Editor {
     }
 
     pub fn cursor_position(&self) -> (usize, usize) {
-        (self.vx + self.cx, self.cy)
+        (self.window().vx + self.window().cx, self.window().cy)
     }
 
     /// Returns the display width of the current line
@@ -7960,9 +5743,9 @@ impl Editor {
     /// Returns the display width of the current line in columns
     #[allow(dead_code)]
     fn line_display_width(&self) -> usize {
-        if let Some(line) = self.viewport_line(self.cy) {
+        if let Some(line) = self.viewport_line(self.window().cy) {
             let line = line.trim_end_matches('\n');
-            return display_width_with_tabs(line, self.active_tab_width());
+            return display_width_with_tabs(line, self.active_tab_stops());
         }
         0
     }
@@ -7993,7 +5776,7 @@ impl Editor {
 
     /// Returns the current buffer y position
     fn buffer_line(&self) -> usize {
-        self.vtop + self.cy
+        self.window().cursor_line()
     }
 
     /// Returns the buffer URI
@@ -8002,7 +5785,7 @@ impl Editor {
     }
 
     fn viewport_line(&self, n: usize) -> Option<String> {
-        let buffer_line = self.vtop + n;
+        let buffer_line = self.window().vtop + n;
         self.current_buffer().get(buffer_line)
     }
 
@@ -8059,19 +5842,22 @@ impl Editor {
 
     fn highlight_language_id_for_buffer_index(&self, buffer_index: usize) -> Option<String> {
         let buffer = self.buffer_manager.get(buffer_index)?;
+        if matches!(buffer.syntax_selection(), SyntaxSelection::Off) {
+            return None;
+        }
+        self.buffer_language_id(buffer).map(str::to_owned)
+    }
+
+    /// Language for editing settings, including while highlighting is disabled.
+    fn buffer_language_id(&self, buffer: &Buffer) -> Option<&str> {
         match buffer.syntax_selection() {
-            SyntaxSelection::Auto => self
-                .highlighter
-                .language_id_for_source(
+            SyntaxSelection::Auto | SyntaxSelection::Off => {
+                self.highlighter.language_id_for_source(
                     buffer.file.as_deref(),
                     &buffer.line_prefix_contents(0, crate::highlighter::MAX_SHEBANG_CHARS + 1),
                 )
-                .map(ToString::to_string),
-            SyntaxSelection::Off => None,
-            SyntaxSelection::Language(language) => self
-                .highlighter
-                .language_id_for_name(language)
-                .map(ToString::to_string),
+            }
+            SyntaxSelection::Language(language) => self.highlighter.language_id_for_name(language),
         }
     }
 
@@ -8095,9 +5881,6 @@ impl Editor {
         let revision = buffer.revision();
         let file = buffer.file.clone();
         let language_id = self.highlight_language_id_for_buffer_index(buffer_index);
-        let requires_document_prefix = self
-            .highlighter
-            .requires_document_prefix(language_id.as_deref());
         let line_count = buffer.len();
         if vtop >= line_count {
             return Ok(Vec::new());
@@ -8127,7 +5910,14 @@ impl Editor {
             } else {
                 8
             };
-            let mut parse_start = if requires_document_prefix {
+            // A Fish slice starting inside a multiline quote can color the rest of
+            // the script as a string. Keep the prefix when it fits the parse budget.
+            let use_document_prefix = self
+                .highlighter
+                .requires_document_prefix(language_id.as_deref())
+                || (language_id.as_deref() == Some("fish")
+                    && buffer.line_range_byte_len(0, viewport_end) <= MAX_HIGHLIGHT_SLICE_BYTES);
+            let mut parse_start = if use_document_prefix {
                 0
             } else {
                 vtop.saturating_sub(margin)
@@ -8140,7 +5930,7 @@ impl Editor {
             let mut parse_end = (vtop + height + margin).min(line_count);
 
             if buffer.line_range_byte_len(parse_start, parse_end) > MAX_HIGHLIGHT_SLICE_BYTES {
-                parse_start = if requires_document_prefix { 0 } else { vtop };
+                parse_start = if use_document_prefix { 0 } else { vtop };
                 parse_end = viewport_end;
                 if buffer.line_range_byte_len(parse_start, parse_end) > MAX_HIGHLIGHT_SLICE_BYTES {
                     self.highlight_cache.remove(&buffer_index);
@@ -8265,26 +6055,26 @@ impl Editor {
         };
 
         let x = self.gutter_width()
-            + display_width_with_tabs(line.trim_end_matches('\n'), self.active_tab_width())
+            + display_width_with_tabs(line.trim_end_matches('\n'), self.active_tab_stops())
             + 5;
 
         // otherwise, clear the line
         let text = " ".repeat(self.vwidth().saturating_sub(x));
-        buffer.set_text(x, line_num - self.vtop, &text, &self.theme.style);
+        buffer.set_text(x, line_num - self.window().vtop, &text, &self.theme.style);
 
         let prefix = "■".repeat(diagnostics.len());
         let msg = diagnostics[0].message.replace("\n", " ");
         let msg = format!("{} {}", prefix, msg);
-        buffer.set_text(x, line_num - self.vtop, &msg, &hint_style);
+        buffer.set_text(x, line_num - self.window().vtop, &msg, &hint_style);
     }
 
     // pub fn draw_viewport(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-    //     let vbuffer = self.current_buffer().viewport(self.vtop, self.vheight());
+    //     let vbuffer = self.current_buffer().viewport(self.window().vtop, self.vheight());
     //     let style_info = self.highlight(&vbuffer)?;
     //     let vheight = self.vheight();
     //     let default_style = self.theme.style.clone();
     //
-    //     let mut x = self.vx;
+    //     let mut x = self.window().vx;
     //     let mut y = 0;
     //     let mut iter = vbuffer.chars().enumerate().peekable();
     //
@@ -8295,7 +6085,7 @@ impl Editor {
     //                 x += 1;
     //             }
     //             self.fill_line(buffer, x, y, &default_style);
-    //             x = self.vx;
+    //             x = self.window().vx;
     //             y += 1;
     //             if y > vheight {
     //                 break;
@@ -8314,7 +6104,7 @@ impl Editor {
     //     }
     //
     //     while y < vheight {
-    //         self.fill_line(buffer, self.vx, y, &default_style);
+    //         self.fill_line(buffer, self.window().vx, y, &default_style);
     //         y += 1;
     //     }
     //
@@ -8331,7 +6121,7 @@ impl Editor {
             if self.is_within_viewport(*l) {
                 let line = self.current_buffer().get(*l);
                 let len = line.clone().map(|l| l.len()).unwrap_or(0);
-                let y = l - self.vtop;
+                let y = l - self.window().vtop;
                 let x = self.gutter_width() + len + 5;
                 // fill the rest of the line with spaces:
                 let msg = " ".repeat(self.size.0 as usize - x);
@@ -8345,8 +6135,8 @@ impl Editor {
         //     return;
         // }
 
-        for line in self.vtop..=self.vtop + self.vheight() {
-            self.draw_line_diagnostics(buffer, self.vtop + line);
+        for line in self.window().vtop..=self.window().vtop + self.vheight() {
+            self.draw_line_diagnostics(buffer, self.window().vtop + line);
         }
     }
 
@@ -8385,12 +6175,30 @@ impl Editor {
         self.is_command() || self.is_search()
     }
 
-    fn term(&self) -> &str {
-        if self.is_command() {
-            &self.command
+    fn prompt_view(&self) -> (&str, &str, usize) {
+        let (prefix, draft, caret) = if self.is_command() {
+            (":", self.command.text(), self.command.caret().0)
+        } else if let Some(search) = &self.active_search {
+            (
+                self.search_commandline_prefix(),
+                search.draft.text(),
+                search.draft.caret().0,
+            )
         } else {
-            self.active_search_text().unwrap_or(&self.search_term)
+            ("/", self.search_term.as_str(), self.search_term.len())
+        };
+        let width = usize::from(self.size.0).saturating_sub(2);
+        let mut visible = &draft[..caret];
+        let mut col = crate::unicode_utils::display_width(visible);
+        while col > width {
+            let first = visible
+                .graphemes(true)
+                .next()
+                .expect("positive display width");
+            col = col.saturating_sub(crate::unicode_utils::display_width(first));
+            visible = &visible[first.len()..];
         }
+        (prefix, &draft[caret - visible.len()..], col + 1)
     }
 
     fn current_cursor_display_col(&self) -> usize {
@@ -8398,7 +6206,7 @@ impl Editor {
         if buffer.is_ascii() {
             let contents = buffer.contents_snapshot();
             let Some(line) = contents.get_line(self.buffer_line()) else {
-                return self.cx;
+                return self.window().cx;
             };
             let mut length = line.len_chars();
             if line.get_char(length.saturating_sub(1)) == Some('\n') {
@@ -8407,7 +6215,7 @@ impl Editor {
             if line.get_char(length.saturating_sub(1)) == Some('\r') {
                 length -= 1;
             }
-            let cursor = self.cx.min(length);
+            let cursor = self.window().cx.min(length);
             if line
                 .slice(..cursor)
                 .chunks()
@@ -8419,20 +6227,20 @@ impl Editor {
         if let Some(line) = self.current_line_contents() {
             return grapheme_to_column_with_tabs(
                 trim_line_ending(&line),
-                self.cx,
-                self.active_tab_width(),
+                self.window().cx,
+                self.active_tab_stops(),
             );
         }
 
-        self.cx
+        self.window().cx
     }
 
     fn refresh_cursor_goal(&mut self) {
-        self.cursor_goal = CursorGoal::DisplayCol(self.current_cursor_display_col());
+        self.window_mut().cursor_goal = CursorGoal::DisplayCol(self.current_cursor_display_col());
     }
 
     fn line_goal_limit(&self, line: &str) -> usize {
-        let line_width = display_width_with_tabs(line, self.active_tab_width());
+        let line_width = display_width_with_tabs(line, self.active_tab_stops());
         if self.is_insert() {
             line_width
         } else {
@@ -8444,11 +6252,11 @@ impl Editor {
         match goal {
             CursorGoal::DisplayCol(display_col) | CursorGoal::ScreenCol { display_col, .. } => {
                 let required_width = display_col.saturating_add(usize::from(!self.is_insert()));
-                let tab_width = self.active_tab_width();
+                let tab_width = self.active_tab_stops();
                 let mut width = 0;
                 for grapheme in line.graphemes(true) {
                     width += if grapheme == "\t" {
-                        tab_width - (width % tab_width)
+                        tab_width.advance(width)
                     } else {
                         display_width(grapheme)
                     };
@@ -8471,7 +6279,7 @@ impl Editor {
         match goal {
             CursorGoal::DisplayCol(display_col) | CursorGoal::ScreenCol { display_col, .. } => {
                 let max_cursor_x = self.max_cursor_x_for_line_length(grapheme_len(line));
-                column_to_grapheme_with_tabs(line, display_col, self.active_tab_width())
+                column_to_grapheme_with_tabs(line, display_col, self.active_tab_stops())
                     .min(max_cursor_x)
             }
             CursorGoal::LineEnd => self.max_cursor_x_for_line_length(grapheme_len(line)),
@@ -8479,12 +6287,12 @@ impl Editor {
     }
 
     fn apply_cursor_goal_to_current_line(&mut self) {
-        if let CursorGoal::ScreenCol { display_col, .. } = self.cursor_goal {
-            self.cursor_goal = CursorGoal::DisplayCol(display_col);
+        if let CursorGoal::ScreenCol { display_col, .. } = self.window().cursor_goal {
+            self.window_mut().cursor_goal = CursorGoal::DisplayCol(display_col);
         }
         if let Some(line) = self.current_line_contents() {
             let line = trim_line_ending(&line);
-            self.cx = self.grapheme_for_cursor_goal(line, self.cursor_goal);
+            self.window_mut().cx = self.grapheme_for_cursor_goal(line, self.window().cursor_goal);
         }
     }
 
@@ -8492,7 +6300,8 @@ impl Editor {
         let line_index = self.buffer_line();
         let line = self.current_line_contents()?;
         let line = trim_line_ending(&line);
-        let display_col = grapheme_to_column_with_tabs(line, self.cx, self.active_tab_width());
+        let display_col =
+            grapheme_to_column_with_tabs(line, self.window().cx, self.active_tab_stops());
         let window = self.window_manager.active_window()?;
         let layout = self.layout_for_window(window);
         layout.segment_for_cursor(line_index, display_col).cloned()
@@ -8512,13 +6321,13 @@ impl Editor {
         let Some(line) = self.current_buffer().get(line_index) else {
             return Vec::new();
         };
-        if !self.wrap {
+        if !self.window().wrap {
             return display_layout::nowrap_line_segment(
                 trim_line_ending(&line),
                 line_index,
                 usize::MAX,
                 0,
-                self.active_tab_width(),
+                self.active_tab_stops(),
             );
         }
         let line = trim_line_ending(&line);
@@ -8568,13 +6377,13 @@ impl Editor {
             return Vec::new();
         };
         let line = trim_line_ending(&line);
-        if !self.wrap {
+        if !self.window().wrap {
             return display_layout::nowrap_line_segment(
                 line,
                 line_index,
                 usize::MAX,
                 0,
-                self.active_tab_width(),
+                self.active_tab_stops(),
             );
         }
         let break_indent =
@@ -8585,10 +6394,10 @@ impl Editor {
     }
 
     fn visible_cursor_segment(&self, line_index: usize, display_col: usize) -> bool {
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return false;
         };
-        self.layout_for_window(&window)
+        self.layout_for_window(window)
             .rows
             .iter()
             .any(|segment| segment.line == line_index && segment.contains_cursor_col(display_col))
@@ -8599,8 +6408,8 @@ impl Editor {
         line_index: usize,
         display_col: usize,
     ) -> Option<(usize, std::ops::RangeInclusive<usize>)> {
-        let window = self.active_window_with_editor_view()?;
-        let layout = self.layout_for_window(&window);
+        let window = self.window_manager.active_window()?;
+        let layout = self.layout_for_window(window);
         let segment = layout.rows.iter().find(|segment| {
             segment.line == line_index && segment.contains_cursor_col(display_col)
         })?;
@@ -8631,16 +6440,16 @@ impl Editor {
     /// A wheel gesture owns the viewport. Move an offscreen cursor onto the
     /// nearest visible source segment instead of scrolling back to find it.
     fn clamp_cursor_to_scrolled_viewport(&mut self) {
-        if !self.wrap
+        if !self.window().wrap
             && !self.has_inline_comments(self.current_buffer().id())
             && !(self.active_has_markdown_tables() || self.active_has_markdown_images())
         {
             return;
         }
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return;
         };
-        let layout = self.layout_for_window(&window);
+        let layout = self.layout_for_window(window);
         let Some(bounds) = self.viewport_cursor_row_bounds(&layout) else {
             return;
         };
@@ -8665,7 +6474,7 @@ impl Editor {
         else {
             return;
         };
-        self.cy = target.line.saturating_sub(self.vtop);
+        self.window_mut().cy = target.line.saturating_sub(self.window().vtop);
         let end_col = if target.last_segment && self.is_insert() {
             target.end_col
         } else {
@@ -8681,7 +6490,7 @@ impl Editor {
     /// Soft-wrapped continuations are screen rows. Red does not fold, so a
     /// count never skips a closed fold; every buffer line still participates.
     fn viewport_uses_screen_lines(&self) -> bool {
-        self.wrap
+        self.window().wrap
             || self.has_inline_comments(self.current_buffer().id())
             || self.active_has_markdown_tables()
     }
@@ -8717,10 +6526,10 @@ impl Editor {
     }
 
     fn half_page_can_scroll_down(&self) -> bool {
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return false;
         };
-        let layout = self.layout_for_window(&window);
+        let layout = self.layout_for_window(window);
         let height = self.vheight().max(1);
         if layout.screen_height() < height {
             return false;
@@ -8747,14 +6556,16 @@ impl Editor {
         if down {
             let target_line = self.buffer_line().saturating_add(distance).min(last_line);
             let max_vtop = last_line.saturating_sub(self.vheight().saturating_sub(1));
-            self.vtop = self.vtop.saturating_add(distance).min(max_vtop);
-            self.cy = target_line.saturating_sub(self.vtop);
+            let focused = self.window_mut();
+            focused.vtop = focused.vtop.saturating_add(distance).min(max_vtop);
+            focused.cy = target_line.saturating_sub(focused.vtop);
         } else {
             let target_line = self.buffer_line().saturating_sub(distance);
-            self.vtop = self.vtop.saturating_sub(distance);
-            self.cy = target_line.saturating_sub(self.vtop);
+            let focused = self.window_mut();
+            focused.vtop = focused.vtop.saturating_sub(distance);
+            focused.cy = target_line.saturating_sub(focused.vtop);
         }
-        self.skipcol = 0;
+        self.window_mut().skipcol = 0;
     }
 
     fn scroll_half_page_screen_lines(&mut self, down: bool, distance: usize) {
@@ -8786,9 +6597,9 @@ impl Editor {
             }
         }
 
-        self.cy = target.line.saturating_sub(self.vtop);
+        self.window_mut().cy = target.line.saturating_sub(self.window().vtop);
         self.move_to_display_col_on_current_line(target.display_col);
-        self.cursor_goal = CursorGoal::ScreenCol {
+        self.window_mut().cursor_goal = CursorGoal::ScreenCol {
             screen_col: target.screen_col,
             display_col: self.current_cursor_display_col(),
         };
@@ -8800,10 +6611,10 @@ impl Editor {
         let column = self.current_cursor_display_col();
         for _ in 0..self.vheight().saturating_add(4).max(1) {
             if self.visible_cursor_segment(line, column) {
-                self.cy = line.saturating_sub(self.vtop);
+                self.window_mut().cy = line.saturating_sub(self.window().vtop);
                 return;
             }
-            let moved = if line < self.vtop {
+            let moved = if line < self.window().vtop {
                 self.scroll_wrapped_viewport_up_one_screen_line()
             } else if !self.half_page_can_scroll_down() {
                 false
@@ -8813,7 +6624,7 @@ impl Editor {
             if !moved {
                 break;
             }
-            self.cy = line.saturating_sub(self.vtop);
+            self.window_mut().cy = line.saturating_sub(self.window().vtop);
         }
     }
 
@@ -8829,7 +6640,7 @@ impl Editor {
                 } else {
                     self.scroll_wrapped_viewport_up_one_screen_line()
                 };
-                self.cy = cursor_line.saturating_sub(self.vtop);
+                self.window_mut().cy = cursor_line.saturating_sub(self.window().vtop);
                 if !moved {
                     break;
                 }
@@ -8847,60 +6658,69 @@ impl Editor {
         if down {
             let last_line = self.last_navigable_line();
             let max_vtop = last_line.saturating_sub(viewport_height.saturating_sub(1));
-            let old_vtop = self.vtop;
-            let new_vtop = self.vtop.saturating_add(lines).min(max_vtop);
+            let old_vtop = self.window().vtop;
+            let new_vtop = self.window().vtop.saturating_add(lines).min(max_vtop);
             let scrolled_lines = new_vtop.saturating_sub(old_vtop);
             if scrolled_lines > 0 {
-                self.vtop = new_vtop;
-                self.cy = self.cy.saturating_sub(scrolled_lines).max(scrolloff);
-                self.skipcol = 0;
+                self.window_mut().vtop = new_vtop;
+                self.window_mut().cy = self
+                    .window()
+                    .cy
+                    .saturating_sub(scrolled_lines)
+                    .max(scrolloff);
+                self.window_mut().skipcol = 0;
             }
         } else {
-            let old_vtop = self.vtop;
-            self.vtop = self.vtop.saturating_sub(lines);
-            let scrolled_lines = old_vtop - self.vtop;
+            let old_vtop = self.window().vtop;
+            self.window_mut().vtop = self.window().vtop.saturating_sub(lines);
+            let scrolled_lines = old_vtop - self.window().vtop;
             if scrolled_lines > 0 {
                 let max_cy = viewport_height.saturating_sub(scrolloff).saturating_sub(1);
-                self.cy = self.cy.saturating_add(scrolled_lines).min(max_cy);
-                self.skipcol = 0;
+                let focused = self.window_mut();
+                focused.cy = focused.cy.saturating_add(scrolled_lines).min(max_cy);
+                focused.skipcol = 0;
             }
         }
     }
 
     fn scroll_wrapped_viewport_down_one_screen_line(&mut self) -> bool {
-        if !self.wrap
+        if !self.window().wrap
             && !self.has_inline_comments(self.current_buffer().id())
             && !(self.active_has_markdown_tables() || self.active_has_markdown_images())
         {
             return false;
         }
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return false;
         };
-        let layout = self.layout_for_window(&window);
+        let layout = self.layout_for_window(window);
         let Some(next_top) = layout.rows.get(1).cloned() else {
             return false;
         };
 
-        self.vtop = next_top.line;
-        self.skipcol = next_top.start_col;
+        let focused = self.window_mut();
+        focused.vtop = next_top.line;
+        focused.skipcol = next_top.start_col;
         true
     }
 
     fn scroll_wrapped_viewport_up_one_screen_line(&mut self) -> bool {
-        if !self.wrap
+        if !self.window().wrap
             && !self.has_inline_comments(self.current_buffer().id())
             && !(self.active_has_markdown_tables() || self.active_has_markdown_images())
         {
             return false;
         }
 
-        if !self.wrap && !(self.active_has_markdown_tables() || self.active_has_markdown_images()) {
-            let Some(previous_line) = self.vtop.checked_sub(1) else {
+        if !self.window().wrap
+            && !(self.active_has_markdown_tables() || self.active_has_markdown_images())
+        {
+            let Some(previous_line) = self.window().vtop.checked_sub(1) else {
                 return false;
             };
-            self.vtop = previous_line;
-            self.skipcol = 0;
+            let focused = self.window_mut();
+            focused.vtop = previous_line;
+            focused.skipcol = 0;
             return true;
         }
 
@@ -8909,24 +6729,24 @@ impl Editor {
             return false;
         }
 
-        if self.skipcol > 0 {
-            let segments = self.wrapped_line_segments_for_width(self.vtop, width);
+        if self.window().skipcol > 0 {
+            let segments = self.wrapped_line_segments_for_width(self.window().vtop, width);
             let current_index = segments
                 .iter()
-                .position(|segment| segment.start_col >= self.skipcol)
+                .position(|segment| segment.start_col >= self.window().skipcol)
                 .unwrap_or(segments.len());
             let Some(previous) = current_index
                 .checked_sub(1)
                 .and_then(|index| segments.get(index))
             else {
-                self.skipcol = 0;
+                self.window_mut().skipcol = 0;
                 return true;
             };
-            self.skipcol = previous.start_col;
+            self.window_mut().skipcol = previous.start_col;
             return true;
         }
 
-        let Some(previous_line) = self.vtop.checked_sub(1) else {
+        let Some(previous_line) = self.window().vtop.checked_sub(1) else {
             return false;
         };
         let segments = self.wrapped_line_segments_for_width(previous_line, width);
@@ -8934,8 +6754,9 @@ impl Editor {
             return false;
         };
 
-        self.vtop = previous_top.line;
-        self.skipcol = previous_top.start_col;
+        let focused = self.window_mut();
+        focused.vtop = previous_top.line;
+        focused.skipcol = previous_top.start_col;
         true
     }
 
@@ -8952,7 +6773,7 @@ impl Editor {
             self.last_navigable_line()
         };
 
-        if !self.wrap
+        if !self.window().wrap
             && !self.has_inline_comments(self.current_buffer().id())
             && !(self.active_has_markdown_tables() || self.active_has_markdown_images())
         {
@@ -8963,25 +6784,26 @@ impl Editor {
                 .min(height.saturating_sub(1) / 2);
             let top_margin = scrolloff.min(line_index);
             let bottom_margin = scrolloff.min(last_line.saturating_sub(line_index));
-            let safe_start = self.vtop.saturating_add(top_margin);
+            let safe_start = self.window().vtop.saturating_add(top_margin);
             let safe_end = self
+                .window()
                 .vtop
                 .saturating_add(height.saturating_sub(1))
                 .saturating_sub(bottom_margin);
             if (safe_start..=safe_end).contains(&line_index) {
-                self.cy = line_index.saturating_sub(self.vtop);
+                self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
                 return;
             }
 
-            let viewport_start = self.vtop;
-            let viewport_end = self.vtop.saturating_add(height.saturating_sub(1));
+            let viewport_start = self.window().vtop;
+            let viewport_end = self.window().vtop.saturating_add(height.saturating_sub(1));
             let distance = if line_index < viewport_start {
                 viewport_start - line_index
             } else {
                 line_index.saturating_sub(viewport_end)
             };
             let max_vtop = last_line.saturating_sub(height.saturating_sub(1));
-            self.vtop = if distance >= height {
+            self.window_mut().vtop = if distance >= height {
                 line_index
                     .saturating_sub(height.saturating_sub(1) / 2)
                     .min(max_vtop)
@@ -8994,7 +6816,7 @@ impl Editor {
                     .saturating_sub(height)
                     .min(max_vtop)
             };
-            self.cy = line_index.saturating_sub(self.vtop);
+            self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
             return;
         }
 
@@ -9004,22 +6826,23 @@ impl Editor {
             .map(|line| {
                 grapheme_to_column_with_tabs(
                     trim_line_ending(&line),
-                    self.cx,
-                    self.active_tab_width(),
+                    self.window().cx,
+                    self.active_tab_stops(),
                 )
             })
-            .unwrap_or(self.cx);
+            .unwrap_or(self.window().cx);
         let target_is_below =
             if let Some((row, margin)) = self.cursor_row_and_margin(line_index, display_col) {
                 if margin.contains(&row) {
-                    self.cy = line_index.saturating_sub(self.vtop);
+                    self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
                     return;
                 }
                 // A visible cursor in the top margin needs an earlier viewport,
                 // even when its source line is below vtop.
                 row > *margin.end()
             } else {
-                line_index > self.vtop || (line_index == self.vtop && display_col >= self.skipcol)
+                line_index > self.window().vtop
+                    || (line_index == self.window().vtop && display_col >= self.window().skipcol)
             };
         for _ in 0..height {
             let scrolled = if target_is_below {
@@ -9030,7 +6853,7 @@ impl Editor {
             if !scrolled {
                 break;
             }
-            self.cy = line_index.saturating_sub(self.vtop);
+            self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
             if self
                 .cursor_row_and_margin(line_index, display_col)
                 .is_some_and(|(row, margin)| margin.contains(&row))
@@ -9039,8 +6862,8 @@ impl Editor {
             }
         }
 
-        self.vtop = line_index;
-        self.skipcol = if self.wrap {
+        self.window_mut().vtop = line_index;
+        self.window_mut().skipcol = if self.window().wrap {
             let width = self.active_content_width();
             self.wrapped_line_segments_for_width(line_index, width)
                 .into_iter()
@@ -9058,8 +6881,9 @@ impl Editor {
 
         for _ in 0..height {
             let needs_backfill = self
-                .active_window_with_editor_view()
-                .is_some_and(|window| self.layout_for_window(&window).screen_height() < height);
+                .window_manager
+                .active_window()
+                .is_some_and(|window| self.layout_for_window(window).screen_height() < height);
             if !needs_backfill {
                 break;
             }
@@ -9067,7 +6891,7 @@ impl Editor {
                 break;
             }
         }
-        self.cy = line_index.saturating_sub(self.vtop);
+        self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
     }
 
     fn ensure_wrapped_cursor_segment_visible(&mut self, delta: isize) {
@@ -9091,7 +6915,7 @@ impl Editor {
             if !scroll_once(self) {
                 break;
             }
-            self.cy = line_index.saturating_sub(self.vtop);
+            self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
         }
     }
 
@@ -9111,7 +6935,7 @@ impl Editor {
         let current = &segments[current_index];
         // Preserve the screen column across rows: with break-indent the same
         // screen x maps to different line columns on different rows.
-        let screen_col = match self.cursor_goal {
+        let screen_col = match self.window().cursor_goal {
             CursorGoal::ScreenCol { screen_col, .. } => screen_col,
             _ => current.screen_col_for_display_col(display_col, width),
         };
@@ -9207,13 +7031,14 @@ impl Editor {
     fn move_to_display_col_on_current_line(&mut self, display_col: usize) {
         if let Some(line) = self.current_line_contents() {
             let line = line.trim_end_matches('\n');
-            self.cx = self.grapheme_for_cursor_goal(line, CursorGoal::DisplayCol(display_col));
+            self.window_mut().cx =
+                self.grapheme_for_cursor_goal(line, CursorGoal::DisplayCol(display_col));
         }
     }
 
     fn move_to_screen_line_start(&mut self) {
-        if !self.wrap {
-            self.cx = 0;
+        if !self.window().wrap {
+            self.window_mut().cx = 0;
             return;
         }
 
@@ -9223,8 +7048,8 @@ impl Editor {
     }
 
     fn move_to_screen_line_end(&mut self) {
-        if !self.wrap {
-            self.cx = self.line_length().saturating_sub(1);
+        if !self.window().wrap {
+            self.window_mut().cx = self.line_length().saturating_sub(1);
             return;
         }
 
@@ -9234,9 +7059,9 @@ impl Editor {
     }
 
     fn move_to_screen_line_first_non_blank(&mut self) {
-        if !self.wrap {
+        if !self.window().wrap {
             if let Some(line) = self.current_line_contents() {
-                self.cx = line
+                self.window_mut().cx = line
                     .trim_end_matches('\n')
                     .graphemes(true)
                     .position(|grapheme| !grapheme.chars().all(char::is_whitespace))
@@ -9256,7 +7081,7 @@ impl Editor {
             .graphemes(true)
             .enumerate()
             .find_map(|(index, grapheme)| {
-                let col = grapheme_to_column_with_tabs(line, index, self.active_tab_width());
+                let col = grapheme_to_column_with_tabs(line, index, self.active_tab_stops());
                 (col >= segment.start_col
                     && col < segment.end_col
                     && !segment.hides_source_column(col)
@@ -9271,17 +7096,18 @@ impl Editor {
         let line_index = self.buffer_line();
         let display_col = self.current_cursor_display_col();
         let width = self.active_content_width();
-        if self.wrap {
+        if self.window().wrap {
             if let Some(target) =
                 self.wrapped_screen_line_target(line_index, display_col, delta, width, false)
             {
-                if target.line < self.vtop {
-                    self.vtop = target.line;
-                    self.skipcol = 0;
+                if target.line < self.window().vtop {
+                    let focused = self.window_mut();
+                    focused.vtop = target.line;
+                    focused.skipcol = 0;
                 }
-                self.cy = target.line.saturating_sub(self.vtop);
+                self.window_mut().cy = target.line.saturating_sub(self.window().vtop);
                 self.move_to_display_col_on_current_line(target.display_col);
-                self.cursor_goal = CursorGoal::ScreenCol {
+                self.window_mut().cursor_goal = CursorGoal::ScreenCol {
                     screen_col: target.screen_col,
                     display_col: self.current_cursor_display_col(),
                 };
@@ -9302,11 +7128,13 @@ impl Editor {
     fn recompute_window_cursor_goals(&mut self) {
         let buffers = &self.buffer_manager;
         let tab_widths = (0..buffers.len())
-            .map(|buffer_index| self.tab_width_for_buffer_index(buffer_index))
+            .map(|buffer_index| self.tab_stops_for_buffer_index(buffer_index).clone())
             .collect::<Vec<_>>();
         for window in self.window_manager.windows_mut() {
             let buffer_y = window.vtop + window.cy;
-            let tab_width = tab_widths.get(window.buffer_index).copied().unwrap_or(4);
+            let tab_width = tab_widths
+                .get(window.buffer_index)
+                .unwrap_or(&self.indentation.fallback.tab_stops);
             let display_col = buffers
                 .get(window.buffer_index)
                 .and_then(|buffer| buffer.get(buffer_y))
@@ -9369,6 +7197,27 @@ impl Editor {
                 | Action::ViewLogs
                 | Action::SetCursor(_, _)
                 | Action::SetWaitingKey(_)
+                | Action::NextWindow
+                | Action::PreviousWindow
+                | Action::MoveWindowUp
+                | Action::MoveWindowDown
+                | Action::MoveWindowLeft
+                | Action::MoveWindowRight
+                | Action::MoveWindowToLeft
+                | Action::MoveWindowToBottom
+                | Action::MoveWindowToTop
+                | Action::MoveWindowToRight
+                | Action::SplitHorizontal
+                | Action::SplitVertical
+                | Action::CloseWindow
+                | Action::OnlyWindow
+                | Action::BalanceWindows
+                | Action::MaximizeWindow
+                | Action::TogglePaneZoom
+                | Action::ResizeWindowLeft(_)
+                | Action::ResizeWindowRight(_)
+                | Action::ResizeWindowUp(_)
+                | Action::ResizeWindowDown(_)
         )
     }
 
@@ -9381,12 +7230,12 @@ impl Editor {
 
         EditorEventSnapshot {
             mode: self.mode,
-            cx: self.cx,
-            y: self.cy + self.vtop,
-            vtop: self.vtop,
-            vleft: self.vleft,
-            skipcol: self.skipcol,
-            wrap: self.wrap,
+            cx: self.window().cx,
+            y: self.window().cursor_line(),
+            vtop: self.window().vtop,
+            vleft: self.window().vleft,
+            skipcol: self.window().skipcol,
+            wrap: self.window().wrap,
             width,
             height,
             buffer_index: self.buffer_manager.active_index(),
@@ -9436,7 +7285,8 @@ impl Editor {
             || before.y != after.y
             || before.vtop != after.vtop
             || buffer_changed;
-        let viewport_changed = before.vtop != after.vtop
+        let viewport_changed = std::mem::take(&mut self.viewport_rules_changed)
+            || before.vtop != after.vtop
             || before.vleft != after.vleft
             || before.skipcol != after.skipcol
             || before.wrap != after.wrap
@@ -9448,29 +7298,16 @@ impl Editor {
             || before.width != after.width
             || before.height != after.height;
         let windows_changed = layout_changed || buffer_changed;
-        let updated_cursor_only = cursor_changed
-            && !viewport_changed
-            && !windows_changed
-            && before.buffer_revision == after.buffer_revision
-            && self.active_window_with_editor_view().is_some_and(|window| {
-                runtime.update_viewport_cursor(json!({
-                    "x": window.cx,
-                    "y": window.vtop + window.cy,
-                    "lsp_character": self.lsp_character_for_cursor(
-                        window.buffer_index,
-                        window.vtop + window.cy,
-                        window.cx,
-                    ),
-                    "screen_row": window.cy,
-                }))
-            });
-        if !updated_cursor_only {
-            self.refresh_plugin_snapshots(
-                runtime,
-                cursor_changed || viewport_changed,
-                windows_changed,
-                false,
-            )?;
+        if windows_changed || before.buffer_revision != after.buffer_revision {
+            self.refresh_plugin_snapshots(runtime, true, true, true)?;
+        } else if cursor_changed || viewport_changed {
+            let window = self.window();
+            let cursor = self.plugin_cursor(window);
+            let byte_column = self.current_buffer().byte_column(cursor.y, cursor.x);
+            let patched = runtime.patch_focused_view(window, &cursor, byte_column);
+            if viewport_changed || !patched {
+                self.refresh_plugin_snapshots(runtime, true, !patched, !patched)?;
+            }
         }
 
         if before.windows != after.windows {
@@ -9613,7 +7450,9 @@ impl Editor {
     }
 
     fn check_bounds(&mut self) -> bool {
-        let old_position = (self.cx, self.cy, self.vtop);
+        let old_position = (self.window().cx, self.window().cy, self.window().vtop);
+        let height = self.vheight();
+        self.window_mut().fit_height(height);
         let has_comments = self.has_inline_comments(self.current_buffer().id())
             || (self.active_has_markdown_tables() || self.active_has_markdown_images());
         let last_line = if self.is_insert() {
@@ -9622,16 +7461,16 @@ impl Editor {
             self.last_navigable_line()
         };
         let viewport_height = self.vheight().max(1);
-        let max_vtop = if self.wrap || has_comments {
+        let max_vtop = if self.window().wrap || has_comments {
             last_line
         } else {
             last_line.saturating_sub(viewport_height.saturating_sub(1))
         };
 
-        let buffer_line = (self.vtop + self.cy).min(last_line);
-        self.vtop = self.vtop.min(max_vtop);
-        self.cy = buffer_line
-            .saturating_sub(self.vtop)
+        let buffer_line = (self.window().cursor_line()).min(last_line);
+        self.window_mut().vtop = self.window().vtop.min(max_vtop);
+        self.window_mut().cy = buffer_line
+            .saturating_sub(self.window().vtop)
             .min(viewport_height.saturating_sub(1));
 
         let scrolloff = self
@@ -9640,17 +7479,17 @@ impl Editor {
             .unwrap_or(0)
             .min(viewport_height.saturating_sub(1));
         let has_display_row_margin = scrolloff > 0
-            && (self.wrap || has_comments)
-            && self.active_window_with_editor_view().is_some_and(|window| {
+            && (self.window().wrap || has_comments)
+            && self.window_manager.active_window().is_some_and(|window| {
                 if self.edit_batch.is_active()
-                    && self.wrap
+                    && self.window().wrap
                     && !has_comments
                     && buffer_line == 0
-                    && self.vtop == 0
-                    && self.skipcol == 0
+                    && self.window().vtop == 0
+                    && self.window().skipcol == 0
                     && self.visible_inline_suggestion().is_none()
                 {
-                    let width = self.window_content_width(&window);
+                    let width = self.window_content_width(window);
                     let rows = viewport_height.saturating_sub(scrolloff);
                     // Break-indent always retains at least 20 text cells. Reserve
                     // another cell per row for a clipped wide grapheme, so this
@@ -9665,7 +7504,7 @@ impl Editor {
                     }
                 }
 
-                let layout = self.layout_for_window(&window);
+                let layout = self.layout_for_window(window);
                 let display_col = self.current_cursor_display_col();
                 self.viewport_cursor_row_bounds(&layout)
                     .is_some_and(|bounds| {
@@ -9679,7 +7518,7 @@ impl Editor {
         if !self.half_page_keeps_screen_row && scrolloff > 0 && !has_display_row_margin {
             let top_scrolloff = scrolloff.min(buffer_line);
             let bottom_scrolloff = scrolloff.min(last_line.saturating_sub(buffer_line));
-            let mut scrolloff_vtop = self.vtop;
+            let mut scrolloff_vtop = self.window().vtop;
             if buffer_line < scrolloff_vtop + top_scrolloff {
                 scrolloff_vtop = buffer_line.saturating_sub(top_scrolloff);
             } else if buffer_line
@@ -9692,11 +7531,12 @@ impl Editor {
             }
 
             scrolloff_vtop = scrolloff_vtop.min(max_vtop);
-            if (!self.wrap && !has_comments)
+            if (!self.window().wrap && !has_comments)
                 || self.buffer_line_visible_from(scrolloff_vtop, buffer_line)
             {
-                self.vtop = scrolloff_vtop;
-                self.cy = buffer_line.saturating_sub(self.vtop);
+                let focused = self.window_mut();
+                focused.vtop = scrolloff_vtop;
+                focused.cy = buffer_line.saturating_sub(focused.vtop);
             }
         }
 
@@ -9704,11 +7544,11 @@ impl Editor {
         if has_comments {
             self.ensure_inline_comment_cursor_visible();
         }
-        old_position != (self.cx, self.cy, self.vtop)
+        old_position != (self.window().cx, self.window().cy, self.window().vtop)
     }
 
     fn buffer_line_visible_from(&self, vtop: usize, buffer_line: usize) -> bool {
-        let Some(mut window) = self.active_window_with_editor_view() else {
+        let Some(mut window) = self.window_manager.active_window().cloned() else {
             return (vtop..vtop + self.vheight()).contains(&buffer_line);
         };
         window.vtop = vtop;
@@ -9788,7 +7628,7 @@ impl Editor {
                 "included": false,
                 "summary": format!("context omitted ({reason})"),
                 "file": file,
-                "cursor": { "line": line + 1, "column": self.cx + 1 },
+                "cursor": { "line": line + 1, "column": self.window().cx + 1 },
             });
         }
 
@@ -9801,7 +7641,7 @@ impl Editor {
                 "included": false,
                 "summary": "context omitted (binary data)",
                 "file": file,
-                "cursor": { "line": line + 1, "column": self.cx + 1 },
+                "cursor": { "line": line + 1, "column": self.window().cx + 1 },
             });
         }
         let truncated = source.chars().count() > MAX_CONTEXT_CHARS;
@@ -9826,7 +7666,7 @@ impl Editor {
         let mut text = format!(
             "Active file: {file}\nCursor: line {}, column {}\nContext: {kind} lines {}-{}{}\n",
             line + 1,
-            self.cx + 1,
+            self.window().cx + 1,
             start + 1,
             end + 1,
             if buffer.is_dirty() { " (unsaved)" } else { "" },
@@ -9855,7 +7695,7 @@ impl Editor {
             "summary": format!("{file}:{}-{} ({kind})", start + 1, end + 1),
             "file": file,
             "dirty": buffer.is_dirty(),
-            "cursor": { "line": line + 1, "column": self.cx + 1 },
+            "cursor": { "line": line + 1, "column": self.window().cx + 1 },
             "range": { "start_line": start + 1, "end_line": end + 1 },
             "diagnostics": diagnostics,
             "truncated": truncated,
@@ -10360,8 +8200,11 @@ impl Editor {
             })
         });
         let line = self.buffer_line();
-        let character =
-            self.lsp_character_for_cursor(self.buffer_manager.active_index(), line, self.cx);
+        let character = self.lsp_character_for_cursor(
+            self.buffer_manager.active_index(),
+            line,
+            self.window().cx,
+        );
         let buffer = self.current_buffer();
         let mut windows = self.plugin_windows_payload()["windows"]
             .as_array()
@@ -10512,20 +8355,9 @@ impl Editor {
         Ok((self.buffer_manager.len() - 1, true, name))
     }
 
-    /// A failed LSP notification must not turn a successful disk write into a failed save.
-    async fn notify_lsp_saved(&mut self) {
-        let Some(file) = self.current_buffer().file.clone() else {
-            return;
-        };
-        self.file_picker_cache.file_saved(Path::new(&file));
-        let contents = self.current_buffer().contents();
-        if let Err(error) = self.lsp.did_save(&file, &contents).await {
-            log!("[lsp] saved {file}, but didSave failed: {error}");
-            self.set_notification_message(
-                Severity::Warning,
-                Some(format!("file saved, but LSP notification failed: {error}")),
-            );
-        }
+    fn invalidate_workspace_paths(&mut self, path: &Path) {
+        self.tree_paths.invalidate();
+        self.file_picker_cache.invalidate(path);
     }
 
     async fn save_current_agent_buffer(
@@ -10572,22 +8404,12 @@ impl Editor {
         };
         match result {
             Ok(message) => {
-                self.resolve_buffer_issues(self.current_buffer().id());
-                self.notify_lsp_saved().await;
+                let index = self.buffer_manager.active_index();
+                self.committed_write(index);
+                self.notify_lsp_saved(index).await;
                 self.sync_inline_change_summaries();
-                if let Some(file) = self.current_buffer().file.clone() {
-                    let _ = self
-                        .plugin_registry
-                        .notify(
-                            runtime,
-                            "file:saved",
-                            json!({
-                                "file": file,
-                                "buffer_index": self.buffer_manager.active_index(),
-                                "document_id": self.current_buffer().id(),
-                            }),
-                        )
-                        .await;
+                if self.buffer_manager[index].file.is_some() {
+                    let _ = self.notify_plugin_saved(index, runtime).await;
                 }
                 json!({ "saved": true, "message": message })
             }
@@ -10624,7 +8446,7 @@ impl Editor {
 
     async fn apply_agent_contents(
         &mut self,
-        session_id: &str,
+        write: AgentWrite<'_>,
         path: &Path,
         expected_revision: u64,
         contents: String,
@@ -10670,8 +8492,10 @@ impl Editor {
                 }));
             }
         }
-        let unsaved_choice = self.agent_unsaved_choice(session_id, path);
+        let session_id = write.session_id;
+        let unsaved_choice = self.agent_unsaved_choice(&write, path)?;
         if unsaved_choice == AgentUnsavedChoice::Decline {
+            self.remember_agent_edit_answer(&write, path);
             return Ok(json!({
                 "ok": false,
                 "applied": false,
@@ -10693,6 +8517,10 @@ impl Editor {
             .turn_id(session_id)
             .unwrap_or("unattributed")
             .to_string();
+        anyhow::ensure!(
+            !write.reply.is_expired(),
+            "the tool call ended before the edit"
+        );
         self.begin_transaction_with_origin(
             format!("agent edit {}", path.display()),
             EditOrigin::Agent {
@@ -10714,7 +8542,10 @@ impl Editor {
             .to_path_buf();
         let notification_error = self.notify_change(runtime).await.err();
         let keep_unsaved = unsaved_choice == AgentUnsavedChoice::KeepUnsaved;
-        let persistence = if keep_unsaved {
+        let expired = write.reply.is_expired();
+        let persistence = if expired {
+            json!({ "saved": false, "error": "the tool call ended before the save" })
+        } else if keep_unsaved {
             json!({
                 "saved": false,
                 "message": "Applied; left unsaved at the user's request because the buffer also holds the user's unsaved changes",
@@ -10722,6 +8553,7 @@ impl Editor {
         } else {
             self.save_current_agent_buffer(&root, path, runtime).await
         };
+        self.remember_agent_edit_answer(&write, path);
         if before != contents {
             if let Some(transaction_id) = transaction_id {
                 self.record_edit_preview(&transaction_id, &before, &contents);
@@ -10744,7 +8576,7 @@ impl Editor {
             .map(|error| format!("change notification failed: {error}"))
             .or_else(|| render_error.map(|error| format!("render failed: {error}")));
         Ok(json!({
-            "ok": (keep_unsaved || persistence["saved"].as_bool().unwrap_or(false)) && operational_error.is_none(),
+            "ok": !expired && (keep_unsaved || persistence["saved"].as_bool().unwrap_or(false)) && operational_error.is_none(),
             "applied": true,
             "saved": persistence["saved"],
             "message": persistence["message"],
@@ -10757,9 +8589,15 @@ impl Editor {
     async fn dispatch_agent_editor_tool(
         &mut self,
         request: EditorToolRequest,
+        reply: &EditorToolReply,
+        answer: Option<AgentEditAnswer>,
         render_buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<Value> {
+        anyhow::ensure!(
+            self.agent_manager.tool_is_live(&request, reply),
+            "the tool call ended before dispatch"
+        );
         anyhow::ensure!(
             self.agent_manager
                 .is_session_active(request.session_id.as_str()),
@@ -10775,8 +8613,18 @@ impl Editor {
         let resolve_path = |path: &str| -> anyhow::Result<PathBuf> {
             resolve_agent_tool_path_with_policy(&root, path, allow_sensitive_paths)
         };
+        let write = AgentWrite {
+            session_id: request.session_id.as_str(),
+            reply,
+            answer,
+        };
 
         match request.call {
+            EditorToolCall::PluginCommand { .. }
+            | EditorToolCall::PluginHelp { .. }
+            | EditorToolCall::PluginCheck { .. } => {
+                self.prepare_agent_plugin(&request, runtime)?.await
+            }
             EditorToolCall::LspStatus { .. }
             | EditorToolCall::LspDiagnostics { .. }
             | EditorToolCall::LspPrepareRename { .. }
@@ -10848,7 +8696,7 @@ impl Editor {
                 let path = resolve_path(&path)?;
                 ensure_agent_writable_path(&root, &path)?;
                 self.apply_agent_contents(
-                    request.session_id.as_str(),
+                    write,
                     &path,
                     expected_revision,
                     content,
@@ -10867,6 +8715,9 @@ impl Editor {
                 ensure_agent_writable_path(&root, &path)?;
                 let created =
                     crate::lsp::workspace_edit::secure_create_workspace_directory(&root, &path)?;
+                if !created.is_empty() {
+                    self.invalidate_workspace_paths(&path);
+                }
                 Ok(json!({
                     "ok": true,
                     "path": path.strip_prefix(&root)?,
@@ -11032,7 +8883,7 @@ impl Editor {
                 );
                 let contents = apply_text_edits(&self.current_buffer().contents(), &edits)?;
                 self.apply_agent_contents(
-                    request.session_id.as_str(),
+                    write,
                     &path,
                     expected_revision,
                     contents,
@@ -11110,11 +8961,7 @@ impl Editor {
                     replacement,
                 } in edits.into_iter().rev()
                 {
-                    let range = TextRange::new(
-                        self.current_buffer().char_idx_to_position(start_char),
-                        self.current_buffer().char_idx_to_position(end_char),
-                    );
-                    self.replace_range(range, &replacement);
+                    self.replace_scalars(start_char, end_char, &replacement);
                 }
                 self.commit_transaction(self.cursor_snapshot());
                 self.notify_change(runtime).await?;
@@ -11198,9 +9045,11 @@ impl Editor {
                 false,
                 Duration::from_millis(300),
             ),
-            EditorToolCall::GetEditorState {} | EditorToolCall::RunEditorAction { .. } => {
-                (None, None, false, Duration::ZERO)
-            }
+            EditorToolCall::PluginCommand { .. }
+            | EditorToolCall::PluginHelp { .. }
+            | EditorToolCall::PluginCheck { .. }
+            | EditorToolCall::GetEditorState {}
+            | EditorToolCall::RunEditorAction { .. } => (None, None, false, Duration::ZERO),
         };
         let Some(path) = path else {
             return Ok(delay);
@@ -11239,12 +9088,36 @@ impl Editor {
     /// A Result indicating success or failure of the editor session
     pub async fn run(&mut self) -> anyhow::Result<()> {
         let _perf_session = perf::PerfSession::start();
-        let mut runtime =
-            Runtime::try_new_with_permissions(self.config.plugin_permissions.clone())?;
-        runtime.set_typecheck_enabled(!self.config.disable_plugin_typecheck);
+        let mut runtime = self.create_plugin_runtime()?;
         let result = self.run_interactive(&mut runtime).await;
         self.finish_interactive(&mut runtime).await?;
         result
+    }
+
+    fn create_plugin_runtime(&self) -> anyhow::Result<Runtime> {
+        let mut runtime =
+            Runtime::try_new_with_permissions(self.config.plugin_permissions.clone())?;
+        runtime.set_typecheck_enabled(!self.config.disable_plugin_typecheck);
+        Ok(runtime)
+    }
+
+    async fn initialize_plugins(&mut self, runtime: &mut Runtime) -> anyhow::Result<()> {
+        self.refresh_plugin_snapshots(runtime, true, true, true)?;
+        for (name, path) in &self.config.plugins {
+            let path = Config::resolve_plugin_path(path);
+            self.plugin_registry.add(name, path.as_str());
+        }
+        for (name, path) in &self.config.disabled_plugin_paths {
+            let path = Config::resolve_plugin_path(path);
+            self.plugin_registry.add_disabled(name, path.as_str());
+        }
+        self.plugin_registry.initialize(runtime).await?;
+        self.plugin_registry
+            .notify(runtime, "editor:ready", json!({}))
+            .await?;
+        self.restore_agent_plugin_state(runtime).await?;
+        self.notify_pane_restore_intents(runtime).await?;
+        Ok(())
     }
 
     async fn run_interactive(&mut self, runtime: &mut Runtime) -> anyhow::Result<()> {
@@ -11263,6 +9136,8 @@ impl Editor {
         )?;
         self.stdout
             .execute(terminal::Clear(terminal::ClearType::All))?;
+
+        crate::terminal_input::start_appearance_reports(&mut self.stdout)?;
 
         // Crossterm installs its SIGWINCH listener lazily on the first poll.
         // Register it before plugin startup so pane resizes during awaited
@@ -11297,21 +9172,7 @@ impl Editor {
 
         {
             let plugin_startup = perf::PerfSpan::start("startup:plugins");
-            self.refresh_plugin_snapshots(runtime, true, true, true)?;
-            for (name, path) in &self.config.plugins {
-                let path = Config::resolve_plugin_path(path);
-                self.plugin_registry.add(name, path.as_str());
-            }
-            for (name, path) in &self.config.disabled_plugin_paths {
-                let path = Config::resolve_plugin_path(path);
-                self.plugin_registry.add_disabled(name, path.as_str());
-            }
-            self.plugin_registry.initialize(runtime).await?;
-            self.plugin_registry
-                .notify(runtime, "editor:ready", json!({}))
-                .await?;
-            self.restore_agent_plugin_state(runtime).await?;
-            self.notify_pane_restore_intents(runtime).await?;
+            self.initialize_plugins(runtime).await?;
             drop(plugin_startup);
         }
 
@@ -11457,6 +9318,15 @@ impl Editor {
         while let Some(request) = runtime.try_recv_request() {
             match request {
                 PluginRequest::SetPluginStorage { plugin, key, value } => {
+                    if plugin == "session_restore"
+                        && key == "latest"
+                        && self
+                            .workspace_session
+                            .as_ref()
+                            .is_some_and(|session| !session.owns_workspace())
+                    {
+                        continue;
+                    }
                     let key = scoped_plugin_storage_key(&plugin, &key);
                     storage_updates.push((plugin, key, value));
                 }
@@ -11558,6 +9428,7 @@ impl Editor {
     async fn run_staged_agent_tool(
         &mut self,
         pending: PendingEditorTool,
+        answer: Option<AgentEditAnswer>,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> Result<Value, String> {
@@ -11575,7 +9446,7 @@ impl Editor {
             ))
         .then(|| self.buffer_manager.active_index());
         let mut result = self
-            .dispatch_agent_editor_tool(pending.request, buffer, runtime)
+            .dispatch_agent_editor_tool(pending.request, &pending.response, answer, buffer, runtime)
             .await
             .map_err(|error| error.to_string());
         if let Some(index) =
@@ -11638,6 +9509,13 @@ impl Editor {
             if let Some(pending) = self.agent_manager.try_recv_tool_request() {
                 if matches!(pending.request.call, EditorToolCall::InlineContext { .. }) {
                     self.dispatch_inline_context_request(pending);
+                } else if matches!(
+                    pending.request.call,
+                    EditorToolCall::PluginCommand { .. }
+                        | EditorToolCall::PluginHelp { .. }
+                        | EditorToolCall::PluginCheck { .. }
+                ) {
+                    self.dispatch_agent_plugin(pending, runtime);
                 } else if pending.request.call.is_lsp() {
                     self.dispatch_agent_lsp(pending, buffer, runtime).await;
                 } else if self.config.agent.follow_tool_calls {
@@ -11659,10 +9537,12 @@ impl Editor {
             }
         }
         if let Some(pending) = self.agent_manager.take_ready_playback_tool(Instant::now()) {
-            if let Some(path) = self.agent_write_needing_decision(&pending.request) {
-                self.hold_agent_write_for_decision(pending, path);
+            if let Some((path, buffer_id)) = self.agent_write_needing_decision(&pending.request) {
+                self.hold_agent_write_for_decision(pending, path, buffer_id);
             } else {
-                let _ = self.run_staged_agent_tool(pending, buffer, runtime).await;
+                let _ = self
+                    .run_staged_agent_tool(pending, None, buffer, runtime)
+                    .await;
             }
         }
         self.service_agent_edit_decision(buffer)?;
@@ -11906,15 +9786,33 @@ impl Editor {
                     request_id,
                     request,
                 } => {
-                    self.handle_agent_session_request(runtime, request_id, request)
-                        .await?;
+                    self.submit_agent_callback(
+                        runtime,
+                        request_id,
+                        CallbackKind::SessionList,
+                        request.cwd.clone(),
+                        |agents, id| agents.list_sessions(id, request),
+                    )
+                    .await?;
                 }
                 PluginRequest::AgentSessionPreview {
                     request_id,
                     request,
                 } => {
-                    self.handle_agent_session_preview(runtime, request_id, request)
-                        .await?;
+                    self.submit_agent_callback(
+                        runtime,
+                        request_id,
+                        CallbackKind::SessionPreview,
+                        request.cwd.clone(),
+                        |agents, id| {
+                            agents.preview_session(
+                                id,
+                                &request.cwd,
+                                &crate::agent_backend::ids::SessionId::from_raw(request.session_id),
+                            )
+                        },
+                    )
+                    .await?;
                 }
                 PluginRequest::SetTextPanelHeaderDetail { id, detail } => {
                     needs_render |= self.panel_manager.set_text_panel_header_detail(&id, detail);
@@ -12077,7 +9975,7 @@ impl Editor {
                     if id == 802 {
                         self.remove_legacy_agent_picker_history();
                     }
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = Some(Box::new(AgentComposer::new(
                         self, title, id, query, history, owner,
                     )));
@@ -12101,7 +9999,7 @@ impl Editor {
                     if owner == "agent" {
                         self.remove_legacy_agent_picker_history();
                     }
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = Some(Box::new(AgentComposer::new_callback(
                         self, title, query, history, handle,
                     )));
@@ -12121,7 +10019,7 @@ impl Editor {
                         needs_render = true;
                         continue;
                     }
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = Some(Box::new(InputPrompt::new_callback(
                         self, title, initial, handle,
                     )));
@@ -12134,12 +10032,12 @@ impl Editor {
                     options,
                 } => {
                     let history_key = Self::picker_history_key(&title, Some(id));
+                    self.release_current_dialog_callbacks(runtime).await;
                     let mut picker = Picker::new_dynamic(title, self, items, id, options);
                     if let Some(history_key) = history_key {
                         let history = self.picker_history(&history_key).to_vec();
                         picker.set_history(history_key, history);
                     }
-                    self.release_current_dialog_callbacks(runtime);
                     self.current_dialog = Some(Box::new(picker));
                     needs_render = true;
                 }
@@ -12176,13 +10074,21 @@ impl Editor {
                                 .then(|| (path.clone(), buffer.contents_snapshot()))
                         })
                         .collect();
+                    let reset_filters = owner == "project_search"
+                        && options.actions.iter().any(|action| {
+                            action.action == Picker::RESET_FILTERS_ACTION
+                                && action.key == Picker::RESET_FILTERS_KEY
+                        });
+                    self.release_current_dialog_callbacks(runtime).await;
                     let mut picker = Picker::new_callback(title, self, items, handle, options);
+                    if reset_filters {
+                        picker.enable_filter_reset();
+                    }
                     picker.set_location_preview_contents(preview_contents);
                     if let Some(history_key) = history_key {
                         let history = self.picker_history(&history_key).to_vec();
                         picker.set_history(history_key, history);
                     }
-                    self.release_current_dialog_callbacks(runtime);
                     self.current_dialog = Some(Box::new(picker));
                     needs_render = true;
                 }
@@ -12202,7 +10108,7 @@ impl Editor {
                         needs_render = true;
                         continue;
                     }
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = Some(Box::new(Confirmation::new_callback_with_options(
                         self, title, message, handle, options,
                     )));
@@ -12256,7 +10162,30 @@ impl Editor {
                         .as_ref()
                         .is_some_and(|dialog| dialog.picker_id() == Some(id))
                     {
-                        self.release_current_dialog_callbacks(runtime);
+                        if self.theme_preview_base.is_some() {
+                            self.handle_theme_browser_action(
+                                &ThemeBrowserAction::Cancel {
+                                    return_to_settings: false,
+                                },
+                                buffer,
+                                runtime,
+                            )
+                            .await?;
+                        } else {
+                            self.release_current_dialog_callbacks(runtime).await;
+                            self.current_dialog = None;
+                            needs_render = true;
+                        }
+                    }
+                }
+                PluginRequest::CloseComposer(handle) => {
+                    if self
+                        .current_dialog
+                        .as_ref()
+                        .and_then(|d| d.composer_handle())
+                        == Some(handle)
+                    {
+                        self.release_current_dialog_callbacks(runtime).await;
                         self.current_dialog = None;
                         needs_render = true;
                     }
@@ -12277,7 +10206,7 @@ impl Editor {
                                 .composer_handle()
                                 .is_some_and(|handle| composers.contains(&handle))
                     }) {
-                        self.release_current_dialog_callbacks(runtime);
+                        self.release_current_dialog_callbacks(runtime).await;
                         self.current_dialog = None;
                     }
                     self.publish_plugin_quarantine(&plugin, &stage, &path, &diagnostic);
@@ -12321,8 +10250,8 @@ impl Editor {
                 }
                 PluginRequest::GetCursorPosition { request_id } => {
                     let pos = serde_json::json!({
-                        "x": self.cx,
-                        "y": self.cy + self.vtop
+                        "x": self.window().cx,
+                        "y": self.window().cursor_line()
                     });
                     self.plugin_registry
                         .resolve_request(runtime, request_id, pos)
@@ -12331,13 +10260,17 @@ impl Editor {
                 PluginRequest::GetCursorDisplayColumn { request_id } => {
                     let display_col = if let Some(line) = self.current_line_contents() {
                         let line = line.trim_end_matches('\n');
-                        grapheme_to_column_with_tabs(line, self.cx, self.active_tab_width())
+                        grapheme_to_column_with_tabs(
+                            line,
+                            self.window().cx,
+                            self.active_tab_stops(),
+                        )
                     } else {
-                        self.cx
+                        self.window().cx
                     };
                     let pos = serde_json::json!({
                         "column": display_col,
-                        "y": self.cy + self.vtop
+                        "y": self.window().cursor_line()
                     });
                     self.plugin_registry
                         .resolve_request(runtime, request_id, pos)
@@ -12350,38 +10283,42 @@ impl Editor {
                         needs_motion_render = true;
                         continue;
                     }
-                    self.cx = x;
+                    self.window_mut().cx = x;
                     let viewport_height = self.vheight().max(1);
                     // Adjust viewport if needed
-                    if y < self.vtop {
-                        self.vtop = y;
-                        self.cy = 0;
-                    } else if y >= self.vtop + viewport_height {
-                        self.vtop = y.saturating_sub(viewport_height - 1);
-                        self.cy = viewport_height - 1;
+                    if y < self.window().vtop {
+                        let focused = self.window_mut();
+                        focused.vtop = y;
+                        focused.cy = 0;
+                    } else if y >= self.window().vtop + viewport_height {
+                        let focused = self.window_mut();
+                        focused.vtop = y.saturating_sub(viewport_height - 1);
+                        focused.cy = viewport_height - 1;
                     } else {
-                        self.cy = y - self.vtop;
+                        self.window_mut().cy = y - self.window().vtop;
                     }
                     self.draw_cursor()?;
                     needs_motion_render = true;
                 }
                 PluginRequest::SetCursorDisplayColumn { column, y } => {
                     // Convert display column to character index
-                    if let Some(line) = self.viewport_line(y.saturating_sub(self.vtop)) {
+                    if let Some(line) = self.viewport_line(y.saturating_sub(self.window().vtop)) {
                         let line = line.trim_end_matches('\n');
-                        self.cx =
-                            column_to_grapheme_with_tabs(line, column, self.active_tab_width());
+                        self.window_mut().cx =
+                            column_to_grapheme_with_tabs(line, column, self.active_tab_stops());
                     }
                     let viewport_height = self.vheight().max(1);
                     // Adjust viewport if needed
-                    if y < self.vtop {
-                        self.vtop = y;
-                        self.cy = 0;
-                    } else if y >= self.vtop + viewport_height {
-                        self.vtop = y.saturating_sub(viewport_height - 1);
-                        self.cy = viewport_height - 1;
+                    if y < self.window().vtop {
+                        let focused = self.window_mut();
+                        focused.vtop = y;
+                        focused.cy = 0;
+                    } else if y >= self.window().vtop + viewport_height {
+                        let focused = self.window_mut();
+                        focused.vtop = y.saturating_sub(viewport_height - 1);
+                        focused.cy = viewport_height - 1;
                     } else {
-                        self.cy = y - self.vtop;
+                        self.window_mut().cy = y - self.window().vtop;
                     }
                     self.draw_cursor()?;
                     needs_motion_render = true;
@@ -12587,16 +10524,24 @@ impl Editor {
                     key,
                     request_id,
                 } => {
-                    let value = plugin_storage_value(&self.preferences, &plugin, &key)
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null);
+                    let value =
+                        if let Some(slot) = self.project_search_filter_slot(&plugin, &key) {
+                            slot.load().filter(Value::is_object)
+                        } else {
+                            plugin_storage_value(&self.preferences, &plugin, &key).cloned()
+                        }
+                        .unwrap_or(Value::Null);
                     self.plugin_registry
                         .resolve_request(runtime, request_id, json!({ "value": value }))
                         .await?;
                 }
                 PluginRequest::SetPluginStorage { plugin, key, value } => {
-                    let key = scoped_plugin_storage_key(&plugin, &key);
-                    self.preferences.set_plugin_storage(&plugin, &key, value)?;
+                    if let Some(slot) = self.project_search_filter_slot(&plugin, &key) {
+                        slot.save(value);
+                    } else {
+                        let key = scoped_plugin_storage_key(&plugin, &key);
+                        self.preferences.set_plugin_storage(&plugin, &key, value)?;
+                    }
                 }
                 PluginRequest::GetEditorState { request_id } => {
                     let snapshot = self.editor_state_snapshot();
@@ -13026,8 +10971,7 @@ impl Editor {
                     needs_render |= self.panel_manager.close_panel_search(&id);
                 }
                 PluginRequest::InvalidateWorkspacePaths { path } => {
-                    crate::workspace_paths::invalidate_workspace_path_index(Path::new(&path));
-                    self.file_picker_cache.invalidate(Path::new(&path));
+                    self.invalidate_workspace_paths(Path::new(&path));
                 }
                 PluginRequest::CreateTextPanel { id, config } => {
                     self.clear_replaced_panel_zoom(&id);
@@ -13246,24 +11190,9 @@ impl Editor {
                     request_id,
                 } => {
                     let callback_runtime = runtime.clone();
+                    let paths = self.tree_paths.for_root(Path::new(&path));
                     std::thread::spawn(move || {
-                        let result = crate::workspace_paths::search_workspace_paths(
-                            Path::new(&path),
-                            &query,
-                            directories_only,
-                        );
-                        let payload = serde_json::to_value(result).unwrap_or_else(|error| {
-                            json!({
-                                "query": query,
-                                "directories_only": directories_only,
-                                "children": [],
-                                "expanded": ["."],
-                                "matches": [],
-                                "total": 0,
-                                "truncated": false,
-                                "error": error.to_string(),
-                            })
-                        });
+                        let payload = json!(paths.search(&query, directories_only));
                         callback_runtime.send_request(PluginRequest::WorkspacePathsSearched {
                             request_id,
                             payload,
@@ -13343,7 +11272,14 @@ impl Editor {
                     operation,
                     request_id,
                 } => {
-                    let outcome = plugin::filesystem::apply_file_operation(&operation);
+                    let outcome = plugin::filesystem::apply_file_operation(
+                        &operation,
+                        self.buffer_manager.iter().filter_map(|b| b.file.as_deref()),
+                    );
+                    // A compound operation may change paths before returning an error.
+                    if operation.get("kind").and_then(Value::as_str) != Some("stat") {
+                        self.invalidate_workspace_paths(Path::new("."));
+                    }
                     self.reconcile_plugin_file_operation(&outcome).await?;
                     self.plugin_registry
                         .resolve_request(runtime, request_id, outcome.payload)
@@ -13482,6 +11418,8 @@ impl Editor {
                     );
                 }
                 PluginRequest::UnwatchDirectory { watch_id } => {
+                    // A scan can become stale while its directory is unwatched.
+                    self.tree_paths.invalidate();
                     self.directory_watchers.remove(&watch_id);
                 }
             }
@@ -13537,8 +11475,14 @@ impl Editor {
         runtime: &mut Runtime,
         render_mode: EventRenderMode,
     ) -> anyhow::Result<ProcessedEvent> {
-        let _span =
-            perf::enabled().then(|| perf::PerfSpan::with_detail("editor:input", format!("{ev:?}")));
+        if let Event::TerminalAppearance(appearance) = ev {
+            self.set_terminal_appearance(Some(appearance.into()));
+            self.resolve_terminal_theme(buffer, runtime).await?;
+            return Ok(ProcessedEvent::default());
+        }
+        if matches!(ev, Event::FocusGained) && self.terminal_active {
+            crate::terminal_input::query_appearance(&mut self.stdout)?;
+        }
         self.rpc_commands.interrupt(&ev);
         if matches!(
             ev,
@@ -13634,7 +11578,7 @@ impl Editor {
         let started_with_panel_focus = self.panel_manager.focused_panel_id().is_some();
         let started_in_normal = self.is_normal();
         let semantic_can_start = started_in_normal || self.is_visual();
-        let was_recording_macro = self.macro_recording.is_some();
+        let was_recording_macro = self.file_vim.session.recording().is_some();
         let resolve_span = perf::PerfSpan::start("event:resolve_action");
         let mut action = self.handle_event_with_runtime(&ev, Some(runtime))?;
         if started_with_panel_focus {
@@ -13655,7 +11599,7 @@ impl Editor {
             }
         }
         if !sensitive_input {
-            if was_recording_macro && self.macro_recording.is_some() {
+            if was_recording_macro && self.file_vim.session.recording().is_some() {
                 self.record_macro_event(&ev);
             }
             self.record_semantic_change_event(
@@ -13666,7 +11610,7 @@ impl Editor {
             );
         }
         drop(resolve_span);
-        let navigation_action = action.as_ref().is_some_and(Self::key_action_is_navigation);
+        let navigation_action = action.as_ref().is_some_and(KeyAction::is_navigation);
         if let Some(action) = action {
             drain_repeated_motion = !from_waiting_key_action
                 && !had_repeater
@@ -13774,7 +11718,7 @@ impl Editor {
         ) && self.is_normal()
             && self.current_dialog.is_none()
             && self.waiting_key_action.is_none()
-            && self.pending_operator.is_none()
+            && !self.file_vim.pending()
             && self.divider_drag.is_none()
             && self.pane_resize_mode.is_none()
             && !self.workspace_manager.is_active()
@@ -13989,7 +11933,7 @@ impl Editor {
                 && self.current_dialog.is_none()
                 && !self.panel_manager.has_focused_panel()
                 && !self.workspace_manager.is_active()
-                && Self::key_action_is_navigation(action))
+                && action.is_navigation())
         {
             self.handle_key_action_with_deferred_motion(ev, action, buffer, runtime)
                 .await
@@ -14026,7 +11970,7 @@ impl Editor {
             return;
         }
 
-        if started_in_normal && action.is_some_and(Self::key_action_repeats_last_change) {
+        if started_in_normal && action.is_some_and(KeyAction::repeats_last_change) {
             self.pending_semantic_change = None;
             return;
         }
@@ -14036,6 +11980,7 @@ impl Editor {
                 return;
             }
             self.pending_semantic_change = Some(PendingSemanticChange {
+                vimlet: false,
                 buffer_id: self.current_buffer().id(),
                 base_revision: self.current_buffer().revision(),
                 events: Vec::new(),
@@ -14048,23 +11993,31 @@ impl Editor {
         }
     }
 
-    fn key_action_repeats_last_change(action: &KeyAction) -> bool {
-        match action {
-            KeyAction::Single(Action::RepeatLastChange) => true,
-            KeyAction::Multiple(actions) => actions
-                .iter()
-                .any(|action| matches!(action, Action::RepeatLastChange)),
-            KeyAction::Repeating(_, action) => Self::key_action_repeats_last_change(action),
-            KeyAction::None | KeyAction::Single(_) | KeyAction::Nested(_) => false,
+    fn record_macro_event(&mut self, event: &Event) {
+        if let Some(key) = Self::file_macro_key(event) {
+            if let Err(error) = self.file_vim.session.record_key(&key) {
+                self.set_legacy_message(Some(error.to_string()));
+            }
         }
     }
 
-    fn record_macro_event(&mut self, event: &Event) {
-        let Some(recording) = &mut self.macro_recording else {
-            return;
-        };
-        if Self::macro_event_notation(event).is_some() {
-            recording.events.push(event.clone());
+    fn file_macro_key(event: &Event) -> Option<vimlet::Key> {
+        let notation = Self::macro_event_notation(event)?;
+        let Event::Key(key) = event else { return None };
+        Some(crate::keyboard::modal_key(*key).unwrap_or(vimlet::Key::Named(notation)))
+    }
+
+    fn file_macro_notation(key: &vimlet::Key) -> String {
+        use vimlet::Key;
+        match key {
+            Key::Char('<') => "<lt>".into(),
+            Key::Char(c) => c.to_string(),
+            Key::Ctrl(c) => format!("<C-{c}>"),
+            Key::Enter => "<CR>".into(),
+            Key::Escape => "<Esc>".into(),
+            Key::Backspace => "<BS>".into(),
+            Key::Text(text) | Key::Named(text) => text.clone(),
+            other => format!("<{other:?}>"),
         }
     }
 
@@ -14082,11 +12035,7 @@ impl Editor {
 
         let pending_input = !self.is_normal()
             || self.waiting_key_action.is_some()
-            || self.pending_operator.is_some()
-            || self.pending_character_motion.is_some()
-            || self.pending_replace
-            || self.pending_visual_text_object_scope.is_some()
-            || self.pending_macro_action.is_some()
+            || self.file_vim.pending()
             || self.pending_mark_action.is_some()
             || self.repeater.is_some()
             || self.transaction_active();
@@ -14099,6 +12048,12 @@ impl Editor {
             .take()
             .expect("completed semantic change must exist");
         if self.current_buffer().revision() != change.base_revision && !change.events.is_empty() {
+            if change.vimlet {
+                return;
+            }
+            self.file_vim
+                .session
+                .record_host_change(file_vim::REPEAT_HOST_CHANGE);
             self.last_semantic_change = Some(if let Some(mut recipe) = change.repeat_recipe {
                 recipe.steps.extend(
                     change
@@ -14206,237 +12161,18 @@ impl Editor {
         Self::key_signature(ev).is_some()
             && self.is_normal()
             && self.repeater.is_none()
-            && self.pending_operator.is_none()
+            && !self.file_vim.pending()
             && self.waiting_key_action.is_none()
-            && self.macro_recording.is_none()
-            && self.macro_replay_depth == 0
+            && self.file_vim.session.recording().is_none()
+            && self.macro_playback.is_none()
             && !self.replaying_semantic_change
             && !matches!(action, KeyAction::Repeating(_, _))
-            && Self::key_action_is_pure_motion(action)
+            && action.is_pure_motion()
     }
 
     fn should_defer_counted_relative_motion(&self, action: &KeyAction) -> bool {
         self.relative_line_numbers_enabled()
-            && matches!(action, KeyAction::Repeating(_, repeated) if Self::key_action_is_pure_motion(repeated))
-    }
-
-    fn key_action_is_pure_motion(action: &KeyAction) -> bool {
-        match action {
-            KeyAction::Single(action) => Self::action_is_pure_motion(action),
-            KeyAction::Multiple(actions) => actions.iter().all(Self::action_is_pure_motion),
-            KeyAction::Repeating(_, action) => Self::key_action_is_pure_motion(action),
-            KeyAction::None | KeyAction::Nested(_) => false,
-        }
-    }
-
-    fn key_action_is_navigation(action: &KeyAction) -> bool {
-        match action {
-            KeyAction::Single(action) => Self::action_is_navigation(action),
-            KeyAction::Multiple(actions) => {
-                !actions.is_empty() && actions.iter().all(Self::action_is_navigation)
-            }
-            KeyAction::Repeating(_, action) => Self::key_action_is_navigation(action),
-            KeyAction::None | KeyAction::Nested(_) => false,
-        }
-    }
-
-    fn action_is_navigation(action: &Action) -> bool {
-        Self::action_is_pure_motion(action)
-            || matches!(
-                action,
-                Action::ScrollUp
-                    | Action::ScrollDown
-                    | Action::ScrollLineUp(_)
-                    | Action::ScrollLineDown(_)
-            )
-    }
-
-    fn action_is_pure_motion(action: &Action) -> bool {
-        matches!(
-            action,
-            Action::MoveUp
-                | Action::MoveDown
-                | Action::MoveLeft
-                | Action::MoveRight
-                | Action::MoveToViewportTop(_)
-                | Action::MoveToViewportMiddle
-                | Action::MoveToViewportBottom(_)
-                | Action::MoveScreenLineUp
-                | Action::MoveScreenLineDown
-                | Action::MoveToScreenLineEnd
-                | Action::MoveToScreenLineStart
-                | Action::MoveToScreenLineFirstNonBlank
-                | Action::MoveToNextWord
-                | Action::MoveToPreviousWord
-                | Action::MoveToNextBigWord
-                | Action::MoveToNextWordEnd
-                | Action::MoveToPreviousWordEnd
-                | Action::MoveToNextBigWordEnd
-                | Action::MoveToPreviousBigWord
-                | Action::MoveToPreviousBigWordEnd
-                | Action::MoveToNextParagraph
-                | Action::MoveToPreviousParagraph
-                | Action::MoveToNextSentence
-                | Action::MoveToPreviousSentence
-                | Action::MoveToNextCall
-                | Action::MoveToPreviousCall
-                | Action::MoveToNextFunction
-                | Action::MoveToPreviousFunction
-                | Action::MoveToNextClass
-                | Action::MoveToPreviousClass
-                | Action::FindCharForward { .. }
-                | Action::TillCharForward { .. }
-                | Action::FindCharBackward { .. }
-                | Action::TillCharBackward { .. }
-                | Action::RepeatCharSearch(_)
-                | Action::RepeatCharSearchOpposite(_)
-                | Action::MatchitForward
-                | Action::MatchitBackward
-                | Action::MatchitPreviousUnmatched
-                | Action::MatchitNextUnmatched
-        )
-    }
-
-    fn action_is_selection_motion(action: &Action) -> bool {
-        matches!(
-            action,
-            Action::FindNext
-                | Action::FindPrevious
-                | Action::RepeatSearch
-                | Action::RepeatSearchOpposite
-                | Action::SearchWordUnderCursor
-                | Action::MoveUp
-                | Action::MoveDown
-                | Action::MoveLeft
-                | Action::MoveRight
-                | Action::MoveToLineEnd
-                | Action::MoveToLineStart
-                | Action::MoveToFirstLineChar
-                | Action::MoveToLastLineChar
-                | Action::MoveToViewportTop(_)
-                | Action::MoveToViewportMiddle
-                | Action::MoveToViewportBottom(_)
-                | Action::MoveScreenLineUp
-                | Action::MoveScreenLineDown
-                | Action::MoveToScreenLineEnd
-                | Action::MoveToScreenLineStart
-                | Action::MoveToScreenLineFirstNonBlank
-                | Action::MoveToBottom
-                | Action::MoveToTop
-                | Action::MoveTo(_, _)
-                | Action::MoveToNextWord
-                | Action::MoveToPreviousWord
-                | Action::MoveToNextBigWord
-                | Action::MoveToNextWordEnd
-                | Action::MoveToPreviousWordEnd
-                | Action::MoveToNextBigWordEnd
-                | Action::MoveToPreviousBigWord
-                | Action::MoveToPreviousBigWordEnd
-                | Action::MoveToNextParagraph
-                | Action::MoveToPreviousParagraph
-                | Action::MoveToNextSentence
-                | Action::MoveToPreviousSentence
-                | Action::MoveToNextCall
-                | Action::MoveToPreviousCall
-                | Action::MoveToNextFunction
-                | Action::MoveToPreviousFunction
-                | Action::MoveToNextClass
-                | Action::MoveToPreviousClass
-                | Action::FindCharForward { .. }
-                | Action::TillCharForward { .. }
-                | Action::FindCharBackward { .. }
-                | Action::TillCharBackward { .. }
-                | Action::RepeatCharSearch(_)
-                | Action::RepeatCharSearchOpposite(_)
-                | Action::MoveToFilePercent(_)
-                | Action::MatchitForward
-                | Action::MatchitBackward
-                | Action::MatchitPreviousUnmatched
-                | Action::MatchitNextUnmatched
-                | Action::PageDown
-                | Action::PageUp
-                | Action::HalfPageDown(_)
-                | Action::HalfPageUp(_)
-                | Action::GoToLine(_)
-        )
-    }
-
-    fn action_is_visual_inherited(action: &Action, mode: Mode) -> bool {
-        Self::action_is_selection_motion(action)
-            || matches!(action, Action::EnterMode(Mode::Command))
-            || matches!((mode, action), (Mode::Visual, Action::SelectNextOccurrence))
-    }
-
-    fn visual_inherited_subset(action: &KeyAction, mode: Mode) -> Option<KeyAction> {
-        match action {
-            KeyAction::Single(action) if Self::action_is_visual_inherited(action, mode) => {
-                Some(KeyAction::Single(action.clone()))
-            }
-            KeyAction::Multiple(actions)
-                if !actions.is_empty()
-                    && actions
-                        .iter()
-                        .all(|action| Self::action_is_visual_inherited(action, mode)) =>
-            {
-                Some(KeyAction::Multiple(actions.clone()))
-            }
-            KeyAction::Nested(mappings) => {
-                let mappings = mappings
-                    .iter()
-                    .filter_map(|(key, action)| {
-                        Self::visual_inherited_subset(action, mode)
-                            .map(|action| (key.clone(), action))
-                    })
-                    .collect::<HashMap<_, _>>();
-                (!mappings.is_empty()).then_some(KeyAction::Nested(mappings))
-            }
-            KeyAction::Repeating(times, action) => Self::visual_inherited_subset(action, mode)
-                .map(|action| KeyAction::Repeating(*times, Box::new(action))),
-            KeyAction::None | KeyAction::Single(_) | KeyAction::Multiple(_) => None,
-        }
-    }
-
-    fn merge_key_mappings(
-        mappings: &mut HashMap<String, KeyAction>,
-        overrides: &HashMap<String, KeyAction>,
-    ) {
-        for (key, action) in overrides {
-            if let (Some(KeyAction::Nested(mappings)), KeyAction::Nested(overrides)) =
-                (mappings.get_mut(key), action)
-            {
-                Self::merge_key_mappings(mappings, overrides);
-            } else {
-                mappings.insert(key.clone(), action.clone());
-            }
-        }
-    }
-
-    fn visual_key_mappings(&self) -> HashMap<String, KeyAction> {
-        self.visual_key_mappings_for_mode(self.mode)
-    }
-
-    fn visual_key_mappings_for_mode(&self, mode: Mode) -> HashMap<String, KeyAction> {
-        let mut mappings = self
-            .config
-            .keys
-            .normal
-            .iter()
-            .filter_map(|(key, action)| {
-                Self::visual_inherited_subset(action, mode).map(|action| (key.clone(), action))
-            })
-            .collect::<HashMap<_, _>>();
-
-        Self::merge_key_mappings(&mut mappings, &self.config.keys.visual);
-        match mode {
-            Mode::VisualLine => {
-                Self::merge_key_mappings(&mut mappings, &self.config.keys.visual_line)
-            }
-            Mode::VisualBlock => {
-                Self::merge_key_mappings(&mut mappings, &self.config.keys.visual_block)
-            }
-            Mode::Visual | Mode::Normal | Mode::Insert | Mode::Command | Mode::Search => {}
-        }
-        mappings
+            && matches!(action, KeyAction::Repeating(_, repeated) if repeated.is_pure_motion())
     }
 
     #[allow(clippy::double_must_use)]
@@ -14483,22 +12219,6 @@ impl Editor {
         };
 
         Ok(quit)
-    }
-
-    #[inline(never)]
-    fn replay_last_semantic_change<'a>(
-        &'a mut self,
-        buffer: &'a mut RenderBuffer,
-        runtime: &'a mut Runtime,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move {
-            let Some(change) = self.last_semantic_change.clone() else {
-                self.set_legacy_message(Some("no change to repeat".to_string()));
-                return Ok(());
-            };
-
-            self.replay_semantic_change(change, buffer, runtime).await
-        })
     }
 
     fn replay_semantic_change<'a>(
@@ -14609,47 +12329,53 @@ impl Editor {
     async fn play_macro(
         &mut self,
         register: char,
+        count: u16,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
-        let Some(register) = normalize_macro_register(register) else {
-            self.set_legacy_message(Some("macro register must be a letter or digit".to_string()));
+        let Some(keys) = self.file_vim.session.macro_keys(register) else {
+            if let Some(playback) = &mut self.macro_playback {
+                playback.keys.cancel();
+            }
+            let message = if register == '@' {
+                "no previously played macro".into()
+            } else {
+                format!("macro register @{register} is empty")
+            };
+            self.set_legacy_message(Some(message));
             return Ok(());
         };
-        let depth = self.macro_replay_depth.saturating_add(1);
-        if depth > MACRO_MAX_REPLAY_DEPTH {
+        let mut events = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let vimlet::Key::Text(text) = key {
+                events.push(Event::Paste(text));
+            } else {
+                events.extend(Self::macro_events_from_notation(
+                    &Self::file_macro_notation(&key),
+                )?);
+            }
+        }
+
+        let nested = self.macro_playback.is_some();
+        let playback = self
+            .macro_playback
+            .get_or_insert_with(|| FileMacroPlayback {
+                keys: vimlet::MacroPlayback::with_limits(vimlet::Limits {
+                    macro_depth: MACRO_MAX_REPLAY_DEPTH,
+                    macro_steps: MACRO_MAX_REPLAY_EVENTS,
+                    ..vimlet::Limits::default()
+                }),
+                previous_edit: None,
+            });
+        if playback.keys.push(events, usize::from(count)).is_err() {
             self.set_legacy_message(Some(format!(
                 "macro recursion limit ({MACRO_MAX_REPLAY_DEPTH}) reached"
             )));
             return Ok(());
         }
-        let Some(content) = self.registers.get(&register) else {
-            self.set_legacy_message(Some(format!("macro register @{register} is empty")));
-            return Ok(());
-        };
-        let events = match Self::macro_events_from_notation(&content.text) {
-            Ok(events) => events,
-            Err(error) => {
-                self.set_legacy_message(Some(error.to_string()));
-                return Ok(());
-            }
-        };
-
-        self.last_played_macro = Some(register);
-
-        for event in events.into_iter().rev() {
-            self.macro_replay_queue
-                .push_front(MacroReplayEvent { event, depth });
-        }
-
-        // A nested @ invocation only expands the active replay queue. The outermost
-        // invocation owns the iterative driver, so self-recursive registers cannot
-        // consume the async call stack before the deterministic limits fire.
-        if self.macro_replay_depth > 0 {
+        if nested {
             return Ok(());
         }
-
-        self.macro_instructions_remaining = MACRO_MAX_REPLAY_EVENTS;
         self.drain_macro_replay(buffer, runtime).await
     }
 
@@ -14659,22 +12385,21 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         let result = async {
-            while let Some(replay) = self.macro_replay_queue.pop_front() {
+            while let Some(playback) = &mut self.macro_playback {
+                let event = match playback.keys.next_key() {
+                    Ok(Some(event)) => event,
+                    Ok(None) => break,
+                    Err(_) => {
+                        self.set_legacy_message(Some(format!(
+                            "macro instruction limit ({MACRO_MAX_REPLAY_EVENTS}) reached"
+                        )));
+                        break;
+                    }
+                };
                 let checkpoint = self.rpc_command_checkpoint();
-                if self.macro_instructions_remaining == 0 {
-                    self.set_legacy_message(Some(format!(
-                        "macro instruction limit ({MACRO_MAX_REPLAY_EVENTS}) reached"
-                    )));
-                    self.macro_replay_queue.clear();
-                    break;
-                }
-                self.macro_instructions_remaining -= 1;
-                self.macro_replay_depth = replay.depth;
-                if let Some(action) =
-                    self.handle_event_with_runtime(&replay.event, Some(runtime))?
-                {
+                if let Some(action) = self.handle_event_with_runtime(&event, Some(runtime))? {
                     if self
-                        .handle_resolved_key_action(&replay.event, &action, buffer, runtime)
+                        .handle_resolved_key_action(&event, &action, buffer, runtime)
                         .await?
                     {
                         anyhow::bail!("macro attempted to quit the editor");
@@ -14691,8 +12416,7 @@ impl Editor {
             Ok(())
         }
         .await;
-        self.macro_replay_depth = 0;
-        self.macro_replay_queue.clear();
+        self.macro_playback = None;
         result
     }
 
@@ -14754,6 +12478,7 @@ impl Editor {
                     "Esc" => (KeyCode::Esc, KeyModifiers::NONE),
                     "CR" | "Enter" => (KeyCode::Enter, KeyModifiers::NONE),
                     "BS" => (KeyCode::Backspace, KeyModifiers::NONE),
+                    "Delete" => (KeyCode::Delete, KeyModifiers::NONE),
                     "Tab" => (KeyCode::Tab, KeyModifiers::NONE),
                     "S-Tab" => (KeyCode::BackTab, KeyModifiers::SHIFT),
                     "Up" => (KeyCode::Up, KeyModifiers::NONE),
@@ -15028,32 +12753,18 @@ impl Editor {
 
         let line = self.current_buffer().get(request_line)?;
         let line = line.trim_end_matches(['\r', '\n']);
-        let characters = line.chars().collect::<Vec<_>>();
-        let mut units = 0usize;
-        let mut request_char_index = None;
-        for (index, character) in characters.iter().enumerate() {
-            if units == request_character {
-                request_char_index = Some(index);
-                break;
-            }
-            units += character.len_utf16();
-            if units > request_character {
-                return None;
-            }
-        }
-        let request_character = request_char_index
-            .or_else(|| (units == request_character).then_some(characters.len()))?;
-        let current_character = self.grapheme_to_char_on_line(self.cx, self.buffer_line());
-        if current_character < request_character || current_character > characters.len() {
+        let request = husk_ast::source::utf16_boundary(line, request_character).ok()?;
+        let scalar = self.grapheme_to_char_on_line(self.window().cx, self.buffer_line());
+        let current = line
+            .char_indices()
+            .map(|(byte, _)| byte)
+            .chain(std::iter::once(line.len()))
+            .nth(scalar)?;
+        if current < request {
             return None;
         }
-
-        let mut filter_start = request_character;
-        while filter_start > 0 && is_keyword_char(characters[filter_start - 1]) {
-            filter_start -= 1;
-        }
-
-        Some(characters[filter_start..current_character].iter().collect())
+        let start = line[..request].trim_end_matches(is_keyword_char).len();
+        Some(line[start..current].to_owned())
     }
 
     fn take_pending_plugin_request(&mut self, method: &str, id: i64) -> Option<RequestId> {
@@ -15071,16 +12782,8 @@ impl Editor {
     }
 
     fn pending_lsp_edit_is_current(&self, pending: &PendingLspEdit) -> bool {
-        self.buffer_manager.iter().any(|buffer| {
-            buffer.id() == pending.buffer_id
-                && buffer.revision() == pending.revision
-                && buffer
-                    .uri()
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    .is_some_and(|uri| uri == pending.uri)
-        })
+        self.lsp_document_index(pending.buffer_id, &pending.uri)
+            .is_some_and(|i| self.buffer_manager[i].revision() == pending.revision)
     }
 
     fn completion_snapshot_is_current(&self, snapshot: &CompletionSnapshot) -> bool {
@@ -15123,127 +12826,6 @@ impl Editor {
             return false;
         };
         self.show_completion_items(pending.buffer_items, snapshot)
-    }
-
-    fn formatting_action(&mut self, response: &ResponseMessage) -> Option<Action> {
-        let pending = self.pending_lsp_edit_requests.remove(&response.id)?;
-        let save = self.pending_lsp_format_saves.remove(&response.id);
-        if !self.pending_lsp_edit_is_current(&pending) {
-            let warning = if save.as_ref().is_some_and(|save| save.save_as.is_some()) {
-                "format response is stale; Save As cancelled".to_string()
-            } else {
-                "format response is stale; buffer changed".to_string()
-            };
-            self.set_legacy_message(Some(warning.clone()));
-            return save.filter(|save| save.save_as.is_some()).map(|save| {
-                Action::RestoreLspFormatSave {
-                    buffer_id: pending.buffer_id,
-                    uri: pending.uri,
-                    previous_file: save.previous_file,
-                    warning,
-                }
-            });
-        }
-        if response.result.is_null() {
-            return save.map(|save| Action::CompleteLspFormatSave {
-                buffer_id: pending.buffer_id,
-                uri: pending.uri,
-                save_as: save.save_as,
-                previous_file: save.previous_file,
-                warning: None,
-            });
-        }
-        let edits = match serde_json::from_value::<Vec<LspTextEdit>>(response.result.clone()) {
-            Ok(edits) => edits,
-            Err(error) => {
-                let warning = if save.as_ref().is_some_and(|save| save.save_as.is_some()) {
-                    format!("invalid LSP formatting response; Save As cancelled: {error}")
-                } else {
-                    format!("invalid LSP formatting response: {error}")
-                };
-                self.set_legacy_message(Some(warning.clone()));
-                return save.filter(|save| save.save_as.is_some()).map(|save| {
-                    Action::RestoreLspFormatSave {
-                        buffer_id: pending.buffer_id,
-                        uri: pending.uri,
-                        previous_file: save.previous_file,
-                        warning,
-                    }
-                });
-            }
-        };
-        if edits.is_empty() {
-            return save.map(|save| Action::CompleteLspFormatSave {
-                buffer_id: pending.buffer_id,
-                uri: pending.uri,
-                save_as: save.save_as,
-                previous_file: save.previous_file,
-                warning: None,
-            });
-        }
-        if let Some(error) = save.as_ref().and_then(|_| {
-            let contents = self
-                .buffer_manager
-                .iter()
-                .find(|buffer| buffer.id() == pending.buffer_id)?
-                .contents();
-            crate::lsp::apply_text_edits(&contents, &edits).err()
-        }) {
-            let save = save?;
-            if save.save_as.is_none() && save.retry_invalid_edits {
-                return Some(Action::RetryLspFormatSave {
-                    buffer_id: pending.buffer_id,
-                    uri: pending.uri,
-                    save_as: save.save_as,
-                    previous_file: save.previous_file,
-                });
-            }
-            let warning = if save.save_as.is_some() {
-                format!("invalid LSP formatting edits; Save As cancelled: {error}")
-            } else {
-                format!("format-on-save unavailable; saved unformatted: invalid LSP formatting edits: {error}")
-            };
-            self.set_legacy_message(Some(warning.clone()));
-            if save.save_as.is_none() {
-                return Some(Action::CompleteLspFormatSave {
-                    buffer_id: pending.buffer_id,
-                    uri: pending.uri,
-                    save_as: None,
-                    previous_file: save.previous_file,
-                    warning: Some(warning),
-                });
-            }
-            return Some(Action::RestoreLspFormatSave {
-                buffer_id: pending.buffer_id,
-                uri: pending.uri,
-                previous_file: save.previous_file,
-                warning,
-            });
-        }
-        let uri = pending.uri.clone();
-        let previous_file = save.as_ref().and_then(|save| save.previous_file.clone());
-        Some(
-            self.workspace_edit_action(
-                vec![LspWorkspaceEditOperation::Document {
-                    edit: LspDocumentEdit {
-                        uri: uri.clone(),
-                        version: None,
-                        edits,
-                    },
-                }],
-                vec![(uri.clone(), pending.revision)],
-                None,
-                "format document".to_string(),
-                None,
-                save.as_ref().map(|_| uri),
-                save.and_then(|save| save.save_as),
-                previous_file,
-                response
-                    .request
-                    .as_ref()
-                    .and_then(|request| request.source.clone()),
-            ),
-        )
     }
 
     fn paste_formatting_action(&mut self, response: &ResponseMessage) -> Option<Action> {
@@ -16132,9 +13714,14 @@ impl Editor {
                         plugin_lsp_error(&error_msg.message),
                     ));
                 }
+                if method.as_deref() == Some("textDocument/formatting")
+                    && !self.pending_lsp_edit_requests.contains_key(&id)
+                {
+                    return None;
+                }
                 let pending = self.pending_lsp_edit_requests.remove(&id);
                 let pending_completion = self.pending_completions.remove(&id);
-                let save = self.pending_lsp_format_saves.remove(&id);
+
                 let revision_snapshot = self.pending_lsp_revision_snapshots.remove(&id);
                 if pending_completion
                     .as_ref()
@@ -16160,48 +13747,12 @@ impl Editor {
                         })
                         .or(Some(Action::CloseDialog));
                 }
-                let save_as = save.as_ref().is_some_and(|save| save.save_as.is_some());
-                if (error_msg.code == -32601 || save_as)
-                    && method.as_deref() == Some("textDocument/formatting")
-                {
-                    if let (Some(pending), Some(save)) = (pending, save) {
-                        if self.pending_lsp_edit_is_current(&pending) {
-                            let warning = format!(
-                                "format-on-save unavailable; saved unformatted: {}",
-                                error_msg.message
-                            );
-                            log!(
-                                "{}",
-                                json!({
-                                    "event": "lsp_format_on_save_fallback",
-                                    "level": "warn",
-                                    "service": "red",
-                                    "stage": "response",
-                                    "error": error_msg.message,
-                                })
-                            );
-                            return Some(Action::CompleteLspFormatSave {
-                                buffer_id: pending.buffer_id,
-                                uri: pending.uri,
-                                save_as: save.save_as,
-                                previous_file: save.previous_file,
-                                warning: Some(warning),
-                            });
-                        }
-                        if save.save_as.is_some() {
-                            let warning = format!(
-                                "format response is stale; Save As cancelled: {}",
-                                error_msg.message
-                            );
-                            self.set_legacy_message(Some(warning.clone()));
-                            return Some(Action::RestoreLspFormatSave {
-                                buffer_id: pending.buffer_id,
-                                uri: pending.uri,
-                                previous_file: save.previous_file,
-                                warning,
-                            });
-                        }
-                    }
+                if method.as_deref() == Some("textDocument/formatting") {
+                    return self.failed_format_request(
+                        pending?,
+                        &error_msg.message,
+                        error_msg.code == -32601,
+                    );
                 }
                 None
             }
@@ -16240,9 +13791,14 @@ impl Editor {
                         plugin_lsp_error(&error.to_string()),
                     ))
                 } else {
+                    if method.as_deref() == Some("textDocument/formatting")
+                        && !self.pending_lsp_edit_requests.contains_key(id)
+                    {
+                        return None;
+                    }
                     let pending = self.pending_lsp_edit_requests.remove(id);
                     let pending_completion = self.pending_completions.remove(id);
-                    let save = self.pending_lsp_format_saves.remove(id);
+
                     let revision_snapshot = self.pending_lsp_revision_snapshots.remove(id);
                     if pending_completion
                         .as_ref()
@@ -16266,49 +13822,13 @@ impl Editor {
                             })
                             .or(Some(Action::CloseDialog));
                     }
-                    let save_as = save.as_ref().is_some_and(|save| save.save_as.is_some());
-                    if (matches!(
-                        error,
-                        crate::lsp::LspError::RequestTimeout(_)
-                            | crate::lsp::LspError::ProtocolError(_)
-                    ) || save_as)
-                        && method.as_deref() == Some("textDocument/formatting")
-                    {
-                        if let (Some(pending), Some(save)) = (pending, save) {
-                            if self.pending_lsp_edit_is_current(&pending) {
-                                let warning = format!(
-                                    "format-on-save unavailable; saved unformatted: {error}"
-                                );
-                                log!(
-                                    "{}",
-                                    json!({
-                                        "event": "lsp_format_on_save_fallback",
-                                        "level": "warn",
-                                        "service": "red",
-                                        "stage": "response",
-                                        "error": error.to_string(),
-                                    })
-                                );
-                                return Some(Action::CompleteLspFormatSave {
-                                    buffer_id: pending.buffer_id,
-                                    uri: pending.uri,
-                                    save_as: save.save_as,
-                                    previous_file: save.previous_file,
-                                    warning: Some(warning),
-                                });
-                            }
-                            if save.save_as.is_some() {
-                                let warning =
-                                    format!("format response is stale; Save As cancelled: {error}");
-                                self.set_legacy_message(Some(warning.clone()));
-                                return Some(Action::RestoreLspFormatSave {
-                                    buffer_id: pending.buffer_id,
-                                    uri: pending.uri,
-                                    previous_file: save.previous_file,
-                                    warning,
-                                });
-                            }
-                        }
+                    if method.as_deref() == Some("textDocument/formatting") {
+                        let unavailable = matches!(
+                            error,
+                            crate::lsp::LspError::RequestTimeout(_)
+                                | crate::lsp::LspError::ProtocolError(_)
+                        );
+                        return self.failed_format_request(pending?, error, unavailable);
                     }
                     None
                 }
@@ -16423,9 +13943,7 @@ impl Editor {
             self.waiting_command = None;
             self.clear_keymap_hints();
             self.repeater = None;
-            self.pending_operator = None;
-            self.pending_character_motion = None;
-            self.pending_visual_text_object_scope = None;
+            self.file_vim.cancel_pending();
         }
 
         if self.waiting_key_action.is_some() && matches!(ev, Event::Mouse(_)) {
@@ -17022,12 +14540,12 @@ impl Editor {
         })
     }
 
-    fn follow_text_panel_link(&mut self, target: plugin::TextPanelLinkTarget) -> KeyAction {
+    fn follow_text_panel_link(&mut self, target: crate::ui::TextPanelLinkTarget) -> KeyAction {
         match target {
-            plugin::TextPanelLinkTarget::Annotation { id } => {
+            crate::ui::TextPanelLinkTarget::Annotation { id } => {
                 KeyAction::Single(Action::OpenAgentAnnotation(id))
             }
-            plugin::TextPanelLinkTarget::File { path, location } => {
+            crate::ui::TextPanelLinkTarget::File { path, location } => {
                 let path = match self.resolve_text_panel_file_path(&path) {
                     Ok(path) => path,
                     Err(error) => {
@@ -17050,10 +14568,10 @@ impl Editor {
                     KeyAction::Single(Action::OpenFile(path))
                 }
             }
-            plugin::TextPanelLinkTarget::ExternalUrl(url) => {
+            crate::ui::TextPanelLinkTarget::ExternalUrl(url) => {
                 KeyAction::Single(Action::OpenExternalUrl(url))
             }
-            plugin::TextPanelLinkTarget::PanelAction { panel_id, block_id } => {
+            crate::ui::TextPanelLinkTarget::PanelAction { panel_id, block_id } => {
                 KeyAction::Multiple(vec![
                     Action::NotifyPlugins(
                         format!("panel:event:{panel_id}"),
@@ -17547,7 +15065,7 @@ impl Editor {
         } else {
             log!("handle_command called with: {}", cmd);
         }
-        self.command = String::new();
+        self.command = Default::default();
         self.waiting_command = None;
         self.repeater = None;
         self.set_legacy_message(None);
@@ -18137,10 +15655,6 @@ impl Editor {
         actions
     }
 
-    fn delete_last_char(text: &mut String) {
-        text.pop();
-    }
-
     fn search_uses_case_insensitive(&self, pattern: &str) -> bool {
         self.config.search.ignorecase
             && !(self.config.search.smartcase && pattern.chars().any(char::is_uppercase))
@@ -18415,16 +15929,16 @@ impl Editor {
         direction: SearchDirection,
         wrap: bool,
     ) -> anyhow::Result<Option<SearchMatch>> {
-        let viewport_end = self.vtop.saturating_add(self.vheight());
+        let viewport_end = self.window().vtop.saturating_add(self.vheight());
         let has_oversized_line = self
             .current_buffer()
             .line_range_byte_len(origin.y, origin.y.saturating_add(1))
             > MAX_HIGHLIGHT_SLICE_BYTES
             || (self
                 .current_buffer()
-                .line_range_byte_len(self.vtop, viewport_end)
+                .line_range_byte_len(self.window().vtop, viewport_end)
                 > MAX_HIGHLIGHT_SLICE_BYTES
-                && (self.vtop..viewport_end).any(|line| {
+                && (self.window().vtop..viewport_end).any(|line| {
                     self.current_buffer()
                         .line_range_byte_len(line, line.saturating_add(1))
                         > MAX_HIGHLIGHT_SLICE_BYTES
@@ -18448,31 +15962,33 @@ impl Editor {
     fn move_to_search_match(&mut self, match_: SearchMatch) {
         let y = match_.start_y.min(self.last_navigable_line());
         let viewport_height = self.vheight().max(1);
-        self.vtop = y.saturating_sub(viewport_height / 2);
-        self.cy = y.saturating_sub(self.vtop);
-        self.cx = self.char_to_grapheme_on_line(match_.start_x, y);
+        self.window_mut().vtop = y.saturating_sub(viewport_height / 2);
+        self.window_mut().cy = y.saturating_sub(self.window().vtop);
+        self.window_mut().cx = self.char_to_grapheme_on_line(match_.start_x, y);
         self.check_bounds();
         self.refresh_cursor_goal();
-        self.sync_to_window();
     }
 
     fn restore_search_origin(&mut self, origin: &HistoryEntry, vtop: usize) {
-        self.vtop = vtop.min(self.last_navigable_line());
+        self.window_mut().vtop = vtop.min(self.last_navigable_line());
         let y = origin.y.min(self.last_navigable_line());
-        self.cy = y.saturating_sub(self.vtop);
-        self.cx = origin.x;
+        let focused = self.window_mut();
+        focused.cy = y.saturating_sub(focused.vtop);
+        focused.cx = origin.x;
         self.check_bounds();
         self.refresh_cursor_goal();
-        self.sync_to_window();
     }
 
     fn begin_search(&mut self, direction: SearchDirection) {
         self.active_search = Some(SearchSession {
             origin: self.current_history_entry(),
             jump_origin: self.current_jump_entry(),
-            origin_vtop: self.vtop,
+            origin_vtop: self.window().vtop,
             direction,
-            draft: String::new(),
+            draft: vimlet::CommandLine::empty(match direction {
+                SearchDirection::Forward => vimlet::PromptKind::SearchForward,
+                SearchDirection::Backward => vimlet::PromptKind::SearchBackward,
+            }),
             history_navigation: None,
             preview: None,
         });
@@ -18487,7 +16003,7 @@ impl Editor {
             return;
         };
 
-        if session.draft.is_empty() || !self.config.search.incsearch {
+        if session.draft.text().is_empty() || !self.config.search.incsearch {
             self.restore_search_origin(&session.origin, session.origin_vtop);
             if let Some(active_search) = &mut self.active_search {
                 active_search.preview = None;
@@ -18496,7 +16012,7 @@ impl Editor {
         }
 
         let preview = match self.search_match_from_origin(
-            &session.draft,
+            session.draft.text(),
             &session.origin,
             session.direction,
             self.config.search.wrapscan,
@@ -18530,7 +16046,7 @@ impl Editor {
 
     fn finish_search_session(&mut self, session: SearchSession) {
         self.restore_search_origin(&session.origin, session.origin_vtop);
-        self.search_term = session.draft;
+        self.search_term = session.draft.text().to_owned();
         self.search_direction = session.direction;
         self.search_highlights_suppressed = false;
         self.active_search = None;
@@ -18554,7 +16070,7 @@ impl Editor {
     fn active_search_text(&self) -> Option<&str> {
         self.active_search
             .as_ref()
-            .map(|session| session.draft.as_str())
+            .map(|session| session.draft.text())
     }
 
     fn search_commandline_prefix(&self) -> &'static str {
@@ -18577,7 +16093,7 @@ impl Editor {
         let pattern = self
             .active_search
             .as_ref()
-            .map(|search| search.draft.as_str())
+            .map(|search| search.draft.text())
             .unwrap_or(&self.search_term)
             .to_string();
         if pattern.is_empty() {
@@ -18655,7 +16171,7 @@ impl Editor {
         self.command_completion = None;
     }
 
-    fn navigate_command_history(&mut self, direction: PromptHistoryDirection) {
+    fn navigate_command_history(&mut self, direction: vimlet::PromptDirection) {
         PromptHistoryNavigation::navigate(
             self.preferences.command_history(),
             &mut self.command_history_navigation,
@@ -18664,7 +16180,7 @@ impl Editor {
         );
     }
 
-    fn navigate_search_history(&mut self, direction: PromptHistoryDirection) {
+    fn navigate_search_history(&mut self, direction: vimlet::PromptDirection) {
         let Some(session) = &mut self.active_search else {
             return;
         };
@@ -18686,9 +16202,12 @@ impl Editor {
         direction: CompletionDirection,
         plugin_commands: &[plugin::RegisteredPluginCommand],
     ) {
+        let caret = self.command.caret().0;
+        let (prefix, suffix) = self.command.text().split_at(caret);
+        let mut prefix = prefix.to_owned();
         command_completion::complete(
             &mut self.command_completion,
-            &mut self.command,
+            &mut prefix,
             direction,
             plugin_commands,
             |fragment| {
@@ -18699,6 +16218,9 @@ impl Editor {
                     .collect()
             },
         );
+        let caret = vimlet::ByteOffset(prefix.len());
+        prefix.push_str(suffix);
+        let _ = self.command.replace(prefix, caret);
     }
 
     fn record_command_history(&mut self, command: &str) {
@@ -18725,6 +16247,13 @@ impl Editor {
         self.preferences.picker_history(key)
     }
 
+    fn project_search_filter_slot(&self, plugin: &str, key: &str) -> Option<PickerFilterSlot> {
+        (plugin == "project_search" && key == "filters").then(|| {
+            self.preferences
+                .picker_filter_slot(&get_workspace_path(), PickerFilterKind::Content)
+        })
+    }
+
     fn picker_history_key(title: &Option<String>, id: Option<i32>) -> Option<String> {
         id.map(|id| format!("picker:{id}")).or_else(|| {
             title
@@ -18734,7 +16263,17 @@ impl Editor {
         })
     }
 
-    fn release_current_dialog_callbacks(&mut self, runtime: &mut Runtime) {
+    async fn release_current_dialog_callbacks(&mut self, runtime: &mut Runtime) {
+        if self.theme_preview_base.is_some() {
+            let restored = self.restore_theme_preview();
+            let changed = self.apply_terminal_preference();
+            if restored || changed {
+                let name = self.committed_theme.clone();
+                if let Err(error) = self.notify_theme_change(runtime, &name, false).await {
+                    log!("failed to notify plugins of restored theme: {error:#}");
+                }
+            }
+        }
         if let Some(handle) = self
             .current_dialog
             .as_ref()
@@ -18768,249 +16307,89 @@ impl Editor {
         ev: &event::Event,
         runtime: Option<&Runtime>,
     ) -> Option<KeyAction> {
-        if let Event::Paste(text) = ev {
-            self.command.push_str(&pasted_input_line(text));
-            self.reset_command_history_navigation();
-            self.reset_command_completion();
-            return None;
-        }
-
-        if let Event::Key(ref event) = ev {
-            let code = event.code;
-            let _modifiers = event.modifiers;
-
-            match code {
-                KeyCode::Esc | KeyCode::Backspace
-                    if code == KeyCode::Esc || self.command.is_empty() =>
-                {
-                    self.command = String::new();
-                    self.reset_command_history_navigation();
-                    self.reset_command_completion();
-                    return Some(KeyAction::Single(Action::EnterMode(Mode::Normal)));
-                }
-                KeyCode::Backspace => {
-                    Self::delete_last_char(&mut self.command);
-                    self.reset_command_history_navigation();
-                    self.reset_command_completion();
-                }
-                KeyCode::Up => {
-                    self.reset_command_completion();
-                    self.navigate_command_history(PromptHistoryDirection::Previous);
-                }
-                KeyCode::Down => {
-                    self.reset_command_completion();
-                    self.navigate_command_history(PromptHistoryDirection::Next);
-                }
-                KeyCode::Tab => {
-                    self.reset_command_history_navigation();
-                    let commands = runtime
-                        .map(|runtime| self.plugin_registry.registered_commands(runtime))
-                        .unwrap_or_default();
-                    self.complete_command_line(CompletionDirection::Next, &commands);
-                }
-                KeyCode::BackTab => {
-                    self.reset_command_history_navigation();
-                    let commands = runtime
-                        .map(|runtime| self.plugin_registry.registered_commands(runtime))
-                        .unwrap_or_default();
-                    self.complete_command_line(CompletionDirection::Previous, &commands);
-                }
-                KeyCode::Enter => {
-                    self.reset_command_history_navigation();
-                    self.reset_command_completion();
-                    if self.command.trim().is_empty() {
-                        return Some(KeyAction::Single(Action::EnterMode(Mode::Normal)));
-                    }
-                    return Some(KeyAction::Multiple(vec![
-                        Action::EnterMode(Mode::Normal),
-                        Action::Command(self.command.clone()),
-                    ]));
-                }
-                KeyCode::Char(c) => {
-                    self.command.push(c);
-                    self.reset_command_history_navigation();
-                    self.reset_command_completion();
-                }
-                _ => {}
+        use vimlet::PromptOutcome::*;
+        let key = crate::keyboard::prompt_key(ev)?;
+        match self.command.handle(key) {
+            Cancelled => {
+                self.reset_command_history_navigation();
+                self.reset_command_completion();
+                return Some(KeyAction::Single(Action::EnterMode(Mode::Normal)));
             }
+            Accepted(command) => {
+                self.reset_command_history_navigation();
+                self.reset_command_completion();
+                let mut actions = vec![Action::EnterMode(Mode::Normal)];
+                if !command.trim().is_empty() {
+                    actions.push(Action::Command(command));
+                }
+                return if actions.len() == 1 {
+                    Some(KeyAction::Single(Action::EnterMode(Mode::Normal)))
+                } else {
+                    Some(KeyAction::Multiple(actions))
+                };
+            }
+            History(direction) => {
+                self.reset_command_completion();
+                self.navigate_command_history(direction);
+            }
+            Complete(direction) => {
+                self.reset_command_history_navigation();
+                let commands = runtime
+                    .map(|runtime| self.plugin_registry.registered_commands(runtime))
+                    .unwrap_or_default();
+                self.complete_command_line(
+                    match direction {
+                        vimlet::PromptDirection::Previous => CompletionDirection::Previous,
+                        vimlet::PromptDirection::Next => CompletionDirection::Next,
+                    },
+                    &commands,
+                );
+            }
+            Edited | Moved => {
+                self.reset_command_history_navigation();
+                self.reset_command_completion();
+            }
+            Consumed | Unhandled => {}
         }
-
         None
     }
 
-    #[allow(clippy::single_match)]
     fn handle_search_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
-        match ev {
-            Event::Paste(text) => {
-                if let Some(active_search) = &mut self.active_search {
-                    active_search.draft.push_str(&pasted_input_line(text));
-                    active_search.history_navigation = None;
-                    active_search.preview = None;
-                }
+        use vimlet::{Key, PromptOutcome};
+        let key = match crate::keyboard::prompt_key(ev)? {
+            Key::Ctrl('p') => Key::Up,
+            Key::Ctrl('n') => Key::Down,
+            key => key,
+        };
+        let session = self.active_search.as_mut()?;
+        match session.draft.handle(key.clone()) {
+            PromptOutcome::Accepted(_) => return Some(KeyAction::Single(Action::CommitSearch)),
+            PromptOutcome::Cancelled => return Some(KeyAction::Single(Action::CancelSearch)),
+            PromptOutcome::History(direction) => self.navigate_search_history(direction),
+            PromptOutcome::Edited => {
+                session.history_navigation = None;
+                session.preview = None;
                 self.update_search_preview();
             }
-            Event::Key(ref event) => {
-                let code = event.code;
-                let modifiers = event.modifiers;
-
-                match (code, modifiers) {
-                    (KeyCode::Esc, _) => {
-                        return Some(KeyAction::Single(Action::CancelSearch));
-                    }
-                    (KeyCode::Backspace, _) => {
-                        if let Some(active_search) = &mut self.active_search {
-                            Self::delete_last_char(&mut active_search.draft);
-                            active_search.history_navigation = None;
-                            active_search.preview = None;
-                        }
-                        self.update_search_preview();
-                    }
-                    (KeyCode::Enter, _) => {
-                        return Some(KeyAction::Single(Action::CommitSearch));
-                    }
-                    (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
-                        self.navigate_search_history(PromptHistoryDirection::Previous);
-                    }
-                    (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
-                        self.navigate_search_history(PromptHistoryDirection::Next);
-                    }
-                    (KeyCode::Char('g'), KeyModifiers::CONTROL) => {
-                        return Some(KeyAction::Single(Action::FindNext));
-                    }
-                    (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
-                        return Some(KeyAction::Single(Action::FindPrevious));
-                    }
-                    (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
-                        if let Some(active_search) = &mut self.active_search {
-                            active_search.draft.push(c);
-                            active_search.history_navigation = None;
-                        }
-                        self.update_search_preview();
-                    }
-                    _ => {}
-                }
+            PromptOutcome::Moved => session.history_navigation = None,
+            PromptOutcome::Unhandled if key == Key::Ctrl('g') => {
+                return Some(KeyAction::Single(Action::FindNext))
+            }
+            PromptOutcome::Unhandled if key == Key::Ctrl('t') => {
+                return Some(KeyAction::Single(Action::FindPrevious))
             }
             _ => {}
         }
-
         None
     }
 
     fn handle_visual_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
-        if self.pending_replace {
-            return self.handle_replace_event(ev);
+        if let Some(input) = self.file_prefix_input(ev) {
+            return Some(input);
         }
-
-        if self.pending_visual_text_object_scope.is_some() {
-            return self.handle_visual_text_object_event(ev);
-        }
-
-        if let Some(action) = self.handle_character_motion_event(ev) {
-            return Some(action);
-        }
-
-        if let Some(action) = self.handle_replace_event(ev) {
-            return Some(action);
-        }
-
-        if let Some(action) = self.handle_visual_text_object_event(ev) {
-            return Some(action);
-        }
-
-        let visual = self.visual_key_mappings();
-        self.event_to_key_action(&visual, ev)
-    }
-
-    fn handle_visual_text_object_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
-        if !matches!(self.mode, Mode::Visual) {
-            return None;
-        }
-
-        let Event::Key(KeyEvent { code, .. }) = ev else {
-            return None;
-        };
-
-        if *code == KeyCode::Esc {
-            self.pending_visual_text_object_scope = None;
-            self.waiting_command = None;
-            return None;
-        }
-
-        if let Some(scope) = self.pending_visual_text_object_scope.take() {
-            let KeyCode::Char(c) = code else {
-                return self.pending_visual_text_object_invalid();
-            };
-
-            self.waiting_command = None;
-            if let Some(kind) = SyntaxObjectKind::for_text_object_key(*c) {
-                let Some(object) = self.syntax_text_object(scope, kind) else {
-                    if self.last_error.is_none() {
-                        self.set_legacy_message(Some("text object not found".to_string()));
-                    }
-                    return Some(KeyAction::None);
-                };
-                let selected = if object.linewise {
-                    self.select_linewise_text_range(self.linewise_text_object_range(object.range))
-                } else {
-                    self.select_text_range(object.range)
-                };
-                if selected {
-                    return Some(KeyAction::Single(Action::Refresh));
-                }
-                self.set_legacy_message(Some("text object not found".to_string()));
-                return Some(KeyAction::None);
-            }
-            let Some(kind) = text_object_kind_for_key(*c) else {
-                if *c == '%' {
-                    let Some(range) = self.matchit_select_around_range() else {
-                        self.set_legacy_message(Some("text object not found".to_string()));
-                        return Some(KeyAction::None);
-                    };
-                    if self.select_text_range(range) {
-                        return Some(KeyAction::Single(Action::Refresh));
-                    }
-                    self.set_legacy_message(Some("text object not found".to_string()));
-                    return Some(KeyAction::None);
-                }
-                return self.pending_visual_text_object_invalid();
-            };
-
-            let count = self.repeater.take().unwrap_or(1);
-            let Some(range) = self.text_object_range_with_count(scope, kind, count) else {
-                self.set_legacy_message(Some("text object not found".to_string()));
-                return Some(KeyAction::None);
-            };
-
-            if kind == TextObjectKind::Paragraph && self.select_linewise_text_range(range) {
-                return Some(KeyAction::Single(Action::Refresh));
-            }
-            if self.select_text_range(range) {
-                return Some(KeyAction::Single(Action::Refresh));
-            }
-            self.set_legacy_message(Some("text object not found".to_string()));
-            return Some(KeyAction::None);
-        }
-
-        let KeyCode::Char(c) = code else {
-            return None;
-        };
-
-        let scope = match c {
-            'i' => TextObjectScope::Inner,
-            'a' => TextObjectScope::Around,
-            _ => return None,
-        };
-
-        self.pending_visual_text_object_scope = Some(scope);
-        self.waiting_command = Some(c.to_string());
-        Some(KeyAction::None)
-    }
-
-    fn pending_visual_text_object_invalid(&mut self) -> Option<KeyAction> {
-        self.pending_visual_text_object_scope = None;
-        self.waiting_command = None;
-        self.set_legacy_message(Some("invalid text object".to_string()));
-        Some(KeyAction::None)
+        let visual = self.config.keys.visual_mappings(self.mode);
+        let mapping = self.event_to_key_action(&visual, ev)?;
+        Some(self.file_binding(ev, mapping))
     }
 
     fn handle_waiting_command(&mut self, ka: KeyAction, ev: &event::Event) -> Option<KeyAction> {
@@ -19035,7 +16414,7 @@ impl Editor {
 
         match ev {
             Event::Paste(text) => {
-                let text = normalize_terminal_paste(text);
+                let text = crate::unicode_utils::normalize_newlines(text).into_owned();
                 if text.is_empty() {
                     return Ok(None);
                 }
@@ -19057,6 +16436,20 @@ impl Editor {
                     }
                     // Otherwise insert normally
                     Ok(KeyAction::Single(Action::InsertCharAtCursorPos(c)).into())
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Delete
+                    if self.file_vim.inserting() && event.modifiers.is_empty() =>
+                {
+                    let key = crate::keyboard::modal_key(*event).expect("supported insert key");
+                    Ok(Some(KeyAction::Single(Action::VimletInput(
+                        vimlet::Input::key(key),
+                    ))))
                 }
                 _ => Ok(None),
             },
@@ -19211,20 +16604,11 @@ impl Editor {
             }
         }
 
-        if self.pending_replace {
-            return self.handle_replace_event(ev);
+        if self.file_vim.state.awaiting_macro_register() {
+            return self.handle_macro_event(ev);
         }
-
-        if let Some(action) = self.handle_operator_event(ev) {
-            return Some(action);
-        }
-
-        if let Some(action) = self.handle_character_motion_event(ev) {
-            return Some(action);
-        }
-
-        if let Some(action) = self.handle_replace_event(ev) {
-            return Some(action);
+        if let Some(input) = self.file_prefix_input(ev) {
+            return Some(input);
         }
 
         if let Some(action) = self.handle_mark_event(ev) {
@@ -19236,52 +16620,8 @@ impl Editor {
         }
 
         let normal = self.config.keys.normal.clone();
-        self.event_to_key_action(&normal, ev)
-    }
-
-    fn handle_replace_event(&mut self, event: &Event) -> Option<KeyAction> {
-        let Event::Key(KeyEvent {
-            code,
-            modifiers,
-            kind: KeyEventKind::Press | KeyEventKind::Repeat,
-            ..
-        }) = event
-        else {
-            return None;
-        };
-        if self.pending_replace {
-            self.pending_replace = false;
-            self.waiting_command = None;
-            if *code == KeyCode::Esc {
-                self.repeater = None;
-                return Some(KeyAction::None);
-            }
-            if !matches!(*modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
-                self.set_legacy_message(Some("replacement must be a character".to_string()));
-                self.repeater = None;
-                return Some(KeyAction::None);
-            }
-            let KeyCode::Char(character) = code else {
-                self.set_legacy_message(Some("replacement must be a character".to_string()));
-                self.repeater = None;
-                return Some(KeyAction::None);
-            };
-            return Some(KeyAction::Single(if self.is_visual() {
-                self.repeater = None;
-                Action::ReplaceSelection(*character)
-            } else {
-                Action::ReplaceCharsAtCursor {
-                    character: *character,
-                    count: self.repeater.take().unwrap_or(1),
-                }
-            }));
-        }
-        if *code == KeyCode::Char('r') && *modifiers == KeyModifiers::NONE {
-            self.pending_replace = true;
-            self.waiting_command = Some("r".to_string());
-            return Some(KeyAction::None);
-        }
-        None
+        let mapping = self.event_to_key_action(&normal, ev)?;
+        Some(self.file_binding(ev, mapping))
     }
 
     fn handle_mark_event(&mut self, event: &Event) -> Option<KeyAction> {
@@ -19366,7 +16706,9 @@ impl Editor {
             return None;
         };
 
-        if self.macro_recording.is_some()
+        if self.file_vim.session.recording().is_some()
+            && self.macro_playback.is_none()
+            && !self.file_vim.state.awaiting_macro_register()
             && *code == KeyCode::Char('q')
             && *modifiers == KeyModifiers::NONE
         {
@@ -19374,705 +16716,71 @@ impl Editor {
             return Some(KeyAction::None);
         }
 
-        if let Some(pending) = self.pending_macro_action.take() {
-            self.waiting_command = None;
-            if *code == KeyCode::Esc {
-                self.repeater = None;
-                return Some(KeyAction::None);
-            }
-            let KeyCode::Char(register) = code else {
-                return self.invalid_macro_register();
-            };
-            return match pending {
-                PendingMacroAction::Record => {
-                    self.start_macro_recording(*register);
-                    Some(KeyAction::None)
-                }
-                PendingMacroAction::Play => {
-                    let register = if *register == '@' {
-                        let Some(register) = self.last_played_macro else {
-                            self.set_legacy_message(Some("no previously played macro".to_string()));
-                            self.repeater = None;
-                            return Some(KeyAction::None);
-                        };
-                        register
-                    } else {
-                        let Some(register) = normalize_macro_register(*register) else {
-                            return self.invalid_macro_register();
-                        };
-                        register
-                    };
-                    let action = KeyAction::Single(Action::PlayMacro(register));
-                    Some(if let Some(count) = self.repeater.take() {
-                        KeyAction::Repeating(count, Box::new(action))
-                    } else {
-                        action
-                    })
-                }
-            };
-        }
-
-        if *modifiers != KeyModifiers::NONE {
+        if !self.file_vim.state.awaiting_macro_register() && *modifiers != KeyModifiers::NONE {
             return None;
         }
-        match code {
-            KeyCode::Char('q') => {
-                self.pending_macro_action = Some(PendingMacroAction::Record);
-                self.waiting_command = Some("q".to_string());
-                Some(KeyAction::None)
+        let Event::Key(event) = event else {
+            return None;
+        };
+        let key = crate::keyboard::modal_key(*event).unwrap_or(vimlet::Key::Escape);
+        let binding = self
+            .file_vim
+            .state
+            .macro_binding(&key, usize::from(self.repeater.unwrap_or(0)))?;
+        self.repeater = None;
+        self.waiting_command = None;
+        match binding {
+            vimlet::MacroBinding::AwaitingRegister => {
+                self.waiting_command = Self::macro_event_notation(&Event::Key(*event));
             }
-            KeyCode::Char('@') => {
-                self.pending_macro_action = Some(PendingMacroAction::Play);
-                self.waiting_command = Some("@".to_string());
-                Some(KeyAction::None)
+            vimlet::MacroBinding::Record(register) => self.start_macro_recording(register),
+            vimlet::MacroBinding::Play { register, count } => {
+                if register != '@' && normalize_macro_register(register).is_none() {
+                    return self.invalid_macro_register();
+                }
+                let action = KeyAction::Single(Action::PlayMacro(register));
+                return Some(if count > 1 {
+                    KeyAction::Repeating(count as u16, Box::new(action))
+                } else {
+                    action
+                });
             }
-            _ => None,
+            vimlet::MacroBinding::Cancelled if *code != KeyCode::Esc => {
+                return self.invalid_macro_register()
+            }
+            vimlet::MacroBinding::Cancelled => {}
         }
+        Some(KeyAction::None)
     }
 
     fn start_macro_recording(&mut self, register: char) {
-        let append = register.is_ascii_uppercase();
-        let Some(register) = normalize_macro_register(register) else {
+        if self.file_vim.session.start_recording(register).is_err() {
             self.invalid_macro_register();
-            return;
-        };
-        let events = if append {
-            self.registers
-                .get(&register)
-                .and_then(|content| Self::macro_events_from_notation(&content.text).ok())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        self.macro_recording = Some(MacroRecording { register, events });
+        }
     }
 
     fn finish_macro_recording(&mut self) {
-        let Some(recording) = self.macro_recording.take() else {
-            return;
-        };
-        let notation = recording
-            .events
-            .iter()
-            .filter_map(Self::macro_event_notation)
-            .collect::<String>();
-        self.set_register(recording.register, Content::charwise(notation));
+        if let Some(name) = self.file_vim.session.finish_recording() {
+            let register = self.file_vim.session.registers().get(name).unwrap();
+            let notation = register
+                .playback()
+                .iter()
+                .map(Self::file_macro_notation)
+                .collect();
+            self.registers.insert(name, Content::charwise(notation));
+        }
     }
 
     fn invalid_macro_register(&mut self) -> Option<KeyAction> {
-        self.pending_macro_action = None;
         self.waiting_command = None;
         self.repeater = None;
         self.set_legacy_message(Some("macro register must be a letter or digit".to_string()));
         Some(KeyAction::None)
     }
 
-    fn handle_character_motion_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
-        let Event::Key(KeyEvent {
-            code, modifiers, ..
-        }) = ev
-        else {
-            return None;
-        };
-
-        if *code == KeyCode::Esc {
-            if self.pending_character_motion.take().is_some() {
-                self.waiting_command = None;
-                self.repeater = None;
-                return Some(KeyAction::None);
-            }
-            return None;
-        }
-
-        if let Some(pending) = self.pending_character_motion.take() {
-            self.waiting_command = None;
-            let KeyCode::Char(target) = code else {
-                return self.pending_character_motion_invalid();
-            };
-            if !matches!(*modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
-                return self.pending_character_motion_invalid();
-            }
-            self.last_character_motion = Some((pending.kind, *target));
-            let action = match pending.kind {
-                ForwardCharacterMotion::Find => Action::FindCharForward {
-                    target: *target,
-                    count: pending.count,
-                },
-                ForwardCharacterMotion::Till => Action::TillCharForward {
-                    target: *target,
-                    count: pending.count,
-                },
-                ForwardCharacterMotion::FindBackward => Action::FindCharBackward {
-                    target: *target,
-                    count: pending.count,
-                },
-                ForwardCharacterMotion::TillBackward => Action::TillCharBackward {
-                    target: *target,
-                    count: pending.count,
-                },
-            };
-            return Some(KeyAction::Single(action));
-        }
-
-        if !matches!(*modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
-            return None;
-        }
-        let KeyCode::Char(c @ ('f' | 't' | 'F' | 'T')) = code else {
-            return None;
-        };
-        let kind = match *c {
-            'f' => ForwardCharacterMotion::Find,
-            't' => ForwardCharacterMotion::Till,
-            'F' => ForwardCharacterMotion::FindBackward,
-            'T' => ForwardCharacterMotion::TillBackward,
-            _ => return None,
-        };
-        self.pending_character_motion = Some(PendingCharacterMotion {
-            kind,
-            count: self.repeater.take().unwrap_or(1),
-        });
-        self.waiting_command = Some(c.to_string());
-        Some(KeyAction::None)
-    }
-
-    fn pending_character_motion_invalid(&mut self) -> Option<KeyAction> {
-        self.pending_character_motion = None;
-        self.waiting_command = None;
-        self.repeater = None;
-        self.set_legacy_message(Some("invalid character motion".to_string()));
-        Some(KeyAction::None)
-    }
-
-    fn handle_operator_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
-        let Event::Key(KeyEvent {
-            code, modifiers, ..
-        }) = ev
-        else {
-            return None;
-        };
-
-        if *code == KeyCode::Esc {
-            if self.pending_operator.take().is_some() {
-                self.waiting_command = None;
-                self.repeater = None;
-                return Some(KeyAction::None);
-            }
-            return None;
-        }
-
-        let KeyCode::Char(c) = code else {
-            return if self.pending_operator.is_some() {
-                self.pending_operator_invalid()
-            } else {
-                None
-            };
-        };
-
-        if let Some(pending) = self.pending_operator.take() {
-            self.waiting_command = None;
-            if !matches!(*modifiers, KeyModifiers::NONE | KeyModifiers::SHIFT) {
-                return self.pending_operator_invalid();
-            }
-            return self.handle_pending_operator(pending, *c);
-        }
-
-        if *modifiers != KeyModifiers::NONE {
-            return None;
-        }
-
-        let operator = match c {
-            'd' => EditOperator::Delete,
-            'c' => EditOperator::Change,
-            'y' => EditOperator::Yank,
-            _ => return None,
-        };
-
-        let operator_count = self.repeater.take().unwrap_or(1);
-        self.pending_operator = Some(PendingOperator::new(operator, operator_count));
-        self.waiting_command = Some(c.to_string());
-        Some(KeyAction::None)
-    }
-
-    fn handle_pending_operator(&mut self, pending: PendingOperator, c: char) -> Option<KeyAction> {
-        match pending.step {
-            PendingOperatorStep::Operator => match c {
-                '0'..='9' if c != '0' || pending.motion_count.is_some() => {
-                    let digit = c.to_digit(10).unwrap_or(0) as u16;
-                    let motion_count = pending
-                        .motion_count
-                        .unwrap_or(0)
-                        .saturating_mul(10)
-                        .saturating_add(digit);
-                    self.waiting_command =
-                        Some(format!("{}{}", pending.operator.as_str(), motion_count));
-                    self.pending_operator = Some(PendingOperator {
-                        motion_count: Some(motion_count),
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                'd' if pending.operator == EditOperator::Delete => Some(KeyAction::Single(
-                    Action::DeleteCurrentLines(pending.count()),
-                )),
-                'c' if pending.operator == EditOperator::Change => Some(KeyAction::Single(
-                    Action::ChangeCurrentLines(pending.count()),
-                )),
-                'c' if pending.operator == EditOperator::Comment => Some(KeyAction::Single(
-                    Action::ToggleCommentLines(pending.count()),
-                )),
-                'q' if pending.operator == EditOperator::Format => self
-                    .operator_action_for_linewise_range(
-                        pending.operator,
-                        Some(self.current_line_range(pending.count(), false)),
-                        "no line under cursor",
-                    ),
-                'y' if pending.operator == EditOperator::Yank => {
-                    Some(KeyAction::Single(Action::YankCurrentLines(pending.count())))
-                }
-                'u' if pending.operator == EditOperator::Lowercase => self
-                    .operator_action_for_range(
-                        pending.operator,
-                        Some(self.current_line_range(pending.count(), false)),
-                        "no text under cursor",
-                    ),
-                'U' if pending.operator == EditOperator::Uppercase => self
-                    .operator_action_for_range(
-                        pending.operator,
-                        Some(self.current_line_range(pending.count(), false)),
-                        "no text under cursor",
-                    ),
-                '~' if pending.operator == EditOperator::ToggleCase => self
-                    .operator_action_for_range(
-                        pending.operator,
-                        Some(self.current_line_range(pending.count(), false)),
-                        "no text under cursor",
-                    ),
-                'g' => {
-                    self.waiting_command = Some(format!("{}g", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::GPrefix,
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                'w' => self.operator_action_for_range(
-                    pending.operator,
-                    self.word_motion_range(
-                        pending.count(),
-                        pending.operator == EditOperator::Change,
-                        false,
-                    ),
-                    "no word under cursor",
-                ),
-                'W' => self.operator_action_for_range(
-                    pending.operator,
-                    self.word_motion_range(
-                        pending.count(),
-                        pending.operator == EditOperator::Change,
-                        true,
-                    ),
-                    "no word under cursor",
-                ),
-                'h' => self.operator_action_for_range(
-                    pending.operator,
-                    self.horizontal_motion_range(pending.count(), true),
-                    "no text before cursor",
-                ),
-                'l' => self.operator_action_for_range(
-                    pending.operator,
-                    self.horizontal_motion_range(pending.count(), false),
-                    "no text under cursor",
-                ),
-                'b' => self.operator_action_for_range(
-                    pending.operator,
-                    self.previous_word_motion_range(pending.count(), false),
-                    "no word under cursor",
-                ),
-                'B' => self.operator_action_for_range(
-                    pending.operator,
-                    self.previous_word_motion_range(pending.count(), true),
-                    "no word under cursor",
-                ),
-                'e' => self.operator_action_for_range(
-                    pending.operator,
-                    self.end_word_motion_range(pending.count(), false),
-                    "no word under cursor",
-                ),
-                'E' => self.operator_action_for_range(
-                    pending.operator,
-                    self.end_word_motion_range(pending.count(), true),
-                    "no word under cursor",
-                ),
-                '{' | '}' => {
-                    let range =
-                        MotionResolver::new(self.current_buffer(), self.cursor_text_position())
-                            .paragraph_range(pending.count(), c == '{');
-                    self.operator_action_for_boundary_range(
-                        pending.operator,
-                        range,
-                        "no paragraph under cursor",
-                    )
-                }
-                '(' | ')' => {
-                    let range =
-                        MotionResolver::new(self.current_buffer(), self.cursor_text_position())
-                            .sentence_range(pending.count(), c == '(');
-                    self.operator_action_for_boundary_range(
-                        pending.operator,
-                        range,
-                        "no sentence under cursor",
-                    )
-                }
-                '$' => self.operator_action_for_range(
-                    pending.operator,
-                    Some(self.line_end_motion_range(pending.count())),
-                    "no text under cursor",
-                ),
-                '0' => self.operator_action_for_range(
-                    pending.operator,
-                    self.line_start_motion_range(false),
-                    "no text under cursor",
-                ),
-                '^' => self.operator_action_for_range(
-                    pending.operator,
-                    self.line_start_motion_range(true),
-                    "no text under cursor",
-                ),
-                'G' => {
-                    let target = if pending.motion_count.is_some() || pending.operator_count > 1 {
-                        usize::from(pending.count().saturating_sub(1))
-                            .min(self.last_navigable_line())
-                    } else {
-                        self.last_navigable_line()
-                    };
-                    self.operator_action_for_linewise_range(
-                        pending.operator,
-                        Some(self.file_linewise_motion_range(target, pending.operator)),
-                        "no line under cursor",
-                    )
-                }
-                'j' => self.operator_action_for_linewise_range(
-                    pending.operator,
-                    self.vertical_motion_range(pending.count(), false),
-                    "no line below cursor",
-                ),
-                'k' => self.operator_action_for_linewise_range(
-                    pending.operator,
-                    self.vertical_motion_range(pending.count(), true),
-                    "no line above cursor",
-                ),
-                '%' => self.operator_action_for_warning_range(
-                    pending.operator,
-                    self.matchit_motion_range(MatchDirection::Forward),
-                    "match not found",
-                ),
-                'f' => {
-                    self.waiting_command = Some(format!("{}f", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::FindForward,
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                't' => {
-                    self.waiting_command = Some(format!("{}t", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::TillForward,
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                'F' => {
-                    self.waiting_command = Some(format!("{}F", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::FindBackward,
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                'T' => {
-                    self.waiting_command = Some(format!("{}T", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::TillBackward,
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                'i' => {
-                    self.waiting_command = Some(format!("{}i", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::TextObjectScope(TextObjectScope::Inner),
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                'a' => {
-                    self.waiting_command = Some(format!("{}a", pending.operator.as_str()));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::TextObjectScope(TextObjectScope::Around),
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                '[' | ']' => {
-                    self.waiting_command = Some(format!("{}{}", pending.operator.as_str(), c));
-                    self.pending_operator = Some(PendingOperator {
-                        step: PendingOperatorStep::StructuralMotion { backward: c == '[' },
-                        ..pending
-                    });
-                    Some(KeyAction::None)
-                }
-                _ => self.pending_operator_invalid(),
-            },
-            PendingOperatorStep::GPrefix => match c {
-                'c' => {
-                    let range = self.comment_text_object_range();
-                    self.operator_action_for_linewise_range(
-                        pending.operator,
-                        range,
-                        "comment block not found",
-                    )
-                }
-                'g' => {
-                    let target = if pending.motion_count.is_some() || pending.operator_count > 1 {
-                        usize::from(pending.count().saturating_sub(1))
-                            .min(self.last_navigable_line())
-                    } else {
-                        0
-                    };
-                    self.operator_action_for_linewise_range(
-                        pending.operator,
-                        Some(self.file_linewise_motion_range(target, pending.operator)),
-                        "no line under cursor",
-                    )
-                }
-                'q' if pending.operator == EditOperator::Format => self
-                    .operator_action_for_linewise_range(
-                        pending.operator,
-                        Some(self.current_line_range(pending.count(), false)),
-                        "no line under cursor",
-                    ),
-                'e' => self.operator_action_for_range(
-                    pending.operator,
-                    self.previous_end_word_motion_range(pending.count(), false),
-                    "no word under cursor",
-                ),
-                'E' => self.operator_action_for_range(
-                    pending.operator,
-                    self.previous_end_word_motion_range(pending.count(), true),
-                    "no word under cursor",
-                ),
-                _ => self.pending_operator_invalid(),
-            },
-            PendingOperatorStep::FindForward => {
-                self.last_character_motion = Some((ForwardCharacterMotion::Find, c));
-                self.operator_action_for_warning_range(
-                    pending.operator,
-                    self.find_forward_motion_range(c, pending.count()),
-                    "character not found",
-                )
-            }
-            PendingOperatorStep::TillForward => {
-                self.last_character_motion = Some((ForwardCharacterMotion::Till, c));
-                self.operator_action_for_warning_range(
-                    pending.operator,
-                    self.till_forward_motion_range(c, pending.count()),
-                    "character not found",
-                )
-            }
-            PendingOperatorStep::FindBackward => {
-                self.last_character_motion = Some((ForwardCharacterMotion::FindBackward, c));
-                self.operator_action_for_warning_range(
-                    pending.operator,
-                    self.find_backward_motion_range(c, pending.count()),
-                    "character not found",
-                )
-            }
-            PendingOperatorStep::TillBackward => {
-                self.last_character_motion = Some((ForwardCharacterMotion::TillBackward, c));
-                self.operator_action_for_warning_range(
-                    pending.operator,
-                    self.till_backward_motion_range(c, pending.count()),
-                    "character not found",
-                )
-            }
-            PendingOperatorStep::StructuralMotion { backward } => {
-                let Some(kind) = structural_motion_kind(c) else {
-                    return self.pending_operator_invalid();
-                };
-                let range = self.syntax_motion_range(kind, backward, pending.count());
-                self.operator_action_for_navigation_range(
-                    pending.operator,
-                    range,
-                    structural_motion_label(c),
-                )
-            }
-            PendingOperatorStep::TextObjectScope(scope) => {
-                if let Some(kind) = SyntaxObjectKind::for_text_object_key(c) {
-                    let Some(object) = self.syntax_text_object(scope, kind) else {
-                        return self.operator_action_for_range(
-                            pending.operator,
-                            None,
-                            "text object not found",
-                        );
-                    };
-                    return if object.linewise {
-                        let range = self.linewise_text_object_range(object.range);
-                        self.operator_action_for_linewise_range(
-                            pending.operator,
-                            Some(range),
-                            "text object not found",
-                        )
-                    } else {
-                        self.operator_action_for_range(
-                            pending.operator,
-                            Some(object.range),
-                            "text object not found",
-                        )
-                    };
-                }
-                let Some(kind) = text_object_kind_for_key(c) else {
-                    return self.pending_operator_invalid();
-                };
-                self.operator_action_for_range(
-                    pending.operator,
-                    self.text_object_range_with_count(scope, kind, pending.count()),
-                    "text object not found",
-                )
-            }
-        }
-    }
-
-    fn pending_operator_invalid(&mut self) -> Option<KeyAction> {
-        self.pending_operator = None;
-        self.waiting_command = None;
-        self.repeater = None;
-        self.set_legacy_message(Some("invalid operator motion".to_string()));
-        Some(KeyAction::None)
-    }
-
-    fn operator_action_for_range(
-        &mut self,
-        operator: EditOperator,
-        range: Option<TextRange>,
-        error: &str,
-    ) -> Option<KeyAction> {
-        self.pending_operator = None;
-        self.waiting_command = None;
-        let Some(range) = range else {
-            self.set_legacy_message(Some(error.to_string()));
-            return Some(KeyAction::None);
-        };
-
-        let action = match operator {
-            EditOperator::Delete => Action::DeleteTextRange(range),
-            EditOperator::Change => Action::ChangeTextRange(range),
-            EditOperator::Yank => Action::YankTextRange(range),
-            EditOperator::Comment => Action::ToggleCommentRange(range),
-            EditOperator::Format => Action::FormatTextRange(range),
-            EditOperator::Lowercase => Action::TransformTextRange {
-                range,
-                transform: CaseTransform::Lower,
-            },
-            EditOperator::Uppercase => Action::TransformTextRange {
-                range,
-                transform: CaseTransform::Upper,
-            },
-            EditOperator::ToggleCase => Action::TransformTextRange {
-                range,
-                transform: CaseTransform::Toggle,
-            },
-        };
-        self.repeater = None;
-        Some(KeyAction::Single(action))
-    }
-
-    fn operator_action_for_navigation_range(
-        &mut self,
-        operator: EditOperator,
-        range: Option<TextRange>,
-        target: &str,
-    ) -> Option<KeyAction> {
-        if range.is_none() {
-            self.pending_operator = None;
-            self.waiting_command = None;
-            if self.last_error.is_none() {
-                self.set_navigation_boundary_warning(target);
-            }
-            return Some(KeyAction::None);
-        }
-        self.operator_action_for_range(operator, range, "")
-    }
-
-    fn operator_action_for_warning_range(
-        &mut self,
-        operator: EditOperator,
-        range: Option<TextRange>,
-        warning: &str,
-    ) -> Option<KeyAction> {
-        if range.is_none() {
-            self.pending_operator = None;
-            self.waiting_command = None;
-            self.set_routine_warning(Some(warning.to_string()));
-            return Some(KeyAction::None);
-        }
-        self.operator_action_for_range(operator, range, "")
-    }
-
-    fn operator_action_for_linewise_range(
-        &mut self,
-        operator: EditOperator,
-        range: Option<TextRange>,
-        error: &str,
-    ) -> Option<KeyAction> {
-        self.pending_operator = None;
-        self.waiting_command = None;
-        let Some(range) = range else {
-            self.set_legacy_message(Some(error.to_string()));
-            return Some(KeyAction::None);
-        };
-
-        let action = match operator {
-            EditOperator::Delete => Action::DeleteLinewiseRange(range),
-            EditOperator::Change => Action::ChangeLinewiseRange(range),
-            EditOperator::Yank => Action::YankLinewiseRange(range),
-            EditOperator::Comment => Action::ToggleCommentRange(range),
-            EditOperator::Format => Action::FormatTextRange(range),
-            EditOperator::Lowercase => Action::TransformTextRange {
-                range,
-                transform: CaseTransform::Lower,
-            },
-            EditOperator::Uppercase => Action::TransformTextRange {
-                range,
-                transform: CaseTransform::Upper,
-            },
-            EditOperator::ToggleCase => Action::TransformTextRange {
-                range,
-                transform: CaseTransform::Toggle,
-            },
-        };
-        self.repeater = None;
-        Some(KeyAction::Single(action))
-    }
-
-    fn operator_action_for_boundary_range(
-        &mut self,
-        operator: EditOperator,
-        range: Option<(TextRange, bool)>,
-        error: &str,
-    ) -> Option<KeyAction> {
-        match range {
-            Some((range, true)) => {
-                self.operator_action_for_linewise_range(operator, Some(range), error)
-            }
-            Some((range, false)) => self.operator_action_for_range(operator, Some(range), error),
-            None => self.operator_action_for_range(operator, None, error),
-        }
-    }
-
     fn cursor_text_position(&self) -> TextPosition {
         let line = self.buffer_line();
-        TextPosition::new(line, self.grapheme_to_char_on_line(self.cx, line))
+        TextPosition::new(line, self.grapheme_to_char_on_line(self.window().cx, line))
     }
 
     fn cursor_lsp_position(&self) -> crate::lsp::Position {
@@ -20147,12 +16855,6 @@ impl Editor {
             .word_target(count, backward, end, big_word)
     }
 
-    fn previous_word_motion_range(&self, count: u16, big_word: bool) -> Option<TextRange> {
-        let start = self.word_motion_target(count, true, false, big_word)?;
-        let end = self.cursor_text_position();
-        (start != end).then(|| TextRange::new(start, end))
-    }
-
     fn previous_end_word_motion_range(&self, count: u16, big_word: bool) -> Option<TextRange> {
         let cursor = self.cursor_text_position();
         let start = self
@@ -20201,49 +16903,6 @@ impl Editor {
             .saturating_add(1);
         let end = self.current_buffer().char_idx_to_position(end_index);
         (start != end).then(|| TextRange::new(start, end))
-    }
-
-    fn horizontal_motion_range(&self, count: u16, backward: bool) -> Option<TextRange> {
-        let line = self.buffer_line();
-        let cursor = self.cx;
-        let target = if backward {
-            cursor.saturating_sub(usize::from(count))
-        } else {
-            cursor
-                .saturating_add(usize::from(count))
-                .min(self.length_for_line(line))
-        };
-        if cursor == target {
-            return None;
-        }
-
-        let start = self.grapheme_to_char_on_line(cursor.min(target), line);
-        let end = self.grapheme_to_char_on_line(cursor.max(target), line);
-        Some(TextRange::new(
-            TextPosition::new(line, start),
-            TextPosition::new(line, end),
-        ))
-    }
-
-    fn file_linewise_motion_range(&self, target: usize, operator: EditOperator) -> TextRange {
-        let current = self.buffer_line();
-        let first_line = current.min(target);
-        let last_line = current.max(target);
-        let end = if last_line < self.current_buffer().len() {
-            TextPosition::new(last_line + 1, 0)
-        } else {
-            TextPosition::new(last_line, self.line_character_len(last_line))
-        };
-        let start = if operator == EditOperator::Delete
-            && first_line > 0
-            && last_line == self.current_buffer().len()
-        {
-            let previous_line = first_line - 1;
-            TextPosition::new(previous_line, self.line_character_len(previous_line))
-        } else {
-            TextPosition::new(first_line, 0)
-        };
-        TextRange::new(start, end)
     }
 
     fn line_character_len(&self, line: usize) -> usize {
@@ -20300,28 +16959,6 @@ impl Editor {
         (start != end).then(|| TextRange::new(start, end))
     }
 
-    fn vertical_motion_range(&self, count: u16, backward: bool) -> Option<TextRange> {
-        let current = self.buffer_line();
-        let target = if backward {
-            current.checked_sub(usize::from(count))?
-        } else {
-            current
-                .saturating_add(usize::from(count))
-                .min(self.last_navigable_line())
-        };
-        if target == current {
-            return None;
-        }
-        let start_line = current.min(target);
-        let last_line = current.max(target);
-        let end = if last_line < self.current_buffer().len() {
-            TextPosition::new(last_line + 1, 0)
-        } else {
-            TextPosition::new(last_line, self.line_character_len(last_line))
-        };
-        Some(TextRange::new(TextPosition::new(start_line, 0), end))
-    }
-
     fn forward_character_match(&self, target: char, count: u16) -> Option<TextPosition> {
         MotionResolver::new(self.current_buffer(), self.cursor_text_position())
             .character_match(target, count, false)
@@ -20330,32 +16967,6 @@ impl Editor {
     fn backward_character_match(&self, target: char, count: u16) -> Option<TextPosition> {
         MotionResolver::new(self.current_buffer(), self.cursor_text_position())
             .character_match(target, count, true)
-    }
-
-    fn find_forward_motion_range(&self, target: char, count: u16) -> Option<TextRange> {
-        let start = self.cursor_text_position();
-        let target = self.forward_character_match(target, count)?;
-        let end = TextPosition::new(target.line, target.character.saturating_add(1));
-        Some(TextRange::new(start, end))
-    }
-
-    fn till_forward_motion_range(&self, target: char, count: u16) -> Option<TextRange> {
-        let start = self.cursor_text_position();
-        let end = self.forward_character_match(target, count)?;
-        Some(TextRange::new(start, end))
-    }
-
-    fn find_backward_motion_range(&self, target: char, count: u16) -> Option<TextRange> {
-        let end = self.cursor_text_position();
-        let start = self.backward_character_match(target, count)?;
-        Some(TextRange::new(start, end))
-    }
-
-    fn till_backward_motion_range(&self, target: char, count: u16) -> Option<TextRange> {
-        let end = self.cursor_text_position();
-        let target = self.backward_character_match(target, count)?;
-        let start = TextPosition::new(target.line, target.character.saturating_add(1));
-        Some(TextRange::new(start, end))
     }
 
     fn forward_character_target(
@@ -20557,16 +17168,6 @@ impl Editor {
         self.commit_transaction(self.cursor_snapshot())
     }
 
-    fn text_object_range_with_count(
-        &self,
-        scope: TextObjectScope,
-        kind: TextObjectKind,
-        count: u16,
-    ) -> Option<TextRange> {
-        MotionResolver::new(self.current_buffer(), self.cursor_text_position())
-            .text_object_with_count(scope, kind, count)
-    }
-
     fn word_under_cursor(&self) -> Option<String> {
         let line_index = self.buffer_line();
         let line = self.current_buffer().get(line_index)?;
@@ -20577,7 +17178,7 @@ impl Editor {
         }
 
         let cursor = self
-            .grapheme_to_char_on_line(self.cx, line_index)
+            .grapheme_to_char_on_line(self.window().cx, line_index)
             .min(chars.len().saturating_sub(1));
         if !is_keyword_char(chars[cursor]) {
             return None;
@@ -20645,9 +17246,11 @@ impl Editor {
             let _ = self.stdout.flush();
         }
         let keyboard_result = std::mem::take(&mut self.keyboard_protocol).stop(&mut self.stdout);
+        let appearance_result = crate::terminal_input::stop_appearance_reports(&mut self.stdout);
         let output_result = Self::restore_terminal_output(&mut self.stdout);
         let raw_mode_result = terminal::disable_raw_mode();
         keyboard_result?;
+        appearance_result?;
         output_result?;
         raw_mode_result?;
         self.terminal_active = false;
@@ -20674,16 +17277,7 @@ impl Editor {
     }
 
     fn leading_indentation_text(line: &str) -> &str {
-        let line = line.trim_end_matches(&['\r', '\n'][..]);
-        let end = line
-            .char_indices()
-            .find(|(_, character)| !character.is_whitespace())
-            .map_or(line.len(), |(index, _)| index);
-        &line[..end]
-    }
-
-    fn leading_indentation(line: &str) -> usize {
-        Self::leading_indentation_text(line).chars().count()
+        &line[..line.len() - line.trim_start_matches(indent::is_indentation).len()]
     }
 
     fn indentation_columns_for_line(&self, line: usize) -> usize {
@@ -20692,20 +17286,7 @@ impl Editor {
         let Some(line) = contents.get_line(line) else {
             return 0;
         };
-        let mut length = line.len_chars();
-        while length > 0
-            && line
-                .get_char(length - 1)
-                .is_some_and(|character| matches!(character, '\r' | '\n'))
-        {
-            length -= 1;
-        }
-        let prefix = line
-            .slice(..length)
-            .chars()
-            .take_while(|character| character.is_whitespace())
-            .collect::<String>();
-        display_width_with_tabs(&prefix, indentation.tab_width.max(1))
+        indent::indentation_columns(line.chars(), &indentation.tab_stops)
     }
 
     fn indentation_decision_for_line(&mut self, line: usize) -> IndentDecision {
@@ -20717,7 +17298,7 @@ impl Editor {
         line: usize,
         reason: crate::syntax_indent::IndentReason,
     ) -> IndentDecision {
-        let indentation = self.indentation();
+        let indentation = self.indentation().clone();
         let language =
             self.highlight_language_id_for_buffer_index(self.buffer_manager.active_index());
         let document = self.current_buffer().contents();
@@ -20732,8 +17313,8 @@ impl Editor {
                     language,
                     source: &document,
                     line,
-                    shift_width: indentation.shift_width,
-                    tab_width: indentation.tab_width,
+                    shift_stops: &indentation.shift_stops,
+                    tab_width: &indentation.tab_stops,
                     reason,
                 });
             if decision != IndentDecision::Keep {
@@ -20744,14 +17325,19 @@ impl Editor {
             language.as_deref(),
             &document,
             line,
-            indentation.shift_width,
-            indentation.tab_width,
+            &indentation.shift_stops,
+            &indentation.tab_stops,
         )
     }
 
     /// Applies a display-column indentation target and preserves the cursor's
     /// offset into non-whitespace content when the target is the active line.
-    fn apply_indentation_to_line(&mut self, line: usize, decision: IndentDecision) -> usize {
+    fn apply_indentation_to_line(
+        &mut self,
+        line: usize,
+        decision: IndentDecision,
+        autoindent: bool,
+    ) -> usize {
         let IndentDecision::Columns(columns) = decision else {
             return self.indentation_columns_for_line(line);
         };
@@ -20759,10 +17345,12 @@ impl Editor {
             return 0;
         };
         let old_indentation = Self::leading_indentation_text(&contents).to_string();
-        let new_indentation = self.indentation().whitespace_for_columns(columns);
+        let new_indentation =
+            self.indentation()
+                .update_indent(&old_indentation, columns, autoindent);
         let old_graphemes = grapheme_len(&old_indentation);
         let cursor_offset =
-            (self.buffer_line() == line).then(|| self.cx.saturating_sub(old_graphemes));
+            (self.buffer_line() == line).then(|| self.window().cx.saturating_sub(old_graphemes));
 
         if old_indentation != new_indentation {
             self.replace_range(
@@ -20775,7 +17363,7 @@ impl Editor {
         }
 
         if let Some(cursor_offset) = cursor_offset {
-            self.cx = grapheme_len(&new_indentation) + cursor_offset;
+            self.window_mut().cx = grapheme_len(&new_indentation) + cursor_offset;
         }
         columns
     }
@@ -20823,9 +17411,9 @@ impl Editor {
             IndentDecision::Keep => return,
         };
 
-        let tab_width = self.indentation().tab_width.max(1);
+        let tab_width = self.active_tab_stops().clone();
         let anchor_columns =
-            display_width_with_tabs(Self::leading_indentation_text(anchor), tab_width);
+            display_width_with_tabs(Self::leading_indentation_text(anchor), &tab_width);
         let source = starts_document.then(|| self.current_buffer().contents());
         let buffer_id = self.current_buffer().id();
         let revision = self.current_buffer().revision();
@@ -20841,7 +17429,7 @@ impl Editor {
                 }
 
                 let source_columns =
-                    display_width_with_tabs(Self::leading_indentation_text(line), tab_width);
+                    display_width_with_tabs(Self::leading_indentation_text(line), &tab_width);
                 let columns = if source_columns >= anchor_columns {
                     destination_columns.saturating_add(source_columns - anchor_columns)
                 } else {
@@ -20872,7 +17460,7 @@ impl Editor {
             .collect::<Vec<_>>();
 
         for (line, columns) in lines_to_indent {
-            self.apply_indentation_to_line(line, IndentDecision::Columns(columns));
+            self.apply_indentation_to_line(line, IndentDecision::Columns(columns), false);
         }
     }
 
@@ -20896,7 +17484,7 @@ impl Editor {
             return false;
         };
         let line = contents.trim_end_matches(&['\r', '\n'][..]);
-        if line.is_empty() || !line.chars().all(char::is_whitespace) {
+        if line.is_empty() || !line.chars().all(indent::is_indentation) {
             return false;
         }
 
@@ -20908,13 +17496,9 @@ impl Editor {
             "",
         );
         if self.buffer_line() == generated.line {
-            self.cx = 0;
+            self.window_mut().cx = 0;
         }
         true
-    }
-
-    fn current_line_indentation(&self) -> usize {
-        Self::leading_indentation(&self.current_line_contents().unwrap_or_default())
     }
 
     fn indent_selection(&mut self, count: u16) -> Option<usize> {
@@ -20927,21 +17511,9 @@ impl Editor {
     }
 
     fn indent_line_range(&mut self, first_line: usize, last_line: usize, count: u16) -> bool {
-        let indentation = self.indentation();
-        let columns = indentation
-            .shift_width
-            .saturating_mul(usize::from(count.max(1)));
-        let prefix = indentation.whitespace_for_columns(columns);
-
         self.begin_transaction("indent selection");
         for line in first_line..=last_line {
-            let Some(contents) = self.current_buffer().get(line) else {
-                continue;
-            };
-            if trim_line_ending(&contents).is_empty() {
-                continue;
-            }
-            self.replace_range(TextRange::insertion(TextPosition::new(line, 0)), &prefix);
+            self.shift_line_indentation(line, count, true);
         }
         self.move_to_text_position(TextPosition::new(first_line, 0));
         self.selection = None;
@@ -20959,36 +17531,36 @@ impl Editor {
     }
 
     fn unindent_line_range(&mut self, first_line: usize, last_line: usize, count: u16) -> bool {
-        let indentation = self.indentation();
-        let columns = indentation
-            .shift_width
-            .saturating_mul(usize::from(count.max(1)));
-
         self.begin_transaction("unindent selection");
         for line in first_line..=last_line {
-            let Some(contents) = self.current_buffer().get(line) else {
-                continue;
-            };
-            let old_indentation = Self::leading_indentation_text(&contents).to_string();
-            if old_indentation.is_empty() {
-                continue;
-            }
-            let old_columns =
-                display_width_with_tabs(&old_indentation, indentation.tab_width.max(1));
-            let new_indentation =
-                indentation.whitespace_for_columns(old_columns.saturating_sub(columns));
-            self.replace_range(
-                TextRange::new(
-                    TextPosition::new(line, 0),
-                    TextPosition::new(line, old_indentation.chars().count()),
-                ),
-                &new_indentation,
-            );
+            self.shift_line_indentation(line, count, false);
         }
         self.move_to_text_position(TextPosition::new(first_line, 0));
         self.selection = None;
         self.selection_start = None;
         self.commit_transaction(self.cursor_snapshot())
+    }
+
+    fn shift_line_indentation(&mut self, line: usize, count: u16, right: bool) {
+        let Some(contents) = self.current_buffer().get(line) else {
+            return;
+        };
+        if trim_line_ending(&contents).is_empty() {
+            return;
+        }
+        let indent = Self::leading_indentation_text(&contents);
+        let settings = self.indentation();
+        let column = display_width_with_tabs(indent, &settings.tab_stops);
+        let target = settings.shift(column, count, right);
+        if target != column {
+            self.apply_indentation_to_line(line, IndentDecision::Columns(target), false);
+        }
+    }
+
+    fn autoindent_prefix(&self, source_line: usize) -> String {
+        let contents = self.current_buffer().get(source_line).unwrap_or_default();
+        self.indentation()
+            .autoindent(Self::leading_indentation_text(&contents))
     }
 
     #[inline(never)]
@@ -21055,9 +17627,7 @@ impl Editor {
                 self.capture_last_visual_selection();
             }
             self.selection = None;
-            self.pending_visual_text_object_scope = None;
-            self.pending_operator = None;
-            self.pending_character_motion = None;
+            self.file_vim.cancel_pending();
 
             let pending_select_action = self.pending_select_action.clone();
             if let Some(select_action) = pending_select_action {
@@ -21073,11 +17643,11 @@ impl Editor {
                 let cleaned_generated_indent = self.cleanup_generated_indent();
                 if self.insert_entry_cursor.is_some_and(|entry| {
                     let y = self.buffer_line();
-                    y > entry.y || (y == entry.y && self.cx > entry.x)
+                    y > entry.y || (y == entry.y && self.window().cx > entry.x)
                 }) {
-                    self.cx = self.cx.saturating_sub(1);
+                    self.window_mut().cx = self.window().cx.saturating_sub(1);
                 }
-                self.cx = self.cx.min(self.line_length().saturating_sub(1));
+                self.window_mut().cx = self.window().cx.min(self.line_length().saturating_sub(1));
                 // EnterMode renders before the generic post-action cursor-goal refresh.
                 self.refresh_cursor_goal();
                 self.insert_entry_cursor = None;
@@ -21098,12 +17668,16 @@ impl Editor {
             if matches!(new_mode, Mode::Command) {
                 self.reset_command_history_navigation();
                 self.reset_command_completion();
-                if matches!(
+                let initial = if matches!(
                     old_mode,
                     Mode::Visual | Mode::VisualLine | Mode::VisualBlock
                 ) {
-                    self.command = "'<,'>".to_string();
-                }
+                    "'<,'>"
+                } else {
+                    ""
+                };
+                self.command = vimlet::CommandLine::new(vimlet::PromptKind::Ex, initial)
+                    .expect("single-line Ex draft");
             }
 
             self.flush_edit_batch_events(runtime).await?;
@@ -21132,9 +17706,10 @@ impl Editor {
                 // Normal-mode rendering clamps the virtual line-ending cell. The
                 // resumed insertion and its undo transaction retain the mouse's
                 // actual endpoint, including insertion immediately after the line.
-                self.vtop = cursor.vtop;
-                self.cy = cursor.y.saturating_sub(cursor.vtop);
-                self.cx = cursor.x;
+                let focused = self.window_mut();
+                focused.vtop = cursor.vtop;
+                focused.cy = cursor.y.saturating_sub(cursor.vtop);
+                focused.cx = cursor.x;
                 self.refresh_cursor_goal();
                 return self.execute_enter_mode(Mode::Insert, buffer, runtime).await;
             }
@@ -21227,21 +17802,20 @@ impl Editor {
                     self.execute_plugin_command(buffer, runtime, &command)
                         .await?;
                 } else {
-                    if *force {
-                        return Ok(Some((true, true)));
+                    if !*force {
+                        if self.defer_quit_for_pending_save() {
+                            return Ok(Some((true, false)));
+                        }
+                        let modified_buffers = self.modified_buffers();
+                        if !modified_buffers.is_empty() {
+                            self.set_legacy_message(Some(format!(
+                                "The following buffers have unwritten changes: {}",
+                                modified_buffers.join(", ")
+                            )));
+                            return Ok(Some((true, false)));
+                        }
                     }
-                    if self.defer_quit_for_pending_save() {
-                        return Ok(Some((true, false)));
-                    }
-                    let modified_buffers = self.modified_buffers();
-                    if modified_buffers.is_empty() {
-                        return Ok(Some((true, true)));
-                    }
-                    self.set_legacy_message(Some(format!(
-                        "The following buffers have unwritten changes: {}",
-                        modified_buffers.join(", ")
-                    )));
-                    return Ok(Some((true, false)));
+                    return Ok(Some((true, self.persist_workspace_on_quit())));
                 }
             }
             Action::MoveUp => {
@@ -21250,15 +17824,15 @@ impl Editor {
                     // are not stops on the way.
                     self.move_screen_line(-1);
                     self.finish_cursor_motion(buffer, true)?;
-                } else if self.cy == 0 {
+                } else if self.window().cy == 0 {
                     // scroll up
-                    if self.vtop > 0 {
-                        self.vtop -= 1;
+                    if self.window().vtop > 0 {
+                        self.window_mut().vtop -= 1;
                         self.apply_cursor_goal_to_current_line();
                         self.finish_cursor_motion(buffer, true)?;
                     }
                 } else {
-                    self.cy = self.cy.saturating_sub(1);
+                    self.window_mut().cy = self.window().cy.saturating_sub(1);
                     self.apply_cursor_goal_to_current_line();
                     self.finish_cursor_motion(buffer, true)?;
                 }
@@ -21267,12 +17841,13 @@ impl Editor {
                 if self.buffer_line_has_markdown_image(self.buffer_line()) {
                     self.move_screen_line(1);
                     self.finish_cursor_motion(buffer, true)?;
-                } else if self.vtop + self.cy < self.last_navigable_line() {
-                    self.cy += 1;
-                    if self.cy >= self.vheight() {
+                } else if self.window().cursor_line() < self.last_navigable_line() {
+                    self.window_mut().cy += 1;
+                    if self.window().cy >= self.vheight() {
                         // scroll if possible
-                        self.vtop += 1;
-                        self.cy -= 1;
+                        let focused = self.window_mut();
+                        focused.vtop += 1;
+                        focused.cy -= 1;
                         self.apply_cursor_goal_to_current_line();
                         self.finish_cursor_motion(buffer, true)?;
                     } else {
@@ -21284,12 +17859,12 @@ impl Editor {
                 }
             }
             Action::MoveLeft => {
-                self.cx = self.cx.saturating_sub(1);
+                self.window_mut().cx = self.window().cx.saturating_sub(1);
                 self.finish_cursor_motion(buffer, false)?;
             }
             Action::MoveRight => {
                 let max_cursor_x = self.max_cursor_x_for_line_length(self.line_length());
-                self.cx = self.cx.saturating_add(1).min(max_cursor_x);
+                self.window_mut().cx = self.window().cx.saturating_add(1).min(max_cursor_x);
                 self.finish_cursor_motion(buffer, false)?;
             }
             Action::FindCharForward { target, count } => {
@@ -21325,14 +17900,14 @@ impl Editor {
                 )?;
             }
             Action::RepeatCharSearch(count) => {
-                let Some((kind, target)) = self.last_character_motion else {
+                let Some((kind, target)) = self.file_vim.state.last_character_motion() else {
                     self.set_legacy_message(Some("no previous character search".to_string()));
                     return Ok(Some((true, false)));
                 };
                 self.move_to_forward_character(target, *count, kind, buffer)?;
             }
             Action::RepeatCharSearchOpposite(count) => {
-                let Some((kind, target)) = self.last_character_motion else {
+                let Some((kind, target)) = self.file_vim.state.last_character_motion() else {
                     self.set_legacy_message(Some("no previous character search".to_string()));
                     return Ok(Some((true, false)));
                 };
@@ -21345,15 +17920,15 @@ impl Editor {
                 self.move_to_forward_character(target, *count, kind, buffer)?;
             }
             Action::MoveToLineStart => {
-                self.cx = 0;
+                self.window_mut().cx = 0;
             }
             Action::MoveToLineEnd => {
-                self.cx = self.line_length().saturating_sub(1);
-                self.cursor_goal = CursorGoal::LineEnd;
+                self.window_mut().cx = self.line_length().saturating_sub(1);
+                self.window_mut().cursor_goal = CursorGoal::LineEnd;
             }
             Action::MoveToFirstLineChar => {
                 if let Some(line) = self.current_line_contents() {
-                    self.cx = line
+                    self.window_mut().cx = line
                         .trim_end_matches('\n')
                         .graphemes(true)
                         .position(|g| !g.chars().all(char::is_whitespace))
@@ -21368,14 +17943,14 @@ impl Editor {
                         .rev()
                         .position(|g| !g.chars().all(char::is_whitespace))
                         .unwrap_or(0);
-                    self.cx = grapheme_len(line).saturating_sub(trailing + 1);
+                    self.window_mut().cx = grapheme_len(line).saturating_sub(trailing + 1);
                 }
             }
             Action::MoveToViewportTop(count) | Action::MoveToViewportBottom(count) => {
-                let Some(window) = self.active_window_with_editor_view() else {
+                let Some(window) = self.window_manager.active_window() else {
                     return Ok(Some((true, false)));
                 };
-                let layout = self.layout_for_window(&window);
+                let layout = self.layout_for_window(window);
                 let mut visible_lines = Vec::new();
                 for segment in &layout.rows {
                     if visible_lines.last().copied() != Some(segment.line) {
@@ -21395,10 +17970,10 @@ impl Editor {
                 }
             }
             Action::MoveToViewportMiddle => {
-                let Some(window) = self.active_window_with_editor_view() else {
+                let Some(window) = self.window_manager.active_window() else {
                     return Ok(Some((true, false)));
                 };
-                let layout = self.layout_for_window(&window);
+                let layout = self.layout_for_window(window);
                 let middle = layout.screen_height().saturating_sub(1) / 2;
                 if let Some(segment) = layout
                     .rows
@@ -21435,16 +18010,18 @@ impl Editor {
                     .buffer_line()
                     .saturating_sub(self.vheight())
                     .min(self.last_navigable_line());
-                self.vtop = target_line.saturating_sub(self.vheight().saturating_sub(1));
-                self.cy = target_line.saturating_sub(self.vtop);
+                self.window_mut().vtop =
+                    target_line.saturating_sub(self.vheight().saturating_sub(1));
+                self.window_mut().cy = target_line.saturating_sub(self.window().vtop);
                 self.apply_cursor_goal_to_current_line();
                 self.render(buffer)?;
             }
             Action::PageDown => {
                 let target_line =
                     (self.buffer_line() + self.vheight()).min(self.last_navigable_line());
-                self.vtop = target_line.saturating_sub(self.vheight().saturating_sub(1));
-                self.cy = target_line.saturating_sub(self.vtop);
+                self.window_mut().vtop =
+                    target_line.saturating_sub(self.vheight().saturating_sub(1));
+                self.window_mut().cy = target_line.saturating_sub(self.window().vtop);
                 self.apply_cursor_goal_to_current_line();
                 self.render(buffer)?;
             }
@@ -21458,15 +18035,12 @@ impl Editor {
                 let down = matches!(action, Action::ScrollLineDown(_));
                 let lines = if *count == 0 { 1 } else { usize::from(*count) };
                 self.scroll_view_lines(down, lines);
-                self.sync_to_window();
                 self.render_motion_frame(buffer)?;
             }
             Action::EnterSearch(direction) => {
                 *add_to_history = false;
                 self.selection = None;
-                self.pending_visual_text_object_scope = None;
-                self.pending_operator = None;
-                self.pending_character_motion = None;
+                self.file_vim.cancel_pending();
                 self.begin_search(*direction);
                 self.render(buffer)?;
             }
@@ -21550,7 +18124,7 @@ impl Editor {
                     self.begin_transaction("insert char");
                 }
                 let line = self.buffer_line();
-                let cx = self.cx;
+                let cx = self.window().cx;
                 let char_cx = self.grapheme_to_char_on_line(cx, line);
                 self.generated_indent = None;
 
@@ -21561,7 +18135,7 @@ impl Editor {
                 drop(replace_span);
 
                 // Move cursor by one character position (not display width)
-                self.cx += grapheme_len(&c.to_string());
+                self.window_mut().cx += grapheme_len(&c.to_string());
                 let language =
                     self.highlight_language_id_for_buffer_index(self.buffer_manager.active_index());
                 let should_reindent = self.current_line_contents().is_some_and(|contents| {
@@ -21575,7 +18149,7 @@ impl Editor {
                 if should_reindent {
                     let decision =
                         self.indentation_decision(line, crate::syntax_indent::IndentReason::Typed);
-                    self.apply_indentation_to_line(line, decision);
+                    self.apply_indentation_to_line(line, decision, false);
                 }
                 if !c.is_whitespace() {
                     self.auto_wrap_current_comment_line();
@@ -21625,6 +18199,7 @@ impl Editor {
                 }
                 self.render(buffer)?;
             }
+            Action::VimletInput(_) => unreachable!("handled before native action dispatch"),
             Action::ChangeTextRange(range) => {
                 let start = range.start;
                 if self.begin_change_range(*range, "change text object", false) {
@@ -21657,23 +18232,20 @@ impl Editor {
                 } else {
                     *range
                 };
-                let indentation = self
-                    .current_buffer()
-                    .get(line)
-                    .map(|contents| Self::leading_indentation(&contents))
-                    .unwrap_or(0);
+                let indentation = self.autoindent_prefix(line);
+                let cursor = indentation.chars().count();
                 if self.begin_change_range(range, "change lines", true) {
-                    if indentation > 0 {
+                    if !indentation.is_empty() {
                         self.replace_range(
                             TextRange::insertion(TextPosition::new(line, 0)),
-                            &" ".repeat(indentation),
+                            &indentation,
                         );
                     }
                     self.notify_change(runtime).await?;
                 }
                 self.execute(&Action::EnterMode(Mode::Insert), buffer, runtime)
                     .await?;
-                self.move_to_insert_text_position(TextPosition::new(line, indentation));
+                self.move_to_insert_text_position(TextPosition::new(line, cursor));
                 self.render(buffer)?;
             }
             Action::YankLinewiseRange(range) => {
@@ -21698,21 +18270,22 @@ impl Editor {
             }
             Action::ChangeCurrentLines(count) => {
                 let range = self.current_line_range(*count, false);
-                let indentation = self.current_line_indentation();
                 let line = range.start.line;
+                let indentation = self.autoindent_prefix(line);
+                let cursor = indentation.chars().count();
                 if self.begin_change_range(range, "change lines", true) {
-                    if indentation > 0 {
+                    if !indentation.is_empty() {
                         self.replace_range(
                             TextRange::insertion(TextPosition::new(line, 0)),
-                            &" ".repeat(indentation),
+                            &indentation,
                         );
-                        self.move_to_insert_text_position(TextPosition::new(line, indentation));
+                        self.move_to_insert_text_position(TextPosition::new(line, cursor));
                     }
                     self.notify_change(runtime).await?;
                 }
                 self.execute(&Action::EnterMode(Mode::Insert), buffer, runtime)
                     .await?;
-                self.move_to_insert_text_position(TextPosition::new(line, indentation));
+                self.move_to_insert_text_position(TextPosition::new(line, cursor));
                 self.render(buffer)?;
             }
             Action::DeleteToLineEnd(count) => {
@@ -21741,7 +18314,7 @@ impl Editor {
             }
             Action::DeletePreviousChars(count) => {
                 let line = self.buffer_line();
-                let start_x = self.cx.saturating_sub(usize::from(*count));
+                let start_x = self.window().cx.saturating_sub(usize::from(*count));
                 let range = TextRange::new(
                     TextPosition::new(line, self.grapheme_to_char_on_line(start_x, line)),
                     self.cursor_text_position(),
@@ -21754,6 +18327,7 @@ impl Editor {
             Action::ChangeCharsAtCursor(count) => {
                 let line = self.buffer_line();
                 let end_x = self
+                    .window()
                     .cx
                     .saturating_add(usize::from(*count))
                     .min(self.length_for_line(line));
@@ -21794,6 +18368,7 @@ impl Editor {
             Action::ToggleCharCase(count) => {
                 let line = self.buffer_line();
                 let end_x = self
+                    .window()
                     .cx
                     .saturating_add(usize::from(*count))
                     .min(self.length_for_line(line));
@@ -21802,7 +18377,7 @@ impl Editor {
                     TextPosition::new(line, self.grapheme_to_char_on_line(end_x, line)),
                 );
                 if self.transform_text_range(range, CaseTransform::Toggle, "toggle case") {
-                    self.cx = end_x.min(self.last_cell_for_line(line));
+                    self.window_mut().cx = end_x.min(self.last_cell_for_line(line));
                     self.notify_change(runtime).await?;
                 }
                 self.render(buffer)?;
@@ -21830,16 +18405,15 @@ impl Editor {
             | Action::StartLowercaseOperator(count)
             | Action::StartUppercaseOperator(count)
             | Action::StartToggleCaseOperator(count) => {
-                let operator = match action {
-                    Action::StartCommentOperator(_) => EditOperator::Comment,
-                    Action::StartFormatOperator(_) => EditOperator::Format,
-                    Action::StartLowercaseOperator(_) => EditOperator::Lowercase,
-                    Action::StartUppercaseOperator(_) => EditOperator::Uppercase,
-                    Action::StartToggleCaseOperator(_) => EditOperator::ToggleCase,
+                let (operator, prefix) = match action {
+                    Action::StartCommentOperator(_) => (vimlet::Operator::Comment, "gc"),
+                    Action::StartFormatOperator(_) => (vimlet::Operator::Format, "gq"),
+                    Action::StartLowercaseOperator(_) => (vimlet::Operator::Lowercase, "gu"),
+                    Action::StartUppercaseOperator(_) => (vimlet::Operator::Uppercase, "gU"),
+                    Action::StartToggleCaseOperator(_) => (vimlet::Operator::ToggleCase, "g~"),
                     _ => unreachable!(),
                 };
-                self.pending_operator = Some(PendingOperator::new(operator, *count));
-                self.waiting_command = Some(operator.as_str().to_string());
+                self.start_file_operator(operator, *count, prefix);
             }
             Action::ToggleCommentLines(count) => {
                 let start_line = self.buffer_line();
@@ -21918,7 +18492,7 @@ impl Editor {
                 self.render(buffer)?;
             }
             Action::DeleteCharAtCursorPos => {
-                let cx = self.cx;
+                let cx = self.window().cx;
                 let line = self.buffer_line();
 
                 let deleted = self.current_buffer().get(line).and_then(|line_content| {
@@ -21954,13 +18528,13 @@ impl Editor {
             Action::ReplaceCharsAtCursor { character, count } => {
                 let line = self.buffer_line();
                 let line_length = self.length_for_line(line);
-                let available = line_length.saturating_sub(self.cx);
+                let available = line_length.saturating_sub(self.window().cx);
                 let count = usize::from(*count);
                 if count == 0 || count > available {
                     self.set_legacy_message(Some("not enough characters to replace".to_string()));
                 } else {
-                    let start = self.grapheme_to_char_on_line(self.cx, line);
-                    let end = self.grapheme_to_char_on_line(self.cx + count, line);
+                    let start = self.grapheme_to_char_on_line(self.window().cx, line);
+                    let end = self.grapheme_to_char_on_line(self.window().cx + count, line);
                     self.begin_transaction("replace chars");
                     self.replace_range(
                         TextRange::new(
@@ -21991,7 +18565,7 @@ impl Editor {
                     self.begin_transaction("insert newline");
                 }
                 let source_line = self.buffer_line();
-                let fallback_columns = self.indentation_columns_for_line(source_line);
+                let fallback_indent = self.autoindent_prefix(source_line);
                 self.cleanup_generated_indent();
 
                 let current_line = self.current_line_contents().unwrap_or_default();
@@ -22003,10 +18577,10 @@ impl Editor {
                         current_line_without_ending.trim_end()
                     };
                 let current_line_len = grapheme_len(current_line_for_split);
-                if self.cx > current_line_len {
-                    self.cx = current_line_len;
+                if self.window().cx > current_line_len {
+                    self.window_mut().cx = current_line_len;
                 }
-                let cursor_char = grapheme_to_char(current_line_for_split, self.cx);
+                let cursor_char = grapheme_to_char(current_line_for_split, self.window().cx);
                 let before_cursor = char_prefix(current_line_for_split, cursor_char).to_string();
                 let after_cursor = char_suffix(current_line_for_split, cursor_char).to_string();
                 let comment_prefix = self
@@ -22035,7 +18609,6 @@ impl Editor {
                 };
 
                 let line = self.buffer_line();
-                let fallback_indent = self.indentation().whitespace_for_columns(fallback_columns);
                 let (replacement, inserted_prefix) = if split_pair {
                     (
                         format!(
@@ -22071,22 +18644,24 @@ impl Editor {
                     &replacement,
                 );
 
-                self.cx = grapheme_len(inserted_prefix);
-                self.cy += 1;
+                let focused = self.window_mut();
+                focused.cx = grapheme_len(inserted_prefix);
+                focused.cy += 1;
 
                 let target_line = line + 1;
                 let decision = self.indentation_decision_for_line(target_line);
-                let target_columns = self.apply_indentation_to_line(target_line, decision);
+                let target_columns = self.apply_indentation_to_line(target_line, decision, true);
                 if split_pair {
                     let closer = self.indentation_decision_for_line(target_line + 1);
-                    self.apply_indentation_to_line(target_line + 1, closer);
+                    self.apply_indentation_to_line(target_line + 1, closer, true);
                 }
                 self.mark_generated_indent(target_line, target_columns);
                 self.notify_change(runtime).await?;
 
-                if self.cy >= self.vheight() {
-                    self.vtop += 1;
-                    self.cy -= 1;
+                if self.window().cy >= self.vheight() {
+                    let focused = self.window_mut();
+                    focused.vtop += 1;
+                    focused.cy -= 1;
                 }
 
                 if started_transaction {
@@ -22111,9 +18686,10 @@ impl Editor {
                 self.replace_range(range, "");
                 self.notify_change(runtime).await?;
                 let target_line = line.min(self.current_buffer().len());
-                self.vtop = self.vtop.min(target_line);
-                self.cy = target_line.saturating_sub(self.vtop);
-                self.cx = 0;
+                let focused = self.window_mut();
+                focused.vtop = focused.vtop.min(target_line);
+                focused.cy = target_line.saturating_sub(focused.vtop);
+                focused.cx = 0;
                 self.commit_transaction(self.cursor_snapshot());
                 self.render(buffer)?;
             }
@@ -22122,19 +18698,21 @@ impl Editor {
                 if self.delete_linewise_range(range, "delete lines") {
                     self.notify_change(runtime).await?;
                 }
-                self.cx = 0;
+                self.window_mut().cx = 0;
                 self.render(buffer)?;
             }
             Action::Undo => {
                 let revision = self.current_buffer().revision();
                 self.snippet_session = None;
-                self.undo_transaction(buffer, runtime).await?;
+                self.replay_transaction(HistoryDirection::Undo, buffer, runtime)
+                    .await?;
                 self.advance_semantic_change_past_history(revision);
             }
             Action::Redo => {
                 let revision = self.current_buffer().revision();
                 self.snippet_session = None;
-                self.redo_transaction(buffer, runtime).await?;
+                self.replay_transaction(HistoryDirection::Redo, buffer, runtime)
+                    .await?;
                 self.advance_semantic_change_past_history(revision);
             }
             Action::SelectPreviousUndoBranch => {
@@ -22173,11 +18751,11 @@ impl Editor {
             }
             Action::RepeatLastChange => {
                 *add_to_history = false;
-                self.replay_last_semantic_change(buffer, runtime).await?;
+                self.repeat_file_vim(0, buffer, runtime).await?;
             }
             Action::PlayMacro(register) => {
                 *add_to_history = false;
-                self.play_macro(*register, buffer, runtime).await?;
+                self.play_macro(*register, 1, buffer, runtime).await?;
             }
             Action::SetMark(mark) => {
                 *add_to_history = false;
@@ -22193,17 +18771,7 @@ impl Editor {
                         self.set_legacy_message(Some("previous jump is not set".to_string()));
                     }
                 } else {
-                    let current_buffer_id = self.current_buffer().id();
-                    let anchor = if mark.is_ascii_lowercase() {
-                        self.local_marks
-                            .get(&current_buffer_id)
-                            .and_then(|marks| marks.get(mark))
-                            .cloned()
-                    } else if mark.is_ascii_uppercase() {
-                        self.global_marks.get(mark).cloned()
-                    } else {
-                        self.special_marks.get(&(current_buffer_id, *mark)).cloned()
-                    };
+                    let anchor = self.named_mark(*mark).cloned();
                     let Some(mut anchor) = anchor else {
                         self.set_legacy_message(Some(format!("mark {mark} is not set")));
                         return Ok(Some((true, false)));
@@ -22386,14 +18954,15 @@ impl Editor {
                 let max_vtop = self
                     .last_navigable_line()
                     .saturating_sub(viewport_height.saturating_sub(1));
-                self.vtop = line.saturating_sub(viewport_center).min(max_vtop);
-                self.cy = line.saturating_sub(self.vtop);
+                let focused = self.window_mut();
+                focused.vtop = line.saturating_sub(viewport_center).min(max_vtop);
+                focused.cy = line.saturating_sub(focused.vtop);
                 self.render(buffer)?;
             }
             Action::InsertLineBelowCursor => {
                 let leading_columns = self.indentation_columns_for_line(self.buffer_line());
                 let line = self.buffer_line();
-                let fallback_indent = self.indentation().whitespace_for_columns(leading_columns);
+                let fallback_indent = self.autoindent_prefix(line);
                 let comment_prefix = self
                     .config
                     .commenting
@@ -22410,52 +18979,55 @@ impl Editor {
                     "InsertLineBelowCursor - line: {}, leading_columns: {}, current cx: {}, cy: {}",
                     line,
                     leading_columns,
-                    self.cx,
-                    self.cy
+                    self.window().cx,
+                    self.window().cy
                 );
 
                 let started_transaction = !self.transaction_active();
                 if started_transaction {
                     self.begin_transaction("insert line below");
                 }
-                self.replace_range(
-                    TextRange::insertion(TextPosition::new(line + 1, 0)),
-                    &format!("{inserted_prefix}\n"),
-                );
-                self.cy += 1;
-                self.cx = grapheme_len(inserted_prefix);
+                let next_line = TextPosition::new(line + 1, 0);
+                let document = self.current_buffer();
+                let start = document.char_idx_to_position(document.position_to_char_idx(next_line));
+                // At unterminated EOF the separator belongs before the new line's indentation.
+                let text = if start.line == line {
+                    format!("\n{inserted_prefix}")
+                } else {
+                    format!("{inserted_prefix}\n")
+                };
+                self.replace_range(TextRange::insertion(start), &text);
+                let focused = self.window_mut();
+                focused.cy += 1;
+                focused.cx = grapheme_len(inserted_prefix);
                 self.mode = Mode::Insert;
                 self.insert_entry_cursor = Some(self.cursor_snapshot());
                 let target_line = line + 1;
                 let decision = self.indentation_decision_for_line(target_line);
-                let target_columns = self.apply_indentation_to_line(target_line, decision);
+                let target_columns = self.apply_indentation_to_line(target_line, decision, true);
                 self.mark_generated_indent(target_line, target_columns);
                 self.notify_change(runtime).await?;
                 self.refresh_cursor_goal();
 
-                if self.cy >= self.vheight() {
-                    self.vtop += 1;
-                    self.cy -= 1;
+                if self.window().cy >= self.vheight() {
+                    let focused = self.window_mut();
+                    focused.vtop += 1;
+                    focused.cy -= 1;
                 }
 
                 self.render(buffer)?;
             }
             Action::InsertLineAtCursor => {
-                // if the current line is empty, let's use the indentation from the line above
-                let leading_columns = if let Some(contents) = self.current_line_contents() {
-                    if contents.is_empty() {
-                        let previous_line = self.buffer_line().saturating_sub(1);
-                        self.indentation_columns_for_line(previous_line)
-                    } else {
-                        self.indentation_columns_for_line(self.buffer_line())
-                    }
-                } else {
-                    let previous_line = self.buffer_line().saturating_sub(1);
-                    self.indentation_columns_for_line(previous_line)
-                };
-
                 let line = self.buffer_line();
-                let fallback_indent = self.indentation().whitespace_for_columns(leading_columns);
+                let source_line = if self
+                    .current_line_contents()
+                    .is_none_or(|contents| contents.is_empty())
+                {
+                    line.saturating_sub(1)
+                } else {
+                    line
+                };
+                let fallback_indent = self.autoindent_prefix(source_line);
                 let comment_prefix = self
                     .config
                     .commenting
@@ -22475,20 +19047,21 @@ impl Editor {
                     TextRange::insertion(TextPosition::new(line, 0)),
                     &format!("{inserted_prefix}\n"),
                 );
-                self.cx = grapheme_len(inserted_prefix);
+                self.window_mut().cx = grapheme_len(inserted_prefix);
                 self.mode = Mode::Insert;
                 self.insert_entry_cursor = Some(self.cursor_snapshot());
                 let decision = self.indentation_decision_for_line(line);
-                let target_columns = self.apply_indentation_to_line(line, decision);
+                let target_columns = self.apply_indentation_to_line(line, decision, true);
                 self.mark_generated_indent(line, target_columns);
                 self.notify_change(runtime).await?;
                 self.refresh_cursor_goal();
                 self.render(buffer)?;
             }
             Action::MoveToTop => {
-                self.vtop = 0;
-                self.cy = 0;
-                self.skipcol = 0;
+                let focused = self.window_mut();
+                focused.vtop = 0;
+                focused.cy = 0;
+                focused.skipcol = 0;
                 self.render(buffer)?;
             }
             Action::MoveToBottom => {
@@ -22496,11 +19069,12 @@ impl Editor {
                 let line_count = last_line + 1;
                 let viewport_height = self.vheight().max(1);
                 if line_count > viewport_height {
-                    self.cy = viewport_height - 1;
-                    self.vtop = line_count - viewport_height;
+                    let focused = self.window_mut();
+                    focused.cy = viewport_height - 1;
+                    focused.vtop = line_count - viewport_height;
                     self.render(buffer)?;
                 } else {
-                    self.cy = last_line;
+                    self.window_mut().cy = last_line;
                 }
             }
             Action::DeleteLineAt(y) => {
@@ -22524,7 +19098,7 @@ impl Editor {
                     .current_dialog
                     .as_ref()
                     .is_some_and(|dialog| dialog.allows_event_passthrough());
-                if self.cx == 0 && self.buffer_line() == 0 {
+                if self.window().cx == 0 && self.buffer_line() == 0 {
                     return Ok(Some((true, false)));
                 }
 
@@ -22533,40 +19107,59 @@ impl Editor {
                     self.begin_transaction("delete previous char");
                 }
 
-                if self.cx > 0 {
+                if self.window().cx > 0 {
                     if let Some(line) = self.current_line_contents() {
                         let line = line.trim_end_matches('\n');
-                        let prefix = line.graphemes(true).take(self.cx).collect::<String>();
+                        let cursor = grapheme_to_char(line, self.window().cx);
+                        let prefix = char_prefix(line, cursor);
+                        let text = prefix.trim_end_matches([' ', '\t']);
+                        let settings = self.indentation();
                         let line_num = self.buffer_line();
-                        if prefix.chars().all(char::is_whitespace) {
-                            let indentation = self.indentation();
-                            let current_column =
-                                display_width_with_tabs(&prefix, indentation.tab_width.max(1));
-                            let stop = indentation.soft_tab_stop.max(1);
-                            let target_column = current_column.saturating_sub(1) / stop * stop;
-                            let replacement = indentation.whitespace_for_columns(target_column);
+                        let stops = (text.len() < prefix.len())
+                            .then(|| {
+                                let column = display_width_with_tabs(prefix, &settings.tab_stops);
+                                settings
+                                    .backspace_stops(text.is_empty())
+                                    .map(|stops| (column, stops))
+                            })
+                            .flatten();
+                        if let Some((column, stops)) = stops {
+                            let mut start = display_width_with_tabs(text, &settings.tab_stops);
+                            let target = stops.at_or_before(column.saturating_sub(1)).max(start);
+                            let mut keep = text.len();
+                            for byte in prefix[keep..].bytes() {
+                                let next = if byte == b'\t' {
+                                    settings.tab_stops.next(start)
+                                } else {
+                                    start + 1
+                                };
+                                if next > target {
+                                    break;
+                                }
+                                start = next;
+                                keep += 1;
+                            }
+                            let replacement = settings.whitespace(start, target);
+                            let kept = &prefix[..keep];
                             self.replace_range(
                                 TextRange::new(
-                                    TextPosition::new(line_num, 0),
-                                    TextPosition::new(line_num, prefix.chars().count()),
+                                    TextPosition::new(line_num, kept.chars().count()),
+                                    TextPosition::new(line_num, cursor),
                                 ),
                                 &replacement,
                             );
-                            self.cx = grapheme_len(&replacement);
-                        } else {
-                            let prev_grapheme_idx = self.cx - 1;
-                            if let Some((start_char, end_char)) =
-                                grapheme_char_range(line, prev_grapheme_idx)
-                            {
-                                self.replace_range(
-                                    TextRange::new(
-                                        TextPosition::new(line_num, start_char),
-                                        TextPosition::new(line_num, end_char),
-                                    ),
-                                    "",
-                                );
-                                self.cx = prev_grapheme_idx;
-                            }
+                            self.window_mut().cx = grapheme_len(kept) + grapheme_len(&replacement);
+                        } else if let Some((start, end)) =
+                            grapheme_char_range(line, self.window().cx - 1)
+                        {
+                            self.replace_range(
+                                TextRange::new(
+                                    TextPosition::new(line_num, start),
+                                    TextPosition::new(line_num, end),
+                                ),
+                                "",
+                            );
+                            self.window_mut().cx -= 1;
                         }
 
                         self.notify_change(runtime).await?;
@@ -22586,11 +19179,11 @@ impl Editor {
                         ),
                         "",
                     );
-                    self.cx = previous_grapheme_len;
-                    if self.cy > 0 {
-                        self.cy -= 1;
+                    self.window_mut().cx = previous_grapheme_len;
+                    if self.window().cy > 0 {
+                        self.window_mut().cy -= 1;
                     } else {
-                        self.vtop = self.vtop.saturating_sub(1);
+                        self.window_mut().vtop = self.window().vtop.saturating_sub(1);
                     }
 
                     self.notify_change(runtime).await?;
@@ -22719,7 +19312,7 @@ impl Editor {
         // log!("Action: {action:?}");
         self.half_page_keeps_screen_row = false;
         self.set_legacy_message(None);
-        if self.intercept_learn_action(action, buffer, runtime)? {
+        if self.intercept_learn_action(action, buffer, runtime).await? {
             return Ok(false);
         }
         if self.current_buffer().directory.is_some()
@@ -22891,7 +19484,7 @@ impl Editor {
                         _ => None,
                     };
                     if let Some(kind) = demo {
-                        self.release_current_dialog_callbacks(runtime);
+                        self.release_current_dialog_callbacks(runtime).await;
                         self.current_dialog = Some(Box::new(TutorialDemoPanel::new(self, kind)));
                         self.render(buffer)?;
                     } else {
@@ -22932,8 +19525,8 @@ impl Editor {
                 }
                 Action::ShowLineDiagnostics => {
                     if let Some(diagnostics) = self.diagnostics_for_current_line() {
+                        self.release_current_dialog_callbacks(runtime).await;
                         let popup = DiagnosticInfo::new(self, diagnostics);
-                        self.release_current_dialog_callbacks(runtime);
                         self.current_dialog = Some(Box::new(popup));
                         self.render(buffer)?;
                     } else {
@@ -22973,13 +19566,13 @@ impl Editor {
                             start: position,
                             end: position,
                         };
-                        let pending = PendingLspEdit {
-                            buffer_id: self.current_buffer().id(),
-                            revision: self.current_buffer().revision(),
-                            uri: uri.clone(),
-                        };
+                        let pending = PendingLspEdit::new(
+                            self.current_buffer().id(),
+                            self.current_buffer().revision(),
+                            uri.clone(),
+                        );
                         let revisions = self.open_buffer_revision_snapshot();
-                        self.release_current_dialog_callbacks(runtime);
+                        self.release_current_dialog_callbacks(runtime).await;
                         self.clear_pending_code_action_requests();
                         self.current_dialog = Some(Box::new(self.code_action_loading_picker()));
                         self.render(buffer)?;
@@ -23064,11 +19657,11 @@ impl Editor {
                             return Ok(false);
                         };
                         let position = self.cursor_lsp_position();
-                        let pending = PendingLspEdit {
-                            buffer_id: self.current_buffer().id(),
-                            revision: self.current_buffer().revision(),
+                        let pending = PendingLspEdit::new(
+                            self.current_buffer().id(),
+                            self.current_buffer().revision(),
                             uri,
-                        };
+                        );
                         let revisions = self.open_buffer_revision_snapshot();
                         self.ensure_current_buffer_lsp_opened().await?;
                         let request_id = self
@@ -23193,7 +19786,7 @@ impl Editor {
                 Action::MoveTo(x, y) => {
                     self.go_to_line(*y, buffer, runtime, GoToLinePosition::Center)
                         .await?;
-                    self.cx = std::cmp::min(*x, self.line_length().saturating_sub(1));
+                    self.window_mut().cx = std::cmp::min(*x, self.line_length().saturating_sub(1));
                     self.check_bounds();
                     self.render(buffer)?;
                 }
@@ -23212,7 +19805,6 @@ impl Editor {
                         .await?;
                 }
                 Action::FollowLink | Action::FollowLinkInSplit => {
-                    self.sync_to_window();
                     let opening = if matches!(action, Action::FollowLinkInSplit) {
                         markdown_links::LinkOpening::Split
                     } else {
@@ -23325,17 +19917,18 @@ impl Editor {
                 Action::SetCursor(x, y) => {
                     let target_y = (*y).min(self.last_navigable_line());
 
-                    if target_y < self.vtop {
-                        self.vtop = target_y;
-                    } else if target_y >= self.vtop + self.vheight().max(1) {
-                        self.vtop = target_y.saturating_sub(self.vheight().saturating_sub(1));
+                    if target_y < self.window().vtop {
+                        self.window_mut().vtop = target_y;
+                    } else if target_y >= self.window().vtop + self.vheight().max(1) {
+                        self.window_mut().vtop =
+                            target_y.saturating_sub(self.vheight().saturating_sub(1));
                     }
 
-                    self.cy = target_y.saturating_sub(self.vtop);
-                    self.cx = *x;
+                    let focused = self.window_mut();
+                    focused.cy = target_y.saturating_sub(focused.vtop);
+                    focused.cx = *x;
                     self.check_bounds();
                     self.refresh_cursor_goal();
-                    self.sync_to_window();
                     self.ensure_current_buffer_lsp_opened().await?;
                     self.render(buffer)?;
                 }
@@ -23343,12 +19936,11 @@ impl Editor {
                     let scroll_lines = self.config.mouse_scroll_lines.unwrap_or(3);
                     if self.active_has_markdown_tables() || self.active_has_markdown_images() {
                         self.scroll_markdown_viewport(false, scroll_lines);
-                        self.sync_to_window();
                         self.render_motion_frame(buffer)?;
                     } else {
-                        let old_vtop = self.vtop;
-                        self.vtop = self.vtop.saturating_sub(scroll_lines);
-                        let scrolled_lines = old_vtop - self.vtop;
+                        let old_vtop = self.window().vtop;
+                        self.window_mut().vtop = self.window().vtop.saturating_sub(scroll_lines);
+                        let scrolled_lines = old_vtop - self.window().vtop;
                         if scrolled_lines > 0 {
                             let viewport_height = self.vheight().max(1);
                             let scrolloff = self
@@ -23358,10 +19950,10 @@ impl Editor {
                                 .min(viewport_height.saturating_sub(1));
                             let max_cy =
                                 viewport_height.saturating_sub(scrolloff).saturating_sub(1);
-                            self.cy = self.cy.saturating_add(scrolled_lines).min(max_cy);
-                            self.skipcol = 0;
+                            self.window_mut().cy =
+                                self.window().cy.saturating_add(scrolled_lines).min(max_cy);
+                            self.window_mut().skipcol = 0;
                             self.clamp_cursor_to_scrolled_viewport();
-                            self.sync_to_window();
                             self.render_motion_frame(buffer)?;
                         }
                     }
@@ -23370,78 +19962,94 @@ impl Editor {
                     let scroll_lines = self.config.mouse_scroll_lines.unwrap_or(3);
                     if self.active_has_markdown_tables() || self.active_has_markdown_images() {
                         self.scroll_markdown_viewport(true, scroll_lines);
-                        self.sync_to_window();
                         self.render_motion_frame(buffer)?;
                     } else {
                         let viewport_height = self.vheight().max(1);
                         let last_line = self.last_navigable_line();
-                        let max_vtop =
-                            if self.wrap || self.has_inline_comments(self.current_buffer().id()) {
-                                last_line
-                            } else {
-                                last_line.saturating_sub(viewport_height.saturating_sub(1))
-                            };
-                        let old_vtop = self.vtop;
-                        let new_vtop = self.vtop.saturating_add(scroll_lines).min(max_vtop);
+                        let max_vtop = if self.window().wrap
+                            || self.has_inline_comments(self.current_buffer().id())
+                        {
+                            last_line
+                        } else {
+                            last_line.saturating_sub(viewport_height.saturating_sub(1))
+                        };
+                        let old_vtop = self.window().vtop;
+                        let new_vtop = self
+                            .window()
+                            .vtop
+                            .saturating_add(scroll_lines)
+                            .min(max_vtop);
                         let scrolled_lines = new_vtop.saturating_sub(old_vtop);
                         if scrolled_lines > 0 {
-                            self.vtop = new_vtop;
+                            self.window_mut().vtop = new_vtop;
                             let scrolloff = self
                                 .config
                                 .scrolloff
                                 .unwrap_or(0)
                                 .min(viewport_height.saturating_sub(1));
-                            self.cy = self.cy.saturating_sub(scrolled_lines).max(scrolloff);
-                            self.skipcol = 0;
+                            self.window_mut().cy = self
+                                .window()
+                                .cy
+                                .saturating_sub(scrolled_lines)
+                                .max(scrolloff);
+                            self.window_mut().skipcol = 0;
                             self.clamp_cursor_to_scrolled_viewport();
-                            self.sync_to_window();
                             self.render_motion_frame(buffer)?;
                         }
                     }
                 }
                 Action::ScrollViewLeft => {
-                    if !self.wrap {
-                        self.vleft = self.vleft.saturating_sub(self.sidescroll());
+                    if !self.window().wrap {
+                        self.window_mut().vleft =
+                            self.window().vleft.saturating_sub(self.sidescroll());
                         self.render(buffer)?;
                     }
                 }
                 Action::ScrollViewRight => {
-                    if !self.wrap {
-                        self.vleft = self.vleft.saturating_add(self.sidescroll());
+                    if !self.window().wrap {
+                        self.window_mut().vleft =
+                            self.window().vleft.saturating_add(self.sidescroll());
                         self.render(buffer)?;
                     }
                 }
                 Action::ScrollViewHalfPageLeft => {
-                    if !self.wrap {
-                        self.vleft = self.vleft.saturating_sub(self.active_content_width() / 2);
+                    if !self.window().wrap {
+                        self.window_mut().vleft = self
+                            .window()
+                            .vleft
+                            .saturating_sub(self.active_content_width() / 2);
                         self.render(buffer)?;
                     }
                 }
                 Action::ScrollViewHalfPageRight => {
-                    if !self.wrap {
-                        self.vleft = self.vleft.saturating_add(self.active_content_width() / 2);
+                    if !self.window().wrap {
+                        self.window_mut().vleft = self
+                            .window()
+                            .vleft
+                            .saturating_add(self.active_content_width() / 2);
                         self.render(buffer)?;
                     }
                 }
                 Action::ScrollCursorToViewStart => {
-                    if !self.wrap {
+                    if !self.window().wrap {
                         let display_col = self.current_cursor_display_col();
-                        self.vleft = display_col;
+                        self.window_mut().vleft = display_col;
                         self.render(buffer)?;
                     }
                 }
                 Action::ScrollCursorToViewEnd => {
-                    if !self.wrap {
+                    if !self.window().wrap {
                         let display_col = self.current_cursor_display_col();
-                        self.vleft = display_col
+                        self.window_mut().vleft = display_col
                             .saturating_sub(self.active_content_width().saturating_sub(1));
                         self.render(buffer)?;
                     }
                 }
                 Action::ToggleWrap => {
-                    self.wrap = !self.wrap;
-                    self.vleft = 0;
-                    self.skipcol = 0;
+                    let focused = self.window_mut();
+                    focused.wrap = !focused.wrap;
+                    focused.vleft = 0;
+                    focused.skipcol = 0;
                     self.render(buffer)?;
                 }
                 Action::ToggleMarkdownTables => {
@@ -23452,8 +20060,9 @@ impl Editor {
                     if let Some(window) = self.window_manager.active_window_mut() {
                         window.markdown_tables = Some(!enabled);
                     }
-                    self.vleft = 0;
-                    self.skipcol = 0;
+                    let focused = self.window_mut();
+                    focused.vleft = 0;
+                    focused.skipcol = 0;
                     self.render(buffer)?;
                 }
                 Action::ToggleMarkdownConceal => {
@@ -23463,54 +20072,27 @@ impl Editor {
                     self.render(buffer)?;
                 }
                 Action::SetWrap(wrap) => {
-                    self.wrap = *wrap;
-                    self.vleft = 0;
-                    self.skipcol = 0;
+                    let focused = self.window_mut();
+                    focused.wrap = *wrap;
+                    focused.vleft = 0;
+                    focused.skipcol = 0;
                     self.render(buffer)?;
                 }
                 Action::SetRelativeLineNumbers(enabled) => {
                     self.config.relative_line_numbers = Some(*enabled);
                     self.render(buffer)?;
                 }
-                Action::MoveToNextWord => {
-                    let line = self.buffer_line();
-                    let char_cx = self.next_word_search_char_on_line(self.cx, line);
-                    let next_word = self.current_buffer().find_next_word((char_cx, line));
-
-                    if let Some((x, y)) = next_word {
-                        self.cx = self.char_to_grapheme_on_line(x, y);
-                        if self.is_within_viewport(y) {
-                            self.cy = y - self.vtop;
-                        } else {
-                            self.go_to_line(y + 1, buffer, runtime, GoToLinePosition::Top)
-                                .await?;
-                        }
-                        self.finish_cursor_motion(buffer, false)?;
-                    }
-                }
-                Action::MoveToPreviousWord => {
-                    let line = self.buffer_line();
-                    let char_cx = self.grapheme_to_char_on_line(self.cx, line);
-                    let previous_word = self.current_buffer().find_prev_word((char_cx, line));
-
-                    if let Some((x, y)) = previous_word {
-                        self.cx = self.char_to_grapheme_on_line(x, y);
-                        if self.is_within_viewport(y) {
-                            self.cy = y - self.vtop;
-                        } else {
-                            self.go_to_line(y + 1, buffer, runtime, GoToLinePosition::Top)
-                                .await?;
-                        }
-                        self.finish_cursor_motion(buffer, false)?;
-                    }
-                }
-                Action::MoveToNextBigWord
+                Action::MoveToNextWord
+                | Action::MoveToPreviousWord
+                | Action::MoveToNextBigWord
                 | Action::MoveToNextWordEnd
                 | Action::MoveToPreviousWordEnd
                 | Action::MoveToNextBigWordEnd
                 | Action::MoveToPreviousBigWord
                 | Action::MoveToPreviousBigWordEnd => {
                     let (backward, end, big_word) = match action {
+                        Action::MoveToNextWord => (false, false, false),
+                        Action::MoveToPreviousWord => (true, false, false),
                         Action::MoveToNextBigWord => (false, false, true),
                         Action::MoveToNextWordEnd => (false, true, false),
                         Action::MoveToPreviousWordEnd => (true, true, false),
@@ -23603,87 +20185,69 @@ impl Editor {
                 Action::MoveLineToViewportBottom => {
                     let line = self.buffer_line();
                     let viewport_height = self.vheight().max(1);
-                    if line > self.vtop + viewport_height {
-                        self.vtop = line.saturating_sub(viewport_height - 1);
-                        self.cy = viewport_height - 1;
+                    if line > self.window().vtop + viewport_height {
+                        let focused = self.window_mut();
+                        focused.vtop = line.saturating_sub(viewport_height - 1);
+                        focused.cy = viewport_height - 1;
                         self.render(buffer)?;
                     }
                 }
                 Action::InsertTab => {
-                    let indentation = self.indentation();
-                    let cx = self.cx;
+                    let settings = self.indentation();
                     let line = self.buffer_line();
                     let contents = self.current_line_contents().unwrap_or_default();
-                    let contents = contents.trim_end_matches(&['\r', '\n'][..]);
-                    let current_column =
-                        grapheme_to_column_with_tabs(contents, cx, indentation.tab_width.max(1));
-                    let stop = indentation.soft_tab_stop.max(1);
-                    let target_column = (current_column / stop + 1) * stop;
-                    let inserted_columns = target_column - current_column;
-                    let inserted = if indentation.expand_tab {
-                        " ".repeat(inserted_columns)
+                    let contents = trim_line_ending(&contents);
+                    let cursor = grapheme_to_char(contents, self.window().cx);
+                    let prefix = char_prefix(contents, cursor);
+                    let text = prefix.trim_end_matches([' ', '\t']);
+                    let column = display_width_with_tabs(prefix, &settings.tab_stops);
+                    let stops = settings.editing_stops(text.is_empty());
+                    let start = if !settings.expand_tab && stops.is_some() {
+                        text
                     } else {
-                        "\t".to_string()
+                        prefix
                     };
-                    let char_cx = self.grapheme_to_char_on_line(cx, line);
+                    let start_column = display_width_with_tabs(start, &settings.tab_stops);
+                    let target = stops.as_ref().unwrap_or(&settings.tab_stops).next(column);
+                    let inserted = settings.whitespace(start_column, target);
                     let started_transaction = !self.transaction_active();
                     if started_transaction {
                         self.begin_transaction("insert tab");
                     }
                     self.replace_range(
-                        TextRange::insertion(TextPosition::new(line, char_cx)),
+                        TextRange::new(
+                            TextPosition::new(line, start.chars().count()),
+                            TextPosition::new(line, cursor),
+                        ),
                         &inserted,
                     );
                     self.generated_indent = None;
                     self.notify_change(runtime).await?;
-                    self.cx += grapheme_len(&inserted);
+                    self.window_mut().cx = grapheme_len(start) + grapheme_len(&inserted);
                     self.refresh_cursor_goal();
                     if started_transaction {
                         self.commit_transaction(self.cursor_snapshot());
                     }
                     self.render_edited_window_rows(buffer)?;
                 }
-                Action::Save => {
-                    if !self.save_action(buffer, runtime).await? {
+                Action::Save | Action::ForceSave | Action::SaveAs(_) | Action::ForceSaveAs(_) => {
+                    let target = match action {
+                        Action::SaveAs(path) | Action::ForceSaveAs(path) => Some(path.as_str()),
+                        _ => None,
+                    };
+                    let force = matches!(action, Action::ForceSave | Action::ForceSaveAs(_));
+                    if !self.save_action(target, force, buffer, runtime).await? {
                         return Ok(false);
                     }
                     self.sync_inline_change_summaries();
                     self.render(buffer)?;
                 }
-                Action::ForceSave => {
-                    if !self.force_save_action(buffer, runtime).await? {
-                        return Ok(false);
-                    }
-                    self.sync_inline_change_summaries();
-                    self.render(buffer)?;
-                }
-                Action::SaveAll => {
-                    self.execute_write_all(buffer, runtime, /*force*/ false)
+                Action::SaveAll | Action::ForceSaveAll => {
+                    self.execute_write_all(buffer, runtime, matches!(action, Action::ForceSaveAll))
                         .await?;
-                }
-                Action::ForceSaveAll => {
-                    self.execute_write_all(buffer, runtime, /*force*/ true)
-                        .await?;
-                }
-                Action::SaveAs(new_file_name) => {
-                    if !self.save_as_action(new_file_name, buffer, runtime).await? {
-                        return Ok(false);
-                    }
-                    self.sync_inline_change_summaries();
-                    self.render(buffer)?;
-                }
-                Action::ForceSaveAs(new_file_name) => {
-                    if !self
-                        .force_save_as_action(new_file_name, buffer, runtime)
-                        .await?
-                    {
-                        return Ok(false);
-                    }
-                    self.sync_inline_change_summaries();
-                    self.render(buffer)?;
                 }
                 Action::CompareFileOnDisk => {
-                    let opened = self.open_disk_conflict_dialog(runtime);
+                    let opened = self.open_disk_conflict_dialog(runtime).await;
                     self.render(buffer)?;
                     if !opened {
                         return Ok(false);
@@ -23691,16 +20255,20 @@ impl Editor {
                 }
                 Action::CommitSearch => {
                     add_to_history = false;
+                    if self.file_vim.search.is_some() {
+                        self.finish_file_search(true, buffer, runtime).await?;
+                        return Ok(false);
+                    }
                     let Some(session) = self.active_search.clone() else {
                         return Ok(false);
                     };
-                    if session.draft.is_empty() {
+                    if session.draft.text().is_empty() {
                         self.active_search = None;
                         self.mode = Mode::Normal;
                         self.render(buffer)?;
                     } else {
-                        self.record_search_history(&session.draft);
-                        let matches = match self.search_matches(&session.draft) {
+                        self.record_search_history(session.draft.text());
+                        let matches = match self.search_matches(session.draft.text()) {
                             Ok(matches) => matches,
                             Err(err) => {
                                 self.finish_search_with_error(session, err.to_string());
@@ -23714,7 +20282,7 @@ impl Editor {
                             session.direction,
                             self.config.search.wrapscan,
                         ) else {
-                            let error = Self::pattern_not_found_message(&session.draft);
+                            let error = Self::pattern_not_found_message(session.draft.text());
                             self.finish_search_without_match(session, error);
                             self.render(buffer)?;
                             return Ok(false);
@@ -23726,7 +20294,7 @@ impl Editor {
                                 session.direction,
                             );
 
-                        self.search_term = session.draft;
+                        self.search_term = session.draft.text().to_owned();
                         self.search_direction = session.direction;
                         self.search_highlights_suppressed = false;
                         self.active_search = None;
@@ -23745,6 +20313,10 @@ impl Editor {
                 }
                 Action::CancelSearch => {
                     add_to_history = false;
+                    if self.file_vim.search.is_some() {
+                        self.finish_file_search(false, buffer, runtime).await?;
+                        return Ok(false);
+                    }
                     self.cancel_active_search();
                     self.render(buffer)?;
                 }
@@ -23906,7 +20478,6 @@ impl Editor {
                             )));
                         }
                         self.check_bounds();
-                        self.sync_to_window();
                         self.render(buffer)?;
                         return Ok(false);
                     }
@@ -23929,7 +20500,6 @@ impl Editor {
                             );
                             self.current_buffer_mut().file = Some(file.clone());
                             self.check_bounds();
-                            self.sync_to_window();
                             self.commit_transaction(self.cursor_snapshot());
                             self.current_buffer_mut().mark_saved();
                             let id = self.current_buffer().id();
@@ -23951,7 +20521,7 @@ impl Editor {
                     self.notify_change(runtime).await?;
                 }
                 Action::FilePicker => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog =
                         Some(Box::new(FilePicker::new(self, std::env::current_dir()?)?));
                 }
@@ -23980,8 +20550,8 @@ impl Editor {
                     if self.learn_session.is_none() {
                         picker = picker.history_key("command-palette");
                     }
+                    self.release_current_dialog_callbacks(runtime).await;
                     let picker = picker.build(self);
-                    self.release_current_dialog_callbacks(runtime);
                     self.current_dialog = Some(Box::new(picker));
                     self.render(buffer)?;
                 }
@@ -23991,13 +20561,13 @@ impl Editor {
                         .chain(self.highlighter.language_ids())
                         .map(str::to_string)
                         .collect();
+                    self.release_current_dialog_callbacks(runtime).await;
                     let picker = Picker::builder()
                         .title("Syntax")
                         .items(items)
                         .placeholder("Select a syntax or choose auto/off")
                         .select_action(Action::SetSyntax)
                         .build(self);
-                    self.release_current_dialog_callbacks(runtime);
                     self.current_dialog = Some(Box::new(picker));
                     self.render(buffer)?;
                 }
@@ -24022,6 +20592,7 @@ impl Editor {
                         }
                     };
                     self.current_buffer_mut().set_syntax_selection(selection);
+                    self.viewport_rules_changed = true;
                     self.highlight_cache
                         .remove(&self.buffer_manager.active_index());
                     self.syntax_textobjects
@@ -24039,7 +20610,7 @@ impl Editor {
                     {
                         self.finish_welcome();
                     }
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     if self.open_whats_new_panel() {
                         self.render(buffer)?;
                         self.mark_whats_new_presented();
@@ -24058,8 +20629,8 @@ impl Editor {
                         self.finish_tutorial(/*completed*/ false, buffer, runtime)
                             .await?;
                     }
-                    self.finish_learn_lesson(buffer, runtime)?;
-                    self.open_learn_hub(runtime);
+                    self.finish_learn_lesson(buffer, runtime).await?;
+                    self.open_learn_hub(runtime).await;
                     self.render(buffer)?;
                 }
                 Action::StartLearnLesson => {
@@ -24081,15 +20652,15 @@ impl Editor {
                     self.continue_learn_lesson(buffer, runtime).await?;
                 }
                 Action::ExitLearnLesson => {
-                    self.finish_learn_lesson(buffer, runtime)?;
+                    self.finish_learn_lesson(buffer, runtime).await?;
                 }
                 Action::OpenStatuslineManager => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = Some(Box::new(StatuslineLayoutPanel::new(self)));
                     self.render(buffer)?;
                 }
                 Action::OpenWelcome => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     if !self.open_welcome_panel() {
                         self.last_error =
                             Some("terminal is too small for the welcome screen".into());
@@ -24098,7 +20669,7 @@ impl Editor {
                 }
                 Action::DismissWelcome => {
                     self.finish_welcome();
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = None;
                     self.render(buffer)?;
                 }
@@ -24134,12 +20705,12 @@ impl Editor {
                         .await?;
                 }
                 Action::DismissTutorialDemo | Action::RejectTutorialProposal => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = None;
                     self.render(buffer)?;
                 }
                 Action::AcceptTutorialProposal => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = None;
                     self.accept_tutorial_proposal(buffer, runtime).await?;
                     self.render(buffer)?;
@@ -24156,12 +20727,12 @@ impl Editor {
                     self.render(buffer)?;
                 }
                 Action::OpenDiagnosticsPicker => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.open_diagnostics_picker(diagnostics_picker::DiagnosticFilter::All);
                     self.render(buffer)?;
                 }
                 Action::OpenErrorDiagnosticsPicker => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.open_diagnostics_picker(diagnostics_picker::DiagnosticFilter::Errors);
                     self.render(buffer)?;
                 }
@@ -24173,7 +20744,7 @@ impl Editor {
                 }
                 Action::SaveStatuslineLayout(statusline) => {
                     add_to_history = false;
-                    match Config::persist_statusline(statusline) {
+                    match Config::persist_statusline_at(&self.config_path, statusline) {
                         Ok(()) => {
                             self.config.statusline = statusline.clone();
                             self.current_dialog = None;
@@ -24185,7 +20756,7 @@ impl Editor {
                         }
                         Err(error) => {
                             self.set_legacy_message(Some(format!(
-                                "could not save status-line layout: {error}"
+                                "could not save status-line layout: {error:#}"
                             )));
                         }
                     }
@@ -24201,12 +20772,12 @@ impl Editor {
                     self.render(buffer)?;
                 }
                 Action::ConfigDiagnostics => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.open_config_diagnostics();
                     self.render(buffer)?;
                 }
                 Action::PluginStatus => {
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.open_plugin_status();
                     self.render(buffer)?;
                 }
@@ -24236,7 +20807,7 @@ impl Editor {
                         {
                             self.close_messages();
                         } else {
-                            self.release_current_dialog_callbacks(runtime);
+                            self.release_current_dialog_callbacks(runtime).await;
                             self.refresh_message_browser();
                         }
                         self.render(buffer)?;
@@ -24258,7 +20829,7 @@ impl Editor {
                     {
                         self.clear_pending_code_action_requests();
                     }
-                    self.release_current_dialog_callbacks(runtime);
+                    self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = None;
                     self.completion_snapshot = None;
                     self.render(buffer)?;
@@ -24430,6 +21001,7 @@ impl Editor {
                                 preview: None,
                             })
                             .collect();
+                        self.release_current_dialog_callbacks(runtime).await;
                         let picker = Picker::builder()
                             .title("Turn actions")
                             .structured_items(items)
@@ -24442,7 +21014,6 @@ impl Editor {
                                 })
                             })
                             .build(self);
-                        self.release_current_dialog_callbacks(runtime);
                         self.current_dialog = Some(Box::new(picker));
                     } else {
                         self.set_legacy_message(Some("no user prompt selected".to_string()));
@@ -24491,7 +21062,7 @@ impl Editor {
                             ));
                         }
                         Ok(plugin::panel::TextPanelReuseOutcome::Confirm(revision)) => {
-                            self.release_current_dialog_callbacks(runtime);
+                            self.release_current_dialog_callbacks(runtime).await;
                             self.current_dialog = Some(Box::new(Confirmation::new_actions(
                             self,
                             "Replace unsent draft?",
@@ -24512,17 +21083,18 @@ impl Editor {
                 }
                 Action::OpenPicker(title, items, id) => {
                     let history_key = Self::picker_history_key(title, *id);
+                    self.release_current_dialog_callbacks(runtime).await;
                     let mut picker = Picker::new(title.clone(), self, items, *id);
                     if let Some(history_key) = history_key {
                         let history = self.picker_history(&history_key).to_vec();
                         picker.set_history(history_key, history);
                     }
-                    self.release_current_dialog_callbacks(runtime);
                     self.current_dialog = Some(Box::new(picker));
                     self.render(buffer)?;
                 }
                 Action::OpenLivePicker(title, items, id, options) => {
                     let history_key = Self::picker_history_key(title, *id);
+                    self.release_current_dialog_callbacks(runtime).await;
                     let mut picker = Picker::new_live_with_options(
                         title.clone(),
                         self,
@@ -24534,7 +21106,6 @@ impl Editor {
                         let history = self.picker_history(&history_key).to_vec();
                         picker.set_history(history_key, history);
                     }
-                    self.release_current_dialog_callbacks(runtime);
                     self.current_dialog = Some(Box::new(picker));
                     self.render(buffer)?;
                 }
@@ -24558,34 +21129,20 @@ impl Editor {
                     add_to_history = false;
                     self.record_picker_history(key, query);
                 }
-                Action::PreviewTheme(theme_name) => {
-                    match self.apply_theme(theme_name, false) {
-                        Ok(()) => {
-                            self.refresh_plugin_snapshots(runtime, false, false, true)?;
-                            self.plugin_registry
-                                .notify(
-                                    runtime,
-                                    "theme:changed",
-                                    json!({ "name": theme_name, "persisted": false }),
-                                )
-                                .await?;
-                        }
-                        Err(err) => self.set_legacy_message(Some(err.to_string())),
-                    }
-                    self.render(buffer)?;
+                Action::ThemeBrowser(action) => {
+                    add_to_history = false;
+                    self.handle_theme_browser_action(action, buffer, runtime)
+                        .await?;
                 }
-                Action::SetTheme(theme_name) => {
-                    match self.apply_theme(theme_name, true) {
-                        Ok(()) => {
-                            self.refresh_plugin_snapshots(runtime, false, false, true)?;
-                            self.plugin_registry
-                                .notify(
-                                    runtime,
-                                    "theme:changed",
-                                    json!({ "name": theme_name, "persisted": true }),
-                                )
-                                .await?;
-                        }
+                Action::PreviewTheme(name) | Action::SetTheme(name) => {
+                    let persisted = matches!(action, Action::SetTheme(_));
+                    let result = if persisted {
+                        self.save_theme_choice(name, None).map(|_| ())
+                    } else {
+                        self.apply_theme(name)
+                    };
+                    match result {
+                        Ok(()) => self.notify_theme_change(runtime, name, persisted).await?,
                         Err(err) => self.set_legacy_message(Some(err.to_string())),
                     }
                     self.render(buffer)?;
@@ -24609,6 +21166,8 @@ impl Editor {
                         )?;
                         self.stdout
                             .execute(terminal::Clear(terminal::ClearType::All))?;
+                        self.set_terminal_appearance(None);
+                        crate::terminal_input::start_appearance_reports(&mut self.stdout)?;
                         self.invalidate_terminal_render_state(buffer);
                         self.render(buffer)?;
                     }
@@ -24618,6 +21177,16 @@ impl Editor {
                         // Just ignore the action
                     }
                 }
+                Action::Yank
+                | Action::Delete
+                | Action::ChangeSelection
+                | Action::InsertBlock
+                | Action::AppendBlock
+                    if self.mode == Mode::VisualBlock && self.selection.is_some() =>
+                {
+                    self.run_file_visual_action(action, buffer, runtime).await?;
+                }
+                Action::AppendBlock => {}
                 Action::Yank => {
                     if self.selection.is_some() && self.yank(DEFAULT_REGISTER) {
                         // self.render(buffer)?;
@@ -24643,10 +21212,11 @@ impl Editor {
                         if let Some((x0, y0)) = self.delete_selection() {
                             let y0 = y0.min(self.last_navigable_line());
                             if !self.is_within_viewport(y0) {
-                                self.vtop = y0;
+                                self.window_mut().vtop = y0;
                             }
-                            self.cx = x0;
-                            self.cy = y0.saturating_sub(self.vtop);
+                            let focused = self.window_mut();
+                            focused.cx = x0;
+                            focused.cy = y0.saturating_sub(focused.vtop);
                             self.fix_cursor_pos();
                         }
                         self.commit_transaction(self.cursor_snapshot());
@@ -24698,7 +21268,7 @@ impl Editor {
                 }
                 Action::InsertString(text) => {
                     let line = self.buffer_line();
-                    let cx = self.cx;
+                    let cx = self.window().cx;
                     let char_cx = self.grapheme_to_char_on_line(cx, line);
                     let started_transaction = !self.transaction_active();
                     if started_transaction {
@@ -24709,7 +21279,7 @@ impl Editor {
                         .unwrap_or_else(|| TextRange::insertion(TextPosition::new(line, char_cx)));
                     self.replace_range(range, text);
                     self.notify_change(runtime).await?;
-                    self.cx += grapheme_len(text);
+                    self.window_mut().cx += grapheme_len(text);
                     if started_transaction {
                         self.commit_transaction(self.cursor_snapshot());
                     }
@@ -24723,7 +21293,7 @@ impl Editor {
                         return Ok(false);
                     }
                     let line = self.buffer_line();
-                    let char_cx = self.grapheme_to_char_on_line(self.cx, line);
+                    let char_cx = self.grapheme_to_char_on_line(self.window().cx, line);
                     let start = TextPosition::new(line, char_cx);
                     let end = self.current_buffer().range_for_text(start, text).end;
                     let started_transaction = !self.transaction_active();
@@ -24863,14 +21433,8 @@ impl Editor {
                     }
                 }
                 Action::IndentLine => {
-                    let indent = self.indentation();
-                    let line = self.buffer_line();
-
                     self.begin_transaction("indent line");
-                    self.replace_range(
-                        TextRange::insertion(TextPosition::new(line, 0)),
-                        &" ".repeat(indent.shift_width),
-                    );
+                    self.shift_line_indentation(self.buffer_line(), 1, true);
                     self.commit_transaction(self.cursor_snapshot());
                     self.notify_change(runtime).await?;
                     self.render(buffer)?;
@@ -24885,18 +21449,8 @@ impl Editor {
                     .await?;
                 }
                 Action::UnindentLine => {
-                    let spaces = self.current_line_indentation();
-                    let chars_to_remove = std::cmp::min(spaces, self.indentation().shift_width);
-                    let line = self.buffer_line();
-
                     self.begin_transaction("unindent line");
-                    self.replace_range(
-                        TextRange::new(
-                            TextPosition::new(line, 0),
-                            TextPosition::new(line, chars_to_remove),
-                        ),
-                        "",
-                    );
+                    self.shift_line_indentation(self.buffer_line(), 1, false);
                     self.commit_transaction(self.cursor_snapshot());
                     self.notify_change(runtime).await?;
                     self.render(buffer)?;
@@ -25184,7 +21738,6 @@ impl Editor {
                     let windows_changed = self.update_window_layout(WindowManager::only_window);
                     if windows_changed || !panel_ids.is_empty() {
                         self.apply_panel_layout();
-                        self.sync_with_window();
                         self.render(buffer)?;
                     }
                 }
@@ -25233,14 +21786,14 @@ impl Editor {
         drop(bounds_span);
 
         if bounds_changed {
-            if Self::action_is_navigation(action) {
+            if action.is_navigation() {
                 self.render_motion_frame(buffer)?;
             } else {
                 self.render(buffer)?;
             }
         }
 
-        if self.is_visual() && Self::action_is_selection_motion(action) {
+        if self.is_visual() && action.is_selection_motion() {
             self.update_selection();
             self.render(buffer)?;
         }
@@ -25263,11 +21816,10 @@ impl Editor {
 
         // Sync editor state back to the active window after executing actions
         // This ensures window state is updated even for actions that don't trigger a full render
-        self.sync_to_window();
 
         // Navigation repaints its active window; other actions may affect shared
         // buffers, layout, focus, or chrome in any editor window.
-        if self.window_manager.window_count() > 1 && !Self::action_is_navigation(action) {
+        if self.window_manager.window_count() > 1 && !action.is_navigation() {
             if self.current_buffer().id() == action_buffer_id
                 && self.current_buffer().revision() != action_buffer_revision
                 && Self::action_is_batch_local(action)
@@ -25351,7 +21903,11 @@ impl Editor {
     }
 
     fn current_history_entry(&self) -> HistoryEntry {
-        HistoryEntry::new(self.current_file_name(), self.cx, self.buffer_line())
+        HistoryEntry::new(
+            self.current_file_name(),
+            self.window().cx,
+            self.buffer_line(),
+        )
     }
 
     fn records_jump(action: &Action) -> bool {
@@ -25431,11 +21987,10 @@ impl Editor {
     }
 
     fn active_jump_list_mut(&mut self) -> &mut JumpList {
-        &mut self
-            .window_manager
+        self.window_manager
             .active_window_mut()
             .expect("editor must always retain an active window")
-            .jump_list
+            .jump_list_mut()
     }
 
     fn current_jump_entry(&self) -> JumpEntry {
@@ -25521,23 +22076,20 @@ impl Editor {
 
     fn forget_jumps_for_buffer(&mut self, buffer_id: BufferId) {
         for window in self.window_manager.windows_mut() {
-            let old_index = window.jump_list.index.min(window.jump_list.entries.len());
-            let retained_before_index = window.jump_list.entries[..old_index]
+            let list = window.jump_list_mut();
+            let old_index = list.index.min(list.entries.len());
+            let retained_before_index = list.entries[..old_index]
                 .iter()
                 .filter(|entry| entry.buffer_id != buffer_id)
                 .count();
-            window
-                .jump_list
-                .entries
-                .retain(|entry| entry.buffer_id != buffer_id);
-            window.jump_list.index = retained_before_index.min(window.jump_list.entries.len());
-            if window
-                .jump_list
+            list.entries.retain(|entry| entry.buffer_id != buffer_id);
+            list.index = retained_before_index.min(list.entries.len());
+            if list
                 .previous_context
                 .as_ref()
                 .is_some_and(|entry| entry.buffer_id == buffer_id)
             {
-                window.jump_list.previous_context = None;
+                list.previous_context = None;
             }
         }
     }
@@ -25675,10 +22227,11 @@ impl Editor {
         let (x0, y0, x1, y1) = (*selection).into();
         let (x, y) = if y0 <= y1 { (x0, y0) } else { (x1, y1) };
         if !self.is_within_viewport(y) {
-            self.vtop = y;
+            self.window_mut().vtop = y;
         }
-        self.cx = x;
-        self.cy = y.saturating_sub(self.vtop);
+        let focused = self.window_mut();
+        focused.cx = x;
+        focused.cy = y.saturating_sub(focused.vtop);
     }
 
     // Visual-block completion can recursively dispatch actions while replaying
@@ -25768,10 +22321,10 @@ impl Editor {
 
         let insertion_y = y0.min(self.current_buffer().len());
         if !self.is_within_viewport(insertion_y) {
-            self.vtop = insertion_y;
+            self.window_mut().vtop = insertion_y;
         }
-        self.cy = insertion_y.saturating_sub(self.vtop);
-        self.cx = insertion_x.min(self.length_for_line(insertion_y));
+        self.window_mut().cy = insertion_y.saturating_sub(self.window().vtop);
+        self.window_mut().cx = insertion_x.min(self.length_for_line(insertion_y));
         self.refresh_cursor_goal();
         self.selection = None;
         self.notify_change(runtime).await?;
@@ -25904,10 +22457,11 @@ impl Editor {
         let mut replay_result = Ok(());
         for y in y0 + 1..=y1 {
             if !self.is_within_viewport(y) {
-                self.vtop = y;
+                self.window_mut().vtop = y;
             }
-            self.cy = y.saturating_sub(self.vtop);
-            self.cx = selection.x0;
+            let focused = self.window_mut();
+            focused.cy = y.saturating_sub(focused.vtop);
+            focused.cx = selection.x0;
             let batch = batched_action
                 .as_ref()
                 .filter(|_| self.can_batch_block_replay());
@@ -25996,7 +22550,20 @@ impl Editor {
         if register == DEFAULT_REGISTER {
             self.write_system_clipboard(&content.text);
         }
+        self.import_macro_register(register, &content);
         self.registers.insert(register, content);
+    }
+
+    fn import_macro_register(&mut self, name: char, content: &Content) {
+        if name.is_ascii_alphanumeric() {
+            if let Ok(events) = Self::macro_events_from_notation(&content.text) {
+                let keys = events.iter().filter_map(Self::file_macro_key).collect();
+                self.file_vim
+                    .session
+                    .registers_mut()
+                    .set(name, vimlet::Register::from_keys(keys));
+            }
+        }
     }
 
     fn set_default_register(&mut self, content: Content) {
@@ -26344,7 +22911,7 @@ impl Editor {
         }
         let first_line =
             self.buffer_line() + usize::from(content.kind == ContentKind::Linewise && !before);
-        self.insert_content(self.cx, self.buffer_line(), content, before);
+        self.insert_content(self.window().cx, self.buffer_line(), content, before);
         if content.kind == ContentKind::Linewise
             || (content.kind == ContentKind::Charwise && content.text.contains('\n'))
         {
@@ -26475,18 +23042,26 @@ impl Editor {
     }
 
     async fn notify_change(&mut self, runtime: &mut Runtime) -> anyhow::Result<()> {
-        if self.block_replay_depth > 0 {
+        self.notify_change_at(self.buffer_manager.active_index(), runtime)
+            .await
+    }
+
+    async fn notify_change_at(
+        &mut self,
+        index: usize,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        if self.block_replay_depth > 0 && index == self.buffer_manager.active_index() {
             self.block_replay_change_deferred = true;
             return Ok(());
         }
         if self.edit_batch.is_active() {
-            let id = self.current_buffer().id();
+            let id = self.buffer_manager[index].id();
             self.edit_batch.record_change(id);
             perf::increment("edit:notifications_deferred", 1);
             return Ok(());
         }
-        self.notify_buffer_change(self.buffer_manager.active_index(), runtime)
-            .await
+        self.notify_buffer_change(index, runtime).await
     }
 
     /// Publish one buffer without changing the active window or cursor.
@@ -26520,10 +23095,10 @@ impl Editor {
             }
         }
         let source = &self.buffer_manager[index];
-        let (column, line) = if index == self.buffer_manager.active_index() {
-            (self.cx, self.cy + self.vtop)
+        let (column, line, _) = if index == self.window().buffer_index {
+            self.window().position_in_buffer()
         } else {
-            (source.pos.0, source.pos.1 + source.vtop)
+            session_buffer_position(source, index, &self.visible_buffer_positions())
         };
         let buffer_info = serde_json::json!({
             "buffer_id": index,
@@ -26535,6 +23110,7 @@ impl Editor {
         });
         self.plugin_registry
             .queue_rpc_document_changed(id.as_u64(), revision);
+        self.refresh_plugin_snapshots(runtime, true, true, true)?;
         self.plugin_registry
             .notify(runtime, "buffer:changed", buffer_info)
             .await?;
@@ -26574,31 +23150,7 @@ impl Editor {
         render_buffer: &mut RenderBuffer,
         index: usize,
     ) -> anyhow::Result<()> {
-        let vtop = self.vtop;
-        let pos = (self.cx, self.cy);
-
-        let buffer = self.current_buffer_mut();
-        buffer.vtop = vtop;
-        buffer.pos = pos;
-
-        self.buffer_manager.set_active_index(index);
-
-        let (cx, cy) = self.current_buffer().pos;
-        let vtop = self.current_buffer().vtop;
-
-        log!(
-            "new vtop = {vtop}, new pos = ({cx}, {cy})",
-            vtop = vtop,
-            cx = cx,
-            cy = cy
-        );
-        self.cx = cx;
-        self.cy = cy;
-        self.vtop = vtop;
-        self.vleft = 0;
-        self.skipcol = 0;
-        self.vx = self.gutter_width() + 1;
-
+        self.select_buffer(index);
         self.prev_highlight_y = None;
 
         self.request_diagnostics().await?;
@@ -26618,7 +23170,6 @@ impl Editor {
             return Ok(());
         }
 
-        self.sync_to_window();
         let removed_id = self.current_buffer().id();
         self.resolve_external_file_notification(removed_id);
         self.resolve_buffer_issues(removed_id);
@@ -26654,26 +23205,12 @@ impl Editor {
         if self.buffer_manager.len() == 1 {
             self.buffer_manager
                 .replace_buffers(vec![Buffer::new(None, String::new())]);
-            self.cx = 0;
-            self.cy = 0;
-            self.vtop = 0;
-            self.vleft = 0;
-            self.skipcol = 0;
-            self.vx = self.gutter_width() + 1;
+            let vx = self.gutter_width() + 1;
             self.prev_highlight_y = None;
-
             for window in self.window_manager.windows_mut() {
-                window.buffer_index = 0;
-                window.cx = 0;
-                window.cy = 0;
-                window.cursor_goal = CursorGoal::default();
-                window.vtop = 0;
-                window.vleft = 0;
-                window.skipcol = 0;
-                window.wrap = self.wrap;
-                window.vx = self.vx;
+                window.show_buffer(0, (0, 0), 0, vx);
             }
-
+            self.reconcile_markdown_link_destinations();
             self.sync_diagnostic_gutter_signs();
             self.request_diagnostics().await?;
             return self.render(render_buffer);
@@ -26701,22 +23238,14 @@ impl Editor {
 
         for window in self.window_manager.windows_mut() {
             if window.buffer_index == removed_index {
-                window.buffer_index = target_index;
-                window.cx = target_cx;
-                window.cy = target_cy;
-                window.cursor_goal = CursorGoal::default();
-                window.vtop = target_vtop;
-                window.vleft = 0;
-                window.skipcol = 0;
-                window.wrap = self.wrap;
-                window.vx = target_vx;
+                window.show_buffer(target_index, (target_cx, target_cy), target_vtop, target_vx);
             } else if window.buffer_index > removed_index {
                 window.buffer_index -= 1;
             }
         }
 
         self.sync_diagnostic_gutter_signs();
-        self.sync_with_window();
+        self.select_window_buffer();
         self.prev_highlight_y = None;
         self.request_diagnostics().await?;
         self.render(render_buffer)
@@ -27189,7 +23718,7 @@ impl Editor {
         self.finish_rpc_text_panel_change(render_buffer)
     }
 
-    fn rpc_presentation_request(
+    async fn rpc_presentation_request(
         &mut self,
         render_buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
@@ -27200,6 +23729,7 @@ impl Editor {
         match method {
             plugin::rpc::PICKER_OPEN_METHOD => {
                 self.rpc_picker_open_request(render_buffer, runtime, owner, params)
+                    .await
             }
             plugin::rpc::TEXT_PANEL_CREATE_METHOD => self.rpc_text_panel_create_request(
                 render_buffer,
@@ -27325,7 +23855,7 @@ impl Editor {
         Ok(Value::Null)
     }
 
-    fn rpc_picker_open_request(
+    async fn rpc_picker_open_request(
         &mut self,
         render_buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
@@ -27342,7 +23872,7 @@ impl Editor {
             ));
         }
 
-        self.release_current_dialog_callbacks(runtime);
+        self.release_current_dialog_callbacks(runtime).await;
         let handle = self.plugin_registry.register_rpc_picker(owner, params.id);
         self.current_dialog = Some(Box::new(Picker::new_callback(
             params.title,
@@ -27557,8 +24087,7 @@ impl Editor {
             },
         );
         let end = document.char_idx_to_position(document.char_len());
-        apply_transactional_replacement(
-            &mut document,
+        document.apply_transactional_replacement(
             TextRange::new(TextPosition::new(0, 0), end),
             &params.text,
         );
@@ -27900,7 +24429,10 @@ impl Editor {
                 self.rpc_message_show_request(render_buffer, params)
             }
             plugin::rpc::CLIPBOARD_WRITE_METHOD => self.rpc_clipboard_write_request(params),
-            _ => self.rpc_presentation_request(render_buffer, runtime, owner, method, params),
+            _ => {
+                self.rpc_presentation_request(render_buffer, runtime, owner, method, params)
+                    .await
+            }
         }
     }
 
@@ -28072,7 +24604,8 @@ impl Editor {
             matches!(&latest.origin, EditOrigin::Plugin { name } if name == owner),
             "plugin cannot undo a transaction owned by another actor"
         );
-        self.undo_transaction(render_buffer, runtime).await
+        self.replay_transaction(HistoryDirection::Undo, render_buffer, runtime)
+            .await
     }
 
     async fn reconcile_plugin_file_operation(
@@ -28127,17 +24660,23 @@ impl Editor {
         Ok(())
     }
 
-    fn apply_theme(&mut self, theme_name: &str, update_config: bool) -> anyhow::Result<()> {
-        let Some(theme_asset) = crate::assets::resolve_theme(theme_name, &Config::config_dir())
-        else {
-            anyhow::bail!("Theme file {} not found", theme_name);
-        };
-        let theme = if let Some(path) = theme_asset.path() {
-            parse_vscode_theme(&path.to_string_lossy())?
-        } else {
-            parse_vscode_theme_contents(&theme_asset.read_to_string()?)?
-        };
+    fn load_theme(&self, theme_name: &str) -> anyhow::Result<Theme> {
+        crate::theme::load(theme_name, self.theme_config_dir())
+    }
+
+    fn apply_theme(&mut self, theme_name: &str) -> anyhow::Result<()> {
+        let (theme, highlighter) = self.prepare_theme(theme_name)?;
+        self.install_theme(theme, highlighter);
+        Ok(())
+    }
+
+    fn prepare_theme(&self, theme_name: &str) -> anyhow::Result<(Theme, Highlighter)> {
+        let theme = self.load_theme(theme_name)?;
         let highlighter = Highlighter::with_registry(&theme, self.highlighter.registry())?;
+        Ok((theme, highlighter))
+    }
+
+    fn install_theme(&mut self, theme: Theme, highlighter: Highlighter) {
         self.theme = theme;
         self.highlighter = highlighter;
         self.panel_manager
@@ -28150,11 +24689,6 @@ impl Editor {
         if let Some(dialog) = &mut self.current_dialog {
             dialog.set_theme(&self.theme);
         }
-        if update_config {
-            self.config.theme = theme_name.to_string();
-            Config::persist_theme(theme_name)?;
-        }
-        Ok(())
     }
 
     async fn go_to_line(
@@ -28165,9 +24699,10 @@ impl Editor {
         pos: GoToLinePosition,
     ) -> anyhow::Result<()> {
         if line == 0 {
-            self.vtop = 0;
-            self.cy = 0;
-            self.skipcol = 0;
+            let focused = self.window_mut();
+            focused.vtop = 0;
+            focused.cy = 0;
+            focused.skipcol = 0;
             self.render(buffer)?;
             return Ok(());
         }
@@ -28175,12 +24710,12 @@ impl Editor {
         let y = line.saturating_sub(1).min(self.last_navigable_line());
         let viewport_height = self.vheight().max(1);
 
-        self.vtop = match pos {
+        self.window_mut().vtop = match pos {
             GoToLinePosition::Top => y,
             GoToLinePosition::Center => y.saturating_sub(viewport_height / 2),
             GoToLinePosition::Bottom => y.saturating_sub(viewport_height.saturating_sub(1)),
         };
-        self.cy = y.saturating_sub(self.vtop);
+        self.window_mut().cy = y.saturating_sub(self.window().vtop);
         self.check_bounds();
         self.render(buffer)?;
 
@@ -28426,7 +24961,7 @@ impl Editor {
                 .and_then(Value::as_str)
                 .map(ToString::to_string),
             kind,
-            kind_name: symbol_kind_name(kind).to_string(),
+            kind_name: crate::lsp::types::SymbolKind::label(kind).to_string(),
             file: self.uri_to_file(uri),
             range: range.clone(),
             selection_range: range,
@@ -28447,7 +24982,7 @@ impl Editor {
     }
 
     fn is_within_viewport(&self, y: usize) -> bool {
-        (self.vtop..self.vtop + self.vheight()).contains(&y)
+        (self.window().vtop..self.window().vtop + self.vheight()).contains(&y)
     }
 
     fn event_to_key_action(
@@ -28649,13 +25184,14 @@ impl Editor {
     }
 
     fn cursor_snapshot(&self) -> CursorSnapshot {
-        CursorSnapshot::new(self.cx, self.buffer_line(), self.vtop)
+        CursorSnapshot::new(self.window().cx, self.buffer_line(), self.window().vtop)
     }
 
     fn restore_cursor_snapshot(&mut self, snapshot: CursorSnapshot) {
-        self.vtop = snapshot.vtop;
-        self.cy = snapshot.y.saturating_sub(self.vtop);
-        self.cx = snapshot.x;
+        let focused = self.window_mut();
+        focused.vtop = snapshot.vtop;
+        focused.cy = snapshot.y.saturating_sub(focused.vtop);
+        focused.cx = snapshot.x;
         self.check_bounds();
         self.refresh_cursor_goal();
     }
@@ -28675,7 +25211,7 @@ impl Editor {
         self.current_buffer().undo_history.is_transaction_active()
     }
 
-    fn commit_active_transaction_before_save(&mut self) -> bool {
+    fn pause_edit_transaction(&mut self) -> bool {
         let was_active = self.transaction_active();
         if was_active {
             self.commit_transaction(self.cursor_snapshot());
@@ -28683,7 +25219,7 @@ impl Editor {
         was_active
     }
 
-    fn resume_insert_transaction_after_save(&mut self, was_active: bool) {
+    fn resume_insert_transaction(&mut self, was_active: bool) {
         if was_active && self.is_insert() && !self.transaction_active() {
             self.begin_transaction("insert");
         }
@@ -28704,6 +25240,17 @@ impl Editor {
             .current_buffer()
             .position_to_char_idx(self.cursor_text_position());
         self.anchor_at_char(char_index, affinity)
+    }
+
+    fn named_mark(&self, mark: char) -> Option<&EditAnchor> {
+        let buffer = self.current_buffer().id();
+        if mark.is_ascii_lowercase() {
+            self.local_marks.get(&buffer)?.get(&mark)
+        } else if mark.is_ascii_uppercase() {
+            self.global_marks.get(&mark)
+        } else {
+            self.special_marks.get(&(buffer, mark))
+        }
     }
 
     fn set_named_mark(&mut self, mark: char) {
@@ -28803,40 +25350,26 @@ impl Editor {
         } else {
             start_position
         });
-        self.pending_visual_text_object_scope = None;
-        self.pending_operator = None;
-        self.pending_character_motion = None;
+        self.file_vim.cancel_pending();
         self.refresh_cursor_goal();
         self.selection_start = Some(anchor);
         self.update_selection_end(cursor);
         true
     }
 
-    fn transform_anchor_for_edit(
-        anchor: &mut EditAnchor,
-        start_char: usize,
-        end_char: usize,
-        new_char_len: usize,
-    ) {
-        let replaced_len = end_char.saturating_sub(start_char);
-        anchor.char_index = if anchor.char_index < start_char {
-            anchor.char_index
-        } else if replaced_len == 0 && anchor.char_index == start_char {
-            match anchor.affinity {
-                AnchorAffinity::Left => start_char,
-                AnchorAffinity::Right => start_char.saturating_add(new_char_len),
-            }
-        } else if anchor.char_index >= end_char {
-            anchor
-                .char_index
-                .saturating_sub(replaced_len)
-                .saturating_add(new_char_len)
-        } else {
-            match anchor.affinity {
-                AnchorAffinity::Left => start_char,
-                AnchorAffinity::Right => start_char.saturating_add(new_char_len),
-            }
-        };
+    fn sibling_views(&self) -> Option<crate::window::SiblingViews> {
+        self.window_manager.track_siblings(
+            self.current_buffer(),
+            || self.active_tab_stops().clone(),
+            |w| self.window_content_height(w),
+        )
+    }
+
+    fn adjust_sibling_views(&mut self, views: Option<crate::window::SiblingViews>) {
+        if let Some(views) = views {
+            let buffer = self.buffer_manager.active_buffer().unwrap();
+            self.window_manager.adjust_siblings(buffer, views);
+        }
     }
 
     fn update_anchors_for_edit(&mut self, edit: AppliedTextEdit) {
@@ -28876,8 +25409,7 @@ impl Editor {
             || self.window_manager.windows().into_iter().any(|window| {
                 window
                     .jump_list
-                    .entries
-                    .iter()
+                    .positions()
                     .any(|entry| entry.buffer_id == buffer_id)
             });
         // Every caller replaces the last-change mark immediately after this
@@ -28888,36 +25420,21 @@ impl Editor {
 
         if let Some(marks) = self.local_marks.get_mut(&buffer_id) {
             for anchor in marks.values_mut() {
-                Self::transform_anchor_for_edit(
-                    anchor,
-                    edit.start_char,
-                    edit.end_char,
-                    edit.new_char_len,
-                );
+                (anchor).apply(edit);
             }
         }
         for anchor in self.global_marks.values_mut() {
             if anchor.buffer_id == buffer_id {
-                Self::transform_anchor_for_edit(
-                    anchor,
-                    edit.start_char,
-                    edit.end_char,
-                    edit.new_char_len,
-                );
+                (anchor).apply(edit);
             }
         }
         for ((anchor_buffer_id, mark), anchor) in &mut self.special_marks {
             if *anchor_buffer_id == buffer_id && *mark != '.' {
-                Self::transform_anchor_for_edit(
-                    anchor,
-                    edit.start_char,
-                    edit.end_char,
-                    edit.new_char_len,
-                );
+                (anchor).apply(edit);
             }
         }
         for window in self.window_manager.windows_mut() {
-            for entry in &mut window.jump_list.entries {
+            for entry in window.jump_list_mut().positions_mut() {
                 if entry.buffer_id == buffer_id {
                     let mut anchor = EditAnchor {
                         buffer_id: entry.buffer_id,
@@ -28926,12 +25443,7 @@ impl Editor {
                         fallback: entry.fallback,
                         affinity: AnchorAffinity::Right,
                     };
-                    Self::transform_anchor_for_edit(
-                        &mut anchor,
-                        edit.start_char,
-                        edit.end_char,
-                        edit.new_char_len,
-                    );
+                    anchor.apply(edit);
                     entry.char_index = anchor.char_index;
                 }
             }
@@ -28961,7 +25473,7 @@ impl Editor {
                 self.window_manager
                     .windows()
                     .into_iter()
-                    .flat_map(|window| window.jump_list.entries.iter())
+                    .flat_map(|window| window.jump_list.positions())
                     .filter(|entry| entry.buffer_id == buffer_id)
                     .map(|entry| entry.char_index),
             )
@@ -28986,9 +25498,8 @@ impl Editor {
             .for_each(update_fallback);
         for window in self.window_manager.windows_mut() {
             window
-                .jump_list
-                .entries
-                .iter_mut()
+                .jump_list_mut()
+                .positions_mut()
                 .filter(|entry| entry.buffer_id == buffer_id)
                 .for_each(|entry| {
                     if let Some(position) = fallback_positions.get(&entry.char_index) {
@@ -28996,6 +25507,11 @@ impl Editor {
                     }
                 });
         }
+    }
+
+    fn replace_scalars(&mut self, start: usize, end: usize, text: &str) {
+        let (range, text) = self.current_buffer().scalar_replacement(start, end, text);
+        self.replace_range(range, &text);
     }
 
     fn replace_range(&mut self, range: TextRange, new_text: &str) {
@@ -29040,11 +25556,18 @@ impl Editor {
         } else {
             None
         };
+        let mut siblings = self.sibling_views();
         let Some(edit) =
-            apply_transactional_replacement(self.current_buffer_mut(), range, new_text)
+            self.current_buffer_mut()
+                .replace_observing(range, new_text, |edit, before, after| {
+                    if let Some(views) = &mut siblings {
+                        views.observe(edit, before, after);
+                    }
+                })
         else {
             return;
         };
+        self.adjust_sibling_views(siblings);
         if let Some((id, revision, before, lsp_range)) = pending {
             self.lsp_coordinator.record_edit(
                 id,
@@ -29195,9 +25718,9 @@ impl Editor {
             return false;
         };
         let source = trim_line_ending(&original_line);
-        if self.cx != grapheme_len(source)
+        if self.window().cx != grapheme_len(source)
             || syntax.continuation_prefix(source).is_none()
-            || display_width_with_tabs(source, self.active_tab_width()) <= width
+            || display_width_with_tabs(source, self.active_tab_stops()) <= width
         {
             return false;
         }
@@ -29211,7 +25734,7 @@ impl Editor {
             )
         };
         let original = self.current_buffer().text_in_range(range);
-        let formatted = reflow_text(&original, width, self.active_tab_width(), |line| {
+        let formatted = reflow_text(&original, width, self.active_tab_stops(), |line| {
             syntax.reflow_line(line).unwrap_or_else(|| plain_line(line))
         });
         if formatted == original {
@@ -29335,7 +25858,7 @@ impl Editor {
         let formatted = reflow_text(
             &original,
             self.comment_text_width(),
-            self.active_tab_width(),
+            self.active_tab_stops(),
             |line| {
                 syntax
                     .as_ref()
@@ -29569,7 +26092,7 @@ impl Editor {
     fn move_to_text_position(&mut self, position: TextPosition) {
         let y = position.line.min(self.last_navigable_line());
         let char_x = position.character.min(self.line_character_len(y));
-        self.cx = self.char_to_grapheme_on_line(char_x, y);
+        self.window_mut().cx = self.char_to_grapheme_on_line(char_x, y);
         self.reveal_cursor_destination(y);
     }
 
@@ -29578,7 +26101,7 @@ impl Editor {
     fn move_to_insert_text_position(&mut self, position: TextPosition) {
         let y = position.line.min(self.current_buffer().len());
         let char_x = position.character.min(self.line_character_len(y));
-        self.cx = self.char_to_grapheme_on_line(char_x, y);
+        self.window_mut().cx = self.char_to_grapheme_on_line(char_x, y);
         self.reveal_cursor_destination(y);
     }
 
@@ -29637,7 +26160,7 @@ impl Editor {
 
     fn move_to_first_non_blank_on_current_line(&mut self) {
         if let Some(line) = self.current_line_contents() {
-            self.cx = line
+            self.window_mut().cx = line
                 .trim_end_matches('\n')
                 .graphemes(true)
                 .position(|grapheme| !grapheme.chars().all(char::is_whitespace))
@@ -29659,30 +26182,6 @@ impl Editor {
         true
     }
 
-    fn select_linewise_text_range(&mut self, range: TextRange) -> bool {
-        let first_line = if range.start.character > 0 {
-            range.start.line.saturating_add(1)
-        } else {
-            range.start.line
-        };
-        let last_line = if range.end.character == 0 && range.end.line > first_line {
-            range.end.line - 1
-        } else {
-            range.end.line
-        };
-        if last_line < first_line {
-            return false;
-        }
-
-        let start = Point::new(0, first_line);
-        let end = Point::new(0, last_line);
-        self.mode = Mode::VisualLine;
-        self.selection_start = Some(start);
-        self.set_selection(start, end);
-        self.move_to_text_position(TextPosition::new(last_line, 0));
-        true
-    }
-
     fn previous_text_position(
         &self,
         position: TextPosition,
@@ -29701,11 +26200,25 @@ impl Editor {
     }
 
     fn commit_transaction(&mut self, after_cursor: CursorSnapshot) -> bool {
-        let committed = self
-            .current_buffer_mut()
+        let mut playback = self.macro_playback.take();
+        let previous_edit = playback
+            .as_ref()
+            .and_then(|macro_run| macro_run.previous_edit.as_deref());
+        let buffer = self.current_buffer_mut();
+        let committed = buffer
             .undo_history
-            .commit_transaction(after_cursor);
-        self.current_buffer_mut().refresh_dirty();
+            .commit_with_previous_user_edit(after_cursor, previous_edit);
+        buffer.refresh_dirty();
+        if let Some(macro_run) = &mut playback {
+            if committed {
+                macro_run.previous_edit = buffer
+                    .undo_history
+                    .latest_transaction()
+                    .filter(|edit| edit.origin == EditOrigin::User)
+                    .map(|edit| edit.id.clone());
+            }
+        }
+        self.macro_playback = playback;
         committed
     }
 
@@ -29715,73 +26228,40 @@ impl Editor {
             .cancel_transaction_if_empty();
     }
 
-    async fn undo_transaction(
+    async fn replay_transaction(
         &mut self,
+        direction: HistoryDirection,
         render_buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
-        let transaction = self
-            .current_buffer()
-            .undo_history
-            .latest_transaction()
-            .map(|transaction| transaction.id.clone());
-        let buffer = self.current_buffer_mut();
-        let mut history = std::mem::take(&mut buffer.undo_history);
-        let outcome = history.undo(buffer);
-        buffer.undo_history = history;
-        buffer.refresh_dirty();
-
-        let Some((cursor, edits)) = outcome else {
-            self.set_routine_warning(Some("already at oldest change".to_string()));
+        let mut siblings = self.sibling_views();
+        let Some(replayed) =
+            self.current_buffer_mut()
+                .replay_observing(direction, |edit, before, after| {
+                    if let Some(views) = &mut siblings {
+                        views.observe(edit, before, after);
+                    }
+                })
+        else {
+            let warning = match direction {
+                HistoryDirection::Undo => "already at oldest change",
+                HistoryDirection::Redo => "already at newest change",
+            };
+            self.set_routine_warning(Some(warning.to_string()));
             self.draw_commandline(render_buffer);
             return Ok(());
         };
         self.clear_current_buffer_diagnostics();
-        if let Some(transaction) = transaction {
-            self.set_inline_history_transaction_applied(&transaction, false);
-        }
-        for edit in edits {
+        self.set_inline_history_transaction_applied(
+            &replayed.transaction_id,
+            direction == HistoryDirection::Redo,
+        );
+        self.adjust_sibling_views(siblings);
+        for edit in replayed.edits {
             self.update_anchors_for_edit(edit);
             self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
         }
-        self.restore_cursor_snapshot(cursor);
-        self.restore_inline_history_comments();
-        self.notify_change(runtime).await?;
-        self.render(render_buffer)?;
-
-        Ok(())
-    }
-
-    async fn redo_transaction(
-        &mut self,
-        render_buffer: &mut RenderBuffer,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<()> {
-        let buffer = self.current_buffer_mut();
-        let mut history = std::mem::take(&mut buffer.undo_history);
-        let outcome = history.redo(buffer);
-        buffer.undo_history = history;
-        buffer.refresh_dirty();
-
-        let Some((cursor, edits)) = outcome else {
-            self.set_routine_warning(Some("already at newest change".to_string()));
-            self.draw_commandline(render_buffer);
-            return Ok(());
-        };
-        self.clear_current_buffer_diagnostics();
-        if let Some(transaction) = self
-            .current_buffer()
-            .undo_history
-            .latest_transaction()
-            .map(|transaction| transaction.id.clone())
-        {
-            self.set_inline_history_transaction_applied(&transaction, true);
-        }
-        for edit in edits {
-            self.update_anchors_for_edit(edit);
-            self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
-        }
-        self.restore_cursor_snapshot(cursor);
+        self.restore_cursor_snapshot(replayed.cursor);
         self.restore_inline_history_comments();
         self.notify_change(runtime).await?;
         self.render(render_buffer)?;
@@ -29804,35 +26284,43 @@ impl Editor {
     fn modified_buffers(&self) -> Vec<&str> {
         self.buffer_manager
             .iter()
-            .filter(|b| b.is_dirty())
+            .filter(|b| self.buffer_blocks_quit(b))
             .map(|b| b.name())
             .collect()
     }
 
-    fn has_pending_format_save(&self, buffer_id: BufferId) -> bool {
-        self.pending_lsp_format_saves.keys().any(|request_id| {
-            self.pending_lsp_edit_requests
-                .get(request_id)
-                .is_some_and(|pending| pending.buffer_id == buffer_id)
-        })
+    fn buffer_blocks_quit(&self, buffer: &Buffer) -> bool {
+        buffer.is_dirty()
+            && !(self.workspace_session.is_some() && self.is_workspace_scratchpad(buffer))
     }
 
-    /// Defers a quit when every unsaved buffer is waiting on its own
-    /// format-on-save, as after `:wq`, `:wqa`, or `:xa`; the quit then happens
-    /// once all of them are written.
+    fn pending_format_save(&self, buffer_id: BufferId) -> Option<&PendingLspFormatSave> {
+        self.pending_lsp_edit_requests
+            .values()
+            .filter(|edit| edit.buffer_id == buffer_id)
+            .find_map(|edit| edit.save.as_ref())
+    }
+
+    fn has_pending_format_save(&self, buffer_id: BufferId) -> bool {
+        self.pending_format_save(buffer_id).is_some()
+    }
+
+    /// Wait for outstanding writes, including explicit writes of clean buffers.
+    /// An unsaved buffer without a pending write still blocks a normal quit.
     fn defer_quit_for_pending_save(&mut self) -> bool {
-        let dirty = self
-            .buffer_manager
-            .iter()
-            .filter(|buffer| buffer.is_dirty())
-            .map(Buffer::id)
-            .collect::<Vec<_>>();
-        let should_defer =
-            !dirty.is_empty() && dirty.iter().all(|id| self.has_pending_format_save(*id));
-        if should_defer {
-            self.deferred_quit = DeferredQuit::AfterSaves(dirty);
+        let mut waiting = Vec::new();
+        for buffer in self.buffer_manager.iter() {
+            if self.has_pending_format_save(buffer.id()) {
+                waiting.push(buffer.id());
+            } else if self.buffer_blocks_quit(buffer) {
+                return false;
+            }
         }
-        should_defer
+        if waiting.is_empty() {
+            return false;
+        }
+        self.deferred_quit = DeferredQuit::AfterSaves(waiting);
+        true
     }
 
     fn finish_deferred_quit(&mut self, buffer_id: BufferId, saved: bool) {
@@ -29865,7 +26353,7 @@ impl Editor {
             DeferredQuit::Ready => {
                 self.deferred_quit = DeferredQuit::None;
                 // A buffer may have changed while the asynchronous save was pending.
-                self.modified_buffers().is_empty()
+                self.modified_buffers().is_empty() && self.persist_workspace_on_quit()
             }
             // A save that vanished without reporting back cancels the quit.
             DeferredQuit::AfterSaves(ref waiting)
@@ -29955,7 +26443,7 @@ impl Editor {
     }
 
     pub fn buffers_from_session_snapshot(snapshot: &SessionSnapshot) -> Vec<Buffer> {
-        let mut restored_paths = SnapshotFileIdentities::default();
+        let mut restored_paths = FileIdentities::default();
         snapshot
             .buffers
             .iter()
@@ -29963,7 +26451,7 @@ impl Editor {
                 let mut detached_duplicate = false;
                 let path = saved.path.as_deref().and_then(|path| {
                     match normalized_file_path(path) {
-                        Ok(normalized) if !restored_paths.insert(normalized.clone()) => {
+                        Ok(normalized) if !restored_paths.insert(&normalized) => {
                             // Preserve the duplicate's recoverable contents without keeping a
                             // second live document identity for the same file.
                             detached_duplicate = true;
@@ -30006,6 +26494,8 @@ impl Editor {
             .collect()
     }
 
+    /// Restores layout and metadata after reconstructing buffers in snapshot order
+    /// with [`Self::buffers_from_session_snapshot`].
     pub fn restore_session_snapshot(
         &mut self,
         snapshot: &SessionSnapshot,
@@ -30018,34 +26508,13 @@ impl Editor {
             self.buffer_manager.len() == snapshot.buffers.len(),
             "session buffer count does not match the reconstructed editor"
         );
-        self.clear_pane_zoom();
-        let duplicate_file_count = snapshot_duplicate_file_count(snapshot);
         let divergences = detect_disk_divergence(snapshot);
-        let buffer_map = snapshot
-            .buffers
-            .iter()
-            .enumerate()
-            .map(|(position, buffer)| (buffer.index, position))
-            .collect::<HashMap<_, _>>();
-        self.buffer_manager.set_active_index(
-            buffer_map
-                .get(&snapshot.current_buffer_index)
-                .copied()
-                .unwrap_or_default(),
-        );
-        self.window_manager = WindowManager::from_snapshot(
-            &snapshot.window_layout,
-            (self.size.0 as usize, self.size.1 as usize),
-            &buffer_map,
-        )
-        .unwrap_or_else(|| {
-            WindowManager::new(
-                self.buffer_manager.active_index(),
-                (self.size.0 as usize, self.size.1 as usize),
-            )
-        });
-        self.panel_manager.stage_restore(snapshot.panels.clone());
+        let buffer_map = self.restore_session_layout(snapshot);
+        *self.file_vim = Default::default();
         self.registers = snapshot.registers.clone();
+        for (&name, content) in &snapshot.registers {
+            self.import_macro_register(name, content);
+        }
         let saved_window_jumps = if snapshot.window_jumps.is_empty() {
             vec![SessionWindowJumps {
                 window_index: self.window_manager.active_window_id(),
@@ -30080,7 +26549,7 @@ impl Editor {
         let mut windows = self.window_manager.windows_mut();
         for (window_index, jump_list) in restored_window_jumps {
             if let Some(window) = windows.get_mut(window_index) {
-                *window.jump_list = jump_list;
+                window.jump_list = Arc::new(jump_list);
             }
         }
         self.local_marks.clear();
@@ -30219,7 +26688,6 @@ impl Editor {
                 self.report_issue("recovery-transcript".into(), "Recovered transcript could not be persisted. Open Agent and export/copy it before closing Red.".into());
             }
         }
-        let mut unique_paths = SnapshotFileIdentities::default();
         let mut divergent_buffers = HashSet::new();
         let mut duplicate_buffers = HashSet::new();
         for (index, saved) in snapshot.buffers.iter().enumerate() {
@@ -30230,10 +26698,7 @@ impl Editor {
             if divergences.iter().any(|divergence| divergence.path == path) {
                 divergent_buffers.insert(id);
             }
-            if normalized_file_path(path)
-                .ok()
-                .is_some_and(|path| !unique_paths.insert(path))
-            {
+            if self.buffer_manager[index].is_unnamed() {
                 duplicate_buffers.insert(id);
             }
         }
@@ -30253,6 +26718,7 @@ impl Editor {
             }
             self.report_issue("recovery-files".into(), format!("{warning}. Compare the recovered buffers with disk, then save or discard them."));
         }
+        let duplicate_file_count = duplicate_buffers.len();
         if duplicate_file_count > 0 {
             self.recovery_issue_buffers
                 .insert("recovery-duplicates".into(), duplicate_buffers);
@@ -30269,9 +26735,38 @@ impl Editor {
             );
         }
         self.recompute_window_cursor_goals();
-        self.sync_with_window();
+        self.select_window_buffer();
         self.check_bounds();
         Ok(divergences)
+    }
+
+    fn restore_session_layout(&mut self, snapshot: &SessionSnapshot) -> HashMap<usize, usize> {
+        self.clear_pane_zoom();
+        let buffer_map = snapshot
+            .buffers
+            .iter()
+            .enumerate()
+            .map(|(position, buffer)| (buffer.index, position))
+            .collect::<HashMap<_, _>>();
+        self.buffer_manager.set_active_index(
+            buffer_map
+                .get(&snapshot.current_buffer_index)
+                .copied()
+                .unwrap_or_default(),
+        );
+        self.window_manager = WindowManager::from_snapshot(
+            &snapshot.window_layout,
+            (self.size.0 as usize, self.size.1 as usize),
+            &buffer_map,
+        )
+        .unwrap_or_else(|| {
+            WindowManager::new(
+                self.buffer_manager.active_index(),
+                (self.size.0 as usize, self.size.1 as usize),
+            )
+        });
+        self.panel_manager.stage_restore(snapshot.panels.clone());
+        buffer_map
     }
 
     fn restore_session_mark(
@@ -30329,31 +26824,18 @@ impl Editor {
     ) -> (SessionSnapshot, Vec<Option<SessionDiskFingerprint>>) {
         self.refresh_inline_history_paths();
         self.sync_agent_annotation_records();
-        self.sync_to_window();
         let cwd = std::env::current_dir()
             .ok()
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_default();
-        let saved_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or_default();
-        let mut visible_buffer_positions = HashMap::new();
-        for window in self.window_manager.windows() {
-            visible_buffer_positions.insert(
-                window.buffer_index,
-                (window.cx, window.vtop + window.cy, window.vtop),
-            );
-        }
+        let visible_buffer_positions = self.visible_buffer_positions();
         let (buffers, disk_fingerprints) = self
             .buffer_manager
             .iter()
             .enumerate()
             .map(|(index, buffer)| {
-                let (cursor_x, cursor_y, viewport_top) = visible_buffer_positions
-                    .get(&index)
-                    .copied()
-                    .unwrap_or((buffer.pos.0, buffer.vtop + buffer.pos.1, buffer.vtop));
+                let (cursor_x, cursor_y, viewport_top) =
+                    session_buffer_position(buffer, index, &visible_buffer_positions);
                 let mut undo_history = buffer.undo_history.clone();
                 undo_history.commit_transaction(CursorSnapshot::new(
                     cursor_x,
@@ -30490,14 +26972,6 @@ impl Editor {
 
         (
             SessionSnapshot {
-                version: SESSION_SCHEMA_VERSION,
-                generation: 0,
-                cwd,
-                saved_at_ms,
-                buffers,
-                current_buffer_index: self.buffer_manager.active_index(),
-                window_layout: self.window_manager.snapshot(),
-                panels: self.panel_manager.snapshot(usize::from(self.size.0)),
                 registers: self.registers.clone(),
                 jumps,
                 jump_index,
@@ -30513,13 +26987,37 @@ impl Editor {
                 } else {
                     InlineHistory::default()
                 },
-                legacy_agent_workspace: None,
                 agent_session_resumable,
                 plugin_extensions: self.preferences.plugin_storage_snapshot(),
-                legacy_extensions: std::collections::BTreeMap::new(),
+                ..SessionSnapshot::editor_view(
+                    cwd,
+                    buffers,
+                    self.buffer_manager.active_index(),
+                    self.window_manager.snapshot(),
+                    self.panel_manager.snapshot(usize::from(self.size.0)),
+                )
             },
             disk_fingerprints,
         )
+    }
+
+    fn visible_buffer_positions(&self) -> HashMap<usize, (usize, usize, usize)> {
+        let mut positions: HashMap<_, _> = self
+            .window_manager
+            .windows()
+            .into_iter()
+            .map(|window| (window.buffer_index, window.position_in_buffer()))
+            .collect();
+        let active = self.window();
+        positions.insert(active.buffer_index, active.position_in_buffer());
+        positions
+    }
+
+    fn remember_window_positions(&mut self) {
+        for (index, (x, line, top)) in self.visible_buffer_positions() {
+            self.buffer_manager[index].pos = (x, line.saturating_sub(top));
+            self.buffer_manager[index].vtop = top;
+        }
     }
 
     fn snapshot_mark(
@@ -30671,7 +27169,6 @@ impl Editor {
     }
 
     fn editor_state_snapshot(&mut self) -> EditorStateSnapshot {
-        self.sync_to_window();
         let cwd = std::env::current_dir()
             .ok()
             .map(|path| path.to_string_lossy().to_string())
@@ -30681,19 +27178,7 @@ impl Editor {
             .map(|duration| duration.as_secs())
             .unwrap_or_default();
 
-        let mut visible_buffer_positions = HashMap::new();
-        for window in self.window_manager.windows() {
-            visible_buffer_positions.insert(
-                window.buffer_index,
-                (window.cx, window.vtop + window.cy, window.vtop),
-            );
-        }
-        if let Some(window) = self.window_manager.active_window() {
-            visible_buffer_positions.insert(
-                window.buffer_index,
-                (window.cx, window.vtop + window.cy, window.vtop),
-            );
-        }
+        let visible_buffer_positions = self.visible_buffer_positions();
 
         let buffers = self
             .buffer_manager
@@ -30866,7 +27351,6 @@ impl Editor {
 
         if buffer_map.is_empty() {
             self.apply_panel_layout();
-            self.sync_with_window();
             self.render(render_buffer)?;
             return Ok(RestoreResult {
                 restored: true,
@@ -30906,7 +27390,7 @@ impl Editor {
             self.buffer_manager
                 .set_active_index(active_window.buffer_index);
         }
-        self.sync_with_window();
+        self.select_window_buffer();
         self.check_bounds();
         self.request_diagnostics().await?;
         self.render(render_buffer)?;
@@ -31003,14 +27487,14 @@ impl Editor {
             // The final grapheme in a truncated prefix can absorb combining
             // characters from the suffix. One extra complete grapheme proves
             // the cursor is in bounds without counting a multi-megabyte line.
-            let prefix = buffer.line_prefix_contents(line, self.cx.saturating_add(4096));
-            if grapheme_len(trim_line_ending(&prefix)) > self.cx.saturating_add(1) {
+            let prefix = buffer.line_prefix_contents(line, self.window().cx.saturating_add(4096));
+            if grapheme_len(trim_line_ending(&prefix)) > self.window().cx.saturating_add(1) {
                 return;
             }
         }
 
         let max_cursor_x = self.max_cursor_x_for_line_length(self.line_length());
-        self.cx = self.cx.min(max_cursor_x);
+        self.window_mut().cx = self.window().cx.min(max_cursor_x);
     }
 
     /// Reveal wrapped EOF continuations without scrolling the cursor offscreen.
@@ -31024,10 +27508,10 @@ impl Editor {
         }
 
         for _ in 0..height {
-            let Some(window) = self.active_window_with_editor_view() else {
+            let Some(window) = self.window_manager.active_window() else {
                 break;
             };
-            let layout = self.layout_for_window(&window);
+            let layout = self.layout_for_window(window);
             let Some(cursor_segment) = layout.rows.iter().find(|segment| {
                 segment.line == line_index && segment.contains_cursor_col(display_col)
             }) else {
@@ -31043,7 +27527,7 @@ impl Editor {
             if !self.scroll_wrapped_viewport_down_one_screen_line() {
                 break;
             }
-            self.cy = line_index.saturating_sub(self.vtop);
+            self.window_mut().cy = line_index.saturating_sub(self.window().vtop);
         }
     }
 
@@ -31056,12 +27540,13 @@ impl Editor {
         let buffer_line = self.buffer_line();
         let line = self.current_line_contents().unwrap_or_default();
         let line = line.trim_end_matches('\n');
-        let display_col = grapheme_to_column_with_tabs(line, self.cx, self.active_tab_width());
+        let display_col =
+            grapheme_to_column_with_tabs(line, self.window().cx, self.active_tab_stops());
 
         // Image scrolling stores the visible image row in skipcol. Showing the
         // source again must not treat that row index as a horizontal offset.
         if self.image_line_is_raw(buffer_line) {
-            self.skipcol = 0;
+            self.window_mut().skipcol = 0;
         }
 
         if self.active_has_markdown_tables() || self.active_has_markdown_images() {
@@ -31069,14 +27554,15 @@ impl Editor {
             return;
         }
 
-        if !self.wrap {
-            self.skipcol = 0;
+        if !self.window().wrap {
+            self.window_mut().skipcol = 0;
             let off = self.sidescrolloff(width);
-            let right_edge = self.vleft + width;
-            if display_col < self.vleft + off {
-                self.vleft = display_col.saturating_sub(off + self.sidescroll().saturating_sub(1));
+            let right_edge = self.window().vleft + width;
+            if display_col < self.window().vleft + off {
+                self.window_mut().vleft =
+                    display_col.saturating_sub(off + self.sidescroll().saturating_sub(1));
             } else if display_col >= right_edge.saturating_sub(off) {
-                self.vleft = display_col
+                self.window_mut().vleft = display_col
                     .saturating_add(off)
                     .saturating_add(self.sidescroll())
                     .saturating_sub(width);
@@ -31084,27 +27570,28 @@ impl Editor {
             return;
         }
 
-        self.vleft = 0;
+        self.window_mut().vleft = 0;
         let height = self.vheight().max(1);
-        if buffer_line < self.vtop {
-            self.vtop = buffer_line;
-            self.skipcol = 0;
+        if buffer_line < self.window().vtop {
+            let focused = self.window_mut();
+            focused.vtop = buffer_line;
+            focused.skipcol = 0;
         }
 
-        if buffer_line == self.vtop {
+        if buffer_line == self.window().vtop {
             let target_segment = display_col / width;
-            let first_segment = self.skipcol / width;
+            let first_segment = self.window().skipcol / width;
             if target_segment < first_segment {
-                self.skipcol = target_segment * width;
+                self.window_mut().skipcol = target_segment * width;
             } else if target_segment >= first_segment + height {
-                self.skipcol = target_segment
+                self.window_mut().skipcol = target_segment
                     .saturating_sub(height.saturating_sub(1))
                     .saturating_mul(width);
             }
         } else {
             let mut visible = false;
-            if let Some(window) = self.active_window_with_editor_view() {
-                let layout = self.layout_for_window(&window);
+            if let Some(window) = self.window_manager.active_window() {
+                let layout = self.layout_for_window(window);
                 visible = layout
                     .rows
                     .iter()
@@ -31114,21 +27601,21 @@ impl Editor {
             if !visible {
                 self.ensure_wrapped_cursor_segment_visible(1);
                 if !self.visible_cursor_segment(buffer_line, display_col) {
-                    self.vtop = buffer_line;
+                    self.window_mut().vtop = buffer_line;
                     let target_segment = display_col / width;
-                    self.skipcol = target_segment
+                    self.window_mut().skipcol = target_segment
                         .saturating_sub(height.saturating_sub(1))
                         .saturating_mul(width);
                 }
             }
         }
 
-        self.cy = buffer_line.saturating_sub(self.vtop);
+        self.window_mut().cy = buffer_line.saturating_sub(self.window().vtop);
         self.reveal_last_wrapped_line(buffer_line, display_col, height);
     }
 
     fn start_selection(&mut self) {
-        let (x, y) = (self.cx, self.buffer_line());
+        let (x, y) = (self.window().cx, self.buffer_line());
         self.selection_start = Some(Point::new(x, y));
         self.update_selection();
     }
@@ -31139,7 +27626,7 @@ impl Editor {
 
     fn update_selection(&mut self) {
         self.fix_cursor_pos();
-        let point = Point::new(self.cx, self.buffer_line());
+        let point = Point::new(self.window().cx, self.buffer_line());
 
         if self.selection.is_none() {
             self.set_selection(point, point);
@@ -31223,7 +27710,7 @@ impl Editor {
         let line_index = self.buffer_line();
         let line = self.current_buffer().get(line_index)?;
         let line = line.trim_end_matches(['\r', '\n']);
-        let cursor = self.grapheme_to_char_on_line(self.cx, line_index);
+        let cursor = self.grapheme_to_char_on_line(self.window().cx, line_index);
         let mut start_byte = 0;
         let mut end_byte = 0;
         let mut start_utf16 = 0;
@@ -31439,8 +27926,9 @@ impl Editor {
             return true;
         }
 
-        let (completion_x, completion_y) =
-            self.render_cursor_position().unwrap_or((self.cx, self.cy));
+        let (completion_x, completion_y) = self
+            .render_cursor_position()
+            .unwrap_or((self.window().cx, self.window().cy));
         let mut completion = CompletionUI::with_theme(&self.theme);
         completion.show_filtered_with_bounds(
             items,
@@ -31516,11 +28004,11 @@ impl Editor {
                 return Ok(displayed_immediately);
             }
             let position = self.cursor_lsp_position();
-            let pending = PendingLspEdit {
-                buffer_id: self.current_buffer().id(),
-                revision: self.current_buffer().revision(),
-                uri: uri.clone(),
-            };
+            let pending = PendingLspEdit::new(
+                self.current_buffer().id(),
+                self.current_buffer().revision(),
+                uri.clone(),
+            );
             let request_id = match self
                 .lsp
                 .request_completion(&uri, position.line, position.character, trigger_character)
@@ -31686,7 +28174,7 @@ impl Editor {
                 self.move_to_insert_text_position(final_position);
             }
             let line = self.buffer_line();
-            let character = self.grapheme_to_char_on_line(self.cx, line);
+            let character = self.grapheme_to_char_on_line(self.window().cx, line);
             self.replace_range(
                 TextRange::insertion(TextPosition::new(line, character)),
                 &c.to_string(),
@@ -31942,13 +28430,10 @@ impl Editor {
         }
 
         if !prepared.resource_operations.is_empty() {
-            if let Ok(root) = std::env::current_dir() {
-                self.file_picker_cache.invalidate(&root);
-            }
+            self.invalidate_workspace_paths(Path::new("."));
         }
 
-        let original_index = self.buffer_manager.active_index();
-        let original_view = (self.cx, self.cy, self.vtop, self.vleft, self.skipcol);
+        let original_view = self.active_buffer_view();
         let mut changed = Vec::new();
         let mut renamed = Vec::new();
         let mut newly_opened = 0usize;
@@ -31972,28 +28457,17 @@ impl Editor {
                 continue;
             }
 
-            self.select_buffer_for_lsp_edit(index);
-            if self.transaction_active() {
-                self.commit_transaction(self.cursor_snapshot());
-            }
-            self.begin_transaction_with_origin(
+            self.apply_prepared_document(
+                index,
+                &document,
                 label,
                 EditOrigin::Lsp {
-                    server: "language server".to_string(),
+                    server: "language server".into(),
                 },
             );
-            for batch in document.edit_batches {
-                // Ranges in a protocol batch refer to the same pre-edit snapshot.
-                for edit in batch.into_iter().rev() {
-                    let start = self.current_buffer().char_idx_to_position(edit.start);
-                    let end = self.current_buffer().char_idx_to_position(edit.end);
-                    self.replace_range(TextRange::new(start, end), &edit.new_text);
-                }
-            }
-            debug_assert_eq!(self.current_buffer().contents(), document.contents);
-            self.commit_transaction(self.cursor_snapshot());
             changed.push(index);
         }
+        self.restore_active_view(original_view);
         for (uri, file, index) in &renamed {
             if let Ok(file) = lsp_file_path(uri) {
                 if let Err(error) = self.lsp.did_close(&file).await {
@@ -32032,16 +28506,12 @@ impl Editor {
         }
         self.sync_diagnostic_gutter_signs();
         for index in changed {
-            self.select_buffer_for_lsp_edit(index);
-            if let Err(error) = self.notify_change(runtime).await {
+            if let Err(error) = self.notify_change_at(index, runtime).await {
                 self.set_legacy_message(Some(format!(
                     "LSP edit applied but notification failed: {error}"
                 )));
             }
         }
-        self.select_buffer_for_lsp_edit(original_index);
-        (self.cx, self.cy, self.vtop, self.vleft, self.skipcol) = original_view;
-        self.check_bounds();
         if let Some(command) = command {
             if let Err(error) = self
                 .execute_lsp_command(
@@ -32092,1031 +28562,65 @@ impl Editor {
         Ok(())
     }
 
-    fn select_buffer_for_lsp_edit(&mut self, index: usize) {
-        let previous = self.buffer_manager.active_index();
-        self.buffer_manager[previous].pos = (self.cx, self.cy);
-        self.buffer_manager[previous].vtop = self.vtop;
-        self.buffer_manager.set_active_index_without_history(index);
-        (self.cx, self.cy) = self.buffer_manager[index].pos;
-        self.vtop = self.buffer_manager[index].vtop;
-        self.vleft = 0;
-        self.skipcol = 0;
-    }
-
-    async fn complete_lsp_format_save(
+    /// Apply validated scalar ranges as one attributed undo transaction.
+    /// The caller restores the originating view before any notification.
+    fn apply_prepared_document(
         &mut self,
-        buffer_id: BufferId,
-        uri: &str,
-        save_as: Option<&str>,
-        previous_file: Option<String>,
-        warning: Option<&str>,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<()> {
-        let Some(index) = self.buffer_manager.iter().position(|buffer| {
-            buffer.id() == buffer_id
-                && buffer
-                    .uri()
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    .is_some_and(|candidate| candidate == uri)
-        }) else {
-            self.finish_deferred_quit(buffer_id, /*saved*/ false);
-            self.set_legacy_message(Some(
-                "formatted buffer is no longer open; save cancelled".to_string(),
-            ));
-            return Ok(());
-        };
-        let original = self.buffer_manager.active_index();
-        let original_view = (self.cx, self.cy, self.vtop, self.vleft, self.skipcol);
-        self.select_buffer_for_lsp_edit(index);
-        let previous_uri = self.current_buffer().uri()?;
-        let result = if let Some(save_as) = save_as {
-            self.current_buffer_mut().save_as(save_as)
-        } else {
-            self.current_buffer_mut().save()
-        };
-        let saved = match result {
-            Ok(message) => {
-                self.resolve_buffer_issues(buffer_id);
-                self.set_notification_message(
-                    if warning.is_some() {
-                        Severity::Warning
-                    } else {
-                        Severity::Success
-                    },
-                    Some(warning.unwrap_or(&message).to_string()),
-                );
-                self.sync_lsp_document_identity(previous_uri.as_deref(), index)
-                    .await?;
-                self.notify_lsp_saved().await;
-                let file = self.current_buffer().file.clone();
-                self.plugin_registry
-                    .notify(
-                        runtime,
-                        "file:saved",
-                        json!({ "file": file, "buffer_index": index, "document_id": self.current_buffer().id() }),
-                    )
-                    .await?;
-                true
-            }
-            Err(error) => {
-                if save_as.is_some() {
-                    self.restore_lsp_format_save_identity(buffer_id, uri, previous_file)
-                        .await;
-                }
-                self.report_save_failure(error.to_string());
-                false
-            }
-        };
-        self.select_buffer_for_lsp_edit(original);
-        (self.cx, self.cy, self.vtop, self.vleft, self.skipcol) = original_view;
-        self.check_bounds();
-        self.sync_inline_change_summaries();
-        self.finish_deferred_quit(buffer_id, saved);
-        Ok(())
-    }
-
-    async fn retry_lsp_format_save(
-        &mut self,
-        buffer_id: BufferId,
-        uri: &str,
-        save_as: Option<String>,
-        previous_file: Option<String>,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<()> {
-        let Some(index) = self.buffer_manager.iter().position(|buffer| {
-            buffer.id() == buffer_id && buffer.uri().ok().flatten().as_deref() == Some(uri)
-        }) else {
-            self.set_legacy_message(Some(
-                "formatted buffer is no longer open; save cancelled".to_string(),
-            ));
-            return Ok(());
-        };
-        let original = self.buffer_manager.active_index();
-        let original_view = (self.cx, self.cy, self.vtop, self.vleft, self.skipcol);
-        self.select_buffer_for_lsp_edit(index);
-        let file = self.current_buffer().file.clone();
-        let revision = self.current_buffer().revision();
-        let indentation = self.indentation();
-        let request = match file {
-            Some(file) => {
-                self.lsp
-                    .format_document_with_options(
-                        &file,
-                        indentation.tab_width,
-                        indentation.expand_tab,
-                    )
-                    .await
-            }
-            None => Ok(0),
-        };
-        self.select_buffer_for_lsp_edit(original);
-        (self.cx, self.cy, self.vtop, self.vleft, self.skipcol) = original_view;
-        self.check_bounds();
-        match request {
-            Ok(request_id) if request_id > 0 => {
-                self.pending_lsp_edit_requests.insert(
-                    request_id,
-                    PendingLspEdit {
-                        buffer_id,
-                        revision,
-                        uri: uri.to_string(),
-                    },
-                );
-                self.pending_lsp_format_saves.insert(
-                    request_id,
-                    PendingLspFormatSave {
-                        save_as,
-                        previous_file,
-                        retry_invalid_edits: false,
-                    },
-                );
-            }
-            result => {
-                let warning = result.err().map_or_else(
-                    || "format-on-save unavailable; saved unformatted after a stale formatting response".to_string(),
-                    |error| format!("format-on-save unavailable; saved unformatted: {error}"),
-                );
-                self.complete_lsp_format_save(
-                    buffer_id,
-                    uri,
-                    save_as.as_deref(),
-                    previous_file,
-                    Some(&warning),
-                    runtime,
-                )
-                .await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn restore_lsp_format_save_identity(
-        &mut self,
-        buffer_id: BufferId,
-        target_uri: &str,
-        previous_file: Option<String>,
+        index: usize,
+        document: &crate::lsp::PreparedWorkspaceDocument,
+        label: &str,
+        origin: EditOrigin,
     ) {
-        let Some(index) = self
-            .buffer_manager
-            .iter()
-            .position(|buffer| buffer.id() == buffer_id)
-        else {
-            return;
-        };
-        self.buffer_manager[index].file = previous_file;
-        if let Err(error) = self
-            .sync_lsp_document_identity(Some(target_uri), index)
-            .await
-        {
-            log!(
-                "{}",
-                json!({
-                    "event": "lsp_format_on_save_restore_failed",
-                    "level": "warn",
-                    "service": "red",
-                    "stage": "sync_document_identity",
-                    "error": error.to_string(),
-                })
-            );
+        if index != self.buffer_manager.active_index() {
+            self.select_buffer_for_edit(index);
         }
-    }
-
-    async fn complete_failed_format_save(
-        &mut self,
-        uri: Option<&str>,
-        save_as: Option<&str>,
-        previous_file: Option<String>,
-        reason: &str,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<()> {
-        let Some(uri) = uri else {
-            return Ok(());
-        };
-        let Some(buffer_id) = self.buffer_manager.iter().find_map(|buffer| {
-            (buffer.uri().ok().flatten().as_deref() == Some(uri)).then_some(buffer.id())
-        }) else {
-            return Ok(());
-        };
-        let warning = format!("format-on-save unavailable; saved unformatted: {reason}");
-        log!(
-            "{}",
-            json!({
-                "event": "lsp_format_on_save_fallback",
-                "level": "warn",
-                "service": "red",
-                "stage": "apply",
-                "error": reason,
-            })
-        );
-        self.complete_lsp_format_save(
-            buffer_id,
-            uri,
-            save_as,
-            previous_file,
-            Some(&warning),
-            runtime,
-        )
-        .await
-    }
-
-    #[inline(never)]
-    fn save_action<'a>(
-        &'a mut self,
-        buffer: &'a mut RenderBuffer,
-        runtime: &'a mut Runtime,
-    ) -> BoxFuture<'a, anyhow::Result<bool>> {
-        Box::pin(self.save_action_impl(buffer, runtime, /*force*/ false))
-    }
-
-    #[inline(never)]
-    fn force_save_action<'a>(
-        &'a mut self,
-        buffer: &'a mut RenderBuffer,
-        runtime: &'a mut Runtime,
-    ) -> BoxFuture<'a, anyhow::Result<bool>> {
-        Box::pin(self.save_action_impl(buffer, runtime, /*force*/ true))
-    }
-
-    async fn save_action_impl(
-        &mut self,
-        buffer: &mut RenderBuffer,
-        runtime: &mut Runtime,
-        force: bool,
-    ) -> anyhow::Result<bool> {
-        let scratch_command = self
-            .scratch_buffers
-            .get(&self.current_buffer().id())
-            .and_then(|commands| commands.submit.clone());
-        if let Some(command) = scratch_command {
-            self.execute_plugin_command(buffer, runtime, &command)
-                .await?;
-            return Ok(false);
-        }
-        let resume_insert_transaction = self.commit_active_transaction_before_save();
-        let format_on_save = self.config.formatting.on_save && !force;
-        let mut format_warning = None;
-        let mut use_lsp = format_on_save;
-        if format_on_save {
-            let file = self.current_buffer().file.clone();
-            let trimmed = match self
-                .trim_trailing_whitespace_before_format(file.as_deref(), runtime)
-                .await
-            {
-                Ok(trimmed) => trimmed,
-                Err(error) => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Err(error);
-                }
-            };
-            if trimmed {
-                self.render(buffer)?;
+        let resume = self.pause_edit_transaction();
+        self.begin_transaction_with_origin(label, origin);
+        for batch in &document.edit_batches {
+            // Ranges in a protocol batch refer to the same pre-edit snapshot.
+            for edit in batch.iter().rev() {
+                self.replace_scalars(edit.start, edit.end, &edit.new_text);
             }
         }
-        if format_on_save && self.config.formatting.provider != FormattingProvider::Lsp {
-            let file = self.current_buffer().file.clone();
-            let external = self.external_format_on_save(file.as_deref(), runtime).await;
-            use_lsp = external.use_lsp;
-            format_warning = external.warning;
-            if external.changed {
-                self.render(buffer)?;
-            }
-        }
-        if format_on_save && use_lsp {
-            let request = self.request_format_on_save(None).await;
-            let request = match request {
-                Ok(request) => request,
-                Err(error) => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Err(error);
-                }
-            };
-            match request {
-                FormatOnSaveRequest::Pending => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Ok(false);
-                }
-                FormatOnSaveRequest::Save { warning } => {
-                    format_warning = warning.or(format_warning);
-                }
-                FormatOnSaveRequest::Cancelled => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Ok(false);
-                }
-            }
-        }
-        let save_result = if force {
-            self.current_buffer_mut().force_save()
-        } else {
-            self.current_buffer_mut().save()
-        };
-        self.resume_insert_transaction_after_save(resume_insert_transaction);
-
-        match save_result {
-            Ok(msg) => {
-                let id = self.current_buffer().id();
-                self.resolve_external_file_notification(id);
-                self.resolve_buffer_issues(id);
-                let severity = if format_warning.is_some() {
-                    Severity::Warning
-                } else {
-                    Severity::Success
-                };
-                self.set_notification_message(severity, Some(format_warning.unwrap_or(msg)));
-
-                self.notify_lsp_saved().await;
-                // Notify plugins about file save
-                if let Some(file) = &self.current_buffer().file {
-                    let save_info = serde_json::json!({
-                        "file": file,
-                        "buffer_index": self.buffer_manager.active_index(),
-                        "document_id": self.current_buffer().id(),
-                    });
-                    self.plugin_registry
-                        .notify(runtime, "file:saved", save_info)
-                        .await?;
-                }
-            }
-            Err(e) => {
-                self.report_save_failure(e.to_string());
-            }
-        }
-        Ok(true)
-    }
-
-    #[inline(never)]
-    fn save_as_action<'a>(
-        &'a mut self,
-        new_file_name: &'a str,
-        buffer: &'a mut RenderBuffer,
-        runtime: &'a mut Runtime,
-    ) -> BoxFuture<'a, anyhow::Result<bool>> {
-        Box::pin(self.save_as_action_impl(new_file_name, buffer, runtime, /*force*/ false))
-    }
-
-    #[inline(never)]
-    fn force_save_as_action<'a>(
-        &'a mut self,
-        new_file_name: &'a str,
-        buffer: &'a mut RenderBuffer,
-        runtime: &'a mut Runtime,
-    ) -> BoxFuture<'a, anyhow::Result<bool>> {
-        Box::pin(self.save_as_action_impl(new_file_name, buffer, runtime, /*force*/ true))
-    }
-
-    async fn save_as_action_impl(
-        &mut self,
-        new_file_name: &str,
-        buffer: &mut RenderBuffer,
-        runtime: &mut Runtime,
-        force: bool,
-    ) -> anyhow::Result<bool> {
-        if self
-            .scratch_buffers
-            .contains_key(&self.current_buffer().id())
-        {
-            self.set_legacy_message(Some(
-                "Scratch buffers cannot be written to disk; use :w to submit".to_string(),
-            ));
-            return Ok(false);
-        }
-        let target_path = normalized_file_path(new_file_name)?;
-        let active_index = self.buffer_manager.active_index();
-        if let Some(open_path) = self
-            .buffer_manager
-            .iter()
-            .enumerate()
-            .filter(|(index, buffer)| {
-                *index != active_index && !self.scratch_buffers.contains_key(&buffer.id())
-            })
-            .find_map(|(_, buffer)| {
-                let open_path = buffer.file.as_deref()?;
-                same_file_path(Path::new(open_path), &target_path).then_some(open_path)
-            })
-        {
-            self.set_legacy_message(Some(format!(
-                "Save As cancelled; destination is already open in another buffer: {open_path}"
-            )));
-            return Ok(false);
-        }
-        let previous_uri = self.current_buffer().uri()?;
-        let previous_file = self.current_buffer().file.clone();
-        let resume_insert_transaction = self.commit_active_transaction_before_save();
-        let format_on_save = self.config.formatting.on_save && !force;
-        let mut format_warning = None;
-        let mut use_lsp = format_on_save;
-        if format_on_save {
-            let trimmed = match self
-                .trim_trailing_whitespace_before_format(Some(new_file_name), runtime)
-                .await
-            {
-                Ok(trimmed) => trimmed,
-                Err(error) => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Err(error);
-                }
-            };
-            if trimmed {
-                self.render(buffer)?;
-            }
-        }
-        if format_on_save && self.config.formatting.provider != FormattingProvider::Lsp {
-            let external = self
-                .external_format_on_save(Some(new_file_name), runtime)
-                .await;
-            use_lsp = external.use_lsp;
-            format_warning = external.warning;
-            if external.changed {
-                self.render(buffer)?;
-            }
-        }
-        if format_on_save && use_lsp {
-            let request = self
-                .request_format_on_save(Some(new_file_name.to_string()))
-                .await;
-            let request = match request {
-                Ok(request) => request,
-                Err(error) => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Err(error);
-                }
-            };
-            match request {
-                FormatOnSaveRequest::Pending => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Ok(false);
-                }
-                FormatOnSaveRequest::Save { warning } => {
-                    format_warning = warning.or(format_warning);
-                }
-                FormatOnSaveRequest::Cancelled => {
-                    self.resume_insert_transaction_after_save(resume_insert_transaction);
-                    return Ok(false);
-                }
-            }
-        }
-        let save_result = if force {
-            self.current_buffer_mut().force_save_as(new_file_name)
-        } else {
-            self.current_buffer_mut().save_as(new_file_name)
-        };
-        self.resume_insert_transaction_after_save(resume_insert_transaction);
-
-        match save_result {
-            Ok(msg) => {
-                let id = self.current_buffer().id();
-                self.resolve_external_file_notification(id);
-                self.resolve_buffer_issues(id);
-                let severity = if format_warning.is_some() {
-                    Severity::Warning
-                } else {
-                    Severity::Success
-                };
-                self.set_notification_message(severity, Some(format_warning.unwrap_or(msg)));
-                if let Err(error) = self
-                    .sync_lsp_document_identity(
-                        previous_uri.as_deref(),
-                        self.buffer_manager.active_index(),
-                    )
-                    .await
-                {
-                    if !format_on_save
-                        || !use_lsp
-                        || !matches!(
-                            error.downcast_ref::<crate::lsp::LspError>(),
-                            Some(
-                                crate::lsp::LspError::ProtocolError(_)
-                                    | crate::lsp::LspError::RequestTimeout(_)
-                            )
-                        )
-                    {
-                        return Err(error);
-                    }
-                    log!(
-                        "{}",
-                        json!({
-                            "event": "lsp_format_on_save_fallback",
-                            "level": "warn",
-                            "service": "red",
-                            "stage": "sync_document_identity",
-                            "error": error.to_string(),
-                        })
-                    );
-                    self.set_legacy_message(Some(format!(
-                        "format-on-save unavailable; saved unformatted: {error}"
-                    )));
-                }
-                self.notify_lsp_saved().await;
-                let saved_file = self
-                    .current_buffer()
-                    .file
-                    .clone()
-                    .unwrap_or_else(|| new_file_name.to_string());
-
-                // Notify plugins about file save
-                let save_info = serde_json::json!({
-                    "file": saved_file,
-                    "buffer_index": self.buffer_manager.active_index(),
-                    "document_id": self.current_buffer().id(),
-                });
-                self.plugin_registry
-                    .notify(runtime, "file:saved", save_info)
-                    .await?;
-            }
-            Err(e) => {
-                if format_on_save && use_lsp {
-                    if let Some(target_uri) = self.current_buffer().uri()? {
-                        self.restore_lsp_format_save_identity(
-                            self.current_buffer().id(),
-                            &target_uri,
-                            previous_file,
-                        )
-                        .await;
-                    }
-                }
-                self.report_save_failure(e.to_string());
-            }
-        }
-        Ok(true)
-    }
-
-    #[inline(never)]
-    fn format_document_action<'a>(
-        &'a mut self,
-        buffer: &'a mut RenderBuffer,
-        runtime: &'a mut Runtime,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(self.format_document_action_impl(buffer, runtime))
-    }
-
-    async fn request_format_on_paste(&mut self, before: &str) {
-        if !self.config.formatting.on_paste
-            || !self.config.lsp.enabled
-            || self.config.formatting.provider == FormattingProvider::External
-        {
-            return;
-        }
-        let Some(file) = self.current_buffer().file.clone() else {
-            return;
-        };
-        let after = self.current_buffer().contents();
-        let Some((start, end)) = changed_char_range(before, &after) else {
-            return;
-        };
-        if let Err(error) = self.ensure_current_buffer_lsp_opened().await {
-            log!("could not open LSP document for paste formatting: {error}");
-            return;
-        }
-        if self.lsp.server_capabilities_for_file(&file).is_some()
-            && !self.lsp.supports_range_formatting(&file)
-        {
-            return;
-        }
-        let source = self.current_buffer();
-        let range = Range {
-            start: source.position_to_lsp(source.char_idx_to_position(start)),
-            end: source.position_to_lsp(source.char_idx_to_position(end)),
-        };
-        let Some(uri) = source.uri().ok().flatten() else {
-            return;
-        };
-        let pending = PendingLspEdit {
-            buffer_id: source.id(),
-            revision: source.revision(),
-            uri,
-        };
-        let indentation = self.indentation();
-        match self
-            .lsp
-            .format_range_with_options(&file, range, indentation.tab_width, indentation.expand_tab)
-            .await
-        {
-            Ok(request_id) if request_id > 0 => {
-                self.pending_lsp_paste_formats.insert(request_id, pending);
-            }
-            Ok(_) => {}
-            Err(error) => log!("paste formatting request failed: {error}"),
-        }
-    }
-
-    async fn format_document_action_impl(
-        &mut self,
-        buffer: &mut RenderBuffer,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<()> {
-        let Some(file) = self.current_buffer().file.clone() else {
-            return Ok(());
-        };
-        let provider = self.config.formatting.provider;
-        if provider != FormattingProvider::Lsp {
-            match self
-                .format_current_buffer_with_external(&file, runtime)
-                .await
-            {
-                Ok(ExternalFormatOutcome::Applied { name }) => {
-                    self.set_quiet_message(Some(format!("formatted with {name}")));
-                    self.render(buffer)?;
-                    return Ok(());
-                }
-                Ok(ExternalFormatOutcome::Unchanged { name }) => {
-                    self.set_quiet_message(Some(format!("already formatted with {name}")));
-                    return Ok(());
-                }
-                Ok(ExternalFormatOutcome::Unavailable { name })
-                    if provider == FormattingProvider::External =>
-                {
-                    self.set_legacy_message(Some(format!(
-                        "formatter {name} is not installed or not executable"
-                    )));
-                    return Ok(());
-                }
-                Ok(ExternalFormatOutcome::NotConfigured)
-                    if provider == FormattingProvider::External =>
-                {
-                    self.set_legacy_message(Some(
-                        "no external formatter is configured for this language".to_string(),
-                    ));
-                    return Ok(());
-                }
-                Err(error) => {
-                    self.set_legacy_message(Some(error.to_string()));
-                    return Ok(());
-                }
-                Ok(
-                    ExternalFormatOutcome::Unavailable { .. }
-                    | ExternalFormatOutcome::NotConfigured,
-                ) => {}
-            }
-        }
-        let Some(uri) = self.current_buffer().uri()? else {
-            return Ok(());
-        };
-        let pending = PendingLspEdit {
-            buffer_id: self.current_buffer().id(),
-            revision: self.current_buffer().revision(),
-            uri,
-        };
-        self.ensure_current_buffer_lsp_opened().await?;
-        let indentation = self.indentation();
-        let request_id = self
-            .lsp
-            .format_document_with_options(&file, indentation.tab_width, indentation.expand_tab)
-            .await?;
-        if request_id > 0 {
-            self.pending_lsp_edit_requests.insert(request_id, pending);
-        } else {
-            self.set_legacy_message(Some(
-                "no language server is available for this file".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn should_trim_trailing_whitespace_before_format(&self, file: Option<&str>) -> bool {
-        if !self.config.formatting.trim_trailing_whitespace {
-            return false;
-        }
-        let language = file
-            .and_then(|file| self.highlighter.language_id_for_file(Some(file)))
-            .map(str::to_string)
-            .or_else(|| self.current_language_id());
-        !language.is_some_and(|language| {
-            self.config
-                .formatting
-                .trim_trailing_whitespace_exclude
-                .iter()
-                .any(|excluded| excluded.eq_ignore_ascii_case(&language))
-        })
-    }
-
-    async fn trim_trailing_whitespace_before_format(
-        &mut self,
-        file: Option<&str>,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<bool> {
-        if !self.should_trim_trailing_whitespace_before_format(file) {
-            return Ok(false);
-        }
-        let contents = self.current_buffer().contents();
-        let Some(trimmed) = trim_trailing_horizontal_whitespace(&contents) else {
-            return Ok(false);
-        };
-        let end = self.current_buffer().char_idx_to_position(usize::MAX);
-        self.begin_transaction_with_origin(
-            "trim trailing whitespace",
-            EditOrigin::Formatter {
-                name: "trailing whitespace".to_string(),
-            },
-        );
-        self.replace_range(TextRange::new(TextPosition::new(0, 0), end), &trimmed);
-        self.check_bounds();
-        self.refresh_cursor_goal();
+        debug_assert_eq!(self.current_buffer().contents(), document.contents);
         self.commit_transaction(self.cursor_snapshot());
-        self.notify_change(runtime).await?;
-        Ok(true)
+        self.resume_insert_transaction(resume);
     }
 
-    fn formatter_definition_for_file(&self, file: &str) -> Option<&LanguageFormatterConfig> {
-        let language = self
-            .highlighter
-            .language_id_for_file(Some(file))
-            .map(str::to_string)
-            .or_else(|| self.current_language_id())?;
-        self.config
-            .languages
-            .get(&language)
-            .and_then(|definition| definition.formatter.as_ref())
+    fn select_buffer(&mut self, index: usize) {
+        self.remember_active_position();
+        self.buffer_manager.set_active_index(index);
+        self.show_buffer_in_window();
+        self.reconcile_markdown_link_destinations();
     }
 
-    fn formatter_for_file(&self, file: &str) -> Option<LanguageFormatterConfig> {
-        self.formatter_definition_for_file(file).cloned()
+    #[cfg(test)]
+    fn add_test_buffer(&mut self, buffer: Buffer) -> usize {
+        let index = self.buffer_manager.len();
+        self.buffer_manager.push_buffer(buffer);
+        self.select_buffer(index);
+        index
     }
 
-    async fn format_current_buffer_with_external(
-        &mut self,
-        file: &str,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<ExternalFormatOutcome> {
-        let Some(definition) = self.formatter_for_file(file) else {
-            return Ok(ExternalFormatOutcome::NotConfigured);
-        };
-        let name = if definition.name.trim().is_empty() {
-            definition.command.clone()
-        } else {
-            definition.name.clone()
-        };
-        let file_path = expand_user_path(file)?;
-        let revision = self.current_buffer().revision();
-        let contents = self.current_buffer().contents();
-        let Some(formatted) =
-            crate::formatter::format_document(&definition, &file_path, &contents).await?
-        else {
-            if self.config.formatting.provider == FormattingProvider::External {
-                self.report_issue(format!("formatter:{name}"), format!("Formatter {name} is unavailable. Install its executable or change the configured formatter, then retry formatting."));
-            }
-            return Ok(ExternalFormatOutcome::Unavailable { name });
-        };
-        anyhow::ensure!(
-            self.current_buffer().revision() == revision,
-            "formatter result is stale because the document changed"
-        );
-        self.resolve_issue(
-            &crate::notification::NotificationSource::Editor,
-            &format!("formatter:{}", formatted.name),
-        );
-        if formatted.contents == contents {
-            return Ok(ExternalFormatOutcome::Unchanged {
-                name: formatted.name,
-            });
-        }
+    fn remember_active_position(&mut self) {
+        let window = self.window();
+        let (index, pos, top) = (window.buffer_index, (window.cx, window.cy), window.vtop);
+        self.buffer_manager[index].pos = pos;
+        self.buffer_manager[index].vtop = top;
+    }
 
-        let end = self.current_buffer().char_idx_to_position(usize::MAX);
-        self.begin_transaction_with_origin(
-            format!("format with {}", formatted.name),
-            EditOrigin::Formatter {
-                name: formatted.name.clone(),
-            },
-        );
-        self.replace_range(
-            TextRange::new(TextPosition::new(0, 0), end),
-            &formatted.contents,
-        );
-        self.check_bounds();
+    fn show_buffer_in_window(&mut self) {
+        let index = self.buffer_manager.active_index();
+        let buffer = self.current_buffer();
+        let (pos, top, vx) = (buffer.pos, buffer.vtop, self.gutter_width() + 1);
+        self.window_mut().show_buffer(index, pos, top, vx);
         self.refresh_cursor_goal();
-        self.commit_transaction(self.cursor_snapshot());
-        self.notify_change(runtime).await?;
-        Ok(ExternalFormatOutcome::Applied {
-            name: formatted.name,
-        })
     }
 
-    async fn external_format_on_save(
-        &mut self,
-        file: Option<&str>,
-        runtime: &mut Runtime,
-    ) -> ExternalFormatOnSave {
-        let provider = self.config.formatting.provider;
-        let outcome = match file {
-            Some(file) => {
-                self.format_current_buffer_with_external(file, runtime)
-                    .await
-            }
-            None => Ok(ExternalFormatOutcome::NotConfigured),
-        };
-        match outcome {
-            Ok(ExternalFormatOutcome::Applied { .. }) => ExternalFormatOnSave {
-                use_lsp: false,
-                warning: None,
-                changed: true,
-            },
-            Ok(ExternalFormatOutcome::Unchanged { .. }) => ExternalFormatOnSave {
-                use_lsp: false,
-                warning: None,
-                changed: false,
-            },
-            Ok(ExternalFormatOutcome::Unavailable { name }) => {
-                if provider == FormattingProvider::Auto {
-                    ExternalFormatOnSave {
-                        use_lsp: true,
-                        warning: None,
-                        changed: false,
-                    }
-                } else {
-                    ExternalFormatOnSave {
-                        use_lsp: false,
-                        warning: Some(format!(
-                            "format-on-save unavailable; saved unformatted: formatter {name} is not installed or not executable"
-                        )),
-                        changed: false,
-                    }
-                }
-            }
-            Ok(ExternalFormatOutcome::NotConfigured) => {
-                if provider == FormattingProvider::Auto {
-                    ExternalFormatOnSave {
-                        use_lsp: true,
-                        warning: None,
-                        changed: false,
-                    }
-                } else {
-                    ExternalFormatOnSave {
-                        use_lsp: false,
-                        warning: Some(
-                            "format-on-save unavailable; saved unformatted: no external formatter is configured for this language"
-                                .to_string(),
-                        ),
-                        changed: false,
-                    }
-                }
-            }
-            Err(error) => ExternalFormatOnSave {
-                use_lsp: false,
-                warning: Some(format!(
-                    "format-on-save unavailable; saved unformatted: {error}"
-                )),
-                changed: false,
-            },
-        }
-    }
-
-    async fn request_format_on_save(
-        &mut self,
-        save_as: Option<String>,
-    ) -> anyhow::Result<FormatOnSaveRequest> {
-        let buffer_id = self.current_buffer().id();
-        if self.has_pending_format_save(buffer_id) {
-            self.set_legacy_message(Some(
-                "format-on-save is already pending for this buffer".to_string(),
-            ));
-            return Ok(FormatOnSaveRequest::Pending);
-        }
-        let previous_uri = self.current_buffer().uri()?;
-        let previous_file = self.current_buffer().file.clone();
-        let file = match save_as.as_deref() {
-            Some(save_as) => {
-                let file = expand_user_path(save_as)?.to_string_lossy().into_owned();
-                let target = Path::new(&file).absolutize()?.to_path_buf();
-                let already_open = self
-                    .buffer_manager
-                    .iter()
-                    .enumerate()
-                    .any(|(index, buffer)| {
-                        index != self.buffer_manager.active_index()
-                            && buffer.file.as_deref().is_some_and(|file| {
-                                Path::new(file)
-                                    .absolutize()
-                                    .is_ok_and(|candidate| candidate == target)
-                            })
-                    });
-                if already_open {
-                    self.set_legacy_message(Some(format!(
-                        "Save As cancelled; destination is already open in another buffer: {}",
-                        target.display()
-                    )));
-                    return Ok(FormatOnSaveRequest::Cancelled);
-                }
-                self.current_buffer_mut().file = Some(file.clone());
-                file
-            }
-            None => {
-                let Some(file) = self.current_buffer().file.clone() else {
-                    return Ok(FormatOnSaveRequest::Save { warning: None });
-                };
-                file
-            }
-        };
-        let uri = match self.current_buffer().uri() {
-            Ok(Some(uri)) => uri,
-            Ok(None) => {
-                if save_as.is_some() {
-                    self.current_buffer_mut().file = previous_file;
-                }
-                return Ok(FormatOnSaveRequest::Save { warning: None });
-            }
-            Err(error) => {
-                if save_as.is_some() {
-                    self.current_buffer_mut().file = previous_file;
-                }
-                return Err(error);
-            }
-        };
-        let pending = PendingLspEdit {
-            buffer_id,
-            revision: self.current_buffer().revision(),
-            uri,
-        };
-        let open_result = if save_as.is_some() {
-            self.sync_lsp_document_identity(
-                previous_uri.as_deref(),
-                self.buffer_manager.active_index(),
-            )
-            .await
-        } else {
-            self.ensure_current_buffer_lsp_opened().await
-        };
-        if let Err(error) = open_result {
-            if matches!(
-                error.downcast_ref::<crate::lsp::LspError>(),
-                Some(
-                    crate::lsp::LspError::ProtocolError(_)
-                        | crate::lsp::LspError::RequestTimeout(_)
-                )
-            ) {
-                log!(
-                    "{}",
-                    json!({
-                        "event": "lsp_format_on_save_fallback",
-                        "level": "warn",
-                        "service": "red",
-                        "stage": if save_as.is_some() { "sync_document_identity" } else { "did_open" },
-                        "error": error.to_string(),
-                    })
-                );
-                return Ok(FormatOnSaveRequest::Save {
-                    warning: Some(format!(
-                        "format-on-save unavailable; saved unformatted: {error}"
-                    )),
-                });
-            }
-            if save_as.is_some() {
-                self.restore_lsp_format_save_identity(buffer_id, &pending.uri, previous_file)
-                    .await;
-            }
-            return Err(error);
-        }
-        if self.lsp.server_capabilities_for_file(&file).is_some()
-            && !self.lsp.supports_document_formatting(&file)
-        {
-            return Ok(FormatOnSaveRequest::Save { warning: None });
-        }
-        let indentation = self.indentation();
-        let request = self
-            .lsp
-            .format_document_with_options(&file, indentation.tab_width, indentation.expand_tab)
-            .await;
-        let request_id = match request {
-            Ok(request_id) => request_id,
-            Err(
-                error @ (crate::lsp::LspError::ProtocolError(_)
-                | crate::lsp::LspError::RequestTimeout(_)),
-            ) => {
-                let message = format!("format-on-save unavailable; saved unformatted: {error}");
-                log!(
-                    "{}",
-                    json!({
-                        "event": "lsp_format_on_save_fallback",
-                        "level": "warn",
-                        "service": "red",
-                        "stage": "request",
-                        "error": error.to_string(),
-                    })
-                );
-                return Ok(FormatOnSaveRequest::Save {
-                    warning: Some(message),
-                });
-            }
-            Err(error) => {
-                if save_as.is_some() {
-                    self.restore_lsp_format_save_identity(buffer_id, &pending.uri, previous_file)
-                        .await;
-                }
-                return Err(error.into());
-            }
-        };
-        if request_id == 0 {
-            return Ok(FormatOnSaveRequest::Save { warning: None });
-        }
-        self.pending_lsp_edit_requests.insert(request_id, pending);
-        self.pending_lsp_format_saves.insert(
-            request_id,
-            PendingLspFormatSave {
-                save_as,
-                previous_file,
-                retry_invalid_edits: true,
-            },
-        );
-        Ok(FormatOnSaveRequest::Pending)
+    fn select_buffer_for_edit(&mut self, index: usize) {
+        self.remember_window_positions();
+        self.buffer_manager.set_active_index_without_history(index);
+        self.show_buffer_in_window();
     }
 }
 
@@ -33292,7 +28796,7 @@ fn normalized_document_symbol(
             .and_then(Value::as_str)
             .map(ToString::to_string),
         kind,
-        kind_name: symbol_kind_name(kind).to_string(),
+        kind_name: crate::lsp::types::SymbolKind::label(kind).to_string(),
         file: file.to_string(),
         range,
         selection_range,
@@ -33329,38 +28833,6 @@ fn required_kind(value: &Value) -> anyhow::Result<i32> {
 fn required_range(value: Option<&Value>, label: &str) -> anyhow::Result<Range> {
     let value = value.ok_or_else(|| anyhow::anyhow!("missing range field `{label}`"))?;
     Ok(serde_json::from_value(value.clone())?)
-}
-
-fn symbol_kind_name(kind: i32) -> &'static str {
-    match kind {
-        1 => "File",
-        2 => "Module",
-        3 => "Namespace",
-        4 => "Package",
-        5 => "Class",
-        6 => "Method",
-        7 => "Property",
-        8 => "Field",
-        9 => "Constructor",
-        10 => "Enum",
-        11 => "Interface",
-        12 => "Function",
-        13 => "Variable",
-        14 => "Constant",
-        15 => "String",
-        16 => "Number",
-        17 => "Boolean",
-        18 => "Array",
-        19 => "Object",
-        20 => "Key",
-        21 => "Null",
-        22 => "EnumMember",
-        23 => "Struct",
-        24 => "Event",
-        25 => "Operator",
-        26 => "TypeParameter",
-        _ => "Unknown",
-    }
 }
 
 fn compare_text_positions_desc(a: TextPosition, b: TextPosition) -> Ordering {
@@ -33478,45 +28950,16 @@ fn compare_text_positions(a: TextPosition, b: TextPosition) -> Ordering {
     a.line.cmp(&b.line).then(a.character.cmp(&b.character))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-/// Versioned editor snapshot exposed to Husk plugin lifecycle hooks.
-pub struct EditorStateSnapshot {
-    /// Snapshot schema version.
-    pub version: u32,
-    /// Editor working directory.
-    pub cwd: String,
-    /// Unix epoch capture time in milliseconds.
-    #[serde(alias = "savedAt")]
-    pub saved_at: u64,
-    /// Open-buffer summaries in editor index order.
-    pub buffers: Vec<BufferStateSnapshot>,
-    /// Active buffer index.
-    #[serde(alias = "currentBufferIndex")]
-    pub current_buffer_index: usize,
-    /// Split layout and per-window viewport state.
-    #[serde(alias = "windowLayout")]
-    pub window_layout: WindowManagerSnapshot,
-    /// Stable plugin panes and editor-owned interaction state.
-    #[serde(default)]
-    pub panels: plugin::PanelManagerSnapshot,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-/// Plugin-visible summary of one open buffer.
-pub struct BufferStateSnapshot {
-    /// Editor buffer index.
-    pub index: usize,
-    /// Buffer display path.
-    pub path: String,
-    /// Whether in-memory text differs from saved state.
-    pub dirty: bool,
-    /// Current grapheme cursor position.
-    pub cursor: CursorStateSnapshot,
-    /// First buffer line visible in the active viewport.
-    #[serde(alias = "viewportTop")]
-    pub viewport_top: usize,
+fn session_buffer_position(
+    buffer: &Buffer,
+    index: usize,
+    positions: &HashMap<usize, (usize, usize, usize)>,
+) -> (usize, usize, usize) {
+    positions.get(&index).copied().unwrap_or((
+        buffer.pos.0,
+        buffer.vtop + buffer.pos.1,
+        buffer.vtop,
+    ))
 }
 
 impl BufferStateSnapshot {
@@ -33541,15 +28984,6 @@ impl BufferStateSnapshot {
         buffer.vtop = viewport_top;
         buffer.pos = (cursor_x, cursor_y.saturating_sub(viewport_top));
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-/// Plugin-visible grapheme cursor coordinate.
-pub struct CursorStateSnapshot {
-    /// Zero-based grapheme column.
-    pub x: usize,
-    /// Zero-based line.
-    pub y: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33657,21 +29091,15 @@ impl From<&Editor> for EditorInfo {
             .map(|(rank, id)| (id, rank))
             .collect::<HashMap<_, _>>();
         let cwd = std::env::current_dir().ok();
+        let positions = editor.visible_buffer_positions();
         let mut buffers = editor
             .buffer_manager
             .iter()
-            .map(|buffer| {
+            .enumerate()
+            .map(|(index, buffer)| {
                 let active = Some(buffer.id()) == active_id;
-                let line = if active {
-                    editor.buffer_line()
-                } else {
-                    buffer.vtop.saturating_add(buffer.pos.1)
-                };
-                let grapheme_column = if active { editor.cx } else { buffer.pos.0 };
-                let column = buffer
-                    .get(line)
-                    .map(|text| grapheme_to_byte(text.trim_end_matches('\n'), grapheme_column))
-                    .unwrap_or_default();
+                let (grapheme_column, line, _) = session_buffer_position(buffer, index, &positions);
+                let column = buffer.byte_column(line, grapheme_column);
                 let display_path = buffer.path().map(|path| {
                     let path = Path::new(path);
                     let relative = cwd
@@ -33704,13 +29132,13 @@ impl From<&Editor> for EditorInfo {
             buffers,
             theme,
             size: editor.size,
-            vtop: editor.vtop,
-            vleft: editor.vleft,
-            skipcol: editor.skipcol,
-            wrap: editor.wrap,
-            cx: editor.cx,
-            cy: editor.cy,
-            vx: editor.vx,
+            vtop: editor.window().vtop,
+            vleft: editor.window().vleft,
+            skipcol: editor.window().skipcol,
+            wrap: editor.window().wrap,
+            cx: editor.window().cx,
+            cy: editor.window().cy,
+            vx: editor.window().vx,
         }
     }
 }
@@ -33889,15 +29317,8 @@ async fn git_status_output(
 
 fn git_status_root(path: &str) -> Option<String> {
     let search_dir = git_search_dir(path);
-    Path::new(&search_dir)
-        .canonicalize()
-        .ok()
-        .and_then(|directory| {
-            directory
-                .ancestors()
-                .find(|ancestor| ancestor.join(".git").exists())
-                .map(|ancestor| ancestor.to_string_lossy().into_owned())
-        })
+    let directory = Path::new(&search_dir).canonicalize().ok()?;
+    git_checkout_root(&directory).map(|root| root.to_string_lossy().into_owned())
 }
 
 fn git_status_payload(root: &str, output: std::process::Output) -> Value {
@@ -34323,7 +29744,7 @@ impl Editor {
             self.lsp_character_for_cursor(
                 self.buffer_manager.active_index(),
                 self.buffer_line(),
-                self.cx,
+                self.window().cx,
             )
         } else {
             self.cursor_lsp_position().character
@@ -34360,7 +29781,7 @@ impl Editor {
 
     #[doc(hidden)]
     pub fn test_cx(&self) -> usize {
-        self.cx
+        self.window().cx
     }
 
     #[doc(hidden)]
@@ -34474,8 +29895,9 @@ impl Editor {
             &Style::default(),
         );
         let mut runtime = Runtime::new();
+        let (response, mut receiver) = tokio::sync::oneshot::channel();
+        let response = EditorToolReply::from(response);
         if request.call.is_lsp() {
-            let (response, mut receiver) = tokio::sync::oneshot::channel();
             self.dispatch_agent_lsp(
                 crate::agent_tools::PendingEditorTool { request, response },
                 &mut render_buffer,
@@ -34501,7 +29923,7 @@ impl Editor {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }
-        self.dispatch_agent_editor_tool(request, &mut render_buffer, &mut runtime)
+        self.dispatch_agent_editor_tool(request, &response, None, &mut render_buffer, &mut runtime)
             .await
     }
 
@@ -34543,7 +29965,7 @@ impl Editor {
 
     #[doc(hidden)]
     pub fn test_vtop(&self) -> usize {
-        self.vtop
+        self.window().vtop
     }
 
     #[doc(hidden)]
@@ -34555,26 +29977,26 @@ impl Editor {
 
     #[doc(hidden)]
     pub fn test_vleft(&self) -> usize {
-        self.vleft
+        self.window().vleft
     }
 
     #[doc(hidden)]
     pub fn test_skipcol(&self) -> usize {
-        self.skipcol
+        self.window().skipcol
     }
 
     #[doc(hidden)]
     pub fn test_wrap(&self) -> bool {
-        self.wrap
+        self.window().wrap
     }
 
     #[doc(hidden)]
     pub fn test_set_viewport_cursor(&mut self, vtop: usize, cx: usize, cy: usize) {
-        self.vtop = vtop;
-        self.cx = cx;
-        self.cy = cy;
+        let focused = self.window_mut();
+        focused.vtop = vtop;
+        focused.cx = cx;
+        focused.cy = cy;
         self.refresh_cursor_goal();
-        self.sync_to_window();
     }
 
     #[doc(hidden)]
@@ -34600,7 +30022,6 @@ impl Editor {
         self.panel_manager.create_panel(id.to_string(), config);
         self.restore_panel_layout(id);
         self.apply_panel_layout();
-        self.sync_with_window();
     }
 
     #[doc(hidden)]
@@ -34609,7 +30030,6 @@ impl Editor {
         self.panel_manager.create_text_panel(id.to_string(), config);
         self.restore_panel_layout(id);
         self.apply_panel_layout();
-        self.sync_with_window();
     }
 
     #[doc(hidden)]
@@ -34661,7 +30081,6 @@ impl Editor {
     pub fn test_close_panel(&mut self, id: &str) {
         self.panel_manager.close_panel(id);
         self.apply_panel_layout();
-        self.sync_with_window();
     }
 
     #[doc(hidden)]
@@ -34670,7 +30089,6 @@ impl Editor {
             return false;
         }
         self.apply_panel_layout();
-        self.sync_with_window();
         true
     }
 
@@ -34689,7 +30107,9 @@ impl Editor {
         self.mode = mode;
         self.reset_command_completion();
         match mode {
-            Mode::Command => self.command = text.to_string(),
+            Mode::Command => {
+                self.command = vimlet::CommandLine::new(vimlet::PromptKind::Ex, text).unwrap()
+            }
             Mode::Search => self.search_term = text.to_string(),
             _ => {}
         }
@@ -34708,7 +30128,7 @@ impl Editor {
     #[doc(hidden)]
     pub fn test_commandline_text(&self) -> &str {
         match self.mode {
-            Mode::Command => &self.command,
+            Mode::Command => self.command.text(),
             Mode::Search => self.active_search_text().unwrap_or(&self.search_term),
             _ => "",
         }
@@ -34790,7 +30210,7 @@ impl Editor {
 
     #[doc(hidden)]
     pub fn test_cursor_x(&self) -> usize {
-        self.cx
+        self.window().cx
     }
 
     #[doc(hidden)]
@@ -34870,6 +30290,7 @@ mod test {
     use super::test_agent::{AgentCommand, AgentTestHandle};
     use super::*;
     use crate::lsp::DiagnosticSeverity;
+    use crate::plugin_contract::dialogs::PickerHandle;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -35002,10 +30423,11 @@ mod test {
                 "guide\n".to_string(),
             ),
         ]);
-        editor.buffer_manager.set_active_index(1);
-        editor.buffer_manager.set_active_index(0);
-        editor.cx = 2;
-        editor.cy = 0;
+        editor.select_buffer(1);
+        editor.select_buffer(0);
+        let focused = editor.window_mut();
+        focused.cx = 2;
+        focused.cy = 0;
 
         let info = editor.info();
 
@@ -35083,8 +30505,8 @@ mod test {
             .unwrap();
         assert_eq!(editor.buffer_manager.active_index(), 0);
 
-        editor.select_buffer_for_lsp_edit(1);
-        editor.select_buffer_for_lsp_edit(0);
+        editor.select_buffer_for_edit(1);
+        editor.select_buffer_for_edit(0);
         editor
             .execute(&Action::AlternateBuffer, &mut buffer, &mut runtime)
             .await
@@ -35363,7 +30785,7 @@ mod test {
     #[test]
     fn inline_assist_targets_the_current_line_or_exact_visual_selection() {
         let mut editor = inline_test_editor("alpha\nβeta\nomega\n");
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         let (line, scope) = editor.inline_assist_target().unwrap();
         assert_eq!(
             line,
@@ -35405,18 +30827,18 @@ mod test {
         editor
             .current_buffer_mut()
             .set_syntax_selection(SyntaxSelection::Language("rust".into()));
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         let (range, scope) = editor.inline_assist_target().unwrap();
         assert_eq!(
             editor.current_buffer().text_in_range(range),
             "fn first() {\n    work();\n}\n"
         );
         assert_eq!(scope, "function · lines 1–3");
-        editor.cy = 3;
+        editor.window_mut().cy = 3;
         let (range, scope) = editor.inline_assist_target().unwrap();
         assert_eq!(editor.current_buffer().text_in_range(range), "\n");
         assert_eq!(scope, "line 4");
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         editor.mode = Mode::VisualLine;
         editor.selection = Some(Rect::new(0, 1, 0, 1));
         let (range, _) = editor.inline_assist_target().unwrap();
@@ -35441,7 +30863,7 @@ mod test {
         let mut editor = inline_test_editor("alpha\nbeta\n");
         editor.window_manager.split_vertical(0).unwrap();
         editor.window_manager.set_active(1);
-        editor.sync_with_window();
+        editor.select_window_buffer();
         let right_window = editor.window_manager.active_window().unwrap().clone();
         let range = TextRange::new(TextPosition::new(0, 0), TextPosition::new(1, 0));
         editor.inline_assist = Some(InlineAssistSession {
@@ -35462,7 +30884,7 @@ mod test {
         });
 
         editor.window_manager.set_active(0);
-        editor.sync_with_window();
+        editor.select_window_buffer();
         let layout = editor.inline_assist_overlay_layout().unwrap();
 
         assert_eq!(layout.viewport.x, right_window.position.x);
@@ -35896,7 +31318,7 @@ mod test {
                 optional: true,
             }],
             artifacts: BTreeMap::from([(
-                crate::language::host_target().to_string(),
+                crate::grammar::host_target().to_string(),
                 plugin::catalog::CatalogArtifact {
                     url: "https://github.com/codersauce/red-language-packs/releases/download/go%2Fv0.2.0/go.tar.gz".to_string(),
                     sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -35985,13 +31407,13 @@ mod test {
         let (_, message) = catalog_package_availability(
             &catalog[&plugin::package::PluginId::parse("go-language").unwrap()],
         );
-        assert!(message.unwrap().contains(crate::language::host_target()));
+        assert!(message.unwrap().contains(crate::grammar::host_target()));
     }
 
     #[test]
     fn catalog_install_action_binds_the_artifact_shown_for_consent() {
         let mut package = catalog_test_package();
-        let target = crate::language::host_target();
+        let target = crate::grammar::host_target();
         let shown_digest = package.artifacts[target].grammars["go"].clone();
         let action = confirmed_catalog_install_action(
             plugin::catalog::DEFAULT_PLUGIN_CATALOG_URL,
@@ -36023,7 +31445,7 @@ mod test {
     #[test]
     fn native_grammar_consent_shows_the_exact_confirmed_digest_and_source() {
         let package = catalog_test_package();
-        let digest = package.artifacts[crate::language::host_target()].grammars["go"].clone();
+        let digest = package.artifacts[crate::grammar::host_target()].grammars["go"].clone();
 
         let message = native_grammar_consent_message(&package).unwrap();
 
@@ -36044,6 +31466,7 @@ mod test {
             enabled: true,
             compatible: true,
             has_companion: false,
+            has_lua: false,
             has_husk: false,
             has_rpc: false,
             has_languages: true,
@@ -36080,6 +31503,7 @@ mod test {
             enabled: true,
             compatible: true,
             has_companion: false,
+            has_lua: false,
             has_husk: false,
             has_rpc: false,
             has_languages: true,
@@ -36123,6 +31547,7 @@ mod test {
             enabled: true,
             compatible: true,
             has_companion: false,
+            has_lua: false,
             has_husk: false,
             has_rpc: true,
             has_languages: true,
@@ -36269,8 +31694,9 @@ mod test {
         editor.selection = Some(Rect::new(
             /*x0*/ 0, /*y0*/ 1, /*x1*/ 7, /*y1*/ 1,
         ));
-        editor.cx = 7;
-        editor.cy = 1;
+        let focused = editor.window_mut();
+        focused.cx = 7;
+        focused.cy = 1;
         let uri = editor.current_buffer().uri().unwrap().unwrap();
         editor.diagnostics.insert(
             uri.clone(),
@@ -36402,8 +31828,15 @@ mod test {
                 .unwrap(),
             Duration::ZERO
         );
+        let (reply, _receiver) = tokio::sync::oneshot::channel();
         assert!(editor
-            .dispatch_agent_editor_tool(request.clone(), &mut render_buffer, &mut runtime)
+            .dispatch_agent_editor_tool(
+                request.clone(),
+                &reply.into(),
+                None,
+                &mut render_buffer,
+                &mut runtime
+            )
             .await
             .is_err());
         assert!(!root.path().join("go").exists());
@@ -36794,6 +32227,7 @@ mod test {
     }
 
     /// Sends an `apply_edits` replacing `line` of document.rs through the tool channel.
+    #[cfg(unix)]
     async fn send_agent_line_edit(
         editor: &Editor,
         sender: &tokio::sync::mpsc::Sender<crate::agent_tools::PendingEditorTool>,
@@ -36820,13 +32254,14 @@ mod test {
                         }],
                     },
                 },
-                response,
+                response: response.into(),
             })
             .await
             .unwrap();
         result
     }
 
+    #[cfg(unix)]
     async fn unsaved_document_editor(
         root: &Path,
     ) -> (
@@ -36941,6 +32376,215 @@ mod test {
         assert_eq!(editor.current_buffer().contents(), "xmore human one\n2\n");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_expired_agent_write_cannot_be_approved_before_the_next_tick() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("document.rs");
+        let (mut editor, sender) = unsaved_document_editor(root.path()).await;
+        let response = send_agent_line_edit(&editor, &sender, 1, 3, "TWO").await;
+        editor.test_service_background().await.unwrap();
+        assert!(editor.agent_edit_decisions.is_waiting());
+        drop(response);
+        editor
+            .test_execute_production_action(Action::AgentUnsavedEditChoice(
+                AgentUnsavedChoice::SaveAll,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+        assert_eq!(editor.current_buffer().contents(), "human one\ntwo\n");
+
+        let _retry = send_agent_line_edit(&editor, &sender, 1, 3, "TWO").await;
+        editor.test_service_background().await.unwrap();
+        assert!(
+            editor.agent_edit_decisions.is_waiting(),
+            "the expired choice must not authorize the retry"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lost_workers_late_write_cannot_edit_a_resumed_conversation() {
+        use crate::agent_backend::ids::SessionId;
+        use crate::editor::test_agent::AgentTestHandle;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("document.rs");
+        let (mut editor, sender) = unsaved_document_editor(root.path()).await;
+        editor.current_buffer_mut().save().unwrap();
+        let old = TurnId::mint();
+        let agent = AgentTestHandle::install(&mut editor);
+        editor
+            .agent_manager
+            .set_turn_id("session-1", old.to_string());
+        agent.lose("worker disconnected");
+        editor.test_service_background().await.unwrap();
+        assert!(!editor.agent_manager.is_session_active("session-1"));
+
+        let current = TurnId::mint();
+        AgentTestHandle::install(&mut editor);
+        editor.test_set_agent_root(root.path());
+        editor.agent_manager.mark_session_active("session-1");
+        editor
+            .agent_manager
+            .set_turn_id("session-1", current.to_string());
+        // A task can still hold the sender after the loss drained the queue.
+        // Even the correct file revision cannot authorize the old turn.
+        let revision = editor.current_buffer().revision();
+        for (turn, content, expected) in [
+            (Some(old), "stale\n", "human one\ntwo\n"),
+            (None, "unattributed\n", "human one\ntwo\n"),
+            (Some(current), "fresh\n", "fresh\n"),
+        ] {
+            let (response, result) = tokio::sync::oneshot::channel();
+            sender
+                .send(PendingEditorTool {
+                    request: EditorToolRequest {
+                        session_id: SessionId::from_raw("session-1".into()),
+                        turn,
+                        call: EditorToolCall::WriteFile {
+                            path: "document.rs".into(),
+                            expected_revision: revision,
+                            content: content.into(),
+                        },
+                    },
+                    response: response.into(),
+                })
+                .await
+                .unwrap();
+            editor.test_service_background().await.unwrap();
+            assert_eq!(matches!(result.await, Ok(Ok(_))), turn == Some(current));
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+            assert_eq!(editor.current_buffer().contents(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stopped_turn_cannot_write_even_if_its_caller_is_still_waiting() {
+        use crate::agent_tools::ToolHost;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("document.rs");
+        let (mut editor, sender) = unsaved_document_editor(root.path()).await;
+        let mut host = EditorToolHost::new(sender);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let request = EditorToolRequest {
+            session_id: crate::agent_backend::ids::SessionId::from_raw("session-1".into()),
+            turn: None,
+            call: EditorToolCall::WriteFile {
+                path: "document.rs".into(),
+                expected_revision: editor.current_buffer().revision(),
+                content: "human one\nstale\n".into(),
+            },
+        };
+        let (result, ()) = tokio::join!(
+            biased;
+            host.editor_tool_for_turn(request, Arc::clone(&cancelled)),
+            async {
+                editor.test_service_background().await.unwrap();
+                assert!(editor.agent_edit_decisions.is_waiting());
+                cancelled.store(true, Ordering::Relaxed);
+                editor.test_execute_production_action(Action::AgentUnsavedEditChoice(
+                    AgentUnsavedChoice::SaveAll,
+                )).await.unwrap();
+            }
+        );
+        assert!(result.is_err());
+        assert_eq!(editor.current_buffer().contents(), "human one\ntwo\n");
+        assert_eq!(fs::read_to_string(path).unwrap(), "one\ntwo\n");
+    }
+
+    #[cfg(unix)]
+    async fn reopen_agent_document(editor: &mut Editor, path: &Path) {
+        let id = editor.current_buffer().id();
+        editor
+            .test_execute_production_action(Action::DeleteBuffer(true))
+            .await
+            .unwrap();
+        editor
+            .test_execute_production_action(Action::OpenFile(path.to_string_lossy().into_owned()))
+            .await
+            .unwrap();
+        assert_ne!(editor.current_buffer().id(), id);
+        editor.current_buffer_mut().insert_str(0, 0, "private ");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn held_agent_decision_cannot_target_reopened_buffer() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("document.rs");
+        let (mut editor, sender) = unsaved_document_editor(root.path()).await;
+        let response = send_agent_line_edit(&editor, &sender, 1, 3, "TWO").await;
+        editor.test_service_background().await.unwrap();
+        assert!(editor.agent_edit_decisions.is_waiting());
+
+        reopen_agent_document(&mut editor, &path).await;
+
+        editor
+            .test_execute_production_action(Action::AgentUnsavedEditChoice(
+                AgentUnsavedChoice::SaveAll,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+        assert_eq!(editor.current_buffer().contents(), "private one\ntwo\n");
+
+        assert!(response
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("closed or renamed"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_expired_queued_tool_leaves_the_saved_file_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("document.rs");
+        let (mut editor, sender) = unsaved_document_editor(root.path()).await;
+        editor.current_buffer_mut().save().unwrap();
+        drop(send_agent_line_edit(&editor, &sender, 1, 3, "TWO").await);
+        editor.test_service_background().await.unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "human one\ntwo\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reopening_a_file_requires_a_fresh_agent_edit_decision() {
+        for (choice, saved) in [
+            (AgentUnsavedChoice::SaveAll, "human one\nTWO\n"),
+            (AgentUnsavedChoice::KeepUnsaved, "one\ntwo\n"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("document.rs");
+            let (mut editor, sender) = unsaved_document_editor(root.path()).await;
+            let result = send_agent_line_edit(&editor, &sender, 1, 3, "TWO").await;
+            editor.test_service_background().await.unwrap();
+            editor
+                .test_execute_production_action(Action::AgentUnsavedEditChoice(choice))
+                .await
+                .unwrap();
+            assert_eq!(result.await.unwrap().unwrap()["applied"], true);
+            assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+            reopen_agent_document(&mut editor, &path).await;
+            let _result = send_agent_line_edit(&editor, &sender, 1, 3, "new").await;
+            editor.test_service_background().await.unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), saved);
+            assert_eq!(
+                editor.current_buffer().contents(),
+                format!("private {saved}")
+            );
+            assert!(editor.agent_edit_decisions.is_waiting());
+        }
+    }
+
     #[tokio::test]
     #[cfg(unix)]
     async fn an_unsaved_edit_question_waits_for_a_typing_pause_and_ends_with_its_tool_call() {
@@ -37040,7 +32684,7 @@ mod test {
             original.replace("line 10\n", "line ten\n")
         );
         // Unfollowed tool calls hand focus back; this helper calls the tool directly.
-        editor.buffer_manager.set_active_index(0);
+        editor.select_buffer(0);
         let active = editor.current_buffer().id();
         assert_eq!(editor.current_buffer().file.as_deref(), other.to_str());
 
@@ -37419,7 +33063,7 @@ mod test {
                         line_count: 1,
                     },
                 },
-                response,
+                response: response.into(),
             })
             .await
             .unwrap();
@@ -37444,7 +33088,7 @@ mod test {
                         line_count: 1,
                     },
                 },
-                response,
+                response: response.into(),
             })
             .await
             .unwrap();
@@ -37474,7 +33118,7 @@ mod test {
                         target: EditorOpenTarget::Current,
                     },
                 },
-                response,
+                response: response.into(),
             })
             .await
             .unwrap();
@@ -37579,10 +33223,7 @@ mod test {
     async fn agent_composer_never_uses_picker_history_or_records_prompt_input() {
         drain_plugin_requests();
         let mut editor = test_editor(/*width*/ 80, /*height*/ 14);
-        editor.macro_recording = Some(MacroRecording {
-            register: 'q',
-            events: Vec::new(),
-        });
+        editor.start_macro_recording('q');
         editor
             .preferences
             .record_picker_query("picker:802", "legacy agent prompt")
@@ -37628,10 +33269,8 @@ mod test {
             .unwrap();
 
         assert!(editor.current_dialog.is_none());
-        assert!(editor
-            .macro_recording
-            .as_ref()
-            .is_some_and(|recording| recording.events.is_empty()));
+        editor.finish_macro_recording();
+        assert_eq!(editor.registers[&'q'].text, "");
         assert!(editor.last_semantic_change.is_none());
         assert!(editor.picker_history("picker:802").is_empty());
         assert!(!format!("{:?}", editor.actions).contains("include all unsaved changes"));
@@ -37682,7 +33321,7 @@ mod test {
         command: &str,
     ) {
         editor.mode = Mode::Command;
-        editor.command = command.to_string();
+        editor.command = vimlet::CommandLine::new(vimlet::PromptKind::Ex, command).unwrap();
         editor
             .process_editor_event(
                 Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
@@ -37693,6 +33332,43 @@ mod test {
             .await
             .unwrap();
         editor.service_background(buffer, runtime).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tab_options_reload_per_buffer_and_keep_the_widths_independent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+tabstop = 8
+shiftwidth = 0
+expandtab = false
+
+[languages.rust]
+shiftwidth = 2
+
+[languages.javascript]
+tabstop = 6
+"#,
+        )
+        .unwrap();
+        let mut editor = test_editor(80, 12);
+        editor.buffer_manager[0] = Buffer::new(Some("first.rs".into()), "\t界".into());
+        let other = editor
+            .buffer_manager
+            .add_buffer(Buffer::new(Some("second.js".into()), "\t界".into()));
+        editor.set_language_reload_source(path, vec!["languages.rust.tabstop=10".into()]);
+        editor.reload_languages().await.unwrap();
+
+        let rust = editor.indentation_for_buffer_index(0);
+        assert_eq!(
+            (rust.tab_width, rust.shift_width, rust.expand_tab),
+            (10, 2, false)
+        );
+        assert_eq!(grapheme_to_column_with_tabs("\t界", 2, &rust.tab_stops), 12);
+        let js = editor.indentation_for_buffer_index(other);
+        assert_eq!((js.tab_width, js.shift_width, js.expand_tab), (6, 6, false));
     }
 
     #[tokio::test]
@@ -37852,7 +33528,7 @@ builtin = "rust"
                 .await
                 .unwrap();
         }
-        assert_eq!(editor.command, "Service enable local");
+        assert_eq!(editor.command.text(), "Service enable local");
         assert!(collect_print_requests().is_empty());
         assert_eq!(editor.last_error, None);
 
@@ -37899,7 +33575,7 @@ builtin = "rust"
             )
             .await
             .unwrap();
-        assert_eq!(editor.command, "Agent");
+        assert_eq!(editor.command.text(), "Agent");
 
         editor
             .process_editor_event(
@@ -37910,7 +33586,7 @@ builtin = "rust"
             )
             .await
             .unwrap();
-        assert_eq!(editor.command, "AgentInspect");
+        assert_eq!(editor.command.text(), "AgentInspect");
 
         editor.test_set_commandline(Mode::Command, "ag");
         editor
@@ -37922,7 +33598,7 @@ builtin = "rust"
             )
             .await
             .unwrap();
-        assert_eq!(editor.command, "ag");
+        assert_eq!(editor.command.text(), "ag");
     }
 
     #[tokio::test]
@@ -37961,10 +33637,10 @@ builtin = "rust"
         );
         assert!(render_text_rows(&buffer)[9].contains("hello from colon plugin"));
 
-        editor.wrap = false;
+        editor.window_mut().wrap = false;
         enter_colon_command(&mut editor, &mut buffer, &mut runtime, "wrap").await;
 
-        assert!(editor.wrap);
+        assert!(editor.window().wrap);
         assert_ne!(
             editor.last_error.as_deref(),
             Some("plugin shadowed built-in")
@@ -37989,8 +33665,9 @@ builtin = "rust"
         )
         .unwrap();
         editor.test_disable_terminal_output();
-        editor.vtop = 28;
-        editor.cy = 3;
+        let focused = editor.window_mut();
+        focused.vtop = 28;
+        focused.cy = 3;
         let mut buffer = RenderBuffer::new(40, 10, &Style::default());
         let mut runtime = Runtime::new();
 
@@ -39062,7 +34739,7 @@ builtin = "rust"
         };
 
         assert_eq!(
-            detached_input_to_crossterm(crate::headless::InputEvent::Mouse { event: mouse }),
+            detached_input_to_crossterm(crate::session_ipc::InputEvent::Mouse { event: mouse }),
             Event::Mouse(mouse)
         );
     }
@@ -39193,7 +34870,7 @@ builtin = "rust"
             assert_eq!(inactive.c, ' ');
 
             let pressed = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Down(MouseButton::Left),
                         column: start.0,
@@ -39222,7 +34899,7 @@ builtin = "rust"
             }));
 
             let dragged = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Drag(MouseButton::Left),
                         column: end.0,
@@ -39239,7 +34916,7 @@ builtin = "rust"
             assert!(dragged.revision > pressed.revision);
 
             let released = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Up(MouseButton::Left),
                         column: end.0,
@@ -39304,7 +34981,7 @@ builtin = "rust"
             assert_eq!(inactive.c, expected_glyph);
 
             let pressed = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Down(MouseButton::Left),
                         column: start.0,
@@ -39326,7 +35003,7 @@ builtin = "rust"
             }));
 
             let dragged = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Drag(MouseButton::Left),
                         column: end.0,
@@ -39342,7 +35019,7 @@ builtin = "rust"
             assert_eq!(moved.style.fg, Some(accent));
 
             let released = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Up(MouseButton::Left),
                         column: end.0,
@@ -39392,7 +35069,7 @@ builtin = "rust"
             let mut core = DetachedEditorCore::new(editor).await.unwrap();
 
             let pressed = core
-                .input(crate::headless::InputEvent::Mouse {
+                .input(crate::session_ipc::InputEvent::Mouse {
                     event: MouseEvent {
                         kind: MouseEventKind::Down(MouseButton::Left),
                         column: 20,
@@ -39447,7 +35124,7 @@ builtin = "rust"
         assert!(resized.cursor.1 < 14);
 
         let pasted = core
-            .input(crate::headless::InputEvent::Paste {
+            .input(crate::session_ipc::InputEvent::Paste {
                 text: "\r\ninclude 漢字 and 👨‍👩‍👧\r\nTAIL".to_string(),
             })
             .await
@@ -39460,7 +35137,7 @@ builtin = "rust"
 
     #[tokio::test]
     async fn detached_composer_preserves_newline_modifiers_and_does_not_resubmit_repeats() {
-        use crate::headless::{InputEvent, KeyCode as DetachedKey, KeyKind, KeyModifier};
+        use crate::session_ipc::{InputEvent, KeyCode as DetachedKey, KeyKind, KeyModifier};
 
         drain_plugin_requests();
         let mut core = DetachedEditorCore::new(test_editor(/*width*/ 80, /*height*/ 24))
@@ -39769,10 +35446,7 @@ builtin = "rust"
         let mut buffer =
             RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
         let mut runtime = Runtime::new();
-        runtime
-            .load_plugin("fidget", include_str!("../plugins/fidget.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("fidget").await.unwrap();
         editor
             .service_background(&mut buffer, &mut runtime)
             .await
@@ -39879,10 +35553,10 @@ builtin = "rust"
             agent.emit_update("session-1", &index.to_string());
         }
 
-        core.input(crate::headless::InputEvent::Key {
-            code: crate::headless::KeyCode::Character('l'),
+        core.input(crate::session_ipc::InputEvent::Key {
+            code: crate::session_ipc::KeyCode::Character('l'),
             modifiers: Vec::new(),
-            key_kind: crate::headless::KeyKind::Press,
+            key_kind: crate::session_ipc::KeyKind::Press,
         })
         .await
         .unwrap();
@@ -40005,30 +35679,25 @@ builtin = "rust"
     async fn editor_recording_agent_losses() -> (Editor, Runtime, tempfile::TempDir) {
         drain_plugin_requests();
         let root = tempfile::tempdir().unwrap();
-        let plugin = root.path().join("agent-loss-recorder.hk");
+        let plugin = root.path().join("agent-loss-recorder.lua");
         std::fs::write(
             &plugin,
             r#"
-                pub fn activate() {
-                    red::state_set("trace", "");
-                    red::on("agent:update", update);
-                    red::on("agent:session_lost", lost);
-                }
-
-                fn update(event: Json) {
-                    red::state_set("trace", red::string(red::state("trace"), "") + "update;");
-                }
-
-                fn lost(event: Json) {
-                    red::state_set(
-                        "trace",
-                        red::string(red::state("trace"), "")
-                            + "lost[" + red::string(event.session_id, "-")
-                            + "|" + red::string(event.prompt, "-")
-                            + "|" + red::string(event.message, "-") + "];"
-                    );
-                    red::execute("Print", red::string(red::state("trace"), ""));
-                }
+                local red = require("red")
+                red.state.trace = ""
+                red.on("agent:update", function()
+                    red.state.trace = red.state.trace .. "update;"
+                end)
+                red.on("agent:prompts_returned", function(_, event)
+                    red.state.trace = red.state.trace .. "returned[" .. event.session_id .. "];"
+                end)
+                red.on("agent:session_lost", function(_, event)
+                    red.state.trace = red.state.trace .. "lost["
+                        .. red.util.text(event.session_id, "-") .. "|"
+                        .. red.util.text(event.prompt, "-") .. "|"
+                        .. red.util.text(event.message, "-") .. "];"
+                    red.ui.message(red.state.trace)
+                end)
             "#,
         )
         .unwrap();
@@ -40294,16 +35963,39 @@ builtin = "rust"
         );
         // A rejected stop leaves the turn running, so the prompt keeps waiting.
         agent.emit_cancel_failed("session-1", "interrupt rejected");
+        // The next tool can arrive before Red consumes the rejection.
+        let root = tempfile::tempdir().unwrap();
+        editor.test_set_agent_root(root.path());
+        let (sender, requests) = editor_tool_channel(1);
+        editor.agent_manager.set_tool_requests(requests);
+        let (response, mut result) = tokio::sync::oneshot::channel();
+        sender
+            .send(PendingEditorTool {
+                request: EditorToolRequest {
+                    session_id: crate::agent_backend::ids::SessionId::from_raw("session-1".into()),
+                    turn: editor.agent_manager.live_turn("session-1"),
+                    call: EditorToolCall::GetEditorState {},
+                },
+                response: response.into(),
+            })
+            .await
+            .unwrap();
         editor
             .service_background(&mut buffer, &mut runtime)
             .await
             .unwrap();
+        editor
+            .service_background(&mut buffer, &mut runtime)
+            .await
+            .unwrap();
+        assert!(result.try_recv().unwrap().is_ok());
         assert_eq!(
             agent.commands(),
             [],
             "a failed cancel must not release the held follow-up"
         );
         assert!(editor.agent_manager.is_session_busy("session-1"));
+        assert!(editor.agent_manager.is_session_active("session-1"));
 
         agent.emit_completed("session-1", "interrupted");
         editor
@@ -40318,47 +36010,7 @@ builtin = "rust"
 
     #[tokio::test]
     async fn a_lost_session_returns_its_prompts_and_leaves_the_others_running() {
-        drain_plugin_requests();
-        let plugin_root = tempfile::tempdir().unwrap();
-        let plugin = plugin_root.path().join("session-loss-recorder.hk");
-        std::fs::write(
-            &plugin,
-            r#"
-                pub fn activate() {
-                    red::state_set("trace", "");
-                    red::on("agent:prompts_returned", returned);
-                    red::on("agent:session_lost", lost);
-                }
-
-                fn returned(event: Json) {
-                    red::state_set(
-                        "trace",
-                        red::string(red::state("trace"), "")
-                            + "returned:" + red::string(event.session_id, "") + ","
-                    );
-                }
-
-                fn lost(event: Json) {
-                    red::execute(
-                        "Print",
-                        red::string(red::state("trace"), "")
-                            + "lost:" + red::string(event.session_id, "")
-                            + ":" + red::string(event.message, "")
-                    );
-                }
-            "#,
-        )
-        .unwrap();
-        let mut editor = test_editor(/*width*/ 80, /*height*/ 24);
-        let mut runtime = Runtime::new();
-        editor
-            .plugin_registry
-            .add("session_loss_recorder", plugin.to_string_lossy().as_ref());
-        editor
-            .plugin_registry
-            .initialize(&mut runtime)
-            .await
-            .unwrap();
+        let (mut editor, mut runtime, _root) = editor_recording_agent_losses().await;
         let agent = AgentTestHandle::install(&mut editor);
         editor.agent_manager.mark_session_active("doomed");
         editor.agent_manager.begin_stopping("doomed");
@@ -40381,7 +36033,7 @@ builtin = "rust"
 
         assert_eq!(
             editor.last_error.as_deref(),
-            Some("returned:doomed,lost:doomed:the session crashed")
+            Some("returned[doomed];lost[doomed|-|the session crashed];")
         );
         assert!(editor.agent_manager.is_running());
         assert!(!editor.agent_manager.is_session_active("doomed"));
@@ -40399,7 +36051,7 @@ builtin = "rust"
         let revision = core.revision;
 
         let first = core
-            .input(crate::headless::InputEvent::PasteChunk {
+            .input(crate::session_ipc::InputEvent::PasteChunk {
                 text: "large ".to_string(),
                 final_chunk: false,
             })
@@ -40409,7 +36061,7 @@ builtin = "rust"
         assert!(first.lines.is_empty());
 
         let completed = core
-            .input(crate::headless::InputEvent::PasteChunk {
+            .input(crate::session_ipc::InputEvent::PasteChunk {
                 text: "paste".to_string(),
                 final_chunk: true,
             })
@@ -40422,7 +36074,11 @@ builtin = "rust"
 
         core.editor.mode = Mode::Normal;
         core.editor
-            .undo_transaction(&mut core.render_buffer, &mut core.runtime)
+            .replay_transaction(
+                crate::undo::HistoryDirection::Undo,
+                &mut core.render_buffer,
+                &mut core.runtime,
+            )
             .await
             .unwrap();
         let undone = core.finish_render().unwrap();
@@ -40590,7 +36246,7 @@ builtin = "rust"
     fn rpc_document_identity_survives_reindexing_and_rejects_conflicts() {
         let mut editor = test_editor(/*width*/ 80, /*height*/ 24);
         let first_id = editor.current_buffer().id().as_u64().to_string();
-        editor.buffer_manager.add_buffer(Buffer::new(
+        editor.add_test_buffer(Buffer::new(
             Some("second.txt".to_string()),
             "second".to_string(),
         ));
@@ -40664,7 +36320,7 @@ builtin = "rust"
             )
             .unwrap();
         assert_eq!(inactive["selection"], Value::Null);
-        editor.buffer_manager.set_active_index(0);
+        editor.select_buffer(0);
 
         editor.capture_last_visual_selection();
         editor.mode = Mode::Normal;
@@ -40773,17 +36429,19 @@ builtin = "rust"
         assert_eq!(editor.current_buffer().file, None);
         assert!(editor.current_buffer().is_dirty());
         assert!(editor
-            .save_as_action(saved.to_str().unwrap(), &mut render_buffer, &mut runtime)
+            .save_action(
+                Some(saved.to_str().unwrap()),
+                false,
+                &mut render_buffer,
+                &mut runtime
+            )
             .await
             .unwrap());
         assert_eq!(std::fs::read_to_string(&saved).unwrap(), "{\"value\":1}\n");
         assert!(!editor.current_buffer().is_dirty());
 
         let buffer = editor.current_buffer_mut();
-        let mut history = std::mem::take(&mut buffer.undo_history);
-        history.undo(buffer).unwrap();
-        buffer.undo_history = history;
-        buffer.refresh_dirty();
+        buffer.replay(crate::undo::HistoryDirection::Undo).unwrap();
 
         assert_eq!(editor.current_buffer().contents(), "\n");
         assert!(editor.current_buffer().is_dirty());
@@ -40920,13 +36578,13 @@ builtin = "rust"
             .unwrap()
             .buffer_index = 1;
         editor.mode = Mode::Insert;
-        editor.cx = 1;
-        editor.cy = 1;
-        editor.vtop = 5;
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cx = 1;
+        focused.cy = 1;
+        focused.vtop = 5;
         editor.begin_transaction("insert");
         let active_id = editor.current_buffer().id();
-        let active_view = (editor.cx, editor.cy, editor.vtop);
+        let active_view = (editor.window().cx, editor.window().cy, editor.window().vtop);
         assert_eq!(editor.current_buffer().revision(), revision);
         let rejected = request!(plugin::rpc::DOCUMENT_APPLY_METHOD, apply.clone())
             .await
@@ -40949,7 +36607,10 @@ builtin = "rust"
             1
         );
         assert_eq!(editor.current_buffer().id(), active_id);
-        assert_eq!((editor.cx, editor.cy, editor.vtop), active_view);
+        assert_eq!(
+            (editor.window().cx, editor.window().cy, editor.window().vtop),
+            active_view
+        );
         assert!(editor.transaction_active());
         assert_eq!(editor.buffer_manager[0].contents(), "world");
 
@@ -40970,7 +36631,10 @@ builtin = "rust"
             1
         );
         assert_eq!(editor.current_buffer().id(), active_id);
-        assert_eq!((editor.cx, editor.cy, editor.vtop), active_view);
+        assert_eq!(
+            (editor.window().cx, editor.window().cy, editor.window().vtop),
+            active_view
+        );
         assert!(editor.transaction_active());
         assert_eq!(editor.buffer_manager[0].contents(), "hello");
     }
@@ -41847,10 +37511,10 @@ builtin = "rust"
             )
             .unwrap();
             editor.splash_dismissed = true;
-            editor.cx = cursor.0;
-            editor.cy = cursor.1;
+            let focused = editor.window_mut();
+            focused.cx = cursor.0;
+            focused.cy = cursor.1;
             editor.refresh_cursor_goal();
-            editor.sync_to_window();
             let mut buffer =
                 RenderBuffer::new(/*width*/ 60, /*height*/ 12, &Style::default());
             editor.render(&mut buffer).unwrap();
@@ -41868,7 +37532,7 @@ builtin = "rust"
             let window = self.editor.window_manager.active_window().unwrap();
             CursorObservation {
                 mode: self.editor.mode,
-                logical: (self.editor.cx, self.editor.buffer_line()),
+                logical: (self.editor.window().cx, self.editor.buffer_line()),
                 window: (
                     window.cx,
                     window.cy,
@@ -41886,11 +37550,11 @@ builtin = "rust"
         fn assert_synchronized(&self, label: &str) {
             let observation = self.observation();
             let expected_window = (
-                self.editor.cx,
-                self.editor.cy,
-                self.editor.vtop,
-                self.editor.vleft,
-                self.editor.skipcol,
+                self.editor.window().cx,
+                self.editor.window().cy,
+                self.editor.window().vtop,
+                self.editor.window().vleft,
+                self.editor.window().skipcol,
             );
             assert_eq!(
                 observation.window, expected_window,
@@ -41980,7 +37644,7 @@ builtin = "rust"
 
         fn assert_cursor(&self, expected: (usize, usize), label: &str) {
             assert_eq!(
-                (self.editor.cx, self.editor.buffer_line()),
+                (self.editor.window().cx, self.editor.buffer_line()),
                 expected,
                 "logical cursor mismatch after {label}: {:?}",
                 self.observation()
@@ -42051,7 +37715,7 @@ builtin = "rust"
     }
 
     #[tokio::test]
-    async fn visual_block_replay_preserves_terminal_frame_and_primary_cursor() {
+    async fn visual_block_insert_publishes_secondary_rows_on_escape() {
         let mut harness = RenderedCursorHarness::new("one\ntwo\nthree\nfour", (0, 0));
 
         harness
@@ -42067,27 +37731,16 @@ builtin = "rust"
         harness.press_char('I').await;
         harness.press_char('X').await;
 
-        let committed_terminal_frame = harness
-            .editor
-            .previous_render_buffer
-            .clone()
-            .expect("the primary block insertion should be rendered");
-        let primary_cursor = harness.editor.cursor_snapshot();
-
-        harness
-            .editor
-            .execute(
-                &Action::InsertBlock,
-                &mut harness.buffer,
-                &mut harness.runtime,
-            )
-            .await
-            .unwrap();
-
+        assert_eq!(
+            harness.editor.current_buffer().contents(),
+            "Xone\ntwo\nthree\nfour"
+        );
+        harness.escape().await;
         assert_eq!(
             harness.editor.current_buffer().contents(),
             "Xone\nXtwo\nXthree\nXfour"
         );
+        harness.assert_cursor((0, 0), "returning to the first selected column");
         assert_eq!(
             harness
                 .editor
@@ -42095,13 +37748,7 @@ builtin = "rust"
                 .as_ref()
                 .unwrap()
                 .cells,
-            committed_terminal_frame.cells,
-            "hidden block replay must not claim its scratch frame was written to the terminal"
-        );
-        assert_eq!(
-            harness.editor.cursor_snapshot(),
-            primary_cursor,
-            "block replay must return to the cursor used for the primary insertion"
+            harness.buffer.cells
         );
     }
 
@@ -42258,8 +37905,8 @@ builtin = "rust"
     #[tokio::test]
     async fn bundled_insert_keys_exit_immediately_at_the_entry_cursor() {
         let cases = [
-            ('i', "hello", (2, 0), (2, 0)),
-            ('I', "    hello", (8, 0), (4, 0)),
+            ('i', "hello", (2, 0), (1, 0)),
+            ('I', "    hello", (8, 0), (3, 0)),
             ('a', "hello", (2, 0), (2, 0)),
             ('A', "hello", (2, 0), (4, 0)),
             ('o', "    one\nnext", (2, 0), (0, 1)),
@@ -42900,7 +38547,13 @@ builtin = "rust"
             format!("{}\n", "x".repeat(MAX_HIGHLIGHT_SLICE_BYTES + 1)),
         );
         editor.begin_search(SearchDirection::Forward);
-        editor.active_search.as_mut().unwrap().draft = "x".to_string();
+        editor
+            .active_search
+            .as_mut()
+            .unwrap()
+            .draft
+            .replace("x".into(), vimlet::ByteOffset(1))
+            .unwrap();
 
         editor.update_search_preview();
 
@@ -43173,6 +38826,28 @@ builtin = "rust"
     }
 
     #[test]
+    fn fish_viewport_after_a_multiline_string_highlights_the_command_and_its_argument() {
+        let mut editor = rust_test_editor(1, 100, 10);
+        let source = format!(
+            "set query 'query {{\n{}}}'\nrun_task \"$path\"\n",
+            "    field\n".repeat(12)
+        );
+        editor.buffer_manager[0] = Buffer::new(Some("script.fish".into()), source);
+
+        // A four-line lookback from run_task would start inside the query.
+        let spans = editor.viewport_highlight_spans(0, 14, 4).unwrap();
+        for (token, start, scope) in [("run_task", 0, "function"), ("\"$path\"", 9, "string")] {
+            let color = editor.theme.get_style(scope).unwrap().fg;
+            assert!(
+                spans.iter().any(|span| span.start == start
+                    && span.end == start + token.len()
+                    && span.style.fg == color),
+                "{token} should use the {scope} color"
+            );
+        }
+    }
+
+    #[test]
     fn yaml_highlighting_keeps_document_context_after_an_edit() {
         let contents = r#"jobs:
   test:
@@ -43334,6 +39009,63 @@ builtin = "rust"
             .all(|row| row["text"].as_str() == Some("")));
     }
 
+    #[tokio::test]
+    async fn indent_guides_follow_variable_shift_stops_and_refresh_when_they_change() {
+        drain_plugin_requests();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let mut editor = test_editor(80, 24);
+        editor.set_language_reload_source(path.clone(), Vec::new());
+        editor.buffer_manager[0] = Buffer::new(
+            None,
+            "root\n \t        first\n\n\t\tsecond\n\t\t\tthird".into(),
+        );
+        editor.window_mut().cy = 2;
+        let mut screen = RenderBuffer::new(80, 24, &Style::default());
+        let mut runtime = Runtime::new();
+        for (shift_width, expected, column, deep) in [
+            (0, "│   │       ", 4, "│   │       │       "),
+            (4, "│   │   │   ", 8, "│   │   │   │   │   "),
+        ] {
+            std::fs::write(
+                &path,
+                format!("vartabstop = [4, 8]\nshiftwidth = {shift_width}\n"),
+            )
+            .unwrap();
+            editor
+                .execute(&Action::ReloadLanguages, &mut screen, &mut runtime)
+                .await
+                .unwrap();
+            let layout = editor.plugin_viewport_layout_payload();
+            if shift_width == 0 {
+                assert_eq!(layout["indentation"]["shift_stops"], json!([4, 12]));
+                runtime.load_bundled_plugin("indent_guides").await.unwrap();
+            } else {
+                assert_eq!(
+                    layout["indentation"],
+                    json!({"shift_width":4, "tab_width":4})
+                );
+            }
+            let Some(PluginRequest::SetDecorations { decorations, .. }) =
+                ACTION_DISPATCHER.try_recv_request()
+            else {
+                panic!("the guide geometry changed");
+            };
+            for row in 1..=4 {
+                let guide = decorations
+                    .iter()
+                    .find(|d| d.line == row && d.priority == 1)
+                    .unwrap();
+                assert_eq!(guide.text, if row == 4 { deep } else { expected });
+                let active = decorations
+                    .iter()
+                    .find(|d| d.line == row && d.priority == 1024)
+                    .unwrap();
+                assert_eq!(active.column, column);
+            }
+        }
+    }
+
     #[test]
     fn plugin_viewport_indentation_key_ignores_text_but_tracks_guide_geometry() {
         let config = Config::default();
@@ -43427,8 +39159,9 @@ builtin = "rust"
         let mut editor = Editor::with_size(lsp, 100, 30, config, theme, vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
 
-        editor.vtop = 7;
-        editor.cy = 13;
+        let focused = editor.window_mut();
+        focused.vtop = 7;
+        focused.cy = 13;
         let mut render_buffer = RenderBuffer::new(100, 30, &Style::default());
         editor.render(&mut render_buffer).unwrap();
 
@@ -43461,7 +39194,7 @@ builtin = "rust"
         let mut editor =
             Editor::with_size(lsp, 40, 8, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
-        editor.cx = 1;
+        editor.window_mut().cx = 1;
 
         let mut render_buffer = RenderBuffer::new(40, 8, &Style::default());
         editor.render(&mut render_buffer).unwrap();
@@ -43579,7 +39312,7 @@ builtin = "rust"
         let mut editor = rust_test_editor(40, 120, 20);
 
         let mut render_buffer = RenderBuffer::new(120, 20, &Style::default());
-        editor.cy = 5;
+        editor.window_mut().cy = 5;
         editor.render(&mut render_buffer).unwrap();
         let layout = editor.plugin_viewport_layout_payload();
         let content_start = layout["content_start"].as_u64().unwrap() as usize;
@@ -43592,7 +39325,7 @@ builtin = "rust"
         // Same-row motion (`w` within a line): the row appears twice in the
         // delta row list and must keep its styles.
         editor.last_rendered_cursor_position = Some((content_start, 5));
-        editor.cx = 3;
+        editor.window_mut().cx = 3;
         editor
             .render_cursor_motion_delta(&mut render_buffer)
             .unwrap();
@@ -43604,8 +39337,9 @@ builtin = "rust"
         // Upward motion (`k`/`b`): the delta rows arrive in decreasing order;
         // the upper row must still be styled.
         editor.last_rendered_cursor_position = Some((content_start, 10));
-        editor.cy = 5;
-        editor.cx = 0;
+        let focused = editor.window_mut();
+        focused.cy = 5;
+        focused.cx = 0;
         editor
             .render_cursor_motion_delta(&mut render_buffer)
             .unwrap();
@@ -43722,7 +39456,7 @@ builtin = "rust"
         );
         let mut editor = Editor::with_size(lsp, 30, 8, config, theme, vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         let mut render_buffer = RenderBuffer::new(30, 8, &Style::default());
 
         editor.render(&mut render_buffer).unwrap();
@@ -43825,7 +39559,7 @@ builtin = "rust"
         let generation_before_motion = editor.render_generation;
 
         editor
-            .play_macro('a', &mut render_buffer, &mut runtime)
+            .play_macro('a', 1, &mut render_buffer, &mut runtime)
             .await
             .unwrap();
 
@@ -43854,7 +39588,7 @@ builtin = "rust"
     #[test]
     fn bracket_matching_highlights_multiline_partner_in_active_window() {
         let mut editor = bracket_test_editor("if ready {\n    work();\n}", 40, 8);
-        editor.cx = 9;
+        editor.window_mut().cx = 9;
         let mut render_buffer = RenderBuffer::new(40, 8, &Style::default());
 
         editor.render(&mut render_buffer).unwrap();
@@ -43889,8 +39623,9 @@ builtin = "rust"
             let surface_bg = editor.last_rendered_cursor_surface.as_ref().unwrap().bg;
 
             for column in [1, 2, 3] {
-                editor.cx = column;
-                editor.cursor_goal = CursorGoal::DisplayCol(column);
+                let focused = editor.window_mut();
+                focused.cx = column;
+                focused.cursor_goal = CursorGoal::DisplayCol(column);
                 editor
                     .render_cursor_motion_delta(&mut render_buffer)
                     .unwrap();
@@ -43975,7 +39710,7 @@ builtin = "rust"
     async fn insert_mode_bracket_matching_tracks_the_delimiter_before_the_cursor() {
         let mut editor = bracket_test_editor("(", 30, 8);
         editor.mode = Mode::Insert;
-        editor.cx = 1;
+        editor.window_mut().cx = 1;
         let mut render_buffer = RenderBuffer::new(30, 8, &Style::default());
         let mut runtime = Runtime::new();
 
@@ -44033,7 +39768,7 @@ builtin = "rust"
     fn insert_mode_bracket_matching_prefers_the_delimiter_under_the_cursor() {
         let mut editor = bracket_test_editor("([])", 30, 8);
         editor.mode = Mode::Insert;
-        editor.cx = 1;
+        editor.window_mut().cx = 1;
 
         assert_eq!(
             editor.matching_bracket_positions(),
@@ -44042,7 +39777,7 @@ builtin = "rust"
 
         let mut editor = bracket_test_editor("()[", 30, 8);
         editor.mode = Mode::Insert;
-        editor.cx = 2;
+        editor.window_mut().cx = 2;
 
         assert_eq!(
             editor.matching_bracket_positions(),
@@ -44055,8 +39790,9 @@ builtin = "rust"
     fn insert_mode_bracket_matching_does_not_cross_a_line_boundary() {
         let mut editor = bracket_test_editor("()\ntext", 30, 8);
         editor.mode = Mode::Insert;
-        editor.cy = 1;
-        editor.cx = 0;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 0;
 
         assert_eq!(editor.matching_bracket_positions(), None);
     }
@@ -44064,7 +39800,7 @@ builtin = "rust"
     #[test]
     fn bracket_matching_respects_tabs_and_wrapped_lines() {
         let mut editor = bracket_test_editor("\t[abcdefghijklmnopqrstuvwxyz0123456789]", 18, 8);
-        editor.cx = 1;
+        editor.window_mut().cx = 1;
         let mut render_buffer = RenderBuffer::new(18, 8, &Style::default());
 
         editor.render(&mut render_buffer).unwrap();
@@ -44098,8 +39834,9 @@ builtin = "rust"
         let highlighted = render_buffer.cells[partner_index].style.bg;
         assert_ne!(highlighted, editor.theme.style.bg);
 
-        editor.cy = 1;
-        editor.cx = 4;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 4;
         editor
             .render_cursor_motion_delta(&mut render_buffer)
             .unwrap();
@@ -44126,8 +39863,9 @@ builtin = "rust"
         let second_index = editor.window_to_terminal_y(window, second.1) * render_buffer.width
             + editor.window_to_terminal_x(window, second.0);
 
-        editor.cy = 2;
-        editor.cx = 0;
+        let focused = editor.window_mut();
+        focused.cy = 2;
+        focused.cx = 0;
         editor
             .render_cursor_motion_delta(&mut render_buffer)
             .unwrap();
@@ -44153,7 +39891,7 @@ builtin = "rust"
             render_buffer.cells
         );
 
-        editor.cx = 1;
+        editor.window_mut().cx = 1;
         editor
             .render_cursor_motion_delta(&mut render_buffer)
             .unwrap();
@@ -44288,8 +40026,9 @@ builtin = "rust"
 
         // Select the wrapped line line-wise; render_overlays derives the
         // selection rect from selection_start and the cursor.
-        editor.cy = 1;
-        editor.cx = 0;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 0;
         editor.mode = Mode::VisualLine;
         editor.selection_start = Some(Point::new(0, 1));
 
@@ -44588,7 +40327,7 @@ builtin = "rust"
                             grapheme_to_column_with_tabs(
                                 trim_line_ending(text),
                                 column,
-                                editor.active_tab_width(),
+                                editor.active_tab_stops(),
                             )
                         })
                         .unwrap_or(column);
@@ -44734,7 +40473,7 @@ builtin = "rust"
                     .map(|text| {
                         display_width_with_tabs(
                             Editor::leading_indentation_text(text),
-                            editor.indentation().tab_width.max(1),
+                            editor.active_tab_stops(),
                         )
                     })
                     .unwrap_or_default();
@@ -45298,8 +41037,9 @@ builtin = "rust"
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
         editor.mode = Mode::Insert;
-        editor.cy = 1;
-        editor.cx = "print(\"vocab_size:\", v".chars().count();
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = "print(\"vocab_size:\", v".chars().count();
 
         let items = editor.buffer_completion_items();
         let item = items
@@ -45321,8 +41061,9 @@ builtin = "rust"
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
         editor.mode = Mode::Insert;
-        editor.cy = 1;
-        editor.cx = 2;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 2;
 
         let labels = editor
             .buffer_completion_items()
@@ -45342,7 +41083,7 @@ builtin = "rust"
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
         editor.mode = Mode::Insert;
-        editor.cx = "🙂 value".chars().count();
+        editor.window_mut().cx = "🙂 value".chars().count();
 
         let (prefix, range) = editor.completion_prefix().unwrap();
 
@@ -45361,7 +41102,7 @@ builtin = "rust"
         ];
         let mut editor = Editor::with_size(lsp, 60, 12, config, Theme::default(), buffers).unwrap();
         editor.mode = Mode::Insert;
-        editor.cx = 3;
+        editor.window_mut().cx = 3;
 
         let items = editor.buffer_completion_items();
 
@@ -45376,8 +41117,9 @@ builtin = "rust"
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
         editor.mode = Mode::Insert;
-        editor.cy = 1;
-        editor.cx = "🙂 vo".chars().count();
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = "🙂 vo".chars().count();
 
         let items = editor.buffer_completion_items();
         let edit = items
@@ -45409,13 +41151,13 @@ builtin = "rust"
         let source_uri = editor.current_buffer().uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             41,
-            PendingLspEdit {
-                buffer_id: editor.current_buffer().id(),
-                revision: editor.current_buffer().revision(),
-                uri: source_uri.clone(),
-            },
+            PendingLspEdit::new(
+                editor.current_buffer().id(),
+                editor.current_buffer().revision(),
+                source_uri.clone(),
+            ),
         );
-        editor.buffer_manager.set_active_index(1);
+        editor.select_buffer(1);
         let response = InboundMessage::Message(ResponseMessage {
             id: 41,
             result: serde_json::json!([{ "label": "value" }]),
@@ -45553,9 +41295,8 @@ builtin = "rust"
             Editor::with_size(lsp, 80, 24, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
         editor.mode = Mode::Insert;
-        editor.cx = "torch.man".chars().count();
+        editor.window_mut().cx = "torch.man".chars().count();
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
         editor
     }
 
@@ -45879,9 +41620,8 @@ builtin = "rust"
             Editor::with_size(lsp, 80, 24, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
         editor.mode = Mode::Insert;
-        editor.cx = "torch.man".chars().count();
+        editor.window_mut().cx = "torch.man".chars().count();
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
 
         let mut stale_item = completion_item("manual_seed");
         stale_item.source = Some(LspRequestSource {
@@ -46306,9 +42046,8 @@ builtin = "rust"
             Editor::with_size(lsp, 40, 10, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
         editor.mode = Mode::Insert;
-        editor.cx = 3;
+        editor.window_mut().cx = 3;
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
 
         let mut completion = CompletionUI::new();
         completion.show(vec![completion_item("getattr")], 0, 0);
@@ -46342,7 +42081,7 @@ builtin = "rust"
 
         assert!(editor.current_dialog.is_none());
         assert_eq!(editor.current_buffer().contents(), "get(\"something\")\n");
-        assert_eq!((editor.cx, editor.buffer_line()), (0, 1));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (0, 1));
     }
 
     #[tokio::test]
@@ -46357,9 +42096,8 @@ builtin = "rust"
             Editor::with_size(lsp, 40, 10, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
         editor.mode = Mode::Insert;
-        editor.cx = "torch.manual_seed(1337".chars().count();
+        editor.window_mut().cx = "torch.manual_seed(1337".chars().count();
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
 
         let mut completion = CompletionUI::new();
         completion.show(vec![completion_item("manual_seed")], 0, 0);
@@ -46427,8 +42165,7 @@ builtin = "rust"
             )
             .await
             .unwrap();
-        editor.cx += 1;
-        editor.sync_to_window();
+        editor.window_mut().cx += 1;
         let (completion_x, completion_y) = editor.render_cursor_position().unwrap();
         let mut completion = CompletionUI::new();
         completion.show(vec![completion_item("alpha")], completion_x, completion_y);
@@ -46463,7 +42200,7 @@ builtin = "rust"
         let buffer = Buffer::new(None, "config_file.as".to_string());
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
-        editor.cx = "config_file.as".chars().count();
+        editor.window_mut().cx = "config_file.as".chars().count();
 
         let request = crate::lsp::Request {
             id: 1,
@@ -46496,7 +42233,7 @@ builtin = "rust"
         let buffer = Buffer::new(None, "print(\"x shape:\", xb".to_string());
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
-        editor.cx = "print(\"x shape:\", xb".chars().count();
+        editor.window_mut().cx = "print(\"x shape:\", xb".chars().count();
         let response = ResponseMessage {
             id: 1,
             result: serde_json::Value::Null,
@@ -46525,7 +42262,7 @@ builtin = "rust"
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
         editor.mode = Mode::Insert;
-        editor.cx = 2;
+        editor.window_mut().cx = 2;
         let response = InboundMessage::Message(ResponseMessage {
             id: 1,
             result: serde_json::json!([
@@ -46558,7 +42295,7 @@ builtin = "rust"
         let buffer = Buffer::new(None, "😀 config.as".to_string());
         let mut editor =
             Editor::with_size(lsp, 60, 12, config, Theme::default(), vec![buffer]).unwrap();
-        editor.cx = "😀 config.as".graphemes(true).count();
+        editor.window_mut().cx = "😀 config.as".graphemes(true).count();
         let response = ResponseMessage {
             id: 1,
             result: serde_json::Value::Null,
@@ -46681,8 +42418,7 @@ builtin = "rust"
             Some(file.to_string_lossy().into_owned()),
             "impl App {\n    fn render() {\n        work();\n    }\n}\n".into(),
         )]);
-        editor.cy = 2;
-        editor.sync_to_window();
+        editor.window_mut().cy = 2;
         let windows = editor.plugin_windows_payload();
         let pending = pending_document_symbols(&editor, 0);
         let response = ResponseMessage {
@@ -46717,10 +42453,7 @@ builtin = "rust"
             "editor_info",
             json!({ "theme": { "style": { "bg": "#111111" } } }),
         );
-        runtime
-            .load_plugin("barbecue", include_str!("../plugins/barbecue.hk"))
-            .await
-            .unwrap();
+        runtime.load_bundled_plugin("barbecue").await.unwrap();
         let mut symbols_request = None;
         while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
             match request {
@@ -47531,7 +43264,7 @@ builtin = "rust"
             "first\nsecond\nthird".to_string(),
         )]);
         let uri = crate::lsp::file_uri(&file).unwrap();
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         editor.add_diagnostics(
             Some(&uri),
             &[
@@ -47583,7 +43316,7 @@ builtin = "rust"
             "first\nsecond\nthird".to_string(),
         )]);
         let uri = crate::lsp::file_uri(&file).unwrap();
-        editor.cy = 2;
+        editor.window_mut().cy = 2;
         editor.add_diagnostics(
             Some(&uri),
             &[line_diagnostic(
@@ -47658,25 +43391,25 @@ builtin = "rust"
             .execute(&Action::NextDiagnostic, &mut buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.buffer_line()), (1, 1));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (1, 1));
 
         editor
             .execute(&Action::NextDiagnostic, &mut buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.buffer_line()), (7, 1));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (7, 1));
 
         editor
             .execute(&Action::NextDiagnostic, &mut buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.buffer_line()), (0, 3));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (0, 3));
 
         editor
             .execute(&Action::NextDiagnostic, &mut buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.buffer_line()), (0, 3));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (0, 3));
         assert_eq!(
             editor.last_error.as_deref(),
             Some("No more valid diagnostics to move to")
@@ -47689,15 +43422,16 @@ builtin = "rust"
             .execute(&Action::PreviousDiagnostic, &mut buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.buffer_line()), (7, 1));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (7, 1));
     }
 
     #[tokio::test]
     async fn diagnostic_navigation_warns_without_diagnostics() {
         let mut editor =
             lsp_test_editor(vec![Buffer::new(None, "first\nsecond\nthird".to_string())]);
-        editor.cy = 1;
-        editor.cx = 2;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 2;
         let mut buffer = RenderBuffer::new(60, 12, &Style::default());
         let mut runtime = Runtime::new();
 
@@ -47710,7 +43444,7 @@ builtin = "rust"
             .await
             .unwrap();
 
-        assert_eq!((editor.cx, editor.buffer_line()), (2, 1));
+        assert_eq!((editor.window().cx, editor.buffer_line()), (2, 1));
         assert_eq!(
             editor.last_error.as_deref(),
             Some("No more valid diagnostics to move to")
@@ -48065,7 +43799,8 @@ builtin = "rust"
             ),
         ]);
 
-        let restored = Editor::buffers_from_session_snapshot(&editor.test_session_snapshot());
+        let snapshot = editor.test_session_snapshot();
+        let restored = Editor::buffers_from_session_snapshot(&snapshot);
 
         assert_eq!(restored.len(), 3);
         assert_eq!(restored[0].file.as_deref(), original.to_str());
@@ -48073,6 +43808,16 @@ builtin = "rust"
         assert_eq!(restored[1].contents(), "unsaved symlink\n");
         assert!(restored[2].file.is_none() && restored[2].is_dirty());
         assert_eq!(restored[2].contents(), "unsaved hardlink\n");
+
+        // Reporting follows the actual detached buffers even if their aliases disappear.
+        std::fs::remove_file(hardlink).unwrap();
+        let detached = std::collections::HashSet::from([restored[1].id(), restored[2].id()]);
+        let mut recovered = lsp_test_editor(restored);
+        recovered.restore_session_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            recovered.recovery_issue_buffers["recovery-duplicates"],
+            detached
+        );
     }
 
     #[tokio::test]
@@ -48206,11 +43951,7 @@ builtin = "rust"
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_edit_requests.insert(
             41,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, uri.clone()),
         );
         let message = InboundMessage::Message(ResponseMessage {
             id: 41,
@@ -48251,11 +43992,7 @@ builtin = "rust"
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_edit_requests.insert(
             42,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, uri.clone()),
         );
         editor.buffer_manager[0]
             .replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "dirty ");
@@ -48290,11 +44027,7 @@ builtin = "rust"
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_paste_formats.insert(
             43,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, uri.clone()),
         );
         let message = InboundMessage::Message(ResponseMessage {
             id: 43,
@@ -48334,11 +44067,7 @@ builtin = "rust"
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_paste_formats.insert(
             44,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, uri.clone()),
         );
         editor.buffer_manager[0]
             .replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "dirty ");
@@ -48484,11 +44213,7 @@ while True:
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_edit_requests.insert(
             43,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, uri.clone()),
         );
         editor.pending_code_action_request = Some(43);
         editor.current_dialog = Some(Box::new(editor.code_action_loading_picker()));
@@ -48575,11 +44300,11 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             43,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
+                uri.clone(),
+            ),
         );
         editor.pending_code_action_request = Some(43);
         editor.current_dialog = Some(Box::new(editor.code_action_loading_picker()));
@@ -48610,11 +44335,11 @@ while True:
         let path = root.path().join("index.rs");
         let mut editor = workspace_lsp_test_editor(root.path(), &path, "const unused = 1;");
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
-        let pending = PendingLspEdit {
-            buffer_id: editor.buffer_manager[0].id(),
-            revision: editor.buffer_manager[0].revision(),
-            uri: uri.clone(),
-        };
+        let pending = PendingLspEdit::new(
+            editor.buffer_manager[0].id(),
+            editor.buffer_manager[0].revision(),
+            uri.clone(),
+        );
         for id in [43, 44] {
             editor.pending_lsp_edit_requests.insert(id, pending.clone());
         }
@@ -48688,11 +44413,11 @@ while True:
         let path = root.path().join("red-partial-code-action.rs");
         let mut editor = workspace_lsp_test_editor(root.path(), &path, "const unused = 1;");
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
-        let pending = PendingLspEdit {
-            buffer_id: editor.buffer_manager[0].id(),
-            revision: editor.buffer_manager[0].revision(),
-            uri: uri.clone(),
-        };
+        let pending = PendingLspEdit::new(
+            editor.buffer_manager[0].id(),
+            editor.buffer_manager[0].revision(),
+            uri.clone(),
+        );
         for id in [43, 44] {
             editor.pending_lsp_edit_requests.insert(id, pending.clone());
         }
@@ -48742,11 +44467,11 @@ while True:
         let path = root.path().join("red-late-code-action.rs");
         let mut editor = workspace_lsp_test_editor(root.path(), &path, "const unused = 1;");
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
-        let pending = PendingLspEdit {
-            buffer_id: editor.buffer_manager[0].id(),
-            revision: editor.buffer_manager[0].revision(),
-            uri: uri.clone(),
-        };
+        let pending = PendingLspEdit::new(
+            editor.buffer_manager[0].id(),
+            editor.buffer_manager[0].revision(),
+            uri.clone(),
+        );
         for id in [43, 44] {
             editor.pending_lsp_edit_requests.insert(id, pending.clone());
         }
@@ -48801,21 +44526,21 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             43,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
+                uri.clone(),
+            ),
         );
         editor.pending_code_action_request = Some(43);
         editor.pending_code_action_requests = HashSet::from([43, 44]);
         editor.pending_lsp_edit_requests.insert(
             44,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
+                uri.clone(),
+            ),
         );
         editor.pending_lsp_revision_snapshots.insert(43, Vec::new());
         editor.pending_lsp_revision_snapshots.insert(44, Vec::new());
@@ -48874,11 +44599,11 @@ while True:
             let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
             editor.pending_lsp_edit_requests.insert(
                 43,
-                PendingLspEdit {
-                    buffer_id: editor.buffer_manager[0].id(),
-                    revision: editor.buffer_manager[0].revision(),
+                PendingLspEdit::new(
+                    editor.buffer_manager[0].id(),
+                    editor.buffer_manager[0].revision(),
                     uri,
-                },
+                ),
             );
             editor.pending_code_action_request = Some(43);
             editor.current_dialog = Some(Box::new(editor.code_action_loading_picker()));
@@ -49258,6 +44983,89 @@ while True:
         editor
     }
 
+    #[tokio::test]
+    async fn adjacent_workspace_edits_can_temporarily_form_a_crlf() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.rs");
+        let mut editor = lsp_test_editor(vec![Buffer::new(
+            Some(path.to_string_lossy().into_owned()),
+            "a\rb".into(),
+        )]);
+        let uri = editor.current_buffer().uri().unwrap().unwrap();
+        editor
+            .test_execute_production_action(Action::ApplyLspWorkspaceEdit {
+                documents: vec![LspDocumentEdit {
+                    uri: uri.clone(),
+                    version: None,
+                    edits: vec![
+                        lsp_edit((0, 0), (0, 2), "X"),
+                        lsp_edit((0, 2), (0, 2), "\n"),
+                    ],
+                }],
+                expected_revisions: Vec::new(),
+                command: None,
+                label: "format".into(),
+                source: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(editor.current_buffer().contents(), "X\nb");
+        editor
+            .test_execute_production_action(Action::Undo)
+            .await
+            .unwrap();
+        assert_eq!(editor.current_buffer().contents(), "a\rb");
+        editor
+            .test_execute_production_action(Action::Redo)
+            .await
+            .unwrap();
+        assert_eq!(editor.current_buffer().contents(), "X\nb");
+    }
+
+    #[tokio::test]
+    async fn a_workspace_edit_resumes_insert_mode_as_one_undo_group() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sample.rs");
+        let mut editor = lsp_test_editor(vec![Buffer::new(
+            Some(path.to_string_lossy().into_owned()),
+            "abc".into(),
+        )]);
+        editor.mode = Mode::Insert;
+        editor.begin_transaction("insert");
+        let uri = editor.current_buffer().uri().unwrap().unwrap();
+        let revision = editor.current_buffer().revision();
+        editor
+            .test_execute_production_action(Action::ApplyLspWorkspaceEdit {
+                documents: vec![LspDocumentEdit {
+                    uri: uri.clone(),
+                    version: None,
+                    edits: vec![lsp_edit((0, 2), (0, 3), "C")],
+                }],
+                expected_revisions: vec![(uri, revision)],
+                command: None,
+                label: "format".into(),
+                source: None,
+            })
+            .await
+            .unwrap();
+        for ch in ['x', 'y'] {
+            editor
+                .test_execute_production_action(Action::InsertCharAtCursorPos(ch))
+                .await
+                .unwrap();
+        }
+        assert_eq!(editor.current_buffer().contents(), "xyabC");
+        editor.commit_transaction(editor.cursor_snapshot());
+        editor.mode = Mode::Normal;
+        for expected in ["abC", "abc"] {
+            editor
+                .test_execute_production_action(Action::Undo)
+                .await
+                .unwrap();
+            assert_eq!(editor.current_buffer().contents(), expected);
+        }
+    }
+
     #[test]
     fn rename_response_creates_an_atomic_workspace_edit_action() {
         let root = tempfile::tempdir().unwrap();
@@ -49268,11 +45076,7 @@ while True:
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_edit_requests.insert(
             51,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, uri.clone()),
         );
         let response = InboundMessage::Message(ResponseMessage {
             id: 51,
@@ -49309,11 +45113,11 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             52,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
-                uri: uri.clone(),
-            },
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
+                uri.clone(),
+            ),
         );
         editor.buffer_manager[0]
             .replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "dirty ");
@@ -49352,11 +45156,7 @@ while True:
         let revision = editor.buffer_manager[0].revision();
         editor.pending_lsp_edit_requests.insert(
             59,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision,
-                uri: source_uri.clone(),
-            },
+            PendingLspEdit::new(editor.buffer_manager[0].id(), revision, source_uri.clone()),
         );
         editor
             .pending_lsp_revision_snapshots
@@ -49430,11 +45230,11 @@ while True:
         let second_revision = editor.buffer_manager[1].revision();
         editor.pending_lsp_edit_requests.insert(
             53,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: first_revision,
-                uri: first_uri.clone(),
-            },
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                first_revision,
+                first_uri.clone(),
+            ),
         );
         editor.pending_lsp_revision_snapshots.insert(
             53,
@@ -49729,19 +45529,16 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             61,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
-                uri: uri.clone(),
-            },
-        );
-        editor.pending_lsp_format_saves.insert(
-            61,
-            PendingLspFormatSave {
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
+                uri.clone(),
+            )
+            .with_save(PendingLspFormatSave {
                 save_as: None,
                 previous_file: None,
                 retry_invalid_edits: true,
-            },
+            }),
         );
         let response = InboundMessage::Message(ResponseMessage {
             id: 61,
@@ -49764,7 +45561,6 @@ while True:
         assert_eq!(editor.buffer_manager[0].contents(), "value\n");
         assert!(!editor.buffer_manager[0].is_dirty());
         assert!(editor.pending_lsp_edit_requests.is_empty());
-        assert!(editor.pending_lsp_format_saves.is_empty());
     }
 
     #[tokio::test]
@@ -49779,19 +45575,16 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             62,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
                 uri,
-            },
-        );
-        editor.pending_lsp_format_saves.insert(
-            62,
-            PendingLspFormatSave {
+            )
+            .with_save(PendingLspFormatSave {
                 save_as: None,
                 previous_file: None,
                 retry_invalid_edits: true,
-            },
+            }),
         );
         std::fs::write(&path, "external\n").unwrap();
         let response = InboundMessage::Message(ResponseMessage {
@@ -49819,7 +45612,6 @@ while True:
             .as_deref()
             .is_some_and(|error| error.contains("changed on disk")));
         assert!(editor.pending_lsp_edit_requests.is_empty());
-        assert!(editor.pending_lsp_format_saves.is_empty());
     }
 
     #[test]
@@ -49848,19 +45640,13 @@ while True:
         let queue = |editor: &mut Editor, id, retry_invalid_edits| {
             editor.pending_lsp_edit_requests.insert(
                 id,
-                PendingLspEdit {
-                    buffer_id,
-                    revision,
-                    uri: uri.clone(),
-                },
-            );
-            editor.pending_lsp_format_saves.insert(
-                id,
-                PendingLspFormatSave {
-                    save_as: None,
-                    previous_file: None,
-                    retry_invalid_edits,
-                },
+                PendingLspEdit::new(buffer_id, revision, uri.clone()).with_save(
+                    PendingLspFormatSave {
+                        save_as: None,
+                        previous_file: None,
+                        retry_invalid_edits,
+                    },
+                ),
             );
         };
 
@@ -49891,19 +45677,16 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             64,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
-                uri: uri.clone(),
-            },
-        );
-        editor.pending_lsp_format_saves.insert(
-            64,
-            PendingLspFormatSave {
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
+                uri.clone(),
+            )
+            .with_save(PendingLspFormatSave {
                 save_as: None,
                 previous_file: None,
                 retry_invalid_edits: true,
-            },
+            }),
         );
         let response = InboundMessage::Message(ResponseMessage {
             id: 64,
@@ -49983,7 +45766,7 @@ initialize = read_message()
 record(initialize)
 ready.write_text("ready")
 deadline = time.monotonic() + 10
-while not release.exists():
+while not release.exists() or not release.read_text():
     if time.monotonic() > deadline:
         sys.exit(2)
     time.sleep(0.005)
@@ -50140,7 +45923,10 @@ while True:
                         editor.test_execute_production_action(action).await.unwrap();
                     }
                 }
-                if editor.pending_lsp_format_saves.is_empty()
+                if editor
+                    .pending_lsp_edit_requests
+                    .values()
+                    .all(|edit| edit.save.is_none())
                     && std::fs::read_to_string(path).ok().as_deref() == Some(expected)
                 {
                     break;
@@ -50190,6 +45976,91 @@ while True:
         assert!(events.contains(&format!("textDocument/formatting {uri}")));
         assert_eq!(editor.buffer_manager[0].contents(), "value\n");
         assert!(!editor.buffer_manager[0].is_dirty());
+    }
+
+    #[tokio::test]
+    async fn wq_stays_open_when_a_synchronous_write_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let existing = root.path().join("existing");
+        std::fs::write(&source, "clean\n").unwrap();
+        std::fs::write(&existing, "another file\n").unwrap();
+        let buffer = Buffer::load_or_create(Some(source.to_string_lossy().into_owned()))
+            .await
+            .unwrap();
+        let mut editor = lsp_test_editor(vec![buffer]);
+        editor.config.formatting.on_save = false;
+        let mut frame = RenderBuffer::new(60, 12, &Style::default());
+        let mut runtime = Runtime::new();
+        for command in [
+            format!("wq {}", existing.display()),
+            format!("wq! {}", root.path().join("missing/file").display()),
+        ] {
+            let quit = editor
+                .execute(&Action::Command(command), &mut frame, &mut runtime)
+                .await
+                .unwrap();
+            assert!(
+                !quit,
+                "a failed write must keep the editor and its error visible"
+            );
+            assert!(editor.last_error.is_some());
+            assert_eq!(editor.current_buffer().file.as_deref(), source.to_str());
+        }
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "another file\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wq_waits_for_the_requested_write_even_when_the_buffer_is_clean() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("clean.rs");
+        std::fs::write(&path, "unformatted\n").unwrap();
+        let buffer = Buffer::load_or_create(Some(path.to_string_lossy().into_owned()))
+            .await
+            .unwrap();
+        let (mut editor, _, release, _) = delayed_formatter_editor(root.path(), buffer);
+        let mut frame = RenderBuffer::new(60, 12, &Style::default());
+        let mut runtime = Runtime::new();
+        let quit = editor
+            .execute(&Action::Command("wq".into()), &mut frame, &mut runtime)
+            .await
+            .unwrap();
+        assert!(!quit, "the event loop must service the pending write");
+        assert!(!editor.current_buffer().is_dirty());
+        std::fs::write(release, "release").unwrap();
+        complete_delayed_format_save(&mut editor, &path, "value\n").await;
+        assert!(editor.take_deferred_quit());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wq_to_another_path_cannot_quit_on_an_earlier_pending_write() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("original.rs");
+        let other = root.path().join("other.rs");
+        std::fs::write(&path, "original\n").unwrap();
+        let buffer = Buffer::load_or_create(Some(path.to_string_lossy().into_owned()))
+            .await
+            .unwrap();
+        let (mut editor, _, release, _) = delayed_formatter_editor(root.path(), buffer);
+        let mut frame = RenderBuffer::new(60, 12, &Style::default());
+        let mut runtime = Runtime::new();
+        for command in ["wq".into(), format!("wq {}", other.display())] {
+            assert!(!editor
+                .execute(&Action::Command(command), &mut frame, &mut runtime)
+                .await
+                .unwrap());
+        }
+        assert!(editor
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("already pending"));
+        std::fs::write(release, "release").unwrap();
+        complete_delayed_format_save(&mut editor, &path, "value\n").await;
+        assert!(!editor.take_deferred_quit());
+        assert!(!other.exists());
     }
 
     #[cfg(unix)]
@@ -50387,7 +46258,10 @@ while True:
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "value   \n");
         assert!(editor.buffer_manager[0].contents().starts_with('x'));
         assert!(editor.buffer_manager[0].is_dirty());
-        assert!(editor.pending_lsp_format_saves.is_empty());
+        assert!(editor
+            .pending_lsp_edit_requests
+            .values()
+            .all(|edit| edit.save.is_none()));
         assert!(editor
             .last_error
             .as_deref()
@@ -50498,7 +46372,7 @@ while True:
             Buffer::new(Some(target_file.clone()), "open target\n".to_string()),
             Buffer::new(Some(source_file.clone()), "unsaved source\n".to_string()),
         ]);
-        editor.buffer_manager.set_active_index(1);
+        editor.select_buffer(1);
         editor.mode = Mode::Insert;
         editor.begin_transaction("insert");
 
@@ -50517,7 +46391,6 @@ while True:
         assert_eq!(std::fs::read_to_string(&source).unwrap(), "disk source\n");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "disk target\n");
         assert!(editor.pending_lsp_edit_requests.is_empty());
-        assert!(editor.pending_lsp_format_saves.is_empty());
         assert!(editor
             .last_error
             .as_deref()
@@ -50563,7 +46436,6 @@ while True:
         assert_eq!(editor.buffer_manager[0].contents(), "value\n");
         assert!(!editor.buffer_manager[0].is_dirty());
         assert!(editor.pending_lsp_edit_requests.is_empty());
-        assert!(editor.pending_lsp_format_saves.is_empty());
         assert!(editor.last_error.as_deref().is_some_and(|error| {
             error.contains("format-on-save unavailable; saved unformatted")
                 && error.contains("language server unavailable")
@@ -50617,9 +46489,7 @@ while True:
                 (!save_as).then(|| target.to_string_lossy().into_owned()),
                 "value   \n".to_string(),
             ));
-            editor
-                .buffer_manager
-                .set_active_index(editor.buffer_manager.len() - 1);
+            editor.select_buffer(editor.buffer_manager.len() - 1);
 
             let action = if save_as {
                 Action::SaveAs(target.to_string_lossy().into_owned())
@@ -50635,7 +46505,6 @@ while True:
             assert_eq!(editor.current_buffer().contents(), "value\n");
             assert!(!editor.current_buffer().is_dirty());
             assert!(editor.pending_lsp_edit_requests.is_empty());
-            assert!(editor.pending_lsp_format_saves.is_empty());
             assert!(editor.last_error.as_deref().is_some_and(|error| {
                 error.contains("format-on-save unavailable; saved unformatted")
                     && error.contains("language server unavailable")
@@ -50658,19 +46527,16 @@ while True:
             let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
             editor.pending_lsp_edit_requests.insert(
                 66,
-                PendingLspEdit {
-                    buffer_id: editor.buffer_manager[0].id(),
-                    revision: editor.buffer_manager[0].revision(),
-                    uri: uri.clone(),
-                },
-            );
-            editor.pending_lsp_format_saves.insert(
-                66,
-                PendingLspFormatSave {
+                PendingLspEdit::new(
+                    editor.buffer_manager[0].id(),
+                    editor.buffer_manager[0].revision(),
+                    uri.clone(),
+                )
+                .with_save(PendingLspFormatSave {
                     save_as: None,
                     previous_file: None,
                     retry_invalid_edits: true,
-                },
+                }),
             );
             let message = match failure {
                 "timeout" => InboundMessage::RequestError {
@@ -50700,7 +46566,6 @@ while True:
                 Some(Action::CompleteLspFormatSave { uri: candidate, save_as: None, warning: Some(_), .. }) if candidate == uri
             ));
             assert!(editor.pending_lsp_edit_requests.is_empty());
-            assert!(editor.pending_lsp_format_saves.is_empty());
         }
     }
 
@@ -50731,20 +46596,17 @@ while True:
             let buffer_id = editor.buffer_manager[1].id();
             editor.pending_lsp_edit_requests.insert(
                 71,
-                PendingLspEdit {
+                PendingLspEdit::new(
                     buffer_id,
-                    revision: editor.buffer_manager[1].revision(),
-                    uri: target_uri.clone(),
-                },
-            );
-            editor.pending_lsp_format_saves.insert(
-                71,
-                PendingLspFormatSave {
+                    editor.buffer_manager[1].revision(),
+                    target_uri.clone(),
+                )
+                .with_save(PendingLspFormatSave {
                     save_as: (failure == "response" || failure == "request")
                         .then(|| target_file.clone()),
                     previous_file: Some(root.path().join("source.rs").to_string_lossy().into()),
                     retry_invalid_edits: true,
-                },
+                }),
             );
             let message = match failure {
                 "method-not-found" => InboundMessage::Error(crate::lsp::ResponseError {
@@ -50788,10 +46650,81 @@ while True:
             assert_eq!(editor.buffer_manager[1].contents(), "unsaved source\n");
             assert!(!editor.buffer_manager[1].is_dirty());
             assert!(editor.pending_lsp_edit_requests.is_empty());
-            assert!(editor.pending_lsp_format_saves.is_empty());
             assert!(editor.last_error.as_deref().is_some_and(|error| {
                 error.contains("format-on-save unavailable; saved unformatted")
             }));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_write_supersedes_pending_format_and_rollback() {
+        for same_path in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("source.rs");
+            let target = root.path().join("target.py");
+            std::fs::write(&source, "disk source\n").unwrap();
+            let source_file = source.to_string_lossy().into_owned();
+            let target_file = target.to_string_lossy().into_owned();
+            let target_uri = crate::lsp::file_uri(&target).unwrap();
+            let mut editor = lsp_test_editor(vec![Buffer::new(
+                Some(target_file.clone()),
+                "unsaved source\n".to_string(),
+            )]);
+            let revision = editor.buffer_manager[0].revision();
+            editor.pending_lsp_edit_requests.insert(
+                72,
+                PendingLspEdit::new(editor.buffer_manager[0].id(), revision, target_uri).with_save(
+                    PendingLspFormatSave {
+                        save_as: Some(target_file),
+                        previous_file: Some(source_file.clone()),
+                        retry_invalid_edits: true,
+                    },
+                ),
+            );
+            let saved = if same_path {
+                target.clone()
+            } else {
+                root.path().join("latest.rs")
+            };
+            editor
+                .test_execute_production_action(Action::ForceSaveAs(
+                    saved.to_string_lossy().into_owned(),
+                ))
+                .await
+                .unwrap();
+            let feedback = editor.last_error.clone();
+            let result = if same_path {
+                serde_json::json!([{
+                    "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},
+                    "newText":"late "
+                }])
+            } else {
+                serde_json::json!({"malformed":true})
+            };
+            let late = InboundMessage::Message(ResponseMessage {
+                id: 72,
+                result,
+                request: Some(crate::lsp::Request::new(
+                    "textDocument/formatting",
+                    serde_json::json!({}),
+                )),
+            });
+            if let Some(action) =
+                editor.handle_lsp_message(&late, Some("textDocument/formatting".to_string()))
+            {
+                editor.test_execute_production_action(action).await.unwrap();
+            }
+            let late_error = InboundMessage::RequestError {
+                id: 72,
+                error: crate::lsp::LspError::ServerError("obsolete formatter".into()),
+            };
+            assert!(editor
+                .handle_lsp_message(&late_error, Some("textDocument/formatting".into()))
+                .is_none());
+            assert_eq!(editor.last_error, feedback);
+            assert_eq!(editor.current_buffer().file.as_deref(), saved.to_str());
+            assert_eq!(std::fs::read_to_string(&saved).unwrap(), "unsaved source\n");
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), "disk source\n");
         }
     }
 
@@ -50812,19 +46745,13 @@ while True:
             let revision = editor.buffer_manager[0].revision();
             editor.pending_lsp_edit_requests.insert(
                 72,
-                PendingLspEdit {
-                    buffer_id: editor.buffer_manager[0].id(),
-                    revision,
-                    uri: target_uri,
-                },
-            );
-            editor.pending_lsp_format_saves.insert(
-                72,
-                PendingLspFormatSave {
-                    save_as: Some(target_file),
-                    previous_file: Some(source_file.clone()),
-                    retry_invalid_edits: true,
-                },
+                PendingLspEdit::new(editor.buffer_manager[0].id(), revision, target_uri).with_save(
+                    PendingLspFormatSave {
+                        save_as: Some(target_file),
+                        previous_file: Some(source_file.clone()),
+                        retry_invalid_edits: true,
+                    },
+                ),
             );
             if failure == "stale" || failure == "stale-request" {
                 editor.buffer_manager[0]
@@ -50873,7 +46800,6 @@ while True:
                 .contents()
                 .contains("unsaved source"));
             assert!(editor.pending_lsp_edit_requests.is_empty());
-            assert!(editor.pending_lsp_format_saves.is_empty());
             assert!(editor
                 .last_error
                 .as_deref()
@@ -51031,19 +46957,16 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             62,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
                 uri,
-            },
-        );
-        editor.pending_lsp_format_saves.insert(
-            62,
-            PendingLspFormatSave {
+            )
+            .with_save(PendingLspFormatSave {
                 save_as: None,
                 previous_file: None,
                 retry_invalid_edits: true,
-            },
+            }),
         );
         editor.buffer_manager[0]
             .replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "dirty ");
@@ -51061,7 +46984,10 @@ while True:
             .is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "value\n");
         assert_eq!(editor.buffer_manager[0].contents(), "dirty value\n");
-        assert!(editor.pending_lsp_format_saves.is_empty());
+        assert!(editor
+            .pending_lsp_edit_requests
+            .values()
+            .all(|edit| edit.save.is_none()));
         assert!(editor
             .last_error
             .as_deref()
@@ -51080,19 +47006,16 @@ while True:
         let uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         editor.pending_lsp_edit_requests.insert(
             63,
-            PendingLspEdit {
-                buffer_id: editor.buffer_manager[0].id(),
-                revision: editor.buffer_manager[0].revision(),
+            PendingLspEdit::new(
+                editor.buffer_manager[0].id(),
+                editor.buffer_manager[0].revision(),
                 uri,
-            },
-        );
-        editor.pending_lsp_format_saves.insert(
-            63,
-            PendingLspFormatSave {
+            )
+            .with_save(PendingLspFormatSave {
                 save_as: None,
                 previous_file: None,
                 retry_invalid_edits: true,
-            },
+            }),
         );
         let message = InboundMessage::Error(crate::lsp::ResponseError {
             id: Some(63),
@@ -51108,7 +47031,6 @@ while True:
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "disk value\n");
         assert_eq!(editor.buffer_manager[0].contents(), "unsaved value\n");
         assert!(editor.pending_lsp_edit_requests.is_empty());
-        assert!(editor.pending_lsp_format_saves.is_empty());
         assert_eq!(editor.last_error.as_deref(), Some("formatter failed"));
     }
 
@@ -51855,7 +47777,7 @@ while True:
             .to_string()
             .contains("multiple open files"));
 
-        editor.buffer_manager.set_active_index(1);
+        editor.select_buffer(1);
         assert_eq!(
             editor
                 .resolve_text_panel_file_path("app_server_session.rs")
@@ -51892,7 +47814,7 @@ while True:
         let mut render_buffer = RenderBuffer::new(40, 10, &Style::default());
         let mut runtime = Runtime::new();
 
-        let bare = editor.follow_text_panel_link(plugin::TextPanelLinkTarget::File {
+        let bare = editor.follow_text_panel_link(crate::ui::TextPanelLinkTarget::File {
             path: existing_path.to_string_lossy().into_owned(),
             location: None,
         });
@@ -51903,19 +47825,20 @@ while True:
             .execute(&bare, &mut render_buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.cy), (4, 1));
+        assert_eq!((editor.window().cx, editor.window().cy), (4, 1));
 
-        editor.cx = 1;
-        editor.cy = 2;
+        let focused = editor.window_mut();
+        focused.cx = 1;
+        focused.cy = 2;
         editor
             .execute(&bare, &mut render_buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.cy), (1, 2));
+        assert_eq!((editor.window().cx, editor.window().cy), (1, 2));
 
-        let explicit = editor.follow_text_panel_link(plugin::TextPanelLinkTarget::File {
+        let explicit = editor.follow_text_panel_link(crate::ui::TextPanelLinkTarget::File {
             path: existing_path.to_string_lossy().into_owned(),
-            location: Some(plugin::TextPanelFileLocation { line: 1, column: 1 }),
+            location: Some(crate::ui::TextPanelFileLocation { line: 1, column: 1 }),
         });
         let KeyAction::Single(explicit) = explicit else {
             panic!("located file link should produce one action");
@@ -51924,9 +47847,9 @@ while True:
             .execute(&explicit, &mut render_buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.cy), (0, 0));
+        assert_eq!((editor.window().cx, editor.window().cy), (0, 0));
 
-        let unopened = editor.follow_text_panel_link(plugin::TextPanelLinkTarget::File {
+        let unopened = editor.follow_text_panel_link(crate::ui::TextPanelLinkTarget::File {
             path: new_path.to_string_lossy().into_owned(),
             location: None,
         });
@@ -51937,7 +47860,7 @@ while True:
             .execute(&unopened, &mut render_buffer, &mut runtime)
             .await
             .unwrap();
-        assert_eq!((editor.cx, editor.cy), (0, 0));
+        assert_eq!((editor.window().cx, editor.window().cy), (0, 0));
     }
 
     #[tokio::test]
@@ -51967,7 +47890,7 @@ while True:
             .unwrap();
 
         assert_eq!(editor.buffer_line(), 1);
-        assert_eq!(editor.cx, 2);
+        assert_eq!(editor.window().cx, 2);
         assert_eq!(editor.buffer_manager.len(), 2);
         assert!(!editor.active_jump_list().entries.is_empty());
 
@@ -51989,7 +47912,7 @@ while True:
             .unwrap();
 
         assert_eq!(editor.buffer_line(), 2);
-        assert_eq!(editor.cx, 2);
+        assert_eq!(editor.window().cx, 2);
 
         editor
             .execute(
@@ -52013,7 +47936,7 @@ while True:
         let buffer = Buffer::new(None, "😀 target".to_string());
         let mut editor =
             Editor::with_size(lsp, 40, 10, config, Theme::default(), vec![buffer]).unwrap();
-        editor.cx = 2;
+        editor.window_mut().cx = 2;
 
         assert_eq!(
             editor.cursor_lsp_position(),
@@ -52058,7 +47981,7 @@ while True:
             let mut editor = test_editor(100, 5);
             editor.current_buffer_mut().dirty = dirty;
             editor.mode = Mode::Command;
-            editor.command = command.to_string();
+            editor.command = vimlet::CommandLine::new(vimlet::PromptKind::Ex, command).unwrap();
             let mut render_buffer = RenderBuffer::new(100, 5, &Style::default());
             let mut runtime = Runtime::new();
 
@@ -52672,6 +48595,42 @@ while True:
         }
     }
 
+    #[tokio::test]
+    async fn replacing_theme_browser_notifies_plugins_of_restored_theme() {
+        let mut editor = test_editor(80, 24);
+        let original_theme = editor.theme.name.clone();
+        let mut runtime = Runtime::new();
+        install_theme_probe(&mut editor, &mut runtime).await;
+        let mut render_buffer = RenderBuffer::new(80, 24, &Style::default());
+
+        for action in [
+            ThemeBrowserAction::Open(None),
+            ThemeBrowserAction::Preview(Some("lackluster.json".into())),
+        ] {
+            editor
+                .execute(
+                    &Action::ThemeBrowser(action),
+                    &mut render_buffer,
+                    &mut runtime,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(collect_print_requests(), ["lackluster"]);
+
+        editor
+            .execute(
+                &Action::OpenPicker(Some("Replacement".into()), vec!["Item".into()], None),
+                &mut render_buffer,
+                &mut runtime,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(editor.theme.name, original_theme);
+        assert_eq!(collect_print_requests(), [original_theme]);
+    }
+
     #[test]
     fn synthetic_cursor_keeps_contrast_during_full_and_delta_renders() {
         let config = Config::default();
@@ -52699,8 +48658,9 @@ while True:
             ) >= crate::theme::MINIMUM_CURSOR_TEXT_CONTRAST
         );
 
-        editor.cx = 1;
-        editor.cursor_goal = CursorGoal::DisplayCol(1);
+        let focused = editor.window_mut();
+        focused.cx = 1;
+        focused.cursor_goal = CursorGoal::DisplayCol(1);
         editor
             .render_cursor_motion_delta(&mut render_buffer)
             .unwrap();
@@ -52729,7 +48689,7 @@ while True:
         editor.render(&mut render_buffer).unwrap();
         let start = editor.render_cursor_position().unwrap();
 
-        editor.cx = 1;
+        editor.window_mut().cx = 1;
         editor.draw_cursor().unwrap();
 
         assert_eq!(
@@ -52757,12 +48717,11 @@ while True:
             let mut editor =
                 Editor::with_size(lsp, 20, 5, config, Theme::default(), vec![buffer]).unwrap();
             editor.mode = Mode::Insert;
-            editor.cx = initial_x;
+            editor.window_mut().cx = initial_x;
             editor.refresh_cursor_goal();
-            editor.sync_to_window();
             let (initial_screen_x, expected_screen_y) = editor.render_cursor_position().unwrap();
             let initial_display_col =
-                grapheme_to_column_with_tabs(contents, initial_x, editor.active_tab_width());
+                grapheme_to_column_with_tabs(contents, initial_x, editor.active_tab_stops());
             let content_screen_x = initial_screen_x - initial_display_col;
             let expected_position = (content_screen_x + expected_display_col, expected_screen_y);
             let mut render_buffer = RenderBuffer::new(20, 5, &Style::default());
@@ -52779,7 +48738,7 @@ while True:
                 .unwrap();
 
             assert_eq!(
-                editor.cx,
+                editor.window().cx,
                 initial_x + 1,
                 "insert {inserted:?} in {contents:?}"
             );
@@ -52809,7 +48768,6 @@ while True:
             Editor::with_size(lsp, 20, 5, config, Theme::default(), vec![buffer]).unwrap();
         editor.mode = Mode::Insert;
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
         let (initial_screen_x, expected_screen_y) = editor.render_cursor_position().unwrap();
         let mut render_buffer = RenderBuffer::new(20, 5, &Style::default());
         let mut runtime = Runtime::new();
@@ -52826,7 +48784,7 @@ while True:
 
         let expected_position = (initial_screen_x + 4, expected_screen_y);
         assert_eq!(editor.current_buffer().contents(), "    \n");
-        assert_eq!(editor.cx, 4);
+        assert_eq!(editor.window().cx, 4);
         assert_eq!(editor.render_cursor_position(), Some(expected_position));
         assert_eq!(
             editor.last_rendered_cursor_position,
@@ -52864,12 +48822,11 @@ while True:
             let buffer = Buffer::new(None, contents.to_string());
             let mut editor =
                 Editor::with_size(lsp, 20, 5, config, Theme::default(), vec![buffer]).unwrap();
-            editor.cx = initial_x;
+            editor.window_mut().cx = initial_x;
             editor.refresh_cursor_goal();
-            editor.sync_to_window();
             let (initial_screen_x, expected_screen_y) = editor.render_cursor_position().unwrap();
             let initial_display_col =
-                grapheme_to_column_with_tabs(contents, initial_x, editor.active_tab_width());
+                grapheme_to_column_with_tabs(contents, initial_x, editor.active_tab_stops());
             let content_screen_x = initial_screen_x - initial_display_col;
             let mut render_buffer = RenderBuffer::new(20, 5, &Style::default());
             let mut runtime = Runtime::new();
@@ -52885,7 +48842,7 @@ while True:
                 .unwrap();
 
             assert_eq!(editor.mode, Mode::Insert, "key {key} in {contents:?}");
-            assert_eq!(editor.cx, expected_x, "key {key} in {contents:?}");
+            assert_eq!(editor.window().cx, expected_x, "key {key} in {contents:?}");
             assert_eq!(
                 editor.render_cursor_position(),
                 Some((content_screen_x + expected_display_col, expected_screen_y)),
@@ -52907,12 +48864,11 @@ while True:
         let mut editor =
             Editor::with_size(lsp, 20, 5, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
-        editor.cx = 8;
+        editor.window_mut().cx = 8;
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
         let (initial_screen_x, expected_screen_y) = editor.render_cursor_position().unwrap();
         let initial_display_col =
-            grapheme_to_column_with_tabs(contents, editor.cx, editor.active_tab_width());
+            grapheme_to_column_with_tabs(contents, editor.window().cx, editor.active_tab_stops());
         let content_screen_x = initial_screen_x - initial_display_col;
         let expected_position = (content_screen_x + 4, expected_screen_y);
         let mut render_buffer = RenderBuffer::new(20, 5, &Style::default());
@@ -52929,7 +48885,7 @@ while True:
             .unwrap();
 
         assert_eq!(editor.mode, Mode::Insert);
-        assert_eq!(editor.cx, 4);
+        assert_eq!(editor.window().cx, 4);
         assert_eq!(
             editor.insert_entry_cursor.as_ref().map(|cursor| cursor.x),
             Some(4)
@@ -52981,7 +48937,7 @@ while True:
         }
 
         assert_eq!(editor.mode, Mode::Normal);
-        assert_eq!(editor.cx, 0);
+        assert_eq!(editor.window().cx, 0);
         assert_eq!(editor.render_cursor_position(), Some(start));
         assert_eq!(editor.last_rendered_cursor_position, Some(start));
         assert_eq!(
@@ -53066,7 +49022,7 @@ while True:
         *ratio = 0.675;
         editor.window_manager =
             WindowManager::from_snapshot(&layout, (80, 24), &HashMap::from([(0, 0)])).unwrap();
-        editor.sync_with_window();
+        editor.select_window_buffer();
         install_test_window_bar(&mut editor);
 
         let mut runtime = Runtime::new();
@@ -53411,7 +49367,7 @@ while True:
             .unwrap();
 
         let deadline = editor.keymap_hint_deadline;
-        let position = (editor.cx, editor.cy, editor.vtop);
+        let position = (editor.window().cx, editor.window().cy, editor.window().vtop);
         for kind in [
             MouseEventKind::Moved,
             MouseEventKind::Down(MouseButton::Left),
@@ -53440,7 +49396,10 @@ while True:
             assert_eq!(editor.waiting_command.as_deref(), Some("g"));
             assert_eq!(editor.keymap_hint_prefix, ["g"]);
             assert_eq!(editor.keymap_hint_deadline, deadline);
-            assert_eq!((editor.cx, editor.cy, editor.vtop), position);
+            assert_eq!(
+                (editor.window().cx, editor.window().cy, editor.window().vtop),
+                position
+            );
         }
 
         editor.keymap_hint_deadline = Some(Instant::now() - Duration::from_millis(1));
@@ -53478,7 +49437,10 @@ while True:
             ));
             assert!(editor.keymap_hints_visible);
             assert!(render_text_rows(&buffer).join("\n").contains("g · keymaps"));
-            assert_eq!((editor.cx, editor.cy, editor.vtop), position);
+            assert_eq!(
+                (editor.window().cx, editor.window().cy, editor.window().vtop),
+                position
+            );
         }
 
         editor
@@ -53567,16 +49529,16 @@ while True:
             Editor::with_size(lsp, 40, 10, config, Theme::default(), vec![buffer]).unwrap();
         editor.test_disable_terminal_output();
 
-        editor.cy = 1;
-        editor.cx = 11;
-        editor.cursor_goal = CursorGoal::LineEnd;
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 11;
+        focused.cursor_goal = CursorGoal::LineEnd;
 
         editor.render_diff(&[]).unwrap();
-        editor.cy = 2;
+        editor.window_mut().cy = 2;
         editor.apply_cursor_goal_to_current_line();
 
-        assert_eq!(editor.cx, 15);
+        assert_eq!(editor.window().cx, 15);
     }
 
     #[test]
@@ -53932,15 +49894,6 @@ while True:
         assert_eq!(buffer.cells, unchanged);
     }
 
-    #[test]
-    fn test_delete_last_char_handles_multibyte_text() {
-        let mut text = "ab👋".to_string();
-
-        Editor::delete_last_char(&mut text);
-
-        assert_eq!(text, "ab");
-    }
-
     //     #[test]
     //     fn test_set_char() {
     //         let mut buffer = RenderBuffer::new(10, 10, Style::default());
@@ -54122,3 +50075,6 @@ while True:
     //         // log!("{}", buffer1.dump());
     //     }
 }
+
+mod agent_plugins;
+pub(crate) mod plugin_fixture;

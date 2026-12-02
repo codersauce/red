@@ -100,6 +100,29 @@ fn outcome(editor: &Editor) -> &InlineAgentOutcome {
 }
 
 #[tokio::test]
+async fn inline_agent_receipts_follow_the_terminal_turn_status() {
+    for (status, expected) in [
+        ("interrupted", InlineAgentState::Cancelled),
+        ("failed", InlineAgentState::Failed),
+        ("completed", InlineAgentState::Completed),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut editor = fixture(root.path());
+        start(&mut editor, "agent", "turn-1");
+        let agent = AgentTestHandle::install(&mut editor);
+        if status == "completed" {
+            editor.agent_manager.begin_stopping("agent");
+            agent.emit_cancelled("agent");
+            editor.test_service_background().await.unwrap();
+            assert_eq!(outcome(&editor).state, InlineAgentState::Running);
+        }
+        agent.emit_completed("agent", status);
+        editor.test_service_background().await.unwrap();
+        assert_eq!(outcome(&editor).state, expected, "{status}");
+    }
+}
+
+#[tokio::test]
 async fn inline_agent_outcome_groups_real_writes_and_survives_completion_and_recovery() {
     let root = tempfile::tempdir().unwrap();
     let mut editor = fixture(root.path());

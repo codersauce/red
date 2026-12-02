@@ -20,36 +20,10 @@ use husk_ast::{
 };
 use husk_diagnostics::{Diagnostic, Report, SourceFile};
 use once_cell::sync::Lazy;
-use serde::Deserialize;
 
 use super::runtime::CommandScope;
 
-#[derive(Debug, Deserialize)]
-pub struct HostApiSchema {
-    pub version: String,
-    pub calls: Vec<HostCall>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct HostCall {
-    pub name: String,
-    pub kind: String,
-    pub signature: String,
-    pub introduced: String,
-}
-
-pub static HOST_API: Lazy<HostApiSchema> = Lazy::new(|| {
-    let schema: HostApiSchema = serde_json::from_str(include_str!("host_api.json"))
-        .expect("the embedded plugin host API schema must be valid");
-    assert!(
-        schema
-            .calls
-            .iter()
-            .all(|call| !call.signature.is_empty() && !call.introduced.is_empty()),
-        "every host API call needs a signature and introduction version"
-    );
-    schema
-});
+pub(super) use crate::plugin_contract::host_api::{signature_parameters, HostCall, HOST_API};
 
 struct ValidatedHostCall {
     call: &'static HostCall,
@@ -513,17 +487,29 @@ struct HostCallSite<'a> {
     arguments: &'a [Expr],
 }
 
+#[derive(Default)]
+pub(super) struct CommandFeatures {
+    pub arguments: bool,
+    pub scope: bool,
+}
+
+impl CommandFeatures {
+    pub fn include(&mut self, file: &File) {
+        let features = red_source_sites(file).features;
+        self.arguments |= features.arguments;
+        self.scope |= features.scope;
+    }
+}
+
 struct RedSourceSites<'a> {
     host_calls: Vec<HostCallSite<'a>>,
-    uses_command_scope: bool,
-    uses_command_arguments: bool,
+    features: CommandFeatures,
 }
 
 #[derive(Default)]
 struct RedSourceVisitor<'a> {
     host_calls: Vec<HostCallSite<'a>>,
-    uses_command_scope: bool,
-    uses_command_arguments: bool,
+    features: CommandFeatures,
     command_metadata_bindings: HashMap<String, bool>,
     command_argument_metadata_bindings: HashMap<String, bool>,
 }
@@ -533,9 +519,8 @@ fn red_source_sites(file: &File) -> RedSourceSites<'_> {
     for item in &file.items {
         match &item.kind {
             ItemKind::Fn { body, .. } => {
-                visitor.uses_command_scope |= command_attribute_uses_scope(&item.attributes);
-                visitor.uses_command_arguments |=
-                    command_attribute_uses_arguments(&item.attributes);
+                visitor.features.scope |= command_attribute_uses_scope(&item.attributes);
+                visitor.features.arguments |= command_attribute_uses_arguments(&item.attributes);
                 visitor.visit_body(body);
             }
             ItemKind::Trait(definition) => {
@@ -563,8 +548,7 @@ fn red_source_sites(file: &File) -> RedSourceSites<'_> {
     }
     RedSourceSites {
         host_calls: visitor.host_calls,
-        uses_command_scope: visitor.uses_command_scope,
-        uses_command_arguments: visitor.uses_command_arguments,
+        features: visitor.features,
     }
 }
 
@@ -593,14 +577,6 @@ fn command_attribute_uses_arguments(attributes: &[Attribute]) -> bool {
                 })
             })
     })
-}
-
-pub(crate) fn source_uses_command_arguments(file: &File) -> bool {
-    red_source_sites(file).uses_command_arguments
-}
-
-pub(crate) fn source_uses_command_scope(file: &File) -> bool {
-    red_source_sites(file).uses_command_scope
 }
 
 fn host_call_sites(file: &File) -> Vec<HostCallSite<'_>> {
@@ -705,14 +681,14 @@ impl<'a> RedSourceVisitor<'a> {
                             self.command_metadata_expression_uses_scope(metadata)
                         })
                     {
-                        self.uses_command_scope = true;
+                        self.features.scope = true;
                     }
                     if matches!(segments.as_slice(), [module, method] if module.name == "red" && method.name == "add_command")
                         && args.get(2).is_some_and(|metadata| {
                             self.command_metadata_expression_uses_arguments(metadata)
                         })
                     {
-                        self.uses_command_arguments = true;
+                        self.features.arguments = true;
                     }
                     let kind = match segments.as_slice() {
                         [module, method] if module.name == "red" && method.name == "execute" => {
@@ -1131,29 +1107,6 @@ fn reject_red_attributes(attributes: &[Attribute], errors: &mut Vec<RedAnnotatio
             ));
         }
     }
-}
-
-fn signature_parameters(signature: &str) -> Vec<(&str, &str, bool)> {
-    let body = signature
-        .strip_prefix('(')
-        .and_then(|body| body.strip_suffix(')'))
-        .unwrap_or(signature)
-        .trim();
-    if body.is_empty() {
-        return Vec::new();
-    }
-    body.split(',')
-        .filter_map(|parameter| {
-            let (name, ty) = parameter.trim().split_once(':')?;
-            let name = name.trim();
-            let ty = ty.trim();
-            Some((
-                name.trim_end_matches('?'),
-                ty.trim_end_matches('?'),
-                name.ends_with('?') || ty.ends_with('?'),
-            ))
-        })
-        .collect()
 }
 
 fn literal_type(argument: &Expr) -> Option<&'static str> {

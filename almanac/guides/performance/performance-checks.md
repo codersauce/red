@@ -39,7 +39,7 @@ Use this guide when a Red change may affect editor latency, rendering, plugin ca
 The shared CI gate is:
 
 ```shell
-cargo run --locked --release --example husk_cursor_bench -- --assert
+cargo run --locked --release --example plugin_cursor_bench -- --assert
 ```
 
 The path-filtered Performance workflow runs that command in the `perf` job on Ubuntu for relevant pushes and pull requests, scheduled weekly runs, and manual dispatch [@performance-workflow]. The performance guide states that the fixture, viewport, warmup, iteration count, and 4 ms p95 ceiling are fixed, and that this is the only wall-clock performance check enforced on shared CI runners because it has enough margin to avoid ordinary host variance becoming flaky [@performance-doc].
@@ -52,7 +52,7 @@ Before release or after a risky performance change, run the workstation checks o
 
 ```shell
 cargo build --locked --release
-cargo run --locked --release --example husk_cursor_bench -- --assert
+cargo run --locked --release --example plugin_cursor_bench -- --assert
 python3 scripts/scroll_bench.py 50 120 200 25
 python3 scripts/detach_bench.py 50 120 120 1536
 python3 scripts/interaction_bench.py typing

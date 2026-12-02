@@ -4,7 +4,7 @@ use super::agent_events::{LossNotice, LossSite};
 use super::*;
 use crate::agent_backend::{
     backend::AgentError,
-    ids::{BackendKind, Continuity, ContractStamp, QueryId, SavedSession, SessionId},
+    ids::{BackendKind, Continuity, ContractStamp, SavedSession, SessionId},
     types::{EditorContext, Prompt},
 };
 
@@ -135,7 +135,8 @@ impl Editor {
         if let Some(root) = self.agent_manager.root() {
             anyhow::ensure!(
                 root == cwd,
-                "Codex session root `{}` does not match the active agent workspace `{}`",
+                "{} session root `{}` does not match the active agent workspace `{}`",
+                self.agent_manager.agents().kind().name(),
                 cwd.display(),
                 root.display()
             );
@@ -164,8 +165,7 @@ impl Editor {
         )
     }
 
-    /// A loss report for a command, whose fallback wording reads "<agent>
-    /// app-server stopped <when>".
+    /// Fallback loss report when the worker gives no reason.
     fn loss_site(&self, when: &str, notice: LossNotice) -> LossSite {
         LossSite {
             fallback: format!(
@@ -267,9 +267,7 @@ impl Editor {
         session_id: String,
         resume: bool,
     ) -> anyhow::Result<()> {
-        let accepted = self
-            .agent_manager
-            .update_pane(|lifecycle| lifecycle.switch_pending(&session_id));
+        let accepted = self.agent_pane.switch_pending(&session_id);
         if !accepted {
             self.notify_agent(
                     runtime,
@@ -396,8 +394,7 @@ impl Editor {
         );
         self.agent_manager.mark_session_inactive(&session_id);
         self.agent_manager.discard_session_queue(&session_id);
-        self.agent_manager
-            .update_pane(|lifecycle| lifecycle.session_closed(&session_id));
+        self.agent_pane.session_closed(&session_id);
         if !self.agent_manager.is_running() {
             return Ok(());
         }
@@ -423,31 +420,23 @@ impl Editor {
         staged_diff: String,
         recent_commits: String,
     ) -> anyhow::Result<()> {
-        let prompt = commit_message_prompt(&branch, &staged_diff, &recent_commits);
-        let result = match prompt {
-            Err(error) => Err(error),
-            Ok(prompt) => {
-                self.settle_ended_agent(runtime).await?;
-                let kind = self.agent_manager.agents().kind();
-                self.ensure_agent(&get_workspace_path()).and_then(|()| {
-                    self.agent_manager
-                        .agents_mut()
-                        .commit_messages()?
-                        .generate(QueryId(request_id.get()), &cwd, prompt)
-                        .map_err(|error| query_failure(kind, error))
-                })
+        let kind = CallbackKind::CommitMessage;
+        let prompt = match commit_message_prompt(&branch, &staged_diff, &recent_commits) {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                return self
+                    .resolve_agent_callback(runtime, request_id, kind.failure(error.to_string()))
+                    .await;
             }
         };
-        if let Err(error) = result {
-            self.plugin_registry
-                .resolve_request(
-                    runtime,
-                    request_id,
-                    json!({ "message": "", "error": error.to_string() }),
-                )
-                .await?;
-        }
-        Ok(())
+        self.submit_agent_callback(
+            runtime,
+            request_id,
+            kind,
+            get_workspace_path(),
+            |agents, id| agents.commit_messages()?.generate(id, &cwd, prompt),
+        )
+        .await
     }
 
     /// Sends one inline-assist turn: a fresh conversation, or a follow-up on

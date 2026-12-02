@@ -296,7 +296,7 @@ impl StagedImage {
         let Some(decoded) = &self.decoded else {
             return self.payload.clone();
         };
-        let _span = super::perf::PerfSpan::start("markdown_images:encode");
+        let _span = crate::perf::PerfSpan::start("markdown_images:encode");
         let rgba = resample_rgba(decoded, self.pixel_w, self.pixel_h);
         if self.protocol == GraphicsProtocol::Kitty {
             return kitty_transmit_data(self.id, &rgba, self.pixel_w, self.pixel_h);
@@ -435,7 +435,7 @@ impl ImageRuntime {
         {
             return Arc::clone(&grid.samples);
         }
-        let _span = super::perf::PerfSpan::start("markdown_images:text_samples");
+        let _span = crate::perf::PerfSpan::start("markdown_images:text_samples");
         let width = u32::from(cols).saturating_mul(2).max(1);
         let height = u32::from(rows).saturating_mul(2).max(1);
         let rgba = resample_rgba(image, width, height);
@@ -2267,8 +2267,9 @@ impl super::Editor {
     }
 
     pub(super) fn active_has_markdown_images(&self) -> bool {
-        self.active_window_with_editor_view()
-            .and_then(|window| self.prepare_markdown_images(&window))
+        self.window_manager
+            .active_window()
+            .and_then(|window| self.prepare_markdown_images(window))
             .is_some_and(|layout| layout.rows.values().any(|rows| rows.len() > 1))
     }
 
@@ -2277,16 +2278,16 @@ impl super::Editor {
         line: usize,
         _width: usize,
     ) -> Option<Vec<LineSegment>> {
-        let window = self.active_window_with_editor_view()?;
-        let layout = self.prepare_markdown_images(&window)?;
+        let window = self.window_manager.active_window()?;
+        let layout = self.prepare_markdown_images(window)?;
         layout.rendered(line).map(ToOwned::to_owned)
     }
 
     pub(super) fn image_line_is_raw(&self, line: usize) -> bool {
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return false;
         };
-        self.prepare_markdown_images(&window)
+        self.prepare_markdown_images(window)
             .is_some_and(|layout| layout.raw_lines.contains(&line))
     }
 
@@ -2946,8 +2947,16 @@ mod tests {
             skipcol: 0,
             break_indent: BreakIndentOptions::disabled(),
         };
-        let layout =
-            layout_lines_with_tables(&lines, 2, config, None, None, None, None, Some(&plan));
+        let layout = layout_lines_with_tables(
+            &lines,
+            2,
+            config.clone(),
+            None,
+            None,
+            None,
+            None,
+            Some(&plan),
+        );
         assert_eq!(layout.rows.len(), 5);
         assert!(layout.rows[..4]
             .iter()
@@ -3013,7 +3022,7 @@ mod tests {
         );
         assert!(!screen.contains("![alt]"), "{screen}");
 
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         editor.render(&mut frame).unwrap();
         let screen = frame_text(&frame);
         assert!(screen.contains("![alt](missing.png)"), "{screen}");
@@ -3094,7 +3103,7 @@ mod tests {
         assert!(!screen.contains("![swatch]"), "{screen}");
 
         let after_row = frame_row(&frame, "after");
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         editor.render(&mut frame).unwrap();
         let screen = frame_text(&frame);
         assert!(screen.contains("![swatch]"), "{screen}");
@@ -3152,8 +3161,9 @@ mod tests {
         )
         .unwrap();
         editor.test_disable_terminal_output();
-        editor.cy = 1;
-        editor.cx = 0;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 0;
         editor.refresh_cursor_goal();
 
         editor
@@ -3167,10 +3177,11 @@ mod tests {
             editor.test_cursor_x()
         );
 
-        editor.cy = 1;
-        editor.cx = 0;
-        editor.vtop = 0;
-        editor.skipcol = 0;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 0;
+        focused.vtop = 0;
+        focused.skipcol = 0;
         editor.refresh_cursor_goal();
         editor
             .test_execute_production_action(Action::MoveToLineEnd)
@@ -3198,10 +3209,11 @@ mod tests {
             "![Red editing its Rust rendering pipeline with the project tree open beside the buffer](swatch.png)\n"
                 .to_string(),
         );
-        editor.cy = 1;
-        editor.cx = 0;
-        editor.vtop = 0;
-        editor.skipcol = 0;
+        let focused = editor.window_mut();
+        focused.cy = 1;
+        focused.cx = 0;
+        focused.vtop = 0;
+        focused.skipcol = 0;
         editor.refresh_cursor_goal();
         let mut steps = 0;
         while editor.test_buffer_line() == 1 && steps < 8 {
@@ -3880,14 +3892,22 @@ mod tests {
             skipcol: 0,
             break_indent: BreakIndentOptions::disabled(),
         };
-        let hidden =
-            layout_lines_with_tables(&lines, 2, config, None, None, None, None, Some(&plan));
+        let hidden = layout_lines_with_tables(
+            &lines,
+            2,
+            config.clone(),
+            None,
+            None,
+            None,
+            None,
+            Some(&plan),
+        );
         let mut revealed_plan = plan;
         revealed_plan.raw_lines.insert(0);
         let revealed = layout_lines_with_tables(
             &lines,
             2,
-            config,
+            config.clone(),
             None,
             None,
             None,
@@ -3923,8 +3943,16 @@ mod tests {
             raw_lines: long_plan.raw_lines.clone(),
         };
         revealed_long_plan.raw_lines.insert(0);
-        let hidden_long =
-            layout_lines_with_tables(&long, 2, narrow, None, None, None, None, Some(&long_plan));
+        let hidden_long = layout_lines_with_tables(
+            &long,
+            2,
+            narrow.clone(),
+            None,
+            None,
+            None,
+            None,
+            Some(&long_plan),
+        );
         let revealed_long = layout_lines_with_tables(
             &long,
             2,
@@ -4035,7 +4063,7 @@ mod tests {
         )
         .unwrap();
         editor.test_disable_terminal_output();
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         let mut frame = RenderBuffer::new(80, 18, &Style::default());
         editor.render(&mut frame).unwrap();
         let screen = frame_text(&frame);

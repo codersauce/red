@@ -237,14 +237,15 @@ impl Editor {
                         "language pack `{id}` requires Red API `{}`, which this Red release does not support",
                         package.red_api
                     );
-                    let artifact = package
-                        .artifact(crate::language::host_target())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "language pack `{id}` is unavailable for `{}`",
-                                crate::language::host_target()
-                            )
-                        })?;
+                    let artifact =
+                        package
+                            .artifact(crate::grammar::host_target())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "language pack `{id}` is unavailable for `{}`",
+                                    crate::grammar::host_target()
+                                )
+                            })?;
                     let has_native_grammars = !artifact.grammars.is_empty();
                     let mut choices = Vec::new();
                     if has_native_grammars {

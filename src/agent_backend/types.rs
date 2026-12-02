@@ -281,15 +281,14 @@ pub enum ToolStatus {
     Cancelled,
 }
 
-/// A user prompt as the editor hands it to a backend. The backend turns it
-/// into its own wire format; the editor never builds or parses marker text.
+/// A prompt and its optional editor context as sent to the backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
-    /// What the person typed.
+    /// Message to send, which can include the Agent pane's recovery instructions.
     pub text: String,
     /// The document the person was looking at, when the prompt should see it.
     pub context: Option<EditorContext>,
-    /// Transcript recap for a conversation that was interrupted or forked.
+    /// Optional separate recap. The Agent pane currently includes its recap in `text`.
     pub recap: Option<String>,
 }
 

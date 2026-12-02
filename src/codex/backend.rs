@@ -35,7 +35,6 @@ use tokio::task::{JoinError, JoinHandle};
 
 use super::{
     start_codex, AgentRuntimePolicy, CodexBridge, CodexCommand, CodexEvent, CodexProcessSpec,
-    ToolHostAdapter,
 };
 use crate::{
     agent_backend::{
@@ -45,10 +44,10 @@ use crate::{
             Lost, LostScope, QueryKind, ReplyBody, SessionEvent, TurnEnd, TurnEvent, TurnEventKind,
         },
         ids::{BackendKind, Continuity, ContractStamp, QueryId, SavedSession, SessionId, TurnId},
-        tool_host::ToolHost,
         types::{ModelQuery, ModelSelection, Prompt, SessionQuery},
     },
     agent_conversation::{AGENT_TOOL_CONTRACT_VERSION, RECAP_FOLLOW_UP, RECAP_PREFIX},
+    agent_tools::ToolHost,
     config::AgentConfig,
 };
 
@@ -84,7 +83,7 @@ struct LiveTurn {
 }
 
 /// Codex behind [`AgentBackend`], with inline assist and commit messages.
-pub struct CodexBackend<H: ToolHost> {
+pub struct CodexBackend<H: ToolHost + Clone> {
     launch: Launch,
     host: H,
     /// `None` until a command needs a process, and again after the process is
@@ -96,7 +95,7 @@ pub struct CodexBackend<H: ToolHost> {
     model_queries: HashMap<QueryId, QueryKind>,
 }
 
-impl<H: ToolHost> CodexBackend<H> {
+impl<H: ToolHost + Clone> CodexBackend<H> {
     /// A backend that starts `config`'s Codex when a command first needs it.
     /// Nothing is started here. `host` serves the worker's tool calls and is
     /// cloned for each worker.
@@ -156,7 +155,7 @@ impl<H: ToolHost> CodexBackend<H> {
         );
         let capacity =
             NonZeroUsize::new(AGENT_BRIDGE_CAPACITY).expect("agent bridge capacity is non-zero");
-        let (bridge, task) = start_codex(spec, ToolHostAdapter(self.host.clone()), capacity)
+        let (bridge, task) = start_codex(spec, self.host.clone(), capacity)
             .map_err(|error| AgentError::Unavailable(error.to_string()))?;
         self.worker = Some(Worker { bridge, task, root });
         Ok(())
@@ -348,8 +347,8 @@ impl<H: ToolHost> CodexBackend<H> {
                 stop_reason,
             } => {
                 let end = match stop_reason.as_str() {
-                    "completed" => TurnEnd::Completed(Completion::EndTurn),
-                    "interrupted" => TurnEnd::Stopped,
+                    "completed" | "end_turn" | "" => TurnEnd::Completed(Completion::EndTurn),
+                    "interrupted" | "cancelled" => TurnEnd::Stopped,
                     _ => TurnEnd::Completed(Completion::Other(stop_reason)),
                 };
                 return self.turn_event(session(session_id), TurnEventKind::End(end));
@@ -391,7 +390,7 @@ impl<H: ToolHost> CodexBackend<H> {
     }
 }
 
-impl<H: ToolHost> AgentBackend for CodexBackend<H> {
+impl<H: ToolHost + Clone> AgentBackend for CodexBackend<H> {
     fn kind(&self) -> BackendKind {
         BackendKind::Codex
     }
@@ -409,6 +408,12 @@ impl<H: ToolHost> AgentBackend for CodexBackend<H> {
 
     fn is_running(&self) -> bool {
         self.worker.is_some()
+    }
+
+    fn has_pending_events(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.bridge.has_pending_events())
     }
 
     fn has_ended(&self) -> bool {
@@ -632,7 +637,7 @@ impl<H: ToolHost> AgentBackend for CodexBackend<H> {
     }
 }
 
-impl<H: ToolHost> InlineAssist for CodexBackend<H> {
+impl<H: ToolHost + Clone> InlineAssist for CodexBackend<H> {
     fn start(
         &mut self,
         request: String,
@@ -665,7 +670,7 @@ impl<H: ToolHost> InlineAssist for CodexBackend<H> {
     }
 }
 
-impl<H: ToolHost> CommitMessages for CodexBackend<H> {
+impl<H: ToolHost + Clone> CommitMessages for CodexBackend<H> {
     fn generate(&mut self, id: QueryId, cwd: &Path, prompt: String) -> Result<(), AgentError> {
         self.start_if_stopped(cwd)?;
         self.send(CodexCommand::GenerateCommitMessage {
@@ -709,42 +714,8 @@ fn bounded_failure_message(message: &str) -> String {
 /// What tests need to run the backend without an editor.
 #[cfg(test)]
 pub(super) mod test_support {
-    use async_trait::async_trait;
-    use serde_json::Value;
-
     use super::*;
-    use crate::{agent_backend::tool_host::ToolCtx, agent_tools::EditorToolCall};
-
-    /// A host for tests that never call a tool.
-    #[derive(Clone)]
-    pub(in crate::codex) struct NoHost;
-
-    #[async_trait]
-    impl ToolHost for NoHost {
-        async fn read_file(
-            &mut self,
-            _: &ToolCtx,
-            _: &str,
-            _: usize,
-            _: usize,
-        ) -> anyhow::Result<Value> {
-            anyhow::bail!("this test has no tools")
-        }
-
-        async fn write_file(
-            &mut self,
-            _: &ToolCtx,
-            _: &str,
-            _: u64,
-            _: String,
-        ) -> anyhow::Result<Value> {
-            anyhow::bail!("this test has no tools")
-        }
-
-        async fn editor_tool(&mut self, _: &ToolCtx, _: EditorToolCall) -> anyhow::Result<Value> {
-            anyhow::bail!("this test has no tools")
-        }
-    }
+    pub(super) use crate::codex::golden_support::NoHost;
 
     /// The session a worker event belongs to when it is part of a turn.
     fn turn_session(event: &CodexEvent) -> Option<&str> {

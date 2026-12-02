@@ -500,7 +500,8 @@ impl Editor {
                 }
                 self.close_inline_assist_session();
                 if is_latest {
-                    self.undo_transaction(buffer, runtime).await?;
+                    self.replay_transaction(crate::undo::HistoryDirection::Undo, buffer, runtime)
+                        .await?;
                 } else if transaction_id.is_some() {
                     self.set_legacy_message(Some(
                         "inline edit is no longer the latest change; use transaction history to revert it"

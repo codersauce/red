@@ -4,7 +4,7 @@ use std::{fs, hint::black_box, sync::Arc, time::Instant};
 
 use anyhow::Result;
 use husk_analysis::Workspace;
-use husk_runtime::SemanticProfile;
+use husk_semantic::SemanticProfile;
 
 const LOCAL_SYMBOLS: usize = 320;
 const WORKSPACE_SYMBOLS: usize = 320;

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 from pathlib import Path
 
 
@@ -26,8 +27,16 @@ WINDOWS = {
 }
 
 
+def paths_between(base: str, head: str, *, cwd: Path | None = None) -> list[str]:
+    """Include deleted files and both sides of a rename in the validation decision."""
+    output = subprocess.check_output(
+        ["git", "diff", "--name-only", "--no-renames", "-z", base, head, "--"], cwd=cwd
+    )
+    return [os.fsdecode(path) for path in output.split(b"\0") if path]
+
+
 def is_documentation_path(path: str) -> bool:
-    normalized = path.strip().lstrip("./")
+    normalized = path.removeprefix("./")
     return bool(normalized) and (
         normalized.endswith(".md")
         or normalized == "LICENSE"
@@ -70,6 +79,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--event", required=True)
     parser.add_argument("--changed-paths", type=Path)
+    parser.add_argument("--base")
+    parser.add_argument("--head")
     parser.add_argument("--manual-scope", choices=("full", "smoke"), default="full")
     parser.add_argument(
         "--github-output",
@@ -79,7 +90,9 @@ def main() -> int:
     args = parser.parse_args()
 
     changed_paths = []
-    if args.changed_paths is not None and args.changed_paths.exists():
+    if args.event == "pull_request" and args.base and args.head:
+        changed_paths = paths_between(args.base, args.head)
+    elif args.changed_paths is not None and args.changed_paths.exists():
         changed_paths = args.changed_paths.read_text(encoding="utf-8").splitlines()
 
     mode = select_mode(args.event, changed_paths, args.manual_scope)

@@ -11,10 +11,11 @@ use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
 use rayon::prelude::*;
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Mode, RenderBuffer},
+    action::{Action, KeyAction},
+    editing::Mode,
     lsp::types::{CompletionItemKind, CompletionResponseItem},
     theme::{SelectionForegroundPriority, Style, Theme, UiStyle},
+    ui::RenderBuffer,
     unicode_utils::{
         display_width, fit_display_width, truncate_display_width_with_marker, TruncationSide,
     },
@@ -271,7 +272,7 @@ impl CompletionUI {
     }
 
     fn refilter_items(&mut self, selected: Option<&CompletionSelectionIdentity>) {
-        let _span = crate::editor::perf::PerfSpan::start("completion:filter");
+        let _span = crate::perf::PerfSpan::start("completion:filter");
         let previous_query = self.last_filter.take();
         let previous_matches = std::mem::take(&mut self.items);
         if self.filter.is_empty() {
@@ -555,9 +556,8 @@ impl CompletionUI {
         }
 
         let mut output = Vec::new();
-        let [horizontal, _, top_left, top_right, bottom_left, bottom_right] = BorderStyle::Rounded
-            .glyphs()
-            .expect("rounded completion borders have frame glyphs");
+        let [horizontal, _, top_left, top_right, bottom_left, bottom_right] =
+            BorderStyle::Rounded.glyphs();
         let horizontal = horizontal.to_string().repeat(self.width.saturating_sub(2));
         output.push((
             self.x,

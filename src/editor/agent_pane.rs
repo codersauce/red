@@ -7,7 +7,7 @@
 //! after every change. Methods only update state and return the effects the
 //! editor must run, so every transition is unit-testable without Codex.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use serde::Serialize;
 
@@ -19,10 +19,11 @@ pub const MAX_QUEUED_PROMPTS: usize = 16;
 pub const CONTINUE_PROMPT: &str = "Continue where you stopped.";
 
 /// What the pane's conversation is doing right now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentPanePhase {
     /// No turn is running; a session may or may not exist.
+    #[default]
     Idle,
     /// A new Codex thread was requested and has not been created yet.
     Starting,
@@ -99,7 +100,6 @@ pub enum AgentPaneEffect {
     /// Send a prompt as a new turn. `wire_text` includes any transcript recap.
     Dispatch {
         session_id: String,
-        prompt: AgentPanePrompt,
         wire_text: String,
     },
     /// Interrupt the running turn.
@@ -130,27 +130,45 @@ pub enum AgentSubmitResult {
     QueueFull,
 }
 
+#[derive(Debug)]
+struct PendingPrompt {
+    prompt: AgentPanePrompt,
+    // Retry and Continue can send more than the short text shown in the pane.
+    wire_text: Option<String>,
+    prior_tail: Option<String>,
+}
+
+#[derive(Debug)]
+struct DispatchedPrompt {
+    prompt: AgentPanePrompt,
+    wire_text: String,
+    // Transcript before the optimistic prompt, used if it never reached a thread.
+    prior_tail: String,
+}
+
+impl DispatchedPrompt {
+    fn requeue(self) -> PendingPrompt {
+        PendingPrompt {
+            prompt: self.prompt,
+            wire_text: Some(self.wire_text),
+            prior_tail: Some(self.prior_tail),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct AgentPaneLifecycle {
     session_id: Option<String>,
-    phase: Option<AgentPanePhase>,
+    phase: AgentPanePhase,
     turn_id: Option<String>,
-    in_flight: Option<AgentPanePrompt>,
-    queue: VecDeque<AgentPanePrompt>,
+    in_flight: Option<DispatchedPrompt>,
+    queue: VecDeque<PendingPrompt>,
     paused: bool,
     stop_requested: bool,
     stop_failed: bool,
     recap_pending: bool,
     /// Tail of the pane's visible transcript, replayed when a thread is replaced.
     transcript_tail: String,
-    /// Transcript tail when the in-flight prompt was sent, before the pane
-    /// committed it, so a retry does not replay the prompt or later errors.
-    in_flight_tail: String,
-    /// Recap for a retried prompt, taken from `in_flight_tail`.
-    retry_tail: Option<String>,
-    /// Payload of the in-flight dispatch, so a prompt the editor never sent
-    /// goes out again as first composed, recap included.
-    in_flight_wire: String,
     /// Whether `transcript_tail` already holds the running turn's reply header.
     reply_open: bool,
     /// Thread forgotten by a reset while it was still being resumed; a late
@@ -164,30 +182,23 @@ pub struct AgentPaneLifecycle {
     switch_target: Option<String>,
     /// Live thread retained until the selected replacement restores successfully.
     switch_previous_session: Option<String>,
-    /// Wire text for queued prompts whose shown text is shorter than what Codex
-    /// receives, keyed by prompt id.
-    wire_overrides: HashMap<String, String>,
     next_prompt: u64,
 }
 
 impl AgentPaneLifecycle {
     pub fn snapshot(&self) -> AgentPaneSnapshot {
         AgentPaneSnapshot {
-            phase: self.phase(),
+            phase: self.phase,
             session_id: self.session_id.clone(),
             turn_id: self.turn_id.clone(),
-            in_flight: self.in_flight.clone(),
-            queued: self.queue.iter().cloned().collect(),
+            in_flight: self.in_flight.as_ref().map(|sent| sent.prompt.clone()),
+            queued: self.queue.iter().map(|p| p.prompt.clone()).collect(),
             paused: self.paused,
             stop_failed: self.stop_failed,
             recap_pending: self.recap_pending,
             interrupted: self.interrupted.clone(),
             resume_pending: self.resume_cwd.is_some(),
         }
-    }
-
-    pub fn phase(&self) -> AgentPanePhase {
-        self.phase.unwrap_or(AgentPanePhase::Idle)
     }
 
     /// Accepts a user message. `transcript` is the pane's visible conversation,
@@ -204,10 +215,7 @@ impl AgentPaneLifecycle {
         // Writing a new message is an answer too: the user moved on.
         self.interrupted = None;
         let prompt = self.new_prompt(text);
-        let busy = matches!(
-            self.phase(),
-            AgentPanePhase::Working | AgentPanePhase::Stopping
-        );
+        let busy = self.is_running();
         if busy || (self.paused && !self.queue.is_empty()) {
             self.queue.push_back(prompt);
             return (AgentSubmitResult::Queued, Vec::new());
@@ -220,9 +228,9 @@ impl AgentPaneLifecycle {
 
     /// Stops the running turn. Before a session exists it pauses the start.
     pub fn stop(&mut self) -> Vec<AgentPaneEffect> {
-        match (self.phase(), self.session_id.clone()) {
+        match (self.phase, self.session_id.clone()) {
             (AgentPanePhase::Working | AgentPanePhase::Stopping, Some(session_id)) => {
-                self.phase = Some(AgentPanePhase::Stopping);
+                self.phase = AgentPanePhase::Stopping;
                 self.stop_requested = true;
                 self.stop_failed = false;
                 vec![AgentPaneEffect::Interrupt { session_id }]
@@ -257,8 +265,8 @@ impl AgentPaneLifecycle {
     /// A thread that is still being created becomes the fresh conversation's
     /// thread, so a reset never starts a second one alongside it.
     pub fn reset(&mut self) -> Vec<AgentPaneEffect> {
-        let starting = self.phase() == AgentPanePhase::Starting;
-        let restoring = self.phase() == AgentPanePhase::Restoring;
+        let starting = self.phase == AgentPanePhase::Starting;
+        let restoring = self.phase == AgentPanePhase::Restoring;
         let forgotten = self.session_id.take();
         let effects = forgotten
             .clone()
@@ -266,7 +274,11 @@ impl AgentPaneLifecycle {
             .into_iter()
             .collect();
         *self = Self {
-            phase: starting.then_some(AgentPanePhase::Starting),
+            phase: if starting {
+                AgentPanePhase::Starting
+            } else {
+                AgentPanePhase::Idle
+            },
             forgotten_session: if restoring {
                 forgotten
             } else {
@@ -280,10 +292,10 @@ impl AgentPaneLifecycle {
 
     /// Starts a thread ahead of the first prompt so the reply arrives sooner.
     pub fn start(&mut self) -> Vec<AgentPaneEffect> {
-        if self.session_id.is_some() || self.phase() != AgentPanePhase::Idle {
+        if self.session_id.is_some() || self.phase != AgentPanePhase::Idle {
             return Vec::new();
         }
-        self.phase = Some(AgentPanePhase::Starting);
+        self.phase = AgentPanePhase::Starting;
         vec![AgentPaneEffect::StartSession]
     }
 
@@ -298,8 +310,8 @@ impl AgentPaneLifecycle {
                 });
             }
         }
-        if self.phase() == AgentPanePhase::Starting {
-            self.phase = Some(AgentPanePhase::Idle);
+        if self.phase == AgentPanePhase::Starting {
+            self.phase = AgentPanePhase::Idle;
         }
         effects.extend(self.advance());
         effects
@@ -307,10 +319,10 @@ impl AgentPaneLifecycle {
 
     /// A new thread could not be started. Unsent prompts wait for a retry.
     pub fn start_failed(&mut self) {
-        if self.phase() != AgentPanePhase::Starting {
+        if self.phase != AgentPanePhase::Starting {
             return;
         }
-        self.phase = Some(AgentPanePhase::Idle);
+        self.phase = AgentPanePhase::Idle;
         self.paused = !self.queue.is_empty();
     }
 
@@ -318,10 +330,7 @@ impl AgentPaneLifecycle {
     /// transcript, so a follow-up sent automatically after this turn recaps the
     /// finished answer instead of the transcript from when it was queued.
     pub fn reply_delta(&mut self, session_id: &str, text: &str) {
-        let running = matches!(
-            self.phase(),
-            AgentPanePhase::Working | AgentPanePhase::Stopping
-        );
+        let running = self.is_running();
         if !running || text.is_empty() || self.session_id.as_deref() != Some(session_id) {
             return;
         }
@@ -356,10 +365,7 @@ impl AgentPaneLifecycle {
                 return None;
             }
         }
-        if !matches!(
-            self.phase(),
-            AgentPanePhase::Working | AgentPanePhase::Stopping
-        ) {
+        if !self.is_running() {
             return None;
         }
         // A stop that lost the race to completion still means "stop here".
@@ -368,9 +374,9 @@ impl AgentPaneLifecycle {
         let in_flight = self.in_flight.take();
         if outcome == AgentTurnOutcome::Stopped && !self.stop_requested {
             // Cut short without the user asking: offer Retry and Continue.
-            self.interrupted = in_flight;
+            self.interrupted = in_flight.map(|sent| sent.prompt);
         }
-        self.phase = Some(AgentPanePhase::Idle);
+        self.phase = AgentPanePhase::Idle;
         self.turn_id = None;
         self.stop_requested = false;
         self.stop_failed = false;
@@ -384,9 +390,8 @@ impl AgentPaneLifecycle {
     /// A cancel for this session arrived from outside the pane, such as the
     /// per-session `AgentCancel` host call; record it without a second interrupt.
     pub fn stopping(&mut self, session_id: &str) {
-        if self.session_id.as_deref() == Some(session_id) && self.phase() == AgentPanePhase::Working
-        {
-            self.phase = Some(AgentPanePhase::Stopping);
+        if self.session_id.as_deref() == Some(session_id) && self.phase == AgentPanePhase::Working {
+            self.phase = AgentPanePhase::Stopping;
             self.stop_requested = true;
             self.stop_failed = false;
         }
@@ -394,10 +399,9 @@ impl AgentPaneLifecycle {
 
     /// Codex refused the interrupt; the turn keeps running.
     pub fn stop_failed(&mut self, session_id: &str) {
-        if self.session_id.as_deref() == Some(session_id)
-            && self.phase() == AgentPanePhase::Stopping
+        if self.session_id.as_deref() == Some(session_id) && self.phase == AgentPanePhase::Stopping
         {
-            self.phase = Some(AgentPanePhase::Working);
+            self.phase = AgentPanePhase::Working;
             self.stop_failed = true;
         }
     }
@@ -406,7 +410,7 @@ impl AgentPaneLifecycle {
     /// is retried in a new thread; a prompt that already ran is not replayed,
     /// because its edits may have applied.
     pub fn session_lost(&mut self, unsent: bool) -> Vec<AgentPaneEffect> {
-        if unsent && self.phase() == AgentPanePhase::Restoring {
+        if unsent && self.phase == AgentPanePhase::Restoring {
             // A dispatch queued before the crash restore began: `restore_pending`
             // already put its prompt back, and the thread is coming back.
             return Vec::new();
@@ -420,19 +424,18 @@ impl AgentPaneLifecycle {
         };
         if ran.is_some() {
             // The reply was cut short; ask instead of replaying or dropping it.
-            self.interrupted = ran;
+            self.interrupted = ran.map(|sent| sent.prompt);
         }
         self.resume_cwd = None;
         let had_session = self.session_id.take().is_some();
         self.close_reply();
         self.recap_pending |= had_session || retry.is_some();
-        self.phase = Some(AgentPanePhase::Idle);
+        self.phase = AgentPanePhase::Idle;
         self.turn_id = None;
         self.stop_requested = false;
         self.stop_failed = false;
         if let Some(prompt) = retry {
-            self.retry_tail = Some(std::mem::take(&mut self.in_flight_tail));
-            self.queue.push_front(prompt);
+            self.queue.push_front(prompt.requeue());
             self.paused = false;
             return self.advance();
         }
@@ -455,19 +458,16 @@ impl AgentPaneLifecycle {
             let sent = self.turn_id.is_some();
             if let Some(prompt) = self.in_flight.take() {
                 if sent {
-                    self.interrupted = Some(prompt);
+                    self.interrupted = Some(prompt.prompt);
                 } else {
-                    self.transcript_tail = std::mem::take(&mut self.in_flight_tail);
-                    self.wire_overrides
-                        .insert(prompt.id.clone(), std::mem::take(&mut self.in_flight_wire));
-                    self.queue.push_front(prompt);
+                    self.queue.push_front(prompt.requeue());
                 }
             }
             self.paused = !self.queue.is_empty() && (sent || self.stop_requested);
         }
         self.close_reply();
         self.session_id = Some(session_id.to_string());
-        self.phase = Some(AgentPanePhase::Restoring);
+        self.phase = AgentPanePhase::Restoring;
         self.turn_id = None;
         self.in_flight = None;
         self.stop_requested = false;
@@ -483,7 +483,7 @@ impl AgentPaneLifecycle {
     /// lazily, when the pane opens or the next message is sent, so a launch that
     /// never uses the agent does not start Codex.
     pub fn resumable(&mut self, session_id: &str, cwd: &str) {
-        if self.session_id.is_some() || self.phase() != AgentPanePhase::Idle {
+        if self.session_id.is_some() || self.phase != AgentPanePhase::Idle {
             return;
         }
         self.session_id = Some(session_id.to_string());
@@ -493,7 +493,7 @@ impl AgentPaneLifecycle {
 
     /// The pane opened: resume a saved thread now so the first reply is quick.
     pub fn prepare(&mut self) -> Vec<AgentPaneEffect> {
-        if self.phase() != AgentPanePhase::Idle {
+        if self.phase != AgentPanePhase::Idle {
             return Vec::new();
         }
         self.resume_now().into_iter().collect()
@@ -502,7 +502,7 @@ impl AgentPaneLifecycle {
     /// Begins a user-requested switch while retaining the current thread until
     /// the selected conversation has restored successfully.
     pub fn switch_pending(&mut self, session_id: &str) -> bool {
-        if self.phase() != AgentPanePhase::Idle
+        if self.phase != AgentPanePhase::Idle
             || session_id.is_empty()
             || self.session_id.as_deref() == Some(session_id)
             || self.in_flight.is_some()
@@ -513,7 +513,7 @@ impl AgentPaneLifecycle {
         }
         self.switch_previous_session.clone_from(&self.session_id);
         self.switch_target = Some(session_id.to_string());
-        self.phase = Some(AgentPanePhase::Restoring);
+        self.phase = AgentPanePhase::Restoring;
         self.turn_id = None;
         true
     }
@@ -545,8 +545,8 @@ impl AgentPaneLifecycle {
                 "Codex stopped unexpectedly while you were answering my last message. Continue from where you stopped. Edits you already made are still applied: check the current files before redoing anything.".to_string(),
             ),
         };
-        let prompt = self.new_prompt(shown);
-        self.wire_overrides.insert(prompt.id.clone(), wire);
+        let mut prompt = self.new_prompt(shown);
+        prompt.wire_text = Some(wire);
         self.queue.push_front(prompt);
         self.paused = false;
         self.advance()
@@ -560,7 +560,7 @@ impl AgentPaneLifecycle {
         }
         self.session_id = None;
         self.resume_cwd = None;
-        self.phase = Some(AgentPanePhase::Idle);
+        self.phase = AgentPanePhase::Idle;
         self.turn_id = None;
         self.in_flight = None;
         self.stop_requested = false;
@@ -574,7 +574,7 @@ impl AgentPaneLifecycle {
             let previous = self.switch_previous_session.take();
             self.forgotten_session = None;
             self.session_id = Some(session_id.to_string());
-            self.phase = Some(AgentPanePhase::Idle);
+            self.phase = AgentPanePhase::Idle;
             self.recap_pending = false;
             self.resume_cwd = None;
             let mut effects = previous
@@ -595,7 +595,7 @@ impl AgentPaneLifecycle {
             Some(_) => {}
             None => self.session_id = Some(session_id.to_string()),
         }
-        self.phase = Some(AgentPanePhase::Idle);
+        self.phase = AgentPanePhase::Idle;
         self.recap_pending = false;
         self.resume_cwd = None;
         self.advance()
@@ -606,7 +606,10 @@ impl AgentPaneLifecycle {
         if self.switch_target.as_deref() == Some(session_id) {
             self.switch_target = None;
             self.session_id = self.switch_previous_session.take();
-            self.phase = Some(AgentPanePhase::Idle);
+            self.phase = AgentPanePhase::Idle;
+            // Messages typed during the switch were meant for the conversation
+            // that failed to open. Hold them rather than send them to this one.
+            self.paused = !self.queue.is_empty();
             return Vec::new();
         }
         if self.session_id.as_deref() != Some(session_id) {
@@ -614,7 +617,7 @@ impl AgentPaneLifecycle {
         }
         self.session_id = None;
         self.resume_cwd = None;
-        self.phase = Some(AgentPanePhase::Idle);
+        self.phase = AgentPanePhase::Idle;
         self.recap_pending = true;
         let mut effects = vec![AgentPaneEffect::ForgetSession {
             session_id: session_id.to_string(),
@@ -639,37 +642,33 @@ impl AgentPaneLifecycle {
                 .get(key)
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
-                .to_string()
         };
         let session_id = text("session_id");
-        let turn_id = payload
-            .get("turn_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
+        let turn_id = payload.get("turn_id").and_then(serde_json::Value::as_str);
         match event {
             // Adopt the thread the pane asked for, or one started for an idle pane.
             "agent:session_created"
-                if self.phase() == AgentPanePhase::Starting
-                    || (self.phase() == AgentPanePhase::Idle && self.session_id.is_none()) =>
+                if self.phase == AgentPanePhase::Starting
+                    || (self.phase == AgentPanePhase::Idle && self.session_id.is_none()) =>
             {
-                self.session_created(&session_id)
+                self.session_created(session_id)
             }
             "agent:update" => {
-                self.reply_delta(&session_id, &text("text"));
+                self.reply_delta(session_id, text("text"));
                 Vec::new()
             }
             "agent:turn_started" => {
                 if let Some(turn_id) = turn_id {
-                    self.turn_started(&session_id, &turn_id);
+                    self.turn_started(session_id, turn_id);
                 }
                 Vec::new()
             }
             "agent:completed" => {
-                let outcome = match text("stop_reason").as_str() {
+                let outcome = match text("stop_reason") {
                     "end_turn" | "completed" | "" => AgentTurnOutcome::Completed,
                     _ => AgentTurnOutcome::Stopped,
                 };
-                self.turn_ended(&session_id, turn_id.as_deref(), outcome)
+                self.turn_ended(session_id, turn_id, outcome)
                     .unwrap_or_default()
             }
             "agent:error" if session_id.is_empty() => {
@@ -677,27 +676,27 @@ impl AgentPaneLifecycle {
                 Vec::new()
             }
             "agent:error" => self
-                .turn_ended(&session_id, turn_id.as_deref(), AgentTurnOutcome::Stopped)
+                .turn_ended(session_id, turn_id, AgentTurnOutcome::Stopped)
                 .unwrap_or_default(),
             "agent:cancelled" => {
-                self.stopping(&session_id);
+                self.stopping(session_id);
                 Vec::new()
             }
             "agent:cancel_failed" => {
-                self.stop_failed(&session_id);
+                self.stop_failed(session_id);
                 Vec::new()
             }
             // A prompt in the payload never reached Codex and is safe to retry.
             "agent:session_lost" => self.session_lost(!text("prompt").is_empty()),
             "agent:conversation_restore_pending" => {
-                self.restore_pending(&text("thread_id"), &text("cwd"))
+                self.restore_pending(text("thread_id"), text("cwd"))
             }
-            "agent:session_restored" => self.restored(&text("thread_id")),
+            "agent:session_restored" => self.restored(text("thread_id")),
             "agent:conversation_resumable" => {
-                self.resumable(&text("thread_id"), &text("cwd"));
+                self.resumable(text("thread_id"), text("cwd"));
                 Vec::new()
             }
-            "agent:session_restore_failed" => self.restore_failed(&session_id),
+            "agent:session_restore_failed" => self.restore_failed(session_id),
             "agent:transcript_restored" => {
                 self.archived_transcript_restored(!text("transcript").trim().is_empty());
                 Vec::new()
@@ -714,31 +713,41 @@ impl AgentPaneLifecycle {
         if let Some(effect) = self.resume_now() {
             return vec![effect];
         }
-        match (self.phase(), self.session_id.clone()) {
+        match (self.phase, self.session_id.clone()) {
             (AgentPanePhase::Idle, None) => {
-                self.phase = Some(AgentPanePhase::Starting);
+                self.phase = AgentPanePhase::Starting;
                 vec![AgentPaneEffect::StartSession]
             }
             (AgentPanePhase::Idle, Some(session_id)) => {
-                let Some(prompt) = self.queue.pop_front() else {
+                let Some(PendingPrompt {
+                    prompt,
+                    wire_text,
+                    prior_tail,
+                }) = self.queue.pop_front()
+                else {
                     return Vec::new();
                 };
-                let text = self
-                    .wire_overrides
-                    .remove(&prompt.id)
-                    .unwrap_or_else(|| prompt.text.clone());
-                let wire_text = self.wire_text(&text);
-                self.in_flight_tail = self.transcript_tail.clone();
-                self.in_flight_wire = wire_text.clone();
+                if let Some(tail) = prior_tail {
+                    // The next line re-commits this prompt to the transcript.
+                    self.transcript_tail = tail;
+                }
+                let prior_tail = self.transcript_tail.clone();
+                let wire_text = self.wire_text(
+                    wire_text.unwrap_or_else(|| prompt.text.clone()),
+                    &prior_tail,
+                );
                 // Mirror the pane committing the message to its transcript.
                 self.end_transcript_line();
                 self.push_transcript(&format!("You: {}\n", prompt.text));
-                self.phase = Some(AgentPanePhase::Working);
+                self.phase = AgentPanePhase::Working;
                 self.turn_id = None;
-                self.in_flight = Some(prompt.clone());
+                self.in_flight = Some(DispatchedPrompt {
+                    prompt,
+                    prior_tail,
+                    wire_text: wire_text.clone(),
+                });
                 vec![AgentPaneEffect::Dispatch {
                     session_id,
-                    prompt,
                     wire_text,
                 }]
             }
@@ -748,7 +757,7 @@ impl AgentPaneLifecycle {
 
     fn is_running(&self) -> bool {
         matches!(
-            self.phase(),
+            self.phase,
             AgentPanePhase::Working | AgentPanePhase::Stopping
         )
     }
@@ -756,24 +765,24 @@ impl AgentPaneLifecycle {
     /// Starts resuming a saved thread that has not been resumed yet.
     fn resume_now(&mut self) -> Option<AgentPaneEffect> {
         let session_id = self.session_id.clone()?;
-        if self.phase() != AgentPanePhase::Idle {
+        if self.phase != AgentPanePhase::Idle {
             return None;
         }
         let cwd = self.resume_cwd.take()?;
-        self.phase = Some(AgentPanePhase::Restoring);
+        self.phase = AgentPanePhase::Restoring;
         Some(AgentPaneEffect::ResumeSession { session_id, cwd })
     }
 
     fn set_transcript(&mut self, transcript: &str) {
         // The pane's transcript is authoritative; streamed deltas extend it.
-        self.transcript_tail = recap_tail(transcript);
+        self.transcript_tail = recap_tail(transcript).to_owned();
     }
 
     fn push_transcript(&mut self, text: &str) {
         self.transcript_tail.push_str(text);
         // Trim in batches so streaming deltas do not recount the tail every time.
         if self.transcript_tail.len() > MAX_RECAP_CHARS * 8 {
-            self.transcript_tail = recap_tail(&self.transcript_tail);
+            self.transcript_tail = recap_tail(&self.transcript_tail).to_owned();
         }
     }
 
@@ -789,33 +798,39 @@ impl AgentPaneLifecycle {
         }
     }
 
-    fn wire_text(&mut self, text: &str) -> String {
+    fn wire_text(&mut self, text: String, prior: &str) -> String {
         use crate::agent_conversation::{RECAP_FOLLOW_UP, RECAP_PREFIX};
-        let retry_tail = self.retry_tail.take();
-        let recap = recap_tail(retry_tail.as_ref().unwrap_or(&self.transcript_tail));
-        // A replayed payload already opens with its recap.
-        if !std::mem::take(&mut self.recap_pending)
-            || recap.trim().is_empty()
-            || text.starts_with(RECAP_PREFIX)
-        {
-            return text.to_string();
+        if !std::mem::take(&mut self.recap_pending) || text.starts_with(RECAP_PREFIX) {
+            return text;
+        }
+        let recap = recap_tail(prior);
+        if recap.trim().is_empty() {
+            return text;
         }
         format!("{RECAP_PREFIX}\n{recap}{RECAP_FOLLOW_UP}{text}")
     }
 
-    fn new_prompt(&mut self, text: String) -> AgentPanePrompt {
+    fn new_prompt(&mut self, text: String) -> PendingPrompt {
         self.next_prompt += 1;
-        AgentPanePrompt {
-            id: format!("prompt:{}", self.next_prompt),
-            text,
+        PendingPrompt {
+            prompt: AgentPanePrompt {
+                id: format!("prompt:{}", self.next_prompt),
+                text,
+            },
+            wire_text: None,
+            prior_tail: None,
         }
     }
 }
 
-/// The last [`MAX_RECAP_CHARS`] characters of a transcript.
-fn recap_tail(transcript: &str) -> String {
-    let skip = transcript.chars().count().saturating_sub(MAX_RECAP_CHARS);
-    transcript.chars().skip(skip).collect()
+/// The last [MAX_RECAP_CHARS] scalars of a transcript.
+fn recap_tail(transcript: &str) -> &str {
+    let start = transcript
+        .char_indices()
+        .rev()
+        .nth(MAX_RECAP_CHARS - 1)
+        .map_or(0, |(i, _)| i);
+    &transcript[start..]
 }
 
 #[cfg(test)]
@@ -844,12 +859,12 @@ mod tests {
         let (result, effects) = pane.submit("hello".into(), "");
         assert_eq!(result, AgentSubmitResult::Accepted);
         assert_eq!(effects, [AgentPaneEffect::StartSession]);
-        assert_eq!(pane.phase(), AgentPanePhase::Starting);
+        assert_eq!(pane.phase, AgentPanePhase::Starting);
         assert_eq!(pane.snapshot().queued.len(), 1, "shown while starting");
 
         let effects = pane.session_created("s1");
         assert_eq!(dispatched(&effects), ["hello"]);
-        assert_eq!(pane.phase(), AgentPanePhase::Working);
+        assert_eq!(pane.phase, AgentPanePhase::Working);
         assert!(pane.snapshot().queued.is_empty());
     }
 
@@ -884,7 +899,7 @@ mod tests {
                 session_id: "s1".into()
             }]
         );
-        assert_eq!(pane.phase(), AgentPanePhase::Stopping);
+        assert_eq!(pane.phase, AgentPanePhase::Stopping);
         assert_eq!(
             pane.submit("also held".into(), "").0,
             AgentSubmitResult::Queued
@@ -942,7 +957,7 @@ mod tests {
         assert!(pane
             .turn_ended("other", Some("t2"), AgentTurnOutcome::Stopped)
             .is_none());
-        assert_eq!(pane.phase(), AgentPanePhase::Working);
+        assert_eq!(pane.phase, AgentPanePhase::Working);
     }
 
     #[test]
@@ -988,6 +1003,32 @@ mod tests {
     }
 
     #[test]
+    fn discarding_a_retry_discards_its_recap_context() {
+        let mut pane = live("s1");
+        pane.submit("retry me".into(), "earlier thread");
+        pane.session_lost(true);
+        pane.start_failed();
+        assert_eq!(pane.discard_queued(), 1);
+        pane.submit("new prompt".into(), "current transcript");
+        let wire = dispatched(&pane.session_created("s2"));
+        assert!(wire[0].contains("current transcript"), "{}", wire[0]);
+        assert!(!wire[0].contains("earlier thread"));
+    }
+
+    #[test]
+    fn an_auto_sent_follow_up_recaps_a_retried_message_once() {
+        let mut pane = live("s1");
+        pane.submit("first".into(), "");
+        pane.submit("second".into(), "You: first\n");
+        pane.session_lost(true);
+        pane.session_created("s2");
+        pane.turn_ended("s2", None, AgentTurnOutcome::Completed);
+        pane.session_lost(true);
+        let wire = dispatched(&pane.session_created("s3"));
+        assert_eq!(wire[0].matches("You: first").count(), 1);
+    }
+
+    #[test]
     fn an_auto_sent_follow_up_recaps_the_answer_that_finished_before_it() {
         let mut pane = live("s1");
         pane.submit("first".into(), "");
@@ -1017,7 +1058,7 @@ mod tests {
         let mut effects = pane.reset();
         effects.extend(pane.start());
         assert!(effects.is_empty(), "no second thread: {effects:?}");
-        assert_eq!(pane.phase(), AgentPanePhase::Starting);
+        assert_eq!(pane.phase, AgentPanePhase::Starting);
         pane.session_created("s1");
         assert_eq!(pane.snapshot().session_id.as_deref(), Some("s1"));
     }
@@ -1061,7 +1102,7 @@ mod tests {
                 cwd: "/workspace".into()
             }]
         );
-        assert_eq!(pane.phase(), AgentPanePhase::Restoring);
+        assert_eq!(pane.phase, AgentPanePhase::Restoring);
         assert_eq!(
             pane.submit("waits".into(), "").0,
             AgentSubmitResult::Accepted
@@ -1104,7 +1145,7 @@ mod tests {
     fn switching_threads_keeps_the_previous_thread_until_the_replacement_restores() {
         let mut pane = live("old");
         assert!(pane.switch_pending("selected"));
-        assert_eq!(pane.phase(), AgentPanePhase::Restoring);
+        assert_eq!(pane.phase, AgentPanePhase::Restoring);
         assert_eq!(pane.snapshot().session_id.as_deref(), Some("old"));
 
         assert_eq!(
@@ -1113,7 +1154,7 @@ mod tests {
                 session_id: "old".into()
             }]
         );
-        assert_eq!(pane.phase(), AgentPanePhase::Idle);
+        assert_eq!(pane.phase, AgentPanePhase::Idle);
         assert_eq!(pane.snapshot().session_id.as_deref(), Some("new"));
     }
 
@@ -1127,6 +1168,48 @@ mod tests {
         assert_eq!(snapshot.phase, AgentPanePhase::Idle);
         assert_eq!(snapshot.session_id.as_deref(), Some("old"));
         assert!(!snapshot.recap_pending);
+    }
+
+    #[test]
+    fn a_message_typed_during_a_failed_switch_is_held() {
+        let mut pane = live("old");
+        assert!(pane.switch_pending("selected"));
+        // The composer stays open while the selected conversation restores.
+        let (result, effects) = pane.submit("typed while reconnecting".into(), "");
+        assert_eq!(result, AgentSubmitResult::Accepted);
+        assert!(effects.is_empty());
+
+        assert!(pane.restore_failed("selected").is_empty());
+        let snapshot = pane.snapshot();
+        assert_eq!(snapshot.phase, AgentPanePhase::Idle);
+        assert_eq!(snapshot.session_id.as_deref(), Some("old"));
+        assert!(snapshot.paused, "a queued message must show why it waits");
+        assert_eq!(snapshot.queued.len(), 1);
+
+        // The next message does not carry the held one into the old conversation.
+        let (result, effects) = pane.submit("next".into(), "");
+        assert_eq!(result, AgentSubmitResult::Queued);
+        assert!(dispatched(&effects).is_empty());
+
+        // Sending the queue is the user's explicit choice.
+        assert_eq!(
+            dispatched(&pane.send_queued("")),
+            ["typed while reconnecting"]
+        );
+    }
+
+    #[test]
+    fn a_message_typed_during_a_successful_switch_goes_to_the_new_conversation() {
+        let mut pane = live("old");
+        assert!(pane.switch_pending("selected"));
+        pane.submit("typed while reconnecting".into(), "");
+
+        let effects = pane.restored("selected");
+        assert_eq!(dispatched(&effects), ["typed while reconnecting"]);
+        assert!(effects.contains(&AgentPaneEffect::CloseSession {
+            session_id: "old".into()
+        }));
+        assert!(!pane.snapshot().paused);
     }
 
     #[test]
@@ -1146,7 +1229,7 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        assert_eq!(pane.phase(), AgentPanePhase::Idle);
+        assert_eq!(pane.phase, AgentPanePhase::Idle);
         assert!(pane.snapshot().paused);
         assert!(!pane.switch_pending("selected"));
         assert_eq!(pane.snapshot().session_id.as_deref(), Some("old"));
@@ -1166,9 +1249,9 @@ mod tests {
         );
         assert!(pane.restored("new").is_empty());
         assert_eq!(pane.snapshot().session_id.as_deref(), Some("old"));
-        assert_eq!(pane.phase(), AgentPanePhase::Restoring);
+        assert_eq!(pane.phase, AgentPanePhase::Restoring);
         assert!(pane.restored("old").is_empty());
-        assert_eq!(pane.phase(), AgentPanePhase::Idle);
+        assert_eq!(pane.phase, AgentPanePhase::Idle);
     }
 
     #[test]
@@ -1293,6 +1376,20 @@ mod tests {
     }
 
     #[test]
+    fn a_continue_lost_before_codex_saw_it_is_resent_in_full() {
+        let mut pane = crashed_mid_turn();
+        pane.resolve_interruption(AgentInterruptionChoice::Continue, "");
+        let first = dispatched(&pane.restored("s1"));
+        assert!(first[0].starts_with("Codex stopped unexpectedly"));
+        assert_eq!(pane.session_lost(true), [AgentPaneEffect::StartSession]);
+        let retry = dispatched(&pane.session_created("s2"));
+        assert!(
+            retry[0].ends_with(&first[0]),
+            "the retry must carry the full instruction: {retry:?}"
+        );
+    }
+
+    #[test]
     fn dismissing_an_interrupted_turn_keeps_follow_ups_paused() {
         let mut pane = crashed_mid_turn();
         pane.restored("s1");
@@ -1349,7 +1446,7 @@ mod tests {
         let snapshot = pane.snapshot();
         assert!(snapshot.interrupted.is_none(), "Codex never received it");
         assert_eq!(snapshot.session_id.as_deref(), Some("s1"));
-        assert_eq!(pane.phase(), AgentPanePhase::Restoring);
+        assert_eq!(pane.phase, AgentPanePhase::Restoring);
         assert_eq!(dispatched(&pane.restored("s1")), ["hello"]);
     }
 

@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
 use serde_json::json;
 
+use crate::ui::KeymapHint;
 use crate::{
+    action::{Action, KeyAction, Keys, SearchDirection},
     command::{self, CommandSpec},
-    config::{KeyAction, Keys},
-    editor::{Action, Mode, SearchDirection},
+    editing::Mode,
     plugin::RegisteredPluginCommand,
     ui::{PickerIcon, PickerItem},
     unicode_utils::{display_width, truncate_display_width},
@@ -115,13 +116,6 @@ pub(crate) struct CommandPaletteEntry {
     pub(crate) aliases: Vec<String>,
     pub(crate) shortcuts: Vec<String>,
     pub(crate) action: Action,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct KeymapHint {
-    pub(crate) key: String,
-    pub(crate) label: String,
-    pub(crate) is_group: bool,
 }
 
 struct BuiltinCommand {
@@ -623,7 +617,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
             "file.quit",
             "Quit",
             "File",
-            "Quit when all buffers are saved",
+            "Keep scratchpads and check for unsaved file edits before quitting",
             Some(":q"),
             &[":quit"],
             Action::Quit(false),
@@ -632,7 +626,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
             "file.force_quit",
             "Force quit",
             "File",
-            "Quit and discard unsaved changes",
+            "Keep scratchpads and discard unsaved file edits",
             Some(":q!"),
             &[":quit!"],
             Action::Quit(true),

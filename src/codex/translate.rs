@@ -137,7 +137,7 @@ pub(super) fn session_summary(
 }
 
 fn session_label(thread: &Value) -> String {
-    if let Some(name) = nonempty(&thread["name"]) {
+    if let Some(name) = nonempty(thread["name"].as_str()) {
         return clean_text(&Value::String(name));
     }
     let preview = thread["preview"].as_str().unwrap_or_default();
@@ -195,9 +195,8 @@ fn first_rollout_line(path: &str) -> Option<String> {
     Some(line)
 }
 
-fn nonempty(value: &Value) -> Option<String> {
+fn nonempty(value: Option<&str>) -> Option<String> {
     value
-        .as_str()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
@@ -431,15 +430,15 @@ pub(super) struct ConfiguredModel {
 
 pub(super) fn configured_model(config: &Value) -> ConfiguredModel {
     ConfiguredModel {
-        model: nonempty(&config["model"]),
-        provider: nonempty(&config["model_provider"]),
-        effort: nonempty(&config["model_reasoning_effort"]),
+        model: nonempty(config["model"].as_str()),
+        provider: nonempty(config["model_provider"].as_str()),
+        effort: nonempty(config["model_reasoning_effort"].as_str()),
     }
 }
 
 /// The reasoning effort a catalog entry runs with unless told otherwise.
 pub(super) fn catalog_default_effort(model: &ModelOption) -> Option<String> {
-    nonempty(&Value::from(model.default_reasoning_effort.clone()))
+    nonempty(model.default_reasoning_effort.as_deref())
 }
 
 /// A catalog entry the user may select, or `None` for hidden or unnamed ones.

@@ -3,6 +3,8 @@
 //! Queries describe structure, never edits. Display-column decisions are applied by
 //! the editor's existing transaction boundary. Unknown query features are rejected.
 
+use crate::highlighter::{replacement_edit, validate_indent_query};
+use crate::tab_stops::TabStops;
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -12,14 +14,10 @@ use std::{
 
 use anyhow::{anyhow, Context as _};
 use tree_sitter::{
-    InputEdit, ParseOptions, Parser, Point, Query, QueryCursor, QueryCursorOptions,
-    StreamingIterator, Tree,
+    ParseOptions, Parser, Query, QueryCursor, QueryCursorOptions, StreamingIterator, Tree,
 };
 
-use crate::{
-    buffer::BufferId, highlighter::LanguageRegistry, indent::IndentDecision,
-    unicode_utils::display_width_with_tabs,
-};
+use crate::{buffer::BufferId, highlighter::LanguageRegistry, indent::IndentDecision};
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EVENTS: usize = 100_000;
@@ -38,8 +36,8 @@ pub(crate) struct IndentRequest<'a> {
     pub language: &'a str,
     pub source: &'a str,
     pub line: usize,
-    pub shift_width: usize,
-    pub tab_width: usize,
+    pub shift_stops: &'a TabStops,
+    pub tab_width: &'a TabStops,
     pub reason: IndentReason,
 }
 
@@ -76,44 +74,6 @@ pub(crate) struct SyntaxIndentation {
     // Fields drop in declaration order: native grammar libraries must outlive
     // the queries, parsers, and trees that refer to their static tables.
     registry: Arc<LanguageRegistry>,
-}
-
-pub(crate) fn validate_query(query: &Query) -> anyhow::Result<()> {
-    for name in query.capture_names() {
-        anyhow::ensure!(
-            matches!(
-                *name,
-                "indent.begin"
-                    | "indent.end"
-                    | "indent.branch"
-                    | "indent.ignore"
-                    | "indent.zero"
-                    | "indent.match"
-                    | "indent.continuation"
-            ),
-            "unsupported indentation capture @{name}"
-        );
-    }
-    for pattern in 0..query.pattern_count() {
-        anyhow::ensure!(
-            query.general_predicates(pattern).is_empty()
-                && query.property_predicates(pattern).is_empty(),
-            "unsupported indentation predicate in pattern {pattern}"
-        );
-        for property in query.property_settings(pattern) {
-            anyhow::ensure!(
-                property.capture_id.is_none()
-                    && property.key.as_ref() == "indent.match"
-                    && property
-                        .value
-                        .as_deref()
-                        .is_some_and(|value| !value.is_empty()),
-                "unsupported indentation property {}",
-                property.key
-            );
-        }
-    }
-    Ok(())
 }
 
 /// Avoid reparsing ordinary text while allowing keyword closers such as `end`.
@@ -190,11 +150,10 @@ impl SyntaxIndentation {
             language,
             source,
             line,
-            shift_width,
+            shift_stops,
             tab_width,
             reason,
         } = request;
-        let widths = (shift_width, tab_width);
         if source.len() > MAX_BYTES {
             return Ok(IndentDecision::Keep);
         }
@@ -236,7 +195,7 @@ impl SyntaxIndentation {
             if let Some(opener) = stack.iter().rev().find(|e| e.key == closer.key) {
                 return Ok(IndentDecision::Columns(columns(
                     lines[opener.line],
-                    widths.1,
+                    tab_width,
                 )));
             }
             return Ok(IndentDecision::Keep);
@@ -256,13 +215,10 @@ impl SyntaxIndentation {
             while anchor > 0 && continued(anchor - 1) {
                 anchor -= 1;
             }
-            let extra = if continued(previous) {
-                widths.0.max(1)
-            } else {
-                0
-            };
+            let column = columns(lines[anchor], tab_width);
+            let levels = if continued(previous) { 1 } else { 0 };
             return Ok(IndentDecision::Columns(
-                columns(lines[anchor], widths.1) + extra,
+                shift_stops.shift_indent(column, levels),
             ));
         }
         let previous_start = lines[..previous].iter().map(|s| s.len() + 1).sum::<usize>();
@@ -286,9 +242,10 @@ impl SyntaxIndentation {
             }
         }
         let delta = target_depth as isize - depth(&stack) as isize;
-        let expected = columns(lines[previous], widths.1)
-            .saturating_add_signed(delta.saturating_mul(widths.0.max(1) as isize));
-        Ok(IndentDecision::Columns(expected))
+        let column = columns(lines[previous], tab_width);
+        Ok(IndentDecision::Columns(
+            shift_stops.shift_indent(column, delta),
+        ))
     }
 
     /// Only split an empty, syntactically recognized pair. Never split string text.
@@ -337,7 +294,7 @@ impl SyntaxIndentation {
                 return Ok(None);
             };
             let query = Query::new(&language, &text)?;
-            validate_query(&query)?;
+            validate_indent_query(&query)?;
             let query = Arc::new(query);
             self.queries
                 .insert(language_id.to_owned(), Arc::clone(&query));
@@ -549,47 +506,8 @@ fn depth(stack: &[&Event]) -> usize {
     stack.iter().map(|e| e.line).collect::<HashSet<_>>().len()
 }
 
-fn columns(line: &str, tab_width: usize) -> usize {
-    let whitespace = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
-    display_width_with_tabs(whitespace, tab_width.max(1))
-}
-
-fn point(source: &str, byte: usize) -> Point {
-    let prefix = &source[..byte];
-    Point::new(
-        prefix.bytes().filter(|b| *b == b'\n').count(),
-        prefix.rfind('\n').map_or(byte, |i| byte - i - 1),
-    )
-}
-
-pub(crate) fn replacement_edit(old: &str, new: &str) -> InputEdit {
-    let mut start = old
-        .bytes()
-        .zip(new.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
-        start -= 1;
-    }
-    let mut suffix = old[start..]
-        .bytes()
-        .rev()
-        .zip(new[start..].bytes().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix) {
-        suffix -= 1;
-    }
-    let old_end = old.len() - suffix;
-    let new_end = new.len() - suffix;
-    InputEdit {
-        start_byte: start,
-        old_end_byte: old_end,
-        new_end_byte: new_end,
-        start_position: point(old, start),
-        old_end_position: point(old, old_end),
-        new_end_position: point(new, new_end),
-    }
+fn columns(line: &str, tab_width: &TabStops) -> usize {
+    crate::indent::indentation_columns(line.chars(), tab_width)
 }
 
 /// Runs portable indentation fixtures against the same provider used by the editor.
@@ -597,6 +515,10 @@ pub fn check_fixtures(
     path: &std::path::Path,
     registry: Arc<LanguageRegistry>,
 ) -> anyhow::Result<usize> {
+    check_fixture_text(&std::fs::read_to_string(path)?, registry)
+}
+
+fn check_fixture_text(source: &str, registry: Arc<LanguageRegistry>) -> anyhow::Result<usize> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Fixture {
@@ -611,8 +533,8 @@ pub fn check_fixtures(
     fn four() -> usize {
         4
     }
-    let fixtures: Vec<Fixture> = serde_json::from_str(&std::fs::read_to_string(path)?)
-        .context("invalid indentation fixtures")?;
+    let fixtures: Vec<Fixture> =
+        serde_json::from_str(source).context("invalid indentation fixtures")?;
     for fixture in &fixtures {
         anyhow::ensure!(
             registry.indentation_language(&fixture.language).is_some(),
@@ -630,8 +552,8 @@ pub fn check_fixtures(
             language: &fixture.language,
             source: &fixture.source,
             line: fixture.line,
-            shift_width: fixture.width,
-            tab_width: fixture.width,
+            shift_stops: &fixture.width.into(),
+            tab_width: &fixture.width.into(),
             reason: IndentReason::NewLine,
         });
         if decision == IndentDecision::Keep {
@@ -639,8 +561,8 @@ pub fn check_fixtures(
                 Some(&fixture.language),
                 &fixture.source,
                 fixture.line,
-                fixture.width,
-                fixture.width,
+                &fixture.width.into(),
+                &fixture.width.into(),
             );
         }
         if decision == IndentDecision::Keep {
@@ -649,7 +571,7 @@ pub fn check_fixtures(
                 .split('\n')
                 .nth(fixture.line)
                 .ok_or_else(|| anyhow!("{}: target line is out of range", fixture.name))?;
-            decision = IndentDecision::Columns(columns(line, fixture.width));
+            decision = IndentDecision::Columns(columns(line, &fixture.width.into()));
         }
         anyhow::ensure!(
             decision == IndentDecision::Columns(fixture.expected),
@@ -669,12 +591,9 @@ mod tests {
 
     #[test]
     fn bundled_language_behavior_fixtures() {
-        let path = std::path::Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/indent/bundled.json"
-        ));
+        let source = include_str!("../tests/fixtures/indent/bundled.json");
         assert_eq!(
-            check_fixtures(path, Arc::new(LanguageRegistry::bundled())).unwrap(),
+            check_fixture_text(source, Arc::new(LanguageRegistry::bundled())).unwrap(),
             18
         );
     }
@@ -699,7 +618,7 @@ mod tests {
             let (grammar, source) = registry.indentation_language(language).unwrap();
             let query =
                 Query::new(&grammar, &source).unwrap_or_else(|error| panic!("{language}: {error}"));
-            validate_query(&query).unwrap();
+            validate_indent_query(&query).unwrap();
         }
     }
 
@@ -711,8 +630,8 @@ mod tests {
             language: "rust",
             source,
             line,
-            shift_width: 4,
-            tab_width: 4,
+            shift_stops: &4.into(),
+            tab_width: &4.into(),
             reason: IndentReason::NewLine,
         })
     }
@@ -812,8 +731,8 @@ mod tests {
                     language: "rust",
                     source,
                     line: 2,
-                    shift_width: 4,
-                    tab_width: 4,
+                    shift_stops: &4.into(),
+                    tab_width: &4.into(),
                     reason: IndentReason::NewLine
                 }),
                 IndentDecision::Columns(expected)
@@ -830,7 +749,7 @@ mod tests {
             "((block) @indent.begin (#unknown? @indent.begin))",
         ] {
             let query = Query::new(&language, source).unwrap();
-            assert!(validate_query(&query).is_err());
+            assert!(validate_indent_query(&query).is_err());
         }
     }
 }

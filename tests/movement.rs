@@ -1555,8 +1555,7 @@ async fn jumplist_keeps_only_the_newest_column_for_each_buffer_line() {
     assert!(harness.commandline_row().contains("at start of jump list"));
 }
 
-#[tokio::test]
-async fn jumplist_positions_follow_lines_inserted_before_them() {
+async fn jump_fixture_after_insertion() -> EditorHarness {
     let mut harness = EditorHarness::with_content("one\ntwo\nthree\nfour\nfive");
 
     harness.execute_action(Action::MoveTo(0, 3)).await.unwrap();
@@ -1571,6 +1570,25 @@ async fn jumplist_positions_follow_lines_inserted_before_them() {
         .await
         .unwrap();
 
+    harness
+}
+
+#[tokio::test]
+async fn previous_context_follows_lines_inserted_before_it() {
+    let mut harness = jump_fixture_after_insertion().await;
+    harness
+        .execute_action(Action::JumpToMark {
+            mark: '\'',
+            linewise: false,
+        })
+        .await
+        .unwrap();
+    harness.assert_cursor_at(0, 5);
+}
+
+#[tokio::test]
+async fn jumplist_positions_follow_lines_inserted_before_them() {
+    let mut harness = jump_fixture_after_insertion().await;
     harness.execute_action(Action::JumpBack).await.unwrap();
     harness.assert_cursor_at(0, 5);
     harness.execute_action(Action::JumpBack).await.unwrap();

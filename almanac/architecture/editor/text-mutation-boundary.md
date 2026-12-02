@@ -3,6 +3,9 @@ title: "Text Mutation Boundary"
 summary: "The text mutation boundary is the editor-controlled transaction path that turns every production text change into an undoable, attributed, notified, and renderable state update."
 topics: [architecture, editor, editing, buffers, undo, lsp, plugins]
 sources:
+  - id: history
+    type: file
+    path: src/buffer/history.rs
   - id: editor
     type: file
     path: src/editor.rs
@@ -20,7 +23,7 @@ sources:
     path: tests/editing.rs
 ---
 
-The text mutation boundary is Red's canonical path for changing buffer contents. Production edits open an undo transaction, call `Editor::replace_range`, update anchors and special marks, record the replacement in buffer-local undo history, refresh dirty state at commit, notify LSP and plugins, and render through the event loop [@editor]. `Buffer::replace_range_raw` exists beneath this boundary, but its own documentation says it does not record undo history, update marks, refresh dirty state, or notify external consumers, so new production edit handlers must not call it directly [@buffer].
+The text mutation boundary is Red's canonical path for changing buffer contents. Production edits open an undo transaction, call `Editor::replace_range`, update anchors and special marks, record the replacement in buffer-local undo history, refresh dirty state at commit, notify LSP and plugins, and render through the event loop [@editor]. `Buffer::apply_transactional_replacement` applies and records the replacement. The host uses the returned range for anchor updates [@history].
 
 ## Canonical Coordinates
 
@@ -30,13 +33,13 @@ The coordinate rule matters because surrounding systems use different units. The
 
 ## Transaction Path
 
-`begin_transaction` and `begin_transaction_with_origin` capture the current cursor snapshot and open a buffer-local undo transaction, optionally with an attributed origin such as user, plugin, agent, or LSP [@editor]. `replace_range` first reads the old text, returns early for no-op replacements, asserts that a transaction is active, computes the absolute character range, applies `Buffer::replace_range_raw`, updates marks, writes the special `.` mark, and records the old and new text in undo history [@editor]. `commit_transaction` delegates to `UndoHistory::commit_transaction` and refreshes the buffer dirty flag from history state [@editor].
+`begin_transaction` and `begin_transaction_with_origin` capture the current cursor snapshot and open a buffer-local undo transaction, optionally with an attributed origin such as user, plugin, agent, or LSP [@editor]. The buffer checks for equal text, asserts that a transaction is active and records the old and new text at the resolved scalar range [@history]. The editor updates marks and commits the logical edit [@editor]. The buffer compares its content with the saved baseline to update the dirty flag [@buffer].
 
 `UndoHistory` makes this a logical edit boundary rather than a raw diff list. A transaction stores ordered replacements, cursor state before and after, attribution, and revisions; commit advances the history revision once for the complete logical change and preserves sibling branches when editing after an undo [@undo]. Empty transactions are discarded, equal old/new replacement records are ignored, and provably adjacent insertions within one active transaction are compacted without changing undo boundaries [@undo]. The user-facing model is covered by [Undo Tree](../../concepts/editor/undo-tree).
 
 ## Subsystems Updated By A Change
 
-The boundary updates more than text. Anchor maintenance transforms local, global, and special marks across the replacement, then recomputes fallback line/character positions from the buffer after the edit [@editor]. Dirty state is derived from undo history revisions, not from a separate ad hoc flag once the transaction commits [@editor]. Undo and redo temporarily take ownership of the buffer's undo history, replay raw replacements, refresh dirty state, update anchors, restore cursor snapshots, notify change consumers, and render [@editor].
+The boundary updates more than text. Anchor maintenance transforms local, global, and special marks across the replacement, then recomputes fallback line/character positions from the buffer after the edit [@editor]. On undo and redo the buffer replays the selected transaction and compares its text with the saved baseline [@history] [@buffer]. The editor updates anchors, restores the cursor, notifies consumers and renders [@editor].
 
 Notification is explicit. `notify_change` queues delivery during a local edit batch; publication opens the file in LSP if needed, sends ordered canonical edits or a full-text fallback, emits a `buffer:changed` plugin notification with buffer identity, file path, revision, line count, and cursor coordinates, and records the delivered revision in `LspCoordinator` [@editor]. `flush_change_notification` skips duplicate notifications when the current buffer revision has already been delivered [@editor]. Batching delays only derived notifications and rendering: text, anchors, marks, revisions, modes, and undo state still change synchronously. External actions are publication barriers, and long synthetic replays use bounded checkpoints with Ctrl-C cancellation [@edit-batch].
 

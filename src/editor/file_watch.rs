@@ -86,7 +86,7 @@ impl NativeFileWatcher {
         let mut attempted = false;
         let mut directories = HashSet::new();
         let worker = WatchWorker::spawn(move |paths| {
-            let _span = super::perf::PerfSpan::start("file_watch:worker_reconcile");
+            let _span = crate::perf::PerfSpan::start("file_watch:worker_reconcile");
             if !attempted {
                 attempted = true;
                 let sender = sender.clone();
@@ -111,7 +111,7 @@ impl NativeFileWatcher {
                 .cloned()
                 .collect::<Vec<_>>()
             {
-                let _span = super::perf::PerfSpan::with_detail(
+                let _span = crate::perf::PerfSpan::with_detail(
                     "file_watch:unwatch",
                     directory.display().to_string(),
                 );
@@ -125,7 +125,7 @@ impl NativeFileWatcher {
                 .cloned()
                 .collect::<Vec<_>>()
             {
-                let _span = super::perf::PerfSpan::with_detail(
+                let _span = crate::perf::PerfSpan::with_detail(
                     "file_watch:watch",
                     directory.display().to_string(),
                 );
@@ -279,7 +279,7 @@ impl OpenFileWatcher {
     }
 
     fn sync_directories(&mut self, watched: &[(BufferId, PathBuf)]) {
-        let _span = super::perf::PerfSpan::start("file_watch:submit");
+        let _span = crate::perf::PerfSpan::start("file_watch:submit");
         if !watched.is_empty() && self.native.is_none() && !self.native_attempted {
             self.native_attempted = true;
             match NativeFileWatcher::spawn() {
@@ -355,7 +355,7 @@ impl Editor {
 
     /// Keeps diff construction and confirmation state out of the recursive action future.
     #[inline(never)]
-    pub(super) fn open_disk_conflict_dialog(&mut self, runtime: &mut Runtime) -> bool {
+    pub(super) async fn open_disk_conflict_dialog(&mut self, runtime: &mut Runtime) -> bool {
         let Some(file) = self.current_buffer().file.clone() else {
             self.set_legacy_message(Some("No file name".to_string()));
             return false;
@@ -397,7 +397,7 @@ impl Editor {
         let message = format!(
             "{file}\n\n{visible_diff}{truncation}\n\nOverwrite replaces the disk version. Keep edits preserves both versions; use :e! to discard your edits or :w <file> to save elsewhere."
         );
-        self.release_current_dialog_callbacks(runtime);
+        self.release_current_dialog_callbacks(runtime).await;
         self.current_dialog = Some(Box::new(super::Confirmation::new_actions(
             self,
             "File changed on disk",
@@ -521,25 +521,20 @@ impl Editor {
         }
 
         let original = self.buffer_manager.active_index();
-        let original_view = (self.cx, self.cy, self.vtop, self.vleft, self.skipcol);
+        let original_view = self.active_buffer_view();
         if index != original {
-            self.select_buffer_for_lsp_edit(index);
+            self.select_buffer_for_edit(index);
         }
-        let resume_insert_transaction = self.commit_active_transaction_before_save();
+        let resume_insert_transaction = self.pause_edit_transaction();
         let end = self.current_buffer().char_idx_to_position(usize::MAX);
         self.begin_transaction("reload externally changed file");
         self.replace_range(TextRange::new(TextPosition::new(0, 0), end), &contents);
         self.current_buffer_mut().file = Some(path.clone());
         self.commit_transaction(self.cursor_snapshot());
         self.current_buffer_mut().mark_saved();
-        self.resume_insert_transaction_after_save(resume_insert_transaction);
+        self.resume_insert_transaction(resume_insert_transaction);
 
-        if index != original {
-            self.select_buffer_for_lsp_edit(original);
-            (self.cx, self.cy, self.vtop, self.vleft, self.skipcol) = original_view;
-        }
-        self.check_bounds();
-        self.sync_to_window();
+        self.restore_active_view(original_view);
         self.notify_buffer_change(index, runtime).await?;
         self.plugin_registry
             .notify(
@@ -620,7 +615,7 @@ mod tests {
             .test_execute_production_action(Action::MoveRight)
             .await
             .unwrap();
-        assert_eq!(editor.cx, 1);
+        assert_eq!(editor.window().cx, 1);
         std::fs::write(&path, "outside\n").unwrap();
         poll_editor(&mut editor).await;
         assert_eq!(editor.current_buffer().contents(), "outside\n");
@@ -844,14 +839,14 @@ mod tests {
             ),
         ]);
         let active_id = editor.current_buffer().id();
-        editor.cx = 2;
+        editor.window_mut().cx = 2;
 
         poll_editor(&mut editor).await;
         std::fs::write(&second, "outside\n").unwrap();
         poll_editor(&mut editor).await;
 
         assert_eq!(editor.current_buffer().id(), active_id);
-        assert_eq!(editor.cx, 2);
+        assert_eq!(editor.window().cx, 2);
         assert_eq!(editor.buffer_manager[1].contents(), "outside\n");
         assert!(!editor.buffer_manager[1].is_dirty());
     }

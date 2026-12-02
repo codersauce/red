@@ -192,10 +192,7 @@ impl FilePickerCache {
     /// new names and ignore-policy files require discovery to run again.
     pub(crate) fn file_saved(&self, path: &Path) {
         let path = canonical_event_path(path);
-        if matches!(
-            path.file_name().and_then(|name| name.to_str()),
-            Some(".gitignore" | ".ignore" | "exclude")
-        ) {
+        if crate::workspace_paths::is_ignore_file(&path) {
             self.invalidate(path.parent().unwrap_or(&path));
             return;
         }
@@ -207,7 +204,7 @@ impl FilePickerCache {
             let Ok(relative) = path.strip_prefix(root) else {
                 continue;
             };
-            let relative = relative.to_string_lossy().replace('\\', "/");
+            let relative = crate::workspace_paths::display_path(relative);
             let snapshot = entry.scan.snapshot();
             let known = snapshot.empty_order.as_ref().is_some_and(|order| {
                 order

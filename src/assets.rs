@@ -6,6 +6,9 @@
 //! relative asset specifiers; accepting parent traversal would let a runtime operation
 //! escape the configured asset roots.
 
+pub(crate) mod lua_catalog;
+pub(crate) mod plugin_manifest;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     env,
@@ -14,23 +17,99 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod lua_bundle;
+use lua_bundle::eject_lua;
+
 use include_dir::{include_dir, Dir};
 
 use crate::cli_style;
 
+pub(crate) fn config_dir() -> PathBuf {
+    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(config_home).join("red");
+    }
+
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            #[allow(deprecated)]
+            std::env::home_dir()
+        })
+        .expect("home directory must be available to locate red config");
+
+    home.join(".config").join("red")
+}
+
 /// Complete configuration defaults embedded in the Red binary.
 pub const DEFAULT_CONFIG: &str = include_str!("../default_config.toml");
+
+/// Red signatures shared by the Husk type checker and language server.
+pub(crate) fn host_declarations(profile: husk::SemanticProfile) -> &'static str {
+    use std::sync::OnceLock;
+    const NATIVE: &str = concat!(
+        "#[host_payload]\nextern \"husk\" { struct HostValue; }\n",
+        include_str!("plugin/host_declarations.hk")
+    );
+    static LEGACY: OnceLock<String> = OnceLock::new();
+    match profile {
+        husk::SemanticProfile::Native => NATIVE,
+        husk::SemanticProfile::LegacyJavaScript => LEGACY.get_or_init(legacy_declarations),
+    }
+}
+
+// Historical consumers see zero-parameter JavaScript declarations, including
+// on imported functions. Derive that view from the native signatures.
+fn legacy_declarations() -> String {
+    use husk_ast::{ExternItemKind, ItemKind, ModItemKind};
+    use std::fmt::Write;
+    let source = include_str!("plugin/host_declarations.hk");
+    let declarations = husk_parser::parse_str(source)
+        .file
+        .expect("embedded host declarations");
+    let mut legacy = String::from("type Json = JsValue;\n");
+    for item in declarations.items {
+        let ItemKind::ExternBlock { items, .. } = item.kind else {
+            legacy.push_str(&source[item.span.range].replace("HostValue", "Json"));
+            legacy.push('\n');
+            continue;
+        };
+        legacy.push_str("extern \"red\" {\n");
+        for item in items {
+            let ExternItemKind::Mod { binding, items, .. } = item.kind else {
+                unreachable!("host module")
+            };
+            writeln!(legacy, "mod global {} {{", binding.name).unwrap();
+            for function in items {
+                let ModItemKind::Fn { name, ret_type, .. } = function.kind;
+                write!(legacy, "fn {}()", name.name).unwrap();
+                if let Some(ty) = ret_type {
+                    let ty = match name.name.as_str() {
+                        "blend_color" => "String".to_owned(),
+                        "request" => "JsValue".to_owned(),
+                        _ => ty.to_string().replace("HostValue", "JsValue"),
+                    };
+                    write!(legacy, " -> {ty}").unwrap();
+                }
+                legacy.push_str(";\n");
+            }
+            legacy.push_str("}\n");
+        }
+        legacy.push_str("}\n");
+    }
+    legacy
+}
 
 static THEMES: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/themes");
 static PLUGINS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/plugins");
 
-const BUNDLED_PLUGIN_SCHEME: &str = "red-bundled";
+pub(crate) const BUNDLED_ASSET_PREFIX: &str = "red-bundled:///";
 const STARTER_CONFIG_HEADER: &str = "# Red user config.\n# Defaults are built into this version of red.\n# Uncomment settings below to override them.\n# Uncomment the matching table header, such as [keys.normal], with any setting inside it.\n\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 /// Category of runtime file resolved by the asset system.
 pub enum RuntimeAssetKind {
-    /// Husk plugin source.
+    /// Lua or legacy Husk plugin source.
     Plugin,
     /// JSON theme definition.
     Theme,
@@ -65,7 +144,10 @@ impl RuntimeAssetKind {
         }
 
         match self {
-            Self::Plugin => matches!(path.extension().and_then(|ext| ext.to_str()), Some("hk")),
+            Self::Plugin => matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("hk" | "lua")
+            ),
             Self::Theme => path.extension().and_then(|ext| ext.to_str()) == Some("json"),
         }
     }
@@ -152,7 +234,7 @@ impl ResolvedRuntimeAsset {
         Ok(fs::read_to_string(path)?)
     }
 
-    /// Returns a filesystem path or private bundled URI suitable for the Husk loader.
+    /// Returns a filesystem path or private bundled URI suitable for the plugin loader.
     ///
     /// Returns an error when called for a theme.
     pub fn plugin_specifier(&self) -> anyhow::Result<String> {
@@ -256,18 +338,69 @@ pub fn bundled_plugin_specifier(name: &str) -> Option<String> {
     let path = safe_relative_path(name)?;
     PLUGINS
         .get_file(path)
-        .map(|_| format!("{BUNDLED_PLUGIN_SCHEME}:///plugins/{path}"))
+        .map(|_| format!("{BUNDLED_ASSET_PREFIX}plugins/{path}"))
+}
+
+pub(crate) fn lua_tests(id: &str) -> Vec<(String, String)> {
+    let Some(dir) = PLUGINS.get_dir(format!("{id}/tests")) else {
+        return Vec::new();
+    };
+    dir.files()
+        .filter(|f| f.path().extension().is_some_and(|x| x == "lua"))
+        .filter_map(|f| {
+            Some((
+                f.path().display().to_string(),
+                f.contents_utf8()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn lua_sources() -> Vec<(&'static Path, &'static str)> {
+    fn collect(dir: &'static Dir<'static>, out: &mut Vec<(&'static Path, &'static str)>) {
+        for f in dir.files() {
+            if f.path().extension().is_some_and(|ext| ext == "lua") {
+                if let Some(text) = f.contents_utf8() {
+                    out.push((f.path(), text))
+                }
+            }
+        }
+        for sub in dir.dirs() {
+            collect(sub, out)
+        }
+    }
+    let mut result = Vec::new();
+    collect(&PLUGINS, &mut result);
+    result
+}
+
+/// A single-file plugin can keep its package manifest alongside its source.
+pub(crate) fn script_manifest(script: &Path) -> PathBuf {
+    script.with_extension("red-plugin.toml")
+}
+
+pub(crate) fn bundled_plugin_manifest(specifier: &str) -> Option<&'static str> {
+    let name = bundled_plugin_name(specifier)?;
+    PLUGINS
+        .get_file(script_manifest(Path::new(name)))?
+        .contents_utf8()
 }
 
 /// Resolves a private bundled plugin URI back to embedded source.
 pub fn bundled_plugin_contents(specifier: &str) -> Option<&'static str> {
-    let path = specifier.strip_prefix(&format!("{BUNDLED_PLUGIN_SCHEME}:///plugins/"))?;
+    let path = bundled_plugin_name(specifier)?;
     embedded_contents(RuntimeAssetKind::Plugin, path)
 }
 
 /// Returns whether a specifier uses Red's private embedded-plugin scheme.
 pub fn is_bundled_plugin_specifier(specifier: &str) -> bool {
-    specifier.starts_with(&format!("{BUNDLED_PLUGIN_SCHEME}:///plugins/"))
+    bundled_plugin_name(specifier).is_some()
+}
+
+fn bundled_plugin_name(specifier: &str) -> Option<&str> {
+    specifier
+        .strip_prefix(BUNDLED_ASSET_PREFIX)?
+        .strip_prefix("plugins/")
 }
 
 /// Lists effective assets and all lower-precedence shadowed sources.
@@ -277,9 +410,19 @@ pub fn list_runtime_assets(
 ) -> anyhow::Result<Vec<RuntimeAssetListEntry>> {
     let mut by_file: BTreeMap<String, BTreeSet<RuntimeAssetSource>> = BTreeMap::new();
 
+    let effective_name = |file: String| {
+        if let Some(stem) = file.strip_suffix(".hk") {
+            let successor = format!("{stem}.lua");
+            if kind == RuntimeAssetKind::Plugin && PLUGINS.get_file(&successor).is_some() {
+                return successor;
+            }
+        }
+        file
+    };
+
     for file in list_files_in_dir(&config_dir.join(kind.dir_name()), kind)? {
         by_file
-            .entry(file)
+            .entry(effective_name(file))
             .or_default()
             .insert(RuntimeAssetSource::User);
     }
@@ -287,7 +430,7 @@ pub fn list_runtime_assets(
     if let Some(runtime_dir) = runtime_dir() {
         for file in list_files_in_dir(&runtime_dir.join(kind.dir_name()), kind)? {
             by_file
-                .entry(file)
+                .entry(effective_name(file))
                 .or_default()
                 .insert(RuntimeAssetSource::Runtime);
         }
@@ -318,6 +461,11 @@ pub fn list_runtime_assets(
                 .and_then(|contents| theme_name_from_json(&contents))
         } else {
             None
+        };
+        let file = if kind == RuntimeAssetKind::Plugin {
+            resolve_runtime_asset(kind, &file, config_dir).map_or(file, |winning| winning.file)
+        } else {
+            file
         };
         entries.push(RuntimeAssetListEntry {
             kind,
@@ -418,14 +566,6 @@ fn style_runtime_source(cell: &str) -> Option<&'static str> {
 /// targets are preserved unless `force` is true.
 pub fn eject_runtime_asset(asset: &str, config_dir: &Path, force: bool) -> anyhow::Result<PathBuf> {
     let (kind, file) = parse_asset_path(asset)?;
-    let target = config_dir.join(kind.dir_name()).join(&file);
-    if target.exists() && !force {
-        anyhow::bail!(
-            "{} already exists; use --eject-force to overwrite it",
-            target.display()
-        );
-    }
-
     let source = resolve_non_user_runtime_asset(kind, &file, config_dir).ok_or_else(|| {
         anyhow::anyhow!(
             "runtime asset `{}/{}` was not found in $RED_RUNTIME or embedded assets",
@@ -433,12 +573,28 @@ pub fn eject_runtime_asset(asset: &str, config_dir: &Path, force: bool) -> anyho
             file
         )
     })?;
+    let target = config_dir.join(kind.dir_name()).join(&source.file);
+    if target.exists() && !force {
+        anyhow::bail!(
+            "{} already exists; use --eject-force to overwrite it",
+            target.display()
+        );
+    }
+
+    if kind == RuntimeAssetKind::Plugin && source.file.ends_with(".lua") {
+        eject_lua(&source, &target, force)?;
+        return Ok(target);
+    }
     let contents = source.read_to_string()?;
 
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&target, contents)?;
+    if kind == RuntimeAssetKind::Plugin {
+        plugin_manifest::eject(&source, &target, &contents, force)?;
+    } else {
+        fs::write(&target, contents)?;
+    }
     Ok(target)
 }
 
@@ -473,38 +629,50 @@ fn resolve_runtime_asset_with_user(
 ) -> Option<ResolvedRuntimeAsset> {
     let name = safe_relative_path(name)?.to_string();
 
-    if include_user {
-        let user_path = config_dir.join(kind.dir_name()).join(&name);
-        if user_path.is_file() {
-            return Some(ResolvedRuntimeAsset {
-                kind,
-                file: name,
-                source: RuntimeAssetSource::User,
-                path: Some(user_path),
-                embedded_contents: None,
-            });
+    // Alias only migrated stock names. Search a whole layer before falling
+    // through so an ejected .hk still beats a newer embedded .lua.
+    let mut candidates = vec![name.clone()];
+    if kind == RuntimeAssetKind::Plugin {
+        let original = Path::new(&name);
+        let lua = original.with_extension("lua");
+        if original.components().count() == 1 && PLUGINS.get_file(&lua).is_some() {
+            if name.ends_with(".hk") {
+                candidates.push(lua.to_string_lossy().to_string());
+            }
+            if name.ends_with(".lua") {
+                candidates.push(original.with_extension("hk").to_string_lossy().to_string());
+            }
         }
     }
-
-    if let Some(runtime_dir) = runtime_dir() {
-        let runtime_path = runtime_dir.join(kind.dir_name()).join(&name);
-        if runtime_path.is_file() {
-            return Some(ResolvedRuntimeAsset {
-                kind,
-                file: name,
-                source: RuntimeAssetSource::Runtime,
-                path: Some(runtime_path),
-                embedded_contents: None,
-            });
+    for (layer, base) in [
+        (
+            RuntimeAssetSource::User,
+            include_user.then(|| config_dir.to_owned()),
+        ),
+        (RuntimeAssetSource::Runtime, runtime_dir()),
+    ] {
+        let Some(base) = base else { continue };
+        for file in &candidates {
+            let path = base.join(kind.dir_name()).join(file);
+            if path.is_file() {
+                return Some(ResolvedRuntimeAsset {
+                    kind,
+                    file: file.clone(),
+                    source: layer,
+                    path: Some(path),
+                    embedded_contents: None,
+                });
+            }
         }
     }
-
-    embedded_contents(kind, &name).map(|contents| ResolvedRuntimeAsset {
-        kind,
-        file: name,
-        source: RuntimeAssetSource::Embedded,
-        path: None,
-        embedded_contents: Some(contents),
+    candidates.into_iter().find_map(|file| {
+        embedded_contents(kind, &file).map(|source| ResolvedRuntimeAsset {
+            kind,
+            file,
+            source: RuntimeAssetSource::Embedded,
+            path: None,
+            embedded_contents: Some(source),
+        })
     })
 }
 
@@ -547,7 +715,7 @@ fn parse_asset_path(asset: &str) -> anyhow::Result<(RuntimeAssetKind, String)> {
     }
 
     anyhow::bail!(
-        "asset must look like `plugins/name.hk`, `themes/name.json`, or a bare plugin/theme file name"
+        "asset must look like `plugins/name.lua`, `themes/name.json`, or a bare plugin/theme file name"
     )
 }
 
@@ -718,16 +886,16 @@ mod tests {
     #[test]
     fn bundled_assets_include_default_theme_and_plugins() {
         assert!(bundled_theme("red.json").is_some());
-        assert!(bundled_plugin_specifier("theme_browser.hk")
+        assert!(bundled_plugin_specifier("theme_browser.lua")
             .as_deref()
-            .is_some_and(|specifier| specifier == "red-bundled:///plugins/theme_browser.hk"));
-        assert!(bundled_plugin_contents("red-bundled:///plugins/theme_browser.hk").is_some());
+            .is_some_and(|specifier| specifier == "red-bundled:///plugins/theme_browser.lua"));
+        assert!(bundled_plugin_contents("red-bundled:///plugins/theme_browser.lua").is_some());
     }
 
     #[test]
     fn bundled_asset_lookup_rejects_parent_paths() {
         assert!(bundled_theme("../default_config.toml").is_none());
-        assert!(bundled_plugin_specifier("../plugins/theme_browser.hk").is_none());
+        assert!(bundled_plugin_specifier("../plugins/theme_browser.lua").is_none());
     }
 
     #[test]
@@ -772,12 +940,12 @@ mod tests {
         fs::create_dir_all(config_dir.join("plugins")).unwrap();
         fs::create_dir_all(runtime_dir.join("plugins")).unwrap();
         fs::write(
-            config_dir.join("plugins/theme_browser.hk"),
+            config_dir.join("plugins/theme_browser.lua"),
             "pub fn activate() {}",
         )
         .unwrap();
         fs::write(
-            runtime_dir.join("plugins/theme_browser.hk"),
+            runtime_dir.join("plugins/theme_browser.lua"),
             "pub fn activate() {}",
         )
         .unwrap();
@@ -790,8 +958,8 @@ mod tests {
         assert!(files.contains("Resolution order: user config, $RED_RUNTIME, embedded."));
         let line = files
             .lines()
-            .find(|line| line.contains("theme_browser.hk") && line.contains("user"))
-            .unwrap_or_else(|| panic!("missing shadowed theme_browser.hk entry: {files}"));
+            .find(|line| line.contains("theme_browser.lua") && line.contains("user"))
+            .unwrap_or_else(|| panic!("missing shadowed theme_browser.lua entry: {files}"));
         assert!(
             line.contains("runtime"),
             "expected runtime shadow in {line}"
@@ -811,7 +979,7 @@ mod tests {
 
         let files = format_runtime_files(&config_dir).unwrap();
 
-        assert!(files.contains("theme_browser.hk"));
+        assert!(files.contains("theme_browser.lua"));
         assert!(!files.contains("barbecue.test.hk"));
         assert!(!files.contains("test.hk"));
         assert!(!files.contains("unicode_demo.hk"));
@@ -823,11 +991,11 @@ mod tests {
         let _runtime = RedRuntimeGuard::unset();
         let config_dir = unique_temp_dir("eject");
 
-        let target = eject_runtime_asset("plugins/theme_browser.hk", &config_dir, false).unwrap();
-        assert_eq!(target, config_dir.join("plugins/theme_browser.hk"));
+        let target = eject_runtime_asset("plugins/theme_browser.lua", &config_dir, false).unwrap();
+        assert_eq!(target, config_dir.join("plugins/theme_browser.lua"));
         assert!(target.exists());
-        assert!(eject_runtime_asset("plugins/theme_browser.hk", &config_dir, false).is_err());
-        eject_runtime_asset("plugins/theme_browser.hk", &config_dir, true).unwrap();
+        assert!(eject_runtime_asset("plugins/theme_browser.lua", &config_dir, false).is_err());
+        eject_runtime_asset("plugins/theme_browser.lua", &config_dir, true).unwrap();
 
         fs::remove_dir_all(config_dir).ok();
     }
@@ -837,10 +1005,10 @@ mod tests {
         let _runtime = RedRuntimeGuard::unset();
         let config_dir = unique_temp_dir("eject-bare");
 
-        let plugin = eject_runtime_asset("theme_browser.hk", &config_dir, false).unwrap();
+        let plugin = eject_runtime_asset("theme_browser.lua", &config_dir, false).unwrap();
         let theme = eject_runtime_asset("mocha.json", &config_dir, false).unwrap();
 
-        assert_eq!(plugin, config_dir.join("plugins/theme_browser.hk"));
+        assert_eq!(plugin, config_dir.join("plugins/theme_browser.lua"));
         assert_eq!(theme, config_dir.join("themes/mocha.json"));
         assert!(plugin.exists());
         assert!(theme.exists());
@@ -853,13 +1021,13 @@ mod tests {
         let runtime_dir = unique_temp_dir("eject-runtime");
         fs::create_dir_all(runtime_dir.join("plugins")).unwrap();
         fs::write(
-            runtime_dir.join("plugins/theme_browser.hk"),
+            runtime_dir.join("plugins/theme_browser.lua"),
             "pub fn activate() { red::log(\"runtime\"); }",
         )
         .unwrap();
         let _runtime = RedRuntimeGuard::set(&runtime_dir);
 
-        let target = eject_runtime_asset("plugins/theme_browser.hk", &config_dir, false).unwrap();
+        let target = eject_runtime_asset("plugins/theme_browser.lua", &config_dir, false).unwrap();
 
         assert_eq!(
             fs::read_to_string(target).unwrap(),

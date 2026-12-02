@@ -15,7 +15,7 @@ crossterm Event
   -> Editor::execute / execute_with_tracking
   -> begin_transaction
   -> replace_range
-  -> Buffer::replace_range_raw + UndoHistory::record_replace
+  -> Buffer::apply_transactional_replacement (apply and record)
   -> commit_transaction
   -> notify_change / dispatcher fallback
   -> LSP didChange + buffer:changed plugin event
@@ -46,8 +46,8 @@ semantic change may span several actions and one transaction, particularly inser
 1. Production editor content changes call `Editor::replace_range`.
 2. `replace_range` requires an active undo transaction. A missed transaction is a
    programming error rather than an untracked mutation.
-3. The raw `Buffer::replace_range_raw` method is reserved for the recorded-edit seam and
-   undo/redo replay. Raw replacement must not be called by a new action handler.
+3. The buffer owns raw replacement. Its transaction and history methods resolve scalar
+   ranges and return applied edits for host anchor maintenance.
 4. A successful replacement advances `Buffer::revision`, records the old and new text,
    and eventually emits the new revision to LSP and plugins.
 5. Eager notifications remain valid where UI ordering needs them. At the end of every

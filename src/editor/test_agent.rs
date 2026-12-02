@@ -116,8 +116,8 @@ impl AgentTestHandle {
     /// Ends the session's turn. `"interrupted"` is a stop that took effect.
     pub(crate) fn emit_completed(&self, session: &str, status: &str) {
         let end = match status {
-            "completed" | "end_turn" => TurnEnd::Completed(Completion::EndTurn),
-            "interrupted" => TurnEnd::Stopped,
+            "completed" | "end_turn" | "" => TurnEnd::Completed(Completion::EndTurn),
+            "interrupted" | "cancelled" => TurnEnd::Stopped,
             other => TurnEnd::Completed(Completion::Other(other.to_string())),
         };
         self.emit_turn(session, TurnEventKind::End(end));

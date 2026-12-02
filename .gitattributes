@@ -1,5 +1,6 @@
 *.hk linguist-language=Rust
 *.husk linguist-language=Rust
+src/plugin/host_declarations.hk text eol=lf
 
 # Preserve the upstream crate's CRLF and Markdown whitespace.
 vendor/crossterm/** linguist-vendored whitespace=cr-at-eol,-blank-at-eof
