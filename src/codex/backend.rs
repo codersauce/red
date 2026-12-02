@@ -775,7 +775,7 @@ mod tests {
         inline_assist::InlineAssistResult,
     };
 
-    const ROOT: &str = "/workspace";
+    const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
     type Ended = oneshot::Sender<anyhow::Result<()>>;
 
@@ -1794,15 +1794,18 @@ mod tests {
     #[tokio::test]
     async fn one_worker_serves_one_root() {
         let (mut backend, _worker, _ended) = direct();
-        backend.ensure(Path::new(ROOT)).unwrap();
-        assert_eq!(backend.root(), Some(Path::new(ROOT)));
+        let other = cwd().join("other");
+        backend.ensure(cwd()).unwrap();
+        assert_eq!(backend.root(), Some(cwd()));
+        let expected = format!(
+            "Codex session root `{}` does not match the active agent workspace `{ROOT}`",
+            other.display()
+        );
         assert!(matches!(
-            backend.ensure(Path::new("/other")),
-            Err(AgentError::Unavailable(message))
-                if message
-                    == "Codex session root `/other` does not match the active agent workspace `/workspace`"
+            backend.ensure(&other),
+            Err(AgentError::Unavailable(message)) if message == expected
         ));
-        assert_eq!(backend.root(), Some(Path::new(ROOT)));
+        assert_eq!(backend.root(), Some(cwd()));
     }
 
     #[tokio::test]

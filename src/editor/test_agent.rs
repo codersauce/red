@@ -177,6 +177,7 @@ impl AgentTestHandle {
 
     /// Makes the editor's exit wait for the agent until the returned sender
     /// fires.
+    #[cfg(unix)]
     pub(crate) fn hold_exit(&self) -> tokio::sync::oneshot::Sender<()> {
         self.script.hold_exit()
     }
@@ -189,7 +190,7 @@ impl AgentTestHandle {
 
     /// The turn the editor started for `session`, or a turn opened here for a
     /// session the editor never prompted.
-    fn turn_of(&self, session: &str) -> TurnId {
+    pub(super) fn turn_of(&self, session: &str) -> TurnId {
         let prompted = self
             .script
             .calls()

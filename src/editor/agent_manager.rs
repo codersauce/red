@@ -187,6 +187,8 @@ impl AgentManager {
     ) -> bool {
         let session = request.session_id.as_str();
         !reply.is_expired()
+            // Buffered output can delay the loss event after the worker exits.
+            && !self.agents.has_ended()
             && request.turn == self.live_turn(session)
             && (request.turn.is_none() || self.is_session_active(session))
     }

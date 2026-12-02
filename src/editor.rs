@@ -32405,6 +32405,73 @@ mod test {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_lost_turn_cannot_write_between_event_batches() {
+        use crate::agent_backend::ids::SessionId;
+
+        // Exercise a loss split just before End and just before Lost. A
+        // session can also die while the backend itself is still running.
+        for (updates, session_only) in [
+            (AGENT_EVENTS_PER_TICK - 1, false),
+            (AGENT_EVENTS_PER_TICK, false),
+            (AGENT_EVENTS_PER_TICK - 1, true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (mut editor, sender) = unsaved_document_editor(root.path()).await;
+            editor.current_buffer_mut().save().unwrap();
+            let agent = AgentTestHandle::install(&mut editor);
+            let session = "session-1";
+            let turn = agent.turn_of(session);
+            editor.agent_manager.set_turn_id(session, turn.to_string());
+            editor.agent_manager.queue_prompt(
+                session,
+                agent_manager::QueuedAgentPrompt {
+                    text: "held".into(),
+                    context: None,
+                },
+            );
+            for _ in 0..updates {
+                agent.emit_update(session, ".");
+            }
+            if session_only {
+                agent.lose_session(session, "disconnected");
+            } else {
+                agent.lose("disconnected");
+            }
+            editor.test_service_background().await.unwrap();
+            assert!(editor.agent_manager.is_session_busy(session));
+            assert_eq!(editor.agent_manager.queued_prompt_count(), 1);
+
+            let (response, result) = tokio::sync::oneshot::channel();
+            sender
+                .send(PendingEditorTool {
+                    request: EditorToolRequest {
+                        session_id: SessionId::from_raw(session.into()),
+                        turn: Some(turn),
+                        call: EditorToolCall::WriteFile {
+                            path: "document.rs".into(),
+                            expected_revision: editor.current_buffer().revision(),
+                            content: "stale\n".into(),
+                        },
+                    },
+                    response: response.into(),
+                })
+                .await
+                .unwrap();
+            editor.test_service_background().await.unwrap();
+            editor.test_service_background().await.unwrap();
+            assert_eq!(
+                fs::read_to_string(root.path().join("document.rs")).unwrap(),
+                "human one\ntwo\n"
+            );
+            assert_eq!(editor.current_buffer().contents(), "human one\ntwo\n");
+            assert!(!matches!(result.await, Ok(Ok(_))));
+            assert!(!editor.agent_manager.is_session_busy(session));
+            assert!(agent.commands().is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_lost_workers_late_write_cannot_edit_a_resumed_conversation() {
         use crate::agent_backend::ids::SessionId;
         use crate::editor::test_agent::AgentTestHandle;

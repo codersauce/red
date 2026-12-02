@@ -390,13 +390,15 @@ impl Editor {
         match &event.kind {
             // The pane does not read acceptance yet.
             TurnEventKind::Accepted => return Ok(()),
-            // The loss that ended this turn reports it; the turn's own failure
-            // would only repeat that to the plugin and dispatch queued prompts
-            // into an agent that is gone.
+            // Lost may arrive in a later event batch. Revoke tools now but
+            // keep the session busy until Lost returns its queued prompts.
             TurnEventKind::End(TurnEnd::Failed(Failure {
                 cause: FailureCause::BackendLost,
                 ..
-            })) => return Ok(()),
+            })) => {
+                self.agent_manager.begin_stopping(session_id);
+                return Ok(());
+            }
             TurnEventKind::Delta(text) if self.agent_manager.is_session_active(session_id) => {
                 self.agent_manager.record_agent_delta(session_id, text);
             }

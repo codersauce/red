@@ -452,6 +452,7 @@ impl Script {
 
     /// Makes the next `detach_for_exit` hand back a wait that ends when the
     /// returned sender fires or is dropped, as a worker still exiting would.
+    #[cfg(unix)]
     pub(crate) fn hold_exit(&self) -> tokio::sync::oneshot::Sender<()> {
         let (release, released) = tokio::sync::oneshot::channel();
         lock(&self.shared).exit = Some(released);
