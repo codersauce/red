@@ -9,19 +9,13 @@ sources:
   - id: package-tests
     type: file
     path: crates/husk-package/tests/package.rs
-  - id: git-core-manifest
-    type: file
-    path: plugins/git_core/Husk.toml
-  - id: neotree-manifest
-    type: file
-    path: plugins/neotree_core/Husk.toml
 ---
 
 Husk package resolution is a deterministic, filesystem-only system. A package is rooted at a `Husk.toml` manifest, its source graph starts at the declared entry file, and its lock file records the exact extension inputs that package commands must reproduce [@package-code]. This architecture keeps package loading local: there is no registry resolver in the package crate, embedded source packages cannot declare extensions, and extension bundles are validated through paths and digests rather than by executing generated state [@package-code]. It is the package layer that connects the public [Husk embedding API](public-embedding-api), [Husk extensions](extensions), the [Husk Scripts And Modules](../../decisions/husk/scripts-and-modules) decision, and the `husk` command reference.
 
 ## Manifest Shape
 
-`PackageManifest` has schema version `1`, a `[package]` section, and an optional `extensions` map [@package-code]. The package section contains a local package name, a semantic version, and an entry path [@package-code]. The bundled Red Husk plugin packages use this minimal shape: `plugins/git_core/Husk.toml` declares `red-git-core` with `entry = "src/main.hk"`, and `plugins/neotree_core/Husk.toml` declares `red-neotree-core` with the same entry convention [@git-core-manifest] [@neotree-manifest].
+`PackageManifest` has schema version `1`, a `[package]` section, and an optional `extensions` map [@package-code]. The package section contains a local package name, a semantic version, and an entry path [@package-code]. The package fixtures exercise this shape with local source files [@package-tests].
 
 Manifest validation is deliberately narrow. Package and extension names may contain ASCII alphanumeric characters, `_`, `-`, and `.`, while entry and path extension values must be normalized relative paths with no absolute components or parent traversal [@package-code]. Crate extension declarations also validate the crate package name, semantic version requirement, include list, default feature setting, feature list, and explicit generic specializations [@package-code].
 

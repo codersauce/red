@@ -1,3 +1,4 @@
+use super::publish_marker;
 use super::*;
 use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use red::{
@@ -168,10 +169,6 @@ fn default_buffers() -> Vec<Buffer> {
     ]
 }
 
-fn json_file_is_ready(path: &Path) -> bool {
-    fs::read(path).is_ok_and(|bytes| serde_json::from_slice::<Value>(&bytes).is_ok())
-}
-
 fn write_package(root: &Path, commands: &[&str]) -> Result<()> {
     fs::create_dir_all(root)?;
     let executable = env::current_exe()?;
@@ -208,6 +205,12 @@ pub(super) async fn run() -> Result<()> {
     macro_tail_waits_for_completion()
         .await
         .context("macro continuation")?;
+    vimlet_change_resumes_after_rpc_or_cancels_on_new_input()
+        .await
+        .context("file change in a suspended macro")?;
+    macro_tail_is_discarded_after_rpc_edits_the_buffer()
+        .await
+        .context("stale macro after plugin edit")?;
     nested_macro_keeps_its_recursion_limit()
         .await
         .context("nested macro budget")?;
@@ -267,14 +270,12 @@ async fn rpc_panel_actions_are_owner_routed() -> Result<()> {
             },
         })
         .await?;
-    h.until(|_| json_file_is_ready(&slow.join("panel-run.json")))
-        .await?;
+    h.until(|_| slow.join("panel-run.json").exists()).await?;
     let event: Value = serde_json::from_slice(&fs::read(slow.join("panel-run.json"))?)?;
     assert_eq!(event, json!({"id": "preview", "action": "run"}));
 
     h.key(KeyCode::Character('q')).await?;
-    h.until(|_| json_file_is_ready(&slow.join("panel-close.json")))
-        .await?;
+    h.until(|_| slow.join("panel-close.json").exists()).await?;
     let event: Value = serde_json::from_slice(&fs::read(slow.join("panel-close.json"))?)?;
     assert_eq!(event, json!({"id": "preview", "action": "close"}));
 
@@ -539,6 +540,52 @@ async fn macro_tail_waits_for_completion() -> Result<()> {
     Ok(())
 }
 
+async fn vimlet_change_resumes_after_rpc_or_cancels_on_new_input() -> Result<()> {
+    let mut h = Harness::new(KeyAction::Single(Action::PluginCommand("RpcWait".into()))).await?;
+    h.command("register a QcwX<Esc>").await?;
+    h.text("@a").await?;
+    h.until(|h| h.marker("started", 1).exists()).await?;
+    assert!(h.document_screen().contains("hello"));
+    h.release(1)?;
+    h.until(|h| !h.document_screen().contains("hello") && h.document_screen().contains('X'))
+        .await?;
+    h.text("u@a").await?;
+    h.until(|h| h.marker("started", 2).exists()).await?;
+    h.text("iuser").await?;
+    h.key(KeyCode::Escape).await?;
+    h.release(2)?;
+    h.until(|h| h.marker("done", 2).exists() && !h.core.test_rpc_command_pending("slow"))
+        .await?;
+    assert!(h.document_screen().contains("userhello"), "{}", h.screen());
+    Ok(())
+}
+
+async fn macro_tail_is_discarded_after_rpc_edits_the_buffer() -> Result<()> {
+    let mut h = Harness::new(KeyAction::Multiple(vec![
+        Action::PluginCommand("RpcEdit".into()),
+        Action::InsertString("stale mapping".into()),
+    ]))
+    .await?;
+    h.command("register b Qistale macro<Esc>").await?;
+    h.command("register a @bistale outer<Esc>").await?;
+    h.text("2@a").await?;
+    h.until(|h| h.marker("started", 1).exists()).await?;
+    h.release(1)?;
+    h.until(|h| {
+        h.screen()
+            .contains("macro stopped because the document changed")
+    })
+    .await?;
+    assert!(
+        h.document_screen().contains("plugin-hello"),
+        "{}",
+        h.screen()
+    );
+    assert!(!h.document_screen().contains("stale"), "{}", h.screen());
+    assert!(!h.marker("started", 2).exists());
+    Ok(())
+}
+
 async fn nested_macro_keeps_its_recursion_limit() -> Result<()> {
     let mut h = Harness::new(KeyAction::Multiple(vec![
         Action::PluginCommand("RpcWait".into()),
@@ -697,14 +744,17 @@ async fn nested_macro_events_survive_a_second_wait() -> Result<()> {
     .await?;
     h.command("register b iB<Esc>").await?;
     h.command("register a QiA<Esc>").await?;
-    h.text("@a").await?;
-    for index in 1..=2 {
+    h.text("2@a").await?;
+    for index in 1..=4 {
         h.until(|h| h.marker("started", index).exists()).await?;
         h.release(index)?;
     }
-    h.until(|h| h.marker("done", 2).exists() && !h.core.test_rpc_command_pending("slow"))
+    h.until(|h| h.marker("done", 4).exists() && !h.core.test_rpc_command_pending("slow"))
         .await?;
-    assert!(h.screen().contains("ABhello"), "{}", h.screen());
+    assert!(h.screen().contains("ABABhello"), "{}", h.screen());
+    h.text("u").await?;
+    assert!(h.document_screen().contains("hello"), "{}", h.screen());
+    assert!(!h.document_screen().contains("Ahello") && !h.document_screen().contains("Bhello"));
     Ok(())
 }
 
@@ -783,7 +833,7 @@ pub(super) fn fixture() -> Result<()> {
         fs::write(format!("generation-active-{generation}"), [])?;
     }
     let process_id = std::process::id().to_string();
-    fs::write("process-id", &process_id)?;
+    publish_marker("process-id", &process_id)?;
     let mut count = 0;
     let mut document_event_count = 0;
     loop {
@@ -806,20 +856,20 @@ pub(super) fn fixture() -> Result<()> {
                     }
                 };
                 write_message(&mut output, response.clone())?;
-                fs::write(format!("done-{count}"), serde_json::to_vec(&response)?)?;
+                publish_marker(format!("done-{count}"), serde_json::to_vec(&response)?)?;
             }
             Some("picker/event") => {
                 let event = request["params"]["event"]
                     .as_str()
                     .context("picker event")?;
-                fs::write(
+                publish_marker(
                     format!("picker-{event}"),
                     serde_json::to_vec(&request["params"])?,
                 )?;
             }
             Some("document/event") => {
                 document_event_count += 1;
-                fs::write(
+                publish_marker(
                     format!("document-event-{document_event_count}.json"),
                     serde_json::to_vec(&request["params"])?,
                 )?;
@@ -828,7 +878,7 @@ pub(super) fn fixture() -> Result<()> {
                 let action = request["params"]["action"]
                     .as_str()
                     .context("panel action")?;
-                fs::write(
+                publish_marker(
                     format!("panel-{action}.json"),
                     serde_json::to_vec(&request["params"])?,
                 )?;
@@ -873,7 +923,7 @@ fn fixture_command(
             "red/DocumentWatch",
             json!({"document_id":document["document_id"]}),
         )?;
-        fs::write(
+        publish_marker(
             "watched.json",
             serde_json::to_vec(&json!({
                 "document_id": document["document_id"],
@@ -993,7 +1043,7 @@ fn fixture_command(
             params["path"] = json!("second.txt");
         }
         let applied = host_request(input, output, "red/DocumentApply", params)?;
-        fs::write(
+        publish_marker(
             "last-edit",
             serde_json::to_vec(
                 &json!({"document_id":document["document_id"], "transaction_id":applied["transaction_id"]}),

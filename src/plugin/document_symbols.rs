@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use husk_runtime::Value;
+use husk::HostValue as Value;
 
 type Position = (i64, i64);
 

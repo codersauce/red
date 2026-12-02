@@ -1,6 +1,6 @@
 //! Rust-owned tree layout shared by custom panels and filesystem trees.
 //!
-//! Directory entries remain shared with the Husk plugin state. The flattened model
+//! The model retains shared directory entries from the host boundary. The flattened model
 //! retains only entry coordinates and ancestry, and creates rich [`PanelRow`] values
 //! only for the terminal viewport or a selected row.
 
@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-use husk_runtime::Value;
+use husk::HostValue as Value;
 use serde::{Deserialize, Serialize};
 
 use crate::theme::ThemeStyleSpec;

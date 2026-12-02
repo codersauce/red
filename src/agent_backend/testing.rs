@@ -166,6 +166,10 @@ impl AgentBackend for ScriptedBackend {
         !lock(&self.shared).stopped
     }
 
+    fn has_pending_events(&self) -> bool {
+        !lock(&self.shared).inbox.is_empty()
+    }
+
     fn has_ended(&self) -> bool {
         lock(&self.shared).inbox.iter().any(|event| {
             matches!(
@@ -500,6 +504,10 @@ impl AgentBackend for ScriptedLedger {
 
     fn is_running(&self) -> bool {
         self.ledger.is_running()
+    }
+
+    fn has_pending_events(&self) -> bool {
+        self.ledger.has_pending_events()
     }
 
     fn has_ended(&self) -> bool {

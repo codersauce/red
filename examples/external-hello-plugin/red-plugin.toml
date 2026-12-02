@@ -4,8 +4,8 @@ schema_version = 1
 id = "hello-panel"
 name = "Hello Panel"
 version = "0.1.0"
-red_api = "^0.6.0"
-husk_manifest = "Husk.toml"
+red_api = "^0.23.0"
+entry = "init.lua"
 description = "Minimal external package fixture with no native companion"
 license = "MIT"
 

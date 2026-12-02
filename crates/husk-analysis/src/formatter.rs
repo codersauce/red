@@ -9,61 +9,56 @@ use husk_lexer::{Lexer, TokenKind};
 #[must_use]
 pub fn format_source(source: &str, indent_width: usize) -> String {
     let indent_width = indent_width.clamp(1, 16);
-    let tokens = Lexer::new(source)
-        .filter(|token| !matches!(token.kind, TokenKind::Eof))
-        .collect::<Vec<_>>();
+    let mut tokens = Lexer::new(source).peekable();
     let mut output = String::with_capacity(source.len().saturating_add(1));
     let mut depth = 0usize;
-    let mut line_start = 0usize;
+    let mut start = 0;
+    let mut follows_js = false;
+    let mut opaque_end = 0;
 
-    for line_with_ending in source.split_inclusive('\n') {
-        let has_newline = line_with_ending.ends_with('\n');
-        let line = line_with_ending
-            .strip_suffix('\n')
-            .unwrap_or(line_with_ending)
-            .strip_suffix('\r')
-            .unwrap_or_else(|| {
-                line_with_ending
-                    .strip_suffix('\n')
-                    .unwrap_or(line_with_ending)
-            });
-        let line_end = line_start + line.len();
-        let line_tokens = tokens
-            .iter()
-            .filter(|token| {
-                token.span.range.start >= line_start && token.span.range.start <= line_end
-            })
-            .collect::<Vec<_>>();
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if has_newline {
-                output.push('\n');
+    for line in source.split_inclusive('\n') {
+        let end = start + line.len();
+        let closes = tokens
+            .peek()
+            .is_some_and(|t| t.span.range.start < end && t.kind == TokenKind::RBrace);
+        let indentation = depth.saturating_sub(usize::from(closes));
+        let mut preserve = opaque_end > start;
+        while let Some(token) = tokens.next_if(|t| t.span.range.start < end) {
+            if token.span.range.start < opaque_end {
+                continue;
             }
-            line_start += line_with_ending.len();
-            continue;
-        }
-        let closes_first = line_tokens
-            .first()
-            .is_some_and(|token| matches!(token.kind, TokenKind::RBrace));
-        let line_depth = depth.saturating_sub(usize::from(closes_first));
-        if !trimmed.starts_with("#!") {
-            output.extend(std::iter::repeat_n(' ', line_depth * indent_width));
-        }
-        output.push_str(trimmed.trim_end());
-        if has_newline {
-            output.push('\n');
-        }
-
-        for token in line_tokens {
             match token.kind {
-                TokenKind::LBrace => depth = depth.saturating_add(1),
+                TokenKind::LBrace if follows_js => {
+                    opaque_end = husk_lexer::javascript_body_end(source, token.span.range.end)
+                        .unwrap_or(source.len())
+                        + 1;
+                }
+                TokenKind::StringLiteral(_) => {
+                    opaque_end =
+                        token.span.range.end + usize::from(token.is_unterminated_string(source));
+                }
+                TokenKind::LBrace => depth += 1,
                 TokenKind::RBrace => depth = depth.saturating_sub(1),
                 _ => {}
             }
+            follows_js = token.kind == TokenKind::Keyword(husk_lexer::Keyword::Js);
+            preserve |= opaque_end > end;
         }
-        line_start += line_with_ending.len();
+        if preserve {
+            output.push_str(line);
+        } else {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with("#!") {
+                output.extend(std::iter::repeat_n(' ', indentation * indent_width));
+            }
+            output.push_str(trimmed);
+            if line.ends_with('\n') {
+                output.push('\n');
+            }
+        }
+        start = end;
     }
-    if !source.is_empty() && !output.ends_with('\n') {
+    if !source.is_empty() && !output.ends_with('\n') && opaque_end <= source.len() {
         output.push('\n');
     }
     output
@@ -72,6 +67,17 @@ pub fn format_source(source: &str, indent_width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatting_keeps_literal_contents_and_raw_js_lines_exact() {
+        let literals =
+            "let s = \"a  \r\n  b\n\nc\";\njs { return 'https://example.test/{';\n  }  \n";
+        let before = format!("fn f() {{\n{literals}next();   \n}}\n");
+        let expected = format!("fn f() {{\n{literals}    next();\n}}\n");
+        assert_eq!(format_source(&before, 4), expected);
+        assert_eq!(format_source(&expected, 4), expected);
+        assert_eq!(format_source("\"partial   ", 4), "\"partial   ");
+    }
 
     #[test]
     fn formatting_is_idempotent_and_preserves_comments_and_strings() {

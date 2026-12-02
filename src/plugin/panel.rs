@@ -9,6 +9,7 @@
 //! manager-owned UI state. A plugin may replace content but must use the same panel ID to
 //! preserve that lifecycle intentionally.
 
+pub use crate::plugin_contract::{PanelSide, TextPanelDraftRevision, TextPanelTurnPart};
 use std::{
     cell::RefCell,
     collections::{hash_map::DefaultHasher, HashMap},
@@ -24,42 +25,33 @@ use serde::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::markdown::{
+use super::TreePanelModel;
+use crate::ui::markdown::{
     render_code_lines, render_markdown_lines, wrap_plain_text, RenderedTextLine,
     RenderedTextLineBreak, RenderedTextSpan, TextPanelLineSelection, TextPanelSpanSelection,
     TextPanelSpanStyle,
 };
-use super::text_link::{TextPanelLink, TextPanelLinkTarget};
-use super::TreePanelModel;
+use crate::ui::text_link::{TextPanelLink, TextPanelLinkTarget};
 use crate::{
     buffer::BufferId,
     color::{blend_color, Color},
-    editor::{render_buffer::RenderBuffer, Point, StyleInfo},
-    highlighter::Highlighter,
+    highlighter::{Highlighter, StyleInfo},
     text_layout::{LayoutOptions, TextLayout},
     theme::{
         SelectionForegroundPriority, Style, SurfaceCardColors, SurfaceCardPalette, SurfacePalette,
         Theme, ThemeStyleSpec,
     },
     ui::{
-        first_prompt_line, normalize_prompt_newlines, ActionBar, ActionPriority,
-        FollowTailViewport, PromptBuffer, PromptInput, PromptKeyPolicy, UiAction, PROMPT_MAX_BYTES,
+        first_prompt_line, normalize_prompt_newlines, render_buffer::RenderBuffer, ActionBar,
+        ActionPriority, FollowTailViewport, PromptBuffer, PromptInput, PromptKeyPolicy, UiAction,
+        PROMPT_MAX_BYTES,
     },
     unicode_utils::{
         display_width, fit_display_width, grapheme_to_byte, truncate_display_width,
         truncate_display_width_from_end,
     },
+    window::Point,
 };
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PanelSide {
-    #[default]
-    Left,
-    Right,
-    Top,
-    Bottom,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -978,21 +970,6 @@ pub(crate) enum TextPanelScrollbackInput {
     Handled,
     Yank(TextPanelYank),
     OpenTurnActions,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-/// The source text to copy from a conversation turn.
-pub enum TextPanelTurnPart {
-    Prompt,
-    Answer,
-}
-
-/// Identifies the exact unsent draft a replacement confirmation approved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TextPanelDraftRevision {
-    buffer_id: BufferId,
-    revision: u64,
 }
 
 pub(crate) struct TextPanelTurnTarget {
@@ -2320,7 +2297,7 @@ impl TextPanel {
             }
         }
 
-        let _span = crate::editor::perf::PerfSpan::start("panel:text_layout_miss");
+        let _span = crate::perf::PerfSpan::start("panel:text_layout_miss");
         let mut content_width = TextPanelContentMetrics::new(width).width;
         if self
             .temporary_context
@@ -2593,7 +2570,7 @@ impl TextPanel {
                 session
                     .input
                     .handle_event_with_layout_options(event, LayoutOptions::grapheme(width.max(1)));
-                session.input.set_mode(crate::editor::Mode::Insert);
+                session.input.set_mode(crate::editing::Mode::Insert);
             }
             _ => return false,
         }
@@ -4129,8 +4106,8 @@ impl PanelManager {
 
     /// The navigation keymap eligible to open the editor command line.
     /// Local text entry and incomplete Vim commands retain their next key.
-    pub(crate) fn command_mode_keymap(&self) -> Option<crate::editor::Mode> {
-        use crate::editor::Mode;
+    pub(crate) fn command_mode_keymap(&self) -> Option<crate::editing::Mode> {
+        use crate::editing::Mode;
 
         let id = self.focused.as_deref()?;
         let Some(panel) = self.text_panels.get(id) else {
@@ -4680,7 +4657,7 @@ impl PanelManager {
                 panel.blur_scrollback();
                 if let Some(composer) = panel.composer.as_mut() {
                     composer.focused = true;
-                    composer.prompt.set_mode(crate::editor::Mode::Normal);
+                    composer.prompt.set_mode(crate::editing::Mode::Normal);
                     let _ = composer.handle_event(event, TextPanelContentMetrics::new(width).width);
                 }
                 return Some(TextPanelScrollbackInput::Handled);
@@ -5168,10 +5145,7 @@ impl PanelManager {
             .as_mut()
             .filter(|composer| composer.enabled)
             .ok_or("conversation composer is unavailable")?;
-        let revision = TextPanelDraftRevision {
-            buffer_id: composer.prompt.buffer().id(),
-            revision: composer.prompt.buffer().revision(),
-        };
+        let revision = TextPanelDraftRevision::for_buffer(composer.prompt.buffer());
         if expected_draft.is_some_and(|expected| expected != revision) {
             return Err("composer draft changed; choose reuse again");
         }
@@ -5182,7 +5156,7 @@ impl PanelManager {
         if current != text && !composer.prompt.replace_draft(&text) {
             return Err("could not load the selected prompt");
         }
-        composer.prompt.set_mode(crate::editor::Mode::Insert);
+        composer.prompt.set_mode(crate::editing::Mode::Insert);
         composer.validation = None;
         composer.focused = true;
         panel.blur_scrollback();
@@ -5212,7 +5186,7 @@ impl PanelManager {
             return false;
         }
         if insert {
-            composer.prompt.set_mode(crate::editor::Mode::Insert);
+            composer.prompt.set_mode(crate::editing::Mode::Insert);
         }
         composer.focused = true;
         panel.blur_scrollback();
@@ -5436,7 +5410,7 @@ impl PanelManager {
         let delegates_to_panel_navigation = matches!(
             event,
             Event::Key(key)
-                if (composer.prompt.mode() == crate::editor::Mode::Normal
+                if (composer.prompt.mode() == crate::editing::Mode::Normal
                     && key.modifiers.is_empty()
                     && matches!(key.code, KeyCode::Char('j' | 'k') | KeyCode::Up | KeyCode::Down))
                     || matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
@@ -5526,19 +5500,19 @@ impl PanelManager {
     }
 
     /// Returns the prompt-local editor mode while the docked composer owns focus.
-    pub(crate) fn focused_text_panel_cursor_mode(&self) -> Option<crate::editor::Mode> {
+    pub(crate) fn focused_text_panel_cursor_mode(&self) -> Option<crate::editing::Mode> {
         if self.focused_row_search_active() {
-            return Some(crate::editor::Mode::Search);
+            return Some(crate::editing::Mode::Search);
         }
         let panel = self.text_panels.get(self.focused.as_deref()?)?;
         if panel.scrollback.focused {
             if panel.search.active.is_some() {
-                return Some(crate::editor::Mode::Search);
+                return Some(crate::editing::Mode::Search);
             }
             return Some(match panel.scrollback.mode {
-                TextPanelScrollbackMode::Normal => crate::editor::Mode::Normal,
-                TextPanelScrollbackMode::Visual => crate::editor::Mode::Visual,
-                TextPanelScrollbackMode::VisualLine => crate::editor::Mode::VisualLine,
+                TextPanelScrollbackMode::Normal => crate::editing::Mode::Normal,
+                TextPanelScrollbackMode::Visual => crate::editing::Mode::Visual,
+                TextPanelScrollbackMode::VisualLine => crate::editing::Mode::VisualLine,
             });
         }
         let composer = panel.composer.as_ref()?;
@@ -6135,8 +6109,7 @@ impl PanelManager {
         use_ascii: bool,
     ) {
         for placement in self.panel_placements(buffer.width, buffer.height) {
-            let _span =
-                crate::editor::perf::PerfSpan::with_detail("panel:paint", placement.id.as_str());
+            let _span = crate::perf::PerfSpan::with_detail("panel:paint", placement.id.as_str());
             let Some(config) = self.panel_config(&placement.id) else {
                 continue;
             };
@@ -7487,14 +7460,14 @@ fn text_panel_composer_hints(
         return ("REVERSE SEARCH", COMPOSER_HISTORY_SEARCH_HINTS);
     }
     match (composer.focused, composer.prompt.mode()) {
-        (true, crate::editor::Mode::Normal) => ("NORMAL", COMPOSER_NORMAL_HINTS),
+        (true, crate::editing::Mode::Normal) => ("NORMAL", COMPOSER_NORMAL_HINTS),
         (
             true,
-            crate::editor::Mode::Visual
-            | crate::editor::Mode::VisualLine
-            | crate::editor::Mode::VisualBlock,
+            crate::editing::Mode::Visual
+            | crate::editing::Mode::VisualLine
+            | crate::editing::Mode::VisualBlock,
         ) => ("VISUAL", COMPOSER_VISUAL_HINTS),
-        (true, crate::editor::Mode::Search) => ("SEARCH", COMPOSER_SEARCH_HINTS),
+        (true, crate::editing::Mode::Search) => ("SEARCH", COMPOSER_SEARCH_HINTS),
         (true, _) => ("INSERT", COMPOSER_INSERT_HINTS),
         (false, _) => ("NAV", PANEL_NAVIGATION_HINTS),
     }
@@ -8950,7 +8923,7 @@ mod tests {
         }
         let composer = manager.text_panels["modal"].composer.as_ref().unwrap();
         assert_eq!(composer.prompt.text(), "first () tail");
-        assert_eq!(composer.prompt.mode(), crate::editor::Mode::Insert);
+        assert_eq!(composer.prompt.mode(), crate::editing::Mode::Insert);
 
         for code in [KeyCode::Esc, KeyCode::Char('u')] {
             manager.handle_focused_text_input(
@@ -10266,15 +10239,15 @@ mod tests {
         };
         assert!(manager.focus_text_panel_composer("agent"));
         manager.handle_focused_text_input(&Event::Key(KeyEvent::from(KeyCode::Esc)), 80);
-        assert_eq!(mode(&manager), crate::editor::Mode::Normal);
+        assert_eq!(mode(&manager), crate::editing::Mode::Normal);
 
         assert!(manager.focus_focused_text_scrollback(80));
         assert!(manager.toggle_focused_text_region(80));
-        assert_eq!(mode(&manager), crate::editor::Mode::Normal);
+        assert_eq!(mode(&manager), crate::editing::Mode::Normal);
 
         assert!(manager.focus_focused_text_scrollback(80));
         assert!(manager.focus_text_panel_composer("agent"));
-        assert_eq!(mode(&manager), crate::editor::Mode::Insert);
+        assert_eq!(mode(&manager), crate::editing::Mode::Insert);
     }
 
     #[test]
@@ -10618,7 +10591,7 @@ mod tests {
         );
         assert_eq!(
             manager.focused_text_panel_cursor_mode(),
-            Some(crate::editor::Mode::Insert)
+            Some(crate::editing::Mode::Insert)
         );
 
         let escape = manager
@@ -10630,7 +10603,7 @@ mod tests {
         assert_eq!(escape.action, "composer_input");
         assert_eq!(
             manager.focused_text_panel_cursor_mode(),
-            Some(crate::editor::Mode::Normal)
+            Some(crate::editing::Mode::Normal)
         );
 
         for character in ['0', 'd', 'w'] {
@@ -10659,7 +10632,7 @@ mod tests {
         );
         assert_eq!(
             manager.focused_text_panel_cursor_mode(),
-            Some(crate::editor::Mode::Insert)
+            Some(crate::editing::Mode::Insert)
         );
 
         let submitted = manager
@@ -10672,7 +10645,7 @@ mod tests {
         assert_eq!(submitted.text.as_deref(), Some("first second!"));
         assert_eq!(
             manager.focused_text_panel_cursor_mode(),
-            Some(crate::editor::Mode::Insert)
+            Some(crate::editing::Mode::Insert)
         );
     }
 
@@ -10764,7 +10737,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .prompt
-            .set_mode(crate::editor::Mode::Insert);
+            .set_mode(crate::editing::Mode::Insert);
         let insert_text = manager.text_panels["agent"]
             .composer
             .as_ref()
@@ -12639,7 +12612,7 @@ mod tests {
         assert!(!manager.focused_row_search_active());
         assert_eq!(
             manager.command_mode_keymap(),
-            Some(crate::editor::Mode::Normal)
+            Some(crate::editing::Mode::Normal)
         );
         assert!(manager.close_panel_search("tree"));
     }
@@ -12804,16 +12777,16 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let model = TreePanelModel::from_husk_values(&[
-            husk_runtime::Value::String("/repo".to_string()),
-            husk_runtime::Value::from_json(serde_json::json!([{
+            husk::HostValue::String("/repo".to_string()),
+            husk::HostValue::from_json(serde_json::json!([{
                 "path": ".",
                 "entries": entries,
             }])),
-            husk_runtime::Value::from_json(serde_json::json!(["."])),
-            husk_runtime::Value::from_json(serde_json::json!([])),
-            husk_runtime::Value::from_json(serde_json::json!([])),
-            husk_runtime::Value::String(String::new()),
-            husk_runtime::Value::from_json(serde_json::json!([])),
+            husk::HostValue::from_json(serde_json::json!(["."])),
+            husk::HostValue::from_json(serde_json::json!([])),
+            husk::HostValue::from_json(serde_json::json!([])),
+            husk::HostValue::String(String::new()),
+            husk::HostValue::from_json(serde_json::json!([])),
         ])
         .unwrap();
         let mut manager = PanelManager::default();
@@ -13602,7 +13575,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             manager.focused_text_panel_cursor_mode(),
-            Some(crate::editor::Mode::Insert)
+            Some(crate::editing::Mode::Insert)
         );
 
         for (key, expected_cursor) in [('i', 1), ('a', 2)] {
@@ -13614,7 +13587,7 @@ mod tests {
                 .as_mut()
                 .unwrap();
             composer.prompt.set_cursor(1);
-            composer.prompt.set_mode(crate::editor::Mode::Insert);
+            composer.prompt.set_mode(crate::editing::Mode::Insert);
             assert!(manager.focus_focused_text_scrollback(80));
 
             manager
@@ -13630,7 +13603,7 @@ mod tests {
             let composer = panel.composer.as_ref().unwrap();
             assert!(composer.focused);
             assert!(!panel.scrollback.focused);
-            assert_eq!(composer.prompt.mode(), crate::editor::Mode::Insert);
+            assert_eq!(composer.prompt.mode(), crate::editing::Mode::Insert);
             assert_eq!(composer.prompt.cursor(), expected_cursor);
         }
     }
@@ -13735,7 +13708,7 @@ mod tests {
                         .as_mut()
                         .unwrap();
                     composer.enabled = enabled;
-                    composer.prompt.set_mode(crate::editor::Mode::Normal);
+                    composer.prompt.set_mode(crate::editing::Mode::Normal);
                 }
                 manager.update_text_panel(
                     "agent",
@@ -13783,7 +13756,7 @@ mod tests {
                 assert_eq!(panel.scrollback.focused, composer_enabled != Some(true));
                 if let Some(composer) = &panel.composer {
                     assert_eq!(composer.prompt.text(), "unsent draft");
-                    assert_eq!(composer.prompt.mode(), crate::editor::Mode::Normal);
+                    assert_eq!(composer.prompt.mode(), crate::editing::Mode::Normal);
                     assert_eq!(composer.focused, composer_enabled == Some(true));
                 }
             }

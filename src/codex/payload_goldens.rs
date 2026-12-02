@@ -7,7 +7,7 @@
 
 use super::{backend::test_support::translated, golden_support::Harness, CodexCommand, CodexEvent};
 use crate::agent_backend::types::{ModelQuery, ModelSelection, SessionQuery, SessionScope};
-use crate::editor::{agent_manager::AgentManager, agent_models, agent_payloads, agent_sessions};
+use crate::editor::{agent_callbacks::CallbackKind, agent_manager::AgentManager, agent_payloads};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -43,9 +43,7 @@ fn model_payloads(events: Vec<CodexEvent>) -> Vec<Value> {
     events
         .into_iter()
         .map(|event| match event {
-            CodexEvent::ModelRequestCompleted { result, .. } => {
-                agent_models::model_result_payload(&result)
-            }
+            CodexEvent::ModelRequestCompleted { result, .. } => CallbackKind::Model.payload(result),
             other => panic!("unexpected event {other:?}"),
         })
         .collect()
@@ -56,10 +54,10 @@ fn session_payloads(events: Vec<CodexEvent>) -> Vec<Value> {
         .into_iter()
         .map(|event| match event {
             CodexEvent::SessionListCompleted { result, .. } => {
-                agent_sessions::session_result_payload(&result)
+                CallbackKind::SessionList.payload(result)
             }
             CodexEvent::SessionPreviewCompleted { result, .. } => {
-                agent_sessions::session_preview_payload(&result)
+                CallbackKind::SessionPreview.payload(result)
             }
             other => panic!("unexpected event {other:?}"),
         })
@@ -273,7 +271,7 @@ async fn model_selection_payload_reports_the_confirmed_server_settings() {
     for event in harness.events() {
         match event {
             CodexEvent::ModelRequestCompleted { result, .. } => {
-                payloads.push(agent_models::model_result_payload(&result))
+                payloads.push(CallbackKind::Model.payload(result))
             }
             event => {
                 let (name, payload) = agent_event_payload(event);
@@ -821,7 +819,7 @@ async fn restored_conversation_snapshot_reconciles_transcript_and_annotations() 
         json!({
             "thread_id": "thread-red",
             "cwd": "/workspace",
-            "tool_contract_version": 1,
+            "tool_contract_version": 2,
             "items": expected_restored_items(),
             "annotations": [
                 {"id": ADD_B, "session_id": "thread-red", "turn_id": "turn-1", "path": "src/parser.rs", "start_line": 4, "end_line": 4, "message": "Second note"},
@@ -869,7 +867,7 @@ async fn truncated_history_keeps_saved_annotations_and_only_fills_empty_records(
         json!({
             "thread_id": "thread-red",
             "cwd": "/workspace",
-            "tool_contract_version": 1,
+            "tool_contract_version": 2,
             "items": expected_restored_items(),
             "annotations": [{
                 "id": ADD_B, "session_id": "thread-red", "turn_id": "turn-1", "path": "renamed.rs",
@@ -935,7 +933,7 @@ async fn threads_without_messages_keep_the_saved_transcript() {
         json!({
             "thread_id": "thread-red",
             "cwd": "/workspace",
-            "tool_contract_version": 1,
+            "tool_contract_version": 2,
             "items": [{"id": "red-user-turn", "turn_id": "turn", "role": "user", "text": "Saved prompt"}],
             "annotations": []
         })
@@ -988,7 +986,7 @@ async fn continuing_a_foreign_session_restores_its_history_into_the_new_thread()
         json!({
             "thread_id": "red-fork",
             "cwd": "/workspace",
-            "tool_contract_version": 1,
+            "tool_contract_version": 2,
             "items": [
                 {"id": "old-user", "turn_id": "old-turn", "role": "user", "text": "Earlier question"},
                 {"id": "old-agent", "turn_id": "old-turn", "role": "agent", "text": "Earlier answer"},
@@ -1146,8 +1144,8 @@ async fn agent_activity_payloads_cover_every_shape_the_worker_emits() {
         .filter(|(name, _)| *name == "agent:activity")
         .map(|(_, payload)| {
             (
-                payload["update"]["activity"].as_str().unwrap().to_string(),
-                payload["update"]["phase"].as_str().unwrap().to_string(),
+                payload["update"]["activity"].as_str().unwrap(),
+                payload["update"]["phase"].as_str().unwrap(),
             )
         })
         .collect::<Vec<_>>();
@@ -1167,7 +1165,6 @@ async fn agent_activity_payloads_cover_every_shape_the_worker_emits() {
             ("tool", "started"),
             ("tool", "started"),
         ]
-        .map(|(activity, phase)| (activity.to_string(), phase.to_string()))
     );
     let payloads = payloads
         .into_iter()

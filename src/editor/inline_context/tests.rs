@@ -81,7 +81,7 @@ async fn inline_context_dispatch_is_request_bound_and_does_not_move_focus() {
                 call: call.clone(),
             },
         },
-        response,
+        response: response.into(),
     });
     let result = receive.await.unwrap().unwrap();
     assert_eq!(result["content"], "unsaved helper\n");

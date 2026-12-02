@@ -23,7 +23,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parent.parent
-TIMING = re.compile(r"\[PERF\] (\S+)(?: (.*?))?: (\d+)us")
+TIMING = re.compile(r"\[PERF\] (?:end id=\d+ t=\d+us )?(\S+)(?: (.*?))?: (\d+)us")
 
 
 def percentile(samples, value):
@@ -153,7 +153,7 @@ def run(args):
         try:
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
-                if log.exists() and "[PERF] startup:interactive:" in log.read_text(
+                if log.exists() and " startup:interactive:" in log.read_text(
                     encoding="utf-8", errors="replace"
                 ):
                     break
@@ -167,7 +167,7 @@ def run(args):
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
                 contents = log.read_text(encoding="utf-8", errors="replace")
-                if "[PERF] drain UpdateWorkspace:" in contents:
+                if " drain UpdateWorkspace:" in contents:
                     break
                 if process.poll() is not None:
                     raise RuntimeError("editor exited before opening Git workspace")

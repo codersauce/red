@@ -200,8 +200,40 @@ pub struct Position {
     pub character: usize,
 }
 
-macro_rules! impl_numeric_lsp_enum {
-    ($name:ident { $($value:literal => $variant:ident),+ $(,)? }) => {
+// Declare wire values once. Catalogs are used where we advertise every variant.
+macro_rules! numeric_lsp_enum {
+    ($name:ident { $($variant:ident = $value:literal),+ $(,)? } with_labeled_catalog) => {
+        numeric_lsp_enum! { $name { $($variant = $value),+ } with_catalog }
+        impl $name {
+            pub(crate) fn label(value: i32) -> &'static str {
+                match value {
+                    $($value => stringify!($variant),)+
+                    _ => "Unknown",
+                }
+            }
+        }
+    };
+    ($(#[$attr:meta])* $name:ident { $($variant:ident = $value:literal),+ $(,)? } with_catalog) => {
+        numeric_lsp_enum! { $(#[$attr])* $name { $($variant = $value),+ } }
+        impl $name {
+            pub(super) const ALL: &[Self] = &[$(Self::$variant),+];
+        }
+    };
+    ($(#[$attr:meta])* $name:ident { $($variant:ident = $value:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(try_from = "i32", into = "i32")]
+        $(#[$attr])*
+        pub enum $name {
+            $($variant = $value),+
+        }
+
+        impl From<$name> for i32 {
+            fn from(value: $name) -> Self {
+                value as i32
+            }
+        }
+
+
         impl TryFrom<i32> for $name {
             type Error = String;
 
@@ -215,27 +247,15 @@ macro_rules! impl_numeric_lsp_enum {
     };
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "i32", into = "i32")]
-pub enum DiagnosticSeverity {
-    Error = 1,
-    Warning = 2,
-    Information = 3,
-    Hint = 4,
-}
-
-impl From<DiagnosticSeverity> for i32 {
-    fn from(severity: DiagnosticSeverity) -> i32 {
-        severity as i32
+numeric_lsp_enum! {
+    #[derive(PartialEq)]
+    DiagnosticSeverity {
+        Error = 1,
+        Warning = 2,
+        Information = 3,
+        Hint = 4,
     }
 }
-
-impl_numeric_lsp_enum!(DiagnosticSeverity {
-    1 => Error,
-    2 => Warning,
-    3 => Information,
-    4 => Hint,
-});
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -273,22 +293,13 @@ pub struct Location {
     pub range: Range,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "i32", into = "i32")]
-pub enum DiagnosticTag {
-    Unnecessary = 1,
-    Deprecated = 2,
-}
-
-impl_numeric_lsp_enum!(DiagnosticTag {
-    1 => Unnecessary,
-    2 => Deprecated,
-});
-
-impl From<DiagnosticTag> for i32 {
-    fn from(tag: DiagnosticTag) -> i32 {
-        tag as i32
+numeric_lsp_enum! {
+    #[derive(PartialEq)]
+    DiagnosticTag {
+        Unnecessary = 1,
+        Deprecated = 2,
     }
+    with_catalog
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Builder)]
@@ -454,23 +465,11 @@ pub struct TextDocumentSyncOptions {
     pub save: Option<TextDocumentSyncSaveOptions>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "i32", into = "i32")]
-pub enum TextDocumentSyncKind {
-    None = 0,
-    Full = 1,
-    Incremental = 2,
-}
-
-impl_numeric_lsp_enum!(TextDocumentSyncKind {
-    0 => None,
-    1 => Full,
-    2 => Incremental,
-});
-
-impl From<TextDocumentSyncKind> for i32 {
-    fn from(kind: TextDocumentSyncKind) -> i32 {
-        kind as i32
+numeric_lsp_enum! {
+    TextDocumentSyncKind {
+        None = 0,
+        Full = 1,
+        Incremental = 2,
     }
 }
 
@@ -842,70 +841,36 @@ pub struct SymbolKindCapability {
     pub value_set: Option<Vec<SymbolKind>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "i32", into = "i32")]
-pub enum SymbolKind {
-    File = 1,
-    Module = 2,
-    Namespace = 3,
-    Package = 4,
-    Class = 5,
-    Method = 6,
-    Property = 7,
-    Field = 8,
-    Constructor = 9,
-    Enum = 10,
-    Interface = 11,
-    Function = 12,
-    Variable = 13,
-    Constant = 14,
-    String = 15,
-    Number = 16,
-    Boolean = 17,
-    Array = 18,
-    Object = 19,
-    Key = 20,
-    Null = 21,
-    EnumMember = 22,
-    Struct = 23,
-    Event = 24,
-    Operator = 25,
-    TypeParameter = 26,
-}
-
-impl_numeric_lsp_enum!(SymbolKind {
-    1 => File,
-    2 => Module,
-    3 => Namespace,
-    4 => Package,
-    5 => Class,
-    6 => Method,
-    7 => Property,
-    8 => Field,
-    9 => Constructor,
-    10 => Enum,
-    11 => Interface,
-    12 => Function,
-    13 => Variable,
-    14 => Constant,
-    15 => String,
-    16 => Number,
-    17 => Boolean,
-    18 => Array,
-    19 => Object,
-    20 => Key,
-    21 => Null,
-    22 => EnumMember,
-    23 => Struct,
-    24 => Event,
-    25 => Operator,
-    26 => TypeParameter,
-});
-
-impl From<SymbolKind> for i32 {
-    fn from(kind: SymbolKind) -> i32 {
-        kind as i32
+numeric_lsp_enum! {
+    SymbolKind {
+        File = 1,
+        Module = 2,
+        Namespace = 3,
+        Package = 4,
+        Class = 5,
+        Method = 6,
+        Property = 7,
+        Field = 8,
+        Constructor = 9,
+        Enum = 10,
+        Interface = 11,
+        Function = 12,
+        Variable = 13,
+        Constant = 14,
+        String = 15,
+        Number = 16,
+        Boolean = 17,
+        Array = 18,
+        Object = 19,
+        Key = 20,
+        Null = 21,
+        EnumMember = 22,
+        Struct = 23,
+        Event = 24,
+        Operator = 25,
+        TypeParameter = 26,
     }
+    with_labeled_catalog
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Builder)]
@@ -1119,20 +1084,11 @@ pub struct CompletionItemTag {
     pub value_set: Vec<CompletionItemTagKind>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "i32", into = "i32")]
-pub enum CompletionItemTagKind {
-    Deprecated = 1,
-}
-
-impl_numeric_lsp_enum!(CompletionItemTagKind {
-    1 => Deprecated,
-});
-
-impl From<CompletionItemTagKind> for i32 {
-    fn from(kind: CompletionItemTagKind) -> i32 {
-        kind as i32
+numeric_lsp_enum! {
+    CompletionItemTagKind {
+        Deprecated = 1,
     }
+    with_catalog
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Builder)]
@@ -1147,22 +1103,12 @@ pub struct InsertTextModeSupport {
     pub value_set: Vec<InsertTextMode>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "i32", into = "i32")]
-pub enum InsertTextMode {
-    AsIs = 1,
-    AdjustIndentation = 2,
-}
-
-impl_numeric_lsp_enum!(InsertTextMode {
-    1 => AsIs,
-    2 => AdjustIndentation,
-});
-
-impl From<InsertTextMode> for i32 {
-    fn from(mode: InsertTextMode) -> i32 {
-        mode as i32
+numeric_lsp_enum! {
+    InsertTextMode {
+        AsIs = 1,
+        AdjustIndentation = 2,
     }
+    with_catalog
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1172,67 +1118,34 @@ pub struct CompletionItemKindCapability {
     pub value_set: Option<Vec<CompletionItemKind>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "i32", into = "i32")]
-pub enum CompletionItemKind {
-    Text = 1,
-    Method = 2,
-    Function = 3,
-    Constructor = 4,
-    Field = 5,
-    Variable = 6,
-    Class = 7,
-    Interface = 8,
-    Module = 9,
-    Property = 10,
-    Unit = 11,
-    Value = 12,
-    Enum = 13,
-    Keyword = 14,
-    Snippet = 15,
-    Color = 16,
-    File = 17,
-    Reference = 18,
-    Folder = 19,
-    EnumMember = 20,
-    Constant = 21,
-    Struct = 22,
-    Event = 23,
-    Operator = 24,
-    TypeParameter = 25,
-}
-
-impl_numeric_lsp_enum!(CompletionItemKind {
-    1 => Text,
-    2 => Method,
-    3 => Function,
-    4 => Constructor,
-    5 => Field,
-    6 => Variable,
-    7 => Class,
-    8 => Interface,
-    9 => Module,
-    10 => Property,
-    11 => Unit,
-    12 => Value,
-    13 => Enum,
-    14 => Keyword,
-    15 => Snippet,
-    16 => Color,
-    17 => File,
-    18 => Reference,
-    19 => Folder,
-    20 => EnumMember,
-    21 => Constant,
-    22 => Struct,
-    23 => Event,
-    24 => Operator,
-    25 => TypeParameter,
-});
-
-impl From<CompletionItemKind> for i32 {
-    fn from(kind: CompletionItemKind) -> i32 {
-        kind as i32
+numeric_lsp_enum! {
+    #[derive(PartialEq)]
+    CompletionItemKind {
+        Text = 1,
+        Method = 2,
+        Function = 3,
+        Constructor = 4,
+        Field = 5,
+        Variable = 6,
+        Class = 7,
+        Interface = 8,
+        Module = 9,
+        Property = 10,
+        Unit = 11,
+        Value = 12,
+        Enum = 13,
+        Keyword = 14,
+        Snippet = 15,
+        Color = 16,
+        File = 17,
+        Reference = 18,
+        Folder = 19,
+        EnumMember = 20,
+        Constant = 21,
+        Struct = 22,
+        Event = 23,
+        Operator = 24,
+        TypeParameter = 25,
     }
 }
 
@@ -1460,19 +1373,9 @@ pub struct RenameClientCapabilities {
     pub honors_change_annotations: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "i32", into = "i32")]
-pub enum PrepareSupportDefaultBehavior {
-    Identifier = 1,
-}
-
-impl_numeric_lsp_enum!(PrepareSupportDefaultBehavior {
-    1 => Identifier,
-});
-
-impl From<PrepareSupportDefaultBehavior> for i32 {
-    fn from(behavior: PrepareSupportDefaultBehavior) -> i32 {
-        behavior as i32
+numeric_lsp_enum! {
+    PrepareSupportDefaultBehavior {
+        Identifier = 1,
     }
 }
 
@@ -1858,21 +1761,11 @@ impl From<CommandLink> for Command {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "i32", into = "i32")]
-pub enum InsertTextFormat {
-    Plaintext = 1,
-    Snippet = 2,
-}
-
-impl_numeric_lsp_enum!(InsertTextFormat {
-    1 => Plaintext,
-    2 => Snippet,
-});
-
-impl From<InsertTextFormat> for i32 {
-    fn from(kind: InsertTextFormat) -> i32 {
-        kind as i32
+numeric_lsp_enum! {
+    #[derive(PartialEq)]
+    InsertTextFormat {
+        Plaintext = 1,
+        Snippet = 2,
     }
 }
 
@@ -2114,29 +2007,28 @@ pub struct StaticRegistrationOptions {
 mod tests {
     use super::*;
 
-    macro_rules! assert_numeric_enum_rejects_unknown {
-        ($name:ty, $valid:literal) => {{
-            let value = serde_json::from_value::<$name>(serde_json::json!($valid)).unwrap();
-            assert_eq!(
-                serde_json::to_value(value).unwrap(),
-                serde_json::json!($valid)
-            );
-            assert!(serde_json::from_value::<$name>(serde_json::json!(-1)).is_err());
-            assert!(serde_json::from_value::<$name>(serde_json::json!(999)).is_err());
-        }};
-    }
-
     #[test]
-    fn numeric_lsp_enums_reject_unknown_values_without_panicking() {
-        assert_numeric_enum_rejects_unknown!(DiagnosticSeverity, 1);
-        assert_numeric_enum_rejects_unknown!(DiagnosticTag, 1);
-        assert_numeric_enum_rejects_unknown!(TextDocumentSyncKind, 0);
-        assert_numeric_enum_rejects_unknown!(SymbolKind, 1);
-        assert_numeric_enum_rejects_unknown!(CompletionItemTagKind, 1);
-        assert_numeric_enum_rejects_unknown!(InsertTextMode, 1);
-        assert_numeric_enum_rejects_unknown!(CompletionItemKind, 1);
-        assert_numeric_enum_rejects_unknown!(PrepareSupportDefaultBehavior, 1);
-        assert_numeric_enum_rejects_unknown!(InsertTextFormat, 1);
+    fn numeric_lsp_enums_round_trip_their_wire_range_and_reject_unknown_values() {
+        fn check<T: Serialize + serde::de::DeserializeOwned>(wire: std::ops::RangeInclusive<i32>) {
+            for n in [*wire.start() - 1, *wire.end() + 1, -1, 999] {
+                assert!(serde_json::from_value::<T>(n.into()).is_err());
+            }
+            for n in wire {
+                let decoded = serde_json::from_value::<T>(n.into()).unwrap();
+                assert_eq!(serde_json::to_value(decoded).unwrap(), n);
+            }
+        }
+        check::<DiagnosticSeverity>(1..=4);
+        check::<DiagnosticTag>(1..=2);
+        check::<TextDocumentSyncKind>(0..=2);
+        check::<SymbolKind>(1..=26);
+        check::<CompletionItemTagKind>(1..=1);
+        check::<InsertTextMode>(1..=2);
+        check::<CompletionItemKind>(1..=25);
+        check::<PrepareSupportDefaultBehavior>(1..=1);
+        check::<InsertTextFormat>(1..=2);
+        assert_eq!(SymbolKind::label(22), "EnumMember");
+        assert_eq!(SymbolKind::label(999), "Unknown");
     }
 
     #[test]

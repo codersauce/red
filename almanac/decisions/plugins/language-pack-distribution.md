@@ -12,6 +12,9 @@ sources:
   - id: language-code
     type: file
     path: src/language.rs
+  - id: grammar
+    type: file
+    path: src/grammar.rs
   - id: highlighter
     type: file
     path: src/highlighter.rs
@@ -59,7 +62,7 @@ Catalog UI states keep expected incompatibilities recoverable. Red API mismatche
 
 Native grammar consent is bound to the package and artifact the user reviewed. The picker copies the confirmed catalog URL and package into the install action, and the regression test mutates the later catalog package to prove the action still carries the originally shown grammar digest [@editor]. Downloaded bytes still need checksum verification before activation, but verification is not a substitute for consent to the exact digests displayed [@package-code] [@language-pack-discussion].
 
-Native grammar trust remains user consent, not catalog trust. Package manifests can define grammar paths or target-specific GitHub HTTPS artifacts with SHA-256 digests, but `merge_package_languages` clears `grammar.trusted` for package languages, and `GrammarTrustStore` approves canonical grammar bytes by SHA-256 before the highlighter opens a dynamic library [@package-code] [@language-code] [@highlighter]. A catalog checksum proves provenance for a release artifact; it does not replace the explicit approval required before native Tree-sitter grammar code runs in the editor process [@language-pack-discussion].
+Native grammar trust remains user consent, not catalog trust. Package manifests can define grammar paths or target-specific GitHub HTTPS artifacts with SHA-256 digests, but `merge_package_languages` clears `grammar.trusted` for package languages, and `GrammarTrustStore` approves canonical grammar bytes by SHA-256 before the highlighter opens a dynamic library [@package-code] [@grammar] [@highlighter]. A catalog checksum proves provenance for a release artifact; it does not replace the explicit approval required before native Tree-sitter grammar code runs in the editor process [@language-pack-discussion].
 
 Shared upstream language inventories, including Arborium, are build-time inputs rather than runtime bundles. Each imported language must keep its own pinned grammar source, reviewed query overlays, package artifact, lifecycle, and approval boundary. Upstream quality tiers are publication-review metadata and must not be confused with Red's `official` or `curated` catalog tier. Query inheritance can be flattened while building a package, but runtime injected languages remain optional: loading HTML, for example, must never install or implicitly approve a JavaScript grammar [@highlighter] [@language-doc].
 

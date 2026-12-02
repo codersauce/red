@@ -3,6 +3,9 @@ title: "Plugin Lifecycle And Reload"
 summary: "The plugin lifecycle is the registry-controlled path from discovery through activation, quarantine, callback delivery, and transactional reload."
 topics: [architecture, plugins, husk, runtime]
 sources:
+  - id: source
+    type: file
+    path: src/plugin/source.rs
   - id: registry
     type: file
     path: src/plugin/registry.rs
@@ -30,7 +33,7 @@ Activation checks are staged before Husk code runs. Dependencies must exist, req
 
 ## Activation Order And States
 
-Initialization sorts pending plugins by name and path, then defers a plugin until its declared dependencies are no longer pending [@registry]. If no progress is possible, the remaining dependency cycle is quarantined [@registry]. A plugin that passes metadata and dependency checks but declares lazy activation events or commands remains `Pending` until that trigger asks the registry to load it [@registry]. Eager plugins are read from embedded contents or the filesystem and loaded through `runtime.load_plugin_at`; success marks them `Active`, while source, compile, or activation failures produce a diagnostic `Quarantined` status [@registry].
+Initialization sorts pending plugins by name and path, then defers a plugin until its declared dependencies are no longer pending [@registry]. If no progress is possible, the remaining dependency cycle is quarantined [@registry]. A plugin that passes metadata and dependency checks but declares lazy activation events or commands remains `Pending` until that trigger asks the registry to load it [@registry]. Installation, activation and reload select a source or package by entrypoint. Bundled plugin URIs resolve to embedded source. A package manifest resolves its declared modules. Parallel startup prepares source programs ahead of ordered activation [@source] [@registry] [@runtime].
 
 The observable lifecycle states are `Pending`, `Active`, `ActiveWithReloadError`, `Disabled`, and `Quarantined` [@registry]. `ActiveWithReloadError` is used only when an already active plugin rejects a hot reload; the old VM, callbacks, commands, metadata, and state remain authoritative while the status records the failed replacement path and diagnostic [@registry].
 
@@ -42,12 +45,12 @@ Callback-scoped picker and composer delivery is intentionally consumed on termin
 
 ## Transactional Hot Reload
 
-Hot reload polls filesystem-backed plugin source and metadata with a 250 ms debounce and skips private bundled plugin specifiers [@registry]. When a changed plugin is found, the registry expands the reload set to include dependents and reloads the selected set in dependency order [@registry]. The compatibility guide states the operational contract: a replacement VM is parsed, typechecked, activated, and migrated before it replaces the live program; a bad save leaves the previous program active and records `active_with_reload_error` [@api-doc].
+Hot reload polls file stamps at 250 ms intervals. Discovery records the paths visited by manifest validation, source module resolution and extension loading, including missing alternatives. A repair can trigger another attempt. Embedded sources skip filesystem polling. Metadata planning and activation use one candidate per plugin [@source] [@registry]. When a changed plugin is found, the registry expands the reload set to include dependents and reloads the selected set in dependency order [@registry]. The compatibility guide states the operational contract: a replacement VM is parsed, typechecked, activated, and migrated before it replaces the live program; a bad save leaves the previous program active and records `active_with_reload_error` [@api-doc].
 
-The runtime makes that contract transactional. `load_plugin_at` compiles the replacement, calls `host.begin_reload()`, asks the Husk VM to reload the compiled plugin, then commits staged host effects only if reload succeeds; on failure it rolls back staged requests, logs, and timers, and removes the VM entry when the plugin was not previously loaded [@runtime]. During staging, process starts and kills are rejected, so a failed reload cannot leak or terminate a subprocess from `activate`, `state_import`, or `deactivate` [@runtime] [@api-doc].
+The runtime makes that contract transactional. After preparation, `activate_compiled_plugin` calls `host.begin_reload()`, asks the Husk VM to reload the compiled plugin, then commits staged host effects only if reload succeeds; on failure it rolls back staged requests, logs, and timers, and removes the VM entry when the plugin was not previously loaded [@runtime]. During staging, process starts and kills are rejected, so a failed reload cannot leak or terminate a subprocess from `activate`, `state_import`, or `deactivate` [@runtime] [@api-doc].
 
 ## Shutdown And Teardown
 
 The plugin system guide defines `activate`, optional `before_exit`, and optional `deactivate` as the lifecycle functions a plugin may expose [@system-doc]. At process exit, the registry calls `before_exit` only after initialization and passes a final editor snapshot to the runtime [@registry]. `deactivate_all` asks the runtime to deactivate all plugin VMs, clears host policy, and marks the registry uninitialized [@registry] [@runtime]. Unloading one plugin removes its command callbacks, event listeners, pending request callbacks, picker handlers, composer handlers, plugin state, and subprocesses [@runtime].
 
-The lifecycle page connects directly to [Red host API](red-host-api), because host API validation happens before activation and host dispatch is the runtime side of plugin effects. Runtime asset resolution is the source selection step before registry discovery; see [Runtime assets](../runtime/runtime-assets). Bundled plugin source and pure core packages are introduced in [Bundled Husk plugins](../../concepts/plugins/bundled-husk-plugins).
+The lifecycle page connects directly to [Red host API](red-host-api), because host API validation happens before activation and host dispatch is the runtime side of plugin effects. Runtime asset resolution is the source selection step before registry discovery; see [Runtime assets](../runtime/runtime-assets). Bundled plugin source and pure core packages are introduced in [Bundled Husk plugins](../../concepts/plugins/bundled-lua-plugins).

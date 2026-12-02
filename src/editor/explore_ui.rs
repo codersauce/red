@@ -393,12 +393,6 @@ impl Editor {
         if self.explore_index.is_some() {
             return "An index is already running.".to_string();
         }
-        let Some(root) = self.explore_root() else {
-            return "No directory to index.".to_string();
-        };
-        let registry = self.highlighter.registry().as_ref().clone();
-        let receiver =
-            crate::explore::spawn_index(root, registry, review, base.map(str::to_string));
         let label = if review { "review" } else { "project" };
         let notification = self.notifications.begin_progress(
             crate::notification::NotificationSource::Editor,
@@ -409,6 +403,14 @@ impl Editor {
         );
         match notification {
             Ok(notification) => {
+                let receiver = crate::explore::spawn_index(
+                    self.explore_file_key(),
+                    self.highlighter.registry().as_ref().clone(),
+                    review,
+                    base.map(str::to_string),
+                    #[cfg(test)]
+                    self.explore_index_pause.take(),
+                );
                 self.explore_index = Some(ExploreIndexRun {
                     receiver,
                     notification,
@@ -610,14 +612,6 @@ impl Editor {
         });
     }
 
-    fn explore_root(&self) -> Option<std::path::PathBuf> {
-        let key = self.explore_file_key();
-        if key.starts_with("buffer:") {
-            return crate::explore::repo_root(Path::new("."));
-        }
-        self.explore.root_for(&key)
-    }
-
     fn index_summary(review: bool, stats: &crate::explore::ScanStats) -> String {
         let scope = if review { "review" } else { "project" };
         format!(
@@ -689,7 +683,7 @@ impl Editor {
         let gutter = self.gutter_width_for_window(window);
         let origin_x = self.window_to_terminal_x(window, gutter + 1);
         let content_width = self.window_content_width(window);
-        let tab_width = self.tab_width_for_buffer_index(window.buffer_index).max(1);
+        let tab_width = self.tab_stops_for_buffer_index(window.buffer_index);
         let background = self
             .theme
             .style
@@ -713,7 +707,7 @@ impl Editor {
             let mut display = 0usize;
             for grapheme in line.graphemes(true) {
                 let width = if grapheme == "\t" {
-                    tab_width - (display % tab_width)
+                    tab_width.advance(display)
                 } else {
                     display_width(grapheme).max(1)
                 };
@@ -1466,9 +1460,9 @@ fn review(owned: bool) -> bool {
     fn sidebar_names_the_function_and_the_symbol() {
         let mut editor = editor_with(SOURCE);
         editor.explore.enabled = true;
-        editor.cx = 8;
-        editor.cy = 3;
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cx = 8;
+        focused.cy = 3;
         let mut screen = RenderBuffer::new(120, 36, &editor.theme.style);
         editor.render(&mut screen).unwrap();
         let text = screen_text(&screen);
@@ -1587,9 +1581,9 @@ fn review(owned: bool) -> bool {
             .definition_jump(position.line, position.character)
             .expect("definition");
         editor.explore.record_jump(from, to.clone());
-        editor.cy = to.line;
-        editor.cx = to.column;
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cy = to.line;
+        focused.cx = to.column;
         editor.render(&mut screen).unwrap();
         let jumped = screen_text(&screen);
         assert!(jumped.contains("struct › LaunchSpec"), "{jumped}");
@@ -1598,9 +1592,9 @@ fn review(owned: bool) -> bool {
         assert!(jumped.contains("top of the file"), "{jumped}");
 
         let back = editor.explore.back().expect("trail back");
-        editor.cy = back.line;
-        editor.cx = back.column;
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cy = back.line;
+        focused.cx = back.column;
         editor.render(&mut screen).unwrap();
         let returned = screen_text(&screen);
         assert!(returned.contains("1/2"), "{returned}");
@@ -1609,18 +1603,18 @@ fn review(owned: bool) -> bool {
 
     fn place(editor: &mut Editor, line: usize, needle: &str) {
         let text = editor.current_buffer().get(line).unwrap_or_default();
-        editor.cy = line;
-        editor.cx = text.find(needle).unwrap_or(0);
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cy = line;
+        focused.cx = text.find(needle).unwrap_or(0);
     }
 
     #[test]
     fn follow_and_skeleton_change_the_painted_cells() {
         let mut editor = editor_with(SOURCE);
         editor.explore.enabled = true;
-        editor.cx = 8;
-        editor.cy = 3;
-        editor.sync_to_window();
+        let focused = editor.window_mut();
+        focused.cx = 8;
+        focused.cy = 3;
         let mut screen = RenderBuffer::new(120, 36, &editor.theme.style);
         editor.render(&mut screen).unwrap();
         let position = editor.cursor_text_position();
@@ -1828,7 +1822,6 @@ fn review(owned: bool) -> bool {
 
     #[tokio::test]
     async fn project_index_lets_the_editor_take_input_while_it_runs() {
-        use std::sync::{Arc, Barrier};
         use std::time::{Duration, Instant};
 
         let directory = tempfile::tempdir().unwrap();
@@ -1854,15 +1847,8 @@ fn review(owned: bool) -> bool {
         editor.test_disable_terminal_output();
         let mut screen = RenderBuffer::new(80, 24, &editor.theme.style);
         let mut runtime = crate::plugin::Runtime::new();
-        let barrier = Arc::new(Barrier::new(2));
-        crate::explore::set_index_pause_for_test(Some(barrier.clone()));
-        struct ClearPause;
-        impl Drop for ClearPause {
-            fn drop(&mut self) {
-                crate::explore::set_index_pause_for_test(None);
-            }
-        }
-        let _clear = ClearPause;
+        let (release, pause) = std::sync::mpsc::channel();
+        editor.explore_index_pause = Some(pause);
 
         let started = Instant::now();
         editor
@@ -1894,7 +1880,7 @@ fn review(owned: bool) -> bool {
             .execute(&Action::DeleteBuffer(true), &mut screen, &mut runtime)
             .await
             .unwrap();
-        barrier.wait();
+        release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         while editor.explore_index.is_some() {
             assert!(Instant::now() < deadline, "index did not finish");

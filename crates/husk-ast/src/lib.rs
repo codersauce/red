@@ -1,5 +1,9 @@
 //! Core AST definitions for the language.
 
+pub mod source;
+
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -386,6 +390,35 @@ pub struct FormatPlaceholder {
     pub span: Span,
 }
 
+impl FormatPlaceholder {
+    /// The identifier inside a named placeholder, excluding its braces and format specifier.
+    pub fn capture_expr(&self) -> Option<Expr> {
+        let name = self.name.as_ref()?;
+        let start = self.span.range.start + 1;
+        let span = Span {
+            range: start..start + name.len(),
+            file: self.span.file.clone(),
+        };
+        Some(Expr {
+            kind: ExprKind::Ident(Ident {
+                name: name.clone(),
+                span: span.clone(),
+            }),
+            span,
+        })
+    }
+
+    /// Explicit positions (including synthesized captures) leave the
+    /// sequential argument cursor available to the next implicit placeholder.
+    pub fn argument_index(&self, next: &mut usize) -> usize {
+        self.position.unwrap_or_else(|| {
+            let index = *next;
+            *next += 1;
+            index
+        })
+    }
+}
+
 /// Format specifier details like width, precision, alignment, etc.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FormatSpec {
@@ -545,6 +578,80 @@ pub enum TypeExprKind {
     },
 }
 
+/// Constructors for the textual syntax shared by parsed and inferred types.
+pub mod type_syntax {
+    fn list(items: impl Iterator<Item = String>) -> String {
+        items.collect::<Vec<_>>().join(", ")
+    }
+
+    pub fn tuple(items: impl ExactSizeIterator<Item = String>) -> String {
+        let mut out = String::new();
+        push_tuple(&mut out, items, |s, item| s.push_str(&item));
+        out
+    }
+
+    pub fn push_tuple<T>(
+        out: &mut String,
+        items: impl ExactSizeIterator<Item = T>,
+        mut write: impl FnMut(&mut String, T),
+    ) {
+        let singleton = items.len() == 1;
+        out.push('(');
+        for (index, item) in items.enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            write(out, item);
+        }
+        if singleton {
+            out.push(',');
+        }
+        out.push(')');
+    }
+
+    pub fn applied(name: &str, args: impl ExactSizeIterator<Item = String>) -> String {
+        if args.len() == 0 {
+            name.to_owned()
+        } else {
+            format!("{name}<{}>", list(args))
+        }
+    }
+
+    pub fn function(params: impl Iterator<Item = String>, result: String) -> String {
+        format!("fn({}) -> {result}", list(params))
+    }
+}
+
+impl TypeExpr {
+    /// Implementation lookup uses the bound within each opaque type.
+    pub fn trait_key(&self) -> String {
+        self.render(false)
+    }
+
+    fn render(&self, opaque: bool) -> String {
+        let render = |t: &TypeExpr| t.render(opaque);
+        match &self.kind {
+            TypeExprKind::Named(name) => name.name.clone(),
+            TypeExprKind::Generic { name, args } => {
+                type_syntax::applied(&name.name, args.iter().map(render))
+            }
+            TypeExprKind::Function { params, ret } => {
+                type_syntax::function(params.iter().map(render), render(ret))
+            }
+            TypeExprKind::Tuple(items) => type_syntax::tuple(items.iter().map(render)),
+            TypeExprKind::Array(element) => format!("[{}]", render(element)),
+            TypeExprKind::ImplTrait { trait_ty } if opaque => format!("impl {}", render(trait_ty)),
+            TypeExprKind::ImplTrait { trait_ty } => render(trait_ty),
+        }
+    }
+}
+
+impl std::fmt::Display for TypeExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.render(true))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeExpr {
     pub kind: TypeExprKind,
@@ -576,6 +683,53 @@ pub enum UseKind {
     Glob,
     /// Import specific variants: `use Result::{Ok, Err};` or `use Result::Ok;`
     Variants(Vec<Ident>),
+}
+
+impl UseKind {
+    /// Explicit import leaves paired with their shared prefix. A glob has no named leaves.
+    pub fn items<'a>(
+        &'a self,
+        path: &'a [Ident],
+    ) -> impl Iterator<Item = (&'a [Ident], &'a Ident)> {
+        let (prefix, leaves) = match self {
+            Self::Item => path.split_at(path.len().saturating_sub(1)),
+            Self::Variants(leaves) => (path, leaves.as_slice()),
+            Self::Glob => (path, &[][..]),
+        };
+        leaves.iter().map(move |leaf| (prefix, leaf))
+    }
+}
+
+/// Resolve explicit crate, self and super anchors. The caller's symbol
+/// environment determines whether an unanchored head is a local module.
+pub fn resolve_module_path<'a>(
+    segments: impl IntoIterator<Item = &'a str>,
+    current: &[String],
+    is_local: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut parts = segments.into_iter().peekable();
+    let prefix = match parts.peek().copied() {
+        Some("crate") => {
+            parts.next();
+            &[][..]
+        }
+        Some("self") => {
+            parts.next();
+            current
+        }
+        Some("super") => {
+            let mut depth = current.len();
+            while parts.next_if_eq(&"super").is_some() {
+                depth = depth.saturating_sub(1);
+            }
+            &current[..depth]
+        }
+        Some(head) if is_local(head) => current,
+        _ => &[],
+    };
+    let mut path = prefix.to_vec();
+    path.extend(parts.map(str::to_owned));
+    path
 }
 
 /// Item-level definitions.
@@ -704,6 +858,31 @@ pub struct ImplBlock {
     pub self_ty: TypeExpr,
     pub items: Vec<ImplItem>,
     pub span: Span,
+}
+
+impl ImplBlock {
+    /// The receiver occupies the first parameter slot for checking and lowering.
+    pub fn method_parameters<'a>(
+        &self,
+        name: &Ident,
+        receiver: Option<SelfReceiver>,
+        params: &'a [Param],
+    ) -> std::borrow::Cow<'a, [Param]> {
+        if receiver.is_none() {
+            return std::borrow::Cow::Borrowed(params);
+        }
+        let mut result = Vec::with_capacity(params.len() + 1);
+        result.push(Param {
+            attributes: Vec::new(),
+            name: Ident {
+                name: "self".into(),
+                span: name.span.clone(),
+            },
+            ty: self.self_ty.clone(),
+        });
+        result.extend_from_slice(params);
+        std::borrow::Cow::Owned(result)
+    }
 }
 
 /// An item inside an impl block.
@@ -1004,6 +1183,57 @@ pub struct File {
     pub items: Vec<Item>,
 }
 
+/// Evaluate a cfg predicate against a set of enabled flags.
+fn evaluate_cfg(predicate: &CfgPredicate, flags: &HashSet<String>) -> bool {
+    match predicate {
+        CfgPredicate::Flag(name) => flags.contains(name),
+        CfgPredicate::KeyValue { key, value } => {
+            // For key-value predicates like cfg(feature = "foo"),
+            // check if the flag "feature=foo" is enabled
+            let combined = format!("{}={}", key, value);
+            flags.contains(&combined)
+        }
+        CfgPredicate::All(predicates) => predicates.iter().all(|p| evaluate_cfg(p, flags)),
+        CfgPredicate::Any(predicates) => predicates.iter().any(|p| evaluate_cfg(p, flags)),
+        CfgPredicate::Not(predicate) => !evaluate_cfg(predicate, flags),
+    }
+}
+
+impl Item {
+    /// Whether the item's condition is satisfied by the enabled flags.
+    pub fn is_enabled(&self, flags: &HashSet<String>) -> bool {
+        self.cfg_predicate()
+            .is_none_or(|predicate| evaluate_cfg(predicate, flags))
+    }
+}
+
+impl File {
+    /// Select active items, borrowing the syntax when all items are enabled.
+    /// None selects the full physical file for source inspection.
+    pub fn configured(&self, flags: Option<&HashSet<String>>) -> Cow<'_, Self> {
+        let Some(flags) = flags else {
+            return Cow::Borrowed(self);
+        };
+        if self.items.iter().all(|item| item.is_enabled(flags)) {
+            Cow::Borrowed(self)
+        } else {
+            Cow::Owned(File {
+                items: self
+                    .items
+                    .iter()
+                    .filter(|i| i.is_enabled(flags))
+                    .cloned()
+                    .collect(),
+            })
+        }
+    }
+}
+
+/// Return an owned file containing only enabled items.
+pub fn filter_items_by_cfg(file: &File, flags: &HashSet<String>) -> File {
+    file.configured(Some(flags)).into_owned()
+}
+
 // ============================================================================
 // File Path Setting
 // ============================================================================
@@ -1192,6 +1422,11 @@ impl SetFilePath for Expr {
             }
             ExprKind::FormatPrint { format, args, .. } | ExprKind::Format { format, args } => {
                 format.span.set_file_path(file.clone());
+                for segment in &mut format.segments {
+                    if let FormatSegment::Placeholder(ph) = segment {
+                        ph.span.set_file_path(file.clone());
+                    }
+                }
                 for arg in args {
                     arg.set_file_path(file.clone());
                 }
@@ -1377,12 +1612,18 @@ impl SetFilePath for Stmt {
     }
 }
 
+impl SetFilePath for File {
+    fn set_file_path(&mut self, file: Arc<str>) {
+        for item in &mut self.items {
+            item.set_file_path(Arc::clone(&file));
+        }
+    }
+}
+
 impl SetFilePath for Item {
     fn set_file_path(&mut self, file: Arc<str>) {
         self.span.set_file_path(file.clone());
-        for attr in &mut self.attributes {
-            attr.set_file_path(file.clone());
-        }
+        self.attributes.set_file_path(file.clone());
         match &mut self.kind {
             ItemKind::Mod { name } => name.set_file_path(file),
             ItemKind::Fn {
@@ -1393,25 +1634,12 @@ impl SetFilePath for Item {
                 body,
             } => {
                 name.set_file_path(file.clone());
-                for tp in type_params {
-                    tp.name.set_file_path(file.clone());
-                    for bound in &mut tp.bounds {
-                        bound.set_file_path(file.clone());
-                    }
-                }
-                for param in params {
-                    for attr in &mut param.attributes {
-                        attr.set_file_path(file.clone());
-                    }
-                    param.name.set_file_path(file.clone());
-                    param.ty.set_file_path(file.clone());
-                }
+                type_params.set_file_path(file.clone());
+                params.set_file_path(file.clone());
                 if let Some(ret) = ret_type {
                     ret.set_file_path(file.clone());
                 }
-                for stmt in body {
-                    stmt.set_file_path(file.clone());
-                }
+                body.set_file_path(file.clone());
             }
             ItemKind::Struct {
                 name,
@@ -1419,9 +1647,7 @@ impl SetFilePath for Item {
                 fields,
             } => {
                 name.set_file_path(file.clone());
-                for tp in type_params {
-                    tp.set_file_path(file.clone());
-                }
+                type_params.set_file_path(file.clone());
                 for field in fields {
                     field.name.set_file_path(file.clone());
                     field.ty.set_file_path(file.clone());
@@ -1433,17 +1659,13 @@ impl SetFilePath for Item {
                 variants,
             } => {
                 name.set_file_path(file.clone());
-                for tp in type_params {
-                    tp.set_file_path(file.clone());
-                }
+                type_params.set_file_path(file.clone());
                 for variant in variants {
                     variant.name.set_file_path(file.clone());
                     match &mut variant.fields {
                         EnumVariantFields::Unit => {}
                         EnumVariantFields::Tuple(types) => {
-                            for ty in types {
-                                ty.set_file_path(file.clone());
-                            }
+                            types.set_file_path(file.clone());
                         }
                         EnumVariantFields::Struct(fields) => {
                             for field in fields {
@@ -1459,44 +1681,30 @@ impl SetFilePath for Item {
                 ty.set_file_path(file);
             }
             ItemKind::ExternBlock { items, .. } => {
-                for item in items {
-                    item.set_file_path(file.clone());
-                }
+                items.set_file_path(file.clone());
             }
-            ItemKind::Use { path, .. } => {
-                for seg in path {
-                    seg.set_file_path(file.clone());
+            ItemKind::Use { path, kind, .. } => {
+                if let UseKind::Variants(leaves) = kind {
+                    leaves.set_file_path(file.clone());
                 }
+                path.set_file_path(file.clone());
             }
             ItemKind::Trait(trait_def) => {
+                trait_def.span.set_file_path(file.clone());
+                trait_def.supertraits.set_file_path(file.clone());
                 trait_def.name.set_file_path(file.clone());
-                for tp in &mut trait_def.type_params {
-                    tp.name.set_file_path(file.clone());
-                    for bound in &mut tp.bounds {
-                        bound.set_file_path(file.clone());
-                    }
-                }
+                trait_def.type_params.set_file_path(file.clone());
                 for item in &mut trait_def.items {
                     item.span.set_file_path(file.clone());
                     let TraitItemKind::Method(method) = &mut item.kind;
-                    for attr in &mut method.attributes {
-                        attr.set_file_path(file.clone());
-                    }
+                    method.attributes.set_file_path(file.clone());
                     method.name.set_file_path(file.clone());
-                    for param in &mut method.params {
-                        for attr in &mut param.attributes {
-                            attr.set_file_path(file.clone());
-                        }
-                        param.name.set_file_path(file.clone());
-                        param.ty.set_file_path(file.clone());
-                    }
+                    method.params.set_file_path(file.clone());
                     if let Some(ret) = &mut method.ret_type {
                         ret.set_file_path(file.clone());
                     }
                     if let Some(body) = &mut method.default_body {
-                        for stmt in body {
-                            stmt.set_file_path(file.clone());
-                        }
+                        body.set_file_path(file.clone());
                     }
                 }
             }
@@ -1510,56 +1718,19 @@ impl SetFilePath for Item {
 impl SetFilePath for ImplBlock {
     fn set_file_path(&mut self, file: Arc<str>) {
         self.span.set_file_path(file.clone());
-        for tp in &mut self.type_params {
-            tp.name.set_file_path(file.clone());
-            for bound in &mut tp.bounds {
-                bound.set_file_path(file.clone());
-            }
-        }
+        self.type_params.set_file_path(file.clone());
         if let Some(trait_ref) = &mut self.trait_ref {
             trait_ref.set_file_path(file.clone());
         }
         self.self_ty.set_file_path(file.clone());
-        for item in &mut self.items {
-            item.span.set_file_path(file.clone());
-            match &mut item.kind {
-                ImplItemKind::Method(method) => {
-                    for attr in &mut method.attributes {
-                        attr.set_file_path(file.clone());
-                    }
-                    method.name.set_file_path(file.clone());
-                    for param in &mut method.params {
-                        for attr in &mut param.attributes {
-                            attr.set_file_path(file.clone());
-                        }
-                        param.name.set_file_path(file.clone());
-                        param.ty.set_file_path(file.clone());
-                    }
-                    if let Some(ret) = &mut method.ret_type {
-                        ret.set_file_path(file.clone());
-                    }
-                    for stmt in &mut method.body {
-                        stmt.set_file_path(file.clone());
-                    }
-                }
-                ImplItemKind::Property(prop) => {
-                    for attr in &mut prop.attributes {
-                        attr.set_file_path(file.clone());
-                    }
-                    prop.name.set_file_path(file.clone());
-                    prop.ty.set_file_path(file.clone());
-                }
-            }
-        }
+        self.items.set_file_path(file);
     }
 }
 
 impl SetFilePath for ExternItem {
     fn set_file_path(&mut self, file: Arc<str>) {
         self.span.set_file_path(file.clone());
-        for attr in &mut self.attributes {
-            attr.set_file_path(file.clone());
-        }
+        self.attributes.set_file_path(file.clone());
         match &mut self.kind {
             ExternItemKind::Fn {
                 name,
@@ -1567,74 +1738,29 @@ impl SetFilePath for ExternItem {
                 ret_type,
             } => {
                 name.set_file_path(file.clone());
-                for param in params {
-                    for attr in &mut param.attributes {
-                        attr.set_file_path(file.clone());
-                    }
-                    param.name.set_file_path(file.clone());
-                    param.ty.set_file_path(file.clone());
-                }
+                params.set_file_path(file.clone());
                 if let Some(ret) = ret_type {
                     ret.set_file_path(file);
                 }
             }
             ExternItemKind::Mod { binding, items, .. } => {
                 binding.set_file_path(file.clone());
-                for item in items {
-                    item.set_file_path(file.clone());
-                }
+                items.set_file_path(file.clone());
             }
             ExternItemKind::Struct {
                 name, type_params, ..
             } => {
                 name.set_file_path(file.clone());
-                for tp in type_params {
-                    tp.set_file_path(file.clone());
-                }
+                type_params.set_file_path(file.clone());
             }
             ExternItemKind::Impl {
                 type_params,
                 self_ty,
                 items,
             } => {
-                for tp in type_params {
-                    tp.name.set_file_path(file.clone());
-                    for bound in &mut tp.bounds {
-                        bound.set_file_path(file.clone());
-                    }
-                }
+                type_params.set_file_path(file.clone());
                 self_ty.set_file_path(file.clone());
-                for item in items {
-                    item.span.set_file_path(file.clone());
-                    match &mut item.kind {
-                        ImplItemKind::Method(method) => {
-                            for attr in &mut method.attributes {
-                                attr.set_file_path(file.clone());
-                            }
-                            method.name.set_file_path(file.clone());
-                            for param in &mut method.params {
-                                for attr in &mut param.attributes {
-                                    attr.set_file_path(file.clone());
-                                }
-                                param.name.set_file_path(file.clone());
-                                param.ty.set_file_path(file.clone());
-                            }
-                            if let Some(ret) = &mut method.ret_type {
-                                ret.set_file_path(file.clone());
-                            }
-                            for stmt in &mut method.body {
-                                stmt.set_file_path(file.clone());
-                            }
-                        }
-                        ImplItemKind::Property(prop) => {
-                            for attr in &mut prop.attributes {
-                                attr.set_file_path(file.clone());
-                            }
-                            prop.name.set_file_path(file.clone());
-                            prop.ty.set_file_path(file.clone());
-                        }
-                    }
-                }
+                items.set_file_path(file);
             }
             ExternItemKind::Static { name, ty } => {
                 name.set_file_path(file.clone());
@@ -1651,9 +1777,7 @@ impl SetFilePath for ExternItem {
 impl SetFilePath for ModItem {
     fn set_file_path(&mut self, file: Arc<str>) {
         self.span.set_file_path(file.clone());
-        for attr in &mut self.attributes {
-            attr.set_file_path(file.clone());
-        }
+        self.attributes.set_file_path(file.clone());
         match &mut self.kind {
             ModItemKind::Fn {
                 name,
@@ -1661,17 +1785,57 @@ impl SetFilePath for ModItem {
                 ret_type,
             } => {
                 name.set_file_path(file.clone());
-                for param in params {
-                    for attr in &mut param.attributes {
-                        attr.set_file_path(file.clone());
-                    }
-                    param.name.set_file_path(file.clone());
-                    param.ty.set_file_path(file.clone());
-                }
+                params.set_file_path(file.clone());
                 if let Some(ret) = ret_type {
                     ret.set_file_path(file);
                 }
             }
         }
+    }
+}
+
+impl SetFilePath for ImplItem {
+    fn set_file_path(&mut self, file: Arc<str>) {
+        self.span.set_file_path(file.clone());
+        match &mut self.kind {
+            ImplItemKind::Method(method) => {
+                method.attributes.set_file_path(file.clone());
+                method.name.set_file_path(file.clone());
+                method.params.set_file_path(file.clone());
+                if let Some(ret) = &mut method.ret_type {
+                    ret.set_file_path(file.clone());
+                }
+                method.body.set_file_path(file.clone());
+            }
+            ImplItemKind::Property(prop) => {
+                prop.attributes.set_file_path(file.clone());
+                prop.span.set_file_path(file.clone());
+                prop.name.set_file_path(file.clone());
+                prop.ty.set_file_path(file.clone());
+            }
+        }
+    }
+}
+
+impl<T: SetFilePath> SetFilePath for [T] {
+    fn set_file_path(&mut self, file: Arc<str>) {
+        for item in self {
+            item.set_file_path(file.clone());
+        }
+    }
+}
+
+impl SetFilePath for Param {
+    fn set_file_path(&mut self, file: Arc<str>) {
+        self.attributes.set_file_path(file.clone());
+        self.name.set_file_path(file.clone());
+        self.ty.set_file_path(file);
+    }
+}
+
+impl SetFilePath for TypeParam {
+    fn set_file_path(&mut self, file: Arc<str>) {
+        self.name.set_file_path(file.clone());
+        self.bounds.set_file_path(file);
     }
 }

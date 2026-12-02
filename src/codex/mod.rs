@@ -18,14 +18,17 @@ use std::{
 };
 
 #[cfg(unix)]
+use crate::workspace_access::read_workspace_file;
+use crate::workspace_access::validate_workspace_root;
+
+pub use crate::agent_tools::ToolHost as CodexToolHost;
 use anyhow::{Context, Result};
+#[cfg(all(test, unix))]
 use async_trait::async_trait;
 use ignore::WalkBuilder;
 use serde_json::{json, Value};
 use tokio::{
-    io::{
-        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter,
-    },
+    io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, BufReader, BufWriter},
     process::Command,
     sync::{mpsc, Mutex},
     task::JoinHandle,
@@ -41,23 +44,26 @@ mod models;
 mod payload_goldens;
 mod sessions;
 mod tool_error;
-mod tool_host_adapter;
 mod translate;
 
 pub use backend::CodexBackend;
-pub use tool_host_adapter::ToolHostAdapter;
 
 use crate::agent_backend::ids::TurnId;
 use crate::agent_backend::types::{
     Activity, ModelInfo, ModelQuery, ModelResult, ModelSelection, RestoredHistory, SessionPage,
     SessionPreview, SessionQuery,
 };
-use crate::agent_backend::workspace::TOOL_CONTENT_BYTES;
-use crate::agent_tools::{editor_tool_schemas, EditorToolCall};
+pub use crate::agent_backend::types::{
+    ModelInfo as AgentModelInfo, ModelQuery as ModelRequest, ModelSelection as AgentModelSelection,
+    SessionPreviewRequest as AgentSessionPreviewRequest, SessionQuery as AgentSessionListRequest,
+    SessionScope as AgentSessionScope,
+};
+use crate::agent_tools::{editor_tool_schemas, EditorToolCall, EditorToolRequest};
 use crate::config::AgentCodexFeature;
 use crate::inline_assist::InlineAssistResult;
 use crate::inline_context::InlineContextCall;
 
+const TOOL_CONTENT_BYTES: usize = 960 * 1024;
 const APP_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// JSON-RPC error code Red reports for a frame it discarded as too large.
 const FRAME_TOO_LARGE_CODE: i64 = -32099;
@@ -360,7 +366,7 @@ pub enum CodexEvent {
         /// Bounded, human-readable progress for one step of the turn.
         update: Activity,
     },
-    /// Active turn reached a terminal success state.
+    /// Active turn reached a terminal state reported by the provider.
     Completed {
         /// Owning session.
         session_id: String,
@@ -459,38 +465,6 @@ impl CodexBridgeWorker {
     }
 }
 
-/// Which agent call is asking for an editor operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CodexToolCtx<'a> {
-    /// Red session identifier.
-    pub session_id: &'a str,
-    /// The Red turn that issued the call; `None` for inline and commit-message sessions.
-    pub turn: Option<TurnId>,
-}
-
-#[async_trait]
-/// Editor operations exposed to bounded Codex dynamic tools.
-pub trait CodexToolHost: Send + 'static {
-    /// Reads authoritative visible contents for one session.
-    async fn read_file(
-        &mut self,
-        ctx: &CodexToolCtx<'_>,
-        path: &str,
-        start_line: usize,
-        line_count: usize,
-    ) -> Result<Value>;
-    /// Replaces complete contents through the editor and persists them.
-    async fn write_file(
-        &mut self,
-        ctx: &CodexToolCtx<'_>,
-        path: &str,
-        expected_revision: u64,
-        content: String,
-    ) -> Result<Value>;
-    /// Dispatches an editor-owned semantic tool request.
-    async fn editor_tool(&mut self, ctx: &CodexToolCtx<'_>, call: EditorToolCall) -> Result<Value>;
-}
-
 #[derive(Debug)]
 struct Session {
     model_info: Option<ModelInfo>,
@@ -502,6 +476,13 @@ struct Session {
     cancelled: Arc<AtomicBool>,
     allow_sensitive_paths: bool,
     kind: SessionKind,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Detached tool tasks can outlive their session or the whole worker.
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug)]
@@ -619,6 +600,7 @@ enum InternalEvent {
         id: Value,
         session_id: String,
         turn_id: String,
+        cancelled: Arc<AtomicBool>,
         tool: String,
         error_context: Value,
         duration_ms: u128,
@@ -793,6 +775,7 @@ async fn run<H: CodexToolHost>(
                     id,
                     session_id,
                     turn_id,
+                    cancelled,
                     tool,
                     error_context,
                     duration_ms,
@@ -803,7 +786,7 @@ async fn run<H: CodexToolHost>(
                 };
                 let active = sessions.get(&session_id).is_some_and(|session| {
                     session.active_turn.as_deref() == Some(&turn_id)
-                        && !session.cancelled.load(Ordering::Relaxed)
+                        && !cancelled.load(Ordering::Relaxed)
                 });
                 let result = if active {
                     result
@@ -1247,7 +1230,7 @@ async fn start_turn(
         return Ok(());
     }
     session.red_turn = turn;
-    session.cancelled.store(false, Ordering::Relaxed);
+    session.cancelled = Arc::new(AtomicBool::new(false));
     session.pending_interrupt_turn_id = None;
     if let SessionKind::Inline { result, .. } = &mut session.kind {
         *result = None;
@@ -1544,6 +1527,7 @@ async fn handle_message<H: CodexToolHost>(
             let mut completed_event = None;
             if let Some(session) = sessions.get_mut(&session_id) {
                 if session.active_turn.as_deref() == Some(turn_id) {
+                    let was_cancelled = session.cancelled.swap(true, Ordering::Relaxed);
                     session.active_turn = None;
                     session.red_turn = None;
                     session.pending_interrupt_turn_id = None;
@@ -1553,7 +1537,7 @@ async fn handle_message<H: CodexToolHost>(
                             stop_reason: status.clone(),
                         },
                         SessionKind::Inline { request_id, result } => {
-                            match result.take().filter(|_| status == "completed" && !session.cancelled.load(Ordering::Relaxed)) {
+                            match result.take().filter(|_| status == "completed" && !was_cancelled) {
                                 Some(result) => CodexEvent::InlineResult {
                                     request_id: request_id.clone(),
                                     session_id: session_id.clone(),
@@ -2252,6 +2236,8 @@ async fn send_pending_failure(
         // it without ending the turn, so queued prompts keep waiting for it.
         session.pending_interrupt_turn_id = None;
         if matches!(session.kind, SessionKind::Agent) {
+            // Resume new work while requests issued before the stop stay revoked.
+            session.cancelled = Arc::new(AtomicBool::new(false));
             events
                 .send(CodexEvent::CancelFailed {
                     session_id: session_id.clone(),
@@ -2301,6 +2287,26 @@ async fn send_pending_failure(
         sessions.remove(session_id);
     }
     events.send(event).await.ok();
+}
+
+async fn dispatch_turn_tool<H: CodexToolHost>(
+    host: &Mutex<H>,
+    cancelled: &Arc<AtomicBool>,
+    session_id: &str,
+    turn: Option<TurnId>,
+    call: EditorToolCall,
+) -> Result<Value> {
+    let mut host = host.lock().await;
+    anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "inactive Codex turn");
+    host.editor_tool_for_turn(
+        EditorToolRequest {
+            session_id: crate::agent_backend::ids::SessionId::from_raw(session_id.to_string()),
+            turn,
+            call,
+        },
+        Arc::clone(cancelled),
+    )
+    .await
 }
 
 async fn handle_tool_call<H: CodexToolHost>(
@@ -2412,17 +2418,10 @@ async fn handle_tool_call<H: CodexToolHost>(
     };
     tokio::spawn(async move {
         let started_at = Instant::now();
-        let ctx = CodexToolCtx {
-            session_id: &session_id,
-            turn,
-        };
         let result = timeout(tool_timeout, async {
+            let dispatch = |call| dispatch_turn_tool(host.as_ref(), &cancelled, &session_id, turn, call);
             if let Some(call) = inline_call {
-                return host
-                    .lock()
-                    .await
-                    .editor_tool(&ctx, call)
-                    .await;
+                return dispatch(call).await;
             }
             match tool.as_str() {
                 "list_files" => {
@@ -2436,6 +2435,7 @@ async fn handle_tool_call<H: CodexToolHost>(
                         (1..=MAX_FILES).contains(&limit),
                         "invalid file-list page size"
                     );
+                    let cancelled = Arc::clone(&cancelled);
                     tokio::task::spawn_blocking(move || {
                         list_files(&cwd, offset, limit, &cancelled, allow_sensitive_paths)
                     })
@@ -2444,6 +2444,7 @@ async fn handle_tool_call<H: CodexToolHost>(
                 }
                 "search_files" => {
                     let query = required_string(&arguments, "query")?.to_string();
+                    let cancelled = Arc::clone(&cancelled);
                     tokio::task::spawn_blocking(move || {
                         search_files(&cwd, &query, &cancelled, allow_sensitive_paths)
                     })
@@ -2491,11 +2492,11 @@ async fn handle_tool_call<H: CodexToolHost>(
                     };
                     let expected_revision =
                         arguments.get("expected_revision").and_then(Value::as_u64);
-                    let page = host
-                        .lock()
-                        .await
-                        .read_file(&ctx, path, start_line, line_count)
-                        .await?;
+                    let page = dispatch(EditorToolCall::ReadFile {
+                        path: path.to_string(),
+                        start_line,
+                        line_count,
+                    }).await?;
                     if let Some(expected_revision) = expected_revision {
                         anyhow::ensure!(
                             page["revision"].as_u64() == Some(expected_revision),
@@ -2511,10 +2512,11 @@ async fn handle_tool_call<H: CodexToolHost>(
                         .and_then(Value::as_u64)
                         .ok_or_else(|| anyhow::anyhow!("write_file requires expected_revision"))?;
                     let content = required_string(&arguments, "content")?.to_string();
-                    host.lock()
-                        .await
-                        .write_file(&ctx, path, expected_revision, content)
-                        .await
+                    dispatch(EditorToolCall::WriteFile {
+                        path: path.to_string(),
+                        expected_revision,
+                        content,
+                    }).await
                 }
                 "get_editor_state"
                 | "open_file"
@@ -2523,17 +2525,14 @@ async fn handle_tool_call<H: CodexToolHost>(
                 | "create_directory"
                 | "add_annotations"
                 | "dismiss_annotations"
+                | "plugin_command" | "plugin_check" | "plugin_help"
                 | "run_editor_action"
                 | "lsp_status"
                 | "lsp_diagnostics"
                 | "lsp_prepare_rename"
                 | "lsp_preview_rename"
                 | "lsp_apply_edit" => {
-                    let call = EditorToolCall::parse(&tool, arguments)?;
-                    host.lock()
-                        .await
-                        .editor_tool(&ctx, call)
-                        .await
+                    dispatch(EditorToolCall::parse(&tool, arguments)?).await
                 }
                 _ => anyhow::bail!("unsupported Codex dynamic tool"),
             }
@@ -2554,6 +2553,7 @@ async fn handle_tool_call<H: CodexToolHost>(
                 id,
                 session_id,
                 turn_id,
+                cancelled,
                 tool,
                 error_context,
                 duration_ms,
@@ -2594,7 +2594,7 @@ fn list_file_paths(
     cancelled: &AtomicBool,
     allow_sensitive_paths: bool,
 ) -> Result<FilePaths> {
-    crate::agent_backend::workspace::validate_workspace_root(root)?;
+    validate_workspace_root(root)?;
     let mut files = Vec::new();
     let mut entries = 0_usize;
     let started = Instant::now();
@@ -2603,7 +2603,7 @@ fn list_file_paths(
         .follow_links(false)
         .hidden(false)
         .filter_entry(|entry| {
-            !crate::lsp::workspace_edit::is_vcs_metadata_path(Path::new(entry.file_name()))
+            !crate::workspace_access::is_vcs_metadata_path(Path::new(entry.file_name()))
         })
         .build()
     {
@@ -2618,7 +2618,7 @@ fn list_file_paths(
         let entry = entry?;
         if entry.file_type().is_some_and(|kind| kind.is_file())
             && (allow_sensitive_paths
-                || !crate::editor::agent_context_path_is_sensitive(entry.path()))
+                || !crate::workspace_access::agent_context_path_is_sensitive(entry.path()))
         {
             if let Ok(path) = entry.path().strip_prefix(root) {
                 files.push(path.to_string_lossy().replace('\\', "/"));
@@ -2655,12 +2655,10 @@ fn search_files(
             if cancelled.load(Ordering::Relaxed) {
                 anyhow::bail!("Codex turn was cancelled");
             }
-            let Some((content, bytes)) =
-                crate::agent_backend::workspace::read_workspace_file(root, &relative)?
-            else {
+            let Some(content) = read_workspace_file(root, &relative, TOOL_CONTENT_BYTES)? else {
                 continue;
             };
-            searched = searched.saturating_add(bytes);
+            searched = searched.saturating_add(content.len() as u64);
             if searched > MAX_SEARCH_BYTES {
                 truncated = true;
                 break;
@@ -2867,7 +2865,7 @@ async fn send_tool_error(
 
 async fn request(
     input: &mut (impl AsyncWrite + Unpin),
-    output: &mut (impl AsyncBufReadExt + Unpin),
+    output: &mut (impl AsyncBufRead + Unpin),
     message: Value,
     expected_id: &str,
 ) -> Result<Value> {
@@ -2905,7 +2903,7 @@ enum Frame {
     },
 }
 
-async fn read_message(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Result<Option<Value>> {
+async fn read_message(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Value>> {
     match read_frame(reader).await? {
         None => Ok(None),
         Some(Frame::Message(message)) => Ok(Some(message)),
@@ -2913,40 +2911,29 @@ async fn read_message(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Result<Opt
     }
 }
 
-async fn read_frame(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Result<Option<Frame>> {
+async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Frame>> {
+    use crate::framing::{read_line, LineEnd};
+    const TRUNCATED: &str = "Codex app-server stopped in the middle of a frame";
     let mut line = Vec::new();
-    let bytes = (&mut *reader)
-        .take((APP_FRAME_BYTES + 1) as u64)
-        .read_until(b'\n', &mut line)
-        .await?;
-    if bytes == 0 {
-        return Ok(None);
-    }
-    if line.last() == Some(&b'\n') {
-        line.pop();
-        return Ok(Some(Frame::Message(serde_json::from_slice(&line)?)));
-    }
-    anyhow::ensure!(
-        line.len() > APP_FRAME_BYTES,
-        "Codex app-server stopped in the middle of a frame"
-    );
-    let id = frame_id(&line);
-    let mut bytes = line.len();
-    drop(line);
-    loop {
-        let available = reader.fill_buf().await?;
-        anyhow::ensure!(
-            !available.is_empty(),
-            "Codex app-server stopped in the middle of a frame"
-        );
-        if let Some(end) = available.iter().position(|byte| *byte == b'\n') {
-            reader.consume(end + 1);
-            bytes += end;
-            return Ok(Some(Frame::Oversized { id, bytes }));
+    match read_line(reader, &mut line, APP_FRAME_BYTES + 1).await? {
+        LineEnd::Eof if line.is_empty() => Ok(None),
+        LineEnd::Eof => anyhow::bail!(TRUNCATED),
+        LineEnd::Newline => {
+            line.pop();
+            Ok(Some(Frame::Message(serde_json::from_slice(&line)?)))
         }
-        let length = available.len();
-        reader.consume(length);
-        bytes += length;
+        LineEnd::Limit => {
+            let id = frame_id(&line);
+            let bytes = line.len();
+            drop(line);
+            let tail = crate::framing::discard_line(reader)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!(TRUNCATED))?;
+            Ok(Some(Frame::Oversized {
+                id,
+                bytes: bytes.saturating_add(tail),
+            }))
+        }
     }
 }
 
@@ -2968,14 +2955,12 @@ fn frame_too_large_message(bytes: usize) -> String {
 }
 
 async fn write_message(writer: &mut (impl AsyncWrite + Unpin), message: &Value) -> Result<()> {
-    let mut bytes = serde_json::to_vec(message)?;
+    let bytes = crate::framing::json_line(message)?;
     anyhow::ensure!(
-        bytes.len().saturating_add(1) <= APP_FRAME_BYTES,
+        bytes.len() <= APP_FRAME_BYTES,
         "Codex app-server frame exceeds the limit"
     );
-    bytes.push(b'\n');
-    writer.write_all(&bytes).await?;
-    writer.flush().await?;
+    crate::framing::write_frame(writer, &bytes).await?;
     Ok(())
 }
 
@@ -3034,34 +3019,14 @@ mod tests {
 
     #[async_trait]
     impl CodexToolHost for InlineReadHost {
-        async fn read_file(
-            &mut self,
-            _: &CodexToolCtx<'_>,
-            _: &str,
-            _: usize,
-            _: usize,
-        ) -> Result<Value> {
+        async fn read_file(&mut self, _: &str, _: &str, _: usize, _: usize) -> Result<Value> {
             anyhow::bail!("regular read must not run")
         }
-        async fn write_file(
-            &mut self,
-            _: &CodexToolCtx<'_>,
-            _: &str,
-            _: u64,
-            _: String,
-        ) -> Result<Value> {
+        async fn write_file(&mut self, _: &str, _: &str, _: u64, _: String) -> Result<Value> {
             anyhow::bail!("write must not run")
         }
-        async fn editor_tool(
-            &mut self,
-            ctx: &CodexToolCtx<'_>,
-            call: EditorToolCall,
-        ) -> Result<Value> {
-            self.0.lock().unwrap().push(EditorToolRequest {
-                session_id: SessionId::from_raw(ctx.session_id.to_string()),
-                turn: ctx.turn,
-                call,
-            });
+        async fn editor_tool(&mut self, request: EditorToolRequest) -> Result<Value> {
+            self.0.lock().unwrap().push(request);
             Ok(json!({"path":"main.c","source":"editor","revision":9,"content":"unsaved"}))
         }
     }
@@ -3072,7 +3037,7 @@ mod tests {
     impl CodexToolHost for RevisionReadHost {
         async fn read_file(
             &mut self,
-            _: &CodexToolCtx<'_>,
+            _: &str,
             _: &str,
             start_line: usize,
             _: usize,
@@ -3085,17 +3050,11 @@ mod tests {
             }))
         }
 
-        async fn write_file(
-            &mut self,
-            _: &CodexToolCtx<'_>,
-            _: &str,
-            _: u64,
-            _: String,
-        ) -> Result<Value> {
+        async fn write_file(&mut self, _: &str, _: &str, _: u64, _: String) -> Result<Value> {
             anyhow::bail!("write must not run")
         }
 
-        async fn editor_tool(&mut self, _: &CodexToolCtx<'_>, _: EditorToolCall) -> Result<Value> {
+        async fn editor_tool(&mut self, _: EditorToolRequest) -> Result<Value> {
             anyhow::bail!("editor tool must not run")
         }
     }
@@ -3196,6 +3155,24 @@ mod tests {
                 if session_id == "agent" && message.contains("previous turn")
         ));
 
+        // A tool admitted before the interrupt can still be waiting on another call.
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let host = Arc::new(Mutex::new(InlineReadHost(Arc::clone(&calls))));
+        let guard = host.lock().await;
+        let (internal, mut results) = mpsc::channel(1);
+        let tool = json!({"id":"mkdir","params":{
+            "threadId":"agent","turnId":"turn","tool":"create_directory",
+            "arguments":{"path":"subdir"}
+        }});
+        handle_tool_call(
+            tool.clone(),
+            &mut output,
+            &mut sessions,
+            Arc::clone(&host),
+            internal.clone(),
+        )
+        .await
+        .unwrap();
         stop_session(
             "agent".into(),
             false,
@@ -3233,6 +3210,21 @@ mod tests {
             "a rejected interrupt must not look like the turn ended"
         );
         assert_eq!(sessions["agent"].active_turn.as_deref(), Some("turn"));
+
+        drop(guard);
+        let InternalEvent::ToolResult { result, .. } = results.recv().await.unwrap();
+        assert!(result.is_err());
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "the cancelled tool reached the host"
+        );
+        assert!(!sessions["agent"].cancelled.load(Ordering::Relaxed));
+        handle_tool_call(tool, &mut output, &mut sessions, host, internal)
+            .await
+            .unwrap();
+        let InternalEvent::ToolResult { result, .. } = results.recv().await.unwrap();
+        assert!(result.is_ok(), "the resumed turn must admit new calls");
+        assert_eq!(calls.lock().unwrap().len(), 1);
 
         stop_session(
             "agent".into(),

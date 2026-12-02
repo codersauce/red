@@ -23,7 +23,7 @@ sources:
     path: almanac/architecture/agent/inline-assist.md
   - id: agent-plugin
     type: file
-    path: plugins/agent.hk
+    path: plugins/agent.lua
   - id: copilot-guide
     type: file
     path: almanac/guides/agent/copilot-completion.md
@@ -31,7 +31,7 @@ sources:
 
 # Agent Architecture
 
-Red's agent architecture is a direct Codex app-server integration wrapped in editor-owned followed editing. Red starts `codex app-server --stdio`, manages Codex threads and turns, exposes bounded dynamic tools, and denies native mutation or approval escalation while routing writes through revision-checked editor tools [@workflow] [@codex]. The editor owns the bridge, active-session state, and editor-tool request channel through `AgentManager`, while the bundled Husk agent plugin owns the terminal-facing conversation and history UI [@editor] [@manager] [@agent-plugin]. Use this hub to choose the page for the layer you need to change.
+Red's agent architecture is a direct Codex app-server integration wrapped in editor-owned followed editing. Red starts `codex app-server --stdio`, manages Codex threads and turns, exposes bounded dynamic tools, and denies native mutation or approval escalation while routing writes through revision-checked editor tools [@workflow] [@codex]. The editor owns the bridge, active-session state, and editor-tool request channel through `AgentManager`, while the bundled Lua agent plugin owns the terminal-facing conversation and history UI [@editor] [@manager] [@agent-plugin]. Use this hub to choose the page for the layer you need to change.
 
 ## Reading Order
 

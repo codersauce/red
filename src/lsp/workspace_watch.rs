@@ -12,7 +12,7 @@ use std::{
 
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 
-use crate::config::LanguageServerConfig;
+use super::config::LanguageServerConfig;
 
 /// LSP `FileChangeType` values are fixed by the wire protocol.
 const CREATED: u8 = 1;
@@ -62,6 +62,7 @@ struct FileFingerprint {
 
 #[derive(Debug)]
 struct WorkspaceWatchFilter {
+    husk: bool,
     root: PathBuf,
     extensions: HashSet<String>,
     filenames: HashSet<String>,
@@ -70,18 +71,33 @@ struct WorkspaceWatchFilter {
 impl WorkspaceWatchFilter {
     fn new(root: &Path, config: &LanguageServerConfig) -> Self {
         let documents = config.documents();
-        let extensions = documents
+        let mut extensions: HashSet<String> = documents
             .iter()
             .flat_map(|document| &document.file_extensions)
             .map(|extension| extension.trim_start_matches('.').to_ascii_lowercase())
             .collect();
-        let filenames = documents
+        let mut filenames = documents
             .iter()
             .flat_map(|document| document.filenames.iter().cloned())
             .chain(config.root_markers.iter().cloned())
             .collect::<HashSet<_>>();
+        let husk = documents.iter().any(|doc| doc.language_id == "husk");
+        if husk {
+            filenames.extend(
+                [
+                    husk_package::LOCK_FILE,
+                    "extension.toml",
+                    "husk-adapter.json",
+                    "red-plugin.toml",
+                    "package.json",
+                ]
+                .map(str::to_owned),
+            );
+            extensions.extend(["huskext", "wasm"].map(str::to_owned));
+        }
         Self {
             root: root.to_path_buf(),
+            husk,
             extensions,
             filenames,
         }
@@ -103,7 +119,8 @@ impl WorkspaceWatchFilter {
         let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
             return false;
         };
-        self.filenames.contains(filename)
+        (self.husk && filename.ends_with(".red-plugin.toml"))
+            || self.filenames.contains(filename)
             || path
                 .extension()
                 .and_then(|extension| extension.to_str())
@@ -129,11 +146,19 @@ impl WorkspaceWatchFilter {
 impl WorkspaceFileWatcher {
     pub(super) fn new(root: &Path, config: &LanguageServerConfig) -> notify::Result<Self> {
         let filter = Arc::new(WorkspaceWatchFilter::new(root, config));
+        // A Red manifest can name a Husk package in a nested directory.
+        // Poll that one filename in each ancestor, without watching sibling trees.
+        let mut open_directories = HashMap::new();
+        if filter.husk {
+            for parent in root.ancestors().skip(1) {
+                open_directories.insert(parent.to_owned(), directory_snapshot(&filter, parent));
+            }
+        }
         let callback_filter = Arc::clone(&filter);
         let (sender, events) = mpsc::channel();
         let root = root.to_path_buf();
         let worker = NativeWatchWorker::spawn(move || {
-            let _span = crate::editor::perf::PerfSpan::with_detail(
+            let _span = crate::perf::PerfSpan::with_detail(
                 "lsp:workspace_watch_register",
                 root.display().to_string(),
             );
@@ -168,7 +193,8 @@ impl WorkspaceFileWatcher {
             _worker: worker,
             events,
             filter,
-            open_directories: HashMap::new(),
+            open_directories,
+
             last_directory_poll: Instant::now(),
         })
     }
@@ -229,6 +255,10 @@ fn directory_snapshot(
     filter: &WorkspaceWatchFilter,
     directory: &Path,
 ) -> HashMap<PathBuf, FileFingerprint> {
+    if !directory.starts_with(&filter.root) {
+        let path = directory.join("red-plugin.toml");
+        return fingerprint(path).into_iter().collect();
+    }
     let Ok(entries) = std::fs::read_dir(directory) else {
         return HashMap::new();
     };
@@ -239,16 +269,20 @@ fn directory_snapshot(
             if !filter.accepts(&path) {
                 return None;
             }
-            let metadata = entry.metadata().ok()?;
-            metadata.is_file().then_some((
-                path,
-                FileFingerprint {
-                    modified: metadata.modified().ok(),
-                    len: metadata.len(),
-                },
-            ))
+            fingerprint(path)
         })
         .collect()
+}
+
+fn fingerprint(path: PathBuf) -> Option<(PathBuf, FileFingerprint)> {
+    let metadata = std::fs::metadata(&path).ok()?;
+    metadata.is_file().then_some((
+        path,
+        FileFingerprint {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        },
+    ))
 }
 
 fn record_change(changes: &mut HashMap<PathBuf, u8>, path: PathBuf, next: u8) {
@@ -269,7 +303,7 @@ mod tests {
     use notify::{event::ModifyKind, Event, EventKind};
 
     use super::{WorkspaceWatchFilter, CHANGED};
-    use crate::config::default_language_servers;
+    use crate::lsp::config::default_language_servers;
 
     #[test]
     fn rust_watcher_accepts_modules_and_manifests_but_not_generated_files() {
@@ -355,6 +389,7 @@ mod tests {
             events,
             filter: Arc::new(WorkspaceWatchFilter::new(root, &config)),
             open_directories: HashMap::new(),
+
             last_directory_poll: Instant::now(),
         };
         watcher.watch_document(&root.join("main.rs"));

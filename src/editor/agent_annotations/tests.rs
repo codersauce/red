@@ -5,8 +5,8 @@ use crate::{
     config::Config,
     editor::{Action, Editor, KeyAction},
     lsp::LspManager,
-    plugin::{markdown_link_target, TextPanelLinkTarget},
     theme::Theme,
+    ui::{markdown_link_target, TextPanelLinkTarget},
     undo::{TextPosition, TextRange},
 };
 

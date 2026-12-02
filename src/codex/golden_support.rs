@@ -4,32 +4,22 @@
 //! payload types.
 
 use super::*;
+use async_trait::async_trait;
 
-struct NoHost;
+#[derive(Clone)]
+pub(super) struct NoHost;
 
 #[async_trait]
 impl CodexToolHost for NoHost {
-    async fn read_file(
-        &mut self,
-        _: &CodexToolCtx<'_>,
-        _: &str,
-        _: usize,
-        _: usize,
-    ) -> Result<Value> {
+    async fn read_file(&mut self, _: &str, _: &str, _: usize, _: usize) -> Result<Value> {
         unreachable!("golden support never runs tools")
     }
 
-    async fn write_file(
-        &mut self,
-        _: &CodexToolCtx<'_>,
-        _: &str,
-        _: u64,
-        _: String,
-    ) -> Result<Value> {
+    async fn write_file(&mut self, _: &str, _: &str, _: u64, _: String) -> Result<Value> {
         unreachable!("golden support never runs tools")
     }
 
-    async fn editor_tool(&mut self, _: &CodexToolCtx<'_>, _: EditorToolCall) -> Result<Value> {
+    async fn editor_tool(&mut self, _: EditorToolRequest) -> Result<Value> {
         unreachable!("golden support never runs tools")
     }
 }

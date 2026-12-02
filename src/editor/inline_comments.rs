@@ -19,7 +19,7 @@ use crate::{
 pub(super) const MAX_BUFFER_COMMENTS: usize = 256;
 const MAX_FINGERPRINT_BYTES: usize = 256 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum InlineCommentOrigin {
     Sample,
     Activity {
@@ -46,6 +46,36 @@ pub(super) enum InlineCommentOrigin {
         request_id: String,
         comment_index: usize,
     },
+}
+
+pub(super) struct HistoryMarker {
+    pub origin: InlineCommentOrigin,
+    pub buffer_index: usize,
+    pub line: usize,
+    pub message: String,
+}
+
+impl HistoryMarker {
+    pub fn matches(&self, comment: &InlineComment, buffer: &Buffer) -> bool {
+        let line = self
+            .line
+            .min(buffer.navigable_line_count().saturating_sub(1));
+        let pos = buffer.position_to_char_idx(TextPosition::new(line, 0));
+        !comment.detached
+            && comment.message == self.message
+            && comment.anchor.buffer_id == buffer.id()
+            && comment.anchor.char_index == pos
+            && comment.end_anchor.char_index == pos
+    }
+    pub fn comment(&self, buffer: &Buffer) -> InlineComment {
+        Editor::make_inline_comment_in_buffer(
+            buffer,
+            self.line,
+            self.line,
+            self.message.clone(),
+            self.origin.clone(),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -262,12 +292,7 @@ impl Editor {
             );
             anchor.char_index = buffer.position_to_char_idx(TextPosition::new(line, 0));
         } else {
-            Self::transform_anchor_for_edit(
-                anchor,
-                edit.start_char,
-                edit.end_char,
-                edit.new_char_len,
-            );
+            (anchor).apply(edit);
         }
         anchor.fallback = buffer.char_idx_to_position(anchor.char_index);
     }
@@ -1235,7 +1260,6 @@ impl Editor {
         // An existing modal intentionally hides the terminal cursor, so it is
         // not a valid anchor when cycling between comments.
         self.check_bounds();
-        self.sync_to_window();
         let Some(index) = self.current_inline_comment_index() else {
             self.set_routine_warning(Some("no inline comment at the cursor".into()));
             return;
@@ -1513,7 +1537,7 @@ impl Editor {
                 segment.end_col
                     >= display_width_with_tabs(
                         trim_line_ending(&line),
-                        self.tab_width_for_buffer_index(window.buffer_index),
+                        self.tab_stops_for_buffer_index(window.buffer_index),
                     )
             });
         let last = segment.line == end && last_segment;
@@ -1542,12 +1566,12 @@ impl Editor {
                 .rows
                 .len()
             });
-        while self.vtop < line {
-            let Some(window) = self.active_window_with_editor_view() else {
+        while self.window().vtop < line {
+            let Some(window) = self.window_manager.active_window() else {
                 break;
             };
-            let layout = self.layout_for_window(&window);
-            let cursor_visible = if self.wrap {
+            let layout = self.layout_for_window(window);
+            let cursor_visible = if self.window().wrap {
                 self.visible_cursor_segment(line, display_col)
             } else {
                 layout.segment_for_cursor(line, display_col).is_some()
@@ -1560,19 +1584,21 @@ impl Editor {
             if cursor_visible && visible_comment_height >= comment_height {
                 break;
             }
-            self.vtop += 1;
-            self.skipcol = 0;
-            self.cy = line - self.vtop;
+            let focused = self.window_mut();
+            focused.vtop += 1;
+            focused.skipcol = 0;
+            focused.cy = line - focused.vtop;
         }
-        if self.wrap && !self.visible_cursor_segment(line, display_col) {
+        if self.window().wrap && !self.visible_cursor_segment(line, display_col) {
             if let Some(segment) = self
                 .wrapped_line_segments_for_width(line, self.active_content_width())
                 .into_iter()
                 .find(|segment| segment.contains_cursor_col(display_col))
             {
-                self.vtop = line;
-                self.cy = 0;
-                self.skipcol = segment.start_col;
+                let focused = self.window_mut();
+                focused.vtop = line;
+                focused.cy = 0;
+                focused.skipcol = segment.start_col;
             }
         }
     }

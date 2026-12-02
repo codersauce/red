@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use red::agent_backend::ids::TurnId;
 use red::agent_backend::types::RestoredItem;
 use red::{
-    agent_tools::EditorToolCall,
-    codex::{start_codex, CodexCommand, CodexEvent, CodexProcessSpec, CodexToolCtx, CodexToolHost},
+    agent_tools::EditorToolRequest,
+    codex::{start_codex, CodexCommand, CodexEvent, CodexProcessSpec, CodexToolHost},
 };
 use serde_json::{json, Value};
 
@@ -26,7 +26,7 @@ struct RecordingHost {
 impl CodexToolHost for RecordingHost {
     async fn read_file(
         &mut self,
-        _: &CodexToolCtx<'_>,
+        _: &str,
         path: &str,
         _: usize,
         _: usize,
@@ -36,7 +36,7 @@ impl CodexToolHost for RecordingHost {
 
     async fn write_file(
         &mut self,
-        _: &CodexToolCtx<'_>,
+        _: &str,
         path: &str,
         _expected_revision: u64,
         content: String,
@@ -48,11 +48,7 @@ impl CodexToolHost for RecordingHost {
         Ok(json!({}))
     }
 
-    async fn editor_tool(
-        &mut self,
-        _: &CodexToolCtx<'_>,
-        _: EditorToolCall,
-    ) -> anyhow::Result<Value> {
+    async fn editor_tool(&mut self, _: EditorToolRequest) -> anyhow::Result<Value> {
         Ok(json!({}))
     }
 }
@@ -98,6 +94,7 @@ for line in sys.stdin:
             "list_files", "search_files", "read_file", "write_file",
             "get_editor_state", "open_file", "select_text", "apply_edits",
             "run_editor_action", "create_directory", "add_annotations",
+            "plugin_command", "plugin_check", "plugin_help",
             "dismiss_annotations",
             "lsp_status", "lsp_diagnostics", "lsp_prepare_rename",
             "lsp_preview_rename", "lsp_apply_edit",
@@ -314,6 +311,7 @@ for line in sys.stdin:
             "list_files", "search_files", "read_file", "write_file",
             "get_editor_state", "open_file", "select_text", "apply_edits",
             "run_editor_action", "create_directory", "add_annotations",
+            "plugin_command", "plugin_check", "plugin_help",
             "dismiss_annotations", "lsp_status", "lsp_diagnostics",
             "lsp_prepare_rename", "lsp_preview_rename", "lsp_apply_edit",
         }

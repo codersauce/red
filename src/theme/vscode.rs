@@ -1082,19 +1082,10 @@ mod test {
 
     #[test]
     fn test_bundled_themes_parse() {
-        let themes_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("themes");
-        let mut theme_files = std::fs::read_dir(&themes_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-            .collect::<Vec<_>>();
-        theme_files.sort();
-
+        let theme_files = crate::assets::bundled_theme_files();
         assert!(!theme_files.is_empty());
-
-        for theme_file in theme_files {
-            let theme_file = theme_file.to_string_lossy();
-            match std::panic::catch_unwind(|| parse_vscode_theme(&theme_file)) {
+        for (theme_file, contents) in theme_files {
+            match std::panic::catch_unwind(|| super::parse_vscode_theme_contents(contents)) {
                 Ok(Ok(theme)) => {
                     let popup_bg = theme.ui_style.popup.bg.unwrap();
                     let selected_bg = theme.ui_style.picker_selected_item.bg.unwrap();

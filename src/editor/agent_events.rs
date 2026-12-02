@@ -4,7 +4,7 @@ use super::agent_payloads::{conversation_payload, session_event_payload, turn_ev
 use super::*;
 use crate::agent_backend::{
     events::{
-        unexplained_loss, Delivery, Event, Failure, FailureCause, InlineEvent, Lost, LostScope,
+        unexplained_loss, Completion, Event, Failure, FailureCause, InlineEvent, Lost, LostScope,
         QueryKind, ReplyBody, SessionEvent, TurnEnd, TurnEvent, TurnEventKind,
     },
     ids::{BackendKind, QueryId, SessionId},
@@ -50,10 +50,7 @@ impl Editor {
         match event {
             Event::Reply { id, kind, result } => self.agent_reply(runtime, id, kind, result).await,
             Event::Inline(event) => self.handle_agent_inline_event(buffer, runtime, event).await,
-            Event::Session(event) => {
-                self.handle_agent_session_event(buffer, runtime, event)
-                    .await
-            }
+            Event::Session(event) => self.handle_agent_session_event(runtime, event).await,
             Event::Turn(event) => self.handle_agent_turn_event(buffer, runtime, event).await,
             Event::Lost(lost) => self.handle_agent_loss(buffer, runtime, lost).await,
         }
@@ -68,25 +65,22 @@ impl Editor {
         result: Result<ReplyBody, String>,
     ) -> anyhow::Result<()> {
         let payload = match result {
-            Ok(ReplyBody::Model(model)) => agent_models::model_result_payload(&Ok(model)),
-            Ok(ReplyBody::Sessions(page)) => agent_sessions::session_result_payload(&Ok(page)),
-            Ok(ReplyBody::Preview(preview)) => {
-                agent_sessions::session_preview_payload(&Ok(preview))
-            }
-            Ok(ReplyBody::CommitMessage(message)) => json!({ "message": message, "error": "" }),
+            Ok(ReplyBody::Model(model)) => CallbackKind::Model.payload(Ok(model)),
+            Ok(ReplyBody::Sessions(page)) => CallbackKind::SessionList.payload(Ok(page)),
+            Ok(ReplyBody::Preview(preview)) => CallbackKind::SessionPreview.payload(Ok(preview)),
+            Ok(ReplyBody::CommitMessage(message)) => json!({"message":message, "error":""}),
             Err(error) => match kind {
                 QueryKind::DefaultModel | QueryKind::ListModels | QueryKind::SetModel => {
-                    agent_models::model_result_payload(&Err(error))
+                    CallbackKind::Model
                 }
-                QueryKind::ListSessions => agent_sessions::session_result_payload(&Err(error)),
-                QueryKind::PreviewSession => agent_sessions::session_preview_payload(&Err(error)),
-                QueryKind::CommitMessage => json!({ "message": "", "error": error }),
-            },
+                QueryKind::ListSessions => CallbackKind::SessionList,
+                QueryKind::PreviewSession => CallbackKind::SessionPreview,
+                QueryKind::CommitMessage => CallbackKind::CommitMessage,
+            }
+            .failure(error),
         };
-        self.plugin_registry
-            .resolve_request(runtime, RequestId::from_raw(id.0), payload)
-            .await?;
-        Ok(())
+        self.resolve_agent_callback(runtime, RequestId::from_raw(id.0), payload)
+            .await
     }
 
     async fn handle_agent_inline_event(
@@ -133,7 +127,6 @@ impl Editor {
 
     async fn handle_agent_session_event(
         &mut self,
-        buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
         event: SessionEvent,
     ) -> anyhow::Result<()> {
@@ -157,19 +150,11 @@ impl Editor {
                     .agent_session_restored(runtime, session.as_str(), history)
                     .await;
             }
-            // An error for a session with no turn in flight ends that
-            // session's turn bookkeeping the way a failed turn does.
-            SessionEvent::Failed { session, message } => {
-                let failed = TurnEvent {
-                    session: session.clone(),
-                    turn: TurnId::mint(),
-                    kind: TurnEventKind::End(TurnEnd::Failed(Failure {
-                        message: message.clone(),
-                        cause: FailureCause::Agent,
-                        delivery: Delivery::Unconfirmed,
-                    })),
-                };
-                return self.handle_agent_turn_event(buffer, runtime, failed).await;
+            // A session error has no turn. Leave a newer active turn alone.
+            SessionEvent::Failed { session, .. } => {
+                if self.agent_manager.is_session_busy(session.as_str()) {
+                    return Ok(());
+                }
             }
             SessionEvent::CreateFailed { .. }
             | SessionEvent::RestoreFailed { .. }
@@ -395,6 +380,13 @@ impl Editor {
         event: TurnEvent,
     ) -> anyhow::Result<()> {
         let session_id = event.session.as_str();
+        if self
+            .agent_manager
+            .live_turn(session_id)
+            .is_some_and(|turn| turn != event.turn)
+        {
+            return Ok(());
+        }
         match &event.kind {
             // The pane does not read acceptance yet.
             TurnEventKind::Accepted => return Ok(()),
@@ -415,24 +407,22 @@ impl Editor {
             }
             _ => {}
         }
-        match &event.kind {
-            TurnEventKind::End(TurnEnd::Completed(_) | TurnEnd::Stopped) => self
-                .finish_inline_agent_outcome(
-                    session_id,
-                    crate::inline_history::InlineAgentState::Completed,
-                    None,
+        if let TurnEventKind::End(end) = &event.kind {
+            use crate::inline_history::InlineAgentState;
+            let (state, error) = match end {
+                TurnEnd::Completed(Completion::EndTurn) => (InlineAgentState::Completed, None),
+                TurnEnd::Stopped => (
+                    InlineAgentState::Cancelled,
+                    Some("Agent turn cancelled. Any completed writes remain applied."),
                 ),
-            TurnEventKind::StopRequested => self.finish_inline_agent_outcome(
-                session_id,
-                crate::inline_history::InlineAgentState::Cancelled,
-                Some("Agent turn cancelled; any completed writes remain applied."),
-            ),
-            TurnEventKind::End(TurnEnd::Failed(failure)) => self.finish_inline_agent_outcome(
-                session_id,
-                crate::inline_history::InlineAgentState::Failed,
-                Some(&failure.message),
-            ),
-            _ => {}
+                TurnEnd::Completed(Completion::Other(reason)) => {
+                    (InlineAgentState::Failed, Some(reason.as_str()))
+                }
+                TurnEnd::Failed(failure) => {
+                    (InlineAgentState::Failed, Some(failure.message.as_str()))
+                }
+            };
+            self.finish_inline_agent_outcome(session_id, state, error);
         }
         let ended_turn_id = match &event.kind {
             TurnEventKind::End(_) | TurnEventKind::StopRequested => {
@@ -448,8 +438,8 @@ impl Editor {
                     .finish_turn(session_id)
                     .map(|prompt| (session_id.to_string(), prompt));
             }
-            TurnEventKind::StopRequested => {
-                self.agent_manager.mark_session_inactive(session_id);
+            TurnEventKind::StopFailed { .. } => {
+                self.agent_manager.interrupt_rejected(session_id);
             }
             _ => {}
         }

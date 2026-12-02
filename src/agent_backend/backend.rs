@@ -56,6 +56,8 @@ pub trait AgentBackend: Send {
     /// buffered, are still unread: a command sent now finds it gone. True from
     /// the moment the worker ends until `poll` has returned that `Lost`.
     fn has_ended(&self) -> bool;
+    /// Whether poll can deliver events already queued, including a stop rejection.
+    fn has_pending_events(&self) -> bool;
     /// Starts the worker in `root` unless it already runs there. Idempotent.
     /// `Unavailable` when the agent cannot start or runs in another root.
     fn ensure(&mut self, root: &Path) -> Result<(), AgentError>;

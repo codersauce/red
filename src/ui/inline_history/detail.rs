@@ -4,7 +4,8 @@ use crate::{
     color::Color,
     highlighter::Highlighter,
     inline_history::HistoryView,
-    plugin::{
+    theme::{Style, SurfacePalette, Theme},
+    ui::{
         markdown::{
             render_code_lines_with_highlighter, render_diff_lines_with_highlighter,
             render_hover_markdown_lines_with_highlighter, wrap_plain_text, wrap_spans,
@@ -12,7 +13,6 @@ use crate::{
         },
         TextPanelFileLocation, TextPanelLink, TextPanelLinkTarget,
     },
-    theme::{Style, SurfacePalette, Theme},
     unicode_utils::{truncate_display_width_with_marker, TruncationSide},
 };
 use std::path::{Path, PathBuf};

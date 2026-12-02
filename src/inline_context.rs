@@ -112,7 +112,7 @@ impl InlineContextCall {
                     .collect::<String>()
             ),
         };
-        crate::ui::first_prompt_line(bounded_text(&description, 512))
+        crate::unicode_utils::first_prompt_line(bounded_text(&description, 512))
             .chars()
             .filter(|ch| {
                 !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
@@ -154,31 +154,34 @@ pub(crate) fn resolve_path_with_policy(
     path: &str,
     allow_sensitive_paths: bool,
 ) -> Result<(PathBuf, String)> {
-    crate::agent_backend::workspace::validate_workspace_root(root)?;
-    let physical = crate::agent_backend::workspace::physical_workspace_root(Path::new(path));
-    let full = crate::editor::resolve_agent_tool_path_with_policy(
+    crate::workspace_access::validate_workspace_root(root)?;
+    let physical = crate::workspace_access::physical_workspace_root(Path::new(path));
+    let full = crate::workspace_access::resolve_agent_tool_path_with_policy(
         root,
         physical.to_str().context("file path is not UTF-8")?,
         allow_sensitive_paths,
     )?;
     let relative = full.strip_prefix(root)?;
     ensure!(!relative.as_os_str().is_empty(), "expected a project file");
-    for component in relative.components() {
-        let name = Path::new(component.as_os_str());
-        ensure!(
-            !component
-                .as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(".git")
-                && (allow_sensitive_paths || !crate::editor::agent_context_path_is_sensitive(name)),
-            "inline context path is restricted"
-        );
-    }
+    ensure!(
+        allows_components(relative, allow_sensitive_paths),
+        "inline context path is restricted"
+    );
     let relative = relative
         .to_str()
         .context("file path is not UTF-8")?
         .replace('\\', "/");
     Ok((full, relative))
+}
+
+// Both direct resolution and the walker exclude VCS metadata before this check.
+fn allows_components(relative: &Path, allow_sensitive_paths: bool) -> bool {
+    allow_sensitive_paths
+        || !relative.components().any(|component| {
+            crate::workspace_access::agent_context_path_is_sensitive(Path::new(
+                component.as_os_str(),
+            ))
+        })
 }
 
 struct FileText {
@@ -215,7 +218,7 @@ impl InlineContextSnapshot {
     fn read(&self, path: &str) -> Result<(String, FileText)> {
         let (_, relative) = resolve_path_with_policy(&self.root, path, self.allow_sensitive_paths)?;
         let text = self.file_text(&relative, || {
-            crate::agent_backend::workspace::read_inline_workspace_file(
+            crate::workspace_access::read_inline_workspace_file(
                 &self.root,
                 &relative,
                 MAX_FILE_BYTES,
@@ -254,7 +257,7 @@ impl InlineContextSnapshot {
     }
 
     fn files(&self) -> Result<(BTreeSet<String>, bool)> {
-        crate::agent_backend::workspace::validate_workspace_root(&self.root)?;
+        crate::workspace_access::validate_workspace_root(&self.root)?;
         let started = Instant::now();
         let mut files = BTreeSet::new();
         let mut truncated = false;
@@ -262,7 +265,7 @@ impl InlineContextSnapshot {
             .follow_links(false)
             .hidden(false)
             .filter_entry(|entry| {
-                !crate::lsp::workspace_edit::is_vcs_metadata_path(Path::new(entry.file_name()))
+                !crate::workspace_access::is_vcs_metadata_path(Path::new(entry.file_name()))
             })
             .build()
             .enumerate()
@@ -281,16 +284,7 @@ impl InlineContextSnapshot {
                 };
                 // The walker already enforces nested ignores and never follows
                 // symlinks; retain only the inline-specific component policy.
-                let allowed = relative.components().all(|component| {
-                    let name = Path::new(component.as_os_str());
-                    !component
-                        .as_os_str()
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(".git")
-                        && (self.allow_sensitive_paths
-                            || !crate::editor::agent_context_path_is_sensitive(name))
-                });
-                if allowed {
+                if allows_components(relative, self.allow_sensitive_paths) {
                     if let Some(relative) = relative.to_str() {
                         files.insert(relative.replace('\\', "/"));
                     }
@@ -324,8 +318,7 @@ impl InlineContextSnapshot {
                 );
                 let (files, mut truncated) = self.files()?;
                 #[cfg(unix)]
-                let reader =
-                    crate::agent_backend::workspace::InlineWorkspaceReader::new(&self.root)?;
+                let reader = crate::workspace_access::InlineWorkspaceReader::new(&self.root)?;
                 let started = Instant::now();
                 let mut files = files.into_iter().collect::<Vec<_>>();
                 files.sort_by_key(|path| !self.visible.contains_key(path));

@@ -13,7 +13,7 @@ use ignore::gitignore::GitignoreBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncWrite, BufReader},
     process::Command,
     sync::{mpsc, watch},
     task::JoinHandle,
@@ -349,11 +349,7 @@ struct Protocol<W> {
 impl<W: AsyncWrite + Unpin> Protocol<W> {
     async fn send(&mut self, value: Value) -> Result<()> {
         let body = serde_json::to_vec(&value)?;
-        self.writer
-            .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
-            .await?;
-        self.writer.write_all(&body).await?;
-        self.writer.flush().await?;
+        crate::lsp::client::write_lsp_frame(&mut self.writer, &body).await?;
         Ok(())
     }
     async fn notify(&mut self, method: &str, params: Value) -> Result<()> {

@@ -21,22 +21,22 @@ use std::{
 use path_absolutize::Absolutize;
 
 #[cfg(unix)]
-use std::io::{Read, Write};
+use crate::file_io::unix::{open_at, open_or_create_child, FileFingerprint, Open};
+#[cfg(unix)]
+use std::io::Write;
 
 #[cfg(unix)]
 use {
     nix::{
         errno::Errno,
-        fcntl::{open, openat, renameat, AtFlags, OFlag},
-        sys::stat::{fstatat, mkdirat, Mode, SFlag},
+        fcntl::{renameat, AtFlags},
+        sys::stat::{fstatat, SFlag},
         unistd::{unlinkat, UnlinkatFlags},
     },
-    std::os::fd::{AsRawFd, FromRawFd},
+    std::os::fd::AsRawFd,
 };
 
-use super::{
-    apply_text_edits, file_path, file_uri, text_edit_char_range, LspError, WorkspaceEditOperation,
-};
+use super::{file_path, file_uri, LspError, WorkspaceEditOperation};
 
 const MAX_WORKSPACE_EDIT_OPERATIONS: usize = 1024;
 #[cfg(unix)]
@@ -132,37 +132,6 @@ struct FileSnapshot {
     permissions: Option<fs::Permissions>,
     #[cfg(unix)]
     fingerprint: Option<FileFingerprint>,
-}
-
-#[cfg(unix)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileFingerprint {
-    device: u64,
-    inode: u64,
-    mode: u32,
-    length: u64,
-    modified_seconds: i64,
-    modified_nanoseconds: i64,
-    changed_seconds: i64,
-    changed_nanoseconds: i64,
-}
-
-#[cfg(unix)]
-impl FileFingerprint {
-    fn from_metadata(metadata: &fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
-
-        Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-            mode: metadata.mode(),
-            length: metadata.len(),
-            modified_seconds: metadata.mtime(),
-            modified_nanoseconds: metadata.mtime_nsec(),
-            changed_seconds: metadata.ctime(),
-            changed_nanoseconds: metadata.ctime_nsec(),
-        }
-    }
 }
 
 pub fn prepare_workspace_edit(
@@ -287,31 +256,19 @@ pub fn prepare_workspace_edit(
                     }
                 }
 
-                let updated = apply_text_edits(&document.contents, &edit.edits)?;
+                let batch = super::edit::prepare_text_edits(&document.contents, &edit.edits)?;
+                let updated = batch.apply();
                 if updated != document.contents {
-                    let mut prepared = edit
-                        .edits
-                        .iter()
-                        .enumerate()
-                        .map(|(index, edit)| {
-                            let (start, end) =
-                                text_edit_char_range(&document.contents, &edit.range)?;
-                            Ok((
-                                start,
-                                end,
-                                index,
-                                PreparedWorkspaceTextEdit {
-                                    start,
-                                    end,
-                                    new_text: edit.new_text.clone(),
-                                },
-                            ))
-                        })
-                        .collect::<Result<Vec<_>, LspError>>()?;
-                    prepared.sort_by_key(|(start, end, index, _)| (*start, *end, *index));
-                    document
-                        .edit_batches
-                        .push(prepared.into_iter().map(|(_, _, _, edit)| edit).collect());
+                    document.edit_batches.push(
+                        batch
+                            .scalar_edits()
+                            .map(|(range, text)| PreparedWorkspaceTextEdit {
+                                start: range.start,
+                                end: range.end,
+                                new_text: text.to_owned(),
+                            })
+                            .collect(),
+                    );
                     document.text_changed = true;
                 }
                 document.contents = updated;
@@ -717,59 +674,14 @@ fn snapshot_file(root: &PinnedWorkspaceRoot, path: &Path) -> Result<FileSnapshot
 
 #[cfg(unix)]
 fn open_workspace_root(root: &Path) -> Result<fs::File, LspError> {
-    #[cfg(target_os = "macos")]
-    let inspected = {
-        let mut physical = root.to_path_buf();
-        for (alias, target) in [
-            (Path::new("/var"), Path::new("/private/var")),
-            (Path::new("/tmp"), Path::new("/private/tmp")),
-            (Path::new("/etc"), Path::new("/private/etc")),
-        ] {
-            if let Ok(remainder) = root.strip_prefix(alias) {
-                physical = target.join(remainder);
-                break;
-            }
-        }
-        physical
-    };
-    #[cfg(not(target_os = "macos"))]
-    let inspected = root.to_path_buf();
-
-    let raw = open(
-        Path::new("/"),
-        OFlag::O_RDONLY
-            | OFlag::O_DIRECTORY
-            | OFlag::O_NOFOLLOW
-            | OFlag::O_NONBLOCK
-            | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )?;
-    // SAFETY: `open` returned a new, owned descriptor.
-    let mut directory = unsafe { fs::File::from_raw_fd(raw) };
-    for component in inspected.components() {
-        let Component::Normal(component) = component else {
-            if matches!(component, Component::RootDir | Component::CurDir) {
-                continue;
-            }
-            return Err(protocol_error(format!(
-                "LSP workspace root contains an invalid component: {}",
-                root.display()
-            )));
-        };
-        let raw = openat(
-            Some(directory.as_raw_fd()),
-            component,
-            OFlag::O_RDONLY
-                | OFlag::O_DIRECTORY
-                | OFlag::O_NOFOLLOW
-                | OFlag::O_NONBLOCK
-                | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )?;
-        // SAFETY: `openat` returned a new, owned descriptor.
-        directory = unsafe { fs::File::from_raw_fd(raw) };
-    }
-    Ok(directory)
+    use crate::workspace_access::{open_workspace_directory, OpenDirectoryError};
+    open_workspace_directory(root).map_err(|error| match error {
+        OpenDirectoryError::InvalidComponent => protocol_error(format!(
+            "LSP workspace root contains an invalid component: {}",
+            root.display()
+        )),
+        OpenDirectoryError::Root(errno) | OpenDirectoryError::Component(errno) => errno.into(),
+    })
 }
 
 #[cfg(unix)]
@@ -825,18 +737,7 @@ fn secure_parent(
                     path.display()
                 )));
             };
-            let raw = openat(
-                Some(parent.as_raw_fd()),
-                component,
-                OFlag::O_RDONLY
-                    | OFlag::O_DIRECTORY
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_NONBLOCK
-                    | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )?;
-            // SAFETY: `openat` returned a new, owned descriptor.
-            parent = unsafe { fs::File::from_raw_fd(raw) };
+            parent = open_at(Some(&parent), component, Open::Directory)?;
         }
     }
     Ok((parent, leaf.to_os_string()))
@@ -845,13 +746,8 @@ fn secure_parent(
 #[cfg(unix)]
 fn secure_snapshot_file(root: &PinnedWorkspaceRoot, path: &Path) -> Result<FileSnapshot, LspError> {
     let (parent, leaf) = secure_parent(root, path)?;
-    let raw = match openat(
-        Some(parent.as_raw_fd()),
-        leaf.as_os_str(),
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(raw) => raw,
+    let file = match open_at(Some(&parent), &leaf, Open::Read) {
+        Ok(file) => file,
         Err(Errno::ENOENT) => {
             return Ok(FileSnapshot {
                 path: path.to_path_buf(),
@@ -862,8 +758,6 @@ fn secure_snapshot_file(root: &PinnedWorkspaceRoot, path: &Path) -> Result<FileS
         }
         Err(error) => return Err(error.into()),
     };
-    // SAFETY: `openat` returned a new, owned descriptor.
-    let file = unsafe { fs::File::from_raw_fd(raw) };
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(protocol_error(format!(
@@ -871,21 +765,14 @@ fn secure_snapshot_file(root: &PinnedWorkspaceRoot, path: &Path) -> Result<FileS
             path.display()
         )));
     }
-    if metadata.len() > MAX_WORKSPACE_FILE_BYTES {
-        return Err(protocol_error(format!(
-            "LSP workspace file exceeds {MAX_WORKSPACE_FILE_BYTES} bytes: {}",
-            path.display()
-        )));
-    }
-    let mut contents = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_WORKSPACE_FILE_BYTES + 1)
-        .read_to_end(&mut contents)?;
-    if contents.len() as u64 > MAX_WORKSPACE_FILE_BYTES {
-        return Err(protocol_error(format!(
-            "LSP workspace file exceeds {MAX_WORKSPACE_FILE_BYTES} bytes: {}",
-            path.display()
-        )));
-    }
+    let contents =
+        crate::file_io::read_bounded_bytes(file, metadata.len(), MAX_WORKSPACE_FILE_BYTES)?
+            .ok_or_else(|| {
+                protocol_error(format!(
+                    "LSP workspace file exceeds {MAX_WORKSPACE_FILE_BYTES} bytes: {}",
+                    path.display()
+                ))
+            })?;
     Ok(FileSnapshot {
         path: path.to_path_buf(),
         contents: Some(contents),
@@ -897,14 +784,7 @@ fn secure_snapshot_file(root: &PinnedWorkspaceRoot, path: &Path) -> Result<FileS
 #[cfg(unix)]
 fn secure_create(root: &PinnedWorkspaceRoot, path: &Path) -> Result<(), LspError> {
     let (parent, leaf) = secure_parent(root, path)?;
-    let raw = openat(
-        Some(parent.as_raw_fd()),
-        leaf.as_os_str(),
-        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::from_bits_truncate(0o644),
-    )?;
-    // SAFETY: `openat` returned a new, owned descriptor.
-    drop(unsafe { fs::File::from_raw_fd(raw) });
+    open_at(Some(&parent), &leaf, Open::CreateNew(0o644))?;
     Ok(())
 }
 
@@ -1001,33 +881,14 @@ fn secure_rename_no_replace(
         .map_err(|_| protocol_error("LSP rename source contains a NUL byte".to_string()))?;
     let new_leaf = CString::new(new_leaf.as_bytes())
         .map_err(|_| protocol_error("LSP rename target contains a NUL byte".to_string()))?;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    // SAFETY: both directory descriptors are open and both paths are valid, NUL-terminated strings.
-    let result = unsafe {
-        nix::libc::syscall(
-            nix::libc::SYS_renameat2,
-            old_parent.as_raw_fd(),
-            old_leaf.as_ptr(),
-            new_parent.as_raw_fd(),
-            new_leaf.as_ptr(),
-            nix::libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_vendor = "apple")]
-    // SAFETY: both directory descriptors are open and both paths are valid, NUL-terminated strings.
-    let result = unsafe {
-        nix::libc::renameatx_np(
-            old_parent.as_raw_fd(),
-            old_leaf.as_ptr(),
-            new_parent.as_raw_fd(),
-            new_leaf.as_ptr(),
-            nix::libc::RENAME_EXCL,
-        )
-    };
-    if result == 0 {
+    let Err(error) = crate::file_io::unix::rename_exclusive(
+        old_parent.as_raw_fd(),
+        &old_leaf,
+        new_parent.as_raw_fd(),
+        &new_leaf,
+    ) else {
         return Ok(());
-    }
-    let error = Errno::last();
+    };
     if error == Errno::EEXIST {
         return Err(protocol_error(format!(
             "LSP rename target already exists: {}",
@@ -1069,14 +930,7 @@ fn atomic_write_with_permissions(
 ) -> Result<(), LspError> {
     let (parent, leaf) = secure_parent(root, path)?;
     let temp = std::ffi::OsString::from(format!(".red-lsp-{}.tmp", uuid::Uuid::new_v4()));
-    let raw = openat(
-        Some(parent.as_raw_fd()),
-        temp.as_os_str(),
-        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::from_bits_truncate(0o600),
-    )?;
-    // SAFETY: `openat` returned a new, owned descriptor.
-    let mut file = unsafe { fs::File::from_raw_fd(raw) };
+    let mut file = open_at(Some(&parent), &temp, Open::CreateNew(0o600))?;
     let result = (|| -> Result<(), LspError> {
         file.write_all(contents)?;
         if let Some(permissions) = permissions {
@@ -1149,37 +1003,18 @@ fn secure_create_directories(
         )));
     }
     verify_logical_workspace_root(root)?;
-    let flags = OFlag::O_RDONLY
-        | OFlag::O_DIRECTORY
-        | OFlag::O_NOFOLLOW
-        | OFlag::O_NONBLOCK
-        | OFlag::O_CLOEXEC;
     let mut directory = root.directory.try_clone()?;
     let mut relative_path = PathBuf::new();
     let mut created = Vec::new();
     for component in components {
         relative_path.push(component);
-        let raw = match openat(Some(directory.as_raw_fd()), component, flags, Mode::empty()) {
-            Ok(raw) => raw,
-            Err(Errno::ENOENT) => {
-                verify_logical_workspace_root(root)?;
-                match mkdirat(
-                    Some(directory.as_raw_fd()),
-                    component,
-                    Mode::from_bits_truncate(0o777),
-                ) {
-                    Ok(()) => created.push(relative_path.clone()),
-                    // Another creator may have won. The no-follow open below
-                    // still requires the resulting entry to be a directory.
-                    Err(Errno::EEXIST) => {}
-                    Err(error) => return Err(error.into()),
-                }
-                openat(Some(directory.as_raw_fd()), component, flags, Mode::empty())?
-            }
-            Err(error) => return Err(error.into()),
-        };
-        // SAFETY: `openat` returned a new, owned directory descriptor.
-        directory = unsafe { fs::File::from_raw_fd(raw) };
+        let (child, added) = open_or_create_child(&directory, component, 0o777, || {
+            verify_logical_workspace_root(root)
+        })?;
+        if added {
+            created.push(relative_path.clone());
+        }
+        directory = child;
     }
     verify_logical_workspace_root(root)?;
     Ok(created)
@@ -1346,41 +1181,6 @@ pub fn normalized_file_path(uri: &str) -> Result<String, LspError> {
     Ok(normalized_path(uri)?.to_string_lossy().into_owned())
 }
 
-/// Version-control metadata directories that automated tools never read or write.
-const VCS_METADATA_DIRS: [&str; 4] = [".git", ".hg", ".jj", ".svn"];
-
-fn lowercase_normal_components(relative: &Path) -> Vec<String> {
-    relative
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(value) => Some(value.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Returns whether a workspace-relative path lies inside version-control metadata.
-pub(crate) fn is_vcs_metadata_path(relative: &Path) -> bool {
-    lowercase_normal_components(relative)
-        .iter()
-        .any(|component| VCS_METADATA_DIRS.contains(&component.as_str()))
-}
-
-/// Returns whether a workspace-relative path is a control or secret path that
-/// automated edits must never write, such as Git hooks or task runners.
-pub(crate) fn is_protected_workspace_path(relative: &Path) -> bool {
-    let components = lowercase_normal_components(relative);
-    components.iter().any(|component| {
-        VCS_METADATA_DIRS.contains(&component.as_str())
-            || component == ".ssh"
-            || component == ".red"
-            || component == "red.toml"
-            || component.starts_with(".env")
-    }) || components.windows(2).any(|parts| {
-        parts[0] == ".vscode" && (parts[1] == "tasks.json" || parts[1] == "launch.json")
-    })
-}
-
 fn ensure_safe_path(root: &Path, path: &Path) -> Result<(), LspError> {
     if !path.starts_with(root) {
         return Err(protocol_error(format!(
@@ -1401,7 +1201,7 @@ fn ensure_safe_path(root: &Path, path: &Path) -> Result<(), LspError> {
             path.display()
         )));
     }
-    if is_protected_workspace_path(relative) {
+    if crate::workspace_access::is_protected_workspace_path(relative) {
         return Err(protocol_error(format!(
             "LSP workspace edit targets a protected control or secret path: {}",
             path.display()

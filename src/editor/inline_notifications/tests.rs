@@ -218,7 +218,7 @@ fn inline_completion_notice_preserves_errors_commands_and_narrow_layouts() {
     editor.notifications.acknowledge(error).unwrap();
     editor.notifications.clear_inactive(Instant::now());
     editor.mode = Mode::Command;
-    editor.command = "write".into();
+    editor.command = vimlet::CommandLine::new(vimlet::PromptKind::Ex, "write").unwrap();
     assert_eq!(row(&mut editor), ":write");
     assert!(editor.inline_completion_notice.hit.is_none());
     editor.mode = Mode::Normal;
@@ -429,11 +429,10 @@ async fn inline_completion_jump_commits_an_in_progress_insert_before_switching_b
     let mut editor = editor();
     start(&mut editor, "first", "one", 0);
     editor.park_inline_assist();
-    editor.buffer_manager.add_buffer(Buffer::new(
+    editor.add_test_buffer(Buffer::new(
         Some("/workspace/other.c".into()),
         "other\n".into(),
     ));
-    editor.sync_to_window();
     action(&mut editor, Action::EnterMode(Mode::Insert)).await;
     action(&mut editor, Action::InsertCharAtCursorPos('x')).await;
     finish(&mut editor, "one", None);

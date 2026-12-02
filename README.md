@@ -233,7 +233,7 @@ The current release includes:
   stashes, logs, and rebases
 - a persistent full Agent workspace and bounded inline assistance with
   source-anchored comments, retained history, and reviewable local edits
-- an embedded Husk runtime with bundled file tree, search, Git, progress,
+- an embedded Lua 5.5 runtime with bundled file tree, search, Git, progress,
   inlay-hint, symbol, theme, and agent plugins
 - a branded startup splash, the Red theme, accessible selection and cursor
   contrast, and optimized rendering hot paths
@@ -277,7 +277,7 @@ smartcase = true
 The commented [`default_config.toml`](default_config.toml) documents every
 setting that ships with Red. Red's own theme comes in two versions: `red.json`
 (dark, the default) and `red-light.json`. Custom themes go in `~/.config/red/themes/`, and
-custom Husk plugins go in `~/.config/red/plugins/`. Run `red --runtime-files`
+custom Lua plugins go in `~/.config/red/plugins/`. Run `red --runtime-files`
 to see every visible runtime asset and its source.
 
 Override settings for a single launch with repeatable `-c` or `--config`
@@ -331,15 +331,24 @@ Rust-crate design, completed work, and remaining release-hardening tasks.
 ## Plugins and themes
 
 Bundled plugins and themes are embedded in the binary and upgrade with Red.
-They are parsed and typechecked against the versioned Husk host contract before
-activation; an incompatible plugin is quarantined without preventing editor
-startup.
+All 13 bundled plugins use Lua. Red ships a version-matched author SDK,
+fixture runner, LuaLS types and agent skills. Run a draft in a disposable editor.
+
+```fish
+red plugin new jump-buffer --template picker
+red plugin test jump-buffer
+red plugin try jump-buffer JumpBuffer --fixture jump-buffer/tests/two-buffers.json
+red plugin skill show author
+```
+
+Use `red plugin install --path ./jump-buffer` to load your package in Red.
+Existing Husk plugins have a [migration path](docs/HUSK_TO_LUA.md).
 
 You can disable bundled plugins, configure them in `config.toml`, or eject a
 copy for customization:
 
 ```shell
-red --eject plugins/fidget.hk
+red --eject plugins/fidget.lua
 red --eject themes/red.json
 ```
 
@@ -373,7 +382,7 @@ platform details.
 | [Language extensions](docs/LANGUAGES.md) | Custom syntax, trusted Tree-sitter grammars, language packs, LSP settings, and live reload |
 | [Vim compatibility](docs/VIM_COMPATIBILITY.md) | Supported behavior and intentional differences |
 | [Agent workflow](docs/AGENT_WORKFLOW.md) | Codex prerequisites, review model, commands, and safety |
-| [Plugin system](docs/PLUGIN_SYSTEM.md) | Husk lifecycle, runtime architecture, and validation |
+| [Plugin system](docs/PLUGIN_SYSTEM.md) | Lua authoring, fixtures, runtime and agent skills |
 | [Plugin API](docs/PLUGIN_API.md) | Versioned host API for plugin authors |
 | [Detach and attach](docs/DETACH.md) | Persistent Unix sessions |
 | [Session recovery](docs/SESSION_RECOVERY.md) | Atomic recovery and dirty-buffer restoration |

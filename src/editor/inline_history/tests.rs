@@ -144,10 +144,7 @@ async fn inline_handoff_reopens_a_restored_hidden_agent_pane_without_losing_its_
     editor.panel_manager.stage_restore(saved);
 
     let mut runtime = Runtime::new();
-    runtime
-        .load_plugin("agent", include_str!("../../../plugins/agent.hk"))
-        .await
-        .unwrap();
+    runtime.load_bundled_plugin("agent").await.unwrap();
     let mut frame = RenderBuffer::new(100, 30, &Style::default());
     begin(
         &mut editor,
@@ -1314,7 +1311,11 @@ async fn inline_history_live_refresh_preserves_selection_scroll_and_source_posit
     run_history_action(&mut editor, HistoryAction::Select(index)).await;
     editor.inline_history_browser.as_mut().unwrap().scroll = 1;
     let cursor = editor.cursor_snapshot();
-    let viewport = (editor.vtop, editor.vleft, editor.skipcol);
+    let viewport = (
+        editor.window().vtop,
+        editor.window().vleft,
+        editor.window().skipcol,
+    );
     let selected = editor
         .inline_history_browser
         .as_ref()
@@ -1356,7 +1357,14 @@ async fn inline_history_live_refresh_preserves_selection_scroll_and_source_posit
     assert_eq!(browser.animation_started, animation_started);
     assert!(!browser.dirty);
     assert_eq!(editor.cursor_snapshot(), cursor);
-    assert_eq!((editor.vtop, editor.vleft, editor.skipcol), viewport);
+    assert_eq!(
+        (
+            editor.window().vtop,
+            editor.window().vleft,
+            editor.window().skipcol
+        ),
+        viewport
+    );
     assert!(frame
         .cells
         .iter()

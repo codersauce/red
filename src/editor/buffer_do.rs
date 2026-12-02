@@ -19,8 +19,7 @@ impl Editor {
         runtime: &mut Runtime,
         force: bool,
     ) -> anyhow::Result<()> {
-        let original_id = self.current_buffer().id();
-        let original_view = (self.cx, self.cy, self.vtop, self.vleft, self.skipcol);
+        let original_view = self.active_buffer_view();
         let targets = self
             .buffer_manager
             .iter()
@@ -61,15 +60,11 @@ impl Editor {
                 continue;
             }
 
-            self.select_buffer_for_lsp_edit(index);
-            let saved = if force {
-                self.force_save_action(buffer, runtime).await
-            } else {
-                self.save_action(buffer, runtime).await
-            };
+            self.select_buffer_for_edit(index);
+            let saved = self.save_action(None, force, buffer, runtime).await;
             match saved {
                 Ok(_) => {
-                    if self.buffer_has_pending_format_save(target) {
+                    if self.has_pending_format_save(target) {
                         pending += 1;
                     } else if self.current_buffer().is_dirty() {
                         first_error.get_or_insert_with(|| {
@@ -88,15 +83,7 @@ impl Editor {
             }
         }
 
-        if let Some(index) = self
-            .buffer_manager
-            .iter()
-            .position(|source| source.id() == original_id)
-        {
-            self.select_buffer_for_lsp_edit(index);
-        }
-        (self.cx, self.cy, self.vtop, self.vleft, self.skipcol) = original_view;
-        self.check_bounds();
+        self.restore_active_view(original_view);
         self.sync_inline_change_summaries();
 
         if let Some(error) = operation_error {
@@ -263,7 +250,7 @@ impl Editor {
                 if matches!(action, Action::Save | Action::ForceSave)
                     && dirty_before
                     && self.current_buffer().is_dirty()
-                    && !self.buffer_has_pending_format_save(target)
+                    && !self.has_pending_format_save(target)
                 {
                     return Ok(());
                 }
@@ -293,13 +280,5 @@ impl Editor {
                 | Action::SetSyntax(_)
                 | Action::DeleteBuffer(_)
         )
-    }
-
-    fn buffer_has_pending_format_save(&self, buffer_id: BufferId) -> bool {
-        self.pending_lsp_format_saves.keys().any(|request_id| {
-            self.pending_lsp_edit_requests
-                .get(request_id)
-                .is_some_and(|pending| pending.buffer_id == buffer_id)
-        })
     }
 }

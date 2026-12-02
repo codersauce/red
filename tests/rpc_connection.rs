@@ -16,6 +16,11 @@ mod common;
 #[path = "rpc_connection/editor.rs"]
 mod editor;
 
+/// A reader waits for the path before parsing the payload. Publish both together.
+fn publish_marker(path: impl AsRef<std::path::Path>, contents: impl AsRef<[u8]>) -> Result<()> {
+    husk_package::publication::write_generated_file(path.as_ref(), contents.as_ref())
+}
+
 const FIXTURE_MODE: &str = "RED_RPC_FIXTURE_MODE";
 const ALLOWED_ENVIRONMENT: &str = "RED_RPC_TEST_ALLOWED";
 const DENIED_ENVIRONMENT: &str = "RED_RPC_TEST_DENIED";
@@ -449,7 +454,7 @@ fn run_registry_fixture() -> Result<()> {
         .nth(1)
         .map(std::path::PathBuf::from)
         .context("missing marker path")?;
-    fs::write(
+    publish_marker(
         marker.with_file_name("environment.json"),
         serde_json::to_vec(&json!({
             "allowed": env::var(ALLOWED_ENVIRONMENT).ok(),
@@ -461,13 +466,13 @@ fn run_registry_fixture() -> Result<()> {
     let event = read_message(&mut input)?;
     assert_eq!(event["method"], "event/notify");
     assert!(event.get("id").is_none());
-    fs::write(
+    publish_marker(
         marker.with_file_name("event.json"),
         serde_json::to_vec(&event["params"])?,
     )?;
     let execute = read_message(&mut input)?;
     assert_eq!(execute["method"], "command/execute");
-    fs::write(marker, serde_json::to_vec(&execute["params"])?)?;
+    publish_marker(marker, serde_json::to_vec(&execute["params"])?)?;
     write_message(
         &mut output,
         json!({
