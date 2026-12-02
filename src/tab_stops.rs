@@ -14,7 +14,7 @@ impl TabStops {
             return width.into();
         };
         let mut end = 0usize;
-        let boundaries = variable[..variable.len() - 1]
+        let boundaries = variable
             .iter()
             .map(|&width| {
                 end = end.saturating_add(width.max(1));
@@ -25,6 +25,11 @@ impl TabStops {
             width: last.max(1),
             boundaries: Some(boundaries),
         }
+    }
+
+    /// Positive stop columns. The distance between the final two stops repeats.
+    pub(crate) fn variable_stops(&self) -> Option<&[usize]> {
+        self.boundaries.as_deref().filter(|stops| stops.len() > 1)
     }
 
     fn interval(&self, column: usize) -> (usize, usize) {

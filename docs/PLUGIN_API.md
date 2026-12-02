@@ -37,6 +37,13 @@ This pending release adds the [theme browser](#theme-browser) and [Lua packages]
 A native plugin can use `HostValue {}` to create a dictionary for arbitrary
 host data. A script-defined record keeps its nominal identity.
 
+`red.snapshot.viewport()` and `red.editor.viewport()` expose
+`indentation.shift_stops` when indentation levels follow variable widths.
+The array contains positive display columns measured from the start of the
+line. With `shiftwidth = 0` and `vartabstop = [4, 8]`, it contains
+`{4, 12}`. The final interval repeats, placing the next stop at column 20.
+For uniform levels, use `indentation.shift_width`.
+
 ## Lua plugins
 
 Host API 0.23.0 includes Lua source entrypoints in external packages.

@@ -2012,6 +2012,8 @@ pub struct Editor {
     /// The final snapshot is read when the batch flushes, so state events are
     /// delivered once with the final cursor/viewport position.
     deferred_plugin_event: Option<(EditorEventSnapshot, String)>,
+    /// Rules can change viewport geometry while its coordinates and text stay fixed.
+    viewport_rules_changed: bool,
 
     /// Nesting depth for visual-block replay. Replay edits should update the
     /// buffer and current transaction without repainting or notifying per row.
@@ -3531,6 +3533,7 @@ impl Editor {
         self.syntax_indentation.reset(Arc::clone(&registry));
         self.indentation = indentation;
         self.config.indentation = loaded.config.indentation;
+        self.viewport_rules_changed = true;
         self.layout_cache.borrow_mut().clear();
         self.highlight_cache.clear();
         self.bracket_match_cache = None;
@@ -3919,6 +3922,7 @@ impl Editor {
             edit_batch: edit_batch::EditBatch::default(),
             deferred_motion_render: MotionRender::None,
             deferred_plugin_event: None,
+            viewport_rules_changed: false,
             block_replay_depth: 0,
             block_replay_change_deferred: false,
             size,
@@ -5587,6 +5591,13 @@ impl Editor {
         let content_start = gutter_width + 1;
         let content_width = self.window_content_width(window);
         let indentation = self.indentation();
+        let mut indentation_payload = json!({
+            "shift_width": indentation.shift_width,
+            "tab_width": indentation.tab_width,
+        });
+        if let Some(stops) = indentation.shift_stops.variable_stops() {
+            indentation_payload["shift_stops"] = json!(stops);
+        }
         let mut indentation_key = String::with_capacity(layout.rows.len() * 8);
         let rows = layout
             .rows
@@ -5639,10 +5650,7 @@ impl Editor {
             "skipcol": window.skipcol,
             "wrap": window.wrap,
             "cursor":self.plugin_cursor(window).viewport(window.cy),
-            "indentation": {
-                "shift_width": indentation.shift_width,
-                "tab_width": indentation.tab_width,
-            },
+            "indentation": indentation_payload,
             "indentation_key": indentation_key,
             "line_count": buffer.navigable_line_count(),
             "revision": buffer.revision(),
@@ -7399,7 +7407,8 @@ impl Editor {
             || before.y != after.y
             || before.vtop != after.vtop
             || buffer_changed;
-        let viewport_changed = before.vtop != after.vtop
+        let viewport_changed = std::mem::take(&mut self.viewport_rules_changed)
+            || before.vtop != after.vtop
             || before.vleft != after.vleft
             || before.skipcol != after.skipcol
             || before.wrap != after.wrap
@@ -21592,6 +21601,7 @@ impl Editor {
                         }
                     };
                     self.current_buffer_mut().set_syntax_selection(selection);
+                    self.viewport_rules_changed = true;
                     self.highlight_cache
                         .remove(&self.buffer_manager.active_index());
                     self.syntax_textobjects
@@ -39571,6 +39581,63 @@ builtin = "rust"
             .iter()
             .skip(1)
             .all(|row| row["text"].as_str() == Some("")));
+    }
+
+    #[tokio::test]
+    async fn indent_guides_follow_variable_shift_stops_and_refresh_when_they_change() {
+        drain_plugin_requests();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let mut editor = test_editor(80, 24);
+        editor.set_language_reload_source(path.clone(), Vec::new());
+        editor.buffer_manager[0] = Buffer::new(
+            None,
+            "root\n \t        first\n\n\t\tsecond\n\t\t\tthird".into(),
+        );
+        editor.window_mut().cy = 2;
+        let mut screen = RenderBuffer::new(80, 24, &Style::default());
+        let mut runtime = Runtime::new();
+        for (shift_width, expected, column, deep) in [
+            (0, "│   │       ", 4, "│   │       │       "),
+            (4, "│   │   │   ", 8, "│   │   │   │   │   "),
+        ] {
+            std::fs::write(
+                &path,
+                format!("vartabstop = [4, 8]\nshiftwidth = {shift_width}\n"),
+            )
+            .unwrap();
+            editor
+                .execute(&Action::ReloadLanguages, &mut screen, &mut runtime)
+                .await
+                .unwrap();
+            let layout = editor.plugin_viewport_layout_payload();
+            if shift_width == 0 {
+                assert_eq!(layout["indentation"]["shift_stops"], json!([4, 12]));
+                runtime.load_bundled_plugin("indent_guides").await.unwrap();
+            } else {
+                assert_eq!(
+                    layout["indentation"],
+                    json!({"shift_width":4, "tab_width":4})
+                );
+            }
+            let Some(PluginRequest::SetDecorations { decorations, .. }) =
+                ACTION_DISPATCHER.try_recv_request()
+            else {
+                panic!("the guide geometry changed");
+            };
+            for row in 1..=4 {
+                let guide = decorations
+                    .iter()
+                    .find(|d| d.line == row && d.priority == 1)
+                    .unwrap();
+                assert_eq!(guide.text, if row == 4 { deep } else { expected });
+                let active = decorations
+                    .iter()
+                    .find(|d| d.line == row && d.priority == 1024)
+                    .unwrap();
+                assert_eq!(active.column, column);
+            }
+        }
     }
 
     #[test]
