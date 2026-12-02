@@ -404,6 +404,48 @@ async fn inline_stale_result_is_retained_and_recheck_uses_tracked_source() {
 }
 
 #[tokio::test]
+async fn inline_followup_survives_a_worker_lost_before_restart() {
+    for changed in [true, false] {
+        let mut editor = editor("alpha\nbeta\n");
+        editor.current_buffer_mut().file = None;
+        start(&mut editor, "first", Some("one"), range(0, 1));
+        let agent = AgentTestHandle::install(&mut editor);
+        agent.emit_inline_result("one", "provider-one", result(None));
+        editor.test_service_background().await.unwrap();
+        action(&mut editor, Action::RefineInlineAssist).await;
+
+        if changed {
+            editor.begin_transaction("insert above");
+            editor.replace_range(TextRange::insertion(TextPosition::new(0, 0)), "new\n");
+            assert!(editor.commit_transaction(editor.cursor_snapshot()));
+            agent.fail_next_gone("worker exited while closing the old inline session");
+        } else {
+            agent.lose("worker exited before the follow-up");
+        }
+        action(&mut editor, Action::SubmitInlineAssist("Recheck".into())).await;
+        editor.test_service_background().await.unwrap();
+        assert_eq!(popup(&editor), InlineAssistPopupState::Working);
+        assert_eq!(
+            editor.agent_manager.root(),
+            Some(get_workspace_path().as_path())
+        );
+        let assist = editor.inline_assist.as_ref().unwrap();
+        assert!(assist.session_id.is_none());
+        let request = assist.request_id.clone().unwrap();
+        assert_eq!(
+            editor.inline_history.turn(&request).unwrap().state,
+            InlineTurnState::Pending
+        );
+        agent.emit_inline_result(&request, "provider-two", result(None));
+        editor.test_service_background().await.unwrap();
+        assert_eq!(
+            editor.inline_history.turn(&request).unwrap().state,
+            InlineTurnState::Completed
+        );
+    }
+}
+
+#[tokio::test]
 async fn inline_cancel_and_late_results_are_isolated_to_their_request() {
     let mut editor = editor("alpha\nbeta\n");
     start(&mut editor, "first", Some("one"), range(0, 1));

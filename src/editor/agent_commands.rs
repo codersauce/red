@@ -184,10 +184,11 @@ impl Editor {
         Ok(())
     }
 
-    pub(super) async fn agent_new_session(
+    /// Retire the old worker and report lost conversations before a new request
+    /// can be mistaken for work that died with it.
+    pub(super) async fn settle_before_conversation(
         &mut self,
         runtime: &mut Runtime,
-        cwd: PathBuf,
     ) -> anyhow::Result<()> {
         if self.agent_manager.agents().has_ended() {
             let site = self.loss_site(
@@ -198,6 +199,15 @@ impl Editor {
             );
             self.settle_agent_loss(runtime, site).await?;
         }
+        Ok(())
+    }
+
+    pub(super) async fn agent_new_session(
+        &mut self,
+        runtime: &mut Runtime,
+        cwd: PathBuf,
+    ) -> anyhow::Result<()> {
+        self.settle_before_conversation(runtime).await?;
         if let Err(error) = self.ensure_agent(&cwd) {
             self.notify_agent(
                 runtime,
