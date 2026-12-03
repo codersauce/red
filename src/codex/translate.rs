@@ -20,7 +20,7 @@ use crate::agent_backend::types::{
     RestoredHistory, RestoredItem, RestoredTurn, SessionPreview, SessionQuery, SessionScope,
     SessionSummary, ToolStatus,
 };
-use crate::agent_conversation::{EDITOR_CONTEXT_PREFIX, RECAP_FOLLOW_UP, RECAP_PREFIX};
+use crate::agent_conversation::{typed_prompt, EDITOR_CONTEXT_PREFIX, RECAP_PREFIX};
 
 const MAX_SESSION_METADATA_BYTES: u64 = 64 * 1024;
 const MAX_SESSION_PREVIEW_CHARS: usize = 12 * 1024;
@@ -265,20 +265,6 @@ fn relative_time(seconds: i64) -> String {
         86_400..=2_591_999 => format!("{}d ago", seconds / 86_400),
         _ => format!("{}mo ago", seconds / 2_592_000),
     }
-}
-
-/// What the person typed, without the editor context and recap Red sent with
-/// it. Codex joins a turn's text items with no separator in a thread preview.
-pub(super) fn typed_prompt(text: &str) -> &str {
-    let text = match text.strip_prefix(RECAP_PREFIX) {
-        Some(recap) => recap
-            .rsplit_once(RECAP_FOLLOW_UP)
-            .map_or("", |(_, follow_up)| follow_up),
-        None => text,
-    };
-    text.split_once(EDITOR_CONTEXT_PREFIX)
-        .map_or(text, |(prompt, _)| prompt)
-        .trim_end()
 }
 
 fn clean_persisted_user_text(text: &str) -> String {

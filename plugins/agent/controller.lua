@@ -1,6 +1,13 @@
 local red = require("red")
 local M = {}
 
+function M.backend_name()
+    if red.state.pane.backend == "claude" then
+        return "Claude Code"
+    end
+    return "Codex"
+end
+
 function M.initial_state()
     return {
         default_model_info = {},
@@ -67,8 +74,8 @@ function M.initial_state()
         activity_block_id = "",
         thought = "",
         interruption_id = "",
-        codex_lost = false,
-        interruption_lost_codex = false,
+        backend_lost = false,
+        interruption_lost_backend = false,
         resume_hint = "",
         resume_age = "",
     }

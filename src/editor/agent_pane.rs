@@ -46,6 +46,7 @@ pub struct AgentPanePrompt {
 /// Everything the pane needs to render lifecycle state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentPaneSnapshot {
+    pub backend: crate::agent_backend::ids::BackendKind,
     pub phase: AgentPanePhase,
     pub session_id: Option<String>,
     pub turn_id: Option<String>,
@@ -158,10 +159,14 @@ impl DispatchedPrompt {
 
 #[derive(Debug, Default)]
 pub struct AgentPaneLifecycle {
+    pub(super) backend: crate::agent_backend::ids::BackendKind,
     session_id: Option<String>,
     phase: AgentPanePhase,
     turn_id: Option<String>,
     in_flight: Option<DispatchedPrompt>,
+    /// A worker may persist a prompt before acknowledging it. Keep the exact
+    /// wire text until restored history settles whether that turn started.
+    unconfirmed: Option<(String, DispatchedPrompt)>,
     queue: VecDeque<PendingPrompt>,
     paused: bool,
     stop_requested: bool,
@@ -188,6 +193,7 @@ pub struct AgentPaneLifecycle {
 impl AgentPaneLifecycle {
     pub fn snapshot(&self) -> AgentPaneSnapshot {
         AgentPaneSnapshot {
+            backend: self.backend,
             phase: self.phase,
             session_id: self.session_id.clone(),
             turn_id: self.turn_id.clone(),
@@ -274,6 +280,7 @@ impl AgentPaneLifecycle {
             .into_iter()
             .collect();
         *self = Self {
+            backend: self.backend,
             phase: if starting {
                 AgentPanePhase::Starting
             } else {
@@ -443,6 +450,42 @@ impl AgentPaneLifecycle {
         Vec::new()
     }
 
+    pub(super) fn check_on_resume(&mut self, session: &str, turn: &str) {
+        if self.session_id.as_deref() == Some(session)
+            && self.turn_id.as_deref() == Some(turn)
+            && self.is_running()
+            && !self.stop_requested
+        {
+            self.unconfirmed = self.in_flight.take().map(|sent| (turn.into(), sent));
+        }
+    }
+
+    pub(super) fn check_delivery(
+        &mut self,
+        session: &str,
+        history: Option<&crate::agent_backend::types::RestoredHistory>,
+    ) {
+        if self.session_id.as_deref() != Some(session) {
+            return;
+        }
+        let Some((id, prompt)) = self.unconfirmed.take() else {
+            return;
+        };
+        if history.is_some_and(|h| {
+            !h.truncated
+                && h.turns
+                    .iter()
+                    .all(|t| t.id.as_deref().is_some_and(|saved| saved != id))
+        }) {
+            self.queue.push_front(prompt.requeue());
+            // Avoid a retry loop if every new worker dies before the echo.
+            self.paused = true;
+        } else {
+            // Already recorded or impossible to verify. Never replay silently.
+            self.interrupted = Some(prompt.prompt);
+        }
+    }
+
     /// The editor found a persisted thread to resume.
     /// A turn that was running when Codex stopped is held as
     /// [`AgentPaneSnapshot::interrupted`] and nothing queued is sent until the
@@ -536,13 +579,13 @@ impl AgentPaneLifecycle {
             AgentInterruptionChoice::Retry => (
                 interrupted.text.clone(),
                 format!(
-                    "Codex stopped unexpectedly while you were answering this message, so your reply was cut off. Edits you already made are still applied: check the current files before redoing any work. The message again:\n{}",
-                    interrupted.text
+                    "{} stopped unexpectedly while you were answering this message, so your reply was cut off. Edits you already made are still applied: check the current files before redoing any work. The message again:\n{}",
+                    self.backend.name(), interrupted.text
                 ),
             ),
             AgentInterruptionChoice::Continue => (
                 CONTINUE_PROMPT.to_string(),
-                "Codex stopped unexpectedly while you were answering my last message. Continue from where you stopped. Edits you already made are still applied: check the current files before redoing anything.".to_string(),
+                format!("{} stopped unexpectedly while you were answering my last message. Continue from where you stopped. Edits you already made are still applied: check the current files before redoing anything.", self.backend.name()),
             ),
         };
         let mut prompt = self.new_prompt(shown);
@@ -615,6 +658,7 @@ impl AgentPaneLifecycle {
         if self.session_id.as_deref() != Some(session_id) {
             return Vec::new();
         }
+        self.check_delivery(session_id, None);
         self.session_id = None;
         self.resume_cwd = None;
         self.phase = AgentPanePhase::Idle;
@@ -695,7 +739,16 @@ impl AgentPaneLifecycle {
                 Vec::new()
             }
             // A prompt in the payload never reached Codex and is safe to retry.
-            "agent:session_lost" => self.session_lost(!text("prompt").is_empty()),
+            "agent:session_lost"
+                if session_id.is_empty()
+                    || self
+                        .session_id
+                        .as_deref()
+                        .is_none_or(|current| current == session_id) =>
+            {
+                self.check_delivery(session_id, None);
+                self.session_lost(!text("prompt").is_empty())
+            }
             "agent:conversation_restore_pending" => {
                 self.restore_pending(restored_session(), text("cwd"))
             }
@@ -859,6 +912,41 @@ mod tests {
         let mut pane = AgentPaneLifecycle::default();
         pane.session_created(session_id);
         pane
+    }
+
+    #[test]
+    fn a_lost_claude_prompt_is_checked_before_replay() {
+        use crate::agent_backend::types::{RestoredHistory, RestoredTurn};
+        for (recorded, truncated) in [(true, false), (false, false), (false, true)] {
+            let mut pane = live("session");
+            pane.backend = crate::agent_backend::ids::BackendKind::Claude;
+            pane.submit("first".into(), "");
+            pane.turn_started("session", "id");
+            pane.submit("follow-up".into(), "");
+            pane.check_on_resume("session", "id");
+            pane.restore_pending("session", ".");
+            pane.check_delivery(
+                "session",
+                Some(&RestoredHistory {
+                    truncated,
+                    turns: vec![RestoredTurn {
+                        id: Some(if recorded { "id" } else { "previous" }.into()),
+                        ..Default::default()
+                    }],
+                }),
+            );
+            assert!(dispatched(&pane.restored("session")).is_empty());
+            let state = pane.snapshot();
+            assert!(state.paused);
+            if recorded || truncated {
+                assert_eq!(state.interrupted.unwrap().text, "first");
+                assert_eq!(state.queued[0].text, "follow-up");
+            } else {
+                assert!(state.interrupted.is_none());
+                assert_eq!(state.queued.len(), 2);
+                assert_eq!(dispatched(&pane.send_queued("")), ["first"]);
+            }
+        }
     }
 
     #[test]

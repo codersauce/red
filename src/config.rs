@@ -449,10 +449,16 @@ impl AgentCodexFeature {
     }
 }
 
-/// Direct Codex CLI launch and Agent policy configuration.
+/// Agent provider, executable overrides and shared editor policy.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
+    /// Provider for the Agent pane. Inline assist and commit messages use Codex.
+    #[serde(default)]
+    pub backend: crate::agent_backend::ids::BackendKind,
+    /// Claude Code executable override. Codex-specific arguments and environment
+    /// entries are never passed to Claude.
+    pub claude_command: Option<String>,
     /// Explicitly granted read-only Lua commands, in plugin-id/Command form.
     #[serde(default)]
     pub plugin_commands: Vec<String>,
@@ -484,6 +490,8 @@ pub struct AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
+            backend: Default::default(),
+            claude_command: None,
             command: None,
             args: Vec::new(),
             env: HashMap::new(),

@@ -9,9 +9,9 @@
 
 > The Vim-style terminal editor where your coding agent works through your editor.
 
-Vim muscle memory, editor-aware Codex agents, focused inline assistance, and
+Vim muscle memory, editor-aware agents, focused inline assistance, and
 modern code intelligence in one self-contained Rust binary. Red works without
-configuration; optional agent support requires an installed, authenticated Codex CLI.
+configuration. The optional Agent pane can use Codex or Claude Code.
 
 [Website](https://getred.dev) ·
 [Download](https://github.com/codersauce/red/releases/latest) ·
@@ -113,14 +113,16 @@ archive manually, rerun the official installer once into the same directory to
 enable managed updates. See [Updating Red](docs/UPDATING.md) for migration commands,
 restart behavior, and switching to notify-only or disabling automatic checks.
 
-Agent support is optional. It requires Codex CLI 0.144.1 or newer and a
-completed `codex login`.
+The Agent pane defaults to Codex CLI 0.144.1 or newer. Run `codex login` to
+sign in. To use [Claude Code](docs/AGENT_WORKFLOW.md#claude-code) 2.1.322 or
+newer, sign in with `claude auth login` and start Red with
+`red -c agent.backend=claude`. Inline assist and commit messages still require Codex.
 
 ## Why Red
 
 - **Keep your Vim muscle memory.** Familiar modes, motions, operators, text
   objects, splits, and keyboard-first pickers work alongside Tree-sitter and LSP.
-- **Give your agent the real editor.** Codex sees open buffers, unsaved changes,
+- **Give your agent the real editor.** Your agent sees open buffers, unsaved changes,
   diagnostics, and selections. Its validated edits pass through Red's editor
   transactions and save paths instead of modifying files behind the editor.
 - **Ask right where you are.** Inline assistance reviews, explains, or refactors
@@ -188,7 +190,7 @@ versioned behavior contract.
 
 1. **Ask.** Press `Space A`; Red provides a bounded source excerpt, current
    selection, relevant diagnostics, and authoritative unsaved buffer contents.
-2. **Work through the editor.** Codex reads and changes files only through
+2. **Work through the editor.** The agent reads and changes files through
    Red's workspace-confined, revision-checked editor tools. Agent edits are
    attributed to their conversation and **saved to disk** through Red.
 3. **Keep the conversation.** Follow tool progress, queue another request, and
@@ -381,7 +383,7 @@ platform details.
 | [Husk language server](docs/HUSK_LSP.md) | Husk editor features, external crates, configuration, and safety boundaries |
 | [Language extensions](docs/LANGUAGES.md) | Custom syntax, trusted Tree-sitter grammars, language packs, LSP settings, and live reload |
 | [Vim compatibility](docs/VIM_COMPATIBILITY.md) | Supported behavior and intentional differences |
-| [Agent workflow](docs/AGENT_WORKFLOW.md) | Codex prerequisites, review model, commands, and safety |
+| [Agent workflow](docs/AGENT_WORKFLOW.md) | Codex and Claude Code setup, commands, and edit safety |
 | [Plugin system](docs/PLUGIN_SYSTEM.md) | Lua authoring, fixtures, runtime and agent skills |
 | [Plugin API](docs/PLUGIN_API.md) | Versioned host API for plugin authors |
 | [Detach and attach](docs/DETACH.md) | Persistent Unix sessions |

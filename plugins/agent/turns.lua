@@ -243,16 +243,16 @@ function M.failed(event)
     if util.text(red.state.session_id) == "" then
         -- The core kept any unsent message queued and paused; retry resumes it.
         local has_pending_prompt = M.queued_count() > 0
-        local notice = "Codex unavailable: " .. event.message
+        local notice = M.backend_name() .. " unavailable: " .. event.message
         if has_pending_prompt then
             notice = notice .. ". Your prompt is preserved"
         end
         M.report_agent_issue(notice)
-        local retry_label = "Retry Codex startup"
+        local retry_label = "Retry " .. M.backend_name() .. " startup"
         if has_pending_prompt then
             retry_label = "Retry the saved prompt"
         end
-        red.ui.open_picker("Retry Codex", {
+        red.ui.open_picker("Retry " .. M.backend_name(), {
             { id = "retry", label = retry_label, kind = "Action" },
             { id = "logs", label = "Open Red logs", kind = "Diagnostics" },
         }, {
@@ -272,14 +272,14 @@ end)
 function M.session_lost(_, event)
     local session_id = util.text(red.state.session_id)
     local attempted = util.text(event.prompt)
-    local message = util.text(event.message, "Codex app-server stopped")
+    local message = util.text(event.message, M.backend_name() .. " stopped")
     if
         not M.is_current_session(util.text(event.session_id))
         and (session_id ~= "" or attempted == "")
     then
         return
     end
-    red.state.codex_lost = true
+    red.state.backend_lost = true
     M.invalidate_model_catalog()
     M.collapse_activity(red.json.null)
     M.set_phase("idle", "")

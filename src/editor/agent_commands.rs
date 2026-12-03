@@ -152,25 +152,22 @@ impl Editor {
     /// What the user hears when a command needs an agent that is not running.
     pub(super) fn agent_not_running_message(&self) -> String {
         format!(
-            "No {} app-server session is running",
-            self.agent_manager.agents().kind().name()
+            "No {} session is running",
+            self.agent_manager.agents().kind().worker()
         )
     }
 
     /// What the user hears when a command cannot reach a running agent.
     fn agent_stopped_message(&self) -> String {
-        format!(
-            "{} app-server stopped",
-            self.agent_manager.agents().kind().name()
-        )
+        format!("{} stopped", self.agent_manager.agents().kind().worker())
     }
 
     /// Fallback loss report when the worker gives no reason.
     fn loss_site(&self, when: &str, notice: LossNotice) -> LossSite {
         LossSite {
             fallback: format!(
-                "{} app-server stopped {when}",
-                self.agent_manager.agents().kind().name()
+                "{} stopped {when}",
+                self.agent_manager.agents().kind().worker()
             ),
             notice,
         }
@@ -290,6 +287,11 @@ impl Editor {
             None
         };
         let saved = self.saved_session(&session_id, contract);
+        // Selecting a closed conversation explicitly authorizes rejoining it.
+        // Claude drops the old process and its entire event channel on close.
+        if saved.backend == BackendKind::Claude {
+            self.agent_manager.take_forgotten_conversation(&session_id);
+        }
         self.restore_agent_session(
             runtime,
             &cwd,
@@ -300,8 +302,18 @@ impl Editor {
     }
 
     fn saved_session(&self, session_id: &str, contract: Option<ContractStamp>) -> SavedSession {
+        let snapshot = self
+            .agent_manager
+            .conversation()
+            .filter(|c| c.thread_id == session_id);
         SavedSession {
-            backend: self.agent_manager.agents().kind(),
+            backend: snapshot.map_or(self.agent_manager.agents().kind(), |s| s.backend),
+            model: snapshot.and_then(|c| c.model_info.as_ref()).map(|info| {
+                crate::agent_backend::types::ModelSelection {
+                    model: info.model.clone(),
+                    effort: info.effort.clone(),
+                }
+            }),
             session: SessionId::from_raw(session_id.to_string()),
             contract,
         }

@@ -61,11 +61,11 @@ pub struct Args {
     #[clap(long = "check-config")]
     pub check_config: bool,
 
-    /// Report Codex app-server prerequisites without installing anything.
+    /// Report the selected Agent provider's prerequisites without installing anything.
     #[clap(long = "agent-check")]
     pub agent_check: bool,
 
-    /// Exit non-zero when the Codex prerequisite check is not agent-edit ready.
+    /// Exit non-zero when the provider prerequisite check is not agent-edit ready.
     #[clap(long, requires = "agent_check")]
     pub strict: bool,
 

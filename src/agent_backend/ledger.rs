@@ -315,6 +315,10 @@ impl<B: AgentBackend> AgentBackend for Ledger<B> {
         !self.lost && self.inner.is_running()
     }
 
+    fn is_connected(&self, session: &SessionId) -> bool {
+        !self.lost && self.inner.is_connected(session)
+    }
+
     fn has_pending_events(&self) -> bool {
         !self.backlog.is_empty() || self.inner.has_pending_events()
     }
@@ -910,6 +914,7 @@ mod tests {
     fn a_restore_ends_a_query_started_workers_query_only_status() {
         let (mut ledger, script) = ledger();
         let saved = SavedSession {
+            model: None,
             backend: BackendKind::Codex,
             session: session("old"),
             contract: None,
@@ -942,6 +947,7 @@ mod tests {
     fn restoring_counts_and_the_backends_own_claim_is_ignored() {
         let (mut ledger, script) = ledger();
         let saved = SavedSession {
+            model: None,
             backend: BackendKind::Codex,
             session: session("old"),
             contract: None,
@@ -995,6 +1001,7 @@ mod tests {
     fn a_refused_restore_still_ends_a_query_started_workers_query_only_status() {
         let (mut ledger, script) = ledger();
         let saved = SavedSession {
+            model: None,
             backend: BackendKind::Codex,
             session: session("old"),
             contract: None,

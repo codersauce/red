@@ -158,7 +158,7 @@ use crate::theme::parse_vscode_theme;
 use crate::unicode_utils::is_keyword_char;
 use crate::{
     action::KeyAction,
-    agent_backend::ids::TurnId,
+    agent_backend::ids::{BackendKind, TurnId},
     agent_tools::{
         apply_text_edits, editor_tool_channel, utf16_byte_offset, EditorActionName,
         EditorOpenTarget, EditorSelectionKind, EditorToolCall, EditorToolHost, EditorToolReply,
@@ -1350,18 +1350,27 @@ pub(crate) fn agent_revision_matches(buffer: &Buffer, expected_revision: u64) ->
             && agent_disk_revision(&buffer.contents()) == expected_revision)
 }
 
+/// Keep Codex's existing keys, including archives created before provider selection.
+fn provider_storage_key<'a>(backend: BackendKind, plugin: &str, key: &'a str) -> &'a str {
+    match (backend, plugin, key) {
+        (BackendKind::Claude, "agent", "transcript") => "claude.transcript",
+        (BackendKind::Claude, "agent", "prompt_history") => "claude.prompt_history",
+        _ => key,
+    }
+}
+
 fn scoped_plugin_storage_key_for_workspace(plugin: &str, key: &str, workspace: &Path) -> String {
-    if (plugin == "agent" && matches!(key, "transcript" | "prompt_history"))
+    if (plugin == "agent"
+        && matches!(
+            key,
+            "transcript" | "prompt_history" | "claude.transcript" | "claude.prompt_history"
+        ))
         || (plugin == "session_restore" && key == "latest")
     {
         format!("{key}:{}", workspace.display())
     } else {
         key.to_string()
     }
-}
-
-fn scoped_plugin_storage_key(plugin: &str, key: &str) -> String {
-    scoped_plugin_storage_key_for_workspace(plugin, key, &get_workspace_path())
 }
 
 fn plugin_storage_value_for_workspace<'a>(
@@ -1378,28 +1387,30 @@ fn plugin_storage_value_for_workspace<'a>(
     })
 }
 
-fn plugin_storage_value<'a>(
-    preferences: &'a PreferencesStore,
-    plugin: &str,
-    key: &str,
-) -> Option<&'a serde_json::Value> {
-    plugin_storage_value_for_workspace(preferences, plugin, key, &get_workspace_path())
-}
+impl Editor {
+    fn scoped_plugin_storage_key(&self, plugin: &str, key: &str) -> String {
+        let key = provider_storage_key(self.agent_manager.agents().kind(), plugin, key);
+        scoped_plugin_storage_key_for_workspace(plugin, key, &get_workspace_path())
+    }
 
-fn delete_plugin_storage_value(
-    preferences: &mut PreferencesStore,
-    plugin: &str,
-    key: &str,
-) -> anyhow::Result<()> {
-    let scoped_key = scoped_plugin_storage_key(plugin, key);
-    if plugin == "session_restore"
-        && key == "latest"
-        && preferences.plugin_storage(plugin, key).is_some()
-    {
-        preferences.set_plugin_storage(plugin, &scoped_key, Value::Null)
-    } else {
-        preferences.remove_plugin_storage(plugin, &scoped_key)?;
-        Ok(())
+    fn plugin_storage_value(&self, plugin: &str, key: &str) -> Option<&Value> {
+        let key = provider_storage_key(self.agent_manager.agents().kind(), plugin, key);
+        plugin_storage_value_for_workspace(&self.preferences, plugin, key, &get_workspace_path())
+    }
+
+    fn delete_plugin_storage_value(&mut self, plugin: &str, key: &str) -> anyhow::Result<()> {
+        let scoped_key = self.scoped_plugin_storage_key(plugin, key);
+        if plugin == "session_restore"
+            && key == "latest"
+            && self.preferences.plugin_storage(plugin, key).is_some()
+        {
+            self.preferences
+                .set_plugin_storage(plugin, &scoped_key, Value::Null)
+        } else {
+            self.preferences
+                .remove_plugin_storage(plugin, &scoped_key)?;
+            Ok(())
+        }
     }
 }
 
@@ -3695,7 +3706,7 @@ impl Editor {
             session_manager,
             workspace_session: None,
             lsp_coordinator,
-            agent_pane: Default::default(),
+            agent_pane: agent_pane_host::AgentPaneHost::new(config.agent.backend),
             agent_manager,
             agent_edit_decisions: Default::default(),
             last_user_input_at: None,
@@ -7888,6 +7899,7 @@ impl Editor {
         if let Some(discussion) = self
             .agent_manager
             .conversation_snapshot()
+            .filter(|c| c.backend.is_codex())
             .and_then(|conversation| conversation.inline_context(&get_workspace_path()))
         {
             context.push_str(&discussion);
@@ -9327,7 +9339,7 @@ impl Editor {
                     {
                         continue;
                     }
-                    let key = scoped_plugin_storage_key(&plugin, &key);
+                    let key = self.scoped_plugin_storage_key(&plugin, &key);
                     storage_updates.push((plugin, key, value));
                 }
                 request => {
@@ -9372,7 +9384,10 @@ impl Editor {
     async fn restore_agent_plugin_state(&mut self, runtime: &mut Runtime) -> anyhow::Result<()> {
         if let Some(conversation) = self.agent_manager.conversation_snapshot() {
             let adopted_age = self.take_adopted_agent_conversation_age();
-            if let Some(age) = adopted_age.filter(|_| !self.agent_manager.is_running()) {
+            let connected = self.agent_manager.agents().is_connected(
+                &crate::agent_backend::ids::SessionId::from_raw(conversation.thread_id.clone()),
+            );
+            if let Some(age) = adopted_age.filter(|_| !connected) {
                 // Saved by an earlier launch: resumed when the pane opens or the
                 // next message is sent, so an unused agent never starts Codex.
                 let mut payload = agent_payloads::conversation_payload(conversation)?;
@@ -9381,7 +9396,7 @@ impl Editor {
                     .await?;
                 return Ok(());
             }
-            let event = if self.agent_manager.is_running() {
+            let event = if connected {
                 "agent:session_restored"
             } else {
                 "agent:conversation_restore_pending"
@@ -9396,7 +9411,10 @@ impl Editor {
         }
         if let Some(transcript) = self
             .preferences
-            .plugin_storage("agent", &scoped_plugin_storage_key("agent", "transcript"))
+            .plugin_storage(
+                "agent",
+                &self.scoped_plugin_storage_key("agent", "transcript"),
+            )
             .and_then(Value::as_str)
         {
             self.notify_agent(
@@ -10528,7 +10546,7 @@ impl Editor {
                         if let Some(slot) = self.project_search_filter_slot(&plugin, &key) {
                             slot.load().filter(Value::is_object)
                         } else {
-                            plugin_storage_value(&self.preferences, &plugin, &key).cloned()
+                            self.plugin_storage_value(&plugin, &key).cloned()
                         }
                         .unwrap_or(Value::Null);
                     self.plugin_registry
@@ -10539,7 +10557,7 @@ impl Editor {
                     if let Some(slot) = self.project_search_filter_slot(&plugin, &key) {
                         slot.save(value);
                     } else {
-                        let key = scoped_plugin_storage_key(&plugin, &key);
+                        let key = self.scoped_plugin_storage_key(&plugin, &key);
                         self.preferences.set_plugin_storage(&plugin, &key, value)?;
                     }
                 }
@@ -23956,7 +23974,8 @@ impl Editor {
             plugin::rpc::STORAGE_GET_METHOD => {
                 let params: RpcStorageKeyParams = Self::rpc_params(method, params)?;
                 Self::validate_rpc_storage_key(method, &params.key)?;
-                let value = plugin_storage_value(&self.preferences, owner, &params.key)
+                let value = self
+                    .plugin_storage_value(owner, &params.key)
                     .cloned()
                     .unwrap_or(Value::Null);
                 let value_bytes = serde_json::to_vec(&value)
@@ -23986,7 +24005,7 @@ impl Editor {
                         ),
                     ));
                 }
-                let key = scoped_plugin_storage_key(owner, &params.key);
+                let key = self.scoped_plugin_storage_key(owner, &params.key);
                 self.preferences
                     .set_plugin_storage(owner, &key, params.value)
                     .map_err(|error| Self::rpc_error(-32603, error))?;
@@ -23995,7 +24014,7 @@ impl Editor {
             plugin::rpc::STORAGE_DELETE_METHOD => {
                 let params: RpcStorageKeyParams = Self::rpc_params(method, params)?;
                 Self::validate_rpc_storage_key(method, &params.key)?;
-                delete_plugin_storage_value(&mut self.preferences, owner, &params.key)
+                self.delete_plugin_storage_value(owner, &params.key)
                     .map_err(|error| Self::rpc_error(-32603, error))?;
                 Ok(Value::Null)
             }
@@ -26656,10 +26675,19 @@ impl Editor {
                 })
             ),
         }
-        if let Some(transcript) = &snapshot.agent_transcript {
+        let saved_backend = snapshot
+            .agent_conversation
+            .as_ref()
+            .map(|conversation| conversation.backend)
+            .unwrap_or_default();
+        if let Some(transcript) = snapshot
+            .agent_transcript
+            .as_ref()
+            .filter(|_| saved_backend == self.agent_manager.agents().kind())
+        {
             let transcript_persisted = if let Err(error) = self.preferences.set_plugin_storage(
                 "agent",
-                &scoped_plugin_storage_key("agent", "transcript"),
+                &self.scoped_plugin_storage_key("agent", "transcript"),
                 Value::String(transcript.clone()),
             ) {
                 log!(
@@ -26964,11 +26992,18 @@ impl Editor {
             .collect();
         let agent_transcript = self
             .preferences
-            .plugin_storage("agent", &scoped_plugin_storage_key("agent", "transcript"))
+            .plugin_storage(
+                "agent",
+                &self.scoped_plugin_storage_key("agent", "transcript"),
+            )
             .and_then(Value::as_str)
             .map(str::to_string);
         let agent_conversation = self.agent_manager.conversation_snapshot();
         let agent_session_resumable = agent_conversation.is_some();
+        // Unbound legacy transcripts are always Codex. A Claude archive is
+        // already stored in the provider's own plugin storage namespace.
+        let agent_transcript = agent_transcript
+            .filter(|_| agent_session_resumable || self.agent_manager.agents().kind().is_codex());
 
         (
             SessionSnapshot {

@@ -771,6 +771,7 @@ mod tests {
             effort: None,
         };
         let saved = SavedSession {
+            model: None,
             backend: BackendKind::Codex,
             session: sid("old"),
             contract: Some(ContractStamp::new(1)),
@@ -948,6 +949,7 @@ mod tests {
             .restore(
                 &cwd,
                 &SavedSession {
+                    model: None,
                     backend: BackendKind::Codex,
                     session: sid("s"),
                     contract: None,
@@ -992,6 +994,7 @@ mod tests {
         assert_eq!(backend.contract(), ContractStamp::new(1));
 
         let saved = |contract| SavedSession {
+            model: None,
             backend: BackendKind::Codex,
             session: sid("s"),
             contract,
@@ -1099,6 +1102,7 @@ mod tests {
         let session = sid("s1");
         let turn = TurnId::mint();
         let saved = SavedSession {
+            model: None,
             backend: BackendKind::Codex,
             session: session.clone(),
             contract: Some(ContractStamp::new(1)),

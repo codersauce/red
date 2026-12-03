@@ -4,8 +4,8 @@ use super::agent_payloads::{conversation_payload, session_event_payload, turn_ev
 use super::*;
 use crate::agent_backend::{
     events::{
-        unexplained_loss, Completion, Event, Failure, FailureCause, InlineEvent, Lost, LostScope,
-        QueryKind, ReplyBody, SessionEvent, TurnEnd, TurnEvent, TurnEventKind,
+        unexplained_loss, Completion, Delivery, Event, Failure, FailureCause, InlineEvent, Lost,
+        LostScope, QueryKind, ReplyBody, SessionEvent, TurnEnd, TurnEvent, TurnEventKind,
     },
     ids::{BackendKind, QueryId, SessionId},
 };
@@ -362,6 +362,7 @@ impl Editor {
             .reconcile_conversation(session_id, &root, thread)
             .cloned();
         if let Some(conversation) = conversation {
+            self.agent_pane.check_delivery(session_id, thread);
             self.restore_agent_annotations();
             self.notify_agent(
                 runtime,
@@ -388,14 +389,21 @@ impl Editor {
             return Ok(());
         }
         match &event.kind {
-            // The pane does not read acceptance yet.
+            // The ledger includes acceptance in the terminal event on loss.
             TurnEventKind::Accepted => return Ok(()),
             // Lost may arrive in a later event batch. Revoke tools now but
             // keep the session busy until Lost returns its queued prompts.
             TurnEventKind::End(TurnEnd::Failed(Failure {
                 cause: FailureCause::BackendLost,
+                delivery,
                 ..
             })) => {
+                if *delivery == Delivery::Unconfirmed
+                    && self.agent_manager.agents().kind() == BackendKind::Claude
+                {
+                    self.agent_pane
+                        .unconfirmed_loss(session_id, &event.turn.to_string());
+                }
                 self.agent_manager.begin_stopping(session_id);
                 return Ok(());
             }
@@ -517,6 +525,7 @@ impl Editor {
             Some(&message),
         );
         self.abandon_agent_edit_decision(Some(session_id), "the agent session stopped");
+        let busy = self.agent_manager.is_session_busy(session_id);
         let prompts = self.agent_manager.end_session_turns(session_id);
         if !prompts.is_empty() {
             self.notify_agent(
@@ -525,6 +534,25 @@ impl Editor {
                 json!({ "session_id": session_id, "prompts": prompts }),
             )
             .await?;
+        }
+        if let Some(conversation) = self
+            .agent_manager
+            .conversation()
+            .filter(|c| c.thread_id == session_id && !c.items.is_empty())
+            .cloned()
+        {
+            let mut payload = conversation_payload(conversation)?;
+            let event = if busy {
+                "agent:conversation_restore_pending"
+            } else {
+                // Reconnect idle conversations on demand. An unhealthy CLI
+                // must not restart forever on its own.
+                self.agent_pane.session_closed(session_id);
+                payload["age"] = json!("earlier");
+                "agent:conversation_resumable"
+            };
+            self.set_legacy_message(Some(message));
+            return self.notify_agent(runtime, event, payload).await;
         }
         self.notify_agent(
             runtime,
@@ -589,9 +617,9 @@ impl Editor {
         inline_reason: &str,
         message: &str,
     ) -> anyhow::Result<()> {
-        let name = self.agent_manager.agents().kind().name();
+        let name = self.agent_manager.agents().kind().worker();
         self.stop_inline_agent_outcomes(inline_reason);
-        self.abandon_agent_edit_decision(None, &format!("the {name} app-server stopped"));
+        self.abandon_agent_edit_decision(None, &format!("the {name} stopped"));
         self.agent_manager.clear_active_sessions();
         // Prompts held behind a stopping turn were never sent; return them to the
         // pane instead of letting a dead agent swallow them.

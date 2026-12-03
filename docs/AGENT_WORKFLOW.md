@@ -1,4 +1,52 @@
-# Direct Codex workflow and safety contract
+# Agent workflow and safety
+
+The Agent pane supports Codex and Claude Code. Choose the provider at startup.
+The models and conversation history belong to that provider. Both use the same
+Red editor tools and save decisions.
+
+## Claude Code
+
+Install Claude Code 2.1.322 or newer. Sign in and try it for one launch.
+
+```sh
+claude auth login
+red --agent-check --strict -c agent.backend=claude
+red -c agent.backend=claude
+```
+
+To keep this choice, add the following settings to your Red `config.toml`
+and restart Red.
+
+```toml
+[agent]
+backend = "claude"
+# claude_command = "/absolute/path/to/claude"
+```
+
+`red --agent-check` checks the selected executable and version offline. Use
+`claude auth status` if a prompt fails to sign in. Red uses the CLI's login
+or inherited API credentials. From the Claude user settings it forwards only
+`apiKeyHelper`, `env` and `model`. User and project hooks are disabled.
+Managed organization settings still apply.
+
+- Press `Space A` or use `:Agent` to send a prompt. Use `:AgentModel` or
+  `Alt-m` to choose a model and reasoning effort for this conversation.
+- Claude edits through Red. If a file contains your unsaved work, you can
+  apply the edit without saving, apply and save, or decline it.
+- Use `Ctrl-C` to stop. You can retry a refused stop. If Claude exits and
+  reconnects, `:AgentRecover` shows choices for an interrupted reply.
+  `:AgentSendQueued` sends held prompts.
+- `:AgentSessions` searches Red-created Claude conversations in this
+  workspace. `Alt-p` previews the last exchange. Red leaves other Claude
+  conversations and your Codex archive separate.
+
+Inline assist and generated Git commit messages still use Codex. The
+`command`, `args`, `env`, `enabled_mcp_servers` and
+`enabled_codex_features` agent settings apply to Codex only. The full pane
+works without Codex installed. See [ADR 0011](adr/0011-claude-code-agent.md)
+for the protocol, history limits and safety decisions.
+
+## Codex
 
 Red launches the installed Codex CLI as an app-server and speaks its JSONL
 protocol directly. There is no ACP client, adapter, or companion executable.
@@ -6,7 +54,7 @@ The bundled Lua plugin owns the terminal UI; Rust core owns the Codex process,
 thread and turn lifecycle, dynamic tools, optional followed playback, saving, and attributed
 application.
 
-## Prerequisites
+### Prerequisites
 
 Install Codex CLI 0.144.1 or newer and authenticate it:
 

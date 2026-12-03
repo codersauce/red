@@ -234,7 +234,7 @@ pub struct Lost {
 /// that was in the middle of something may put wording that fits it in place of
 /// this one.
 pub fn unexplained_loss(kind: BackendKind) -> String {
-    format!("{} app-server stopped unexpectedly", kind.name())
+    format!("{} stopped unexpectedly", kind.worker())
 }
 
 #[cfg(test)]

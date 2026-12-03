@@ -1,6 +1,6 @@
 # ADR 0003: Direct Codex app-server integration
 
-- Status: accepted
+- Status: accepted. [ADR 0011](0011-claude-code-agent.md) supersedes the single-provider restriction.
 - Date: 2026-07-19
 - Supersedes: ADR 0001
 

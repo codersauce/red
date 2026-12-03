@@ -222,7 +222,8 @@ async fn run() -> anyhow::Result<()> {
         cli_style::print_line(&report.render(cli_style::stdout_color_enabled()));
         anyhow::ensure!(
             !args.strict || report.production_ready,
-            "Codex agent-edit readiness check failed"
+            "{} agent-edit readiness check failed",
+            report.backend.name()
         );
         return Ok(());
     }

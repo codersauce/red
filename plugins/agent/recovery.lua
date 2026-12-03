@@ -28,7 +28,7 @@ local function conversation_id(event)
 end
 
 local function shows_session(session_id)
-    -- A transcript saved by an earlier launch may be stale; Codex's copy wins.
+    -- A transcript saved by an earlier launch may be stale; the provider's copy wins.
     return session_id ~= ""
         and util.text(red.state.session_id) == session_id
         and #red.state.transcript_blocks > 0
@@ -55,9 +55,9 @@ function M.conversation_restore_pending(_, event)
     red.state.accepted_model = {}
     red.state.turn_model_info = {}
     if shows_session(conversation_id(event)) then
-        -- Codex stopped under us. Keep what streamed so far; the core marks a
+        -- The provider stopped under us. Keep what streamed so far; the core marks a
         -- running turn as interrupted and the notice follows with the snapshot.
-        red.state.codex_lost = true
+        red.state.backend_lost = true
         M.finish_agent_message()
         M.collapse_activity(red.json.null)
     else
@@ -71,7 +71,7 @@ function M.conversation_restore_pending(_, event)
     red.ui.set_text_panel_composer_state(
         "agent-conversation",
         true,
-        "Reconnecting to Codex… you can keep typing"
+        "Reconnecting to " .. M.backend_name() .. "… you can keep typing"
     )
 end
 
@@ -99,7 +99,7 @@ red.on("agent:conversation_resumable", M.conversation_resumable)
 function M.session_restored(_, event)
     local switching = red.state.session_switch_target ~= ""
     -- An interruption from the loss was already shown; a later failure is not one.
-    red.state.codex_lost = false
+    red.state.backend_lost = false
     red.state.model_info = event.model_info
     red.state.accepted_model = {}
     red.state.turn_model_info = {}
@@ -181,14 +181,14 @@ function M.show_interruption(prompt_id)
     M.finish_agent_message()
     M.collapse_activity(red.json.null)
     M.set_phase("idle", "")
-    local lost_codex = red.state.codex_lost
+    local lost_backend = red.state.backend_lost
     red.state.interruption_id = prompt_id
-    red.state.codex_lost = false
-    red.state.interruption_lost_codex = lost_codex
+    red.state.backend_lost = false
+    red.state.interruption_lost_backend = lost_backend
     local queued = M.queued_count()
-    if lost_codex then
+    if lost_backend then
         local notice =
-            "Codex stopped before finishing this reply. The conversation is saved and edits it already made are still applied. Nothing more will be sent until you choose what to do."
+            M.backend_name() .. " stopped before finishing this reply. The conversation is saved and edits it already made are still applied. Nothing more will be sent until you choose what to do."
         if queued > 0 then
             notice = notice .. " (" .. queued .. " queued follow-up(s) are waiting.)"
         end
@@ -207,7 +207,7 @@ function M.show_interruption(prompt_id)
         id = "interruption-choice:continue",
         kind = "action",
         format = "plain",
-        text = "→ Ask Codex to continue where it stopped",
+        text = "→ Ask " .. M.backend_name() .. " to continue where it stopped",
     })
     table.insert(blocks, {
         id = "interruption-choice:dismiss",
@@ -224,8 +224,8 @@ function M.show_interruption(prompt_id)
     red.state.transcript_blocks = blocks
     M.render_conversation()
     red.storage.set("transcript", red.state.transcript)
-    if lost_codex then
-        M.report_agent_issue("Codex stopped mid-reply · Space A to choose what to do")
+    if lost_backend then
+        M.report_agent_issue(M.backend_name() .. " stopped mid-reply · Space A to choose what to do")
     end
 end
 
@@ -234,7 +234,7 @@ function M.choose_interruption()
         red.ui.message("No interrupted agent reply")
         return
     end
-    red.ui.open_picker("Codex stopped mid-reply", {
+    red.ui.open_picker(M.backend_name() .. " stopped mid-reply", {
         { id = "retry", label = "Retry the message", kind = "Resend" },
         { id = "continue", label = "Continue where it stopped", kind = "Resume" },
         { id = "dismiss", label = "Leave it here", kind = "Keep" },
@@ -249,7 +249,7 @@ red.command {
     name = "AgentRecover",
     title = "Recover an interrupted agent reply",
     category = "Agent",
-    description = "Retry, continue, or leave a reply that Codex stopped in the middle of",
+    description = "Retry, continue, or leave a reply that stopped midway",
     aliases = { "retry agent", "continue agent" },
     scope = "global",
     run = M.choose_interruption,

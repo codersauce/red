@@ -1,8 +1,9 @@
 //! Discovery of persisted Codex conversations for Red's session picker.
 
-use super::translate::{clean_text, session_summary, typed_prompt};
+use super::translate::{clean_text, session_summary};
 use super::*;
 use crate::agent_backend::types::{SessionPage, SessionScope, SessionSummary};
+use crate::agent_conversation::typed_prompt;
 use std::collections::HashSet;
 
 const PAGE_LIMIT: usize = 100;

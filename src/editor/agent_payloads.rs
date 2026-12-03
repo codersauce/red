@@ -28,6 +28,9 @@ pub(crate) fn conversation_payload(
 ) -> serde_json::Result<Value> {
     let session_id = Value::String(conversation.thread_id.clone());
     let mut payload = plugin_json(serde_json::to_value(conversation)?);
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("backend");
+    }
     payload["session_id"] = session_id;
     Ok(payload)
 }

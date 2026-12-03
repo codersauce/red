@@ -110,7 +110,7 @@ function M.pane_state_changed(_, event)
             red.ui.set_text_panel_composer_state(
                 "agent-conversation",
                 true,
-                "Reconnecting to Codex… you can keep typing"
+                "Reconnecting to " .. M.backend_name() .. "… you can keep typing"
             )
         elseif was == "restoring" or session_id ~= "" and not had_session then
             -- A live thread replaces any "archived conversation" hint.
@@ -154,10 +154,14 @@ red.on("agent:pane_state", M.pane_state_changed)
 
 function M.session_created(_, event)
     M.resolve_agent_issue()
-    red.state.codex_lost = false
+    red.state.backend_lost = false
     -- The core adopts the thread and sends any waiting message; the pane only
     -- refreshes what it shows for the new conversation.
     if event.session_id ~= util.text(red.state.session_id) then
+        -- The initial model can arrive before the core publishes pane state.
+        if util.text(red.state.session_id) == "" then
+            red.state.session_id = event.session_id
+        end
         red.state.model_info = {}
         red.state.turn_model_info = {}
     end
@@ -174,7 +178,7 @@ function M.prompt()
         M.close_session_browser()
     end
     M.prepare_saved_conversation()
-    if red.state.interruption_id ~= "" and red.state.interruption_lost_codex then
+    if red.state.interruption_id ~= "" and red.state.interruption_lost_backend then
         M.open_conversation()
         M.choose_interruption()
         return

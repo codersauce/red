@@ -118,7 +118,7 @@ pub fn expand_user_path_with_home(path: &str, home: &Path) -> anyhow::Result<Pat
     Ok(PathBuf::from(path))
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))

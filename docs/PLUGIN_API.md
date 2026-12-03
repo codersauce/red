@@ -585,7 +585,8 @@ the state the core publishes.
 | `AgentDiscardQueued()` | Drop follow-ups that were not sent. |
 | `AgentReset(start: bool)` | Forget the current thread and queue; `start` begins the next thread right away. |
 
-After every change the core sends `agent:pane_state` with `phase` (`idle`,
+After every change the core sends `agent:pane_state` with `backend` (`codex` or
+`claude` since host API 0.23.0, default to `codex` on earlier hosts) and `phase` (`idle`,
 `starting`, `restoring`, `working`, or `stopping`), `session_id`, `turn_id`,
 `in_flight` (the running turn's `{ id, text }` message), `queued` (unsent
 messages, oldest first), `paused`, `stop_failed`, `recap_pending`,

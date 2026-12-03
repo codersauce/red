@@ -279,6 +279,10 @@ impl super::Editor {
     /// earlier editor saved here, so the next message continues that Codex thread.
     pub fn enable_agent_continuity(&mut self, directory: PathBuf) {
         let workspace = std::env::current_dir().unwrap_or_else(|_| super::get_workspace_path());
+        let directory = match self.agent_manager.agents().kind() {
+            crate::agent_backend::ids::BackendKind::Codex => directory,
+            crate::agent_backend::ids::BackendKind::Claude => directory.join("claude"),
+        };
         self.enable_agent_continuity_in(ConversationStore::new(directory), &workspace);
     }
 
@@ -333,6 +337,10 @@ impl super::Editor {
         let Some(peeked) = store.load(workspace) else {
             return;
         };
+        if peeked.conversation.backend != self.agent_manager.agents().kind() {
+            store.refuse(workspace);
+            return;
+        }
         match store.claim(workspace) {
             Ok(Claim::Owned) => {
                 // Read the record again now that this editor owns it: an owner
@@ -340,6 +348,11 @@ impl super::Editor {
                 let Some(saved) = store.load(workspace) else {
                     return;
                 };
+                if saved.conversation.backend != self.agent_manager.agents().kind() {
+                    store.release_all();
+                    store.refuse(workspace);
+                    return;
+                }
                 let compatible = saved.conversation.tool_contract_version
                     == crate::agent_conversation::AGENT_TOOL_CONTRACT_VERSION
                     && !saved.conversation.thread_id.is_empty()
@@ -388,7 +401,11 @@ impl super::Editor {
         workspace: &Path,
         conversation: &crate::agent_conversation::AgentConversationSnapshot,
     ) {
-        let key = super::scoped_plugin_storage_key_for_workspace("agent", "transcript", workspace);
+        let key = super::scoped_plugin_storage_key_for_workspace(
+            "agent",
+            super::provider_storage_key(conversation.backend, "agent", "transcript"),
+            workspace,
+        );
         let kept = self
             .preferences
             .plugin_storage("agent", &key)
