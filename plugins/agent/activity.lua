@@ -6,18 +6,22 @@ function M.activity(_, event)
     if not M.is_current_session(event.session_id) then
         return
     end
-    if util.kind(event.update) == "agent_thought_chunk" then
-        local update = event.update
+    local update = event.update
+    if type(update) ~= "table" then
+        return
+    end
+    local activity = util.text(update.activity)
+    if activity == "" then
+        activity = util.kind(update)
+    end
+    if activity == "thought" or activity == "agent_thought_chunk" then
         M.thought_activity(update)
-    elseif util.kind(event.update) == "tool_call" then
-        local update = event.update
+    elseif activity == "tool_call" or (activity == "tool" and update.phase == "started") then
         M.tool_activity(update)
-    elseif util.kind(event.update) == "tool_call_update" then
-        local update = event.update
+    elseif activity == "tool" or activity == "tool_call_update" then
         M.update_tool_activity(update)
-    elseif util.kind(event.update) == "plan" then
+    elseif activity == "plan" then
         M.set_phase("working", "Planning…")
-    else
     end
 end
 

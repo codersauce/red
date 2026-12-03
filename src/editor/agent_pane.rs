@@ -644,6 +644,14 @@ impl AgentPaneLifecycle {
                 .unwrap_or_default()
         };
         let session_id = text("session_id");
+        // Older restore notifications only carried a thread ID.
+        let restored_session = || {
+            if session_id.is_empty() {
+                text("thread_id")
+            } else {
+                session_id
+            }
+        };
         let turn_id = payload.get("turn_id").and_then(serde_json::Value::as_str);
         match event {
             // Adopt the thread the pane asked for, or one started for an idle pane.
@@ -689,11 +697,11 @@ impl AgentPaneLifecycle {
             // A prompt in the payload never reached Codex and is safe to retry.
             "agent:session_lost" => self.session_lost(!text("prompt").is_empty()),
             "agent:conversation_restore_pending" => {
-                self.restore_pending(text("thread_id"), text("cwd"))
+                self.restore_pending(restored_session(), text("cwd"))
             }
-            "agent:session_restored" => self.restored(text("thread_id")),
+            "agent:session_restored" => self.restored(restored_session()),
             "agent:conversation_resumable" => {
-                self.resumable(text("thread_id"), text("cwd"));
+                self.resumable(restored_session(), text("cwd"));
                 Vec::new()
             }
             "agent:session_restore_failed" => self.restore_failed(session_id),

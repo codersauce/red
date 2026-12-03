@@ -19,10 +19,18 @@ end
 
 red.on("agent:transcript_restored", M.transcript_restored)
 
-function M.shows_thread(thread_id)
+local function conversation_id(event)
+    local id = util.text(event.session_id)
+    if id == "" then
+        return util.text(event.thread_id)
+    end
+    return id
+end
+
+local function shows_session(session_id)
     -- A transcript saved by an earlier launch may be stale; Codex's copy wins.
-    return thread_id ~= ""
-        and util.text(red.state.session_id) == thread_id
+    return session_id ~= ""
+        and util.text(red.state.session_id) == session_id
         and #red.state.transcript_blocks > 0
         and red.state.resume_age == ""
 end
@@ -46,7 +54,7 @@ function M.conversation_restore_pending(_, event)
     red.state.model_info = event.model_info
     red.state.accepted_model = {}
     red.state.turn_model_info = {}
-    if M.shows_thread(event.thread_id) then
+    if shows_session(conversation_id(event)) then
         -- Codex stopped under us. Keep what streamed so far; the core marks a
         -- running turn as interrupted and the notice follows with the snapshot.
         red.state.codex_lost = true
@@ -75,12 +83,7 @@ function M.conversation_resumable(_, event)
     red.state.model_info = event.model_info
     red.state.accepted_model = {}
     red.state.turn_model_info = {}
-    M.load_conversation {
-        thread_id = event.thread_id,
-        cwd = event.cwd,
-        model_info = event.model_info,
-        items = event.items,
-    }
+    M.load_conversation(event)
     local age = util.text(event.age, "earlier")
     red.state.resume_hint = "Continuing · :AgentNew starts fresh"
     red.state.resume_age = age
@@ -105,10 +108,11 @@ function M.session_restored(_, event)
         red.state.resume_age = ""
     end
     -- Decided before naming the thread below, which would make it look shown.
-    local shown = M.shows_thread(event.thread_id)
+    local session_id = conversation_id(event)
+    local shown = shows_session(session_id)
     -- The thread's model follows in its own event, which can arrive before the
     -- pane state names the restored thread.
-    red.state.session_id = event.thread_id
+    red.state.session_id = session_id
     if not shown then
         local age = red.state.resume_age
         M.load_conversation(event)

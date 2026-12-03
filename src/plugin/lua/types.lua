@@ -156,3 +156,14 @@
 ---@field close fun(self: RedWatchHandle)
 
 ---@alias RedProcessHandler fun(ctx:Red, event:RedEventProcessId)
+
+---@class RedAgentActivityUpdate
+---@field activity "thought"|"tool"
+---@field phase "updated"|"started"|"finished"
+---@field session_update "agent_thought_chunk"|"tool_call"|"tool_call_update" Legacy discriminator.
+---@field tool_call_id? string
+---@field kind? string
+---@field title? string
+---@field full_title? string
+---@field status? "in_progress"|"completed"|"failed"|"cancelled"
+---@field detail? string
