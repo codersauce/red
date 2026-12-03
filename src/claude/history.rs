@@ -246,11 +246,7 @@ pub(super) fn sessions(config: &Path, query: SessionQuery) -> Result<SessionPage
         .collect::<Vec<_>>();
     files.sort_unstable_by(|a, b| b.cmp(a));
     let needle = query.query.trim().to_lowercase();
-    for (index, (modified, id)) in files.into_iter().enumerate() {
-        if index == LIST_LIMIT {
-            page.more = true;
-            break;
-        }
+    for (modified, id) in files {
         let Ok((file, heading)) = open(&path, &query.cwd, &id) else {
             continue;
         };
@@ -277,6 +273,10 @@ pub(super) fn sessions(config: &Path, query: SessionQuery) -> Result<SessionPage
                 });
             let Some(matched) = matched else { continue };
             snippet = matched;
+        }
+        if page.sessions.len() == LIST_LIMIT {
+            page.more = true;
+            break;
         }
         let date = chrono::DateTime::from_timestamp(modified as i64, 0)
             .map(|v| {
@@ -306,6 +306,36 @@ mod tests {
     use super::*;
     use crate::agent_backend::types::SessionScope;
     use serde_json::json;
+
+    #[test]
+    fn a_full_page_of_unrelated_sessions_cannot_hide_a_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("projects/workspace");
+        fs::create_dir_all(&dir).unwrap();
+        // With equal timestamps the IDs sort newest first, too.
+        for i in 0..=2 * LIST_LIMIT {
+            let id = Uuid::from_u128(i as u128 + 1).to_string();
+            let origin = if i > LIST_LIMIT { "cli" } else { "red" };
+            let text = if i == 0 { "older match" } else { "recent" };
+            let row = json!({"type":"user", "entrypoint":origin, "cwd":"workspace",
+                "sessionId":id, "message":{"content":text}});
+            fs::write(dir.join(format!("{id}.jsonl")), row.to_string()).unwrap();
+        }
+        let mut query = SessionQuery {
+            cwd: "workspace".into(),
+            scope: SessionScope::Red,
+            query: "older match".into(),
+            exclude_session_id: None,
+            search_contents: false,
+        };
+        let exact = sessions(tmp.path(), query.clone()).unwrap();
+        assert_eq!(exact.sessions.len(), 1);
+        assert!(!exact.more);
+        query.query.clear();
+        let all = sessions(tmp.path(), query).unwrap();
+        assert_eq!(all.sessions.len(), LIST_LIMIT);
+        assert!(all.more);
+    }
 
     #[test]
     fn only_same_workspace_red_turns_can_be_resumed_or_previewed() {
