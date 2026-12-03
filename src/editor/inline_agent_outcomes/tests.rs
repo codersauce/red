@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor::test_agent::AgentTestHandle;
 use crate::{agent_tools::EditorToolCall, lsp::LspManager};
 
 fn fixture(root: &Path) -> Editor {
@@ -76,7 +77,8 @@ async fn write(editor: &mut Editor, session: &str, path: &str, content: &str) ->
         .map_or(0, |index| editor.buffer_manager[index].revision());
     editor
         .test_run_agent_editor_tool(EditorToolRequest {
-            session_id: session.into(),
+            session_id: crate::agent_backend::ids::SessionId::from_raw(session.to_string()),
+            turn: None,
             call: EditorToolCall::WriteFile {
                 path: path.into(),
                 expected_revision: revision,
@@ -107,26 +109,14 @@ async fn inline_agent_receipts_follow_the_terminal_turn_status() {
         let root = tempfile::tempdir().unwrap();
         let mut editor = fixture(root.path());
         start(&mut editor, "agent", "turn-1");
-        let (bridge, worker) = CodexBridge::channel(std::num::NonZeroUsize::new(4).unwrap());
-        editor.agent_manager.set_bridge(bridge);
+        let agent = AgentTestHandle::install(&mut editor);
         if status == "completed" {
             editor.agent_manager.begin_stopping("agent");
-            worker
-                .send(CodexEvent::Cancelled {
-                    session_id: "agent".into(),
-                })
-                .await
-                .unwrap();
+            agent.emit_cancelled("agent");
             editor.test_service_background().await.unwrap();
             assert_eq!(outcome(&editor).state, InlineAgentState::Running);
         }
-        worker
-            .send(CodexEvent::Completed {
-                session_id: "agent".into(),
-                stop_reason: status.into(),
-            })
-            .await
-            .unwrap();
+        agent.emit_completed("agent", status);
         editor.test_service_background().await.unwrap();
         assert_eq!(outcome(&editor).state, expected, "{status}");
     }
@@ -169,22 +159,9 @@ async fn inline_agent_outcome_groups_real_writes_and_survives_completion_and_rec
         "user prefix\nold\n"
     );
     assert_eq!(outcome(&editor).files[0].edits[0].transaction_ids.len(), 2);
-    let (bridge, worker) = CodexBridge::channel(std::num::NonZeroUsize::new(4).unwrap());
-    editor.agent_manager.set_bridge(bridge);
-    worker
-        .send(CodexEvent::MessageCompleted {
-            session_id: "agent".into(),
-            text: "Updated both files.".into(),
-        })
-        .await
-        .unwrap();
-    worker
-        .send(CodexEvent::Completed {
-            session_id: "agent".into(),
-            stop_reason: "end_turn".into(),
-        })
-        .await
-        .unwrap();
+    let agent = AgentTestHandle::install(&mut editor);
+    agent.emit_message_completed("agent", "Updated both files.");
+    agent.emit_completed("agent", "end_turn");
     let mut frame = RenderBuffer::new(100, 30, &Style::default());
     let mut runtime = Runtime::new();
     editor

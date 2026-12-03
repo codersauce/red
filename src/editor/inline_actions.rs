@@ -168,19 +168,35 @@ impl Editor {
                         return Ok(std::ops::ControlFlow::Break(false));
                     }
                 };
-                let Some((scope, existing_session, retired_session)) =
-                    self.inline_assist.as_ref().map(|assist| {
-                        let reuse = range == assist.range && self.inline_target_matches(assist);
-                        (
-                            assist.scope.clone(),
-                            reuse.then(|| assist.session_id.clone()).flatten(),
-                            (!reuse).then(|| assist.session_id.clone()).flatten(),
-                        )
-                    })
-                else {
+                let Some(assist) = self.inline_assist.as_ref() else {
                     self.set_legacy_message(Some("inline assist is no longer active".to_string()));
                     return Ok(std::ops::ControlFlow::Break(false));
                 };
+                let scope = assist.scope.clone();
+                if !self.agent_manager.has_ended()
+                    && (range != assist.range || !self.inline_target_matches(assist))
+                {
+                    if let Some(id) = self
+                        .inline_assist
+                        .as_mut()
+                        .and_then(|a| a.session_id.take())
+                    {
+                        self.agent_manager.close_session(id);
+                    }
+                }
+                // Closing can discover a dead worker. Process its final events
+                // before registering new work so the pane can resume its own
+                // conversation and only the old inline jobs fail.
+                while self.agent_manager.has_ended() {
+                    let Some(event) = self.agent_manager.agents_mut().poll() else {
+                        break;
+                    };
+                    Box::pin(self.handle_agent_event(buffer, runtime, event)).await?;
+                }
+                let existing_session = self
+                    .inline_assist
+                    .as_ref()
+                    .and_then(|a| a.session_id.clone());
                 let mut context = match self.inline_assist_context(range) {
                     Ok(context) => context,
                     Err(error) => {
@@ -200,11 +216,6 @@ impl Editor {
                     self.render(buffer)?;
                     return Ok(std::ops::ControlFlow::Break(false));
                 }
-                if let Some(session_id) = retired_session {
-                    if let Some(bridge) = self.agent_manager.bridge() {
-                        let _ = bridge.try_send(CodexCommand::CloseSession { session_id });
-                    }
-                }
                 let revision = self.current_buffer().revision();
                 let expected_text = self.current_buffer().text_in_range(range);
                 let buffer_id = self.current_buffer().id();
@@ -217,7 +228,7 @@ impl Editor {
                     assist.session_id.clone_from(&existing_session);
                 }
                 let cwd = get_workspace_path();
-                if let Err(error) = self.ensure_agent_bridge(&cwd) {
+                if let Err(error) = self.ensure_agent(&cwd) {
                     self.inline_history.finish(
                         &request_id,
                         InlineTurnState::Failed,
@@ -231,25 +242,13 @@ impl Editor {
                     self.render(buffer)?;
                     return Ok(std::ops::ControlFlow::Break(false));
                 }
-                let command = existing_session.map_or_else(
-                    || CodexCommand::InlineAssist {
-                        request_id: request_id.clone(),
-                        cwd,
-                        prompt: prompt.clone(),
-                        context: context.clone(),
-                    },
-                    |session_id| CodexCommand::InlineAssistFollowup {
-                        request_id: request_id.clone(),
-                        session_id,
-                        prompt: prompt.clone(),
-                        context: context.clone(),
-                    },
+                let send_result = self.agent_send_inline_assist(
+                    &request_id,
+                    &cwd,
+                    existing_session,
+                    prompt,
+                    &context,
                 );
-                let send_result = if let Some(bridge) = self.agent_manager.bridge() {
-                    bridge.send(command).await
-                } else {
-                    Err(anyhow::anyhow!("Codex bridge is unavailable"))
-                };
                 if let Err(error) = send_result {
                     self.inline_history.finish(
                         &request_id,

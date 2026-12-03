@@ -1,5 +1,6 @@
-//! Strict editor-tool contract shared by Red and Codex dynamic tools.
+//! Strict editor-tool contract shared by Red and agent dynamic tools.
 
+use crate::agent_backend::ids::{SessionId, TurnId};
 use crate::unicode_utils::edits::{CoincidentInsertions, Replacement, ResolvedTextEdits};
 use husk_ast::source::{utf16_byte_ranges, PositionError};
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,8 @@ use tokio::{
 };
 
 #[async_trait]
-/// Editor operations exposed to bounded Codex dynamic tools.
-pub trait CodexToolHost: Send + 'static {
+/// Editor operations exposed to bounded agent dynamic tools.
+pub trait ToolHost: Send + 'static {
     /// Reads authoritative visible contents for one session.
     async fn read_file(
         &mut self,
@@ -52,7 +53,7 @@ pub trait CodexToolHost: Send + 'static {
                 start_line,
                 line_count,
             } => {
-                self.read_file(&request.session_id, &path, start_line, line_count)
+                self.read_file(request.session_id.as_str(), &path, start_line, line_count)
                     .await
             }
             EditorToolCall::WriteFile {
@@ -60,8 +61,13 @@ pub trait CodexToolHost: Send + 'static {
                 expected_revision,
                 content,
             } => {
-                self.write_file(&request.session_id, &path, expected_revision, content)
-                    .await
+                self.write_file(
+                    request.session_id.as_str(),
+                    &path,
+                    expected_revision,
+                    content,
+                )
+                .await
             }
             _ => self.editor_tool(request).await,
         }
@@ -426,12 +432,16 @@ pub enum EditorOpenTarget {
     Vertical,
 }
 
-/// One Codex editor-tool request tied to an active session.
+/// An editor-tool request from an agent session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct EditorToolRequest {
-    /// Active Codex session that owns the call.
-    pub session_id: String,
+    /// Active agent session that owns the call.
+    pub session_id: SessionId,
+    /// The turn that issued the call; `None` for inline and commit-message
+    /// conversations. Never on the wire.
+    #[serde(skip)]
+    pub turn: Option<TurnId>,
     /// Strictly parsed semantic operation.
     #[serde(flatten)]
     pub call: EditorToolCall,
@@ -441,7 +451,7 @@ pub struct EditorToolRequest {
 /// changes in its buffer.
 pub const USER_DECISION_TOOL_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Codex tool host that forwards all editor-aware reads and writes to Red's owner task.
+/// Agent tool host that forwards all editor-aware reads and writes to Red's owner task.
 #[derive(Debug, Clone)]
 pub struct EditorToolHost {
     sender: mpsc::Sender<PendingEditorTool>,
@@ -486,7 +496,7 @@ impl EditorToolHost {
 }
 
 #[async_trait]
-impl CodexToolHost for EditorToolHost {
+impl ToolHost for EditorToolHost {
     async fn read_file(
         &mut self,
         session_id: &str,
@@ -495,7 +505,8 @@ impl CodexToolHost for EditorToolHost {
         line_count: usize,
     ) -> anyhow::Result<Value> {
         self.editor_tool(EditorToolRequest {
-            session_id: session_id.to_string(),
+            session_id: SessionId::from_raw(session_id.to_string()),
+            turn: None,
             call: EditorToolCall::ReadFile {
                 path: path.to_string(),
                 start_line,
@@ -513,7 +524,8 @@ impl CodexToolHost for EditorToolHost {
         content: String,
     ) -> anyhow::Result<Value> {
         self.editor_tool(EditorToolRequest {
-            session_id: session_id.to_string(),
+            session_id: SessionId::from_raw(session_id.to_string()),
+            turn: None,
             call: EditorToolCall::WriteFile {
                 path: path.to_string(),
                 expected_revision,
@@ -982,7 +994,8 @@ mod tests {
     #[test]
     fn editor_tool_request_round_trips_the_flat_dynamic_tool_shape() {
         let request = EditorToolRequest {
-            session_id: "session-1".to_string(),
+            session_id: SessionId::from_raw("session-1".into()),
+            turn: None,
             call: EditorToolCall::GetEditorState {},
         };
         let encoded = serde_json::to_value(&request).unwrap();

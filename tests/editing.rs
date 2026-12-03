@@ -4,7 +4,10 @@ use common::{EditorHarness, LspEvent, MockLsp, RecordingLsp};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+#[cfg(unix)]
+use red::notification::{Notification, NotificationState, ProgressOutcome};
 use red::{
+    agent_backend::ids::SessionId,
     agent_tools::{
         EditorActionName, EditorOpenTarget, EditorPosition, EditorSelectionKind, EditorTextEdit,
         EditorToolCall, EditorToolRequest,
@@ -15,10 +18,7 @@ use red::{
     config::{Config, KeyAction, LanguageConfig, MatchitLanguageConfig},
     editor::{Action, Content, Editor, Mode, SearchDirection},
     lsp::LspClient,
-    notification::{
-        MessageAction, Notice, Notification, NotificationSource, NotificationState,
-        ProgressOutcome, Severity,
-    },
+    notification::{MessageAction, Notice, NotificationSource, Severity},
     plugin::{
         PanelConfig, PanelRow, PanelRowKind, PanelSegment, PanelSide, Runtime, TextPanelBlock,
         TextPanelBlockFormat, TextPanelBlockKind, TextPanelComposerConfig,
@@ -34,6 +34,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Builds a session id the way a persisted snapshot would.
+fn session(id: &str) -> SessionId {
+    serde_json::from_value(serde_json::Value::String(id.to_string())).unwrap()
+}
 
 static COMMAND_COMPLETION_CWD_LOCK: Mutex<()> = Mutex::new(());
 
@@ -397,7 +402,8 @@ async fn agent_editor_tools_navigate_select_and_apply_saved_unicode_edits() {
     let opened = harness
         .editor
         .test_run_agent_editor_tool(EditorToolRequest {
-            session_id: "session-1".to_string(),
+            session_id: session("session-1"),
+            turn: None,
             call: EditorToolCall::OpenFile {
                 path: "second.rs".to_string(),
                 line: 0,
@@ -414,7 +420,8 @@ async fn agent_editor_tools_navigate_select_and_apply_saved_unicode_edits() {
     let selected = harness
         .editor
         .test_run_agent_editor_tool(EditorToolRequest {
-            session_id: "session-1".to_string(),
+            session_id: session("session-1"),
+            turn: None,
             call: EditorToolCall::SelectText {
                 path: "second.rs".to_string(),
                 start: EditorPosition {
@@ -439,7 +446,8 @@ async fn agent_editor_tools_navigate_select_and_apply_saved_unicode_edits() {
     let applied = harness
         .editor
         .test_run_agent_editor_tool(EditorToolRequest {
-            session_id: "session-1".to_string(),
+            session_id: session("session-1"),
+            turn: None,
             call: EditorToolCall::ApplyEdits {
                 path: "second.rs".to_string(),
                 expected_revision: revision,
@@ -471,7 +479,8 @@ async fn agent_editor_tools_navigate_select_and_apply_saved_unicode_edits() {
     let created = harness
         .editor
         .test_run_agent_editor_tool(EditorToolRequest {
-            session_id: "session-1".to_string(),
+            session_id: session("session-1"),
+            turn: None,
             call: EditorToolCall::WriteFile {
                 path: "created.rs".to_string(),
                 expected_revision: 0,
@@ -490,7 +499,8 @@ async fn agent_editor_tools_navigate_select_and_apply_saved_unicode_edits() {
     let moved = harness
         .editor
         .test_run_agent_editor_tool(EditorToolRequest {
-            session_id: "session-1".to_string(),
+            session_id: session("session-1"),
+            turn: None,
             call: EditorToolCall::RunEditorAction {
                 action: EditorActionName::PreviousBuffer,
             },
@@ -501,7 +511,8 @@ async fn agent_editor_tools_navigate_select_and_apply_saved_unicode_edits() {
     let moved = harness
         .editor
         .test_run_agent_editor_tool(EditorToolRequest {
-            session_id: "session-1".to_string(),
+            session_id: session("session-1"),
+            turn: None,
             call: EditorToolCall::RunEditorAction {
                 action: EditorActionName::PreviousBuffer,
             },
@@ -526,7 +537,8 @@ async fn agent_editor_tools_reject_workspace_escape_and_stale_edits() {
     let escaped = harness
         .editor
         .test_run_agent_editor_tool(EditorToolRequest {
-            session_id: "session-1".to_string(),
+            session_id: session("session-1"),
+            turn: None,
             call: EditorToolCall::OpenFile {
                 path: "../outside.rs".to_string(),
                 line: 0,
@@ -541,7 +553,8 @@ async fn agent_editor_tools_reject_workspace_escape_and_stale_edits() {
     let stale = harness
         .editor
         .test_run_agent_editor_tool(EditorToolRequest {
-            session_id: "session-1".to_string(),
+            session_id: session("session-1"),
+            turn: None,
             call: EditorToolCall::ApplyEdits {
                 path: "main.rs".to_string(),
                 expected_revision: 999,
@@ -569,7 +582,8 @@ async fn agent_editor_tools_reject_workspace_escape_and_stale_edits() {
     let blocked = harness
         .editor
         .test_run_agent_editor_tool(EditorToolRequest {
-            session_id: "session-1".to_string(),
+            session_id: session("session-1"),
+            turn: None,
             call: EditorToolCall::OpenFile {
                 path: ".env".to_string(),
                 line: 0,
@@ -613,7 +627,8 @@ async fn agent_editor_navigation_preserves_a_focused_conversation_composer() {
     let state = harness
         .editor
         .test_run_agent_editor_tool(EditorToolRequest {
-            session_id: "session-1".to_string(),
+            session_id: session("session-1"),
+            turn: None,
             call: EditorToolCall::OpenFile {
                 path: "second.rs".to_string(),
                 line: 0,
@@ -3496,6 +3511,7 @@ fn command_completion_temp_dir(name: &str) -> (PathBuf, CurrentDirGuard) {
     (root, guard)
 }
 
+#[cfg(unix)]
 async fn wait_for_shell_command(harness: &mut EditorHarness) -> Notification {
     let result = tokio::time::timeout(Duration::from_secs(15), async {
         loop {

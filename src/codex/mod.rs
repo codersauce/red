@@ -21,7 +21,7 @@ use std::{
 use crate::workspace_access::read_workspace_file;
 use crate::workspace_access::validate_workspace_root;
 
-pub use crate::agent_tools::CodexToolHost;
+pub use crate::agent_tools::ToolHost as CodexToolHost;
 use anyhow::{Context, Result};
 #[cfg(all(test, unix))]
 use async_trait::async_trait;
@@ -35,14 +35,20 @@ use tokio::{
     time::timeout,
 };
 
+mod backend;
 #[cfg(test)]
 pub(crate) mod golden_support;
 mod history;
 mod models;
+#[cfg(test)]
+mod payload_goldens;
 mod sessions;
 mod tool_error;
 mod translate;
 
+pub use backend::CodexBackend;
+
+use crate::agent_backend::ids::TurnId;
 use crate::agent_backend::types::{
     Activity, ModelInfo, ModelQuery, ModelResult, ModelSelection, RestoredHistory, SessionPage,
     SessionPreview, SessionQuery,
@@ -57,11 +63,11 @@ use crate::config::AgentCodexFeature;
 use crate::inline_assist::InlineAssistResult;
 use crate::inline_context::InlineContextCall;
 
+const TOOL_CONTENT_BYTES: usize = 960 * 1024;
 const APP_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// JSON-RPC error code Red reports for a frame it discarded as too large.
 const FRAME_TOO_LARGE_CODE: i64 = -32099;
 const STDERR_TAIL_BYTES: usize = 32 * 1024;
-const TOOL_CONTENT_BYTES: usize = 960 * 1024;
 const MAX_FILES: usize = 4096;
 #[cfg(unix)]
 const MAX_MATCHES: usize = 200;
@@ -220,6 +226,8 @@ pub enum CodexCommand {
     Prompt {
         /// Red session identifier.
         session_id: String,
+        /// Red's id for the turn this prompt starts.
+        turn: TurnId,
         /// User prompt.
         text: String,
     },
@@ -227,6 +235,8 @@ pub enum CodexCommand {
     PromptWithContext {
         /// Red session identifier.
         session_id: String,
+        /// Red's id for the turn this prompt starts.
+        turn: TurnId,
         /// User prompt.
         text: String,
         /// Active document URI.
@@ -243,13 +253,6 @@ pub enum CodexCommand {
     CloseSession {
         /// Red session identifier.
         session_id: String,
-    },
-    /// Resolves a surfaced permission request with an exact offered choice.
-    PermissionResponse {
-        /// App-server request identifier.
-        request_id: String,
-        /// Selected option, or `None` for denial/cancellation.
-        option_id: Option<String>,
     },
 }
 
@@ -350,6 +353,12 @@ pub enum CodexEvent {
         /// Final text returned by `item/completed`.
         text: String,
     },
+    /// The app-server accepted the prompt of a turn Red started: its
+    /// `turn/start` response named the turn.
+    TurnAccepted {
+        /// Owning session.
+        session_id: String,
+    },
     /// Structured activity update for tool and reasoning presentation.
     Activity {
         /// Owning session.
@@ -377,17 +386,6 @@ pub enum CodexEvent {
         /// User-facing failure description.
         message: String,
     },
-    /// App-server requested a user choice that Red can safely surface.
-    PermissionRequested {
-        /// App-server request identifier.
-        request_id: String,
-        /// Owning session.
-        session_id: String,
-        /// Descriptive tool-call payload.
-        tool_call: Value,
-        /// Exact selectable options supplied by the app-server.
-        options: Value,
-    },
     /// Session or worker operation failed.
     Failed {
         /// Owning session when the failure can be attributed.
@@ -397,23 +395,25 @@ pub enum CodexEvent {
     },
 }
 
-/// Editor-side bounded command sender and non-blocking event receiver.
+/// Editor-side command sender and non-blocking event receiver. Commands are
+/// never refused for lack of room, so sending one never waits.
 pub struct CodexBridge {
-    commands: mpsc::Sender<CodexCommand>,
+    commands: mpsc::UnboundedSender<CodexCommand>,
     events: mpsc::Receiver<CodexEvent>,
 }
 
-/// Worker-side bounded command receiver and event sender.
+/// Worker-side command receiver and event sender.
 pub struct CodexBridgeWorker {
-    commands: mpsc::Receiver<CodexCommand>,
+    commands: mpsc::UnboundedReceiver<CodexCommand>,
     events: mpsc::Sender<CodexEvent>,
 }
 
 impl CodexBridge {
     #[must_use]
-    /// Creates paired editor and worker endpoints with the supplied non-zero capacity.
+    /// Creates paired editor and worker endpoints. `capacity` bounds the
+    /// event channel only; the command channel is unbounded.
     pub fn channel(capacity: NonZeroUsize) -> (Self, CodexBridgeWorker) {
-        let (commands, command_rx) = mpsc::channel(capacity.get());
+        let (commands, command_rx) = mpsc::unbounded_channel();
         let (event_tx, events) = mpsc::channel(capacity.get());
         (
             Self { commands, events },
@@ -424,19 +424,18 @@ impl CodexBridge {
         )
     }
 
-    /// Sends a command with backpressure.
+    /// Sends a command. The command channel is unbounded, so this never waits.
     pub async fn send(&self, command: CodexCommand) -> Result<()> {
         self.commands
             .send(command)
-            .await
-            .context("Codex command channel is closed")
+            .map_err(|_| anyhow::anyhow!("Codex command channel is closed"))
     }
 
-    /// Attempts to send a command without waiting for channel capacity.
+    /// Sends a command without waiting.
     pub fn try_send(&self, command: CodexCommand) -> Result<()> {
         self.commands
-            .try_send(command)
-            .context("Codex command channel is unavailable")
+            .send(command)
+            .map_err(|_| anyhow::anyhow!("Codex command channel is unavailable"))
     }
 
     /// Returns the next ready worker event without blocking.
@@ -471,6 +470,8 @@ struct Session {
     model_info: Option<ModelInfo>,
     cwd: PathBuf,
     active_turn: Option<String>,
+    /// Red's id for the turn behind `active_turn`.
+    red_turn: Option<TurnId>,
     pending_interrupt_turn_id: Option<String>,
     cancelled: Arc<AtomicBool>,
     allow_sensitive_paths: bool,
@@ -608,7 +609,8 @@ enum InternalEvent {
     },
 }
 
-/// Starts a bounded Codex app-server worker and returns its editor bridge.
+/// Starts a Codex app-server worker and returns its editor bridge. `capacity`
+/// bounds the event channel.
 pub fn start_codex(
     spec: CodexProcessSpec,
     host: impl CodexToolHost,
@@ -622,7 +624,7 @@ pub fn start_codex(
 async fn run<H: CodexToolHost>(
     spec: CodexProcessSpec,
     host: H,
-    mut commands: mpsc::Receiver<CodexCommand>,
+    mut commands: mpsc::UnboundedReceiver<CodexCommand>,
     events: mpsc::Sender<CodexEvent>,
 ) -> Result<()> {
     let policy = spec.policy.clone();
@@ -1054,6 +1056,7 @@ async fn handle_command(
             }
             start_turn(
                 session_id,
+                None,
                 inline_input(&prompt, &context),
                 input,
                 events,
@@ -1116,9 +1119,14 @@ async fn handle_command(
             )
             .await?;
         }
-        CodexCommand::Prompt { session_id, text } => {
+        CodexCommand::Prompt {
+            session_id,
+            turn,
+            text,
+        } => {
             start_turn(
                 session_id,
+                Some(turn),
                 json!([{"type": "text", "text": text}]),
                 input,
                 events,
@@ -1130,12 +1138,14 @@ async fn handle_command(
         }
         CodexCommand::PromptWithContext {
             session_id,
+            turn,
             text,
             uri,
             context,
         } => {
             start_turn(
                 session_id,
+                Some(turn),
                 json!([
                     {"type": "text", "text": text},
                     {
@@ -1160,7 +1170,6 @@ async fn handle_command(
         CodexCommand::CloseSession { session_id } => {
             stop_session(session_id, true, input, events, pending, sessions, next_id).await?;
         }
-        CodexCommand::PermissionResponse { .. } => {}
     }
     Ok(())
 }
@@ -1186,8 +1195,10 @@ async fn start_thread_request(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_turn(
     session_id: String,
+    turn: Option<TurnId>,
     input_items: Value,
     input: &mut (impl AsyncWrite + Unpin),
     events: &mpsc::Sender<CodexEvent>,
@@ -1218,6 +1229,7 @@ async fn start_turn(
             .ok();
         return Ok(());
     }
+    session.red_turn = turn;
     session.cancelled = Arc::new(AtomicBool::new(false));
     session.pending_interrupt_turn_id = None;
     if let SessionKind::Inline { result, .. } = &mut session.kind {
@@ -1517,6 +1529,7 @@ async fn handle_message<H: CodexToolHost>(
                 if session.active_turn.as_deref() == Some(turn_id) {
                     let was_cancelled = session.cancelled.swap(true, Ordering::Relaxed);
                     session.active_turn = None;
+                    session.red_turn = None;
                     session.pending_interrupt_turn_id = None;
                     completed_event = Some(match &mut session.kind {
                         SessionKind::Agent => CodexEvent::Completed {
@@ -1954,6 +1967,7 @@ async fn handle_response(
                         model_info: translate::model_info(&message["result"]),
                         cwd,
                         active_turn: None,
+                        red_turn: None,
                         pending_interrupt_turn_id: None,
                         cancelled: Arc::new(AtomicBool::new(false)),
                         allow_sensitive_paths: policy.allow_sensitive_paths,
@@ -2053,6 +2067,7 @@ async fn handle_response(
                             .ok();
                         start_turn(
                             session_id,
+                            None,
                             turn_input.expect("inline launch stores turn input"),
                             input,
                             events,
@@ -2065,6 +2080,7 @@ async fn handle_response(
                     None => {
                         start_turn(
                             session_id,
+                            None,
                             turn_input.expect("commit-message launch stores turn input"),
                             input,
                             events,
@@ -2106,7 +2122,16 @@ async fn handle_response(
                 }
                 return Ok(());
             };
+            let accepted = !turn_id.is_empty() && session.red_turn.is_some();
             session.active_turn = Some(turn_id);
+            if accepted {
+                events
+                    .send(CodexEvent::TurnAccepted {
+                        session_id: session_id.clone(),
+                    })
+                    .await
+                    .ok();
+            }
             if session.cancelled.load(Ordering::Relaxed) {
                 interrupt_active_turn(&session_id, input, pending, sessions, next_id).await?;
             }
@@ -2268,13 +2293,15 @@ async fn dispatch_turn_tool<H: CodexToolHost>(
     host: &Mutex<H>,
     cancelled: &Arc<AtomicBool>,
     session_id: &str,
+    turn: Option<TurnId>,
     call: EditorToolCall,
 ) -> Result<Value> {
     let mut host = host.lock().await;
     anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "inactive Codex turn");
     host.editor_tool_for_turn(
         EditorToolRequest {
-            session_id: session_id.to_string(),
+            session_id: crate::agent_backend::ids::SessionId::from_raw(session_id.to_string()),
+            turn,
             call,
         },
         Arc::clone(cancelled),
@@ -2329,6 +2356,7 @@ async fn handle_tool_call<H: CodexToolHost>(
         return send_tool_error(input, id, &tool, &error_context, "inactive Codex turn").await;
     }
     let allow_sensitive_paths = session.allow_sensitive_paths;
+    let turn = session.red_turn;
     let inline_call = if let SessionKind::Inline {
         request_id,
         result: pending_result,
@@ -2391,7 +2419,7 @@ async fn handle_tool_call<H: CodexToolHost>(
     tokio::spawn(async move {
         let started_at = Instant::now();
         let result = timeout(tool_timeout, async {
-            let dispatch = |call| dispatch_turn_tool(host.as_ref(), &cancelled, &session_id, call);
+            let dispatch = |call| dispatch_turn_tool(host.as_ref(), &cancelled, &session_id, turn, call);
             if let Some(call) = inline_call {
                 return dispatch(call).await;
             }
@@ -2955,64 +2983,13 @@ fn required_string<'a>(arguments: &'a Value, name: &str) -> Result<&'a str> {
         .with_context(|| format!("missing string argument {name}"))
 }
 
-#[must_use]
-pub fn find_executable(command: &str) -> Option<PathBuf> {
-    let command = Path::new(command);
-    if command.components().count() > 1 {
-        return is_executable(command).then(|| command.to_path_buf());
-    }
-    std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path).find_map(|directory| find_in_directory(&directory, command))
-    })
-}
-
-#[cfg(not(windows))]
-fn find_in_directory(directory: &Path, command: &Path) -> Option<PathBuf> {
-    let candidate = directory.join(command);
-    is_executable(&candidate).then_some(candidate)
-}
-
-#[cfg(windows)]
-fn find_in_directory(directory: &Path, command: &Path) -> Option<PathBuf> {
-    let candidate = directory.join(command);
-    if is_executable(&candidate) {
-        return Some(candidate);
-    }
-    if candidate.extension().is_some() {
-        return None;
-    }
-    std::env::var("PATHEXT")
-        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
-        .split(';')
-        .filter(|extension| !extension.is_empty())
-        .map(|extension| directory.join(format!("{}{}", command.to_string_lossy(), extension)))
-        .find(|path| is_executable(path))
-}
-
-fn is_executable(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 #[cfg(all(test, unix))]
 mod tests {
-    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    use std::os::unix::fs::symlink;
 
     use super::*;
+    use crate::agent_backend::ids::SessionId;
+    use crate::agent_tools::EditorToolRequest;
 
     struct InlineReadHost(Arc<StdMutex<Vec<EditorToolRequest>>>);
 
@@ -3093,6 +3070,7 @@ mod tests {
                 model_info: None,
                 cwd: PathBuf::from("/workspace"),
                 active_turn: Some("turn".into()),
+                red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 allow_sensitive_paths: false,
@@ -3143,6 +3121,7 @@ mod tests {
                 model_info: None,
                 cwd: PathBuf::from("/workspace"),
                 active_turn: Some("turn".into()),
+                red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 allow_sensitive_paths: false,
@@ -3156,6 +3135,7 @@ mod tests {
 
         start_turn(
             "agent".into(),
+            None,
             json!([{"type": "text", "text": "follow-up"}]),
             &mut output,
             &events,
@@ -3273,6 +3253,7 @@ mod tests {
                 model_info: None,
                 cwd: PathBuf::from("/workspace"),
                 active_turn: Some("first".into()),
+                red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 allow_sensitive_paths: false,
@@ -3324,6 +3305,7 @@ mod tests {
         ));
         start_turn(
             "agent".into(),
+            None,
             json!([{"type": "text", "text": "second"}]),
             &mut output,
             &events,
@@ -3359,6 +3341,7 @@ mod tests {
                 model_info: None,
                 cwd: PathBuf::from("/workspace"),
                 active_turn: None,
+                red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 allow_sensitive_paths: false,
@@ -3396,6 +3379,7 @@ mod tests {
                 model_info: None,
                 cwd: PathBuf::from("/workspace"),
                 active_turn: None,
+                red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 allow_sensitive_paths: false,
@@ -3409,6 +3393,7 @@ mod tests {
 
         start_turn(
             "agent".into(),
+            None,
             json!([{"type": "text", "text": "edit main.rs"}]),
             &mut output,
             &events,
@@ -3517,6 +3502,7 @@ mod tests {
                 model_info: None,
                 cwd: PathBuf::from("/workspace"),
                 active_turn: Some("turn".into()),
+                red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 allow_sensitive_paths: false,
@@ -3615,6 +3601,7 @@ mod tests {
                 model_info: None,
                 cwd: PathBuf::from("/workspace"),
                 active_turn: None,
+                red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 allow_sensitive_paths: false,
@@ -3674,6 +3661,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn turn_start_response_reports_acceptance_only_for_turns_red_started() {
+        let session = |red_turn| Session {
+            model_info: None,
+            cwd: PathBuf::from("/workspace"),
+            active_turn: None,
+            red_turn,
+            pending_interrupt_turn_id: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            allow_sensitive_paths: false,
+            kind: SessionKind::Agent,
+        };
+        let mut sessions = HashMap::from([
+            ("red".to_string(), session(Some(TurnId::mint()))),
+            ("other".to_string(), session(None)),
+        ]);
+        let (events, mut received) = mpsc::channel(4);
+        let turn_start = |session_id: &str| Pending::Turn {
+            session_id: session_id.to_string(),
+        };
+        let mut pending = HashMap::from([
+            ("other-start".to_string(), turn_start("other")),
+            ("empty-start".to_string(), turn_start("red")),
+            ("red-start".to_string(), turn_start("red")),
+        ]);
+        let mut output = Vec::new();
+        let mut next_id = 0;
+
+        // A turn Red did not start, and a response that names no turn, are
+        // not acceptances.
+        for (request, turn) in [
+            ("other-start", "t0"),
+            ("empty-start", ""),
+            ("red-start", "t1"),
+        ] {
+            handle_response(
+                json!({"id": request, "result": {"turn": {"id": turn}}}),
+                &mut output,
+                &events,
+                &mut pending,
+                &mut sessions,
+                &mut next_id,
+                &AgentRuntimePolicy::default(),
+            )
+            .await
+            .unwrap();
+        }
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(CodexEvent::TurnAccepted { session_id }) if session_id == "red"
+        ));
+        assert!(received.try_recv().is_err());
+        assert_eq!(sessions["red"].active_turn.as_deref(), Some("t1"));
+    }
+
+    #[tokio::test]
     async fn inline_context_worker_allows_reads_but_never_editor_writes_or_extra_results() {
         let calls = Arc::new(StdMutex::new(Vec::new()));
         let host = Arc::new(Mutex::new(InlineReadHost(Arc::clone(&calls))));
@@ -3683,6 +3726,7 @@ mod tests {
                 model_info: None,
                 cwd: PathBuf::from("/workspace"),
                 active_turn: Some("turn".into()),
+                red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 allow_sensitive_paths: false,
@@ -3864,6 +3908,7 @@ mod tests {
 
     #[tokio::test]
     async fn directory_tool_routes_through_the_editor_owner() {
+        let turn = TurnId::mint();
         let calls = Arc::new(StdMutex::new(Vec::new()));
         let host = Arc::new(Mutex::new(InlineReadHost(Arc::clone(&calls))));
         let mut sessions = HashMap::from([(
@@ -3872,6 +3917,7 @@ mod tests {
                 model_info: None,
                 cwd: PathBuf::from("/workspace"),
                 active_turn: Some("turn".into()),
+                red_turn: Some(turn),
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 allow_sensitive_paths: false,
@@ -3895,7 +3941,8 @@ mod tests {
         assert_eq!(
             calls.lock().unwrap()[0],
             EditorToolRequest {
-                session_id: "agent".to_string(),
+                session_id: SessionId::from_raw("agent".to_string()),
+                turn: Some(turn),
                 call: EditorToolCall::CreateDirectory {
                     path: "go/examples".to_string()
                 },
@@ -3913,6 +3960,7 @@ mod tests {
                 model_info: None,
                 cwd: PathBuf::from("/workspace"),
                 active_turn: Some("turn".into()),
+                red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 allow_sensitive_paths: false,
@@ -4009,6 +4057,7 @@ mod tests {
                 model_info: None,
                 cwd: PathBuf::from("/workspace"),
                 active_turn: Some("turn".into()),
+                red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 allow_sensitive_paths: false,
@@ -4138,16 +4187,6 @@ mod tests {
         let error = search_files(&root, "needle", &AtomicBool::new(false), false).unwrap_err();
 
         assert!(error.to_string().contains("symlink"));
-    }
-
-    #[test]
-    fn executable_discovery_rejects_non_executable_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let command = directory.path().join("codex");
-        std::fs::write(&command, "not executable").unwrap();
-        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        assert!(find_executable(command.to_str().unwrap()).is_none());
     }
 
     #[test]
@@ -4290,6 +4329,7 @@ mod tests {
                 model_info: None,
                 cwd: PathBuf::from("/workspace"),
                 active_turn: None,
+                red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 allow_sensitive_paths: false,

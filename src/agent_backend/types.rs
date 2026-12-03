@@ -127,7 +127,7 @@ pub enum SessionScope {
 }
 
 /// A request for the saved-session picker.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionQuery {
     pub cwd: PathBuf,
     pub scope: SessionScope,
@@ -279,4 +279,24 @@ pub enum ToolStatus {
     Completed,
     Failed,
     Cancelled,
+}
+
+/// A prompt and its optional editor context as sent to the backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    /// Message to send, which can include the Agent pane's recovery instructions.
+    pub text: String,
+    /// The document the person was looking at, when the prompt should see it.
+    pub context: Option<EditorContext>,
+    /// Optional separate recap. The Agent pane currently includes its recap in `text`.
+    pub recap: Option<String>,
+}
+
+/// Bounded editor context sent along with a prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorContext {
+    /// URI of the active document.
+    pub uri: String,
+    /// Bounded excerpt of its contents.
+    pub text: String,
 }

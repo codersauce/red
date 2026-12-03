@@ -7,6 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use red::agent_backend::ids::TurnId;
 use red::agent_backend::types::RestoredItem;
 use red::{
     agent_tools::EditorToolRequest,
@@ -813,6 +814,7 @@ async fn direct_app_server_streams_and_routes_writes_to_the_host() {
     bridge
         .send(CodexCommand::PromptWithContext {
             session_id,
+            turn: TurnId::mint(),
             text: "update the file".to_string(),
             uri: "red-buffer://active".to_string(),
             context: "unsaved editor text".to_string(),
@@ -1195,6 +1197,7 @@ async fn direct_app_server_lists_and_changes_conversation_models() {
     bridge
         .send(CodexCommand::Prompt {
             session_id: "model-thread".into(),
+            turn: TurnId::mint(),
             text: "keep working".into(),
         })
         .await
@@ -1212,6 +1215,9 @@ async fn direct_app_server_lists_and_changes_conversation_models() {
         })
         .await
         .unwrap();
+    assert!(
+        matches!(next_event(&mut bridge, &mut task).await, CodexEvent::TurnAccepted { session_id } if session_id == "model-thread")
+    );
     assert!(
         matches!(next_event(&mut bridge, &mut task).await, CodexEvent::SessionModelChanged { session_id, model_info } if session_id == "model-thread" && model_info.model == "second" && model_info.provider.as_deref() == Some("test-provider") && model_info.effort.as_deref() == Some("low"))
     );

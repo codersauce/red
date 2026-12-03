@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor::test_agent::AgentTestHandle;
 use crate::{inline_assist::InlineCommentInput, lsp::LspManager};
 
 fn editor(text: &str) -> Editor {
@@ -201,16 +202,8 @@ async fn inline_draft_close_can_edit_save_or_delete_without_losing_prior_results
 async fn inline_foreground_exact_code_result_auto_applies_as_unsaved_transaction() {
     let mut editor = editor("alpha\nbeta\n");
     start(&mut editor, "first", Some("one"), range(0, 1));
-    let (bridge, worker) = CodexBridge::channel(std::num::NonZeroUsize::new(2).unwrap());
-    editor.agent_manager.set_bridge(bridge);
-    worker
-        .send(CodexEvent::InlineResult {
-            request_id: "one".into(),
-            session_id: "provider-one".into(),
-            result: result(Some("ALPHA\n")),
-        })
-        .await
-        .unwrap();
+    let agent = AgentTestHandle::install(&mut editor);
+    agent.emit_inline_result("one", "provider-one", result(Some("ALPHA\n")));
     editor
         .service_background(
             &mut RenderBuffer::new(100, 30, &Style::default()),
@@ -242,16 +235,8 @@ async fn inline_foreground_code_result_can_require_request_bound_review() {
     let mut editor = editor("alpha\nbeta\n");
     editor.config.agent.auto_apply_inline_edits = false;
     start(&mut editor, "first", Some("one"), range(0, 1));
-    let (bridge, worker) = CodexBridge::channel(std::num::NonZeroUsize::new(2).unwrap());
-    editor.agent_manager.set_bridge(bridge);
-    worker
-        .send(CodexEvent::InlineResult {
-            request_id: "one".into(),
-            session_id: "provider-one".into(),
-            result: result(Some("ALPHA\n")),
-        })
-        .await
-        .unwrap();
+    let agent = AgentTestHandle::install(&mut editor);
+    agent.emit_inline_result("one", "provider-one", result(Some("ALPHA\n")));
     editor
         .service_background(
             &mut RenderBuffer::new(100, 30, &Style::default()),
@@ -301,14 +286,7 @@ async fn inline_foreground_code_result_can_require_request_bound_review() {
     assert!(editor.current_buffer().is_dirty());
 
     start(&mut editor, "second", Some("two"), range(1, 2));
-    worker
-        .send(CodexEvent::InlineResult {
-            request_id: "two".into(),
-            session_id: "provider-two".into(),
-            result: result(Some("BETA\n")),
-        })
-        .await
-        .unwrap();
+    agent.emit_inline_result("two", "provider-two", result(Some("BETA\n")));
     editor
         .service_background(
             &mut RenderBuffer::new(100, 30, &Style::default()),
@@ -423,6 +401,84 @@ async fn inline_stale_result_is_retained_and_recheck_uses_tracked_source() {
     editor.replace_range(range(1, 2), "");
     assert!(editor.commit_transaction(editor.cursor_snapshot()));
     assert!(editor.inline_submission_target().is_err());
+}
+
+#[tokio::test]
+async fn inline_followup_survives_a_worker_lost_before_restart() {
+    use crate::agent_conversation::AgentConversationSnapshot;
+    use crate::editor::test_agent::AgentCommand;
+
+    for (changed, saved_pane) in [(true, false), (true, true), (false, true)] {
+        let mut editor = editor("alpha\nbeta\n");
+        editor.current_buffer_mut().file = None;
+        start(&mut editor, "first", Some("one"), range(0, 1));
+        let agent = AgentTestHandle::install(&mut editor);
+        agent.emit_inline_result("one", "provider-one", result(None));
+        editor.test_service_background().await.unwrap();
+        action(&mut editor, Action::RefineInlineAssist).await;
+
+        let contract = editor.agent_manager.agents().contract().get();
+        if saved_pane {
+            let mut snapshot =
+                AgentConversationSnapshot::new("pane", get_workspace_path().to_string_lossy());
+            snapshot.tool_contract_version = contract;
+            editor.agent_manager.restore_conversation(snapshot);
+            editor
+                .agent_pane
+                .observe("agent:session_created", &json!({"session_id": "pane"}));
+            agent.open_session();
+        }
+        if changed {
+            editor.begin_transaction("insert above");
+            editor.replace_range(TextRange::insertion(TextPosition::new(0, 0)), "new\n");
+            assert!(editor.commit_transaction(editor.cursor_snapshot()));
+            agent.fail_next_gone("worker exited while closing the old inline session");
+        } else {
+            editor.agent_manager.mark_session_active("pane");
+            editor
+                .agent_manager
+                .set_turn_id("pane", agent.turn_of("pane").to_string());
+            agent.emit_update("pane", "last buffered text");
+            agent.lose("worker exited before the follow-up");
+        }
+        action(&mut editor, Action::SubmitInlineAssist("Recheck".into())).await;
+        editor.test_service_background().await.unwrap();
+        if saved_pane {
+            if !changed {
+                let conversation = editor.agent_manager.conversation_snapshot().unwrap();
+                assert_eq!(
+                    conversation.items.last().unwrap().text,
+                    "last buffered text"
+                );
+            }
+            assert_eq!(
+                editor.agent_pane.snapshot().session_id.as_deref(),
+                Some("pane")
+            );
+            assert!(agent.commands().contains(&AgentCommand::Restore {
+                session: "pane".into(),
+                contract: Some(contract),
+            }));
+        }
+        assert_eq!(popup(&editor), InlineAssistPopupState::Working);
+        assert_eq!(
+            editor.agent_manager.root(),
+            Some(get_workspace_path().as_path())
+        );
+        let assist = editor.inline_assist.as_ref().unwrap();
+        assert!(assist.session_id.is_none());
+        let request = assist.request_id.clone().unwrap();
+        assert_eq!(
+            editor.inline_history.turn(&request).unwrap().state,
+            InlineTurnState::Pending
+        );
+        agent.emit_inline_result(&request, "provider-two", result(None));
+        editor.test_service_background().await.unwrap();
+        assert_eq!(
+            editor.inline_history.turn(&request).unwrap().state,
+            InlineTurnState::Completed
+        );
+    }
 }
 
 #[tokio::test]

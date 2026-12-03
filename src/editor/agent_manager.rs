@@ -1,4 +1,4 @@
-//! Agent manager sub-controller for Codex AI app-server integration and tool channels.
+//! Agent manager sub-controller for the agent backend and the editor's tool channel.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -6,20 +6,24 @@ use std::{
     time::Instant,
 };
 
-use super::{CallbackKind, RequestId};
 use crate::{
+    agent_backend::{
+        backend::AgentBackend,
+        ids::{SessionId, TurnId},
+    },
     agent_conversation::{AgentAnnotationRecord, AgentConversationSnapshot},
-    agent_tools::{PendingEditorTool, PendingEditorToolResponse},
-    codex::CodexBridge,
+    agent_tools::{
+        EditorToolReply, EditorToolRequest, PendingEditorTool, PendingEditorToolResponse,
+    },
 };
 
-/// Encapsulates background AI agent task state, active turn metrics, and tool channels.
-#[derive(Default)]
+/// Encapsulates the agent backend, active turn metrics, and the tool channel.
 pub struct AgentManager {
-    bridge: Option<CodexBridge>,
-    task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    agents: Box<dyn AgentBackend>,
     root: Option<PathBuf>,
-    tool_requests: Option<tokio::sync::mpsc::Receiver<PendingEditorTool>>,
+    /// Tool calls from the agent, for the editor's whole lifetime. A lost agent
+    /// leaves it open: the next one reuses it through the same tool host.
+    tool_requests: tokio::sync::mpsc::Receiver<PendingEditorTool>,
     playback_tool: Option<PendingEditorTool>,
     playback_ready_at: Option<Instant>,
     playback_response: Option<PendingEditorToolResponse>,
@@ -28,8 +32,6 @@ pub struct AgentManager {
     turn_phases: HashMap<String, AgentTurnPhase>,
     active_turn_ids: HashMap<String, String>,
     turn_started_at: HashMap<String, Instant>,
-    callbacks: HashMap<RequestId, CallbackKind>,
-    model_only_bridge: bool,
     next_model: Option<crate::agent_backend::types::ModelSelection>,
     conversation: Option<AgentConversationSnapshot>,
     /// Bumped on every change to `conversation`, so the editor can tell when the
@@ -57,45 +59,82 @@ pub struct QueuedAgentPrompt {
 }
 
 impl AgentManager {
-    /// Creates a new, empty AgentManager instance.
-    pub fn new() -> Self {
-        Self::default()
+    /// Creates a manager over `agents`, whose tool calls arrive on `tool_requests`.
+    pub fn new(
+        agents: Box<dyn AgentBackend>,
+        tool_requests: tokio::sync::mpsc::Receiver<PendingEditorTool>,
+    ) -> Self {
+        Self {
+            agents,
+            root: None,
+            tool_requests,
+            playback_tool: None,
+            playback_ready_at: None,
+            playback_response: None,
+            playback_response_ready_at: None,
+            turn_phases: HashMap::new(),
+            active_turn_ids: HashMap::new(),
+            turn_started_at: HashMap::new(),
+            next_model: None,
+            conversation: None,
+            conversation_revision: 0,
+            forgotten_conversations: HashSet::new(),
+            queued_prompts: HashMap::new(),
+        }
     }
 
-    /// Returns `true` if a Codex bridge connection is currently attached.
-    pub fn has_bridge(&self) -> bool {
-        self.bridge.is_some()
+    /// A manager over a scripted backend that nothing drives, for unit tests.
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        let (agents, _script) = crate::agent_backend::testing::open_scripted();
+        Self::new(agents, tokio::sync::mpsc::channel(1).1)
     }
 
-    pub fn bridge(&self) -> Option<&CodexBridge> {
-        self.bridge.as_ref()
+    /// Swaps the backend, so tests can script it.
+    #[cfg(test)]
+    pub fn replace_agents(&mut self, agents: Box<dyn AgentBackend>) {
+        self.agents = agents;
     }
 
-    pub fn bridge_mut(&mut self) -> Option<&mut CodexBridge> {
-        self.bridge.as_mut()
+    /// Swaps the channel editor tool calls arrive on, so tests can send some.
+    #[cfg(test)]
+    pub fn set_tool_requests(&mut self, requests: tokio::sync::mpsc::Receiver<PendingEditorTool>) {
+        self.tool_requests = requests;
     }
 
-    pub fn set_bridge(&mut self, bridge: CodexBridge) {
-        self.model_only_bridge = false;
-        self.bridge = Some(bridge);
+    /// The agent backend, for questions that do not change it.
+    pub fn agents(&self) -> &dyn AgentBackend {
+        &*self.agents
     }
 
-    pub fn take_bridge(&mut self) -> Option<CodexBridge> {
-        self.bridge.take()
+    /// The agent backend, for commands.
+    pub fn agents_mut(&mut self) -> &mut dyn AgentBackend {
+        &mut *self.agents
     }
 
-    pub fn is_task_finished(&self) -> bool {
-        self.task
-            .as_ref()
-            .is_some_and(tokio::task::JoinHandle::is_finished)
+    /// Returns `true` while the agent backend has a live agent.
+    pub fn is_running(&self) -> bool {
+        self.agents.is_running()
     }
 
-    pub fn set_task(&mut self, task: tokio::task::JoinHandle<anyhow::Result<()>>) {
-        self.task = Some(task);
+    /// Returns `true` while the agent's worker has ended but the editor has
+    /// not yet read its loss.
+    pub fn has_ended(&self) -> bool {
+        self.agents.has_ended()
     }
 
-    pub fn take_task(&mut self) -> Option<tokio::task::JoinHandle<anyhow::Result<()>>> {
-        self.task.take()
+    /// Closes a session the editor is done with. Nothing to close when no agent
+    /// is running, and a failure to reach it is not the user's to hear about.
+    pub fn close_session(&mut self, session_id: impl Into<String>) {
+        if self.agents.is_running() {
+            let _ = self.agents.close(&SessionId::from_raw(session_id.into()));
+        }
+    }
+
+    /// The turn the editor started for a session and has not seen end.
+    pub fn live_turn(&self, session_id: &str) -> Option<TurnId> {
+        let turn = self.active_turn_ids.get(session_id)?;
+        uuid::Uuid::parse_str(turn).ok().map(TurnId::from_uuid)
     }
 
     pub fn root(&self) -> Option<&Path> {
@@ -106,12 +145,12 @@ impl AgentManager {
         self.root = root;
     }
 
-    pub fn set_tool_requests(&mut self, requests: tokio::sync::mpsc::Receiver<PendingEditorTool>) {
-        self.tool_requests = Some(requests);
-    }
-
+    /// Answers every tool call still waiting and drops the staged playback, for
+    /// an agent that is gone: nothing is left to use the results.
     pub fn clear_tool_requests(&mut self) {
-        self.tool_requests = None;
+        while let Ok(pending) = self.tool_requests.try_recv() {
+            let _ = pending.response.send(Err("the agent stopped".to_string()));
+        }
         self.playback_tool = None;
         self.playback_ready_at = None;
         self.playback_response = None;
@@ -119,16 +158,13 @@ impl AgentManager {
     }
 
     pub fn try_recv_tool_request(&mut self) -> Option<PendingEditorTool> {
-        let requests = self.tool_requests.as_mut()?;
+        let requests = &mut self.tool_requests;
         if requests.is_empty() {
             return None;
         }
         // Events and tools arrive on separate channels. A tool queued just
         // after an interrupt rejection must see the resumed turn on dispatch.
-        if self
-            .bridge
-            .as_ref()
-            .is_some_and(CodexBridge::has_pending_events)
+        if self.agents.has_pending_events()
             && self
                 .turn_phases
                 .values()
@@ -139,7 +175,22 @@ impl AgentManager {
         requests
             .try_recv()
             .ok()
-            .filter(|tool| !tool.response.is_expired())
+            .filter(|tool| self.tool_is_live(&tool.request, &tool.response))
+    }
+
+    /// A resumed conversation can have the same session ID and a different turn.
+    /// Inline context calls have no editor turn and are checked by request ID.
+    pub(super) fn tool_is_live(
+        &self,
+        request: &EditorToolRequest,
+        reply: &EditorToolReply,
+    ) -> bool {
+        let session = request.session_id.as_str();
+        !reply.is_expired()
+            // Buffered output can delay the loss event after the worker exits.
+            && !self.agents.has_ended()
+            && request.turn == self.live_turn(session)
+            && (request.turn.is_none() || self.is_session_active(session))
     }
 
     pub fn has_playback_work(&self) -> bool {
@@ -159,7 +210,7 @@ impl AgentManager {
             self.playback_ready_at = None;
             self.playback_tool
                 .take()
-                .filter(|tool| !tool.response.is_expired())
+                .filter(|tool| self.tool_is_live(&tool.request, &tool.response))
         } else {
             None
         }
@@ -283,6 +334,18 @@ impl AgentManager {
             .map_or(0, |queue| queue.len())
     }
 
+    /// Ends everything a lost session had in flight and returns the prompts it
+    /// never received, so the pane can hand them back.
+    pub fn end_session_turns(&mut self, session_id: &str) -> Vec<String> {
+        self.turn_phases.remove(session_id);
+        self.active_turn_ids.remove(session_id);
+        self.turn_started_at.remove(session_id);
+        self.queued_prompts
+            .remove(session_id)
+            .map(|queue| queue.into_iter().map(|prompt| prompt.text).collect())
+            .unwrap_or_default()
+    }
+
     /// Takes every unsent prompt so a lost bridge can hand them back to the pane.
     pub fn take_all_queued_prompts(&mut self) -> Vec<(String, Vec<String>)> {
         let mut returned = self
@@ -326,30 +389,6 @@ impl AgentManager {
 
     pub fn clear_turns(&mut self) {
         self.turn_started_at.clear();
-    }
-
-    pub(super) fn register_callback(&mut self, id: RequestId, kind: CallbackKind) {
-        self.callbacks.insert(id, kind);
-    }
-    pub(super) fn take_callback(&mut self, id: RequestId) -> Option<CallbackKind> {
-        self.callbacks.remove(&id)
-    }
-    pub(super) fn drain_callbacks(&mut self) -> Vec<(RequestId, CallbackKind)> {
-        let mut callbacks = self.callbacks.drain().collect::<Vec<_>>();
-        callbacks.sort_unstable_by_key(|(id, kind)| (*kind, id.get()));
-        callbacks
-    }
-
-    pub fn mark_model_only_bridge(&mut self) {
-        self.model_only_bridge = true;
-    }
-
-    pub fn mark_conversation_requested(&mut self) {
-        self.model_only_bridge = false;
-    }
-
-    pub fn is_model_only_bridge(&self) -> bool {
-        self.model_only_bridge
     }
 
     pub fn set_next_model(&mut self, selection: crate::agent_backend::types::ModelSelection) {
@@ -523,7 +562,7 @@ mod tests {
 
     #[test]
     fn owns_session_and_turn_lifecycle() {
-        let mut manager = AgentManager::new();
+        let mut manager = AgentManager::for_test();
         manager.begin_conversation("session-1", Path::new("/workspace"));
         manager.mark_session_active("session-1");
         manager.set_turn_id("session-1", "turn-1");
@@ -548,7 +587,7 @@ mod tests {
 
     #[test]
     fn retained_conversations_expose_their_tool_contract_version() {
-        let mut manager = AgentManager::new();
+        let mut manager = AgentManager::for_test();
         manager.begin_conversation("current", Path::new("/workspace"));
         assert_eq!(
             manager.conversation_tool_contract_version("current"),
@@ -563,8 +602,8 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_bridge_returns_prompts_held_behind_a_stopping_turn() {
-        let mut manager = AgentManager::new();
+    fn a_lost_agent_returns_prompts_held_behind_a_stopping_turn() {
+        let mut manager = AgentManager::for_test();
         manager.mark_session_active("session-1");
         manager.begin_stopping("session-1");
         for text in ["first", "second"] {
@@ -592,7 +631,7 @@ mod tests {
 
     #[tokio::test]
     async fn holds_completed_edits_until_the_follow_deadline() {
-        let mut manager = AgentManager::new();
+        let mut manager = AgentManager::for_test();
         let (response, received) = tokio::sync::oneshot::channel();
         let now = Instant::now();
         manager.stage_playback_response(
@@ -611,5 +650,55 @@ mod tests {
         completed.response.send(completed.result).unwrap();
         assert_eq!(received.await.unwrap().unwrap()["saved"], true);
         assert!(!manager.has_playback_work());
+    }
+}
+
+#[cfg(test)]
+mod turn_and_tool_tests {
+    use super::AgentManager;
+    use crate::{
+        agent_backend::ids::{SessionId, TurnId},
+        agent_tools::{EditorToolCall, EditorToolRequest, PendingEditorTool},
+    };
+
+    #[test]
+    fn only_a_turn_the_editor_minted_can_be_stopped() {
+        let mut manager = AgentManager::for_test();
+        assert_eq!(manager.live_turn("session-1"), None);
+        manager.set_turn_id("session-1", "turn-1");
+        assert_eq!(manager.live_turn("session-1"), None);
+        let turn = TurnId::mint();
+        manager.set_turn_id("session-1", turn.to_string());
+        assert_eq!(manager.live_turn("session-1"), Some(turn));
+        manager.finish_turn("session-1");
+        assert_eq!(manager.live_turn("session-1"), None);
+    }
+
+    #[tokio::test]
+    async fn a_lost_agent_gets_its_waiting_tool_calls_answered() {
+        let (agents, _script) = crate::agent_backend::testing::open_scripted();
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let mut manager = AgentManager::new(agents, receiver);
+        let (response, answer) = tokio::sync::oneshot::channel();
+        sender
+            .send(PendingEditorTool {
+                request: EditorToolRequest {
+                    session_id: SessionId::from_raw("session-1".to_string()),
+                    turn: None,
+                    call: EditorToolCall::ReadFile {
+                        path: "a.rs".to_string(),
+                        start_line: 1,
+                        line_count: 1,
+                    },
+                },
+                response: response.into(),
+            })
+            .await
+            .unwrap();
+
+        manager.clear_tool_requests();
+
+        assert_eq!(answer.await.unwrap(), Err("the agent stopped".to_string()));
+        assert!(manager.try_recv_tool_request().is_none());
     }
 }

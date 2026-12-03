@@ -6,7 +6,8 @@
 use super::*;
 use async_trait::async_trait;
 
-struct NoHost;
+#[derive(Clone)]
+pub(super) struct NoHost;
 
 #[async_trait]
 impl CodexToolHost for NoHost {
@@ -70,6 +71,7 @@ impl Harness {
                 }),
                 cwd: PathBuf::from(cwd),
                 active_turn: active_turn.map(str::to_string),
+                red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 allow_sensitive_paths: false,

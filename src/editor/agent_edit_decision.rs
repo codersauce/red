@@ -152,7 +152,7 @@ impl Editor {
             return None;
         }
         self.agent_edit_decisions
-            .remembered(&request.session_id, &path, buffer)
+            .remembered(request.session_id.as_str(), &path, buffer)
             .is_none()
             .then_some((path, buffer.id()))
     }
@@ -183,7 +183,10 @@ impl Editor {
     /// Return the original buffer's current save generation, or retire the question.
     fn pending_agent_edit_generation(&mut self) -> Option<u64> {
         let pending = self.agent_edit_decisions.pending.as_ref()?;
-        if pending.tool.response.is_expired() {
+        if !self
+            .agent_manager
+            .tool_is_live(&pending.tool.request, &pending.tool.response)
+        {
             self.abandon_agent_edit_decision(None, "the tool call ended");
             return None;
         }
@@ -336,7 +339,7 @@ impl Editor {
             self.agent_edit_decisions
                 .pending
                 .as_ref()
-                .is_some_and(|pending| pending.tool.request.session_id != session_id)
+                .is_some_and(|pending| pending.tool.request.session_id.as_str() != session_id)
         }) {
             return;
         }

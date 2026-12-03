@@ -17,12 +17,14 @@ mod action;
 pub mod agent_backend;
 pub mod agent_check;
 pub mod agent_conversation;
+mod agent_provider;
 pub mod agent_tools;
 pub mod assets;
 pub mod buffer;
 pub mod cli;
 pub mod cli_style;
 pub mod clipboard;
+#[doc(hidden)]
 pub mod codex;
 pub mod color;
 pub mod command;

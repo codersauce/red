@@ -42,7 +42,8 @@ impl Editor {
         runtime: &Runtime,
     ) -> Result<Work> {
         ensure!(
-            self.agent_manager.is_session_active(&request.session_id),
+            self.agent_manager
+                .is_session_active(request.session_id.as_str()),
             "inactive agent session"
         );
         let root = self

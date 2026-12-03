@@ -1,23 +1,15 @@
 //! Dispatch and settlement of one-shot plugin requests to the agent bridge.
 
+use super::agent_commands::query_failure;
 use super::*;
-use crate::agent_backend::types::ModelQuery;
-
-/// Unknown or obsolete tool catalogs must be replaced by a fresh Red thread.
-pub(super) fn session_switch_command(
-    cwd: PathBuf,
-    session_id: String,
-    tool_contract_version: Option<u32>,
-) -> CodexCommand {
-    if tool_contract_version == Some(crate::agent_conversation::AGENT_TOOL_CONTRACT_VERSION) {
-        CodexCommand::ResumeSession { cwd, session_id }
-    } else {
-        CodexCommand::ContinueSession { cwd, session_id }
-    }
-}
+use crate::agent_backend::{
+    backend::{AgentBackend, AgentError},
+    ids::{QueryId, SessionId},
+    types::ModelQuery,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(super) enum CallbackKind {
+pub(crate) enum CallbackKind {
     Model,
     SessionList,
     SessionPreview,
@@ -26,7 +18,7 @@ pub(super) enum CallbackKind {
 
 impl CallbackKind {
     /// Preserve the backend's protocol field names, including camelCase.
-    pub(super) fn payload(self, result: Result<impl Serialize, String>) -> Value {
+    pub(crate) fn payload(self, result: Result<impl Serialize, String>) -> Value {
         match result {
             Ok(value) => {
                 let mut payload = json!(value);
@@ -56,32 +48,19 @@ impl Editor {
         request_id: RequestId,
         kind: CallbackKind,
         root: PathBuf,
-        command: CodexCommand,
+        send: impl FnOnce(&mut dyn AgentBackend, QueryId) -> Result<(), AgentError>,
     ) -> anyhow::Result<()> {
-        if self.agent_manager.is_task_finished() {
-            self.finish_agent_bridge(runtime, "Codex app-server stopped unexpectedly")
+        self.settle_ended_agent(runtime).await?;
+        let backend = self.agent_manager.agents().kind();
+        let result = self.ensure_agent(&root).and_then(|()| {
+            send(self.agent_manager.agents_mut(), QueryId(request_id.get()))
+                .map_err(|error| query_failure(backend, error))
+        });
+        if let Err(error) = result {
+            self.resolve_agent_callback(runtime, request_id, kind.failure(error.to_string()))
                 .await?;
         }
-        let initial = !self.agent_manager.has_bridge();
-        let result = self.ensure_agent_bridge(&root).and_then(|()| {
-            if initial && kind != CallbackKind::CommitMessage {
-                self.agent_manager.mark_model_only_bridge();
-            }
-            self.agent_manager
-                .bridge()
-                .ok_or_else(|| anyhow::anyhow!("Codex app-server did not start"))?
-                .try_send(command)
-        });
-        match result {
-            Ok(()) => {
-                self.agent_manager.register_callback(request_id, kind);
-                Ok(())
-            }
-            Err(error) => {
-                self.resolve_agent_callback(runtime, request_id, kind.failure(error.to_string()))
-                    .await
-            }
-        }
+        Ok(())
     }
 
     pub(super) async fn resolve_agent_callback(
@@ -93,20 +72,6 @@ impl Editor {
         self.plugin_registry
             .resolve_request(runtime, id, payload)
             .await?;
-        Ok(())
-    }
-
-    pub(super) async fn complete_agent_callback(
-        &mut self,
-        runtime: &mut Runtime,
-        id: i64,
-        result: Result<impl Serialize, String>,
-    ) -> anyhow::Result<()> {
-        let id = RequestId::from_raw(id);
-        if let Some(kind) = self.agent_manager.take_callback(id) {
-            self.resolve_agent_callback(runtime, id, kind.payload(result))
-                .await?;
-        }
         Ok(())
     }
 
@@ -154,9 +119,13 @@ impl Editor {
             request_id,
             CallbackKind::Model,
             get_workspace_path(),
-            CodexCommand::ModelRequest {
-                request_id: request_id.get(),
-                request,
+            |agents, id| match request {
+                ModelQuery::ReadDefault { cwd } => agents.default_model(id, &cwd),
+                ModelQuery::List => agents.list_models(id),
+                ModelQuery::Set {
+                    session_id,
+                    selection,
+                } => agents.set_model(id, &SessionId::from_raw(session_id), selection),
             },
         )
         .await
@@ -166,6 +135,7 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::test_agent::{AgentCommand, AgentTestHandle};
 
     #[test]
     fn model_catalog_callback_preserves_protocol_field_names() {
@@ -225,20 +195,16 @@ mod tests {
     #[tokio::test]
     async fn an_early_bridge_shutdown_finishes_a_pending_commit_callback_once() {
         let (_root, mut editor, mut runtime) = callback_fixture().await;
-        let (bridge, worker) = CodexBridge::channel(NonZeroUsize::new(1).unwrap());
-        editor.agent_manager.set_bridge(bridge);
+        let agent = AgentTestHandle::install(&mut editor);
         let mut buffer = RenderBuffer::new(80, 24, &Style::default());
         runtime.execute_command("DraftCommit").await.unwrap();
         editor
             .service_background(&mut buffer, &mut runtime)
             .await
             .unwrap();
-        drop(worker);
+        agent.lose("bridge ended");
         for _ in 0..2 {
-            editor
-                .finish_agent_bridge(&mut runtime, "bridge ended")
-                .await
-                .unwrap();
+            editor.settle_ended_agent(&mut runtime).await.unwrap();
         }
         let Some(PluginRequest::Action(Action::Print(message))) =
             ACTION_DISPATCHER.try_recv_request()
@@ -253,24 +219,14 @@ mod tests {
     async fn metadata_only_bridge_failure_resolves_callback_without_session_loss() {
         let (_root, mut editor, mut runtime) = callback_fixture().await;
         runtime.execute_command("PreviewModel").await.unwrap();
-        let request_id = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::AgentModelRequest { request_id, .. } => request_id,
-            _ => panic!("expected model preview request"),
-        };
-        let (bridge, worker) = CodexBridge::channel(NonZeroUsize::new(1).unwrap());
-        drop(worker);
-        editor.agent_manager.set_bridge(bridge);
-        editor.agent_manager.mark_model_only_bridge();
-        editor
-            .agent_manager
-            .register_callback(request_id, CallbackKind::Model);
-        editor
-            .agent_manager
-            .set_task(tokio::spawn(async { anyhow::bail!("preview unavailable") }));
-        while !editor.agent_manager.is_task_finished() {
-            tokio::task::yield_now().await;
-        }
+        let agent = AgentTestHandle::install(&mut editor);
         let mut buffer = RenderBuffer::new(80, 24, &Style::default());
+        editor
+            .service_background(&mut buffer, &mut runtime)
+            .await
+            .unwrap();
+        assert_eq!(agent.commands(), [AgentCommand::DefaultModel]);
+        agent.lose("Codex app-server failed: preview unavailable");
         editor
             .service_background(&mut buffer, &mut runtime)
             .await
@@ -280,8 +236,7 @@ mod tests {
             .as_deref()
             .is_some_and(|message| message.starts_with("preview:")
                 && message.contains("preview unavailable")));
-        assert!(!editor.agent_manager.has_bridge());
-        assert!(editor.agent_manager.drain_callbacks().is_empty());
+        assert!(!editor.agent_manager.is_running());
         assert!(ACTION_DISPATCHER.try_recv_request().is_none());
     }
 
@@ -432,22 +387,42 @@ mod tests {
             .is_none());
     }
 
-    #[test]
-    fn browser_resumes_only_sessions_with_a_known_compatible_tool_catalog() {
-        for version in [None, Some(0)] {
-            assert!(matches!(
-                session_switch_command(PathBuf::from("/workspace"), "old".into(), version),
-                CodexCommand::ContinueSession { session_id, .. } if session_id == "old"
-            ));
+    #[tokio::test]
+    async fn browser_resumes_only_sessions_with_a_known_compatible_tool_catalog() {
+        use crate::agent_conversation::{AgentConversationSnapshot, AGENT_TOOL_CONTRACT_VERSION};
+        let current = AGENT_TOOL_CONTRACT_VERSION;
+        for (stamp, resume, expected) in [
+            (None, true, None),
+            (Some(0), true, Some(0)),
+            (Some(current), true, Some(current)),
+            (Some(current), false, None),
+        ] {
+            let (root, mut editor, mut runtime) = callback_fixture().await;
+            let agent = AgentTestHandle::install(&mut editor);
+            if let Some(stamp) = stamp {
+                let mut snapshot =
+                    AgentConversationSnapshot::new("old", root.path().to_string_lossy());
+                snapshot.tool_contract_version = stamp;
+                editor.agent_manager.restore_conversation(snapshot);
+            }
+            editor
+                .agent_switch_session(
+                    &mut runtime,
+                    root.path().to_path_buf(),
+                    "old".into(),
+                    resume,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                agent.commands(),
+                [AgentCommand::Restore {
+                    session: "old".into(),
+                    contract: expected,
+                }],
+                "stamp {stamp:?}, resume {resume}"
+            );
         }
-        assert!(matches!(
-            session_switch_command(
-                PathBuf::from("/workspace"),
-                "compatible".into(),
-                Some(crate::agent_conversation::AGENT_TOOL_CONTRACT_VERSION),
-            ),
-            CodexCommand::ResumeSession { session_id, .. } if session_id == "compatible"
-        ));
     }
 
     #[test]
