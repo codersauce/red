@@ -1,4 +1,4 @@
-//! Durable binding between a Codex thread and Red's user-visible conversation.
+//! Durable binding between a provider session and Red's user-visible conversation.
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,20 @@ pub(crate) const EDITOR_CONTEXT_PREFIX: &str = "Active editor context from ";
 /// Red resends an interrupted conversation's tail ahead of the next prompt.
 pub(crate) const RECAP_PREFIX: &str = "Previous conversation (the last turn was interrupted):";
 pub(crate) const RECAP_FOLLOW_UP: &str = "\n\nFollow-up:\n";
+
+/// What the person typed, without the editor context and recap Red sent with
+/// it. Codex joins a turn's text items with no separator in a thread preview.
+pub(crate) fn typed_prompt(text: &str) -> &str {
+    let text = match text.strip_prefix(RECAP_PREFIX) {
+        Some(recap) => recap
+            .rsplit_once(RECAP_FOLLOW_UP)
+            .map_or("", |(_, follow_up)| follow_up),
+        None => text,
+    };
+    text.split_once(EDITOR_CONTEXT_PREFIX)
+        .map_or(text, |(prompt, _)| prompt)
+        .trim_end()
+}
 
 /// Version of the dynamic-tool contract registered for new full-Agent threads.
 ///
@@ -56,9 +70,15 @@ pub struct AgentAnnotationRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentConversationSnapshot {
+    /// Records written before provider selection belong to Codex.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::agent_backend::ids::BackendKind::is_codex"
+    )]
+    pub backend: crate::agent_backend::ids::BackendKind,
     pub thread_id: String,
     pub cwd: String,
-    /// Dynamic-tool contract registered when this Codex thread was created.
+    /// Tool contract registered for this conversation.
     #[serde(default)]
     pub tool_contract_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +128,7 @@ impl AgentConversationSnapshot {
     #[must_use]
     pub fn new(thread_id: impl Into<String>, cwd: impl Into<String>) -> Self {
         Self {
+            backend: Default::default(),
             thread_id: thread_id.into(),
             cwd: cwd.into(),
             tool_contract_version: AGENT_TOOL_CONTRACT_VERSION,

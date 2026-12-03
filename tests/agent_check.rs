@@ -96,3 +96,41 @@ fn agent_check_does_not_initialize_unrelated_runtime_resources() {
     );
     assert!(stdout.contains("agent-edit readiness: ready"), "{stdout}");
 }
+
+#[test]
+fn claude_check_gates_only_the_selected_provider() {
+    let tmp = tempfile::tempdir().unwrap();
+    let claude = tmp.path().join("claude");
+    for (version, ready) in [("2.1.319", false), ("2.1.322", true)] {
+        fs::write(
+            &claude,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = --version ] || exit 2\necho '{version} (Claude Code)'\n"
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_red"))
+            .args([
+                "--agent-check",
+                "--strict",
+                "-c",
+                "agent.backend=claude",
+                "-c",
+                "agent.command=/nonexistent/codex",
+                "-c",
+                &format!("agent.claude_command={:?}", claude.display().to_string()),
+            ])
+            .env("XDG_CONFIG_HOME", tmp.path())
+            .env("HOME", tmp.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.success(), ready, "{stdout}");
+        assert!(
+            stdout.contains("backend: Claude Code")
+                && stdout.contains("Inline assist and commit messages require Codex"),
+            "{stdout}"
+        );
+    }
+}

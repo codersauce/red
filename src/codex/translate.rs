@@ -10,14 +10,17 @@ use std::{
     time::SystemTime,
 };
 
+#[cfg(test)]
+use crate::agent_tools::presentation::compact_path;
+use crate::agent_tools::presentation::label;
 use serde_json::{Map, Value};
 
 use crate::agent_backend::types::{
     Activity, AnnotationChange, AnnotationDraft, EffortOption, ModelInfo, ModelOption,
     RestoredHistory, RestoredItem, RestoredTurn, SessionPreview, SessionQuery, SessionScope,
-    SessionSummary, ToolActivity, ToolKind, ToolStatus,
+    SessionSummary, ToolStatus,
 };
-use crate::agent_conversation::{EDITOR_CONTEXT_PREFIX, RECAP_FOLLOW_UP, RECAP_PREFIX};
+use crate::agent_conversation::{typed_prompt, EDITOR_CONTEXT_PREFIX, RECAP_PREFIX};
 
 const MAX_SESSION_METADATA_BYTES: u64 = 64 * 1024;
 const MAX_SESSION_PREVIEW_CHARS: usize = 12 * 1024;
@@ -264,20 +267,6 @@ fn relative_time(seconds: i64) -> String {
     }
 }
 
-/// What the person typed, without the editor context and recap Red sent with
-/// it. Codex joins a turn's text items with no separator in a thread preview.
-pub(super) fn typed_prompt(text: &str) -> &str {
-    let text = match text.strip_prefix(RECAP_PREFIX) {
-        Some(recap) => recap
-            .rsplit_once(RECAP_FOLLOW_UP)
-            .map_or("", |(_, follow_up)| follow_up),
-        None => text,
-    };
-    text.split_once(EDITOR_CONTEXT_PREFIX)
-        .map_or(text, |(prompt, _)| prompt)
-        .trim_end()
-}
-
 fn clean_persisted_user_text(text: &str) -> String {
     match typed_prompt(text) {
         "" => text,
@@ -500,10 +489,6 @@ pub(super) fn activity(item: &Value, completed: bool, cwd: &Path) -> Option<Acti
     let id = item["id"].as_str().filter(|id| !id.is_empty())?;
     let tool = item["tool"].as_str().unwrap_or("tool");
     let arguments = &item["arguments"];
-    let full_path = label(arguments["path"].as_str().unwrap_or("file"), 2048);
-    let path = compact_path(&full_path, cwd);
-    let (kind, title) = tool_title(tool, arguments, &path);
-    let (_, full_title) = tool_title(tool, arguments, &full_path);
     let content_text = item["contentItems"]
         .as_array()
         .and_then(|items| items.iter().find_map(|content| content["text"].as_str()));
@@ -529,103 +514,14 @@ pub(super) fn activity(item: &Value, completed: bool, cwd: &Path) -> Option<Acti
     } else {
         String::new()
     };
-    let tool = ToolActivity {
-        tool_call_id: id.to_string(),
-        kind,
-        title: label(&title, 72),
-        full_title,
-        status,
-        detail,
-    };
+    let mut tool = crate::agent_tools::presentation::started(id, tool, arguments, cwd);
+    tool.status = status;
+    tool.detail = detail;
     Some(if completed {
         Activity::ToolFinished(tool)
     } else {
         Activity::ToolStarted(tool)
     })
-}
-
-fn tool_title(tool: &str, arguments: &Value, path: &str) -> (ToolKind, String) {
-    match tool {
-        "list_files" => (ToolKind::List, "Listing workspace files".to_string()),
-        "search_files" => (
-            ToolKind::Search,
-            format!(
-                "Searching for {}",
-                label(arguments["query"].as_str().unwrap_or("text"), 80)
-            ),
-        ),
-        "read_file" => (ToolKind::Read, format!("Reading {path}")),
-        "write_file" | "apply_edits" => (ToolKind::Edit, format!("Editing {path}")),
-        "create_directory" => (
-            ToolKind::Create,
-            format!("Creating {}/", path.trim_end_matches('/')),
-        ),
-        "get_editor_state" => (ToolKind::Inspect, "Inspecting editor state".to_string()),
-        "open_file" => (ToolKind::Inspect, format!("Opening {path}")),
-        "select_text" => (ToolKind::Inspect, format!("Selecting text in {path}")),
-        "run_editor_action" => (
-            ToolKind::Inspect,
-            format!(
-                "Running editor action {}",
-                label(arguments["action"].as_str().unwrap_or(""), 80)
-            ),
-        ),
-        "lsp_status" => (
-            ToolKind::Inspect,
-            format!("Checking language-server status for {path}"),
-        ),
-        "lsp_diagnostics" => match arguments["scope"].as_str().unwrap_or("workspace") {
-            "file" => (
-                ToolKind::Diagnostics,
-                format!("Checking diagnostics for {path}"),
-            ),
-            "open_buffers" => (
-                ToolKind::Diagnostics,
-                "Checking diagnostics for open buffers".to_string(),
-            ),
-            _ => (
-                ToolKind::Diagnostics,
-                "Checking workspace diagnostics".to_string(),
-            ),
-        },
-        "lsp_prepare_rename" => (
-            ToolKind::Rename,
-            format!("Checking rename support for {path}"),
-        ),
-        "lsp_preview_rename" => (ToolKind::Rename, format!("Previewing rename in {path}")),
-        "lsp_apply_edit" => (ToolKind::Edit, "Applying language-server edits".to_string()),
-        _ => (ToolKind::Tool, format!("Running {}", label(tool, 80))),
-    }
-}
-
-fn compact_path(path: &str, cwd: &Path) -> String {
-    let path = Path::new(path);
-    let display = path.strip_prefix(cwd).unwrap_or_else(|_| {
-        // Rooted paths need shortening even without a Windows drive prefix.
-        if path.has_root() {
-            path.file_name().map(Path::new).unwrap_or(path)
-        } else {
-            path
-        }
-    });
-    let text = display.to_string_lossy();
-    if text.chars().count() <= 52 {
-        text.into_owned()
-    } else {
-        let tail: String = text.chars().rev().take(49).collect();
-        format!("…{}", tail.chars().rev().collect::<String>())
-    }
-}
-
-fn label(text: &str, limit: usize) -> String {
-    let mut chars = text
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch });
-    let mut result: String = chars.by_ref().take(limit).collect();
-    if chars.next().is_some() {
-        result.push('…');
-    }
-    result
 }
 
 #[cfg(test)]

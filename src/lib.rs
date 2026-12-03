@@ -21,6 +21,7 @@ mod agent_provider;
 pub mod agent_tools;
 pub mod assets;
 pub mod buffer;
+mod claude;
 pub mod cli;
 pub mod cli_style;
 pub mod clipboard;

@@ -1,4 +1,4 @@
--- Bundled Codex conversation, follow, permission, and attributed-history interface.
+-- Bundled Agent conversation, follow, permission, and attributed-history interface.
 --
 -- Rust owns process and thread lifecycle, dynamic tools, live editor changes, saving,
 -- and recovery. This plugin owns only presentation and session-scoped UI state. Event

@@ -163,7 +163,7 @@
     "agent:message_completed": {"session_id": "string", "text": "string"},
     "agent:model_changed": {"model_info": "any", "session_id": "string"},
     "agent:model_rerouted": {"model": "string", "session_id": "string"},
-    "agent:pane_state": {"in_flight": "table?", "interrupted": "table?", "paused": "boolean", "phase": "string", "queued": "table[]", "recap_pending": "boolean", "resume_pending": "boolean", "session_id": "string?", "stop_failed": "boolean", "turn_id": "string?"},
+    "agent:pane_state": {"backend": "'codex'|'claude'", "in_flight": "table?", "interrupted": "table?", "paused": "boolean", "phase": "string", "queued": "table[]", "recap_pending": "boolean", "resume_pending": "boolean", "session_id": "string?", "stop_failed": "boolean", "turn_id": "string?"},
     "agent:permission_requested": {"options": "table[]", "request_id": "string", "session_id": "string"},
     "agent:prompts_returned": {},
     "agent:session_created": {"session_id": "string", "turn_id": "string?"},

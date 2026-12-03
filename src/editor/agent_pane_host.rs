@@ -29,6 +29,12 @@ pub(crate) enum PaneIntentResult {
 }
 
 impl AgentPaneHost {
+    pub(super) fn new(backend: BackendKind) -> Self {
+        let mut pane = Self::default();
+        pane.lifecycle.backend = backend;
+        pane
+    }
+
     pub(crate) fn apply(&mut self, request: &mut PluginRequest) -> PaneIntentResult {
         let pane = &mut self.lifecycle;
         let mut outcome = PaneIntentResult::Applied;
@@ -71,6 +77,18 @@ impl AgentPaneHost {
     pub(crate) fn observe(&mut self, event: &str, payload: &Value) {
         self.dirty = true;
         self.effects.extend(self.lifecycle.observe(event, payload));
+    }
+
+    pub(super) fn unconfirmed_loss(&mut self, session: &str, turn: &str) {
+        self.lifecycle.check_on_resume(session, turn);
+    }
+
+    pub(super) fn check_delivery(
+        &mut self,
+        session: &str,
+        history: &crate::agent_backend::types::RestoredHistory,
+    ) {
+        self.lifecycle.check_delivery(session, Some(history));
     }
 
     pub(super) fn switch_pending(&mut self, session_id: &str) -> bool {

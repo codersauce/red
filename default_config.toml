@@ -140,6 +140,10 @@ icon_style = "nerd_font"
 # Direct, reviewable integration with an installed Codex CLI.
 # Override `command` only when Codex is installed outside PATH.
 [agent]
+# Choose "claude" to use Claude Code for the Agent pane. Restart Red to switch.
+# Inline assist and commit messages continue to use the installed Codex CLI.
+backend = "codex"
+# claude_command = "/path/to/claude"
 # Read-only Lua commands deliberately exposed to the agent, as "plugin-id/Command".
 plugin_commands = []
 # command = "/path/to/codex"

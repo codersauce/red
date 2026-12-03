@@ -4,6 +4,7 @@
 //! payload types.
 
 use super::*;
+use crate::agent_tools::EditorToolRequest;
 use async_trait::async_trait;
 
 #[derive(Clone)]

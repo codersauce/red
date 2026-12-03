@@ -72,10 +72,12 @@ pub struct QueryId(pub i64);
 
 /// The agent behind a conversation. Backends are added here, and the compiler
 /// then points at every `match` that needs a new arm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
+    #[default]
     Codex,
+    Claude,
 }
 
 impl BackendKind {
@@ -84,10 +86,23 @@ impl BackendKind {
         Self::Codex
     }
 
+    pub(crate) fn is_codex(&self) -> bool {
+        matches!(self, Self::Codex)
+    }
+
+    /// Name of the subprocess used in startup and disconnect diagnostics.
+    pub(crate) fn worker(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex app-server",
+            Self::Claude => self.name(),
+        }
+    }
+
     /// Display name for messages shown to the user.
     pub fn name(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
+            Self::Claude => "Claude Code",
         }
     }
 }
@@ -121,6 +136,9 @@ pub struct SavedSession {
     /// The stamp the backend recorded when it last wrote this snapshot.
     #[serde(default)]
     pub contract: Option<ContractStamp>,
+    /// Last model confirmed by the provider for the current conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<super::types::ModelSelection>,
 }
 
 /// How a saved session can come back under the current backend.
@@ -164,6 +182,7 @@ mod tests {
         assert_eq!(
             saved,
             SavedSession {
+                model: None,
                 backend: BackendKind::Codex,
                 session: SessionId::from_raw("thread-1".to_string()),
                 contract: None,
@@ -174,6 +193,7 @@ mod tests {
     #[test]
     fn saved_session_round_trips_its_stamp_as_a_number() {
         let saved = SavedSession {
+            model: None,
             backend: BackendKind::Codex,
             session: SessionId::from_raw("thread-1".to_string()),
             contract: Some(ContractStamp::new(7)),

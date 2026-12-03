@@ -52,6 +52,10 @@ pub trait AgentBackend: Send {
 
     /// Whether a worker exists that has not reported `Lost`.
     fn is_running(&self) -> bool;
+    /// Query-only or unrelated session workers cannot resume this pane.
+    fn is_connected(&self, _session: &SessionId) -> bool {
+        self.is_running()
+    }
     /// Whether the worker has ended while its `Lost`, and whatever events it
     /// buffered, are still unread: a command sent now finds it gone. True from
     /// the moment the worker ends until `poll` has returned that `Lost`.

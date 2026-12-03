@@ -29,7 +29,7 @@ red.command {
     name = "AgentSessions",
     title = "Resume agent session",
     category = "Agent",
-    description = "Search and resume a previous Codex conversation in the Agent pane",
+    description = "Search and resume a previous conversation in the Agent pane",
     aliases = { "resume session", "switch session", "previous agent session" },
     scope = "global",
     run = M.choose_session,
@@ -53,6 +53,10 @@ function M.session_browser_cwd_loaded(result)
         selected_index = util.integer(previous.selected_index)
         preview = util.boolean(previous.preview)
     end
+    local claude = red.state.pane.backend == "claude"
+    if claude then
+        scope = "red"
+    end
     red.state.session_browser_cwd = cwd
     red.state.session_browser_scope = scope
     red.state.session_browser_query = query
@@ -66,7 +70,9 @@ function M.session_browser_cwd_loaded(result)
         query = query,
         tab = scope,
         tab_shortcut = "Alt-s",
-        tabs = {
+        tabs = claude and {
+            { id = "red", label = "Claude Code · Red sessions", compact_label = "Red" },
+        } or {
             { id = "red", label = "Red", compact_label = "Red" },
             { id = "workspace", label = "This workspace", compact_label = "Here" },
             { id = "all", label = "All Codex", compact_label = "All" },
@@ -443,6 +449,9 @@ function M.session_preview_loaded(result, request_id)
 end
 
 function M.select_session_scope(scope)
+    if red.state.pane.backend == "claude" then
+        return
+    end
     if not red.state.session_browser_open then
         return
     end

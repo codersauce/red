@@ -109,7 +109,7 @@ function M.refresh_model_header()
         next = accepted
     end
     if text == "" then
-        text = "Codex"
+        text = M.backend_name()
     end
     local compact = ""
     if M.model_name(next) ~= "" then
@@ -229,7 +229,7 @@ function M.models_loaded(result, request_id)
     red.state.model_catalog_request = -1
     local error = util.text(result.error)
     if error == "" and #result.models == 0 then
-        error = "Codex did not return any available models"
+        error = M.backend_name() .. " did not return any available models"
     end
     if error == "" then
         red.state.model_catalog = result.models
@@ -330,7 +330,7 @@ function M.model_set(result)
     local error = util.text(result.error)
     if error ~= "" then
         M.invalidate_model_catalog()
-        red.ui.message("Could not change Codex model: " .. error)
+        red.ui.message("Could not change " .. M.backend_name() .. " model: " .. error)
         return
     end
     if M.model_name(result.model_info) ~= "" then

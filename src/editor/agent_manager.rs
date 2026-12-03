@@ -420,13 +420,15 @@ impl AgentManager {
         let thread_id = thread_id.into();
         self.forgotten_conversations.remove(&thread_id);
         self.conversation_revision += 1;
-        self.conversation = Some(AgentConversationSnapshot::new(
-            thread_id,
-            cwd.to_string_lossy(),
-        ));
+        let mut conversation = AgentConversationSnapshot::new(thread_id, cwd.to_string_lossy());
+        conversation.backend = self.agents.kind();
+        self.conversation = Some(conversation);
     }
 
     pub fn restore_conversation(&mut self, conversation: AgentConversationSnapshot) {
+        if conversation.backend != self.agents.kind() {
+            return;
+        }
         self.root = Some(PathBuf::from(&conversation.cwd));
         self.conversation_revision += 1;
         self.conversation = Some(conversation);
@@ -438,12 +440,13 @@ impl AgentManager {
         cwd: &Path,
         thread: &crate::agent_backend::types::RestoredHistory,
     ) -> Option<&AgentConversationSnapshot> {
-        let cached = self
+        let mut cached = self
             .conversation
             .take()
             .filter(|conversation| conversation.thread_id == thread_id)
             .unwrap_or_else(|| AgentConversationSnapshot::new(thread_id, cwd.to_string_lossy()));
         self.conversation_revision += 1;
+        cached.backend = self.agents.kind();
         self.conversation = Some(cached.reconciled_with_thread(thread));
         self.conversation.as_ref()
     }

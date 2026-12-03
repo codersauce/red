@@ -403,6 +403,7 @@ impl<H: ToolHost + Clone> AgentBackend for CodexBackend<H> {
         match saved.backend {
             BackendKind::Codex if saved.contract == Some(self.contract()) => Continuity::Rejoin,
             BackendKind::Codex => Continuity::Fork,
+            BackendKind::Claude => Continuity::Foreign,
         }
     }
 
@@ -1337,6 +1338,7 @@ mod tests {
     async fn a_saved_conversation_rejoins_only_under_the_same_contract() {
         let (backend, _worker, _ended) = direct();
         let saved = |contract| SavedSession {
+            model: None,
             backend: BackendKind::Codex,
             session: sid("old"),
             contract,
@@ -1357,6 +1359,7 @@ mod tests {
     async fn a_forked_restore_continues_the_thread_and_reports_the_new_id() {
         let mut rig = Rig::new();
         let saved = SavedSession {
+            model: None,
             backend: BackendKind::Codex,
             session: sid("old"),
             contract: None,
@@ -1385,6 +1388,7 @@ mod tests {
     async fn a_rejoined_restore_resumes_the_session_and_a_failed_one_names_the_request() {
         let mut rig = Rig::new();
         let saved = SavedSession {
+            model: None,
             backend: BackendKind::Codex,
             session: sid("old"),
             contract: Some(rig.ledger.contract()),
