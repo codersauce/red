@@ -1,9 +1,9 @@
-//! Safe, actionable dynamic-tool errors returned through the Codex harness.
+//! Safe, actionable dynamic-tool errors shared by editor tool providers.
 
 use serde_json::{json, Value};
 
 /// Retain only labels that are safe and useful when an asynchronous call fails.
-pub(super) fn context(arguments: &Value) -> Value {
+pub(crate) fn context(arguments: &Value) -> Value {
     arguments
         .get("path")
         .and_then(Value::as_str)
@@ -11,7 +11,7 @@ pub(super) fn context(arguments: &Value) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-pub(super) fn encode(tool: &str, arguments: &Value, message: impl Into<String>) -> String {
+pub(crate) fn encode(tool: &str, arguments: &Value, message: impl Into<String>) -> String {
     let message = message.into();
     if serde_json::from_str::<Value>(&message)
         .ok()
@@ -51,7 +51,7 @@ pub(super) fn encode(tool: &str, arguments: &Value, message: impl Into<String>) 
     json!({"ok": false, "error": error}).to_string()
 }
 
-pub(super) fn encoded_code(error: &str) -> Option<String> {
+pub(crate) fn encoded_code(error: &str) -> Option<String> {
     serde_json::from_str::<Value>(error)
         .ok()?
         .pointer("/error/code")?

@@ -1,5 +1,9 @@
 //! Strict editor-tool contract shared by Red and agent dynamic tools.
 
+pub(crate) mod dispatch;
+pub(crate) mod presentation;
+pub(crate) mod tool_error;
+
 use crate::agent_backend::ids::{SessionId, TurnId};
 use crate::unicode_utils::edits::{CoincidentInsertions, Replacement, ResolvedTextEdits};
 use husk_ast::source::{utf16_byte_ranges, PositionError};
