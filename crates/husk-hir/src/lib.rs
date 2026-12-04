@@ -4,9 +4,9 @@
 //! diagnostics. Execution consumes this smaller representation, whose node and
 //! local identifiers are stable for a deterministic source traversal.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use husk_ast::{self as ast, FormatString, Span, TypeExpr, TypeExprKind};
+use husk_ast::{self as ast, FormatString, Span};
 
 pub use husk_ast::{AssignOp, BinaryOp, UnaryOp};
 pub use husk_stdlib::StdIntrinsic;
@@ -360,32 +360,56 @@ pub fn lower_function(
     variant_calls: &HashMap<(usize, usize), (String, String)>,
     variant_patterns: &HashMap<(usize, usize), (String, String)>,
 ) -> Function {
+    lower_function_with_reservations(
+        parameters,
+        body,
+        name_resolution,
+        type_resolution,
+        variant_calls,
+        variant_patterns,
+    )
+    .0
+}
+
+/// Lower a function and identify the locals a closure captures during their
+/// own initialization. An interpreter reserves their cells before evaluation.
+#[must_use]
+pub fn lower_function_with_reservations(
+    parameters: &[ast::Param],
+    body: &[ast::Stmt],
+    name_resolution: &HashMap<(usize, usize), String>,
+    type_resolution: &HashMap<(usize, usize), String>,
+    variant_calls: &HashMap<(usize, usize), (String, String)>,
+    variant_patterns: &HashMap<(usize, usize), (String, String)>,
+) -> (Function, HashSet<LocalId>) {
     let mut lowerer = Lowerer::new(
         name_resolution,
         type_resolution,
         variant_calls,
         variant_patterns,
     );
-    for parameter in parameters {
-        lowerer.collect_binding(&parameter.name);
-    }
-    for statement in body {
-        lowerer.collect_statement_bindings(statement);
-    }
     let parameters = parameters
         .iter()
-        .map(|parameter| lowerer.lower_local(&parameter.name))
+        .map(|parameter| lowerer.parameter(&parameter.name))
         .collect();
     let body = body
         .iter()
         .map(|statement| lowerer.lower_statement(statement))
         .collect();
-    Function {
+    let function = Function {
         parameters,
         body,
         node_count: lowerer.next_node,
         local_count: lowerer.next_local,
-    }
+    };
+    (function, lowerer.recursive)
+}
+
+#[derive(Clone, Copy)]
+struct Binding {
+    id: LocalId,
+    closure_depth: usize,
+    reserved: bool,
 }
 
 struct Lowerer<'resolution> {
@@ -393,7 +417,9 @@ struct Lowerer<'resolution> {
     type_resolution: &'resolution HashMap<(usize, usize), String>,
     variant_calls: &'resolution HashMap<(usize, usize), (String, String)>,
     variant_patterns: &'resolution HashMap<(usize, usize), (String, String)>,
-    locals: HashMap<String, LocalId>,
+    scopes: Vec<HashMap<String, Binding>>,
+    captures: Vec<BTreeSet<LocalId>>,
+    recursive: HashSet<LocalId>,
     next_node: u32,
     next_local: u32,
 }
@@ -410,7 +436,9 @@ impl<'resolution> Lowerer<'resolution> {
             type_resolution,
             variant_calls,
             variant_patterns,
-            locals: HashMap::new(),
+            scopes: vec![HashMap::new()],
+            captures: Vec::new(),
+            recursive: HashSet::new(),
             next_node: 0,
             next_local: 0,
         }
@@ -425,218 +453,104 @@ impl<'resolution> Lowerer<'resolution> {
         id
     }
 
-    fn resolved_name(&self, ident: &ast::Ident) -> String {
+    fn resolved_name<'a>(&'a self, span: &Span, name: &'a str) -> &'a str {
         self.name_resolution
-            .get(&(ident.span.range.start, ident.span.range.end))
-            .cloned()
-            .unwrap_or_else(|| ident.name.clone())
+            .get(&(span.range.start, span.range.end))
+            .map_or(name, String::as_str)
     }
 
-    fn collect_binding(&mut self, ident: &ast::Ident) {
-        let name = self.resolved_name(ident);
-        self.locals.entry(name).or_insert_with(|| {
-            let id = LocalId(self.next_local);
-            self.next_local = self
-                .next_local
-                .checked_add(1)
-                .expect("a function cannot contain more than u32::MAX locals");
-            id
-        });
-    }
-
-    fn collect_pattern_bindings(&mut self, pattern: &ast::Pattern) {
-        match &pattern.kind {
-            ast::PatternKind::Binding(ident) => self.collect_binding(ident),
-            ast::PatternKind::EnumTuple { fields, .. } | ast::PatternKind::Tuple { fields } => {
-                for field in fields {
-                    self.collect_pattern_bindings(field);
-                }
-            }
-            ast::PatternKind::EnumStruct { fields, .. } => {
-                for (_, field) in fields {
-                    self.collect_pattern_bindings(field);
-                }
-            }
-            ast::PatternKind::Wildcard | ast::PatternKind::EnumUnit { .. } => {}
+    fn initializer(&mut self, pattern: &Pattern, value: &ast::Expr) -> Expr {
+        // In parse-only mode the VM reserves a cell for a simple let before
+        // running its initializer. Nested closures can capture it recursively.
+        if let PatternKind::Binding(local) = &pattern.kind
+            && !self
+                .name_resolution
+                .contains_key(&(local.span.range.start, local.span.range.end))
+        {
+            return self.scoped(|l| {
+                l.declare(local, true);
+                l.lower_expression(value)
+            });
         }
+        self.lower_expression(value)
     }
 
-    fn collect_statement_bindings(&mut self, statement: &ast::Stmt) {
-        match &statement.kind {
-            ast::StmtKind::Let {
-                pattern,
-                value,
-                else_block,
-                ..
-            } => {
-                self.collect_pattern_bindings(pattern);
-                if let Some(value) = value {
-                    self.collect_expression_bindings(value);
-                }
-                if let Some(block) = else_block {
-                    self.collect_block_bindings(block);
-                }
-            }
-            ast::StmtKind::Assign { target, value, .. } => {
-                if let ast::ExprKind::Ident(ident) = &target.kind {
-                    self.collect_binding(ident);
-                }
-                self.collect_expression_bindings(target);
-                self.collect_expression_bindings(value);
-            }
-            ast::StmtKind::Expr(expr) | ast::StmtKind::Semi(expr) => {
-                self.collect_expression_bindings(expr);
-            }
-            ast::StmtKind::Return { value } => {
-                if let Some(value) = value {
-                    self.collect_expression_bindings(value);
-                }
-            }
-            ast::StmtKind::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                self.collect_expression_bindings(cond);
-                self.collect_block_bindings(then_branch);
-                if let Some(branch) = else_branch {
-                    self.collect_statement_bindings(branch);
-                }
-            }
-            ast::StmtKind::While { cond, body } => {
-                self.collect_expression_bindings(cond);
-                self.collect_block_bindings(body);
-            }
-            ast::StmtKind::Loop { body } | ast::StmtKind::Block(body) => {
-                self.collect_block_bindings(body);
-            }
-            ast::StmtKind::ForIn {
-                binding,
-                iterable,
-                body,
-            } => {
-                self.collect_binding(binding);
-                self.collect_expression_bindings(iterable);
-                self.collect_block_bindings(body);
-            }
-            ast::StmtKind::IfLet {
-                pattern,
-                scrutinee,
-                then_branch,
-                else_branch,
-            } => {
-                self.collect_pattern_bindings(pattern);
-                self.collect_expression_bindings(scrutinee);
-                self.collect_block_bindings(then_branch);
-                if let Some(branch) = else_branch {
-                    self.collect_statement_bindings(branch);
-                }
-            }
-            ast::StmtKind::Break | ast::StmtKind::Continue => {}
-        }
-    }
-
-    fn collect_block_bindings(&mut self, block: &ast::Block) {
-        for statement in &block.stmts {
-            self.collect_statement_bindings(statement);
-        }
-    }
-
-    fn collect_expression_bindings(&mut self, expression: &ast::Expr) {
-        match &expression.kind {
-            ast::ExprKind::Call { callee, args, .. } => {
-                self.collect_expression_bindings(callee);
-                for argument in args {
-                    self.collect_expression_bindings(argument);
-                }
-            }
-            ast::ExprKind::Field { base, .. }
-            | ast::ExprKind::Unary { expr: base, .. }
-            | ast::ExprKind::TupleField { base, .. }
-            | ast::ExprKind::Try { expr: base }
-            | ast::ExprKind::Cast { expr: base, .. } => {
-                self.collect_expression_bindings(base);
-            }
-            ast::ExprKind::MethodCall { receiver, args, .. } => {
-                self.collect_expression_bindings(receiver);
-                for argument in args {
-                    self.collect_expression_bindings(argument);
-                }
-            }
-            ast::ExprKind::Binary { left, right, .. }
-            | ast::ExprKind::Index {
-                base: left,
-                index: right,
-            }
-            | ast::ExprKind::Assign {
-                target: left,
-                value: right,
-                ..
-            } => {
-                self.collect_expression_bindings(left);
-                self.collect_expression_bindings(right);
-            }
-            ast::ExprKind::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                self.collect_expression_bindings(cond);
-                self.collect_expression_bindings(then_branch);
-                self.collect_expression_bindings(else_branch);
-            }
-            ast::ExprKind::Match { scrutinee, arms } => {
-                self.collect_expression_bindings(scrutinee);
-                for arm in arms {
-                    self.collect_pattern_bindings(&arm.pattern);
-                    self.collect_expression_bindings(&arm.expr);
-                }
-            }
-            ast::ExprKind::Block(block) => self.collect_block_bindings(block),
-            ast::ExprKind::Struct { fields, .. } => {
-                for field in fields {
-                    self.collect_expression_bindings(&field.value);
-                }
-            }
-            ast::ExprKind::FormatPrint { args, .. }
-            | ast::ExprKind::Format { args, .. }
-            | ast::ExprKind::Array { elements: args }
-            | ast::ExprKind::Tuple { elements: args } => {
-                for argument in args {
-                    self.collect_expression_bindings(argument);
-                }
-            }
-            ast::ExprKind::Closure { params, body, .. } => {
-                for parameter in params {
-                    self.collect_binding(&parameter.name);
-                }
-                self.collect_expression_bindings(body);
-            }
-            ast::ExprKind::Range { start, end, .. } => {
-                if let Some(start) = start {
-                    self.collect_expression_bindings(start);
-                }
-                if let Some(end) = end {
-                    self.collect_expression_bindings(end);
-                }
-            }
-            ast::ExprKind::Literal(_)
-            | ast::ExprKind::Ident(_)
-            | ast::ExprKind::Path { .. }
-            | ast::ExprKind::JsLiteral { .. } => {}
-        }
-    }
-
-    fn lower_local(&self, ident: &ast::Ident) -> Local {
-        let resolved = self.resolved_name(ident);
+    fn lower_local(&mut self, ident: &ast::Ident) -> Local {
+        // A closure can retain the cell after this declaration leaves scope.
+        let id = LocalId(self.next_local);
+        self.next_local = self
+            .next_local
+            .checked_add(1)
+            .expect("a function cannot contain more than u32::MAX locals");
         Local {
-            id: *self
-                .locals
-                .get(&resolved)
-                .expect("binding collection runs before HIR lowering"),
+            id,
             name: ident.name.clone(),
             span: ident.span.clone(),
         }
+    }
+
+    fn parameter(&mut self, ident: &ast::Ident) -> Local {
+        let local = self.lower_local(ident);
+        self.bind(&local);
+        local
+    }
+
+    fn bind(&mut self, local: &Local) {
+        self.declare(local, false);
+    }
+
+    fn declare(&mut self, local: &Local, reserved: bool) {
+        let name = self.resolved_name(&local.span, &local.name).to_owned();
+        self.scopes.last_mut().expect("function scope").insert(
+            name,
+            Binding {
+                id: local.id,
+                closure_depth: self.captures.len(),
+                reserved,
+            },
+        );
+    }
+
+    fn bind_pattern(&mut self, pattern: &Pattern) {
+        match &pattern.kind {
+            PatternKind::Binding(local) => self.bind(local),
+            PatternKind::EnumTuple { fields, .. } | PatternKind::Tuple { fields } => {
+                for field in fields {
+                    self.bind_pattern(field);
+                }
+            }
+            PatternKind::EnumStruct { fields, .. } => {
+                for (_, field) in fields {
+                    self.bind_pattern(field);
+                }
+            }
+            PatternKind::Wildcard | PatternKind::EnumUnit { .. } => {}
+        }
+    }
+
+    fn reference(&mut self, ident: &ast::Ident) -> Option<LocalId> {
+        let name = self.resolved_name(&ident.span, &ident.name);
+        let depth = self.captures.len();
+        let binding = *self.scopes.iter().rev().find_map(|scope| {
+            scope
+                .get(name)
+                .filter(|b| !b.reserved || depth > b.closure_depth)
+        })?;
+        if binding.reserved {
+            self.recursive.insert(binding.id);
+        }
+        // Every closure between the binding and its use forwards the same cell.
+        for captures in &mut self.captures[binding.closure_depth..] {
+            captures.insert(binding.id);
+        }
+        Some(binding.id)
+    }
+
+    fn scoped<T>(&mut self, lower: impl FnOnce(&mut Self) -> T) -> T {
+        self.scopes.push(HashMap::new());
+        let value = lower(self);
+        self.scopes.pop();
+        value
     }
 
     fn lower_pattern(&mut self, pattern: &ast::Pattern) -> Pattern {
@@ -682,6 +596,10 @@ impl<'resolution> Lowerer<'resolution> {
     }
 
     fn lower_block(&mut self, block: &ast::Block) -> Block {
+        self.scoped(|l| l.block_body(block))
+    }
+
+    fn block_body(&mut self, block: &ast::Block) -> Block {
         let statements = block
             .stmts
             .iter()
@@ -702,18 +620,35 @@ impl<'resolution> Lowerer<'resolution> {
                 ty,
                 value,
                 else_block,
-            } => StmtKind::Let {
-                mutable: *mutable,
-                pattern: self.lower_pattern(pattern),
-                ty: ty.as_ref().map(format_type),
-                value: value.as_ref().map(|value| self.lower_expression(value)),
-                else_block: else_block.as_ref().map(|block| self.lower_block(block)),
-            },
-            ast::StmtKind::Assign { target, op, value } => StmtKind::Assign {
-                target: self.lower_expression(target),
-                op: *op,
-                value: self.lower_expression(value),
-            },
+            } => {
+                // Allocate IDs in source order. Bind the pattern after its
+                // initializer and failure branch so they still see outer names.
+                let pattern = self.lower_pattern(pattern);
+                let value = value.as_ref().map(|v| self.initializer(&pattern, v));
+                let else_block = else_block.as_ref().map(|b| self.lower_block(b));
+                self.bind_pattern(&pattern);
+                StmtKind::Let {
+                    mutable: *mutable,
+                    pattern,
+                    ty: ty.as_ref().map(ToString::to_string),
+                    value,
+                    else_block,
+                }
+            }
+            ast::StmtKind::Assign { target, op, value } => {
+                // The older statement form also introduces implicit locals.
+                if let ast::ExprKind::Ident(id) = &target.kind
+                    && self.reference(id).is_none()
+                {
+                    let local = self.lower_local(id);
+                    self.bind(&local);
+                }
+                StmtKind::Assign {
+                    target: self.lower_expression(target),
+                    op: *op,
+                    value: self.lower_expression(value),
+                }
+            }
             ast::StmtKind::Expr(expr) => StmtKind::Expr(self.lower_expression(expr)),
             ast::StmtKind::Semi(expr) => StmtKind::Semi(self.lower_expression(expr)),
             ast::StmtKind::Return { value } => StmtKind::Return {
@@ -741,11 +676,19 @@ impl<'resolution> Lowerer<'resolution> {
                 binding,
                 iterable,
                 body,
-            } => StmtKind::ForIn {
-                binding: self.lower_local(binding),
-                iterable: self.lower_expression(iterable),
-                body: self.lower_block(body),
-            },
+            } => {
+                let binding = self.lower_local(binding);
+                let iterable = self.lower_expression(iterable);
+                let body = self.scoped(|lowerer| {
+                    lowerer.bind(&binding);
+                    lowerer.block_body(body)
+                });
+                StmtKind::ForIn {
+                    binding,
+                    iterable,
+                    body,
+                }
+            }
             ast::StmtKind::Break => StmtKind::Break,
             ast::StmtKind::Continue => StmtKind::Continue,
             ast::StmtKind::Block(block) => StmtKind::Block(self.lower_block(block)),
@@ -754,14 +697,22 @@ impl<'resolution> Lowerer<'resolution> {
                 scrutinee,
                 then_branch,
                 else_branch,
-            } => StmtKind::IfLet {
-                pattern: self.lower_pattern(pattern),
-                scrutinee: self.lower_expression(scrutinee),
-                then_branch: self.lower_block(then_branch),
-                else_branch: else_branch
-                    .as_ref()
-                    .map(|branch| Box::new(self.lower_statement(branch))),
-            },
+            } => {
+                let pattern = self.lower_pattern(pattern);
+                let scrutinee = self.lower_expression(scrutinee);
+                let then_branch = self.scoped(|lowerer| {
+                    lowerer.bind_pattern(&pattern);
+                    lowerer.block_body(then_branch)
+                });
+                StmtKind::IfLet {
+                    pattern,
+                    scrutinee,
+                    then_branch,
+                    else_branch: else_branch
+                        .as_ref()
+                        .map(|s| Box::new(self.lower_statement(s))),
+                }
+            }
         };
         Stmt {
             id: self.node(),
@@ -779,10 +730,10 @@ impl<'resolution> Lowerer<'resolution> {
                 ast::LiteralKind::String(value) => LiteralKind::String(value.clone()),
             }),
             ast::ExprKind::Ident(ident) => {
-                let resolved = self.resolved_name(ident);
+                let local = self.reference(ident);
                 ExprKind::Ident {
                     name: ident.name.clone(),
-                    local: self.locals.get(&resolved).copied(),
+                    local,
                     function: None,
                 }
             }
@@ -797,7 +748,7 @@ impl<'resolution> Lowerer<'resolution> {
             } => ExprKind::Call {
                 callee: Box::new(self.lower_expression(callee)),
                 target: CallTarget::Unresolved,
-                type_args: type_args.iter().map(format_type).collect(),
+                type_args: type_args.iter().map(ToString::to_string).collect(),
                 args: args
                     .iter()
                     .map(|argument| self.lower_expression(argument))
@@ -818,7 +769,7 @@ impl<'resolution> Lowerer<'resolution> {
                 method: method.name.clone(),
                 method_span: method.span.clone(),
                 target: MethodTarget::Unresolved,
-                type_args: type_args.iter().map(format_type).collect(),
+                type_args: type_args.iter().map(ToString::to_string).collect(),
                 args: args
                     .iter()
                     .map(|argument| self.lower_expression(argument))
@@ -846,9 +797,13 @@ impl<'resolution> Lowerer<'resolution> {
                 scrutinee: Box::new(self.lower_expression(scrutinee)),
                 arms: arms
                     .iter()
-                    .map(|arm| MatchArm {
-                        pattern: self.lower_pattern(&arm.pattern),
-                        expr: self.lower_expression(&arm.expr),
+                    .map(|arm| {
+                        self.scoped(|lowerer| {
+                            let pattern = lowerer.lower_pattern(&arm.pattern);
+                            lowerer.bind_pattern(&pattern);
+                            let expr = lowerer.lower_expression(&arm.expr);
+                            MatchArm { pattern, expr }
+                        })
                     })
                     .collect(),
             },
@@ -888,19 +843,28 @@ impl<'resolution> Lowerer<'resolution> {
                 ret_type,
                 body,
             } => {
-                let params = params
-                    .iter()
-                    .map(|parameter| ClosureParameter {
-                        local: self.lower_local(&parameter.name),
-                        ty: parameter.ty.as_ref().map(format_type),
-                    })
-                    .collect::<Vec<_>>();
-                let body = self.lower_expression(body);
-                let captures = closure_captures(&params, &body);
+                self.captures.push(BTreeSet::new());
+                let (params, body) = self.scoped(|lowerer| {
+                    let params = params
+                        .iter()
+                        .map(|parameter| ClosureParameter {
+                            local: lowerer.parameter(&parameter.name),
+                            ty: parameter.ty.as_ref().map(ToString::to_string),
+                        })
+                        .collect::<Vec<_>>();
+                    let body = lowerer.lower_expression(body);
+                    (params, body)
+                });
+                let captures = self
+                    .captures
+                    .pop()
+                    .expect("closure captures")
+                    .into_iter()
+                    .collect();
                 ExprKind::Closure {
                     params,
                     captures,
-                    ret_type: ret_type.as_ref().map(format_type),
+                    ret_type: ret_type.as_ref().map(ToString::to_string),
                     body: Box::new(body),
                 }
             }
@@ -933,7 +897,7 @@ impl<'resolution> Lowerer<'resolution> {
             ast::ExprKind::JsLiteral { code } => ExprKind::JsLiteral { code: code.clone() },
             ast::ExprKind::Cast { expr, target_ty } => ExprKind::Cast {
                 expr: Box::new(self.lower_expression(expr)),
-                target_ty: format_type(target_ty),
+                target_ty: target_ty.to_string(),
             },
             ast::ExprKind::Tuple { elements } => ExprKind::Tuple {
                 elements: elements
@@ -968,392 +932,8 @@ impl<'resolution> Lowerer<'resolution> {
     }
 }
 
-fn closure_captures(params: &[ClosureParameter], body: &Expr) -> Vec<LocalId> {
-    let mut declared = params
-        .iter()
-        .map(|parameter| parameter.local.id)
-        .collect::<BTreeSet<_>>();
-    collect_declared_expr(body, &mut declared);
-
-    let mut referenced = BTreeSet::new();
-    collect_referenced_expr(body, &mut referenced);
-    referenced
-        .into_iter()
-        .filter(|local| !declared.contains(local))
-        .collect()
-}
-
-fn collect_declared_pattern(pattern: &Pattern, declared: &mut BTreeSet<LocalId>) {
-    match &pattern.kind {
-        PatternKind::Binding(local) => {
-            declared.insert(local.id);
-        }
-        PatternKind::EnumTuple { fields, .. } | PatternKind::Tuple { fields } => {
-            for field in fields {
-                collect_declared_pattern(field, declared);
-            }
-        }
-        PatternKind::EnumStruct { fields, .. } => {
-            for (_, field) in fields {
-                collect_declared_pattern(field, declared);
-            }
-        }
-        PatternKind::Wildcard | PatternKind::EnumUnit { .. } => {}
-    }
-}
-
-fn collect_declared_block(block: &Block, declared: &mut BTreeSet<LocalId>) {
-    for statement in &block.statements {
-        match &statement.kind {
-            StmtKind::Let {
-                pattern,
-                value,
-                else_block,
-                ..
-            } => {
-                collect_declared_pattern(pattern, declared);
-                if let Some(value) = value {
-                    collect_declared_expr(value, declared);
-                }
-                if let Some(else_block) = else_block {
-                    collect_declared_block(else_block, declared);
-                }
-            }
-            StmtKind::ForIn {
-                binding,
-                iterable,
-                body,
-            } => {
-                declared.insert(binding.id);
-                collect_declared_expr(iterable, declared);
-                collect_declared_block(body, declared);
-            }
-            StmtKind::IfLet {
-                pattern,
-                scrutinee,
-                then_branch,
-                else_branch,
-            } => {
-                collect_declared_pattern(pattern, declared);
-                collect_declared_expr(scrutinee, declared);
-                collect_declared_block(then_branch, declared);
-                if let Some(else_branch) = else_branch {
-                    collect_declared_statement(else_branch, declared);
-                }
-            }
-            _ => collect_declared_statement(statement, declared),
-        }
-    }
-}
-
-fn collect_declared_statement(statement: &Stmt, declared: &mut BTreeSet<LocalId>) {
-    match &statement.kind {
-        StmtKind::Let { .. } | StmtKind::ForIn { .. } | StmtKind::IfLet { .. } => {
-            // These are handled by `collect_declared_block`, which needs their
-            // binding-specific fields.
-        }
-        StmtKind::Assign { target, value, .. } => {
-            collect_declared_expr(target, declared);
-            collect_declared_expr(value, declared);
-        }
-        StmtKind::Expr(expr) | StmtKind::Semi(expr) => collect_declared_expr(expr, declared),
-        StmtKind::Return { value } => {
-            if let Some(value) = value {
-                collect_declared_expr(value, declared);
-            }
-        }
-        StmtKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            collect_declared_expr(cond, declared);
-            collect_declared_block(then_branch, declared);
-            if let Some(else_branch) = else_branch {
-                collect_declared_statement(else_branch, declared);
-            }
-        }
-        StmtKind::While { cond, body } => {
-            collect_declared_expr(cond, declared);
-            collect_declared_block(body, declared);
-        }
-        StmtKind::Loop { body } | StmtKind::Block(body) => {
-            collect_declared_block(body, declared);
-        }
-        StmtKind::Break | StmtKind::Continue => {}
-    }
-}
-
-fn collect_declared_expr(expr: &Expr, declared: &mut BTreeSet<LocalId>) {
-    match &expr.kind {
-        ExprKind::Call { callee, args, .. } => {
-            collect_declared_expr(callee, declared);
-            for argument in args {
-                collect_declared_expr(argument, declared);
-            }
-        }
-        ExprKind::Field { base, .. }
-        | ExprKind::Unary { expr: base, .. }
-        | ExprKind::TupleField { base, .. }
-        | ExprKind::Try { expr: base }
-        | ExprKind::Cast { expr: base, .. } => collect_declared_expr(base, declared),
-        ExprKind::MethodCall { receiver, args, .. } => {
-            collect_declared_expr(receiver, declared);
-            for argument in args {
-                collect_declared_expr(argument, declared);
-            }
-        }
-        ExprKind::Binary { left, right, .. }
-        | ExprKind::Index {
-            base: left,
-            index: right,
-        }
-        | ExprKind::Assign {
-            target: left,
-            value: right,
-            ..
-        } => {
-            collect_declared_expr(left, declared);
-            collect_declared_expr(right, declared);
-        }
-        ExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            collect_declared_expr(cond, declared);
-            collect_declared_expr(then_branch, declared);
-            collect_declared_expr(else_branch, declared);
-        }
-        ExprKind::Match { scrutinee, arms } => {
-            collect_declared_expr(scrutinee, declared);
-            for arm in arms {
-                collect_declared_pattern(&arm.pattern, declared);
-                collect_declared_expr(&arm.expr, declared);
-            }
-        }
-        ExprKind::Block(block) => collect_declared_block(block, declared),
-        ExprKind::Struct { fields, .. } => {
-            for field in fields {
-                collect_declared_expr(&field.value, declared);
-            }
-        }
-        ExprKind::FormatPrint { args, .. }
-        | ExprKind::Format { args, .. }
-        | ExprKind::Array { elements: args }
-        | ExprKind::Tuple { elements: args } => {
-            for argument in args {
-                collect_declared_expr(argument, declared);
-            }
-        }
-        ExprKind::Closure { .. } => {
-            // A nested closure owns its declarations. Its capture list is
-            // considered by `collect_referenced_expr` instead.
-        }
-        ExprKind::Range { start, end, .. } => {
-            if let Some(start) = start {
-                collect_declared_expr(start, declared);
-            }
-            if let Some(end) = end {
-                collect_declared_expr(end, declared);
-            }
-        }
-        ExprKind::Literal(_)
-        | ExprKind::Ident { .. }
-        | ExprKind::Path { .. }
-        | ExprKind::JsLiteral { .. } => {}
-    }
-}
-
-fn collect_referenced_block(block: &Block, referenced: &mut BTreeSet<LocalId>) {
-    for statement in &block.statements {
-        match &statement.kind {
-            StmtKind::Let {
-                value, else_block, ..
-            } => {
-                if let Some(value) = value {
-                    collect_referenced_expr(value, referenced);
-                }
-                if let Some(else_block) = else_block {
-                    collect_referenced_block(else_block, referenced);
-                }
-            }
-            StmtKind::Assign { target, value, .. } => {
-                collect_referenced_expr(target, referenced);
-                collect_referenced_expr(value, referenced);
-            }
-            StmtKind::Expr(expr) | StmtKind::Semi(expr) => {
-                collect_referenced_expr(expr, referenced);
-            }
-            StmtKind::Return { value } => {
-                if let Some(value) = value {
-                    collect_referenced_expr(value, referenced);
-                }
-            }
-            StmtKind::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                collect_referenced_expr(cond, referenced);
-                collect_referenced_block(then_branch, referenced);
-                if let Some(else_branch) = else_branch {
-                    collect_referenced_statement(else_branch, referenced);
-                }
-            }
-            StmtKind::While { cond, body } => {
-                collect_referenced_expr(cond, referenced);
-                collect_referenced_block(body, referenced);
-            }
-            StmtKind::Loop { body } | StmtKind::Block(body) => {
-                collect_referenced_block(body, referenced);
-            }
-            StmtKind::ForIn { iterable, body, .. } => {
-                collect_referenced_expr(iterable, referenced);
-                collect_referenced_block(body, referenced);
-            }
-            StmtKind::IfLet {
-                scrutinee,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                collect_referenced_expr(scrutinee, referenced);
-                collect_referenced_block(then_branch, referenced);
-                if let Some(else_branch) = else_branch {
-                    collect_referenced_statement(else_branch, referenced);
-                }
-            }
-            StmtKind::Break | StmtKind::Continue => {}
-        }
-    }
-}
-
-fn collect_referenced_statement(statement: &Stmt, referenced: &mut BTreeSet<LocalId>) {
-    let block = Block {
-        id: statement.id,
-        statements: vec![statement.clone()],
-        span: statement.span.clone(),
-    };
-    collect_referenced_block(&block, referenced);
-}
-
-fn collect_referenced_expr(expr: &Expr, referenced: &mut BTreeSet<LocalId>) {
-    match &expr.kind {
-        ExprKind::Ident {
-            local: Some(local), ..
-        } => {
-            referenced.insert(*local);
-        }
-        ExprKind::Call { callee, args, .. } => {
-            collect_referenced_expr(callee, referenced);
-            for argument in args {
-                collect_referenced_expr(argument, referenced);
-            }
-        }
-        ExprKind::Field { base, .. }
-        | ExprKind::Unary { expr: base, .. }
-        | ExprKind::TupleField { base, .. }
-        | ExprKind::Try { expr: base }
-        | ExprKind::Cast { expr: base, .. } => collect_referenced_expr(base, referenced),
-        ExprKind::MethodCall { receiver, args, .. } => {
-            collect_referenced_expr(receiver, referenced);
-            for argument in args {
-                collect_referenced_expr(argument, referenced);
-            }
-        }
-        ExprKind::Binary { left, right, .. }
-        | ExprKind::Index {
-            base: left,
-            index: right,
-        }
-        | ExprKind::Assign {
-            target: left,
-            value: right,
-            ..
-        } => {
-            collect_referenced_expr(left, referenced);
-            collect_referenced_expr(right, referenced);
-        }
-        ExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            collect_referenced_expr(cond, referenced);
-            collect_referenced_expr(then_branch, referenced);
-            collect_referenced_expr(else_branch, referenced);
-        }
-        ExprKind::Match { scrutinee, arms } => {
-            collect_referenced_expr(scrutinee, referenced);
-            for arm in arms {
-                collect_referenced_expr(&arm.expr, referenced);
-            }
-        }
-        ExprKind::Block(block) => collect_referenced_block(block, referenced),
-        ExprKind::Struct { fields, .. } => {
-            for field in fields {
-                collect_referenced_expr(&field.value, referenced);
-            }
-        }
-        ExprKind::FormatPrint { args, .. }
-        | ExprKind::Format { args, .. }
-        | ExprKind::Array { elements: args }
-        | ExprKind::Tuple { elements: args } => {
-            for argument in args {
-                collect_referenced_expr(argument, referenced);
-            }
-        }
-        ExprKind::Closure { captures, .. } => referenced.extend(captures),
-        ExprKind::Range { start, end, .. } => {
-            if let Some(start) = start {
-                collect_referenced_expr(start, referenced);
-            }
-            if let Some(end) = end {
-                collect_referenced_expr(end, referenced);
-            }
-        }
-        ExprKind::Literal(_)
-        | ExprKind::Ident { local: None, .. }
-        | ExprKind::Path { .. }
-        | ExprKind::JsLiteral { .. } => {}
-    }
-}
-
 fn path_names(path: &[ast::Ident]) -> Vec<String> {
     path.iter().map(|segment| segment.name.clone()).collect()
-}
-
-fn format_type(ty: &TypeExpr) -> String {
-    match &ty.kind {
-        TypeExprKind::Named(name) => name.name.clone(),
-        TypeExprKind::Generic { name, args } => format!(
-            "{}<{}>",
-            name.name,
-            args.iter().map(format_type).collect::<Vec<_>>().join(", ")
-        ),
-        TypeExprKind::Function { params, ret } => format!(
-            "fn({}) -> {}",
-            params
-                .iter()
-                .map(format_type)
-                .collect::<Vec<_>>()
-                .join(", "),
-            format_type(ret)
-        ),
-        TypeExprKind::Array(element) => format!("[{}]", format_type(element)),
-        TypeExprKind::Tuple(elements) => format!(
-            "({})",
-            elements
-                .iter()
-                .map(format_type)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        TypeExprKind::ImplTrait { trait_ty } => {
-            format!("impl {}", format_type(trait_ty))
-        }
-    }
 }
 
 #[cfg(test)]

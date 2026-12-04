@@ -5,13 +5,19 @@
 //! responsibilities.
 
 use crate::{
-    command_palette::KeymapHint,
-    editor::RenderBuffer,
     theme::{Style, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 
-use super::{dialog::BorderStyle, Component, Dialog};
+use super::{dialog::BorderStyle, Dialog};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeymapHint {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) is_group: bool,
+}
 
 const COLUMN_GAP: usize = 3;
 const KEY_GAP: usize = 1;
@@ -108,13 +114,10 @@ pub(crate) fn draw_keymap_hints(
         y,
         inner_width,
         rows,
-        &theme.ui_style.popup,
         BorderStyle::Single,
-        theme,
-    )
-    .with_border_draw_style(&theme.ui_style.popup_border)
-    .with_title_style(&theme.ui_style.popup_title);
-    dialog.draw(buffer)?;
+        super::dialog::SurfaceRole::Popup,
+    );
+    dialog.draw(buffer, theme);
 
     let popup_bg = theme.concrete_popup_bg();
     let item_style = theme.ui_style.picker_item.with_concrete_bg(popup_bg);

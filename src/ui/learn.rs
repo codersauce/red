@@ -1,12 +1,13 @@
 //! Full-window learning hub and a nonmodal, space-reserving lesson coach.
 
+use crate::ui::SurfaceView;
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, Editor, RenderBuffer},
+    action::{Action, KeyAction},
     learn::{Lesson, PracticeStep, TRACKS},
     theme::{Style, SurfaceCardColors, SurfaceCardPalette, SurfacePalette, Theme},
+    ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 
@@ -101,14 +102,17 @@ pub(crate) struct LearnHub {
 }
 
 impl LearnHub {
-    pub fn new(editor: &Editor, completed: [bool; Lesson::AVAILABLE.len()]) -> Self {
+    pub(crate) fn for_view(
+        view: SurfaceView<'_>,
+        completed: [bool; Lesson::AVAILABLE.len()],
+    ) -> Self {
         Self {
             selected: 0,
             details: false,
             completed,
-            width: editor.vwidth(),
-            height: editor.inline_history_viewport_height().saturating_add(1),
-            theme: editor.theme.clone(),
+            width: view.width,
+            height: view.height.saturating_add(1),
+            theme: view.theme.clone(),
         }
     }
 

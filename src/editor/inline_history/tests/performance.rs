@@ -5,22 +5,16 @@ use crate::inline_history::{InlineAgentEdit, InlineAgentOutcome, InlineAgentStat
 
 const SOURCES: [(&str, &str); 6] = [
     (
-        "src/plugin/text_link.rs",
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/plugin/text_link.rs"
-        )),
+        "src/ui/text_link.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui/text_link.rs")),
     ),
     (
         "src/plugin/mod.rs",
         include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/plugin/mod.rs")),
     ),
     (
-        "src/plugin/markdown.rs",
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/plugin/markdown.rs"
-        )),
+        "src/ui/markdown.rs",
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui/markdown.rs")),
     ),
     (
         "src/editor/inline_history.rs",

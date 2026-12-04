@@ -1,8 +1,21 @@
-//! Strict editor-tool contract shared by Red and Codex dynamic tools.
+//! Strict editor-tool contract shared by Red and agent dynamic tools.
 
+pub(crate) mod dispatch;
+pub(crate) mod presentation;
+pub(crate) mod tool_error;
+
+use crate::agent_backend::ids::{SessionId, TurnId};
+use crate::unicode_utils::edits::{CoincidentInsertions, Replacement, ResolvedTextEdits};
+use husk_ast::source::{utf16_byte_ranges, PositionError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use tokio::{
@@ -10,7 +23,60 @@ use tokio::{
     time::timeout,
 };
 
-use crate::codex::CodexToolHost;
+#[async_trait]
+/// Editor operations exposed to bounded agent dynamic tools.
+pub trait ToolHost: Send + 'static {
+    /// Reads authoritative visible contents for one session.
+    async fn read_file(
+        &mut self,
+        session_id: &str,
+        path: &str,
+        start_line: usize,
+        line_count: usize,
+    ) -> anyhow::Result<Value>;
+    /// Replaces complete contents through the editor and persists them.
+    async fn write_file(
+        &mut self,
+        session_id: &str,
+        path: &str,
+        expected_revision: u64,
+        content: String,
+    ) -> anyhow::Result<Value>;
+    /// Dispatches an editor-owned semantic tool request.
+    async fn editor_tool(&mut self, request: EditorToolRequest) -> anyhow::Result<Value>;
+
+    /// A queuing host must check the turn again before applying the call.
+    async fn editor_tool_for_turn(
+        &mut self,
+        request: EditorToolRequest,
+        _cancelled: Arc<AtomicBool>,
+    ) -> anyhow::Result<Value> {
+        match request.call {
+            EditorToolCall::ReadFile {
+                path,
+                start_line,
+                line_count,
+            } => {
+                self.read_file(request.session_id.as_str(), &path, start_line, line_count)
+                    .await
+            }
+            EditorToolCall::WriteFile {
+                path,
+                expected_revision,
+                content,
+            } => {
+                self.write_file(
+                    request.session_id.as_str(),
+                    &path,
+                    expected_revision,
+                    content,
+                )
+                .await
+            }
+            _ => self.editor_tool(request).await,
+        }
+    }
+}
 
 /// Maximum number of edits accepted in one atomic editor operation.
 pub const MAX_EDITOR_EDITS: usize = 128;
@@ -137,6 +203,20 @@ pub enum EditorActionName {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditorToolCall {
+    /// Read installed Lua SDK help, recipes or workflow guidance.
+    PluginHelp { query: String },
+    /// Validate a workspace Lua package in a disposable worker.
+    PluginCheck {
+        path: String,
+        #[serde(default)]
+        tests: bool,
+    },
+    /// List granted commands or call one against a read-only snapshot.
+    PluginCommand {
+        owner: Option<String>,
+        command: Option<String>,
+        args: Option<Value>,
+    },
     /// Inspect routing and negotiated capabilities without moving editor focus.
     LspStatus { path: String },
     /// Read known diagnostics, optionally refreshing one already-open file.
@@ -331,6 +411,13 @@ impl EditorToolCall {
             Self::ApplyEdits { path, edits, .. } => {
                 format!("Editing {path} ({} change(s))", edits.len())
             }
+            Self::PluginHelp { query } => format!("Looking up Red plugin API {query}"),
+            Self::PluginCheck { path, .. } => format!("Checking Red plugin {path}"),
+            Self::PluginCommand {
+                command: Some(name),
+                ..
+            } => format!("Running read-only plugin command {name}"),
+            Self::PluginCommand { .. } => "Listing granted plugin commands".to_owned(),
             Self::RunEditorAction { action } => format!("Running editor action {action:?}"),
         }
     }
@@ -349,12 +436,16 @@ pub enum EditorOpenTarget {
     Vertical,
 }
 
-/// One Codex editor-tool request tied to an active session.
+/// An editor-tool request from an agent session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct EditorToolRequest {
-    /// Active Codex session that owns the call.
-    pub session_id: String,
+    /// Active agent session that owns the call.
+    pub session_id: SessionId,
+    /// The turn that issued the call; `None` for inline and commit-message
+    /// conversations. Never on the wire.
+    #[serde(skip)]
+    pub turn: Option<TurnId>,
     /// Strictly parsed semantic operation.
     #[serde(flatten)]
     pub call: EditorToolCall,
@@ -364,7 +455,7 @@ pub struct EditorToolRequest {
 /// changes in its buffer.
 pub const USER_DECISION_TOOL_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Codex tool host that forwards all editor-aware reads and writes to Red's owner task.
+/// Agent tool host that forwards all editor-aware reads and writes to Red's owner task.
 #[derive(Debug, Clone)]
 pub struct EditorToolHost {
     sender: mpsc::Sender<PendingEditorTool>,
@@ -376,7 +467,11 @@ impl EditorToolHost {
         Self { sender }
     }
 
-    async fn request(&self, request: EditorToolRequest) -> anyhow::Result<Value> {
+    async fn request(
+        &self,
+        request: EditorToolRequest,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> anyhow::Result<Value> {
         let response_timeout = if request.call.may_wait_for_user() {
             USER_DECISION_TOOL_TIMEOUT
         } else {
@@ -387,7 +482,10 @@ impl EditorToolHost {
             Duration::from_secs(30),
             self.sender.send(PendingEditorTool {
                 request,
-                response: response_tx,
+                response: EditorToolReply {
+                    sender: response_tx,
+                    cancelled,
+                },
             }),
         )
         .await
@@ -402,7 +500,7 @@ impl EditorToolHost {
 }
 
 #[async_trait]
-impl CodexToolHost for EditorToolHost {
+impl ToolHost for EditorToolHost {
     async fn read_file(
         &mut self,
         session_id: &str,
@@ -410,8 +508,9 @@ impl CodexToolHost for EditorToolHost {
         start_line: usize,
         line_count: usize,
     ) -> anyhow::Result<Value> {
-        self.request(EditorToolRequest {
-            session_id: session_id.to_string(),
+        self.editor_tool(EditorToolRequest {
+            session_id: SessionId::from_raw(session_id.to_string()),
+            turn: None,
             call: EditorToolCall::ReadFile {
                 path: path.to_string(),
                 start_line,
@@ -428,8 +527,9 @@ impl CodexToolHost for EditorToolHost {
         expected_revision: u64,
         content: String,
     ) -> anyhow::Result<Value> {
-        self.request(EditorToolRequest {
-            session_id: session_id.to_string(),
+        self.editor_tool(EditorToolRequest {
+            session_id: SessionId::from_raw(session_id.to_string()),
+            turn: None,
             call: EditorToolCall::WriteFile {
                 path: path.to_string(),
                 expected_revision,
@@ -440,7 +540,52 @@ impl CodexToolHost for EditorToolHost {
     }
 
     async fn editor_tool(&mut self, request: EditorToolRequest) -> anyhow::Result<Value> {
-        self.request(request).await
+        self.request(request, None).await
+    }
+
+    async fn editor_tool_for_turn(
+        &mut self,
+        request: EditorToolRequest,
+        cancelled: Arc<AtomicBool>,
+    ) -> anyhow::Result<Value> {
+        self.request(request, Some(cancelled)).await
+    }
+}
+
+/// A tool is live only while its caller is waiting and its turn accepts work.
+#[derive(Debug)]
+pub struct EditorToolReply {
+    sender: oneshot::Sender<Result<Value, String>>,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+impl From<oneshot::Sender<Result<Value, String>>> for EditorToolReply {
+    fn from(sender: oneshot::Sender<Result<Value, String>>) -> Self {
+        Self {
+            sender,
+            cancelled: None,
+        }
+    }
+}
+
+impl EditorToolReply {
+    /// Checked after queueing, after user approval and before committing an edit.
+    pub fn is_expired(&self) -> bool {
+        self.sender.is_closed()
+            || self
+                .cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// Wait for the caller to drop its reply channel.
+    pub async fn closed(&mut self) {
+        self.sender.closed().await;
+    }
+
+    /// Answer the worker waiting on this tool.
+    pub fn send(self, result: Result<Value, String>) -> Result<(), Result<Value, String>> {
+        self.sender.send(result)
     }
 }
 
@@ -450,13 +595,13 @@ pub struct PendingEditorTool {
     /// Request to execute on the editor owner task.
     pub request: EditorToolRequest,
     /// One-shot result channel back to the Codex worker.
-    pub response: oneshot::Sender<Result<Value, String>>,
+    pub response: EditorToolReply,
 }
 
 /// Completed editor tool held briefly so its visible result can be followed.
 #[derive(Debug)]
 pub struct PendingEditorToolResponse {
-    pub response: oneshot::Sender<Result<Value, String>>,
+    pub response: EditorToolReply,
     pub result: Result<Value, String>,
 }
 
@@ -630,7 +775,7 @@ pub fn editor_tool_schemas(schema_key: &str) -> Vec<Value> {
             Value::Object(tool)
         })
         .collect::<Vec<_>>();
-    let lsp_definitions = [
+    let additional_tools = [
         ("lsp_status", "Inspect a file's language-server status and supported operations. Does not start a server. Use read_file first to open and synchronize a document.", json!({"path": {"type": "string"}}), vec!["path"]),
         ("lsp_diagnostics", "Read bounded diagnostics for a file, open buffers, or known workspace reports. Workspace results are not a complete project check. For refresh, scope must be file and read_file must have opened it. wait_ms (0..20000) waits for a new push-only report; it never saves. Continue using expected_generation; restart at offset 0 if it changes.", json!({
             "scope": {"type": "string", "enum": ["file", "open_buffers", "workspace"]},
@@ -645,8 +790,11 @@ pub fn editor_tool_schemas(schema_key: &str) -> Vec<Value> {
         ("lsp_prepare_rename", "Check whether an already-read symbol can be renamed. Positions are zero-based UTF-16. An unsupported prepare operation does not necessarily mean rename is unsupported.", json!({"path": {"type": "string"}, "position": position, "expected_revision": {"type": "integer", "minimum": 0}}), vec!["path", "position", "expected_revision"]),
         ("lsp_preview_rename", "Preview a semantic rename across workspace files. Read the source first and pass its revision. Returns a bounded diff and a session-owned plan_id valid for 120 seconds while captured documents remain unchanged. Does not edit or save.", json!({"path": {"type": "string"}, "position": position, "expected_revision": {"type": "integer", "minimum": 0}, "new_name": {"type": "string", "minLength": 1, "maxLength": 256}}), vec!["path", "position", "expected_revision", "new_name"]),
         ("lsp_apply_edit", "Apply a previously returned rename plan once, after revalidating all targets. Updates visible buffers and undo history but NEVER saves files. Report unsaved changes to the user. Expired or stale plans require a new preview.", json!({"plan_id": {"type": "string"}}), vec!["plan_id"]),
+        ("plugin_help","Discover Red's installed Lua API. Search by intent, symbol or Husk action. Use query 'skill author' or 'skill port' for a guide, or 'example picker' for a runnable example and test. Other examples include command, edit, debounce, model and agent.",json!({"query":{"type":"string","maxLength":128}}),vec!["query"]),
+        ("plugin_check","Check a workspace Lua package or loose .lua file using editor contents. Set tests to true to exercise its red.test scenarios in a disposable editor. Returns source revisions.",json!({"path":{"type":"string"},"tests":{"type":"boolean"}}),vec!["path"]),
+        ("plugin_command","With no arguments, list active read-only Lua commands granted in this editor. To invoke a command, provide its owner, command and typed args object. Runs a copy against a filtered snapshot.",json!({"owner":{"type":"string"},"command":{"type":"string"},"args":{"type":"object"}}),vec![]),
     ];
-    for (name, description, properties, required) in lsp_definitions {
+    for (name, description, properties, required) in additional_tools {
         let mut tool = json!({"type": "function", "name": name, "description": description});
         tool[schema_key] = json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
         tools.push(tool);
@@ -662,64 +810,45 @@ pub fn apply_text_edits(contents: &str, edits: &[EditorTextEdit]) -> anyhow::Res
         "editor edit list exceeds {MAX_EDITOR_EDITS} entries"
     );
 
-    let mut resolved = edits
-        .iter()
-        .map(|edit| {
-            anyhow::ensure!(
-                !edit.new_text.contains('\0'),
-                "editor edit text cannot contain NUL bytes"
-            );
-            let start = utf16_byte_offset(contents, edit.start)?;
-            let end = utf16_byte_offset(contents, edit.end)?;
-            anyhow::ensure!(start <= end, "editor edit end precedes its start");
-            Ok((start, end, edit.new_text.as_str()))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    resolved.sort_by_key(|(start, end, _)| (*start, *end));
-    for pair in resolved.windows(2) {
+    let ranges = utf16_byte_ranges(
+        contents,
+        edits
+            .iter()
+            .map(|edit| [edit.start, edit.end].map(|p| (p.line, p.character))),
+    );
+    let mut replacements = Vec::with_capacity(edits.len());
+    for (edit, [start, end]) in edits.iter().zip(ranges) {
         anyhow::ensure!(
-            pair[0].1 <= pair[1].0 && (pair[0].0 != pair[1].0 || pair[0].1 != pair[1].1),
-            "editor edits overlap or share an ambiguous insertion point"
+            !edit.new_text.contains('\0'),
+            "editor edit text cannot contain NUL bytes"
         );
+        let start = start.map_err(position_error)?;
+        let end = end.map_err(position_error)?;
+        anyhow::ensure!(start <= end, "editor edit end precedes its start");
+        replacements.push(Replacement {
+            bytes: start..end,
+            text: &edit.new_text,
+        });
     }
-
-    let mut output = contents.to_string();
-    for (start, end, replacement) in resolved.into_iter().rev() {
-        output.replace_range(start..end, replacement);
-    }
-    Ok(output)
+    let batch = ResolvedTextEdits::prepare(contents, replacements, CoincidentInsertions::Reject)
+        .ok_or_else(|| {
+            anyhow::anyhow!("editor edits overlap or share an ambiguous insertion point")
+        })?;
+    Ok(batch.apply())
 }
 
 /// Convert a zero-based UTF-16 position to a byte offset and reject split surrogates.
 pub fn utf16_byte_offset(contents: &str, position: EditorPosition) -> anyhow::Result<usize> {
-    let mut line_start = 0usize;
-    let mut lines = contents.split('\n');
-    for _ in 0..position.line {
-        let line = lines
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("editor position line is out of bounds"))?;
-        line_start = line_start.saturating_add(line.len() + 1);
-    }
-    let line = lines
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("editor position line is out of bounds"))?;
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    let mut utf16 = 0usize;
-    for (byte, character) in line.char_indices() {
-        if utf16 == position.character {
-            return Ok(line_start + byte);
-        }
-        utf16 += character.len_utf16();
-        anyhow::ensure!(
-            utf16 <= position.character,
-            "editor position splits a UTF-16 surrogate pair"
-        );
-    }
-    anyhow::ensure!(
-        utf16 == position.character,
-        "editor position character is out of bounds"
-    );
-    Ok(line_start + line.len())
+    husk_ast::source::utf16_byte_offset(contents, position.line, position.character)
+        .map_err(position_error)
+}
+
+fn position_error(error: PositionError) -> anyhow::Error {
+    anyhow::anyhow!(match error {
+        PositionError::MissingLine => "editor position line is out of bounds",
+        PositionError::OutsideLine => "editor position character is out of bounds",
+        PositionError::SplitSurrogate => "editor position splits a UTF-16 surrogate pair",
+    })
 }
 
 #[cfg(test)]
@@ -734,7 +863,7 @@ mod tests {
     fn tool_schemas_are_strict_and_bounded() {
         for schema_key in ["parameters", "inputSchema"] {
             let tools = editor_tool_schemas(schema_key);
-            assert_eq!(tools.len(), 13);
+            assert_eq!(tools.len(), 16);
             assert!(tools
                 .iter()
                 .all(|tool| tool[schema_key]["additionalProperties"] == false));
@@ -869,7 +998,8 @@ mod tests {
     #[test]
     fn editor_tool_request_round_trips_the_flat_dynamic_tool_shape() {
         let request = EditorToolRequest {
-            session_id: "session-1".to_string(),
+            session_id: SessionId::from_raw("session-1".into()),
+            turn: None,
             call: EditorToolCall::GetEditorState {},
         };
         let encoded = serde_json::to_value(&request).unwrap();

@@ -42,21 +42,21 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Collect pull request paths
-        if: github.event_name == 'pull_request'
+      - name: Check the pending plugin API against the published release
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: git diff --name-only --diff-filter=ACMR "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/changed-paths.txt"
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_plugin_api.py
 
       - name: Select paid test coverage
         id: plan
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
           MANUAL_SCOPE: ${{ inputs.validation_scope || 'full' }}
         run: >-
           python3 scripts/ci_matrix.py
           --event "$GITHUB_EVENT_NAME"
-          --changed-paths "$RUNNER_TEMP/changed-paths.txt"
+          --base "$BASE_SHA" --head "$HEAD_SHA"
           --manual-scope "$MANUAL_SCOPE"
 
   workflow-lint:
@@ -116,7 +116,7 @@ jobs:
           shared-key: validation-${{ runner.os }}
 
       - name: Run tests
-        run: cargo test --all-targets --all-features --verbose
+        run: cargo test --locked --workspace --exclude 'husk*' --all-targets --all-features --verbose
 
       - name: Verify bundled content search fixtures
         run: |

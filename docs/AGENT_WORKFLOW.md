@@ -1,12 +1,60 @@
-# Direct Codex workflow and safety contract
+# Agent workflow and safety
+
+The Agent pane supports Codex and Claude Code. Choose the provider at startup.
+The models and conversation history belong to that provider. Both use the same
+Red editor tools and save decisions.
+
+## Claude Code
+
+Install Claude Code 2.1.322 or newer. Sign in and try it for one launch.
+
+```sh
+claude auth login
+red --agent-check --strict -c agent.backend=claude
+red -c agent.backend=claude
+```
+
+To keep this choice, add the following settings to your Red `config.toml`
+and restart Red.
+
+```toml
+[agent]
+backend = "claude"
+# claude_command = "/absolute/path/to/claude"
+```
+
+`red --agent-check` checks the selected executable and version offline. Use
+`claude auth status` if a prompt fails to sign in. Red uses the CLI's login
+or inherited API credentials. From the Claude user settings it forwards only
+`apiKeyHelper`, `env` and `model`. User and project hooks are disabled.
+Managed organization settings still apply.
+
+- Press `Space A` or use `:Agent` to send a prompt. Use `:AgentModel` or
+  `Alt-m` to choose a model and reasoning effort for this conversation.
+- Claude edits through Red. If a file contains your unsaved work, you can
+  apply the edit without saving, apply and save, or decline it.
+- Use `Ctrl-C` to stop. You can retry a refused stop. If Claude exits and
+  reconnects, `:AgentRecover` shows choices for an interrupted reply.
+  `:AgentSendQueued` sends held prompts.
+- `:AgentSessions` searches Red-created Claude conversations in this
+  workspace. `Alt-p` previews the last exchange. Red leaves other Claude
+  conversations and your Codex archive separate.
+
+Inline assist and generated Git commit messages still use Codex. The
+`command`, `args`, `env`, `enabled_mcp_servers` and
+`enabled_codex_features` agent settings apply to Codex only. The full pane
+works without Codex installed. See [ADR 0011](adr/0011-claude-code-agent.md)
+for the protocol, history limits and safety decisions.
+
+## Codex
 
 Red launches the installed Codex CLI as an app-server and speaks its JSONL
 protocol directly. There is no ACP client, adapter, or companion executable.
-The bundled Husk plugin owns the terminal UI; Rust core owns the Codex process,
+The bundled Lua plugin owns the terminal UI; Rust core owns the Codex process,
 thread and turn lifecycle, dynamic tools, optional followed playback, saving, and attributed
 application.
 
-## Prerequisites
+### Prerequisites
 
 Install Codex CLI 0.144.1 or newer and authenticate it:
 
@@ -287,7 +335,10 @@ messages come back to the pane as paused follow-ups. Queued follow-ups pause aft
 failed turn; the pane status shows how many are held, `:AgentSendQueued`
 resumes them, and `:AgentDiscardQueued` drops them. A message sent while Codex
 cannot start is held the same way: it stays visible in the pane, and the Retry
-action or `:AgentSendQueued` sends it once Codex is available. While a turn is in flight,
+action or `:AgentSendQueued` sends it once Codex is available. A message typed
+while a selected session is reconnecting goes to that session once it opens; if
+it fails to open, the message is held for the current conversation instead of
+being sent there. While a turn is in flight,
 the `agent_activity` statusline field (on the right by default) shows
 `agent working`, `agent following`, or `agent stopping`, plus any queued count,
 and it disappears when the agent is idle. A turn that finishes while the pane is
@@ -419,7 +470,9 @@ here** (press Tab, then `]l` to reach a choice and Enter to pick it, or run
 interrupted turn already made stay applied, and both Retry and Continue tell
 Codex so. A turn that fails on its own while Codex keeps running (an error, or a
 stop you did not ask for) offers the same three choices under its error. A
-crash while the agent is idle resumes quietly.
+crash while the agent is idle resumes quietly. A message Red had not yet handed
+to Codex is not treated as cut off: it is sent once the thread is back, or
+waits with the queue if you had pressed Stop.
 
 ## Followed editing
 
@@ -443,6 +496,9 @@ Codex receives these bounded dynamic tools:
 
 | Tool | Behavior |
 | --- | --- |
+| `plugin_help` | Finds version-matched Lua API descriptions, workflow guides, and source and test examples. |
+| `plugin_check` | Checks a workspace plugin with current buffer revisions and optionally runs its tests in a disposable worker. |
+| `plugin_command` | Lists and invokes explicitly granted read-only Lua commands against a filtered snapshot. See the [plugin guide](PLUGIN_SYSTEM.md#skills-and-agent-access). |
 | `list_files` | Lists sorted workspace files in pages of up to 4,096 while respecting ignore and sensitive-path policy; `next_offset` continues the walk result. |
 | `search_files` | Searches bounded text content, reports truncation, and returns at most 200 matches. |
 | `read_file` | Reads an authoritative Red-buffer page of up to 1,000 lines and 256 KiB, using one-based file line numbers and returning its revision and `next_line`. Any valid page may start a fresh read without `expected_revision`; continuations that must share one snapshot pass the first page's revision and restart if it changes. A single line over 256 KiB returns an explicit error rather than partial source. |

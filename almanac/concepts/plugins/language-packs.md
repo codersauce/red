@@ -12,6 +12,9 @@ sources:
   - id: language
     type: file
     path: src/language.rs
+  - id: grammar
+    type: file
+    path: src/grammar.rs
   - id: syntax-services
     type: file
     path: almanac/architecture/editor/syntax-services.md

@@ -8,26 +8,12 @@ use std::{
     },
 };
 
-use serde::Deserialize;
+use crate::plugin::host::WorkspaceSearchOptions;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use super::{PluginRequest, RequestId, Runtime};
-use red_workspace_search::{Outcome, Query, SearchMatch, WorkspaceSearch};
-
-#[derive(Debug, Deserialize)]
-pub struct Options {
-    #[serde(flatten)]
-    pub query: Query,
-    #[serde(default)]
-    generation: i64,
-    #[serde(default = "preview_default")]
-    preview: bool,
-}
-
-fn preview_default() -> bool {
-    true
-}
+use red_workspace_search::{Outcome, SearchMatch, WorkspaceSearch};
 
 #[derive(Default)]
 pub(super) struct Service {
@@ -48,7 +34,12 @@ impl Drop for Pending {
 }
 
 impl Service {
-    pub(super) fn start(&mut self, runtime: Runtime, request_id: RequestId, options: Options) {
+    pub(super) fn start(
+        &mut self,
+        runtime: Runtime,
+        request_id: RequestId,
+        options: WorkspaceSearchOptions,
+    ) {
         let cwd = std::env::current_dir();
         let engine = self.engine.clone();
         let cancelled = Arc::new(AtomicBool::new(false));

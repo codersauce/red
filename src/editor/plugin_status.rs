@@ -144,6 +144,9 @@ fn wrap_preview(text: &str, width: usize) -> String {
 }
 
 fn plugin_status_action(row: &PluginStatusRow) -> Action {
+    if let Some(location) = diagnostic_location(row) {
+        return Action::OpenLocation(location, plugin::OpenLocationTarget::Current);
+    }
     let message = match plugin_status_reason(row) {
         Some((_, diagnostic)) => format!(
             "{}: {} ({})",
@@ -154,6 +157,33 @@ fn plugin_status_action(row: &PluginStatusRow) -> Action {
         None => format!("{}: {}", row.name, row.state.label()),
     };
     Action::Print(message)
+}
+
+fn diagnostic_location(row: &PluginStatusRow) -> Option<plugin::PluginLocation> {
+    let (_, diag) = plugin_status_reason(row)?;
+    let file = Path::new(&row.path);
+    if file.extension()? != "lua" || !file.is_file() {
+        return None;
+    }
+    // Use only locations belonging to this installed plugin.
+    let root = crate::plugin::lua_module_root(file).canonicalize().ok();
+    let entry = file.canonicalize().ok()?;
+    let pattern = regex::Regex::new(r"(?m)([^\r\n]+?\.lua):(\d+):").ok()?;
+    for m in pattern.captures_iter(diag) {
+        let path = m[1].rsplit(": ").next()?.trim();
+        let Ok(source) = fs::canonicalize(path) else {
+            continue;
+        };
+        if source == entry || root.as_ref().is_some_and(|p| source.starts_with(p)) {
+            return Some(plugin::PluginLocation {
+                path: source.to_string_lossy().into(),
+                line: m[2].parse::<usize>().ok()?.saturating_sub(1),
+                column: 0,
+                column_encoding: Default::default(),
+            });
+        }
+    }
+    None
 }
 
 #[cfg(test)]

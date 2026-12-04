@@ -456,8 +456,8 @@ draft: false
         let source = "---\ntitle: Hello\n---\nafter\n";
         let mut editor = markdown_editor(source);
         let before = editor.test_buffer_contents();
-        editor.cy = 3;
-        editor.vtop = 0;
+        editor.window_mut().cy = 3;
+        editor.window_mut().vtop = 0;
         let drawn = screen(&mut editor);
         assert!(drawn.contains("Hello"), "{drawn}");
         assert!(!drawn.contains("---"), "{drawn}");
@@ -471,8 +471,8 @@ draft: false
         assert!(revealed.contains("title: Hello"), "{revealed}");
         assert!(editor.test_undo_tree().is_empty());
 
-        editor.cy = 3;
-        editor.vtop = 0;
+        editor.window_mut().cy = 3;
+        editor.window_mut().vtop = 0;
         editor
             .test_execute_action(Action::ToggleMarkdownFrontmatter)
             .await

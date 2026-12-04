@@ -10,9 +10,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
-    fs::TryLockError,
-    io::{self, Read as _, Write as _},
+    fs, io,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -21,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::agent_conversation::AgentConversationSnapshot;
+
+use crate::private_storage::{self, WorkspaceLock};
 
 const RECORD_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
@@ -52,7 +52,7 @@ pub enum Claim {
 pub struct ConversationStore {
     directory: PathBuf,
     /// Workspace keys this editor owns, with the locked file that holds each claim.
-    held: HashMap<String, fs::File>,
+    held: HashMap<String, WorkspaceLock>,
     /// Workspaces another editor owned when this one asked, or whose ownership
     /// could not be checked. This editor's separate thread there is never saved,
     /// even after the owner exits, so it cannot replace the owner's conversation.
@@ -81,18 +81,16 @@ impl ConversationStore {
         if self.denied.contains(&key) {
             return Ok(Claim::HeldElsewhere);
         }
-        ensure_private_directory(&self.directory)?;
-        let file = open_private_file(&self.directory.join(format!("{key}.lock")))?;
-        match file.try_lock() {
-            Ok(()) => {
-                self.held.insert(key, file);
+        private_storage::ensure_private_directory(&self.directory, "agent conversation")?;
+        match WorkspaceLock::try_acquire(&self.directory.join(format!("{key}.lock")))? {
+            Some(lock) => {
+                self.held.insert(key, lock);
                 Ok(Claim::Owned)
             }
-            Err(TryLockError::WouldBlock) => {
+            None => {
                 self.denied.insert(key);
                 Ok(Claim::HeldElsewhere)
             }
-            Err(TryLockError::Error(error)) => Err(error),
         }
     }
 
@@ -102,7 +100,6 @@ impl ConversationStore {
 
     /// Releases every claim so the next editor in these workspaces can resume.
     pub fn release_all(&mut self) {
-        // Closing each locked file releases its lock.
         self.held.clear();
     }
 
@@ -148,7 +145,12 @@ impl ConversationStore {
     /// for exactly this workspace.
     pub fn load(&self, workspace: &Path) -> Option<SavedConversation> {
         let (source, key) = workspace_identity(workspace);
-        let record: Record = read_bounded_json(&self.directory.join(format!("{key}.json")))?;
+        let record: Record = private_storage::read_json(
+            &self.directory.join(format!("{key}.json")),
+            "agent conversation",
+            MAX_RECORD_BYTES,
+        )
+        .ok()??;
         (record.version == RECORD_VERSION && record.workspace == source).then_some(
             SavedConversation {
                 saved_at_ms: record.saved_at_ms,
@@ -178,27 +180,8 @@ impl ConversationStore {
             contents.len() as u64 <= MAX_RECORD_BYTES,
             "agent conversation is too large to save"
         );
-        ensure_private_directory(&self.directory)?;
         let destination = self.directory.join(format!("{key}.json"));
-        if let Ok(metadata) = fs::symlink_metadata(&destination) {
-            anyhow::ensure!(
-                metadata.is_file(),
-                "agent conversation destination must be a regular file"
-            );
-        }
-        let mut temporary = tempfile::NamedTempFile::new_in(&self.directory)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            temporary
-                .as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        temporary.write_all(&contents)?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist(&destination)
-            .map_err(|error| error.error)?;
+        private_storage::write_record(&destination, "agent conversation", &contents)?;
         Ok(true)
     }
 
@@ -216,12 +199,6 @@ impl ConversationStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
-    }
-}
-
-impl Drop for ConversationStore {
-    fn drop(&mut self) {
-        self.release_all();
     }
 }
 
@@ -289,47 +266,6 @@ fn now_ms() -> u64 {
         })
 }
 
-fn ensure_private_directory(directory: &Path) -> io::Result<()> {
-    fs::create_dir_all(directory)?;
-    let metadata = fs::symlink_metadata(directory)?;
-    if !metadata.is_dir() {
-        return Err(io::Error::other(
-            "agent conversation directory must be a real directory",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
-fn open_private_file(path: &Path) -> io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options.open(path)
-}
-
-fn read_bounded_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
-        return None;
-    }
-    let mut contents = Vec::new();
-    fs::File::open(path)
-        .ok()?
-        .take(MAX_RECORD_BYTES + 1)
-        .read_to_end(&mut contents)
-        .ok()?;
-    serde_json::from_slice(&contents).ok()
-}
-
 const HELD_ELSEWHERE_MESSAGE: &str =
     "Agent conversation is open in another Red window; this window starts its own";
 
@@ -343,6 +279,10 @@ impl super::Editor {
     /// earlier editor saved here, so the next message continues that Codex thread.
     pub fn enable_agent_continuity(&mut self, directory: PathBuf) {
         let workspace = std::env::current_dir().unwrap_or_else(|_| super::get_workspace_path());
+        let directory = match self.agent_manager.agents().kind() {
+            crate::agent_backend::ids::BackendKind::Codex => directory,
+            crate::agent_backend::ids::BackendKind::Claude => directory.join("claude"),
+        };
         self.enable_agent_continuity_in(ConversationStore::new(directory), &workspace);
     }
 
@@ -397,6 +337,10 @@ impl super::Editor {
         let Some(peeked) = store.load(workspace) else {
             return;
         };
+        if peeked.conversation.backend != self.agent_manager.agents().kind() {
+            store.refuse(workspace);
+            return;
+        }
         match store.claim(workspace) {
             Ok(Claim::Owned) => {
                 // Read the record again now that this editor owns it: an owner
@@ -404,6 +348,11 @@ impl super::Editor {
                 let Some(saved) = store.load(workspace) else {
                     return;
                 };
+                if saved.conversation.backend != self.agent_manager.agents().kind() {
+                    store.release_all();
+                    store.refuse(workspace);
+                    return;
+                }
                 let compatible = saved.conversation.tool_contract_version
                     == crate::agent_conversation::AGENT_TOOL_CONTRACT_VERSION
                     && !saved.conversation.thread_id.is_empty()
@@ -452,7 +401,11 @@ impl super::Editor {
         workspace: &Path,
         conversation: &crate::agent_conversation::AgentConversationSnapshot,
     ) {
-        let key = super::scoped_plugin_storage_key_for_workspace("agent", "transcript", workspace);
+        let key = super::scoped_plugin_storage_key_for_workspace(
+            "agent",
+            super::provider_storage_key(conversation.backend, "agent", "transcript"),
+            workspace,
+        );
         let kept = self
             .preferences
             .plugin_storage("agent", &key)
@@ -614,7 +567,9 @@ mod tests {
         let directory = config.path().to_path_buf();
         let mut owner = ConversationStore::new(directory.clone());
         assert_eq!(owner.claim(workspace.path()).unwrap(), Claim::Owned);
-        // Exiting or crashing closes the locked file, which is all a release is.
+        // Simulate a descriptor inherited by another thread's child during fork/exec.
+        #[cfg(unix)]
+        let _duplicate = owner.held.values().next().unwrap().duplicate_descriptor();
         drop(owner);
 
         let mut next = ConversationStore::new(directory);
@@ -1088,6 +1043,9 @@ mod tests {
             store.save(workspace.path(), &old).unwrap(),
             "the owner must write the record it just claimed"
         );
+        // A child forked during the handoff can still hold a copy until it execs.
+        #[cfg(unix)]
+        let _inherited = store.held.values().next().unwrap().duplicate_descriptor();
         store.release_all();
 
         let mut editor = editor();

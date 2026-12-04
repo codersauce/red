@@ -14,6 +14,9 @@
 # Name of the VSCode theme to use. The theme file should be present in the
 # themes directory: $XDG_CONFIG_HOME/red/themes or $HOME/.config/red/themes
 theme = "red.json"
+# To use different themes for light and dark, press Ctrl+t in the Themes
+# picker and enable automatic switching. The picker saves an [appearance]
+# table. The theme above remains the startup fallback.
 
 # The number of lines to scroll when using the mouse wheel
 mouse_scroll_lines = 3
@@ -123,6 +126,19 @@ disable_ai = false
 # Master switch for language-server diagnostics in the editor UI.
 show_diagnostics = true
 
+# Optional tab and indentation overrides. Unset widths use Red's existing
+# language defaults. The same options are available under [languages.<id>].
+# tabstop = 8            # Display width of a literal tab.
+# shiftwidth = 4         # Indent step. Zero follows tabstop.
+# softtabstop = -1       # Insert Tab / Backspace step. Negative follows shiftwidth.
+# expandtab = true       # Write spaces for newly generated indentation.
+# smarttab = false       # Use shiftwidth for Tab / Backspace in leading whitespace.
+# shiftround = false     # Shift to an indentation boundary.
+# copyindent = false     # Copy the previous line's indentation characters.
+# preserveindent = false # Retain existing indentation characters when shifting.
+# vartabstop = [4, 8]    # Hard stop widths; the final width repeats.
+# varsofttabstop = [4, 8] # Soft stop widths; the final width repeats.
+
 # Check once per day and install a newer stable Red release in the background.
 # Running sessions keep their version until restarted. Set mode to "notify" to
 # only announce new releases, or "off" to disable automatic checks; :update
@@ -152,6 +168,12 @@ icon_style = "nerd_font"
 # Direct, reviewable integration with an installed Codex CLI.
 # Override `command` only when Codex is installed outside PATH.
 [agent]
+# Choose "claude" to use Claude Code for the Agent pane. Restart Red to switch.
+# Inline assist and commit messages continue to use the installed Codex CLI.
+backend = "codex"
+# claude_command = "/path/to/claude"
+# Read-only Lua commands deliberately exposed to the agent, as "plugin-id/Command".
+plugin_commands = []
 # command = "/path/to/codex"
 # Run file tools immediately by default. Set this to true to reveal each target
 # and retain the deliberate playback pauses used by followed editing.
@@ -628,23 +650,24 @@ Esc = { EnterMode = "Normal" }
 # TODO: "r" = "ReplaceBlock"
 
 [keys.visual_block]
+"A" = "AppendBlock"
 
 [keys.visual_line]
 
 [plugins]
-agent = "agent.hk"
-barbecue = "barbecue.hk"
-buffer_picker = "buffer_picker.hk"
-cool_search = "cool_search.hk"
-fidget = "fidget.hk"
-git = "git.hk"
-indent_guides = "indent_guides.hk"
-inlay_hints = "inlay_hints.hk"
-lsp_symbols = "lsp_symbols.hk"
-neotree = "neotree.hk"
-project_search = "project_search.hk"
-session_restore = "session_restore.hk"
-theme_browser = "theme_browser.hk"
+agent = "agent.lua"
+barbecue = "barbecue.lua"
+buffer_picker = "buffer_picker.lua"
+cool_search = "cool_search.lua"
+fidget = "fidget.lua"
+git = "git.lua"
+indent_guides = "indent_guides.lua"
+inlay_hints = "inlay_hints.lua"
+lsp_symbols = "lsp_symbols.lua"
+neotree = "neotree.lua"
+project_search = "project_search.lua"
+session_restore = "session_restore.lua"
+theme_browser = "theme_browser.lua"
 
 # Breadcrumb text uses theme colors; file icons use nvim-web-devicons' light/dark palette.
 # Set nerd_font to false for a plain Unicode presentation.

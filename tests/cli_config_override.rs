@@ -116,6 +116,7 @@ fn print_config_prints_the_resolved_theme_after_extends() {
     );
     assert!(stdout.contains("theme = \"mine.json\""));
     assert!(stdout.contains("# resolved theme mine.json"));
+    assert!(toml::from_str::<toml::Value>(&stdout).is_ok());
     assert!(stdout.contains("\"editor.background\": \"#FFFFFF\""));
     assert!(stdout.contains("\"type\": \"light\""));
     assert!(!stdout.contains("\"extends\""));

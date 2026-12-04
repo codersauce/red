@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
-    io::{self, Read as _, Write as _},
+    io::{self, Read as _},
     path::{Component, Path, PathBuf},
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -485,87 +485,15 @@ fn workspace_fingerprint(root: &Path, config: &LspConfig) -> io::Result<[u8; 32]
 }
 
 fn read_workspace(path: &Path) -> anyhow::Result<Option<CachedWorkspace>> {
-    let mut file = match open_cache_file(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let metadata = file.metadata()?;
-    anyhow::ensure!(
-        metadata.is_file() && metadata.len() <= MAX_CACHE_FILE_BYTES,
-        "diagnostic cache must be a bounded regular file"
-    );
-    let mut contents = Vec::new();
-    (&mut file)
-        .take(MAX_CACHE_FILE_BYTES + 1)
-        .read_to_end(&mut contents)?;
-    anyhow::ensure!(
-        contents.len() as u64 <= MAX_CACHE_FILE_BYTES,
-        "diagnostic cache exceeds its read limit"
-    );
-    Ok(Some(serde_json::from_slice(&contents)?))
-}
-
-#[cfg(unix)]
-fn open_cache_file(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_cache_file(path: &Path) -> io::Result<File> {
-    if fs::symlink_metadata(path)?.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "diagnostic cache must not be a symlink",
-        ));
-    }
-    File::open(path)
+    crate::private_storage::read_json(path, "diagnostic cache", MAX_CACHE_FILE_BYTES)
 }
 
 fn write_workspace(directory: &Path, workspace: &CachedWorkspace) -> anyhow::Result<()> {
-    fs::create_dir_all(directory)?;
-    let metadata = fs::symlink_metadata(directory)?;
-    anyhow::ensure!(
-        metadata.is_dir() && !metadata.file_type().is_symlink(),
-        "diagnostic cache directory must not be a symlink"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
-    }
-
     let contents = serde_json::to_vec(workspace)?;
     anyhow::ensure!(
         contents.len() as u64 <= MAX_CACHE_FILE_BYTES,
         "diagnostic cache exceeds its write limit"
     );
     let destination = workspace_cache_path(directory, &workspace.workspace_root);
-    if let Ok(metadata) = fs::symlink_metadata(&destination) {
-        anyhow::ensure!(
-            metadata.is_file() && !metadata.file_type().is_symlink(),
-            "diagnostic cache destination must be a regular file"
-        );
-    }
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        temporary
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    temporary.write_all(&contents)?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist(&destination)
-        .map_err(|error| error.error)?;
-    Ok(())
+    crate::private_storage::write_record(&destination, "diagnostic cache", &contents)
 }

@@ -12,10 +12,11 @@
 //! controlled undo/redo replay.
 
 pub(crate) mod directory;
+mod history;
 
 use ropey::{Rope, RopeSlice};
 use std::{
-    collections::HashSet,
+    io::{ErrorKind, Seek as _, Write as _},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -25,54 +26,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::undo::{TextPosition, TextRange, UndoHistory};
 use crate::unicode_utils::{char_to_column, column_to_char, display_width, trim_line_ending};
-use crate::utils::{expand_user_path, normalized_file_path, same_file_path};
+use crate::utils::{expand_user_path, normalized_file_path, same_file_path, FileIdentities};
 
 const FIRST_BUFFER_ID: u64 = 1;
 static NEXT_BUFFER_ID: AtomicU64 = AtomicU64::new(FIRST_BUFFER_ID);
-
-#[derive(Default)]
-struct StartupFileIdentities {
-    paths: HashSet<PathBuf>,
-    #[cfg(unix)]
-    files: HashSet<(u64, u64)>,
-}
-
-impl StartupFileIdentities {
-    fn insert(&mut self, path: &Path) -> bool {
-        if self.paths.contains(path) {
-            return false;
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-
-            if std::fs::metadata(path)
-                .ok()
-                .is_some_and(|metadata| !self.files.insert((metadata.dev(), metadata.ino())))
-            {
-                return false;
-            }
-        }
-
-        #[cfg(not(unix))]
-        if self
-            .paths
-            .iter()
-            .any(|previous| same_file_path(previous, path))
-        {
-            return false;
-        }
-
-        self.paths.insert(path.to_path_buf())
-    }
-}
 
 /// Loads startup files in argument order while collapsing aliases of the same file.
 #[doc(hidden)]
 pub async fn load_startup_buffers(files: &[String]) -> anyhow::Result<Vec<Buffer>> {
     let mut buffers = Vec::with_capacity(files.len());
-    let mut identities = StartupFileIdentities::default();
+    let mut identities = FileIdentities::default();
     for file in files {
         let buffer = Buffer::load_path(file).await?;
         let duplicate = buffer
@@ -184,8 +147,8 @@ pub struct Buffer {
     /// Whether the buffer has unsaved changes
     pub dirty: bool,
 
-    /// Generated preview text. Insert, replace, and save are refused.
-    read_only: bool,
+    /// A display label for generated, read-only text. Never a filesystem path.
+    preview_name: Option<String>,
 
     /// Counts saves, so state tied to "until the next save" can tell one has happened.
     save_generation: u64,
@@ -218,6 +181,16 @@ impl Buffer {
         Self::with_content(file, Rope::from_str(&contents))
     }
 
+    /// Builds an embedded document, preserving empty text and its initial saved revision.
+    pub(crate) fn embedded(text: &str) -> Self {
+        let mut buffer = Self::with_content(None, Rope::from_str(text));
+        if text.is_empty() {
+            buffer.mark_changed();
+            buffer.mark_saved();
+        }
+        buffer
+    }
+
     fn with_content(file: Option<String>, content: Rope) -> Self {
         let backing_file = file.as_ref().map(|file| {
             let path = PathBuf::from(file);
@@ -236,7 +209,7 @@ impl Buffer {
             content,
             dirty_revision: 0,
             dirty: false,
-            read_only: false,
+            preview_name: None,
             save_generation: 0,
             pos: (0, 0),
             vtop: 0,
@@ -351,10 +324,8 @@ impl Buffer {
 
     /// A display-only buffer whose name is not a file that can be written.
     pub(crate) fn readonly_text(name: String, text: String) -> Self {
-        let mut buffer = Self::with_content(Some(name), Rope::from_str(&text));
-        buffer.backing_file = None;
-        buffer.read_only = true;
-        buffer.dirty = false;
+        let mut buffer = Self::with_content(None, Rope::from_str(&text));
+        buffer.preview_name = Some(name);
         buffer
     }
 
@@ -377,12 +348,12 @@ impl Buffer {
 
     /// Changes the tab label without attaching a backing file.
     pub(crate) fn set_display_name(&mut self, name: String) {
-        self.file = Some(name);
+        self.preview_name = Some(name);
     }
 
     /// Generated preview text, as opposed to a directory listing.
     pub(crate) fn is_read_only(&self) -> bool {
-        self.read_only
+        self.preview_name.is_some()
     }
 
     /// Identity for user-facing buffer lookup, without making directories text documents.
@@ -742,13 +713,20 @@ impl Buffer {
             return Ok(None);
         };
         let disk_contents = Self::read_disk_contents(&backing_file.path)?;
-        Ok(match (&backing_file.contents, disk_contents.as_deref()) {
+        Ok(Self::disk_change(
+            backing_file.contents.as_ref(),
+            disk_contents.as_deref(),
+        ))
+    }
+
+    fn disk_change(expected: Option<&Rope>, actual: Option<&[u8]>) -> Option<ExternalFileChange> {
+        match (expected, actual) {
             (None, None) => None,
             (None, Some(_)) => Some(ExternalFileChange::Created),
             (Some(_), None) => Some(ExternalFileChange::Deleted),
             (Some(expected), Some(actual)) => (!Self::rope_matches_disk_contents(expected, actual))
                 .then_some(ExternalFileChange::Modified),
-        })
+        }
     }
 
     /// Updates conflict state without mutating the text, history, or saved baseline.
@@ -784,33 +762,32 @@ impl Buffer {
 
     /// Rejects writes when the destination no longer matches its last known disk state.
     pub(crate) fn ensure_backing_file_unchanged(&self, path: &Path) -> anyhow::Result<()> {
-        let disk_contents = Self::read_disk_contents(path)?;
+        let actual = Self::read_disk_contents(path)?;
+        let backing = self.backing_file_at(path);
+        let expected = backing.and_then(|file| file.contents.as_ref());
+        if Self::disk_change(expected, actual.as_deref()).is_some() {
+            return Err(Self::save_conflict(path, backing));
+        }
+        Ok(())
+    }
 
-        let Some(backing_file) = self
-            .backing_file
+    fn backing_file_at(&self, path: &Path) -> Option<&BackingFileSnapshot> {
+        self.backing_file
             .as_ref()
             .filter(|backing_file| same_file_path(&backing_file.path, path))
-        else {
-            anyhow::ensure!(
-                disk_contents.is_none(),
+    }
+
+    fn save_conflict(path: &Path, backing: Option<&BackingFileSnapshot>) -> anyhow::Error {
+        if backing.is_none() {
+            return anyhow::anyhow!(
                 "Refusing to overwrite existing file {:?}; it was not opened or saved by Red",
                 path.display().to_string()
             );
-            return Ok(());
-        };
-
-        let unchanged = match (&backing_file.contents, disk_contents.as_deref()) {
-            (None, None) => true,
-            (Some(expected), Some(actual)) => Self::rope_matches_disk_contents(expected, actual),
-            _ => false,
-        };
-
-        anyhow::ensure!(
-            unchanged,
+        }
+        anyhow::anyhow!(
             "File changed on disk since Red last read or saved it: {:?}; use :diffdisk to compare, :e! to reload, :w <file> to save elsewhere, or :w! to overwrite",
             path.display().to_string()
-        );
-        Ok(())
+        )
     }
 
     /// Keeps the last known contents attached to a file moved by Red or an LSP server.
@@ -829,69 +806,116 @@ impl Buffer {
 
     /// Saves the buffer contents to its associated file
     pub fn save(&mut self) -> anyhow::Result<String> {
-        if let Some(file) = self.file.clone() {
-            self.save_to_path(&file, /*force*/ false)
-        } else {
-            Err(anyhow::anyhow!("No file name"))
-        }
+        self.write(None, /*force*/ false)
     }
 
     /// Overwrites the associated file only after an explicit forced-save action.
     pub fn force_save(&mut self) -> anyhow::Result<String> {
-        if let Some(file) = self.file.clone() {
-            self.save_to_path(&file, /*force*/ true)
-        } else {
-            Err(anyhow::anyhow!("No file name"))
-        }
+        self.write(None, /*force*/ true)
     }
 
     /// Saves the buffer contents to a new file path
     pub fn save_as(&mut self, new_file_name: &str) -> anyhow::Result<String> {
-        self.save_to_path(new_file_name, /*force*/ false)
+        self.write(Some(new_file_name), /*force*/ false)
     }
 
     /// Overwrites an explicitly requested destination after a forced Save As command.
     pub fn force_save_as(&mut self, new_file_name: &str) -> anyhow::Result<String> {
-        self.save_to_path(new_file_name, /*force*/ true)
+        self.write(Some(new_file_name), /*force*/ true)
     }
 
-    fn save_to_path(&mut self, new_file_name: &str, force: bool) -> anyhow::Result<String> {
+    pub(crate) fn write(&mut self, target: Option<&str>, force: bool) -> anyhow::Result<String> {
+        anyhow::ensure!(!self.is_read_only(), "Preview is read-only");
+        let new_file_name = target
+            .or(self.file.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("No file name"))?;
         anyhow::ensure!(
             self.directory.is_none(),
             "Directory buffers cannot be written to disk"
         );
         let path = normalized_file_path(new_file_name)?;
         let file = path.to_string_lossy().into_owned();
-        if !force {
-            if let Err(error) = self.ensure_backing_file_unchanged(&path) {
-                if self
-                    .backing_file
-                    .as_ref()
-                    .is_some_and(|backing_file| same_file_path(&backing_file.path, &path))
-                {
-                    if let Ok(change) = self.detect_external_file_change() {
-                        self.set_external_file_change(change);
-                    }
-                }
-                return Err(error);
-            }
-        }
         let contents = self.contents();
-        std::fs::write(&path, &contents)?;
+        if let Err(error) = self.write_buffer_contents(&path, contents.as_bytes(), force) {
+            if self.backing_file_at(&path).is_some() {
+                if let Ok(change) = self.detect_external_file_change() {
+                    self.set_external_file_change(change);
+                }
+            }
+            return Err(error);
+        }
         self.file = Some(file.clone());
         self.mark_saved();
         let message = format!("{:?} {}L, {}B written", file, self.len(), contents.len());
         Ok(message)
     }
 
+    fn write_buffer_contents(
+        &self,
+        path: &Path,
+        contents: &[u8],
+        force: bool,
+    ) -> anyhow::Result<()> {
+        let backing = self.backing_file_at(path);
+        let expected = backing.and_then(|file| file.contents.as_ref());
+        let conflict = || Self::save_conflict(path, backing);
+        if !force && expected.is_none() {
+            return match crate::file_io::write_new_file(path, contents) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(conflict()),
+                result => result.map_err(Into::into),
+            };
+        }
+
+        // Keep the file identity so links and permissions survive the save.
+        let file = match std::fs::OpenOptions::new()
+            .write(true)
+            .read(!force)
+            .create(force)
+            .truncate(false)
+            .open(path)
+        {
+            Err(error) if !force && error.kind() == ErrorKind::NotFound => return Err(conflict()),
+            result => result?,
+        };
+        if !file.metadata()?.is_file() {
+            // Devices such as /dev/null can accept writes without supporting set_len.
+            if !force {
+                self.ensure_backing_file_unchanged(path)?;
+            }
+            return Ok((&file).write_all(contents)?);
+        }
+
+        // Compare and write through one handle while other Red saves are excluded.
+        let lock = crate::private_storage::WorkspaceLock::try_lock_file(file)?
+            .ok_or_else(|| anyhow::anyhow!("File is locked: {:?}. Retry the save.", path))?;
+        let mut file = lock.file();
+        if let Some(expected) = expected.filter(|_| !force) {
+            let actual = crate::file_io::read_bounded_bytes(
+                file,
+                file.metadata()?.len(),
+                expected.len_bytes() as u64,
+            )?;
+            if !actual.is_some_and(|bytes| Self::rope_matches_disk_contents(expected, &bytes)) {
+                return Err(conflict());
+            }
+            file.rewind()?;
+        }
+        file.write_all(contents)?;
+        file.set_len(contents.len() as u64)?;
+        Ok(())
+    }
+
     /// Returns the display name used by buffer and status UI.
     pub fn name(&self) -> &str {
-        self.path().unwrap_or("[No Name]")
+        self.preview_name
+            .as_deref()
+            .or_else(|| self.path())
+            .unwrap_or("[No Name]")
     }
 
     /// True when the buffer has never been associated with a file.
     pub fn is_unnamed(&self) -> bool {
-        self.path().is_none()
+        self.path().is_none() && !self.is_read_only()
     }
 
     /// True when the buffer holds no text. Unlike [`Buffer::is_empty`], this
@@ -901,15 +925,12 @@ impl Buffer {
         self.content.len_bytes() <= 1 && self.content.chars().all(|c| c == '\n')
     }
 
-    /// Returns a file URI for named buffers and `None` for unnamed buffers.
-    ///
-    /// Invalid or non-absolute file paths are reported as conversion errors.
-    pub fn uri(&self) -> anyhow::Result<Option<String>> {
-        let Some(file) = &self.file else {
-            return Ok(None);
-        };
-        let file = expand_user_path(file)?;
-        Ok(Some(crate::lsp::file_uri(&file)?))
+    pub(crate) fn byte_column(&self, line: usize, grapheme: usize) -> usize {
+        self.get(line)
+            .map(|text| {
+                crate::unicode_utils::grapheme_to_byte(text.trim_end_matches('\n'), grapheme)
+            })
+            .unwrap_or_default()
     }
 
     /// Gets a line from the buffer by line number
@@ -931,9 +952,7 @@ impl Buffer {
         } else {
             self.content.len_chars()
         };
-        self.content.remove(start_char..end_char);
-        self.content.insert(start_char, &content);
-        self.mark_changed();
+        self.replace_char_range_raw(start_char, end_char, &content);
     }
 
     /// Gets the number of lines in the buffer
@@ -969,25 +988,6 @@ impl Buffer {
     /// Returns the logical line count after excluding Ropey's synthetic trailing line.
     pub fn navigable_line_count(&self) -> usize {
         self.last_navigable_line() + 1
-    }
-
-    /// Reports whether a logical line contains only its LF or CRLF terminator.
-    ///
-    /// Whitespace-only lines remain nonempty, matching Vim paragraph semantics.
-    pub(crate) fn line_is_empty(&self, line: usize) -> bool {
-        self.content
-            .get_line(line)
-            .is_some_and(Self::line_slice_is_empty)
-    }
-
-    /// Checks one borrowed rope line without allocating or flattening its text.
-    pub(crate) fn line_slice_is_empty(line: RopeSlice<'_>) -> bool {
-        match line.len_chars() {
-            0 => true,
-            1 => matches!(line.char(0), '\n' | '\r'),
-            2 => line.char(0) == '\r' && line.char(1) == '\n',
-            _ => false,
-        }
     }
 
     /// Returns true if the buffer is empty
@@ -1085,7 +1085,10 @@ impl Buffer {
     }
 
     /// Applies an already-resolved scalar range beneath the transactional boundary.
-    pub(crate) fn replace_char_range_raw(&mut self, start: usize, end: usize, text: &str) {
+    fn replace_char_range_raw(&mut self, start: usize, end: usize, text: &str) {
+        if self.is_read_only() {
+            return;
+        }
         self.content.remove(start..end);
         self.content.insert(start, text);
         self.mark_changed();
@@ -1123,7 +1126,7 @@ impl Buffer {
 
     /// Converts a canonical position to an LSP UTF-16 position without flattening
     /// the document. Canonical ranges cannot split a Unicode scalar or CRLF.
-    pub(crate) fn position_to_lsp(&self, position: TextPosition) -> crate::lsp::Position {
+    pub(crate) fn position_to_utf16(&self, position: TextPosition) -> (usize, usize) {
         let line_count = self.content.len_lines();
         let line = position.line.min(line_count.saturating_sub(1));
         let contents = self.content.line(line);
@@ -1140,7 +1143,7 @@ impl Buffer {
         } else {
             prefix.chars().map(char::len_utf16).sum()
         };
-        crate::lsp::Position { line, character }
+        (line, character)
     }
 
     /// Converts a canonical line and scalar position to its UTF-8 byte offset.
@@ -1157,6 +1160,31 @@ impl Buffer {
         let line = self.content.char_to_line(char_index);
         let line_start = self.content.line_to_char(line);
         TextPosition::new(line, char_index.saturating_sub(line_start))
+    }
+
+    /// Preserve exact scalar edits when a later change in the same batch
+    /// has joined CR and LF. Canonical ranges include the complete ending.
+    pub(crate) fn scalar_replacement<'a>(
+        &self,
+        start: usize,
+        end: usize,
+        text: &'a str,
+    ) -> (TextRange, std::borrow::Cow<'a, str>) {
+        let mut from = self.char_idx_to_position(start);
+        let mut to = self.char_idx_to_position(end);
+        let canonical_start = self.position_to_char_idx(from);
+        let split_end = self.position_to_char_idx(to) < end;
+        if canonical_start == start && !split_end {
+            return (TextRange::new(from, to), std::borrow::Cow::Borrowed(text));
+        }
+        from = self.char_idx_to_position(canonical_start);
+        if split_end {
+            to = TextPosition::new(to.line + 1, 0);
+        }
+        let mut expanded = self.text_in_char_range(canonical_start, start);
+        expanded.push_str(text);
+        expanded.push_str(&self.text_in_char_range(end, self.position_to_char_idx(to)));
+        (TextRange::new(from, to), std::borrow::Cow::Owned(expanded))
     }
 
     /// Converts a UTF-8 byte boundary to Red's canonical line/scalar position.
@@ -1194,19 +1222,9 @@ impl Buffer {
     }
 
     /// Replaces a line with new content
-    pub fn replace_line(&mut self, line: usize, new_line: String) {
-        if line > self.len() {
-            return;
-        }
-        let start_char = self.content.line_to_char(line);
-        let end_char = if line + 1 < self.content.len_lines() {
-            self.content.line_to_char(line + 1)
-        } else {
-            self.content.len_chars()
-        };
-        self.content.remove(start_char..end_char);
-        self.content.insert(start_char, &format!("{}\n", new_line));
-        self.mark_changed();
+    pub fn replace_line(&mut self, line: usize, mut new_line: String) {
+        new_line.push('\n');
+        self.set(line, new_line);
     }
 
     /// Gets a portion of the buffer for viewport rendering
@@ -1698,11 +1716,7 @@ mod test {
             .undo_history
             .begin_transaction("replace text", CursorSnapshot::default());
         let end = buffer.char_idx_to_position(buffer.content.len_chars());
-        crate::editing::apply_transactional_replacement(
-            buffer,
-            TextRange::new(TextPosition::new(0, 0), end),
-            text,
-        );
+        buffer.apply_transactional_replacement(TextRange::new(TextPosition::new(0, 0), end), text);
         buffer
             .undo_history
             .commit_transaction(CursorSnapshot::default());
@@ -1794,9 +1808,7 @@ mod test {
         let mut buffer = Buffer::new(None, "abc".to_string());
         commit_text(&mut buffer, "saved");
         buffer.mark_saved();
-        let mut history = std::mem::take(&mut buffer.undo_history);
-        assert!(history.undo(&mut buffer).is_some());
-        buffer.undo_history = history;
+        buffer.replay(crate::undo::HistoryDirection::Undo).unwrap();
         assert!(buffer.is_dirty());
 
         commit_text(&mut buffer, "saved");
@@ -1839,6 +1851,52 @@ mod test {
         assert!(!buffer.is_dirty());
         assert_eq!(fs::read_to_string(first).unwrap(), "def");
         assert_eq!(fs::read_to_string(second).unwrap(), "abc");
+    }
+
+    #[test]
+    fn concurrent_saves_from_the_same_baseline_have_one_winner() {
+        use std::sync::Barrier;
+        for exists in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("shared");
+            let original = if exists {
+                "baseline".repeat(32768)
+            } else {
+                String::new()
+            };
+            if exists {
+                std::fs::write(&path, &original).unwrap();
+            }
+            let barrier = Barrier::new(4);
+            let buffers = (0..4)
+                .map(|index| {
+                    let mut buffer =
+                        Buffer::new(Some(path.to_str().unwrap().into()), original.clone());
+                    buffer.insert_str(0, 0, &index.to_string().repeat(262144));
+                    buffer
+                })
+                .collect::<Vec<_>>();
+            let winners = std::thread::scope(|scope| {
+                let threads = buffers
+                    .into_iter()
+                    .map(|mut buffer| {
+                        let barrier = &barrier;
+                        scope.spawn(move || {
+                            barrier.wait();
+                            let saved = buffer.save().is_ok();
+                            assert_eq!(buffer.is_dirty(), !saved);
+                            saved.then(|| buffer.contents())
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                threads
+                    .into_iter()
+                    .filter_map(|thread| thread.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(winners.len(), 1, "file existed: {exists}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), winners[0]);
+        }
     }
 
     #[tokio::test]
@@ -2393,15 +2451,17 @@ mod test {
     }
 
     #[test]
-    fn empty_line_checks_distinguish_crlf_from_whitespace_and_missing_lines() {
+    fn paragraph_motion_skips_whitespace_only_crlf_lines() {
         let buffer = Buffer::new(None, "alpha\r\n\r\n  \r\n\n終わり".to_string());
-
-        assert!(!buffer.line_is_empty(0));
-        assert!(buffer.line_is_empty(1));
-        assert!(!buffer.line_is_empty(2));
-        assert!(buffer.line_is_empty(3));
-        assert!(!buffer.line_is_empty(4));
-        assert!(!buffer.line_is_empty(5));
+        let motion = crate::editing::MotionResolver::new(&buffer, TextPosition::new(0, 0));
+        assert_eq!(
+            motion.paragraph_target(1, false),
+            Some(TextPosition::new(1, 0))
+        );
+        assert_eq!(
+            motion.paragraph_target(2, false),
+            Some(TextPosition::new(3, 0))
+        );
     }
 
     #[test]

@@ -309,7 +309,7 @@ class Driver:
             if label == "event":
                 label += " mouse" if "kind: Moved" in detail else (
                     " wheel" if "kind: Scroll" in detail else " key")
-            elif label in ("notify", "drain", "husk:notify", "panel:paint"):
+            elif label in ("notify", "drain", "husk:notify", "plugin:notify", "panel:paint"):
                 label += " " + detail.split()[0] if detail else ""
             samples[label].append(micros)
         observed = delivered() if self.args.perf_mode == "trace" else None

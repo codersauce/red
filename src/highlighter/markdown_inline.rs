@@ -141,7 +141,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        editor::StyleInfo,
+        highlighter::StyleInfo,
         highlighter::{Highlighter, LanguageRegistry},
         theme::{parse_vscode_theme, TokenStyle},
     };

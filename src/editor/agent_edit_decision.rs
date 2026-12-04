@@ -4,7 +4,7 @@
 //! progress reached disk without their say. Now a write to a buffer the user has
 //! changed waits while Red asks: apply and keep the buffer unsaved (the default),
 //! apply and save everything, or don't apply. The answer is remembered for that
-//! conversation and file until the file is next saved, so a multi-edit turn asks once.
+//! conversation and open buffer until its next save, so a multi-edit turn asks once.
 //!
 //! The dialog may appear while the user is typing, so it waits for a pause in input,
 //! ignores keys for a moment after it opens, and only "keep unsaved" is on Enter.
@@ -15,35 +15,41 @@ use crate::ui::{Confirmation, ConfirmationChoice};
 /// Input pause before the question may interrupt the user.
 const TYPING_PAUSE: Duration = Duration::from_millis(700);
 
-/// What the user decided about an agent edit to a buffer with unsaved changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentUnsavedChoice {
-    /// Apply the edit and leave the buffer unsaved.
-    KeepUnsaved,
-    /// Apply the edit and save the buffer, including the user's changes.
-    SaveAll,
-    /// Leave the buffer alone; the agent is told the user declined.
-    Decline,
+const BUFFER_CHANGED: &str = "the buffer awaiting approval was closed or renamed";
+
+#[derive(Clone, Copy)]
+pub(super) struct AgentEditAnswer {
+    buffer_id: BufferId,
+    save_generation: u64,
+    choice: AgentUnsavedChoice,
+}
+
+impl AgentEditAnswer {
+    fn matches(self, buffer: &Buffer) -> bool {
+        self.buffer_id == buffer.id() && self.save_generation == buffer.save_generation()
+    }
+}
+
+/// The caller and any explicit answer for this write, scoped to its dispatch.
+pub(super) struct AgentWrite<'a> {
+    pub session_id: &'a str,
+    pub reply: &'a EditorToolReply,
+    pub answer: Option<AgentEditAnswer>,
 }
 
 /// An agent write held until the user answers.
 pub(super) struct PendingAgentEditDecision {
     tool: PendingEditorTool,
     path: PathBuf,
+    buffer_id: BufferId,
     title: String,
     shown: bool,
 }
 
 #[derive(Default)]
 pub(super) struct AgentEditDecisions {
-    /// Choice per conversation and file, valid while the buffer's save generation
-    /// is unchanged.
-    choices: HashMap<(String, PathBuf), (AgentUnsavedChoice, u64)>,
+    choices: HashMap<(String, PathBuf), AgentEditAnswer>,
     pending: Option<PendingAgentEditDecision>,
-    /// The answer for the held write being run now. It wins even if the buffer
-    /// was saved while the question was open.
-    answering: Option<AgentUnsavedChoice>,
 }
 
 impl AgentEditDecisions {
@@ -51,12 +57,12 @@ impl AgentEditDecisions {
         &self,
         session_id: &str,
         path: &Path,
-        generation: u64,
+        buffer: &Buffer,
     ) -> Option<AgentUnsavedChoice> {
         self.choices
             .get(&(session_id.to_string(), path.to_path_buf()))
-            .filter(|(_, saved_at)| *saved_at == generation)
-            .map(|(choice, _)| *choice)
+            .filter(|answer| answer.matches(buffer))
+            .map(|answer| answer.choice)
     }
 
     pub(super) fn is_waiting(&self) -> bool {
@@ -73,17 +79,34 @@ impl Editor {
     /// How an agent write to the current buffer treats the user's unsaved changes.
     /// A clean buffer is saved as before; a dirty one keeps them unsaved unless the
     /// user chose otherwise for this conversation and file.
-    pub(super) fn agent_unsaved_choice(&self, session_id: &str, path: &Path) -> AgentUnsavedChoice {
-        if let Some(choice) = self.agent_edit_decisions.answering {
-            return choice;
-        }
+    pub(super) fn agent_unsaved_choice(
+        &self,
+        write: &AgentWrite<'_>,
+        path: &Path,
+    ) -> anyhow::Result<AgentUnsavedChoice> {
         let buffer = self.current_buffer();
-        if !buffer.is_dirty() {
-            return AgentUnsavedChoice::SaveAll;
+        if let Some(answer) = write.answer {
+            anyhow::ensure!(answer.matches(buffer), BUFFER_CHANGED);
+            return Ok(answer.choice);
         }
-        self.agent_edit_decisions
-            .remembered(session_id, path, buffer.save_generation())
-            .unwrap_or(AgentUnsavedChoice::KeepUnsaved)
+        if !buffer.is_dirty() {
+            return Ok(AgentUnsavedChoice::SaveAll);
+        }
+        Ok(self
+            .agent_edit_decisions
+            .remembered(write.session_id, path, buffer)
+            .unwrap_or(AgentUnsavedChoice::KeepUnsaved))
+    }
+
+    /// Keep the explicit decision while the request and the unsaved buffer are current.
+    pub(super) fn remember_agent_edit_answer(&mut self, write: &AgentWrite<'_>, path: &Path) {
+        if let Some(answer) = write.answer {
+            if !write.reply.is_expired() && answer.matches(self.current_buffer()) {
+                self.agent_edit_decisions
+                    .choices
+                    .insert((write.session_id.to_owned(), path.to_owned()), answer);
+            }
+        }
     }
 
     /// Returns the target of an agent write that must wait for the user: its buffer
@@ -92,7 +115,7 @@ impl Editor {
     pub(super) fn agent_write_needing_decision(
         &self,
         request: &EditorToolRequest,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, BufferId)> {
         let (path, expected_revision) = match &request.call {
             EditorToolCall::WriteFile {
                 path,
@@ -129,13 +152,18 @@ impl Editor {
             return None;
         }
         self.agent_edit_decisions
-            .remembered(&request.session_id, &path, buffer.save_generation())
+            .remembered(request.session_id.as_str(), &path, buffer)
             .is_none()
-            .then_some(path)
+            .then_some((path, buffer.id()))
     }
 
     /// Holds an agent write until the user answers.
-    pub(super) fn hold_agent_write_for_decision(&mut self, tool: PendingEditorTool, path: PathBuf) {
+    pub(super) fn hold_agent_write_for_decision(
+        &mut self,
+        tool: PendingEditorTool,
+        path: PathBuf,
+        buffer_id: BufferId,
+    ) {
         let name = self
             .agent_manager
             .root()
@@ -147,8 +175,33 @@ impl Editor {
             tool,
             title: format!("Unsaved changes in {name}"),
             path,
+            buffer_id,
             shown: false,
         });
+    }
+
+    /// Return the original buffer's current save generation, or retire the question.
+    fn pending_agent_edit_generation(&mut self) -> Option<u64> {
+        let pending = self.agent_edit_decisions.pending.as_ref()?;
+        if !self
+            .agent_manager
+            .tool_is_live(&pending.tool.request, &pending.tool.response)
+        {
+            self.abandon_agent_edit_decision(None, "the tool call ended");
+            return None;
+        }
+        let buffer = self.buffer_manager.iter().find(|buffer| {
+            buffer.id() == pending.buffer_id
+                && buffer
+                    .file
+                    .as_ref()
+                    .is_some_and(|path| same_file_path(Path::new(path), &pending.path))
+        });
+        if let Some(buffer) = buffer {
+            return Some(buffer.save_generation());
+        }
+        self.abandon_agent_edit_decision(None, BUFFER_CHANGED);
+        None
     }
 
     /// Opens the question once the user pauses, and lets go of a held write whose
@@ -158,13 +211,15 @@ impl Editor {
         render_buffer: &mut RenderBuffer,
     ) -> anyhow::Result<()> {
         let ours_open = self.agent_decision_dialog_open();
+        if self.pending_agent_edit_generation().is_none() {
+            if ours_open {
+                self.render(render_buffer)?;
+            }
+            return Ok(());
+        }
         let Some(pending) = self.agent_edit_decisions.pending.as_mut() else {
             return Ok(());
         };
-        if pending.tool.response.is_closed() {
-            self.abandon_agent_edit_decision(None, "the tool call ended");
-            return self.render(render_buffer);
-        }
         // Another dialog replaced ours; ask again when it closes.
         pending.shown &= ours_open;
         let paused = self
@@ -224,27 +279,20 @@ impl Editor {
         render_buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
+        let Some(save_generation) = self.pending_agent_edit_generation() else {
+            return Ok(());
+        };
         let Some(pending) = self.agent_edit_decisions.pending.take() else {
             return Ok(());
         };
-        if let Some(buffer) = self
-            .file_buffer_index(&pending.path)
-            .and_then(|index| self.buffer_manager.get(index))
-        {
-            let generation = buffer.save_generation();
-            self.agent_edit_decisions.choices.insert(
-                (
-                    pending.tool.request.session_id.clone(),
-                    pending.path.clone(),
-                ),
-                (choice, generation),
-            );
-        }
-        self.agent_edit_decisions.answering = Some(choice);
+        let answer = AgentEditAnswer {
+            buffer_id: pending.buffer_id,
+            save_generation,
+            choice,
+        };
         let result = self
-            .run_staged_agent_tool(pending.tool, render_buffer, runtime)
+            .run_staged_agent_tool(pending.tool, Some(answer), render_buffer, runtime)
             .await;
-        self.agent_edit_decisions.answering = None;
         // Report what happened, not what was chosen: the write can still fail, for
         // example when the buffer changed meanwhile or the save is refused.
         let error = |result: &Value| {
@@ -291,7 +339,7 @@ impl Editor {
             self.agent_edit_decisions
                 .pending
                 .as_ref()
-                .is_some_and(|pending| pending.tool.request.session_id != session_id)
+                .is_some_and(|pending| pending.tool.request.session_id.as_str() != session_id)
         }) {
             return;
         }

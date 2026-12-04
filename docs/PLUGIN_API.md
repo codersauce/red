@@ -27,8 +27,46 @@ escape hatch; compatibility guarantees do not apply while it is enabled.
 Host API `0.23.0` retains the complete `0.4.0`, `0.6.0`, `0.7.0`,
 `0.8.0`, `0.9.0`,
 `0.10.0`, `0.11.0`, `0.12.0`, `0.14.0`, `0.16.0`, `0.17.0`, `0.18.0`, `0.19.0`,
-`0.20.0`, `0.21.0`, and `0.22.0` contracts, so existing packages that declare those minors continue
-to load. New packages should target `"red_api_version": "^0.21.0"`.
+`0.20.0`, `0.21.0`, and `0.22.0` contracts, so existing packages that declare those minors
+continue to load. Packages using the theme browser action should target `"red_api_version": "^0.23.0"`.
+
+## Host API 0.23.0
+
+Plugins can open a [read-only split preview](#read-only-split-preview) and
+display paired columns in a workspace diff.
+
+Agent plugins can now read `session_id` when a conversation is restored and
+`update.activity` and `update.phase` during a turn. See
+[Agent event fields](#agent-event-fields) for compatibility with earlier hosts.
+
+This pending release adds the [theme browser](#theme-browser) and [Lua packages](#lua-plugins), along with explicit
+[native Husk plugin profiles](EXTERNAL_PLUGINS.md#husk-language-profile).
+A native plugin can use `HostValue {}` to create a dictionary for arbitrary
+host data. A script-defined record keeps its nominal identity.
+
+`red.snapshot.viewport()` and `red.editor.viewport()` expose
+`indentation.shift_stops` when indentation levels follow variable widths.
+The array contains positive display columns measured from the start of the
+line. With `shiftwidth = 0` and `vartabstop = [4, 8]`, it contains
+`{4, 12}`. The final interval repeats, placing the next stop at column 20.
+For uniform levels, use `indentation.shift_width`.
+
+## Lua plugins
+
+Host API 0.23.0 includes Lua source entrypoints in external packages.
+Each existing host call retains its introduction version and has a Lua
+binding in the same schema. Use `red plugin api describe NAME` to look up
+the Lua method by the existing action name. The schema also describes
+common observed fields for the listed events. See the [author guide](PLUGIN_SYSTEM.md)
+and [Husk port guide](HUSK_TO_LUA.md) for lifecycle, fixture and compatibility
+details. The Husk examples in this reference describe the compatibility adapter.
+
+## Theme browser
+
+`red::execute("OpenThemeBrowser")` opens Red’s compact theme picker using the
+current appearance preferences and returns an owned picker handle. The owner
+can close it with `ClosePicker`, which restores the working theme if a preview
+is open. Introduced in host API `0.23.0`.
 
 ## Standalone JSON-RPC packages
 
@@ -197,13 +235,25 @@ using the original three required arguments remain compatible.
 
 ## Read-only split preview
 
-`OpenReadonlySplit(callback, preview)` opens a read-only buffer in a vertical
-split. `preview` is JSON:
+Inside a Lua handler, call `red.buffers.readonly_split(preview)`. The
+request returns a result or a Red error. A callback can also be passed last.
+The underlying host request is `OpenReadonlySplit(callback, preview)`.
+
+```lua
+local result, err = red.buffers.readonly_split {
+    key = "base:main.rs",
+    name = "Base revision",
+    syntax = "main.rs",
+    text = "fn main() {}\n",
+    line = 0,
+}
+if err then red.ui.warn(err.message) end
+```
 
 | Field | Meaning |
 | --- | --- |
-| `key` | Reuses one destination window. A later call with the same key replaces that preview. |
-| `name` | Tab label. It is not a path Red will write. |
+| `key` | Stable key within the plugin. Repeating it updates the same preview. |
+| `name` | Display label. The preview has no backing file. |
 | `text` | Buffer contents. |
 | `line` | Zero-based line to reveal. |
 | `syntax` | Path used only to choose a highlighter. |
@@ -211,8 +261,8 @@ split. `preview` is JSON:
 
 The callback receives `buffer_index`, `reused`, and `side`.
 `markdown_link_split_focus` chooses which pane keeps focus. Opening the preview
-suspends an active workspace so the split is visible. Closing that preview
-window, including `:q` from the preview buffer, resumes the workspace. Insert,
+suspends an active workspace so the split is visible. `:q` from the source
+or preview window closes the preview and resumes the workspace. Insert,
 replace, and save are refused. The request, `WorkspaceModel.paired_columns`, and
 the workspace event fields `detail_layout` (`unified` or `paired`) and
 `detail_side` (`before` or `after`) were introduced in host API `0.23.0`.
@@ -573,7 +623,8 @@ the state the core publishes.
 | `AgentDiscardQueued()` | Drop follow-ups that were not sent. |
 | `AgentReset(start: bool)` | Forget the current thread and queue; `start` begins the next thread right away. |
 
-After every change the core sends `agent:pane_state` with `phase` (`idle`,
+After every change the core sends `agent:pane_state` with `backend` (`codex` or
+`claude` since host API 0.23.0, default to `codex` on earlier hosts) and `phase` (`idle`,
 `starting`, `restoring`, `working`, or `stopping`), `session_id`, `turn_id`,
 `in_flight` (the running turn's `{ id, text }` message), `queued` (unsent
 messages, oldest first), `paused`, `stop_failed`, `recap_pending`,
@@ -679,7 +730,32 @@ A focused footer is a host-owned modal text area, not an editor file buffer. It 
 
 The footer uses the same Enter policy as `OpenComposer`: Enter or `Ctrl-Enter` submits; `Alt-Enter`, `Shift-Enter`, or `Ctrl-j` inserts a newline. While the footer is focused, `Ctrl-j` edits the prompt rather than scrolling the conversation. Escape enters Normal mode. In idle Normal mode, Enter submits and Escape emits `composer_blur`; Escape from Visual or Search mode first returns to Normal. `Ctrl-p`/`Ctrl-n` navigate local prompt history. In Insert mode, Up moves within a multiline draft until the first visual row, then recalls older prompts; once history navigation starts, Up/Down browse entries and Down past the newest entry restores the exact draft and cursor. `Ctrl-r` opens an empty, editable `Search prompts:` field with matching history entries previewed separately; repeated `Ctrl-r` selects older matches, Enter loads the selected match without submitting it, and Escape or `Ctrl-g` cancels. Normal-mode `Ctrl-r` remains redo, and `/` or `?` remains prompt-local text search. `Ctrl-c` remains a pane-level shortcut that emits `interrupt` without changing the composer draft or focus. Successful submission emits `panel:event:<id>` with `action: "submit"` and the complete `text`; other footer actions include `composer_focus`, `composer_blur`, `interrupt`, `clear`, `new`, `history`, and `close`. `SetPanelVisible(id, visible)` hides or restores a panel without discarding its blocks, scroll position, or draft. Replacing text-panel blocks with an empty list resets scrolling and restores tail-following. Side panels with a footer composer are responsive: at their declared width they take at most 45% of the terminal, a width the user chose by resizing still leaves the editor 40 columns, and no conversation pane docks narrower than 32 columns. Several conversation panes dock in order while each still gets 32 columns and the editor keeps 40. A pane that does not fit stops docking: it covers the editor while it has focus and steps aside when the editor does, emitting `panel:event:<id>` with `action: "view"` and `text` `"hidden"` or `"visible"` so the plugin can announce output the user cannot see.
 
-Codex app-server updates other than assistant text chunks are forwarded to plugins as `agent:activity` with the normalized `update` payload. Core editor-tool calls also emit this event with `session_update: "editor_tool"`, `status: "in_progress"`, and a concise `title` such as `Opening src/main.rs` or `Editing src/main.rs (2 changes)`. This allows status/tool/plan progress to be displayed without treating it as transcript text. Agent recovery uses `agent:conversation_restore_pending`, `AgentResumeSession`, `agent:session_restored`, and `agent:session_restore_failed`; plugins must not enable follow-up input while restoration is pending.
+### Agent event fields
+
+Host API `0.23.0` adds the following fields to Agent notifications. Red sends
+both the new fields and their legacy equivalents. Plugins supporting earlier
+hosts can fall back to the legacy fields. Saved conversation snapshots keep
+their existing format.
+
+| Event | Field | Values | Deprecated field |
+| --- | --- | --- | --- |
+| `agent:conversation_restore_pending`, `agent:session_restored`, `agent:conversation_resumable` | `session_id` | Same session ID as `thread_id` | `thread_id` |
+| `agent:activity` | `update.activity` | `thought` or `tool` | `update.session_update` |
+| `agent:activity` | `update.phase` | `updated` for a thought, `started` or `finished` for a tool | `update.session_update` |
+
+Recovery starts with `agent:conversation_restore_pending`. The pane can accept
+a draft while `AgentResumeSession` reconnects. Wait for `agent:session_restored`
+before sending it to that session. Handle `agent:session_restore_failed` if
+the conversation can no longer be resumed.
+
+The legacy activity tags are `agent_thought_chunk`, `tool_call` and
+`tool_call_update`. For tools, `update.kind` describes the operation (for
+example, `read` or `edit`). Use `update.status` to distinguish a successful
+tool call from one that failed or was cancelled.
+
+In `agent:completed`, `stop_reason` is `completed` on success and
+`interrupted` after a stop. Other provider statuses, such as `failed`, pass
+through. The pane also accepts the legacy success value `end_turn`.
 
 ## Quarantine and self-check
 

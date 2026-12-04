@@ -1,6 +1,6 @@
 //! Bounded JSON-RPC framing for LSP stdio transport.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 use anyhow::Context;
 use serde_json::Value;
@@ -13,7 +13,11 @@ pub(crate) fn read_message(reader: &mut impl BufRead) -> anyhow::Result<Option<V
     let mut header_bytes = 0usize;
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line).context("read LSP header")?;
+        let remaining = MAX_HEADER_BYTES - header_bytes;
+        let read = reader
+            .take((remaining + 1) as u64)
+            .read_line(&mut line)
+            .context("read LSP header")?;
         if read == 0 {
             return if header_bytes == 0 {
                 Ok(None)
@@ -92,6 +96,14 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_or_oversized_headers() {
+        let mut oversized = Cursor::new(vec![b'x'; MAX_HEADER_BYTES * 2]);
+        assert!(
+            read_message(&mut oversized)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds")
+        );
+        assert_eq!(oversized.position(), MAX_HEADER_BYTES as u64 + 1);
         let duplicate = b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
         let mut reader = BufReader::new(Cursor::new(duplicate));
         assert!(

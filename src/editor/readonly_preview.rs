@@ -10,7 +10,7 @@ use crate::{
     buffer::{Buffer, BufferId, SyntaxSelection},
     config::MarkdownLinkSplitFocus,
     plugin::RequestId,
-    window::{WindowId, WindowManager},
+    window::WindowId,
 };
 
 const PREVIEW_HINT: &str = "read-only preview · :q returns to the diff";
@@ -18,6 +18,7 @@ const PREVIEW_HINT: &str = "read-only preview · :q returns to the diff";
 #[derive(Clone)]
 pub(super) struct PreviewPane {
     key: String,
+    source: Option<WindowId>,
     window: WindowId,
     buffer_id: BufferId,
 }
@@ -39,21 +40,16 @@ impl Editor {
         request_id: RequestId,
         preview: SplitPreview,
     ) -> anyhow::Result<()> {
+        self.reconcile_readonly_previews();
         if let Some(existing) = self
             .readonly_previews
             .iter()
             .find(|pane| pane.key == preview.key)
             .cloned()
         {
-            let window_open = self.window_manager.window_index(existing.window).is_some();
-            let buffer_open = self.preview_buffer_index(existing.buffer_id).is_some();
-            if window_open && buffer_open {
-                self.reuse_readonly_split(screen, runtime, request_id, &preview, existing)
-                    .await?;
-                return Ok(());
-            }
-            self.readonly_previews
-                .retain(|pane| pane.window != existing.window);
+            return self
+                .reuse_readonly_split(screen, runtime, request_id, &preview, existing)
+                .await;
         }
 
         let source = self.window_manager.active_stable_window_id();
@@ -64,7 +60,6 @@ impl Editor {
         let buffer_index = self.buffer_manager.len() - 1;
         if !self.update_window_layout(|windows| windows.split_vertical(buffer_index)) {
             self.buffer_manager.pop_buffer();
-            self.sync_with_window();
             self.plugin_registry
                 .resolve_request(
                     runtime,
@@ -88,6 +83,7 @@ impl Editor {
         self.reveal_preview_line(preview.line);
         self.readonly_previews.push(PreviewPane {
             key: preview.key,
+            source,
             window: destination,
             buffer_id,
         });
@@ -116,14 +112,6 @@ impl Editor {
             return Ok(());
         };
         self.set_active_window(index);
-        if self.current_buffer().id() != existing.buffer_id {
-            if let Some(buffer_index) = self.preview_buffer_index(existing.buffer_id) {
-                self.buffer_manager.set_active_index(buffer_index);
-                if let Some(window) = self.window_manager.active_window_mut() {
-                    window.buffer_index = buffer_index;
-                }
-            }
-        }
         let language = self.preview_language(preview.syntax.as_deref());
         {
             let buffer = self.current_buffer_mut();
@@ -131,9 +119,8 @@ impl Editor {
             if !preview.name.is_empty() {
                 buffer.set_display_name(preview.name.clone());
             }
-            if let Some(language) = language {
-                buffer.set_syntax_selection(SyntaxSelection::Language(language));
-            }
+            buffer
+                .set_syntax_selection(language.map(SyntaxSelection::Language).unwrap_or_default());
         }
         self.reveal_preview_line(preview.line);
         self.place_preview_focus(source, existing.window);
@@ -176,29 +163,65 @@ impl Editor {
         self.render(screen)
     }
 
-    pub(super) fn close_active_window(&mut self) -> bool {
-        let closing_preview = self.active_window_is_readonly_preview();
-        if !self.update_window_layout(WindowManager::close_window) {
+    /// A suspended workspace owns the preview, even when the split focus
+    /// preference leaves the cursor in the source. Do not let :q exit Red.
+    pub(super) fn focus_preview_for_quit(&mut self) -> bool {
+        if self.current_buffer().is_read_only() {
+            return true;
+        }
+        if !self.workspace_manager.is_suspended() {
             return false;
         }
-        if closing_preview {
-            self.readonly_previews
-                .retain(|preview| self.window_manager.window_index(preview.window).is_some());
-            if self.readonly_previews.is_empty() {
-                self.workspace_manager.resume();
-            }
-        }
-        true
+        let source = self.window_manager.active_stable_window_id();
+        let preview = self
+            .readonly_previews
+            .iter()
+            .rev()
+            .find(|p| p.source == source);
+        preview
+            .and_then(|p| self.window_manager.window_index(p.window))
+            .is_some_and(|index| self.set_active_window(index))
     }
 
-    pub(super) fn active_window_is_readonly_preview(&self) -> bool {
-        self.window_manager
-            .active_stable_window_id()
-            .is_some_and(|id| {
-                self.readonly_previews
-                    .iter()
-                    .any(|preview| preview.window == id)
-            })
+    /// Drop generated buffers once their last window closes or changes buffer.
+    /// This also handles :only and :bd without leaving the workspace hidden.
+    pub(super) fn reconcile_readonly_previews(&mut self) -> bool {
+        if self.readonly_previews.is_empty() {
+            return false;
+        }
+        for i in (0..self.readonly_previews.len()).rev() {
+            let pane = &self.readonly_previews[i];
+            if self
+                .window_manager
+                .window(pane.window)
+                .is_some_and(|w| self.buffer_manager[w.buffer_index].id() == pane.buffer_id)
+            {
+                continue;
+            }
+            if let Some(index) = self.preview_buffer_index(pane.buffer_id) {
+                if let Some(other) = self
+                    .window_manager
+                    .windows()
+                    .into_iter()
+                    .find(|w| w.buffer_index == index)
+                {
+                    self.readonly_previews[i].window = other.id;
+                    continue;
+                }
+                let id = pane.buffer_id;
+                self.forget_jumps_for_buffer(id);
+                self.plugin_registry.queue_rpc_document_closed(id.as_u64());
+                self.buffer_manager.remove_buffer(index);
+                for window in self.window_manager.windows_mut() {
+                    if window.buffer_index > index {
+                        window.buffer_index -= 1;
+                    }
+                }
+                self.layout_cache.borrow_mut().clear();
+            }
+            self.readonly_previews.remove(i);
+        }
+        self.readonly_previews.is_empty() && self.workspace_manager.resume()
     }
 
     pub(super) fn block_readonly_mutation(&mut self, action: &Action) -> bool {
@@ -259,11 +282,12 @@ impl Editor {
     }
 
     fn reveal_preview_line(&mut self, line: usize) {
-        let line = line.min(self.current_buffer().len());
-        self.vtop = line;
-        self.cy = 0;
-        self.cx = 0;
-        self.sync_to_window();
+        let line = line.min(self.last_navigable_line());
+        self.window_mut().skipcol = 0;
+        self.window_mut().vleft = 0;
+        self.window_mut().vtop = line;
+        self.window_mut().cy = 0;
+        self.window_mut().cx = 0;
     }
 
     fn place_preview_focus(&mut self, source: Option<WindowId>, destination: WindowId) {
@@ -380,7 +404,8 @@ mod tests {
         let buffer = preview_buffer(&editor);
         assert!(buffer.is_read_only());
         assert_eq!(buffer.contents(), "one\ntwo\nthree\n");
-        assert_eq!(buffer.path(), Some("[Git before] src/main.rs@HEAD"));
+        assert_eq!(buffer.name(), "[Git before] src/main.rs@HEAD");
+        assert!(buffer.path().is_none());
         assert_eq!(
             buffer.syntax_selection(),
             &SyntaxSelection::Language("rust".to_string())
@@ -422,6 +447,33 @@ mod tests {
         assert!(!editor.workspace_manager.is_suspended());
         assert!(editor.readonly_previews.is_empty());
         assert_eq!(editor.current_buffer().contents(), "source\n");
+    }
+
+    #[tokio::test]
+    async fn quitting_from_the_source_returns_to_the_diff_without_leaving_a_buffer() {
+        let mut editor = editor();
+        let count = editor.buffer_manager.len();
+        let source = editor.current_buffer().id();
+        open(&mut editor, preview("old\n", 0)).await;
+        assert_eq!(editor.current_buffer().id(), source);
+        editor
+            .test_execute_production_action(Action::Command("q".into()))
+            .await
+            .unwrap();
+        assert_eq!(editor.current_buffer().id(), source);
+        assert_eq!(editor.buffer_manager.len(), count);
+        assert!(editor.workspace_manager.is_active());
+    }
+
+    #[test]
+    fn a_preview_label_never_becomes_a_backing_file() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("notes.txt");
+        let label = path.to_str().unwrap();
+        let mut buffer = Buffer::readonly_text(label.to_owned(), "old".into());
+        assert!(buffer.file.is_none());
+        assert!(buffer.force_save_as(label).is_err());
+        assert!(!path.exists());
     }
 
     #[tokio::test]

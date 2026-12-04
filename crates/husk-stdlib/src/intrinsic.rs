@@ -477,6 +477,30 @@ define_stdlib! {
     }
 }
 
+impl FunctionIntrinsic {
+    /// The static implementation backing fallible numeric conversion methods.
+    pub fn try_from_method(source: &str, target: &str) -> Option<Self> {
+        static INDEX: OnceLock<HashMap<(&'static str, &'static str), FunctionIntrinsic>> =
+            OnceLock::new();
+        INDEX
+            .get_or_init(|| {
+                INTRINSICS
+                    .iter()
+                    .filter_map(|d| {
+                        let target = d.name.strip_suffix("::try_from")?;
+                        let StdIntrinsic::Function(f) = d.intrinsic else {
+                            return None;
+                        };
+                        let [source] = d.parameters else { return None };
+                        Some(((*source, target), f))
+                    })
+                    .collect()
+            })
+            .get(&(source, target))
+            .copied()
+    }
+}
+
 impl StdIntrinsic {
     /// Look up a native method without runtime string dispatch.
     #[must_use]

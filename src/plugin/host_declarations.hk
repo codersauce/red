@@ -1,0 +1,120 @@
+struct EmptyEvent {}
+struct CommandMetadata {
+    title: String,
+    category: String,
+    description: String,
+    aliases: [String],
+    visible: bool,
+    scope: String,
+    arguments: bool,
+    completions: [[String]],
+}
+struct CommandInvocation {
+    name: String,
+    args: [String],
+    raw_args: String,
+}
+struct Position {
+    line: i32,
+    character: i32,
+}
+struct Range {
+    start: Position,
+    end: Position,
+}
+struct TimerEvent {
+    timer_id: String,
+}
+struct Style {
+    fg: Json,
+    bg: Json,
+    bold: bool,
+    italic: bool,
+}
+enum ProcessEvent {
+    Stdout { plugin_name: String, process_id: String, line: String },
+    Stderr { plugin_name: String, process_id: String, line: String },
+    Exit { plugin_name: String, process_id: String, code: Option<i32> },
+    Error { plugin_name: String, process_id: String, message: String },
+}
+struct PanelSegment {
+    text: String,
+    style: Style,
+}
+struct PickerItem {
+    id: String,
+    label: String,
+    data: HostValue,
+}
+struct PickerCancelled {}
+struct PickerActionEvent {
+    action: String,
+    item: HostValue,
+    query: String,
+}
+struct PickerHandlers {
+    selected: fn(PickerItem),
+    cancelled: fn(PickerCancelled),
+    changed: fn(PickerItem),
+    query: fn(String),
+    action: fn(PickerActionEvent),
+}
+struct ComposerCancelled {}
+struct ComposerHandlers {
+    submitted: fn(String),
+    cancelled: fn(ComposerCancelled),
+}
+struct RuntimeAssetEntry {
+    file: String,
+    name: String,
+    source: String,
+    shadows: [String],
+}
+extern "red" {
+    mod global red {
+        fn add_command(command: String, callback: HostValue, #[optional] metadata: HostValue);
+        fn on(event: String, callback: HostValue);
+        fn execute(action: String, #[rest] arguments: HostValue) -> HostValue;
+        fn request(action: String, callback: HostValue, #[rest] arguments: HostValue) -> i64;
+        fn viewport_layout() -> HostValue;
+        fn windows() -> HostValue;
+        fn editor_info() -> HostValue;
+        fn log(#[rest] values: HostValue);
+        fn state_bool(key: String) -> bool;
+        fn state_set(key_or_record: HostValue, #[optional] value: HostValue);
+        fn state_patch(patch: HostValue);
+        fn state(#[optional] key: String) -> HostValue;
+        fn push(values: HostValue, value: HostValue) -> HostValue;
+        fn extend(values: HostValue, extra: HostValue) -> HostValue;
+        fn unshift(values: HostValue, value: HostValue) -> HostValue;
+        fn contains(values: HostValue, needle: HostValue) -> bool;
+        fn remove(values: HostValue, needle: HostValue) -> HostValue;
+        fn reverse(values: HostValue) -> HostValue;
+        fn join(values: HostValue, #[optional] separator: String) -> String;
+        fn range(end: i32) -> [i32];
+        fn len(value: HostValue) -> i32;
+        fn int(value: HostValue, #[optional] fallback: i32) -> i32;
+        fn bool(value: HostValue, #[optional] fallback: bool) -> bool;
+        fn string(value: HostValue, #[optional] fallback: String) -> String;
+        fn text_field(value: HostValue) -> String;
+        fn utf8_byte_to_char_index(text: String, offset: i32) -> i32;
+        fn blend_color(foreground: HostValue, background: HostValue, #[optional] opacity: f64) -> HostValue;
+        fn is_light_color(value: HostValue) -> bool;
+        fn char_at(text: String, index: i32) -> String;
+        fn trim(text: String) -> String;
+        fn lower(text: String) -> String;
+        fn split(text: String, separator: String) -> [String];
+        fn starts_with(text: String, prefix: String) -> bool;
+        fn ends_with(text: String, suffix: String) -> bool;
+        fn replace_all(text: String, from: String, to: String) -> String;
+        fn trim_line_end(text: String) -> String;
+        fn slice(text: String, start: i32, #[optional] end: i32) -> String;
+        fn is_whitespace(text: String) -> bool;
+        fn char(codepoint: i32) -> String;
+        fn null() -> HostValue;
+        fn parse_json(text: String) -> HostValue;
+        fn document_symbol_chain(symbols: HostValue, position: HostValue, file: String) -> HostValue;
+        fn git_core(operation: String, #[rest] arguments: HostValue) -> HostValue;
+        fn neotree_core(operation: String, #[rest] arguments: HostValue) -> HostValue;
+    }
+}

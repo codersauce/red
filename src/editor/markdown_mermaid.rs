@@ -9,6 +9,12 @@ use mmdflux::{render_diagram, OutputFormat, RenderConfig};
 use super::{BlockRole, BlockRow, BlockSpan, BlockSpec};
 use crate::unicode_utils::{display_width, truncate_display_width};
 
+// Graph layout runs on the UI thread. Keep oversized diagrams as editable
+// source, even in an otherwise small document.
+const MAX_DIAGRAM_BYTES: usize = 8192;
+const MAX_DIAGRAM_LINES: usize = 128;
+const MAX_DIAGRAMS: usize = 64;
+
 /// One fenced Mermaid region. `fence` is every source line, including the
 /// opening and closing markers, used when the diagram cannot be drawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +40,7 @@ pub(super) fn find_blocks(text: &str) -> Vec<BlockSpec> {
         let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) = event else {
             continue;
         };
-        if info.split_whitespace().next() != Some("mermaid") {
+        if info.split_whitespace().next() != Some("mermaid") || range.len() > MAX_DIAGRAM_BYTES {
             continue;
         }
         line += text.as_bytes()[previous..range.start]
@@ -44,7 +50,7 @@ pub(super) fn find_blocks(text: &str) -> Vec<BlockSpec> {
         previous = range.start;
         let start = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
         let fence: Vec<String> = text[start..range.end].lines().map(str::to_owned).collect();
-        if fence.len() < 2 {
+        if !(2..=MAX_DIAGRAM_LINES).contains(&fence.len()) {
             continue;
         }
         let mut body = String::new();
@@ -59,6 +65,9 @@ pub(super) fn find_blocks(text: &str) -> Vec<BlockSpec> {
             line..line + fence.len(),
             Region { fence, body },
         ));
+        if blocks.len() == MAX_DIAGRAMS {
+            break;
+        }
     }
     blocks
 }
@@ -612,6 +621,14 @@ mod tests {
     }
 
     #[test]
+    fn oversized_diagrams_stay_as_source() {
+        let huge = "A-->B\n".repeat(MAX_DIAGRAM_LINES);
+        assert!(find_blocks(&format!("~~~mermaid\ngraph TD\n{huge}~~~")).is_empty());
+        let many = "~~~mermaid\ngraph TD\nA-->B\n~~~\n".repeat(MAX_DIAGRAMS + 1);
+        assert_eq!(find_blocks(&many).len(), MAX_DIAGRAMS);
+    }
+
+    #[test]
     fn a_fenced_example_stays_literal_until_its_outer_fence_closes() {
         for outer in ["````", "~~~~"] {
             let text = format!(
@@ -789,8 +806,8 @@ mod tests {
         assert_eq!(editor.test_buffer_contents(), before);
         assert!(editor.test_undo_tree().is_empty());
 
-        editor.cy = 1;
-        editor.vtop = 0;
+        editor.window_mut().cy = 1;
+        editor.window_mut().vtop = 0;
         let revealed = screen(&mut editor);
         assert!(revealed.contains("flowchart TD"), "{revealed}");
         assert!(editor.test_undo_tree().is_empty());
@@ -799,8 +816,8 @@ mod tests {
             .test_execute_action(Action::ToggleMarkdownMermaid)
             .await
             .unwrap();
-        editor.cy = 0;
-        editor.vtop = 0;
+        editor.window_mut().cy = 0;
+        editor.window_mut().vtop = 0;
         let off = screen(&mut editor);
         assert!(off.contains("flowchart TD"), "{off}");
     }

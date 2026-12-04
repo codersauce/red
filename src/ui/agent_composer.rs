@@ -1,14 +1,16 @@
 //! A compact, multiline prompt composer for agent requests.
 
+use crate::ui::SurfaceSource;
 use crossterm::event::Event;
 use serde_json::json;
 
 use crate::{
-    config::KeyAction,
-    editor::{Action, ComposerCallback, Editor, Mode, RenderBuffer},
-    plugin::ComposerHandle,
+    action::{Action, KeyAction},
+    editing::Mode,
+    plugin_contract::dialogs::{ComposerCallback, ComposerHandle},
     text_layout::{LayoutOptions, TextLayout},
-    theme::{Style, Theme},
+    theme::Theme,
+    ui::RenderBuffer,
     unicode_utils::truncate_display_width,
 };
 
@@ -41,8 +43,6 @@ pub struct AgentComposer {
     validation_status: Option<&'static str>,
     viewport_width: usize,
     viewport_height: usize,
-    style: Style,
-    muted_style: Style,
     theme: Theme,
 }
 
@@ -55,7 +55,7 @@ enum ComposerTarget {
 impl AgentComposer {
     /// Creates a right-aligned composer with the cursor at the end of `query`.
     pub fn new(
-        editor: &Editor,
+        host: &(impl SurfaceSource + ?Sized),
         title: Option<String>,
         id: i32,
         query: String,
@@ -63,7 +63,7 @@ impl AgentComposer {
         owner: String,
     ) -> Self {
         Self::with_target(
-            editor,
+            host,
             title,
             query,
             history,
@@ -73,14 +73,14 @@ impl AgentComposer {
 
     /// Creates a composer whose result is delivered through a scoped callback.
     pub fn new_callback(
-        editor: &Editor,
+        host: &(impl SurfaceSource + ?Sized),
         title: Option<String>,
         query: String,
         history: Vec<String>,
         handle: ComposerHandle,
     ) -> Self {
         Self::with_target(
-            editor,
+            host,
             title,
             query,
             history,
@@ -89,16 +89,17 @@ impl AgentComposer {
     }
 
     fn with_target(
-        editor: &Editor,
+        host: &(impl SurfaceSource + ?Sized),
         title: Option<String>,
         query: String,
         history: Vec<String>,
         target: ComposerTarget,
     ) -> Self {
-        let theme = editor.theme.clone();
-        let style = theme.ui_style.popup.clone();
-        let viewport_width = editor.vwidth();
-        let viewport_height = editor.vheight();
+        let view = host.surface_view();
+
+        let theme = view.theme.clone();
+        let viewport_width = view.width;
+        let viewport_height = view.height;
         let (x, y, width, height) = Self::geometry(viewport_width, viewport_height);
         let initial_too_large = query.len() > MAX_PROMPT_BYTES;
         let query = if initial_too_large {
@@ -123,17 +124,13 @@ impl AgentComposer {
                 y,
                 width,
                 height,
-                &style,
                 BorderStyle::Single,
-                &theme,
-            )
-            .with_surface_theme(&theme, SurfaceRole::Popup),
+                SurfaceRole::Popup,
+            ),
             prompt,
             validation_status: (initial_too_large || history_too_large).then_some(OVERSIZED_STATUS),
             viewport_width,
             viewport_height,
-            style,
-            muted_style: theme.ui_style.muted.clone(),
             theme,
         }
     }
@@ -248,7 +245,7 @@ impl Component for AgentComposer {
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer)?;
+        self.dialog.draw(buffer, &self.theme);
         let body_height = self.body_height();
         let content_x = self.dialog.x + 1;
         let content_y = self.dialog.y + 1;
@@ -259,13 +256,18 @@ impl Component for AgentComposer {
         if self.prompt.text().is_empty() {
             let placeholder =
                 truncate_display_width("What should the agent do?", self.dialog.width);
-            buffer.set_text(content_x, content_y, &placeholder, &self.muted_style);
+            buffer.set_text(
+                content_x,
+                content_y,
+                &placeholder,
+                &self.theme.ui_style.muted,
+            );
             // A first-time welcome in the empty space, kept clear of the
             // placeholder and the action bar; tips that do not fit are left out.
             let rows = empty_tip_rows(self.dialog.width, body_height.saturating_sub(3));
             let tips_y = content_y + body_height.saturating_sub(rows.len() + 1);
             for (offset, row) in rows.iter().enumerate() {
-                buffer.set_text(content_x, tips_y + offset, row, &self.muted_style);
+                buffer.set_text(content_x, tips_y + offset, row, &self.theme.ui_style.muted);
             }
         } else {
             let wrapped = self.wrapped_text();
@@ -280,7 +282,12 @@ impl Component for AgentComposer {
                 .take(body_height)
                 .enumerate()
             {
-                buffer.set_text(content_x, content_y + offset, &row.text, &self.style);
+                buffer.set_text(
+                    content_x,
+                    content_y + offset,
+                    &row.text,
+                    &self.theme.ui_style.popup,
+                );
             }
         }
 
@@ -302,7 +309,7 @@ impl Component for AgentComposer {
                     status_y,
                     self.dialog.width,
                     &self.theme,
-                    &self.style,
+                    &self.theme.ui_style.popup,
                 );
         }
         Ok(())
@@ -367,9 +374,6 @@ impl Component for AgentComposer {
     }
 
     fn set_theme(&mut self, theme: &Theme) {
-        self.style = theme.ui_style.popup.clone();
-        self.muted_style = theme.ui_style.muted.clone();
-        self.dialog.apply_surface_theme(theme, SurfaceRole::Popup);
         self.theme = theme.clone();
     }
 
@@ -439,20 +443,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{buffer::Buffer, config::Config, lsp::LspManager};
-
-    fn editor(width: usize, height: usize) -> Editor {
-        let config = Config::default();
-        Editor::with_size(
-            Box::new(LspManager::new(config.lsp.clone())),
-            width,
-            height,
-            config,
-            Theme::default(),
-            vec![Buffer::new(None, String::new())],
-        )
-        .unwrap()
-    }
+    use crate::theme::Style;
+    use crate::ui::SurfaceView;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
         Event::Key(KeyEvent::new(code, modifiers))
@@ -463,13 +455,13 @@ mod tests {
     }
 
     fn new_composer(
-        editor: &Editor,
+        view: &SurfaceView<'_>,
         title: Option<String>,
         id: i32,
         query: String,
         history: Vec<String>,
     ) -> AgentComposer {
-        AgentComposer::new(editor, title, id, query, history, "agent".to_string())
+        AgentComposer::new(view, title, id, query, history, "agent".to_string())
     }
 
     #[test]
@@ -495,11 +487,11 @@ mod tests {
 
     #[test]
     fn word_backspace_preserves_the_composer_submission_contract() {
-        let editor = editor(60, 18);
+        let view = SurfaceView::test_terminal(60, 18);
         let handle = ComposerHandle::from_raw(42);
         for modifiers in [KeyModifiers::ALT, KeyModifiers::CONTROL] {
             let mut composer = AgentComposer::new_callback(
-                &editor,
+                &view,
                 Some("Prompt".into()),
                 "first second".into(),
                 vec![],
@@ -529,16 +521,10 @@ mod tests {
 
     #[test]
     fn overflowing_prompt_wraps_and_keeps_cursor_inside_the_dialog() {
-        let editor = editor(80, 24);
+        let view = SurfaceView::test_terminal(80, 24);
         let query = format!("prefix-{}-TAIL", "x".repeat(160));
-        let composer = new_composer(
-            &editor,
-            Some("Agent prompt".to_string()),
-            802,
-            query,
-            vec![],
-        );
-        let mut buffer = RenderBuffer::new(80, editor.vheight(), &Style::default());
+        let composer = new_composer(&view, Some("Agent prompt".to_string()), 802, query, vec![]);
+        let mut buffer = RenderBuffer::new(80, view.height, &Style::default());
 
         composer.draw(&mut buffer).unwrap();
         let rendered = (0..buffer.height)
@@ -549,19 +535,19 @@ mod tests {
 
         assert!(rendered.contains("TAIL"));
         assert!(cursor_x < 80);
-        assert!(cursor_y < editor.vheight());
+        assert!(cursor_y < view.height);
         assert!(cursor_x < composer.dialog.x + composer.dialog.width + 1);
     }
 
     #[test]
     fn word_wrapping_moves_and_renders_the_cursor_without_rewriting_the_draft() {
-        let editor = editor(40, 18);
+        let view = SurfaceView::test_terminal(40, 18);
         let original = "one two three";
-        let mut composer = new_composer(&editor, None, 17, original.to_string(), vec![]);
+        let mut composer = new_composer(&view, None, 17, original.to_string(), vec![]);
         composer.dialog.width = 7;
         composer.prompt.set_cursor(0);
         let revision = composer.prompt.buffer().revision();
-        let mut buffer = RenderBuffer::new(40, editor.vheight(), &Style::default());
+        let mut buffer = RenderBuffer::new(40, view.height, &Style::default());
         composer.draw(&mut buffer).unwrap();
         assert!(rendered_row(&buffer, composer.dialog.y + 1).contains("one two"));
         assert!(rendered_row(&buffer, composer.dialog.y + 2).contains("three"));
@@ -594,9 +580,9 @@ mod tests {
 
     #[test]
     fn paste_preserves_all_lines_normalizes_crlf_and_renders_tabs_as_spaces() {
-        let editor = editor(60, 18);
+        let view = SurfaceView::test_terminal(60, 18);
         let mut composer = new_composer(
-            &editor,
+            &view,
             Some("Agent prompt".to_string()),
             802,
             String::new(),
@@ -626,8 +612,8 @@ mod tests {
 
     #[test]
     fn navigation_and_deletion_edit_at_the_cursor_without_inserting_modifiers() {
-        let editor = editor(60, 18);
-        let mut composer = new_composer(&editor, None, 7, "one two".to_string(), vec![]);
+        let view = SurfaceView::test_terminal(60, 18);
+        let mut composer = new_composer(&view, None, 7, "one two".to_string(), vec![]);
 
         composer.handle_event(&key(KeyCode::Left, KeyModifiers::NONE));
         composer.handle_event(&key(KeyCode::Left, KeyModifiers::NONE));
@@ -649,7 +635,7 @@ mod tests {
 
     #[test]
     fn normal_mode_arrow_motions_keep_agent_composer_lines_intact() {
-        let editor = editor(60, 18);
+        let view = SurfaceView::test_terminal(60, 18);
         let cases = [
             (
                 "Left at second line start",
@@ -670,7 +656,7 @@ mod tests {
         ];
 
         for (name, text, cursor, arrow, expected_cursor, expected_text) in cases {
-            let mut composer = new_composer(&editor, None, 7, text.to_string(), vec![]);
+            let mut composer = new_composer(&view, None, 7, text.to_string(), vec![]);
             composer.prompt.set_cursor(cursor);
             composer.prompt.set_mode(Mode::Normal);
 
@@ -700,8 +686,8 @@ mod tests {
 
     #[test]
     fn combining_mark_insertion_keeps_agent_composer_cursor_after_merged_grapheme() {
-        let editor = editor(60, 18);
-        let mut composer = new_composer(&editor, None, 7, "aX".to_string(), vec![]);
+        let view = SurfaceView::test_terminal(60, 18);
+        let mut composer = new_composer(&view, None, 7, "aX".to_string(), vec![]);
 
         composer.handle_event(&key(KeyCode::Left, KeyModifiers::NONE));
         composer.handle_event(&key(KeyCode::Char('\u{301}'), KeyModifiers::NONE));
@@ -717,8 +703,8 @@ mod tests {
 
     #[test]
     fn newline_shortcuts_and_vertical_motion_work_on_wrapped_lines() {
-        let editor = editor(40, 14);
-        let mut composer = new_composer(&editor, None, 1, "a".repeat(40), vec![]);
+        let view = SurfaceView::test_terminal(40, 14);
+        let mut composer = new_composer(&view, None, 1, "a".repeat(40), vec![]);
         let (_, original_row) = composer.cursor_position().unwrap();
 
         composer.handle_event(&key(KeyCode::Up, KeyModifiers::NONE));
@@ -735,8 +721,8 @@ mod tests {
 
     #[test]
     fn backspace_and_delete_remove_complete_unicode_graphemes() {
-        let editor = editor(60, 18);
-        let mut composer = new_composer(&editor, None, 9, "e\u{301}👨‍👩‍👧漢".to_string(), vec![]);
+        let view = SurfaceView::test_terminal(60, 18);
+        let mut composer = new_composer(&view, None, 9, "e\u{301}👨‍👩‍👧漢".to_string(), vec![]);
 
         composer.handle_event(&key(KeyCode::Backspace, KeyModifiers::NONE));
         assert_eq!(composer.prompt.text(), "e\u{301}👨‍👩‍👧");
@@ -749,9 +735,9 @@ mod tests {
 
     #[test]
     fn history_navigation_preserves_the_original_draft() {
-        let editor = editor(60, 18);
+        let view = SurfaceView::test_terminal(60, 18);
         let mut composer = new_composer(
-            &editor,
+            &view,
             None,
             802,
             "current draft".to_string(),
@@ -772,14 +758,14 @@ mod tests {
 
     #[test]
     fn empty_submit_stays_open_and_cancel_notifies_plugins() {
-        let editor = editor(60, 18);
-        let mut composer = new_composer(&editor, None, 802, " \n\t".to_string(), vec![]);
+        let view = SurfaceView::test_terminal(60, 18);
+        let mut composer = new_composer(&view, None, 802, " \n\t".to_string(), vec![]);
 
         assert_eq!(
             submit(&mut composer),
             Some(KeyAction::Single(Action::Refresh))
         );
-        let mut buffer = RenderBuffer::new(60, editor.vheight(), &Style::default());
+        let mut buffer = RenderBuffer::new(60, view.height, &Style::default());
         composer.draw(&mut buffer).unwrap();
         let status_y = composer.dialog.y + 1 + composer.body_height();
         assert!(rendered_row(&buffer, status_y).contains(EMPTY_STATUS));
@@ -814,10 +800,10 @@ mod tests {
 
     #[test]
     fn callback_composer_delivers_terminal_results_before_closing() {
-        let editor = editor(60, 18);
+        let view = SurfaceView::test_terminal(60, 18);
         let handle = ComposerHandle::from_raw(42);
         let mut submitted = AgentComposer::new_callback(
-            &editor,
+            &view,
             Some("Prompt".to_string()),
             "exact text".to_string(),
             vec![],
@@ -837,7 +823,7 @@ mod tests {
         );
 
         let mut cancelled = AgentComposer::new_callback(
-            &editor,
+            &view,
             Some("Prompt".to_string()),
             String::new(),
             vec![],
@@ -858,8 +844,8 @@ mod tests {
 
     #[test]
     fn modified_enter_edits_the_real_prompt_buffer_in_insert_mode() {
-        let editor = editor(60, 18);
-        let mut composer = new_composer(&editor, None, 802, "first".to_string(), vec![]);
+        let view = SurfaceView::test_terminal(60, 18);
+        let mut composer = new_composer(&view, None, 802, "first".to_string(), vec![]);
 
         assert_eq!(
             composer.handle_event(&key(KeyCode::Enter, KeyModifiers::SHIFT)),
@@ -873,9 +859,9 @@ mod tests {
 
     #[test]
     fn composer_action_hints_follow_prompt_mode() {
-        let editor = editor(160, 24);
-        let mut composer = new_composer(&editor, None, 802, "send this".to_string(), vec![]);
-        let mut buffer = RenderBuffer::new(160, editor.vheight(), &Style::default());
+        let view = SurfaceView::test_terminal(160, 24);
+        let mut composer = new_composer(&view, None, 802, "send this".to_string(), vec![]);
+        let mut buffer = RenderBuffer::new(160, view.height, &Style::default());
         let status_y = composer.dialog.y + 1 + composer.body_height();
 
         composer.draw(&mut buffer).unwrap();
@@ -915,7 +901,7 @@ mod tests {
 
     #[test]
     fn enter_and_control_enter_submit_scoped_callbacks() {
-        let editor = editor(60, 18);
+        let view = SurfaceView::test_terminal(60, 18);
         let handle = ComposerHandle::from_raw(42);
 
         for event in [
@@ -923,7 +909,7 @@ mod tests {
             key(KeyCode::Enter, KeyModifiers::CONTROL),
         ] {
             let mut composer = AgentComposer::new_callback(
-                &editor,
+                &view,
                 Some("Prompt".to_string()),
                 "send this exactly".to_string(),
                 vec![],
@@ -945,8 +931,8 @@ mod tests {
 
     #[test]
     fn escape_enters_real_normal_mode_and_vim_undo_restores_word_deletion() {
-        let editor = editor(60, 18);
-        let mut composer = new_composer(&editor, None, 802, "first second".to_string(), vec![]);
+        let view = SurfaceView::test_terminal(60, 18);
+        let mut composer = new_composer(&view, None, 802, "first second".to_string(), vec![]);
 
         composer.handle_event(&key(KeyCode::Home, KeyModifiers::NONE));
         assert_eq!(
@@ -968,8 +954,8 @@ mod tests {
 
     #[test]
     fn control_s_neither_submits_nor_mutates_the_floating_prompt() {
-        let editor = editor(60, 18);
-        let mut composer = new_composer(&editor, None, 802, "keep editing".to_string(), vec![]);
+        let view = SurfaceView::test_terminal(60, 18);
+        let mut composer = new_composer(&view, None, 802, "keep editing".to_string(), vec![]);
 
         assert_eq!(
             composer.handle_event(&key(KeyCode::Char('s'), KeyModifiers::CONTROL)),
@@ -981,9 +967,9 @@ mod tests {
 
     #[test]
     fn resize_to_narrow_and_tiny_viewports_keeps_borders_and_cursor_in_bounds() {
-        let editor = editor(80, 24);
+        let view = SurfaceView::test_terminal(80, 24);
         let mut composer = new_composer(
-            &editor,
+            &view,
             Some("Agent prompt".to_string()),
             802,
             format!("{}漢", "x".repeat(120)),
@@ -1012,15 +998,15 @@ mod tests {
 
     #[test]
     fn compact_status_preserves_complete_submission_and_cancel_actions() {
-        let editor = editor(36, 14);
+        let view = SurfaceView::test_terminal(36, 14);
         let composer = new_composer(
-            &editor,
+            &view,
             Some("Agent prompt".to_string()),
             802,
             String::new(),
             vec![],
         );
-        let mut buffer = RenderBuffer::new(36, editor.vheight(), &Style::default());
+        let mut buffer = RenderBuffer::new(36, view.height, &Style::default());
 
         composer.draw(&mut buffer).unwrap();
         let status_y = composer.dialog.y + 1 + composer.body_height();
@@ -1032,15 +1018,15 @@ mod tests {
 
     #[test]
     fn compact_normal_mode_status_preserves_submission_and_cancel_actions() {
-        let editor = editor(36, 14);
+        let view = SurfaceView::test_terminal(36, 14);
         let mut composer = new_composer(
-            &editor,
+            &view,
             Some("Agent prompt".to_string()),
             802,
             "send this".to_string(),
             vec![],
         );
-        let mut buffer = RenderBuffer::new(36, editor.vheight(), &Style::default());
+        let mut buffer = RenderBuffer::new(36, view.height, &Style::default());
 
         assert_eq!(
             composer.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE)),
@@ -1058,9 +1044,9 @@ mod tests {
 
     #[test]
     fn control_shortcuts_accept_shift_and_alt_modifiers_without_leaking_text() {
-        let editor = editor(60, 18);
+        let view = SurfaceView::test_terminal(60, 18);
         let mut composer = new_composer(
-            &editor,
+            &view,
             None,
             802,
             "draft".to_string(),
@@ -1086,14 +1072,14 @@ mod tests {
 
     #[test]
     fn oversized_ascii_paste_and_insert_leave_the_existing_draft_unchanged() {
-        let editor = editor(60, 18);
-        let mut composer = new_composer(&editor, None, 802, "draft".to_string(), vec![]);
+        let view = SurfaceView::test_terminal(60, 18);
+        let mut composer = new_composer(&view, None, 802, "draft".to_string(), vec![]);
         let oversized = "x".repeat(MAX_PROMPT_BYTES);
 
         composer.handle_event(&Event::Paste(oversized));
         assert_eq!(composer.prompt.text(), "draft");
         assert_eq!(composer.validation_status, Some(OVERSIZED_STATUS));
-        let mut buffer = RenderBuffer::new(60, editor.vheight(), &Style::default());
+        let mut buffer = RenderBuffer::new(60, view.height, &Style::default());
         composer.draw(&mut buffer).unwrap();
         let status_y = composer.dialog.y + 1 + composer.body_height();
         assert!(
@@ -1110,9 +1096,9 @@ mod tests {
 
     #[test]
     fn maximum_escaping_heavy_prompt_fits_the_app_server_frame_and_submits_exactly() {
-        let editor = editor(60, 18);
+        let view = SurfaceView::test_terminal(60, 18);
         let accepted = "\u{0}".repeat(MAX_PROMPT_BYTES);
-        let mut composer = new_composer(&editor, None, 802, accepted.clone(), vec![]);
+        let mut composer = new_composer(&view, None, 802, accepted.clone(), vec![]);
         let encoded = serde_json::to_vec(&accepted).unwrap();
 
         assert!(encoded.len() < 1024 * 1024);
@@ -1132,10 +1118,10 @@ mod tests {
 
     #[test]
     fn oversized_initial_and_history_entries_are_rejected_before_navigation_or_wrapping() {
-        let editor = editor(60, 18);
+        let view = SurfaceView::test_terminal(60, 18);
         let oversized = "x".repeat(MAX_PROMPT_BYTES + 1);
         let mut composer = new_composer(
-            &editor,
+            &view,
             Some("Agent prompt".to_string()),
             802,
             oversized.clone(),

@@ -251,6 +251,10 @@ for ASCII frames. A diagram wider than the window is cropped, and a muted
 `→ wider than window` line marks that. If the diagram cannot be parsed, the
 fence stays on screen with one muted `mermaid: could not render:` line.
 
+Red lays out at most 64 Mermaid diagrams per document. Fences above 8 KiB
+or 128 source lines stay as source. Examples inside a larger code fence
+also stay literal.
+
 `:markdown-mermaid` toggles diagrams in the current split. Set
 `markdown_mermaid = false` to keep every fence as source.
 

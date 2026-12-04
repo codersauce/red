@@ -190,10 +190,9 @@ fn inline_comments_wrap_but_always_leave_the_source_visible() {
 #[test]
 fn inline_comment_rendering_is_not_a_text_edit() {
     let mut editor = editor("alpha\nbeta\ngamma\n", 60, 12, false);
-    editor.cy = 1;
+    editor.window_mut().cy = 1;
     editor.set_inline_comment("A review note");
-    editor.sync_to_window();
-    let window = editor.active_window_with_editor_view().unwrap();
+    let window = editor.window_manager.active_window().unwrap().clone();
     let layout = editor.layout_for_window(&window);
     assert_eq!(layout.inline_comments[0].row, 1);
     assert_eq!(editor.buffer_to_window_coords(&window, 0, 1).unwrap().1, 4);
@@ -284,12 +283,12 @@ fn inline_comment_surfaces_and_faded_guides_follow_dark_and_light_themes() {
         let mut editor = editor("alpha\nbeta\n", 40, 10, false);
         editor.theme.colors.clear();
         editor.theme.style.bg = Some(background);
-        editor.cy = 1;
+        editor.window_mut().cy = 1;
         editor.set_inline_comment("This comment wraps onto several rows in a narrow editor.");
         editor.set_active_inline_comment(None);
         let mut frame = RenderBuffer::new(40, 10, &Style::default());
         editor.render(&mut frame).unwrap();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let style = editor.theme.inline_comment_style();
         let guide = editor.theme.inline_comment_guide_style();
@@ -348,11 +347,11 @@ fn inline_comment_surfaces_and_faded_guides_follow_dark_and_light_themes() {
 fn inline_comment_half_height_edges_fall_back_to_solid_padding_in_ascii_mode() {
     let mut editor = editor("alpha\nbeta\n", 40, 10, false);
     editor.config.window_borders_ascii = true;
-    editor.cy = 1;
+    editor.window_mut().cy = 1;
     editor.set_inline_comment("note");
     let mut frame = RenderBuffer::new(40, 10, &Style::default());
     editor.render(&mut frame).unwrap();
-    let window = editor.active_window_with_editor_view().unwrap();
+    let window = editor.window_manager.active_window().unwrap().clone();
     let layout = editor.layout_for_window(&window);
     let x = editor.gutter_width_for_window(&window) + 1;
     for comment in &layout.inline_comments {
@@ -383,7 +382,7 @@ fn inline_comment_half_height_edges_fall_back_to_solid_padding_in_ascii_mode() {
 #[tokio::test]
 async fn inline_comment_anchors_follow_edits_and_undo_redo() {
     let mut editor = editor("alpha\nbeta\ngamma\n", 60, 12, false);
-    editor.cy = 1;
+    editor.window_mut().cy = 1;
     editor.set_inline_comment("note");
     editor.begin_transaction("insert above");
     editor.replace_range(TextRange::insertion(TextPosition::new(0, 0)), "new\n");
@@ -433,7 +432,7 @@ async fn inline_comment_keys_and_mouse_keep_source_cursor_semantics() {
         leader.get("X"),
         Some(&KeyAction::Single(Action::ClearInlineComments))
     );
-    editor.cy = 1;
+    editor.window_mut().cy = 1;
     for key in [' ', 'C'] {
         editor
             .test_execute_event(Event::Key(KeyEvent::new(
@@ -445,8 +444,7 @@ async fn inline_comment_keys_and_mouse_keep_source_cursor_semantics() {
     }
     assert_eq!(editor.inline_comments.len(), 1);
     editor.set_inline_comment("note");
-    editor.sync_to_window();
-    let window = editor.active_window_with_editor_view().unwrap();
+    let window = editor.window_manager.active_window().unwrap().clone();
     let row = editor.layout_for_window(&window).inline_comments[0].row;
     editor
         .test_execute_event(Event::Mouse(MouseEvent {
@@ -490,14 +488,14 @@ fn inline_comments_keep_bottom_cursor_visible_in_both_wrap_modes() {
     for wrap in [false, true] {
         let mut editor = editor(&text, 40, 8, wrap);
         for line in 0..6 {
-            editor.cy = line;
+            editor.window_mut().cy = line;
             editor.set_inline_comment("A long comment that takes more than one screen row.");
         }
-        editor.cy = 5;
+        editor.window_mut().cy = 5;
         editor.check_bounds();
         assert_eq!(editor.buffer_line(), 5);
         assert!(editor.visible_cursor_segment(5, 0));
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let comment_rows = layout
             .inline_comments
@@ -512,7 +510,7 @@ fn inline_comments_keep_bottom_cursor_visible_in_both_wrap_modes() {
             comment_rows.last().unwrap().content,
             InlineCommentContent::BottomEdge
         );
-        assert!(editor.vtop > 0);
+        assert!(editor.window().vtop > 0);
         editor.test_set_size(24, 6);
         editor.check_bounds();
         assert_eq!(editor.buffer_line(), 5);
@@ -547,7 +545,7 @@ async fn inline_comments_do_not_pin_mouse_wheel_scrolling_to_the_cursor() {
             }
             editor.layout_cache.borrow_mut().clear();
             editor.test_set_viewport_cursor(230, 0, 0);
-            let window = editor.active_window_with_editor_view().unwrap();
+            let window = editor.window_manager.active_window().unwrap().clone();
             let layout = editor.layout_for_window(&window);
             let last = layout.rows.last().unwrap();
             editor
@@ -563,7 +561,7 @@ async fn inline_comments_do_not_pin_mouse_wheel_scrolling_to_the_cursor() {
 
             for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
                 for _ in 0..12 {
-                    let old_top = editor.vtop;
+                    let old_top = editor.window().vtop;
                     let expected = if kind == MouseEventKind::ScrollUp {
                         old_top - 3
                     } else {
@@ -579,7 +577,7 @@ async fn inline_comments_do_not_pin_mouse_wheel_scrolling_to_the_cursor() {
                         .await
                         .unwrap();
                     assert_eq!(
-                        editor.vtop,
+                        editor.window().vtop,
                         expected,
                         "{kind:?}: width={width}, height={height}, wrap={wrap}, scrolloff={scrolloff}, cursor={}",
                         editor.buffer_line()
@@ -605,8 +603,8 @@ fn wheel_cursor_clamping_preserves_a_visible_wrapped_segment_boundary() {
 
     editor.clamp_cursor_to_scrolled_viewport();
 
-    assert_eq!(editor.cx, cursor);
-    assert_eq!(editor.vtop, 0);
+    assert_eq!(editor.window().cx, cursor);
+    assert_eq!(editor.window().vtop, 0);
     assert!(editor.visible_cursor_segment(0, editor.current_cursor_display_col()));
 }
 
@@ -638,7 +636,8 @@ async fn inline_comments_preserve_viewport_at_insert_line_end() {
                         .await
                         .unwrap();
                     assert_eq!(
-                        editor.vtop, 20,
+                        editor.window().vtop,
+                        20,
                         "{name}: wrap={wrap}, comment_line={comment_line:?}, key={key:?}"
                     );
                 }
@@ -651,8 +650,8 @@ async fn inline_comments_preserve_viewport_at_insert_line_end() {
                     "    \n"
                 };
                 assert_eq!(editor.current_line_contents().as_deref(), Some(expected));
-                assert_eq!(editor.cx, expected.trim_end_matches('\n').len());
-                assert!(editor.visible_cursor_segment(target_line, editor.cx));
+                assert_eq!(editor.window().cx, expected.trim_end_matches('\n').len());
+                assert!(editor.visible_cursor_segment(target_line, editor.window().cx));
 
                 editor
                     .test_execute_event(Event::Key(KeyEvent::new(
@@ -661,9 +660,9 @@ async fn inline_comments_preserve_viewport_at_insert_line_end() {
                     )))
                     .await
                     .unwrap();
-                assert_eq!(editor.vtop, 20, "typing after {name}");
+                assert_eq!(editor.window().vtop, 20, "typing after {name}");
                 assert_eq!(editor.buffer_line(), target_line);
-                assert!(editor.visible_cursor_segment(target_line, editor.cx));
+                assert!(editor.visible_cursor_segment(target_line, editor.window().cx));
             }
         }
     }
@@ -691,7 +690,7 @@ fn inline_comments_reveal_the_actual_wrapped_cursor_segment() {
 
     assert!(!editor.visible_cursor_segment(26, width));
     editor.ensure_inline_comment_cursor_visible();
-    assert_eq!(editor.vtop, initial_top + 1);
+    assert_eq!(editor.window().vtop, initial_top + 1);
     assert_eq!(editor.buffer_line(), 26);
     assert!(editor.visible_cursor_segment(26, width));
 
@@ -701,15 +700,16 @@ fn inline_comments_reveal_the_actual_wrapped_cursor_segment() {
     assert!(!editor.visible_cursor_segment(26, 300));
     editor.ensure_inline_comment_cursor_visible();
     assert_eq!(editor.buffer_line(), 26);
-    assert!(editor.skipcol > 0);
+    assert!(editor.window().skipcol > 0);
     assert!(editor.visible_cursor_segment(26, 300));
 }
 
 #[test]
 fn clearing_inline_comments_preserves_cursor_near_eof() {
     let mut editor = editor("alpha\nbeta\ngamma\ndelta\nepsilon\n", 40, 6, false);
-    editor.vtop = 3;
-    editor.cy = 1;
+    let focused = editor.window_mut();
+    focused.vtop = 3;
+    focused.cy = 1;
     editor.set_inline_comment("A comment near the end of the file.");
     editor.check_bounds();
     assert_eq!(editor.buffer_line(), 4);
@@ -885,8 +885,7 @@ async fn inline_overlap_navigation_has_stable_mouse_and_keyboard_targets() {
         Some(ids[0])
     );
 
-    editor.sync_to_window();
-    let window = editor.active_window_with_editor_view().unwrap();
+    let window = editor.window_manager.active_window().unwrap().clone();
     let layout = editor.layout_for_window(&window);
     let header = layout
         .inline_comments
@@ -929,8 +928,7 @@ async fn inline_overlap_navigation_has_stable_mouse_and_keyboard_targets() {
         .unwrap();
     assert_eq!(editor.current_inline_navigation(), Some((ids[1], 2, 3)));
 
-    editor.sync_to_window();
-    let window = editor.active_window_with_editor_view().unwrap();
+    let window = editor.window_manager.active_window().unwrap().clone();
     let layout = editor.layout_for_window(&window);
     let body = layout
         .inline_comments

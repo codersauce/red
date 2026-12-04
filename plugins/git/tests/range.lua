@@ -1,0 +1,41 @@
+local red = require("red")
+local diff = require("range_diff")
+
+red.test("range arguments separate revisions from paths", function()
+    assert(diff.parse_command("staged").cached)
+    assert(diff.parse_command("cached").cached)
+    assert(diff.parse_command("working").worktree)
+    assert(diff.parse_command("HEAD~2").worktree)
+    assert(not diff.parse_command("main..feature").worktree)
+    local range = diff.parse_command([[main feature -- "one two.rs" '-other']])
+    assert(range.revs[2] == "feature" and not range.worktree)
+    assert(range.paths[1] == "one two.rs" and range.paths[2] == "-other")
+    for _, raw in ipairs { "", "--output=overwrite", "HEAD -R", "staged HEAD", "a b c", "a --", 'a -- "unfinished' } do
+        assert(not diff.parse_command(raw))
+    end
+    local argv = diff.args(range, "patch", { path = "[new]", original_path = "old name" })
+    assert(red.util.contains(argv, "--literal-pathspecs"))
+    assert(red.util.contains(argv, "--no-textconv"))
+    assert(argv[#argv - 2] == "--" and argv[#argv - 1] == "old name" and argv[#argv] == "[new]")
+end)
+
+red.test("working previews own the exact patch and source location", function()
+    local range = diff.parse_command("working")
+    local patch = "diff --git a/a b/a\nindex 123abc..456def 100644\n@@ -1 +1 @@\n-old\n+new\n"
+    local side = diff.preview(range, "a", patch, { detail_line = { kind = "added", new_line = 4 } })
+    assert(side.oid == "123abc" and side.split.line == 3 and side.split.side == "after")
+    assert(diff.reconstruct("old\n", side.patch) == "new\n")
+    assert(diff.reconstruct("wrong\n", side.patch) == nil)
+    assert(diff.preview(range, "a", patch .. patch, {}) == nil)
+    local before = diff.preview(range, "a", patch, { detail_line = { kind = "removed" } })
+    assert(before.oid == "123abc" and before.patch == nil)
+    local committed = diff.preview(diff.parse_command("main..feature"), "a", patch, {})
+    assert(committed.oid == "456def" and committed.patch == nil)
+end)
+
+red.test("replaying a patch preserves CRLF and missing final newlines", function()
+    local patch = "@@ -1 +1 @@\n-foo\r\n+bar\r\n@@ -3 +3 @@\n-a\n\\ No newline at end of file\n+++b\n\\ No newline at end of file\n"
+    assert(diff.reconstruct("foo\r\nmiddle\r\na", patch) == "bar\r\nmiddle\r\n++b")
+    assert(diff.reconstruct("", "@@ -0,0 +1 @@\n+added\n") == "added\n")
+    assert(not diff.reconstruct("foo\n", "@@ -1 +1 @@\n-foo\n"))
+end)

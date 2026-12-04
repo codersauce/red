@@ -1,16 +1,23 @@
 //! Small path helpers shared by configuration, buffers, and workspace-aware features.
 //!
-//! User-home expansion is explicit and fallible. Workspace discovery prefers the Git
-//! root containing the current directory and falls back to the current directory, so it
-//! is a convenience boundary rather than a security boundary for untrusted paths.
+//! User-home expansion is explicit and fallible. Checkout discovery finds an ancestor
+//! of a supplied path, while the editor workspace follows the current directory.
 
 use std::{
     borrow::Cow,
+    collections::HashSet,
     env, io,
     path::{Component, Path, PathBuf},
 };
 
 use path_absolutize::Absolutize;
+
+/// Returns the ASCII-lowercased extension for language and server selection.
+pub fn normalized_extension(file: &str) -> Option<String> {
+    Path::new(file)
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+}
 
 pub fn expand_user_path(path: &str) -> anyhow::Result<PathBuf> {
     let Some(home) = home_dir() else {
@@ -44,6 +51,45 @@ pub fn same_file_path(left: &Path, right: &Path) -> bool {
     left == right || same_file::is_same_file(left.as_ref(), right.as_ref()).unwrap_or(false)
 }
 
+/// Tracks normalized file paths and physical aliases while loading a batch of buffers.
+#[derive(Default)]
+pub(crate) struct FileIdentities {
+    paths: HashSet<PathBuf>,
+    #[cfg(unix)]
+    files: HashSet<(u64, u64)>,
+}
+
+impl FileIdentities {
+    pub(crate) fn insert(&mut self, path: &Path) -> bool {
+        if self.paths.contains(path) {
+            return false;
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+
+            if std::fs::metadata(path)
+                .ok()
+                .is_some_and(|metadata| !self.files.insert((metadata.dev(), metadata.ino())))
+            {
+                return false;
+            }
+        }
+
+        #[cfg(not(unix))]
+        if self
+            .paths
+            .iter()
+            .any(|previous| same_file_path(previous, path))
+        {
+            return false;
+        }
+
+        self.paths.insert(path.to_path_buf())
+    }
+}
+
 fn absolutize_file_path(path: &Path) -> io::Result<Cow<'_, Path>> {
     if path.is_absolute() {
         path.absolutize_from(path)
@@ -72,7 +118,7 @@ pub fn expand_user_path_with_home(path: &str, home: &Path) -> anyhow::Result<Pat
     Ok(PathBuf::from(path))
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     env::var_os("HOME")
         .map(PathBuf::from)
         .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
@@ -144,6 +190,13 @@ fn display_components(path: &Path) -> Vec<String> {
     parts
 }
 
+/// Finds the closest enclosing checkout, including worktrees with a `.git` file.
+pub(crate) fn git_checkout_root(directory: &Path) -> Option<&Path> {
+    directory
+        .ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+}
+
 /// Get the current working directory
 pub fn get_workspace_path() -> PathBuf {
     env::current_dir()
@@ -155,6 +208,59 @@ pub fn get_workspace_path() -> PathBuf {
 /// Convert to URI format (file:///path/to/workspace)
 pub fn get_workspace_uri() -> String {
     format!("file://{}", get_workspace_path().display()).replace("\\", "/")
+}
+
+#[must_use]
+pub fn find_executable(command: &str) -> Option<PathBuf> {
+    let command = Path::new(command);
+    if command.components().count() > 1 {
+        return is_executable(command).then(|| command.to_path_buf());
+    }
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path).find_map(|directory| find_in_directory(&directory, command))
+    })
+}
+
+#[cfg(not(windows))]
+fn find_in_directory(directory: &Path, command: &Path) -> Option<PathBuf> {
+    let candidate = directory.join(command);
+    is_executable(&candidate).then_some(candidate)
+}
+
+#[cfg(windows)]
+fn find_in_directory(directory: &Path, command: &Path) -> Option<PathBuf> {
+    let candidate = directory.join(command);
+    if is_executable(&candidate) {
+        return Some(candidate);
+    }
+    if candidate.extension().is_some() {
+        return None;
+    }
+    std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+        .split(';')
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| directory.join(format!("{}{}", command.to_string_lossy(), extension)))
+        .find(|path| is_executable(path))
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 #[cfg(test)]
@@ -300,5 +406,20 @@ mod tests {
         let home = PathBuf::from("/tmp/red-home");
 
         assert!(expand_user_path_with_home("~other/config.toml", &home).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_discovery_rejects_non_executable_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let command = directory.path().join("codex");
+        std::fs::write(&command, "not executable").unwrap();
+        std::fs::set_permissions(&command, {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::Permissions::from_mode(0o644)
+        })
+        .unwrap();
+
+        assert!(find_executable(command.to_str().unwrap()).is_none());
     }
 }

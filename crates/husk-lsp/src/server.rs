@@ -58,11 +58,20 @@ impl Default for ServerOptions {
 
 /// Run one Husk LSP session over process standard input and output.
 pub fn run_stdio(options: ServerOptions) -> anyhow::Result<()> {
+    run_stdio_with_host(options, None)
+}
+
+/// Use host-selected language settings when the client opts in at initialization.
+pub fn run_stdio_with_host(
+    options: ServerOptions,
+    host: Option<husk_analysis::LanguageHost>,
+) -> anyhow::Result<()> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = BufWriter::new(stdout.lock());
     let mut server = Server::new(options);
+    server.host = host;
     while let Some(message) = read_message(&mut reader)? {
         let responses = server.handle(message);
         for response in responses {
@@ -76,23 +85,27 @@ pub fn run_stdio(options: ServerOptions) -> anyhow::Result<()> {
 }
 
 struct Server {
+    host: Option<husk_analysis::LanguageHost>,
     options: ServerOptions,
     workspace: Option<Workspace>,
     shutdown_requested: bool,
     exited: bool,
     cancelled: HashSet<String>,
     dependency_diagnostics: Vec<String>,
+    cache: crate::dependencies::DependencyCache,
 }
 
 impl Server {
     fn new(options: ServerOptions) -> Self {
         Self {
             options,
+            host: None,
             workspace: None,
             shutdown_requested: false,
             exited: false,
             cancelled: HashSet::new(),
             dependency_diagnostics: Vec::new(),
+            cache: Default::default(),
         }
     }
 
@@ -169,14 +182,27 @@ impl Server {
             "textDocument/formatting" => self.format_document(params, false),
             "textDocument/rangeFormatting" => self.format_document(params, true),
             "textDocument/prepareCallHierarchy" => self.prepare_call_hierarchy(params),
-            "callHierarchy/incomingCalls" => self.incoming_calls(params),
-            "callHierarchy/outgoingCalls" => self.outgoing_calls(params),
+            "callHierarchy/incomingCalls" => self.call_hierarchy(params, true),
+            "callHierarchy/outgoingCalls" => self.call_hierarchy(params, false),
             "textDocument/documentLink" | "textDocument/colorPresentation" => Ok(json!([])),
             _ => anyhow::bail!("unsupported LSP request `{method}`"),
         }
     }
 
     fn handle_notification(&mut self, method: &str, params: Value) -> anyhow::Result<Vec<Value>> {
+        // Generated documents belong to the dependency index. Late client
+        // notifications must not resurrect a superseded digest.
+        if matches!(
+            method,
+            "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose"
+        ) && is_dependency_stub(&file_path(text_document_uri(&params)?)?)
+        {
+            return Ok(Vec::new());
+        }
+        let revision = self
+            .workspace
+            .as_ref()
+            .map_or(0, Workspace::surface_revision);
         match method {
             "initialized" => Ok(Vec::new()),
             "exit" => {
@@ -203,7 +229,7 @@ impl Server {
                 let text = required_str(item, "text")?;
                 self.workspace_mut()?
                     .update(&path, version, Arc::<str>::from(text))?;
-                Ok(vec![self.publish_diagnostics(&path)?])
+                self.publish_after(revision, Some(&path))
             }
             "textDocument/didChange" => {
                 let document = params
@@ -221,20 +247,26 @@ impl Server {
                     .and_then(Value::as_array)
                     .context("didChange omitted contentChanges")?;
                 self.apply_changes(&path, version, changes)?;
-                Ok(vec![self.publish_diagnostics(&path)?])
+                self.publish_after(revision, Some(&path))
             }
             "textDocument/didClose" => {
                 let uri = text_document_uri(&params)?;
                 let path = file_path(uri)?;
                 self.workspace_mut()?.close(&path)?;
-                Ok(vec![notification(
+                let mut notifications = self.publish_after(revision, None)?;
+                notifications.push(notification(
                     "textDocument/publishDiagnostics",
-                    json!({"uri": uri, "diagnostics": []}),
-                )])
+                    json!({"uri":uri,"diagnostics":[]}),
+                ));
+                Ok(notifications)
             }
             "textDocument/didSave" | "workspace/didChangeWatchedFiles" => {
-                self.workspace_mut()?.refresh_disk()?;
-                Ok(Vec::new())
+                let root = self.workspace()?.root().to_owned();
+                let index = index_dependencies(&root, &mut self.cache);
+                self.workspace_mut()?
+                    .refresh_dependencies(index.modules, index.stubs)?;
+                self.dependency_diagnostics = index.diagnostics;
+                self.publish_after(revision, None)
             }
             "workspace/didChangeConfiguration" => {
                 if let Some(profile) = params
@@ -243,18 +275,10 @@ impl Server {
                 {
                     self.workspace_mut()?.set_profile(parse_profile(profile)?);
                 }
-                if let Some(flags) = params
-                    .pointer("/settings/husk/cfgFlags")
-                    .and_then(Value::as_array)
-                {
-                    self.workspace_mut()?.set_cfg_flags(
-                        flags
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(ToString::to_string),
-                    );
+                if let Some(flags) = parse_flags(params.pointer("/settings/husk/cfgFlags")) {
+                    self.workspace_mut()?.set_cfg_flags(flags);
                 }
-                Ok(Vec::new())
+                self.publish_after(revision, None)
             }
             _ => Ok(Vec::new()),
         }
@@ -283,7 +307,12 @@ impl Server {
                 loose_profile.unwrap_or(self.options.profile)
             }
         });
-        let mut workspace = Workspace::open(&root, profile)?;
+        let dependencies = index_dependencies(&root, &mut self.cache);
+        let mut workspace =
+            Workspace::open_indexed(&root, profile, dependencies.modules, dependencies.stubs)?;
+        if let Some(flags) = parse_flags(params.pointer("/initializationOptions/cfgFlags")) {
+            workspace.set_cfg_flags(flags);
+        }
         let mut declarations = self.options.trusted_declarations.clone();
         if let Some(extra) = initialization
             .and_then(|options| options.get("declarations"))
@@ -296,15 +325,35 @@ impl Server {
                     .map(ToString::to_string),
             );
         }
+        let host = self.host.filter(|_| {
+            params
+                .pointer("/initializationOptions/useLanguageHost")
+                .and_then(Value::as_bool)
+                == Some(true)
+        });
+        if let Some(host) = host {
+            declarations.retain(|s| s != (host.declarations)(SemanticProfile::LegacyJavaScript));
+        }
         if !declarations.is_empty() {
             workspace.set_trusted_declaration_sources(declarations)?;
         }
-        let dependencies = index_dependencies(&root);
-        self.dependency_diagnostics = dependencies.diagnostics;
-        workspace.set_external_modules(dependencies.modules)?;
-        for (path, source) in dependencies.stubs {
-            workspace.update(path, 0, Arc::<str>::from(source))?;
+        if let Some(host) = host {
+            let registered = params
+                .pointer("/initializationOptions/legacyEntries")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect();
+            workspace.set_language_host(
+                host,
+                explicit_profile,
+                loose_profile.unwrap_or(self.options.profile),
+                registered,
+            )?;
         }
+        self.dependency_diagnostics = dependencies.diagnostics;
         self.workspace = Some(workspace);
 
         Ok(json!({
@@ -484,7 +533,7 @@ impl Server {
             let document = self.document(&occurrence.path)?;
             locations.push(location(document, &occurrence.span)?);
         }
-        if locations.len() <= usize::from(include_declaration) {
+        if !symbol.is_local() && locations.len() <= usize::from(include_declaration) {
             locations.extend(self.textual_references(&symbol.name, include_declaration)?);
             deduplicate_locations(&mut locations);
         }
@@ -509,9 +558,10 @@ impl Server {
                 })
             })
             .collect::<Vec<_>>();
-        if highlights.len() <= 1 {
+        if !symbol.is_local() && highlights.len() <= 1 {
             highlights = word_occurrences(document.text(), &symbol.name)
                 .into_iter()
+                .filter(|r| document.is_active(r.start))
                 .map(|range| {
                     json!({
                         "range": self.range(document, &range),
@@ -523,9 +573,24 @@ impl Server {
         Ok(Value::Array(highlights))
     }
 
+    fn rename_target(
+        &self,
+        path: &Path,
+        byte: usize,
+    ) -> Option<(&Document, &Symbol, std::ops::Range<usize>)> {
+        let document = self.workspace.as_ref()?.document(path)?;
+        let (definition, symbol) = self.symbol_at(path, byte)?;
+        let span = document
+            .occurrence_at(byte)
+            .filter(|o| o.id == symbol.id)
+            .map(|o| o.span.clone())
+            .or_else(|| word_range(document.text(), byte))?;
+        Some((definition, symbol, span))
+    }
+
     fn prepare_rename(&self, params: Value) -> anyhow::Result<Value> {
         let (path, byte) = self.document_position(&params)?;
-        let Some((document, symbol)) = self.symbol_at(&path, byte) else {
+        let Some((document, symbol, span)) = self.rename_target(&path, byte) else {
             return Ok(Value::Null);
         };
         anyhow::ensure!(
@@ -533,7 +598,7 @@ impl Server {
             "external dependency symbols are read-only"
         );
         Ok(json!({
-            "range": self.range(document, &symbol.span),
+            "range": self.range(self.document(&path)?,&span),
             "placeholder": symbol.name
         }))
     }
@@ -541,17 +606,15 @@ impl Server {
     fn rename(&self, params: Value) -> anyhow::Result<Value> {
         let (path, byte) = self.document_position(&params)?;
         let new_name = required_str(&params, "newName")?;
-        anyhow::ensure!(
-            husk_lexer::is_valid_identifier(new_name),
-            "`{new_name}` is not a valid Husk identifier"
-        );
-        let Some((definition_document, symbol)) = self.symbol_at(&path, byte) else {
+        let Some((definition_document, symbol, _)) = self.rename_target(&path, byte) else {
             return Ok(Value::Null);
         };
         anyhow::ensure!(
             !is_dependency_stub(definition_document.path()),
             "external dependency symbols are read-only"
         );
+        self.workspace()?
+            .validate_rename(definition_document, symbol, new_name)?;
         let mut changes = Map::new();
         for occurrence in self.workspace()?.references(&symbol.id) {
             if is_dependency_stub(&occurrence.path) {
@@ -565,7 +628,7 @@ impl Server {
                 .expect("workspace edit entry is initialized as an array")
                 .push(json!({
                     "range": self.range(document, &occurrence.span),
-                    "newText": new_name
+                    "newText": document.rename_text(occurrence,new_name)
                 }));
         }
         Ok(json!({"changes": changes}))
@@ -864,85 +927,30 @@ impl Server {
 
     fn prepare_call_hierarchy(&self, params: Value) -> anyhow::Result<Value> {
         let (path, byte) = self.document_position(&params)?;
-        let Some((document, symbol)) = self.symbol_at(&path, byte) else {
+        let Some((document, symbol)) = self.workspace()?.callable_at(&path, byte) else {
             return Ok(json!([]));
         };
-        if !matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
-            return Ok(json!([]));
-        }
         Ok(Value::Array(vec![
             self.call_hierarchy_item(document, symbol)?,
         ]))
     }
 
-    fn incoming_calls(&self, params: Value) -> anyhow::Result<Value> {
-        let target_id = call_hierarchy_symbol_id(&params)?;
-        let workspace = self.workspace()?;
-        let Some((_, target)) = workspace.definition(&target_id) else {
-            return Ok(json!([]));
-        };
+    fn call_hierarchy(&self, params: Value, incoming: bool) -> anyhow::Result<Value> {
+        let id = call_hierarchy_symbol_id(&params)?;
         let mut calls = Vec::new();
-        for document in workspace.documents() {
-            if is_dependency_stub(document.path()) {
+        for edge in self.workspace()?.call_edges() {
+            let (anchor, other, field) = if incoming {
+                (edge.callee, edge.caller, "from")
+            } else {
+                (edge.caller, edge.callee, "to")
+            };
+            if anchor.1.id != id {
                 continue;
             }
-            for caller in document
-                .symbols()
-                .iter()
-                .filter(|symbol| matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method))
-            {
-                let mut ranges = call_occurrences(document.text(), &caller.full_span, &target.name);
-                ranges.retain(|range| {
-                    workspace
-                        .symbol_at(document.path(), range.start)
-                        .is_none_or(|resolved| resolved.id == target.id)
-                });
-                if ranges.is_empty() {
-                    continue;
-                }
-                calls.push(json!({
-                    "from": self.call_hierarchy_item(document, caller)?,
-                    "fromRanges": ranges
-                        .iter()
-                        .map(|range| self.range(document, range))
-                        .collect::<Vec<_>>()
-                }));
-            }
-        }
-        Ok(Value::Array(calls))
-    }
-
-    fn outgoing_calls(&self, params: Value) -> anyhow::Result<Value> {
-        let caller_id = call_hierarchy_symbol_id(&params)?;
-        let workspace = self.workspace()?;
-        let Some((caller_document, caller)) = workspace.definition(&caller_id) else {
-            return Ok(json!([]));
-        };
-        let mut calls = Vec::new();
-        for target_document in workspace.documents() {
-            for target in target_document
-                .symbols()
-                .iter()
-                .filter(|symbol| matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method))
-            {
-                let mut ranges =
-                    call_occurrences(caller_document.text(), &caller.full_span, &target.name);
-                ranges.retain(|range| {
-                    workspace
-                        .symbol_at(caller_document.path(), range.start)
-                        .is_none_or(|resolved| resolved.id == target.id)
-                });
-                if ranges.is_empty() {
-                    continue;
-                }
-                calls.push(json!({
-                    "to": self.call_hierarchy_item(target_document, target)?,
-                    "fromRanges": ranges
-                        .iter()
-                        .map(|range| self.range(caller_document, range))
-                        .collect::<Vec<_>>()
-                }));
-            }
+            calls.push(json!({
+                (field):self.call_hierarchy_item(other.0,other.1)?,
+                "fromRanges":edge.ranges.iter().map(|r| self.range(edge.caller.0,r)).collect::<Vec<_>>()
+            }));
         }
         Ok(Value::Array(calls))
     }
@@ -993,6 +1001,25 @@ impl Server {
         self.workspace_mut()?
             .update(path, version, Arc::<str>::from(text))?;
         Ok(())
+    }
+
+    fn publish_after(&self, revision: u64, edited: Option<&Path>) -> anyhow::Result<Vec<Value>> {
+        let workspace = self.workspace()?;
+        let mut messages = Vec::new();
+        if let Some(path) = edited {
+            messages.push(self.publish_diagnostics(path)?);
+        }
+        if revision != workspace.surface_revision() {
+            let current = edited
+                .and_then(|p| workspace.document(p))
+                .map(Document::path);
+            for doc in workspace.documents().filter(|doc| {
+                doc.is_overlay() && Some(doc.path()) != current && !is_dependency_stub(doc.path())
+            }) {
+                messages.push(self.publish_diagnostics(doc.path())?);
+            }
+        }
+        Ok(messages)
     }
 
     fn publish_diagnostics(&self, path: &Path) -> anyhow::Result<Value> {
@@ -1055,13 +1082,16 @@ impl Server {
             return workspace.definition(&symbol.id);
         }
         let document = workspace.document(path)?;
+        if !document.is_active(byte) {
+            return None;
+        }
         let word = word_at(document.text(), byte)?;
         let qualified =
             qualifier_before(document.text(), byte).map(|qualifier| format!("{qualifier}::{word}"));
         qualified
             .as_deref()
-            .and_then(|qualified| workspace.symbol_named(qualified))
-            .or_else(|| workspace.symbol_named(word))
+            .and_then(|qualified| workspace.nonlocal_named(qualified))
+            .or_else(|| workspace.nonlocal_named(word))
     }
 
     fn textual_references(
@@ -1074,7 +1104,10 @@ impl Server {
             if is_dependency_stub(document.path()) && !include_declaration {
                 continue;
             }
-            for range in word_occurrences(document.text(), name) {
+            for range in word_occurrences(document.text(), name)
+                .into_iter()
+                .filter(|r| document.is_active(r.start))
+            {
                 locations.push(location(document, &range)?);
             }
         }
@@ -1127,12 +1160,19 @@ fn workspace_root(params: &Value) -> anyhow::Result<PathBuf> {
     std::env::current_dir().context("resolve default LSP workspace")
 }
 
+fn parse_flags(value: Option<&Value>) -> Option<impl Iterator<Item = String> + '_> {
+    Some(
+        value?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string),
+    )
+}
+
 fn parse_profile(profile: &str) -> anyhow::Result<SemanticProfile> {
-    match profile {
-        "native" => Ok(SemanticProfile::Native),
-        "legacyJavaScript" | "legacy_javascript" | "red" => Ok(SemanticProfile::LegacyJavaScript),
-        _ => anyhow::bail!("unknown Husk semantic profile `{profile}`"),
-    }
+    SemanticProfile::parse(profile)
+        .ok_or_else(|| anyhow::anyhow!("unknown Husk semantic profile `{profile}`"))
 }
 
 fn text_document_uri(params: &Value) -> anyhow::Result<&str> {
@@ -1283,7 +1323,7 @@ fn qualifier_before(source: &str, byte: usize) -> Option<&str> {
         .char_indices()
         .rev()
         .find_map(|(index, character)| {
-            (!character.is_ascii_alphanumeric() && character != '_' && character != ':')
+            (!husk_lexer::identifier_continuation(character) && character != ':')
                 .then_some(index + character.len_utf8())
         })
         .unwrap_or(0);
@@ -1301,7 +1341,7 @@ fn word_range(source: &str, byte: usize) -> Option<std::ops::Range<usize>> {
     let mut start = byte;
     while start > 0 {
         let character = source[..start].chars().next_back()?;
-        if !character.is_ascii_alphanumeric() && character != '_' {
+        if !husk_lexer::identifier_continuation(character) {
             break;
         }
         start -= character.len_utf8();
@@ -1309,7 +1349,7 @@ fn word_range(source: &str, byte: usize) -> Option<std::ops::Range<usize>> {
     let mut end = byte;
     while end < source.len() {
         let character = source[end..].chars().next()?;
-        if !character.is_ascii_alphanumeric() && character != '_' {
+        if !husk_lexer::identifier_continuation(character) {
             break;
         }
         end += character.len_utf8();
@@ -1325,8 +1365,7 @@ fn word_occurrences(source: &str, name: &str) -> Vec<std::ops::Range<usize>> {
             let left = source[..start].chars().next_back();
             let right = source[end..].chars().next();
             let boundary = |character: Option<char>| {
-                character
-                    .is_none_or(|character| !character.is_ascii_alphanumeric() && character != '_')
+                character.is_none_or(|character| !husk_lexer::identifier_continuation(character))
             };
             (boundary(left) && boundary(right)).then_some(start..end)
         })
@@ -1421,33 +1460,6 @@ fn call_hierarchy_symbol_id(params: &Value) -> anyhow::Result<SymbolId> {
         .context("call hierarchy item omitted its Husk symbol identity")
 }
 
-fn call_occurrences(
-    source: &str,
-    scope: &std::ops::Range<usize>,
-    name: &str,
-) -> Vec<std::ops::Range<usize>> {
-    let start = scope.start.min(source.len());
-    let end = scope.end.min(source.len());
-    if start >= end {
-        return Vec::new();
-    }
-    word_occurrences(&source[start..end], name)
-        .into_iter()
-        .filter_map(|range| {
-            let range = start + range.start..start + range.end;
-            let before = source[..range.start].trim_end();
-            let declaration = before.strip_suffix("fn").is_some_and(|prefix| {
-                prefix
-                    .chars()
-                    .next_back()
-                    .is_none_or(|character| !character.is_ascii_alphanumeric() && character != '_')
-            });
-            let after = source[range.end..end].trim_start();
-            (!declaration && (after.starts_with('(') || after.starts_with("::<"))).then_some(range)
-        })
-        .collect()
-}
-
 fn signature_parameters(signature: &str) -> Vec<String> {
     let Some((_, after_open)) = signature.split_once('(') else {
         return Vec::new();
@@ -1536,6 +1548,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn host_manifests_select_profiles_per_script_and_refresh_open_overlays() {
+        let root = tempfile::tempdir().unwrap();
+        let primary = root.path().join("first.hk");
+        let other = root.path().join("second.hk");
+        let policy = primary.with_extension("profile");
+        std::fs::write(&policy, "native").unwrap();
+        let mut server = Server::new(ServerOptions::default());
+        server.host = Some(husk_analysis::LanguageHost {
+            select: |path| {
+                Ok(std::fs::read_to_string(path.with_extension("profile"))
+                    .ok()
+                    .as_deref()
+                    .and_then(SemanticProfile::parse))
+            },
+            declarations: |profile| match profile {
+                SemanticProfile::Native => r#"extern "husk" {mod global api {fn checked(n:i32);}}"#,
+                SemanticProfile::LegacyJavaScript => {
+                    r#"extern "husk" {mod global api {fn checked();}}"#
+                }
+            },
+        });
+        server.initialize(json!({"rootUri":file_uri(root.path()).unwrap(),"initializationOptions":{"useLanguageHost":true,"looseSemanticProfile":"legacyJavaScript"}})).unwrap();
+        for path in [&primary, &other] {
+            server.handle_notification("textDocument/didOpen",json!({"textDocument":{"uri":file_uri(path).unwrap(),"text":"fn probe(){api::checked(false);}","version":1}})).unwrap();
+        }
+        let errors = |s: &Server, path: &Path| {
+            s.workspace()
+                .unwrap()
+                .document(path)
+                .unwrap()
+                .diagnostics()
+                .len()
+        };
+        assert_eq!(errors(&server, &primary), 1);
+        assert_eq!(errors(&server, &other), 0);
+        std::fs::rename(&policy, other.with_extension("profile")).unwrap();
+        server
+            .handle_notification("workspace/didChangeWatchedFiles", json!({}))
+            .unwrap();
+        assert_eq!(errors(&server, &primary), 0);
+        assert_eq!(errors(&server, &other), 1);
+        server
+            .handle_notification(
+                "workspace/didChangeConfiguration",
+                json!({"settings":{"husk":{"semanticProfile":"legacyJavaScript"}}}),
+            )
+            .unwrap();
+        assert_eq!(errors(&server, &other), 0);
+    }
+
+    #[test]
     fn completion_context_handles_flat_external_paths() {
         assert_eq!(
             completion_context("serde_json::from", "serde_json::from".len()),
@@ -1557,6 +1620,164 @@ mod tests {
             call_context("build(1, nested(2, 3), ", 23),
             Some(("build".to_string(), 2))
         );
+    }
+
+    #[test]
+    fn call_hierarchy_reports_real_calls_in_methods_and_ignores_quoted_names() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("graph.hk");
+        fs::write(
+            &path,
+            concat!(
+                "fn target() {}\n",
+                "fn skip(){ let note=\"target()\"; // target()\n}\n",
+                "struct S {} impl S {fn run(&self){target();target();}}\n",
+                "fn invoke(s:S){s.run();}\n",
+                "struct T {} impl T {fn run(&self){}}\n"
+            ),
+        )
+        .unwrap();
+        let mut server = Server::new(ServerOptions::default());
+        server
+            .handle_request(
+                "initialize",
+                json!({"rootUri":file_uri(root.path()).unwrap()}),
+            )
+            .unwrap();
+        let prepare = |line, column| {
+            server.prepare_call_hierarchy(json!({
+            "textDocument":{"uri":file_uri(&path).unwrap()},"position":{"line":line,"character":column}
+        })).unwrap()
+        };
+        assert_eq!(prepare(1, 22), json!([]));
+        let input = json!({"item":prepare(0,4)[0]});
+        let item = prepare(4, 19);
+        assert_eq!(item[0]["name"], "run");
+        assert_eq!(item[0]["selectionRange"]["start"]["line"], 3);
+        assert!(item[0]["range"]["end"]["character"].as_u64().unwrap() > 42);
+        let output = json!({"item":item[0]});
+        let incoming = server
+            .handle_request("callHierarchy/incomingCalls", input)
+            .unwrap();
+        let outgoing = server
+            .handle_request("callHierarchy/outgoingCalls", output)
+            .unwrap();
+        assert_eq!(incoming.as_array().unwrap().len(), 1);
+        assert_eq!(incoming[0]["from"]["name"], "run");
+        assert_eq!(outgoing[0]["to"]["name"], "target");
+        assert_eq!(incoming[0]["fromRanges"], outgoing[0]["fromRanges"]);
+        assert_eq!(incoming[0]["fromRanges"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn flag_changes_republish_open_diagnostics_and_disable_rename() {
+        let root = tempfile::tempdir().unwrap();
+        let uri = file_uri(&root.path().canonicalize().unwrap().join("flags.hk")).unwrap();
+        let mut server = Server::new(ServerOptions::default());
+        server
+            .handle_request(
+                "initialize",
+                json!({"rootUri":file_uri(root.path()).unwrap(),
+            "initializationOptions":{"semanticProfile":"native","cfgFlags":["test"]}}),
+            )
+            .unwrap();
+        let published=server.handle_notification("textDocument/didOpen",json!({"textDocument":{
+            "uri":uri,"version":0,"text":"#[cfg(test)] fn mode() { missing; }\n#[cfg(not(test))] fn mode() {}"
+        }})).unwrap();
+        assert!(
+            !published[0]["params"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let changed = server
+            .handle_notification(
+                "workspace/didChangeConfiguration",
+                json!({"settings":{"husk":{"cfgFlags":[]}}}),
+            )
+            .unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(
+            changed[0]["params"],
+            json!({"diagnostics":[],"uri":uri,"version":0})
+        );
+        let target = server
+            .handle_request(
+                "textDocument/prepareRename",
+                json!({"textDocument":{"uri":uri},"position":{"line":0,"character":17}}),
+            )
+            .unwrap();
+        assert!(target.is_null());
+    }
+
+    #[test]
+    fn rename_uses_the_lexical_declaration_and_the_requested_utf16_range() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("main.hk");
+        let uri = file_uri(&path).unwrap();
+        let source = concat!(
+            "fn one(value: i32) -> i32 { value }\n",
+            "fn two(value: i32) -> i32 { let value = value + 1;\n",
+            "  let f = |value: i32| value;\n",
+            "  format(\"🦀 {value}\"); value }\n",
+            "// value\n",
+            "enum Event { Count { value: i32 } }\n",
+            "fn read(e: Event) -> i32 { match e { Event::Count { value } => value } }\n",
+        );
+        fs::write(&path, source).unwrap();
+        let mut server = Server::new(ServerOptions::default());
+        server
+            .handle_request(
+                "initialize",
+                json!({"rootUri":file_uri(root.path()).unwrap()}),
+            )
+            .unwrap();
+        let mut request = |method, line, column, name| {
+            server.handle_request(method,json!({
+            "textDocument":{"uri":uri}, "position":{"line":line,"character":column},"newName":name
+        })).unwrap()
+        };
+        let edits = |response: Value| {
+            response["changes"][&uri]
+                .as_array()
+                .unwrap_or_else(|| panic!("missing changes for {uri}: {response}"))
+                .iter()
+                .map(|edit| {
+                    (
+                        edit["range"]["start"]["line"].as_u64().unwrap(),
+                        edit["range"]["start"]["character"].as_u64().unwrap(),
+                        edit["newText"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let rename = "textDocument/rename";
+        assert_eq!(
+            edits(request(rename, 1, 42, "arg")),
+            [(1, 7, "arg".into()), (1, 40, "arg".into())]
+        );
+        assert_eq!(
+            edits(request(rename, 2, 24, "arg")),
+            [(2, 11, "arg".into()), (2, 23, "arg".into())]
+        );
+        let prepare = request("textDocument/prepareRename", 3, 15, "");
+        assert_eq!(
+            prepare["range"],
+            json!({"start":{"line":3,"character":14},"end":{"line":3,"character":19}})
+        );
+        assert_eq!(
+            edits(request(rename, 3, 15, "café")),
+            [
+                (1, 32, "café".into()),
+                (3, 14, "café".into()),
+                (3, 24, "café".into())
+            ]
+        );
+        assert!(request(rename, 4, 4, "arg").is_null());
+        let changes = edits(request(rename, 6, 65, "item"));
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].2, "value: item");
+        assert_eq!(changes[1].2, "item");
     }
 
     #[test]

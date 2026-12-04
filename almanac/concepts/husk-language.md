@@ -35,7 +35,7 @@ The embedding distinction matters for Red. New standalone applications should us
 
 Red's plugin runtime wraps the Red-agnostic VM with a host that turns Husk calls into `PluginRequest` values consumed by the editor [@plugin-runtime]. The runtime's host declarations expose the `red` module used by plugins for commands, event listeners, editor requests, UI pickers and composers, viewport and window snapshots, plugin state, runtime assets, and core helpers [@plugin-runtime].
 
-Reload behavior is part of the language's role inside Red. The runtime stages host effects during plugin replacement, commits them only after the replacement activates and the old plugin tears down successfully, and discards staged requests, logs, and timers on rollback [@plugin-runtime]. Bundled plugin behavior is described in [Bundled Husk plugins](plugins/bundled-husk-plugins), and runtime loading is covered by [Plugin lifecycle and reload](../architecture/plugins/lifecycle-and-reload).
+Reload behavior is part of the language's role inside Red. The runtime stages host effects during plugin replacement, commits them only after the replacement activates and the old plugin tears down successfully, and discards staged requests, logs, and timers on rollback [@plugin-runtime]. Bundled plugin behavior is described in [Bundled Husk plugins](plugins/bundled-lua-plugins), and runtime loading is covered by [Plugin lifecycle and reload](../architecture/plugins/lifecycle-and-reload).
 
 ## Extension Boundary
 

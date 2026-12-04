@@ -39,11 +39,10 @@ mod tests {
         let byte = editor.current_buffer().contents().find(needle).unwrap();
         let position = editor.current_buffer().byte_idx_to_position(byte).unwrap();
         let line = editor.current_buffer().get(position.line).unwrap();
-        editor.cx = char_to_grapheme(&line, position.character);
-        editor.vtop = 0;
-        editor.cy = position.line;
+        editor.window_mut().cx = char_to_grapheme(&line, position.character);
+        editor.window_mut().vtop = 0;
+        editor.window_mut().cy = position.line;
         editor.refresh_cursor_goal();
-        editor.sync_to_window();
     }
 
     fn register_text(editor: &Editor) -> Option<&str> {

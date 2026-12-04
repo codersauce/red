@@ -1256,12 +1256,7 @@ impl super::Editor {
             let anchor = self.selection_start.map_or(line, |point| point.y);
             return Some(anchor.min(line)..anchor.max(line) + 1);
         }
-        if self.is_insert()
-            || self.is_search()
-            || self.pending_operator.is_some()
-            || self.pending_replace
-            || self.pending_character_motion.is_some()
-        {
+        if self.is_insert() || self.is_search() || self.file_vim.pending() {
             return Some(line..line + 1);
         }
         let concealments = self.markdown_line_concealments(window)?;
@@ -1290,8 +1285,8 @@ impl super::Editor {
         if let Some(window) = self.window_manager.active_window_mut() {
             window.markdown_extended_marks = Some(!enabled);
         }
-        self.vleft = 0;
-        self.skipcol = 0;
+        self.window_mut().vleft = 0;
+        self.window_mut().skipcol = 0;
         self.set_legacy_message(Some(
             if enabled {
                 "Markdown highlight marks disabled"
@@ -1315,8 +1310,9 @@ impl super::Editor {
         if let Some(window) = self.window_manager.active_window_mut() {
             window.markdown_conceal = Some(!enabled);
         }
-        self.vleft = 0;
-        self.skipcol = 0;
+        let focused = self.window_mut();
+        focused.vleft = 0;
+        focused.skipcol = 0;
         self.set_legacy_message(Some(
             if enabled {
                 "Markdown conceal disabled"
@@ -1328,20 +1324,20 @@ impl super::Editor {
     }
 
     pub(super) fn concealment_for_line(&self, line: usize) -> Concealment {
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return Concealment::default();
         };
         let revealed = self
-            .markdown_conceal_reveal(&window)
+            .markdown_conceal_reveal(window)
             .is_some_and(|range| range.contains(&line))
             || self
-                .markdown_reveal_range(&window)
+                .markdown_reveal_range(window)
                 .is_some_and(|range| range.contains(&line))
             || self.image_line_is_raw(line);
         if revealed {
             return Concealment::default();
         }
-        self.markdown_line_concealments(&window)
+        self.markdown_line_concealments(window)
             .map(|lines| lines.line(line))
             .unwrap_or_default()
     }
@@ -1511,7 +1507,7 @@ mod tests {
         let url = "https://example.com/docs/conceal/aware/wrapping/path";
         let source = format!("alpha bravo [guide]({url}) charlie delta echo foxtrot golf\n");
         let mut editor = markdown_editor("notes.md", &source, 36, 14);
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let width = editor.window_content_width(&window);
         let concealed = editor.layout_for_window(&window);
         let concealed_rows = concealed
@@ -1523,7 +1519,7 @@ mod tests {
             .test_execute_action(Action::ToggleMarkdownConceal)
             .await
             .unwrap();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let raw_rows = editor
             .layout_for_window(&window)
             .rows
@@ -1542,21 +1538,21 @@ mod tests {
         assert!(rendered.contains("guide"), "{rendered}");
         assert!(!rendered.contains("example.com"), "{rendered}");
 
-        let origin = editor.cx;
+        let origin = editor.window().cx;
         editor
             .test_execute_action(Action::MoveScreenLineDown)
             .await
             .unwrap();
         assert_eq!(editor.buffer_line(), 0);
-        assert!(editor.cx > origin);
+        assert!(editor.window().cx > origin);
         let landed = editor.current_line_contents().unwrap();
         let landed = trim_line_ending(&landed);
         let byte = landed
             .grapheme_indices(true)
-            .nth(editor.cx)
+            .nth(editor.window().cx)
             .map(|(byte, _)| byte)
             .unwrap_or(landed.len());
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let map = editor.markdown_line_concealments(&window).unwrap();
         assert!(
             !map.line(0).hides_byte(byte),
@@ -1566,7 +1562,7 @@ mod tests {
             .test_execute_action(Action::MoveScreenLineUp)
             .await
             .unwrap();
-        assert_eq!(editor.cx, origin);
+        assert_eq!(editor.window().cx, origin);
 
         key(&mut editor, KeyCode::Char('f')).await;
         key(&mut editor, KeyCode::Char('[')).await;
@@ -1576,11 +1572,11 @@ mod tests {
             "entering the link should reveal its source: {revealed}"
         );
         assert_eq!(editor.current_buffer().contents(), source);
-        let before = editor.cx;
+        let before = editor.window().cx;
         key(&mut editor, KeyCode::Char('x')).await;
         assert_ne!(editor.current_buffer().contents(), source);
         assert!(editor.current_buffer().contents().contains("guide]("));
-        assert!(editor.cx <= before);
+        assert!(editor.window().cx <= before);
     }
 
     #[tokio::test]
@@ -1623,7 +1619,7 @@ mod tests {
         let line = "See [docs](https://example.com) tail";
         let tail = line.find("tail").unwrap();
         let tail_col = crate::unicode_utils::display_width(&line[..tail]);
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let segment = editor
             .layout_for_window(&window)
             .rows
@@ -1700,7 +1696,7 @@ mod tests {
             &Style::default(),
         );
         editor.render(&mut frame).unwrap();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window().clone();
         let origin =
             editor.window_to_terminal_x(&window, editor.gutter_width_for_window(&window) + 1);
         let width = editor.window_content_width(&window);
@@ -1725,7 +1721,7 @@ mod tests {
             &Style::default(),
         );
         editor.render(&mut frame).unwrap();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window().clone();
         let segment = editor
             .layout_for_window(&window)
             .rows
@@ -1927,7 +1923,7 @@ tail
             &Style::default(),
         );
         editor.render(&mut frame).unwrap();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window().clone();
         let segment = editor
             .layout_for_window(&window)
             .rows
@@ -2076,7 +2072,7 @@ See <span>plain</span> unknown
 
         let wrapped = format!("Go {}\n", "<b>ab</b> ".repeat(12));
         let mut editor = markdown_editor("notes.md", &wrapped, 40, 12);
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window().clone();
         let concealed_rows = editor
             .layout_for_window(&window)
             .rows
@@ -2087,7 +2083,7 @@ See <span>plain</span> unknown
             .test_execute_action(Action::ToggleMarkdownConceal)
             .await
             .unwrap();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window().clone();
         let raw_rows = editor
             .layout_for_window(&window)
             .rows
@@ -2183,7 +2179,7 @@ See ==marked== here
 
         let wrapped = format!("Go {}\n", "==ab== ".repeat(12));
         let mut editor = markdown_editor("notes.md", &wrapped, 40, 12);
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window().clone();
         let concealed_rows = editor
             .layout_for_window(&window)
             .rows
@@ -2194,7 +2190,7 @@ See ==marked== here
             .test_execute_action(Action::ToggleMarkdownExtendedMarks)
             .await
             .unwrap();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window().clone();
         let raw_rows = editor
             .layout_for_window(&window)
             .rows

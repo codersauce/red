@@ -7,7 +7,7 @@ of `git`, never a shell). The host does not invoke Git.
 
 ## Range arguments
 
-The command accepts the same range forms as leaf:
+The command accepts the following ranges.
 
 | Invocation | Git diff |
 |---|---|
@@ -18,9 +18,10 @@ The command accepts the same range forms as leaf:
 | any of the above, then `-- path` | the same command limited to those paths |
 
 `--` is required before paths. A second token is a revision only when
-`git rev-parse --verify --quiet <token>^{commit}` succeeds. That check is also a
-plugin-owned Git process. `git_core` builds the argv. The plugin does not
-interpolate a shell string.
+`git rev-parse --verify --quiet <token>^{commit}` succeeds. Quote a path
+containing spaces, as in `:GitDiff staged -- "src/old name.rs"`.
+The Lua plugin rejects revision arguments beginning with `-`. It disables
+external diff and text conversion and treats selected filenames as literal paths.
 
 `q` leaves the range and returns to the working-tree dashboard, the same way a
 commit inspection does.
@@ -78,26 +79,23 @@ owns them.
 line is the before side and any other line is the after side. In the paired
 layout, the focused column decides.
 
-The plugin reads the blob ids from the diff it already fetched. It loads a real
-blob with `git show <oid>` through `SpawnProcess`. An all-zero oid is an empty
-side. When the new side is the worktree and has no blob, `git_core`
-reconstructs it by applying the hunks to the before text. That reconstruction
-uses the patch the plugin already holds. It does not read the file from the
-host.
+The plugin fetches stored objects with `git cat-file blob <oid>`. A zero
+object ID represents an empty side. The working copy may have no stored
+object. Red reconstructs that side from the base and the patch displayed when
+the user pressed `p`. Changing rows cannot change those inputs. A mismatched
+base or incomplete hunk aborts the preview. Closing or refreshing the range
+cancels the outstanding request.
 
-`OpenReadonlySplit` (host API `0.23.0`) places that text in a read-only buffer
-and a vertical split. The split reuses the follow-link destination: the same
-key updates the same window, and `markdown_link_split_focus` chooses which pane
-keeps focus. Opening the preview suspends the modal workspace so the split is
-visible. Closing the preview window resumes the workspace. Insert, replace, and
-save on the preview buffer are refused.
+`red.buffers.readonly_split` places that text in a vertical split. Reusing
+a key updates the same preview. Its label is separate from any filesystem path.
+`markdown_link_split_focus` chooses which window keeps focus. From either
+window, `:q` closes the preview and returns to the Git workspace.
 
 ## Plugin API 0.23.0
 
-`0.22.0` is still an unreleased host API. This lane adds the next minor,
-`0.23.0`, because the range view needs a new request and new workspace fields.
-`0.22.0` stays in the accepted set. The additions are backward compatible:
-omitted fields default off, and events gain fields that older listeners ignore.
+Red v0.12.0 shipped host API `0.22.0`. The range view adds one request and
+three fields to the pending `0.23.0` contract. Workspaces without
+`paired_columns` keep their existing layout.
 
 | Symbol | Kind |
 |---|---|

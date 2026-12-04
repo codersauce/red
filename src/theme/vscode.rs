@@ -17,7 +17,6 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::color::{blend_color, ensure_minimum_contrast, parse_rgb, Color};
-use crate::config::Config;
 
 /// A theme may follow this many `extends` links, so the root plus four parents load.
 const MAX_THEME_EXTENDS_DEPTH: usize = 4;
@@ -79,7 +78,7 @@ pub fn parse_vscode_theme(file: &str) -> anyhow::Result<Theme> {
         return theme_from_value(value);
     }
     let name = Path::new(file).file_name().and_then(|name| name.to_str());
-    let config_dir = Config::config_dir();
+    let config_dir = crate::assets::config_dir();
     let layers = collect_layers(name, value, &config_dir, &mut Vec::new(), 0)?;
     theme_from_layers(&layers)
 }
@@ -89,7 +88,7 @@ pub fn parse_vscode_theme_contents(contents: &str) -> anyhow::Result<Theme> {
     if value.get("extends").is_none() {
         return theme_from_value(value);
     }
-    let config_dir = Config::config_dir();
+    let config_dir = crate::assets::config_dir();
     let layers = collect_layers(None, value, &config_dir, &mut Vec::new(), 0)?;
     theme_from_layers(&layers)
 }
@@ -1287,19 +1286,10 @@ mod test {
 
     #[test]
     fn test_bundled_themes_parse() {
-        let themes_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("themes");
-        let mut theme_files = std::fs::read_dir(&themes_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
-            .collect::<Vec<_>>();
-        theme_files.sort();
-
+        let theme_files = crate::assets::bundled_theme_files();
         assert!(!theme_files.is_empty());
-
-        for theme_file in theme_files {
-            let theme_file = theme_file.to_string_lossy();
-            match std::panic::catch_unwind(|| parse_vscode_theme(&theme_file)) {
+        for (theme_file, contents) in theme_files {
+            match std::panic::catch_unwind(|| super::parse_vscode_theme_contents(contents)) {
                 Ok(Ok(theme)) => {
                     let popup_bg = theme.ui_style.popup.bg.unwrap();
                     let selected_bg = theme.ui_style.picker_selected_item.bg.unwrap();

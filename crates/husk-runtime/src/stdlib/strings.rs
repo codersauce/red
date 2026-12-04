@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use husk_stdlib::{StringIntrinsic, number::parse_f64, number::parse_i32, number::parse_i64};
+use husk_stdlib::StringIntrinsic;
 
-use super::{StdCall, option_value, result_value};
-use crate::{Value, saturating_i64, slice_string};
+use super::StdCall;
+use crate::{Value, char_at, saturating_i64, slice_string};
 
 pub(super) fn call(operation: StringIntrinsic, call: &StdCall<'_>) -> anyhow::Result<Value> {
     let value = call.string_receiver()?;
@@ -44,29 +44,24 @@ pub(super) fn call(operation: StringIntrinsic, call: &StdCall<'_>) -> anyhow::Re
                 .map(|line| Value::String(line.to_owned()))
                 .collect(),
         ))),
-        StringIntrinsic::CharAt => {
-            let character = usize::try_from(call.integer(0)?)
-                .ok()
-                .and_then(|index| value.chars().nth(index))
-                .map_or_else(String::new, |character| character.to_string());
-            Ok(Value::String(character))
-        }
+        StringIntrinsic::CharAt => Ok(Value::String(char_at(value, call.integer(0)?))),
         StringIntrinsic::Slice => Ok(Value::String(slice_string(
             value,
-            call.integer(0)?,
-            call.integer(1)?,
+            Some(call.integer(0)?),
+            Some(call.integer(1)?),
+            false,
         ))),
         StringIntrinsic::IndexOf => Ok(string_index(value, value.find(call.string(0)?))),
         StringIntrinsic::LastIndexOf => Ok(string_index(value, value.rfind(call.string(0)?))),
         StringIntrinsic::StartsWith => Ok(Value::Bool(value.starts_with(call.string(0)?))),
         StringIntrinsic::EndsWith => Ok(Value::Bool(value.ends_with(call.string(0)?))),
         StringIntrinsic::Contains => Ok(Value::Bool(value.contains(call.string(0)?))),
-        StringIntrinsic::StripPrefix => Ok(option_value(
+        StringIntrinsic::StripPrefix => Ok(Value::option(
             value
                 .strip_prefix(call.string(0)?)
                 .map(|value| Value::String(value.to_owned())),
         )),
-        StringIntrinsic::StripSuffix => Ok(option_value(
+        StringIntrinsic::StripSuffix => Ok(Value::option(
             value
                 .strip_suffix(call.string(0)?)
                 .map(|value| Value::String(value.to_owned())),
@@ -91,7 +86,7 @@ pub(super) fn call(operation: StringIntrinsic, call: &StdCall<'_>) -> anyhow::Re
                 (Some(character), None, Some(radix)) => character.to_digit(radix),
                 _ => None,
             };
-            Ok(option_value(
+            Ok(Value::option(
                 digit.map(|digit| Value::Int(i64::from(digit))),
             ))
         }
@@ -101,12 +96,12 @@ pub(super) fn call(operation: StringIntrinsic, call: &StdCall<'_>) -> anyhow::Re
                 .map(|character| Value::String(character.to_string()))
                 .collect(),
         ))),
-        StringIntrinsic::Parse => parse(value, call),
+        StringIntrinsic::Parse => super::numbers::convert_fallible(call, "String::parse"),
     }
 }
 
 fn split_once(parts: Option<(&str, &str)>) -> anyhow::Result<Value> {
-    Ok(option_value(parts.map(|(before, after)| {
+    Ok(Value::option(parts.map(|(before, after)| {
         Value::Tuple(Arc::new(vec![
             Value::String(before.to_owned()),
             Value::String(after.to_owned()),
@@ -148,17 +143,4 @@ fn repeat(value: &str, call: &StdCall<'_>) -> anyhow::Result<Value> {
         .ok_or_else(|| anyhow::anyhow!("String::repeat output size overflowed"))?;
     call.ensure_output_size(output)?;
     Ok(Value::String(value.repeat(count)))
-}
-
-fn parse(value: &str, call: &StdCall<'_>) -> anyhow::Result<Value> {
-    let target = call
-        .target_type()
-        .ok_or_else(|| anyhow::anyhow!("String::parse has no resolved target type"))?;
-    let parsed = match target {
-        "i32" => parse_i32(value).map(|value| Value::Int(i64::from(value))),
-        "i64" => parse_i64(value).map(Value::Int),
-        "f64" => parse_f64(value).map(Value::Float),
-        target => anyhow::bail!("String::parse does not support target `{target}`"),
-    };
-    Ok(result_value(parsed.map_err(|error| error.to_string())))
 }

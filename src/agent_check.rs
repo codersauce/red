@@ -1,21 +1,23 @@
-//! Read-only diagnostics for Red's direct Codex integration.
+//! Read-only diagnostics for Red's selected agent backend.
 
 use std::path::PathBuf;
 
+use crate::{agent_backend::ids::BackendKind, claude::launch};
 use serde::Serialize;
 
 use crate::{
     cli_style::{paint, BOLD_GREEN, BOLD_RED, DIM, GREEN, YELLOW},
-    codex,
     config::Config,
 };
 
 /// Minimum Codex CLI version tested with Red's dynamic-tool app-server contract.
 pub const MINIMUM_CODEX_VERSION: &str = "0.144.1";
 
-/// Offline prerequisite report for the direct Codex integration.
+/// Offline prerequisite report for the selected agent backend.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AgentCheckReport {
+    /// Provider configured for the Agent pane.
+    pub backend: BackendKind,
     /// Whether agent features are enabled by configuration.
     pub enabled: bool,
     /// Configured executable name or path.
@@ -57,9 +59,12 @@ impl AgentCheckReport {
                     paint(YELLOW, "disabled", use_color)
                 },
             ),
-            field("backend", "Codex app-server".to_string()),
+            field("backend", self.backend.worker().to_string()),
             field("command", self.command.clone()),
-            field("minimum Codex version", self.minimum_version.clone()),
+            field(
+                &format!("minimum {} version", self.backend.name()),
+                self.minimum_version.clone(),
+            ),
             field("authentication", self.authentication.clone()),
             field(
                 "agent-edit readiness",
@@ -88,7 +93,7 @@ impl AgentCheckReport {
 #[must_use]
 /// Resolves a configured executable without launching or installing it.
 pub fn find_executable_on_path(command: &str) -> Option<PathBuf> {
-    codex::find_executable(command)
+    crate::utils::find_executable(command)
 }
 
 #[must_use]
@@ -97,25 +102,36 @@ pub fn find_executable_on_path(command: &str) -> Option<PathBuf> {
 /// Authentication is intentionally not attempted; the first live app-server session
 /// verifies the account.
 pub fn run(config: &Config) -> AgentCheckReport {
-    let command = config
-        .agent
-        .command
-        .clone()
-        .unwrap_or_else(|| "codex".to_string());
+    let backend = config.agent.backend;
+    let codex = config.agent.command.as_deref().unwrap_or("codex");
+    let (command, minimum, authentication) = match backend {
+        BackendKind::Codex => (
+            codex,
+            MINIMUM_CODEX_VERSION,
+            "installed Codex CLI (`codex login`)",
+        ),
+        BackendKind::Claude => (
+            config.agent.claude_command.as_deref().unwrap_or("claude"),
+            launch::MINIMUM_VERSION,
+            "installed Claude Code (`claude auth login` or API credentials)",
+        ),
+    };
+    let command = command.to_string();
     if config.disable_ai {
         return AgentCheckReport {
+            backend,
             enabled: false,
             command,
             executable: None,
             installed_version: None,
-            minimum_version: MINIMUM_CODEX_VERSION.to_string(),
+            minimum_version: minimum.to_string(),
             authentication: "not checked while `disable_ai = true`".to_string(),
             production_ready: false,
-            messages: vec!["Red will not launch Codex.".to_string()],
+            messages: vec![format!("Red will not launch {}.", backend.name())],
         };
     }
 
-    let executable = codex::find_executable(&command);
+    let executable = crate::utils::find_executable(&command);
     let installed_version = executable.as_ref().and_then(|executable| {
         std::process::Command::new(executable)
             .arg("--version")
@@ -124,24 +140,27 @@ pub fn run(config: &Config) -> AgentCheckReport {
             .filter(|output| output.status.success())
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
     });
-    let parsed_version = installed_version
+    let version_ready = installed_version
         .as_deref()
-        .and_then(|version| version.split_whitespace().last())
-        .and_then(|version| semver::Version::parse(version).ok());
-    let minimum =
-        semver::Version::parse(MINIMUM_CODEX_VERSION).expect("minimum Codex version must be valid");
-    let version_ready = parsed_version
-        .as_ref()
-        .is_some_and(|version| version >= &minimum);
+        .is_some_and(|version| match backend {
+            BackendKind::Claude => launch::supported(version),
+            BackendKind::Codex => version
+                .split_whitespace()
+                .last()
+                .and_then(|s| semver::Version::parse(s).ok())
+                .is_some_and(|v| v >= semver::Version::parse(minimum).unwrap()),
+        });
     let production_ready = executable.is_some() && version_ready;
     let mut messages = Vec::new();
     if executable.is_none() {
-        messages.push(
-            "Codex CLI was not found; install Codex, run `codex login`, and try again.".to_string(),
-        );
+        messages.push(format!(
+            "{} was not found. Check the executable path and sign in with the CLI.",
+            backend.name()
+        ));
     } else if !version_ready {
         messages.push(format!(
-            "Codex {MINIMUM_CODEX_VERSION} or newer is required for the app-server dynamic-tool contract."
+            "{} {minimum} or newer is required for the Red tool contract.",
+            backend.name()
         ));
     } else {
         messages.push(
@@ -149,13 +168,21 @@ pub fn run(config: &Config) -> AgentCheckReport {
                 .to_string(),
         );
     }
+    if backend == BackendKind::Claude {
+        messages.push(if crate::utils::find_executable(codex).is_some(){
+            "Inline assist and commit messages use a separate Codex CLI. Check it with -c agent.backend=codex.".into()
+        }else{
+            "Inline assist and commit messages require Codex. Install it and run `codex login` to enable them.".into()
+        });
+    }
     AgentCheckReport {
+        backend,
         enabled: true,
         command,
         executable,
         installed_version,
-        minimum_version: MINIMUM_CODEX_VERSION.to_string(),
-        authentication: "installed Codex CLI (`codex login`)".to_string(),
+        minimum_version: minimum.to_string(),
+        authentication: authentication.to_string(),
         production_ready,
         messages,
     }

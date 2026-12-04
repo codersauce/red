@@ -3,6 +3,7 @@
 //! Parsing is cached by document revision; geometry is cached independently of
 //! the viewport. Neither phase edits Markdown or participates in undo history.
 
+use crate::tab_stops::TabStops;
 use std::{
     collections::{BTreeMap, HashMap},
     ops::Range,
@@ -158,7 +159,7 @@ pub(super) struct TableLayout {
 pub(super) struct CachedTables {
     revision: u64,
     parsed: MarkdownTables,
-    layouts: HashMap<(usize, usize, bool, bool), Arc<TableLayout>>,
+    layouts: HashMap<(usize, TabStops, bool, bool), Arc<TableLayout>>,
 }
 
 impl super::Editor {
@@ -201,18 +202,20 @@ impl super::Editor {
         }
         let key = (
             self.window_content_width(window),
-            self.tab_width_for_buffer_index(window.buffer_index),
+            self.tab_stops_for_buffer_index(window.buffer_index).clone(),
             window.wrap,
             self.config.window_borders_ascii,
         );
         if cached.layouts.len() >= 4 && !cached.layouts.contains_key(&key) {
             cached.layouts.clear();
         }
+        let (width, _, wrap, ascii) = key;
+        let tab_width = self.tab_stops_for_buffer_index(window.buffer_index);
         Some(
             cached
                 .layouts
                 .entry(key)
-                .or_insert_with(|| Arc::new(cached.parsed.layout(key.0, key.1, key.2, key.3)))
+                .or_insert_with(|| Arc::new(cached.parsed.layout(width, tab_width, wrap, ascii)))
                 .clone(),
         )
     }
@@ -234,9 +237,7 @@ impl super::Editor {
             start.min(line)..start.max(line) + 1
         } else if self.is_insert()
             || self.is_search()
-            || self.pending_operator.is_some()
-            || self.pending_replace
-            || self.pending_character_motion.is_some()
+            || self.file_vim.pending()
             || self.markdown_hidden_search_match(window, line)
         {
             line..line + 1
@@ -289,7 +290,7 @@ impl super::Editor {
         };
         let column = display_width_with_tabs(
             &prefix,
-            self.tab_width_for_buffer_index(window.buffer_index),
+            self.tab_stops_for_buffer_index(window.buffer_index),
         );
         !table_line.rows.iter().any(|row| {
             row.projection.as_ref().is_some_and(|projection| {
@@ -304,8 +305,9 @@ impl super::Editor {
     }
 
     pub(super) fn active_has_markdown_tables(&self) -> bool {
-        self.active_window_with_editor_view()
-            .and_then(|window| self.markdown_table_layout(&window))
+        self.window_manager
+            .active_window()
+            .and_then(|window| self.markdown_table_layout(window))
             .is_some_and(|layout| !layout.lines.is_empty())
     }
 
@@ -314,7 +316,7 @@ impl super::Editor {
         line: usize,
         width: usize,
     ) -> Option<Vec<LineSegment>> {
-        let mut window = self.active_window_with_editor_view()?;
+        let mut window = self.window_manager.active_window()?.clone();
         // The helper is also used for offscreen screen-line motions.
         let gutter = self.gutter_width_for_window(&window) + 1;
         window.size.0 = width + gutter + window.size.0.saturating_sub(window.inner_width());
@@ -328,12 +330,12 @@ impl super::Editor {
     }
 
     pub(super) fn markdown_cursor_screen_row(&self) -> Option<usize> {
-        let window = self.active_window_with_editor_view()?;
-        let tables = self.markdown_table_layout(&window)?;
+        let window = self.window_manager.active_window()?;
+        let tables = self.markdown_table_layout(window)?;
         if !tables.lines.contains_key(&self.buffer_line()) {
             return None;
         }
-        self.layout_for_window(&window)
+        self.layout_for_window(window)
             .segment_for_cursor(self.buffer_line(), self.current_cursor_display_col())
             .map(|segment| segment.row)
     }
@@ -348,14 +350,15 @@ impl super::Editor {
         else {
             return;
         };
-        self.vtop = line;
-        self.cy = 0;
-        self.skipcol = segment.start_col;
+        let focused = self.window_mut();
+        focused.vtop = line;
+        focused.cy = 0;
+        focused.skipcol = segment.start_col;
         for _ in 0..screen_row {
             if !self.scroll_wrapped_viewport_up_one_screen_line() {
                 break;
             }
-            self.cy = line.saturating_sub(self.vtop);
+            self.window_mut().cy = line.saturating_sub(self.window().vtop);
         }
     }
 
@@ -367,7 +370,7 @@ impl super::Editor {
             } else {
                 self.scroll_wrapped_viewport_up_one_screen_line()
             };
-            self.cy = line.saturating_sub(self.vtop);
+            self.window_mut().cy = line.saturating_sub(self.window().vtop);
             if !moved {
                 break;
             }
@@ -391,12 +394,12 @@ impl super::Editor {
     }
 
     fn markdown_text_cursor_visible(&self) -> bool {
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(window) = self.window_manager.active_window() else {
             return true;
         };
         let line = self.buffer_line();
         let column = self.current_cursor_display_col();
-        self.layout_for_window(&window).rows.iter().any(|segment| {
+        self.layout_for_window(window).rows.iter().any(|segment| {
             segment.line == line && segment.image.is_none() && segment.contains_cursor_col(column)
         })
     }
@@ -407,28 +410,30 @@ impl super::Editor {
         column: usize,
         width: usize,
     ) {
-        if line < self.vtop {
-            self.vtop = line;
-            self.skipcol = 0;
+        if line < self.window().vtop {
+            let focused = self.window_mut();
+            focused.vtop = line;
+            focused.skipcol = 0;
         }
-        self.cy = line.saturating_sub(self.vtop);
+        self.window_mut().cy = line.saturating_sub(self.window().vtop);
         if !self.visible_cursor_segment(line, column) {
-            let below = line > self.vtop || column >= self.skipcol;
+            let below = line > self.window().vtop || column >= self.window().skipcol;
             for _ in 0..self.vheight().max(1) {
                 let moved = if below {
                     self.scroll_wrapped_viewport_down_one_screen_line()
                 } else {
                     self.scroll_wrapped_viewport_up_one_screen_line()
                 };
-                self.cy = line.saturating_sub(self.vtop);
+                self.window_mut().cy = line.saturating_sub(self.window().vtop);
                 if !moved || self.visible_cursor_segment(line, column) {
                     break;
                 }
             }
             if !self.visible_cursor_segment(line, column) {
-                self.vtop = line;
-                self.cy = 0;
-                self.skipcol = self
+                let focused = self.window_mut();
+                focused.vtop = line;
+                focused.cy = 0;
+                self.window_mut().skipcol = self
                     .wrapped_line_segments_for_width(line, width)
                     .iter()
                     .find(|segment| segment.contains_cursor_col(column))
@@ -453,16 +458,16 @@ impl super::Editor {
             right_margin = right_margin.max(indicator + glyph_width.saturating_sub(1));
             (row.width > width).then_some(x)
         } else {
-            (!self.wrap).then_some(column)
+            (!self.window().wrap).then_some(column)
         };
         if let Some(column) = horizontal {
-            if column < self.vleft + left_margin {
-                self.vleft = column.saturating_sub(left_margin);
-            } else if column >= (self.vleft + width).saturating_sub(right_margin) {
-                self.vleft = (column + right_margin + 1).saturating_sub(width);
+            if column < self.window().vleft + left_margin {
+                self.window_mut().vleft = column.saturating_sub(left_margin);
+            } else if column >= (self.window().vleft + width).saturating_sub(right_margin) {
+                self.window_mut().vleft = (column + right_margin + 1).saturating_sub(width);
             }
         } else {
-            self.vleft = 0;
+            self.window_mut().vleft = 0;
         }
     }
 }
@@ -631,7 +636,13 @@ impl MarkdownTables {
         result
     }
 
-    pub fn layout(&self, width: usize, tab_width: usize, wrap: bool, ascii: bool) -> TableLayout {
+    pub fn layout(
+        &self,
+        width: usize,
+        tab_width: &TabStops,
+        wrap: bool,
+        ascii: bool,
+    ) -> TableLayout {
         let mut layout = TableLayout::default();
         for table in &self.tables {
             let columns = table.alignments.len();
@@ -762,13 +773,13 @@ fn merge_cell_graphemes(cell: &mut Cell) {
 struct SourceColumns(Vec<(usize, usize)>);
 
 impl SourceColumns {
-    fn new(text: &str, tab_width: usize) -> Self {
+    fn new(text: &str, tab_width: &TabStops) -> Self {
         let mut columns = Vec::new();
         let mut column = 0;
         for (byte, grapheme) in text.grapheme_indices(true) {
             columns.push((byte, column));
             column += if grapheme == "\t" {
-                tab_width.max(1) - column % tab_width.max(1)
+                tab_width.advance(column)
             } else {
                 display_width(grapheme)
             };
@@ -808,7 +819,7 @@ fn project_row(
     row: &TableRow,
     widths: &[usize],
     alignments: &[Alignment],
-    tab_width: usize,
+    tab_width: &TabStops,
     ascii: bool,
 ) -> Vec<LineSegment> {
     let source_columns = SourceColumns::new(&row.text, tab_width);
@@ -1001,7 +1012,7 @@ fn project_delimiter(
     line: usize,
     text: &str,
     widths: &[usize],
-    tab_width: usize,
+    tab_width: &TabStops,
     ascii: bool,
 ) -> LineSegment {
     let source_columns = SourceColumns::new(text, tab_width);
@@ -1158,7 +1169,7 @@ mod tests {
     }
 
     fn projected(editor: &Editor, line: usize) -> bool {
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         editor
             .layout_for_window(&window)
             .rows
@@ -1200,7 +1211,7 @@ mod tests {
             (40, false, false),
         ] {
             let mut editor = editor(source, width, 30);
-            editor.wrap = wrap;
+            editor.window_mut().wrap = wrap;
             editor.config.window_borders_ascii = ascii;
             let mut frame = RenderBuffer::new(width, 30, &Style::default());
             editor.render(&mut frame).unwrap();
@@ -1210,8 +1221,9 @@ mod tests {
             for line in [2, 3, 4, 5, 4, 3, 2, 1] {
                 let columns = source.lines().nth(line).unwrap().graphemes(true).count();
                 for column in (0..columns.max(1)).chain((0..columns).rev()) {
-                    editor.cy = line - editor.vtop;
-                    editor.cx = column;
+                    let focused = editor.window_mut();
+                    focused.cy = line - focused.vtop;
+                    focused.cx = column;
                     editor.refresh_cursor_goal();
                     editor.render_cursor_motion_delta(&mut frame).unwrap();
 
@@ -1235,7 +1247,7 @@ mod tests {
     fn aligns_columns_without_rewriting_source_spacing() {
         let source = "| Item | Count |\n| --- | ---: |\n| Apples|12 |\n|Oranges | 3|\n";
         let tables = MarkdownTables::parse(source);
-        let layout = tables.layout(80, 4, true, false);
+        let layout = tables.layout(80, &4.into(), true, false);
         assert_eq!(layout.lines.len(), 4);
         assert!(layout.lines.values().all(|line| line.rows.len() == 1));
         assert_eq!(plain(&layout.lines[&0].rows[0]), "│ Item    │ Count │");
@@ -1247,7 +1259,7 @@ mod tests {
     #[test]
     fn borders_and_padding_are_reachable_by_keyboard_and_mouse() {
         let source = "| A | B |\n| --- | --- |\n| Cat | Dog |\n";
-        let layout = MarkdownTables::parse(source).layout(60, 4, true, false);
+        let layout = MarkdownTables::parse(source).layout(60, &4.into(), true, false);
         for (line, columns) in [
             (0, vec![0, 1, 2, 3, 6, 7, 8, 9, 12]),
             (1, (0..13).collect()),
@@ -1272,7 +1284,7 @@ mod tests {
     #[test]
     fn reveals_entire_intersecting_table_only() {
         let source = "A | B\n--- | ---\none | two\n\nC | D\n--- | ---\nthree | four\n";
-        let layout = MarkdownTables::parse(source).layout(40, 4, true, false);
+        let layout = MarkdownTables::parse(source).layout(40, &4.into(), true, false);
         assert!(layout.line(0, Some(&(2..3))).is_none());
         assert!(layout.line(1, Some(&(2..3))).is_none());
         assert!(layout.line(4, Some(&(2..3))).is_some());
@@ -1297,14 +1309,14 @@ mod tests {
     #[test]
     fn maps_wrapped_unicode_cells_and_hidden_markup_to_source() {
         let source = "Name | Description\n--- | ---\n**界🙂** | a longer [link](https://example.com) with `a\\|b` &amp; text\n";
-        let layout = MarkdownTables::parse(source).layout(25, 4, true, false);
+        let layout = MarkdownTables::parse(source).layout(25, &4.into(), true, false);
         let rows = &layout.lines[&2].rows;
         assert!(rows.len() > 1);
         for row in rows {
             assert!(display_width(&plain(row)) <= 25, "{}", plain(row));
         }
         let source_line = source.lines().nth(2).unwrap();
-        let columns = SourceColumns::new(source_line, 4);
+        let columns = SourceColumns::new(source_line, &4.into());
         for (byte, _) in source_line.grapheme_indices(true) {
             let column = columns.at(byte);
             assert_eq!(
@@ -1347,7 +1359,7 @@ mod tests {
         let source_column = display_width(&source_line[..last_emoji]);
 
         for width in [24, 80, 40] {
-            let layout = tables.layout(width, 4, true, false);
+            let layout = tables.layout(width, &4.into(), true, false);
             let rows = &layout.lines[&2].rows;
             assert!(
                 rows.len() > 32,
@@ -1378,7 +1390,7 @@ mod tests {
     #[test]
     fn keeps_missing_cells_empty_and_handles_crlf_and_ascii_borders() {
         let source = "| A | B |\r\n| --- | --- |\r\n| one |\r\n";
-        let layout = MarkdownTables::parse(source).layout(40, 4, true, true);
+        let layout = MarkdownTables::parse(source).layout(40, &4.into(), true, true);
         assert_eq!(plain(&layout.lines[&2].rows[0]), "| one |     |");
         assert_eq!(plain(&layout.lines[&1].rows[0]), "+-----+-----+");
     }
@@ -1386,7 +1398,7 @@ mod tests {
     #[test]
     fn joins_graphemes_split_by_inline_markup() {
         let source = "A | B\n--- | ---\na**\u{301}** | 👩**\u{200d}**💻\n";
-        let layout = MarkdownTables::parse(source).layout(30, 4, true, false);
+        let layout = MarkdownTables::parse(source).layout(30, &4.into(), true, false);
         let rendered = plain(&layout.lines[&2].rows[0]);
         assert!(rendered.contains("a\u{301}"), "{rendered}");
         assert!(rendered.contains("👩\u{200d}💻"), "{rendered}");
@@ -1405,7 +1417,7 @@ mod tests {
         assert!(
             !projected(&editor, 2),
             "the hidden search result must be readable: mode={:?}, term={:?}, cursor=({}, {}), cache={:?}",
-            editor.mode, editor.search_term, editor.cx, editor.buffer_line(), editor.search_match_cache
+            editor.mode, editor.search_term, editor.window().cx, editor.buffer_line(), editor.search_match_cache
         );
         assert!(render(&mut editor).contains("https://example.test"));
         key(&mut editor, KeyCode::Char('0')).await;
@@ -1423,8 +1435,9 @@ mod tests {
     async fn revealing_near_document_start_keeps_cursor_visible() {
         let source = format!("A | B\n--- | ---\n{} | tail\n", "words ".repeat(45));
         let mut editor = editor(&source, 36, 12);
-        editor.cy = 2;
-        editor.cx = 95;
+        let focused = editor.window_mut();
+        focused.cy = 2;
+        focused.cx = 95;
         render(&mut editor);
         for mode in [Mode::Insert, Mode::Normal] {
             editor
@@ -1440,8 +1453,9 @@ mod tests {
     async fn editor_mode_changes_preserve_bytes_revision_dirty_state_and_undo() {
         let source = "Before\n\n| Item | Count |\n|---|---:|\n|Apples|12|\n\nAfter\n";
         let mut editor = editor(source, 60, 20);
-        editor.cy = 4;
-        editor.cx = 2;
+        let focused = editor.window_mut();
+        focused.cy = 4;
+        focused.cx = 2;
         editor.refresh_cursor_goal();
         assert!(render(&mut editor).contains("│ Apples"));
         let revision = editor.current_buffer().revision();
@@ -1484,8 +1498,9 @@ mod tests {
     async fn pending_operators_and_replacement_reveal_source() {
         let source = "A | B\n--- | ---\napple | pear\n";
         let mut editor = editor(source, 60, 15);
-        editor.cy = 2;
-        editor.cx = 0;
+        let focused = editor.window_mut();
+        focused.cy = 2;
+        focused.cx = 0;
         render(&mut editor);
         key(&mut editor, KeyCode::Char('r')).await;
         assert!(!projected(&editor, 0));
@@ -1506,7 +1521,7 @@ mod tests {
     async fn multiple_cursors_reveal_all_tables_until_cleared() {
         let source = "A | B\n--- | ---\napple | pear\n\nC | D\n--- | ---\napple | plum\n";
         let mut editor = editor(source, 60, 20);
-        editor.cy = 2;
+        editor.window_mut().cy = 2;
         render(&mut editor);
         for _ in 0..2 {
             editor
@@ -1531,7 +1546,7 @@ mod tests {
         let source = "A | B\n--- | ---:\nshort | 12345\n";
         let mut editor = editor(source, 60, 15);
         render(&mut editor);
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let row = layout.rows.iter().find(|row| row.line == 2).unwrap();
         let glyph = row
@@ -1554,13 +1569,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(editor.buffer_line(), 2);
-        assert_eq!(editor.cx, 10, "click should hit source digit 3");
+        assert_eq!(editor.window().cx, 10, "click should hit source digit 3");
         let clicked_position = editor.render_cursor_position();
         key(&mut editor, KeyCode::Char('h')).await;
-        assert_eq!(editor.cx, 9);
+        assert_eq!(editor.window().cx, 9);
         assert_eq!(editor.render_cursor_position(), Some((x - 1, y)));
         key(&mut editor, KeyCode::Char('l')).await;
-        assert_eq!(editor.cx, 10);
+        assert_eq!(editor.window().cx, 10);
         assert_eq!(editor.render_cursor_position(), clicked_position);
         for motion in ['k', 'j'] {
             key(&mut editor, KeyCode::Char(motion)).await;
@@ -1573,7 +1588,7 @@ mod tests {
         let source = "A | B\n--- | ---:\nshort | 12345\n";
         let mut editor = editor(source, 60, 15);
         render(&mut editor);
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let row = layout.rows.iter().find(|row| row.line == 2).unwrap();
         let projection = row.projection.as_ref().unwrap();
@@ -1601,7 +1616,7 @@ mod tests {
         }
         assert!(editor.is_visual());
         assert!(!projected(&editor, 2));
-        assert_eq!(editor.cx, 10);
+        assert_eq!(editor.window().cx, 10);
         key(&mut editor, KeyCode::Char('y')).await;
         assert_eq!(editor.registers[&'"'].text, "123");
     }
@@ -1610,12 +1625,12 @@ mod tests {
     async fn clicking_visual_source_maps_before_restoring_the_grid() {
         let source = "A | B\n--- | ---:\nshort | 12345\n";
         let mut editor = editor(source, 60, 15);
-        editor.cy = 2;
+        editor.window_mut().cy = 2;
         editor
             .test_execute_production_action(Action::EnterMode(Mode::Visual))
             .await
             .unwrap();
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let layout = editor.layout_for_window(&window);
         let row = layout.rows.iter().find(|row| row.line == 2).unwrap();
         assert!(row.projection.is_none());
@@ -1631,7 +1646,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(editor.mode, Mode::Normal);
-        assert_eq!(editor.cx, 10, "the source digit 3 was under the pointer");
+        assert_eq!(
+            editor.window().cx,
+            10,
+            "the source digit 3 was under the pointer"
+        );
         assert!(projected(&editor, 2));
         assert_eq!(editor.current_buffer().contents(), source);
     }
@@ -1644,7 +1663,7 @@ mod tests {
             "bravo ".repeat(45)
         );
         let mut editor = editor(&source, 36, 12);
-        editor.cy = 2;
+        editor.window_mut().cy = 2;
         render(&mut editor);
         for _ in 0..8 {
             editor
@@ -1656,7 +1675,7 @@ mod tests {
                 "scroll left the cursor outside the projected viewport"
             );
         }
-        assert!(editor.skipcol > 0);
+        assert!(editor.window().skipcol > 0);
         assert_eq!(editor.current_buffer().contents(), source);
     }
 
@@ -1665,9 +1684,10 @@ mod tests {
         for tail in ["TAIL", "界🙂"] {
             let source = format!("A | B\n--- | ---\nleft | a long description ending in {tail}|\n");
             let mut editor = editor(&source, 30, 15);
-            editor.wrap = false;
-            editor.cy = 2;
-            editor.cx = source.lines().nth(2).unwrap().graphemes(true).count() - 2;
+            let focused = editor.window_mut();
+            focused.wrap = false;
+            focused.cy = 2;
+            focused.cx = source.lines().nth(2).unwrap().graphemes(true).count() - 2;
             editor.refresh_cursor_goal();
             let mut screen = RenderBuffer::new(30, 15, &Style::default());
             editor.render(&mut screen).unwrap();
@@ -1676,9 +1696,9 @@ mod tests {
                 screen.cells[y * screen.width + x].text,
                 tail.graphemes(true).next_back().unwrap()
             );
-            assert!(editor.vleft > 0);
+            assert!(editor.window().vleft > 0);
 
-            editor.cx += 1;
+            editor.window_mut().cx += 1;
             editor.refresh_cursor_goal();
             editor.render_cursor_motion_delta(&mut screen).unwrap();
             let (x, y) = editor.render_cursor_position().unwrap();
@@ -1690,13 +1710,13 @@ mod tests {
     fn reveal_changes_layout_only_for_intersected_markdown_tables() {
         let mut editor = editor("Intro\n\nA | B\n--- | ---\none | two\n", 60, 15);
         editor.mode = Mode::Insert;
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         assert_eq!(editor.markdown_reveal_range(&window), None);
-        editor.cy = 3;
-        let window = editor.active_window_with_editor_view().unwrap();
+        editor.window_mut().cy = 3;
+        let window = editor.window_manager.active_window().unwrap().clone();
         assert_eq!(editor.markdown_reveal_range(&window), Some(2..5));
-        editor.cy = 4;
-        let window = editor.active_window_with_editor_view().unwrap();
+        editor.window_mut().cy = 4;
+        let window = editor.window_manager.active_window().unwrap().clone();
         assert_eq!(editor.markdown_reveal_range(&window), Some(2..5));
         editor.current_buffer_mut().file = Some("example.rs".into());
         assert_eq!(editor.markdown_reveal_range(&window), None);
@@ -1739,9 +1759,10 @@ mod tests {
             "words ".repeat(45)
         );
         let mut editor = editor(&source, 36, 12);
-        editor.vtop = 18;
-        editor.cy = 4;
-        editor.cx = 95;
+        let focused = editor.window_mut();
+        focused.vtop = 18;
+        focused.cy = 4;
+        focused.cx = 95;
         editor.refresh_cursor_goal();
         render(&mut editor);
         let before = editor
@@ -1779,7 +1800,7 @@ mod tests {
         let source = "Short | B\n--- | ---\nx | value\na much wider value | z\n";
         let mut editor = editor(source, 50, 12);
         render(&mut editor);
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let first = editor.layout_for_window(&window);
         let width = first
             .rows
@@ -1790,10 +1811,11 @@ mod tests {
             .as_ref()
             .unwrap()
             .width;
-        editor.vtop = 2;
-        editor.cy = 0;
+        let focused = editor.window_mut();
+        focused.vtop = 2;
+        focused.cy = 0;
         render(&mut editor);
-        let window = editor.active_window_with_editor_view().unwrap();
+        let window = editor.window_manager.active_window().unwrap().clone();
         let scrolled = editor.layout_for_window(&window);
         assert_eq!(scrolled.rows[0].projection.as_ref().unwrap().width, width);
         editor.test_set_size(24, 12);

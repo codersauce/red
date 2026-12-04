@@ -4,8 +4,8 @@
     {
       "version": "0.23.0",
       "kind": "introduced",
-      "symbols": ["OpenReadonlySplit", "WorkspaceModel.paired_columns", "WorkspaceEvent.detail_layout", "WorkspaceEvent.detail_side"],
-      "migration_note": "docs/PLUGIN_API.md#read-only-split-preview"
+      "symbols": ["OpenThemeBrowser", "red-plugin.toml plugin.entry Lua", "Red Lua SDK", "semantic_profile", "HostValue", "viewport_layout.indentation.shift_stops", "agent:conversation_restore_pending.session_id", "agent:session_restored.session_id", "agent:conversation_resumable.session_id", "agent:activity.update.activity", "agent:activity.update.phase", "agent:pane_state.backend", "OpenReadonlySplit", "WorkspaceModel.paired_columns", "WorkspaceEvent.detail_layout", "WorkspaceEvent.detail_side"],
+      "migration_note": "docs/PLUGIN_API.md#host-api-0230"
     },
     {
       "version": "0.22.0",

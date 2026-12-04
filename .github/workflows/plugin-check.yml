@@ -1,4 +1,4 @@
-name: Husk Plugin Check
+name: Plugin Check
 
 on:
   push:
@@ -8,12 +8,32 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'crates/husk*/**'
+      - 'scripts/check-husk-independence.sh'
+      - 'tools/husk-standalone/**'
       - 'default_config.toml'
       - 'examples/**'
       - 'plugins/**'
+      - 'src/action.rs'
+      - 'src/action/**'
       - 'src/assets.rs'
+      - 'src/assets/**'
+      - 'scripts/check_lua_sdk.py'
+      - 'src/lsp/workspace_settings.rs'
+      - 'src/editor/plugin_fixture.rs'
+      - 'src/editor/agent_plugins.rs'
+      - '.agents/skills/red-plugin-*/**'
+      - 'tests/lua_plugins.rs'
+      - 'src/theme/layout.rs'
+      - 'src/clipboard.rs'
       - 'src/config.rs'
+      - 'src/lsp/config.rs'
+      - 'src/language.rs'
+      - 'src/grammar.rs'
       - 'src/plugin/**'
+      - 'src/plugin_contract.rs'
+      - 'src/plugin_contract/**'
+      - 'src/ui/markdown.rs'
+      - 'src/ui/text_link.rs'
       - 'src/self_check.rs'
       - 'tests/test_json_workbench.py'
   pull_request:
@@ -22,12 +42,32 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'crates/husk*/**'
+      - 'scripts/check-husk-independence.sh'
+      - 'tools/husk-standalone/**'
       - 'default_config.toml'
       - 'examples/**'
       - 'plugins/**'
+      - 'src/action.rs'
+      - 'src/action/**'
       - 'src/assets.rs'
+      - 'src/assets/**'
+      - 'scripts/check_lua_sdk.py'
+      - 'src/lsp/workspace_settings.rs'
+      - 'src/editor/plugin_fixture.rs'
+      - 'src/editor/agent_plugins.rs'
+      - '.agents/skills/red-plugin-*/**'
+      - 'tests/lua_plugins.rs'
+      - 'src/theme/layout.rs'
+      - 'src/clipboard.rs'
       - 'src/config.rs'
+      - 'src/lsp/config.rs'
+      - 'src/language.rs'
+      - 'src/grammar.rs'
       - 'src/plugin/**'
+      - 'src/plugin_contract.rs'
+      - 'src/plugin_contract/**'
+      - 'src/ui/markdown.rs'
+      - 'src/ui/text_link.rs'
       - 'src/self_check.rs'
       - 'tests/test_json_workbench.py'
 
@@ -65,7 +105,7 @@ jobs:
         run: python -m unittest tests.test_json_workbench
 
   bundled-plugins:
-    name: Parse and initialize bundled Husk plugins
+    name: Validate plugin runtimes
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -79,23 +119,42 @@ jobs:
         with:
           shared-key: validation-${{ runner.os }}
 
-      - name: Test the Husk runtime and plugin bridge
+      - name: Test the plugin hosts and legacy compatibility
         run: |
-          cargo test --all-features -p red --lib --bin red -- \
-            husk \
-            plugin::runtime::tests::lsp_symbols_ \
-            plugin::runtime::tests::git_ \
-            plugin::runtime::git_refresh_tests:: \
-            plugin::runtime::tests::monotonic_time_ \
-            plugin::runtime::tests::embedded_git_core_ \
-            plugin::runtime::tests::neotree_ \
-            plugin::runtime::tests::embedded_neotree_core_
-          cargo test --workspace --exclude red --all-features --tests
-          cargo run --all-features -p husk-cli -- test --locked plugins/git_core
-          cargo run --all-features -p husk-cli -- test --locked plugins/neotree_core
+          cargo test --locked --all-features -p red --lib --bin red -- plugin:: husk
+          cargo test --locked -p 'husk*' --all-features --tests
+
+      - name: Verify Husk builds independently of Red
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: sh scripts/check-husk-independence.sh
 
       - name: Validate example plugin metadata
         run: python3 -m json.tool examples/example-plugin/package.json > /dev/null
 
       - name: Initialize the bundled runtime
         run: cargo run --all-features -- --self-check
+
+  lua-author-tools:
+    name: Exercise packaged Lua SDK (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --test lua_plugins --test self_check
+
+      - name: Check LuaLS completion and diagnostics
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        run: |
+          asset=lua-language-server-3.19.2-linux-x64.tar.gz
+          curl -fsSL "https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/$asset" -o "$RUNNER_TEMP/luals.tar.gz"
+          echo "93ad326b10f6c00911dd8c450fa098332dbd8f9f45d1052f5636a2d54479b947  $RUNNER_TEMP/luals.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/luals"
+          tar -xzf "$RUNNER_TEMP/luals.tar.gz" -C "$RUNNER_TEMP/luals"
+          python3 scripts/check_lua_sdk.py target/debug/red "$RUNNER_TEMP/luals/bin/lua-language-server"

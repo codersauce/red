@@ -34,8 +34,6 @@ pub(super) const MAX_BLOCK_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
 
 /// What a rendered span should look like. Colors resolve from the theme at
 /// paint time so a dark and a light theme share one row cache.
-/// Paint roles for rendered block rows. Later phases construct the variants
-/// that phase 0 only matches on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(super) enum BlockRole {
@@ -202,13 +200,18 @@ impl BlockLayout {
         self.rows.get(&line).map(Vec::as_slice)
     }
 
+    fn range_at(&self, line: usize) -> Option<&Range<usize>> {
+        let (_, range) = self.covered.range(..=line).next_back()?;
+        range.contains(&line).then_some(range)
+    }
+
     /// The line belongs to a block that is currently rendered, anchor included.
     pub(super) fn hides(&self, line: usize) -> bool {
-        self.covered.contains_key(&line)
+        self.range_at(line).is_some()
     }
 
     pub(super) fn anchor_of(&self, line: usize) -> Option<usize> {
-        self.covered.get(&line).map(|range| range.start)
+        self.range_at(line).map(|range| range.start)
     }
 
     /// Last source line the viewport must load so collapsed blocks still leave
@@ -223,7 +226,7 @@ impl BlockLayout {
         let mut line = vtop;
         let mut rows = 0usize;
         while rows < height && line < line_count {
-            if let Some(range) = self.covered.get(&line).cloned() {
+            if let Some(range) = self.range_at(line).cloned() {
                 let full = if line == range.start {
                     self.display_rows(line).map(|rows| rows.len()).unwrap_or(0)
                 } else {
@@ -324,10 +327,16 @@ pub(super) fn layout_blocks(
     ascii: bool,
 ) -> BlockLayout {
     let mut layout = BlockLayout::default();
-    let mut specs = specs.to_vec();
+    let mut specs: Vec<_> = specs.iter().collect();
     specs.sort_by_key(|spec| (spec.lines.start, spec.lines.end));
     let mut occupied_until = 0usize;
     for spec in specs {
+        if spec.lines.start < occupied_until
+            || spec.lines.start >= spec.lines.end
+            || reveal.is_some_and(|range| ranges_overlap(&spec.lines, range))
+        {
+            continue;
+        }
         let rendered = if let Some(region) = spec.mermaid.as_ref() {
             Some(mermaid::render(region, width, ascii))
         } else if let Some(pairs) = spec.frontmatter.as_ref() {
@@ -336,22 +345,14 @@ pub(super) fn layout_blocks(
             spec.math.as_ref().map(|lines| math::render(lines, width))
         };
         let rows = rendered.as_deref().unwrap_or(spec.rows.as_slice());
-        if spec.lines.start >= spec.lines.end || rows.is_empty() {
-            continue;
-        }
-        if spec.lines.start < occupied_until {
-            continue;
-        }
-        if reveal.is_some_and(|range| ranges_overlap(&spec.lines, range)) {
+        if rows.is_empty() {
             continue;
         }
         layout.rows.insert(
             spec.lines.start,
             block_line_segments(spec.lines.start, rows),
         );
-        for line in spec.lines.clone() {
-            layout.covered.insert(line, spec.lines.clone());
-        }
+        layout.covered.insert(spec.lines.start, spec.lines.clone());
         occupied_until = spec.lines.end;
     }
     layout
@@ -401,7 +402,7 @@ pub(super) struct CachedBlocks {
     theme_generation: u64,
     /// Which rendered Markdown features produced `specs`.
     features: u8,
-    specs: Vec<BlockSpec>,
+    specs: Arc<[BlockSpec]>,
     layouts: HashMap<BlockLayoutKey, Arc<BlockLayout>>,
 }
 
@@ -430,6 +431,16 @@ impl super::Editor {
         if self.markdown_math_enabled(window) {
             blocks.extend(math::find_blocks(&text));
         }
+        // Prefer the first block if two kinds claim overlapping lines.
+        blocks.sort_by_key(|s| s.lines.start);
+        let mut end = 0;
+        blocks.retain(|s| {
+            if s.lines.start < end {
+                return false;
+            }
+            end = s.lines.end;
+            true
+        });
         blocks
     }
 
@@ -447,8 +458,8 @@ impl super::Editor {
         if let Some(window) = self.window_manager.active_window_mut() {
             window.markdown_mermaid = Some(!enabled);
         }
-        self.vleft = 0;
-        self.skipcol = 0;
+        self.window_mut().vleft = 0;
+        self.window_mut().skipcol = 0;
         self.markdown_block_generation = self.markdown_block_generation.wrapping_add(1);
         self.layout_cache.borrow_mut().clear();
     }
@@ -467,8 +478,8 @@ impl super::Editor {
         if let Some(window) = self.window_manager.active_window_mut() {
             window.markdown_frontmatter = Some(!enabled);
         }
-        self.vleft = 0;
-        self.skipcol = 0;
+        self.window_mut().vleft = 0;
+        self.window_mut().skipcol = 0;
         self.markdown_block_generation = self.markdown_block_generation.wrapping_add(1);
         self.layout_cache.borrow_mut().clear();
     }
@@ -503,37 +514,29 @@ impl super::Editor {
         if let Some(window) = self.window_manager.active_window_mut() {
             window.markdown_math = Some(!enabled);
         }
-        self.vleft = 0;
-        self.skipcol = 0;
+        self.window_mut().vleft = 0;
+        self.window_mut().skipcol = 0;
         self.markdown_block_generation = self.markdown_block_generation.wrapping_add(1);
         self.layout_cache.borrow_mut().clear();
     }
 
-    fn markdown_block_specs(&self, window: &crate::window::Window) -> Vec<BlockSpec> {
+    fn markdown_block_specs(&self, window: &crate::window::Window) -> Option<Arc<[BlockSpec]>> {
         #[cfg(test)]
         if let Some(blocks) = &self.markdown_block_override {
-            return blocks.clone();
+            return Some(blocks.clone().into());
         }
         if self
             .highlight_language_id_for_buffer_index(window.buffer_index)
             .as_deref()
             != Some("markdown")
+            || self.block_feature_bits(window) == 0
         {
-            return Vec::new();
+            return None;
         }
-        let Some(buffer) = self.buffer_manager.get(window.buffer_index) else {
-            return Vec::new();
-        };
+        let buffer = self.buffer_manager.get(window.buffer_index)?;
         if buffer.byte_len() > MAX_BLOCK_DOCUMENT_BYTES {
-            return Vec::new();
+            return None;
         }
-        self.markdown_block_specs_cached(window)
-    }
-
-    fn markdown_block_specs_cached(&self, window: &crate::window::Window) -> Vec<BlockSpec> {
-        let Some(buffer) = self.buffer_manager.get(window.buffer_index) else {
-            return Vec::new();
-        };
         let id = buffer.id();
         let revision = buffer.revision();
         let theme_generation = self.theme_generation;
@@ -543,10 +546,10 @@ impl super::Editor {
                 && cached.theme_generation == theme_generation
                 && cached.features == features
             {
-                return cached.specs.clone();
+                return Some(Arc::clone(&cached.specs));
             }
         }
-        let specs = self.detected_markdown_blocks(window);
+        let specs: Arc<[BlockSpec]> = self.detected_markdown_blocks(window).into();
         let mut cache = self.markdown_block_cache.borrow_mut();
         if cache.len() >= 8 && !cache.contains_key(&id) {
             cache.clear();
@@ -561,14 +564,14 @@ impl super::Editor {
                 layouts: HashMap::new(),
             },
         );
-        specs
+        Some(specs)
     }
 
     pub(super) fn markdown_block_layout(
         &self,
         window: &crate::window::Window,
     ) -> Option<Arc<BlockLayout>> {
-        let specs = self.markdown_block_specs(window);
+        let specs = self.markdown_block_specs(window)?;
         if specs.is_empty() {
             return None;
         }
@@ -619,29 +622,33 @@ impl super::Editor {
         &self,
         window: &crate::window::Window,
     ) -> Option<Range<usize>> {
-        if !window.active || self.markdown_block_specs(window).is_empty() {
+        if !window.active {
             return None;
         }
-        let line = window.vtop + window.cy;
-        if self.has_multi_cursor_session() {
-            return Some(0..self.current_buffer().len().saturating_add(1));
-        }
-        if self.is_visual() {
-            let anchor = self.selection_start.map_or(line, |point| point.y);
-            return Some(anchor.min(line)..anchor.max(line) + 1);
-        }
-        Some(line..line + 1)
+        let blocks = self.markdown_block_specs(window)?;
+        let line = window.cursor_line();
+        let range = if self.has_multi_cursor_session() {
+            0..self.current_buffer().len().saturating_add(1)
+        } else if self.is_visual() {
+            let anchor = self.selection_start.map_or(line, |p| p.y);
+            anchor.min(line)..anchor.max(line) + 1
+        } else {
+            line..line + 1
+        };
+        // Cache against the revealed blocks, not the cursor position. Moving
+        // between ordinary lines or inside one fence changes no diagram.
+        let first = blocks.partition_point(|b| b.lines.end <= range.start);
+        let end = blocks.partition_point(|b| b.lines.start < range.end);
+        (first < end).then(|| blocks[first].lines.start..blocks[end - 1].lines.end)
     }
 
     pub(super) fn active_has_markdown_blocks(&self) -> bool {
-        self.active_window_with_editor_view()
-            .and_then(|window| self.markdown_block_layout(&window))
+        self.markdown_block_layout(self.window())
             .is_some_and(|layout| !layout.is_empty())
     }
 
     fn active_block_layout(&self) -> Option<Arc<BlockLayout>> {
-        self.active_window_with_editor_view()
-            .and_then(|window| self.markdown_block_layout(&window))
+        self.markdown_block_layout(self.window())
     }
 
     pub(super) fn markdown_block_hides_line(&self, line: usize) -> bool {
@@ -660,42 +667,34 @@ impl super::Editor {
 
     /// The cursor line is inside a block and that block is showing source.
     pub(super) fn markdown_block_line_is_revealed(&self, line: usize) -> bool {
-        let Some(window) = self.active_window_with_editor_view() else {
+        let Some(blocks) = self.markdown_block_specs(self.window()) else {
             return false;
         };
-        self.markdown_block_specs(&window)
-            .iter()
-            .any(|spec| spec.lines.contains(&line))
+        let index = blocks.partition_point(|b| b.lines.end <= line);
+        blocks.get(index).is_some_and(|b| b.lines.contains(&line))
             && !self.markdown_block_hides_line(line)
     }
 
-    /// First source line after the rendered block that starts at `line + 1`.
+    /// Cross adjacent rendered blocks in a single cursor motion.
     pub(super) fn markdown_line_after_block(&self, line: usize) -> Option<usize> {
-        let last = self.last_navigable_line();
-        let mut next = line.saturating_add(1);
-        if next > last || !self.markdown_block_hides_line(next) {
-            return None;
+        let layout = self.active_block_layout()?;
+        let mut next = layout.range_at(line.saturating_add(1))?.end;
+        while let Some(range) = layout.range_at(next) {
+            next = range.end;
         }
-        while next <= last && self.markdown_block_hides_line(next) {
-            next += 1;
-        }
-        (next <= last).then_some(next)
+        (next <= self.last_navigable_line()).then_some(next)
     }
 
-    /// Source line before the rendered block that ends at `line`.
     pub(super) fn markdown_line_before_block(&self, line: usize) -> Option<usize> {
-        let mut previous = line.checked_sub(1)?;
-        if !self.markdown_block_hides_line(previous) {
-            return None;
+        let layout = self.active_block_layout()?;
+        let mut start = layout.range_at(line.checked_sub(1)?)?.start;
+        while start > 0 {
+            let Some(range) = layout.range_at(start - 1) else {
+                return Some(start - 1);
+            };
+            start = range.start;
         }
-        while self.markdown_block_hides_line(previous) {
-            match previous.checked_sub(1) {
-                Some(earlier) => previous = earlier,
-                // A block on the first line has no source row above it.
-                None => return Some(previous),
-            }
-        }
-        Some(previous)
+        Some(0)
     }
 
     #[cfg(test)]
@@ -1025,6 +1024,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn moving_outside_a_diagram_reuses_its_rendered_rows() {
+        let source = "above\n```mermaid\ngraph TD\nA-->B\n```\nbelow\n";
+        let mut editor = markdown_editor(source, 80, 24);
+        let before = editor.markdown_block_layout(editor.window()).unwrap();
+        assert!(before.hides(1));
+        editor.test_execute_action(Action::MoveDown).await.unwrap();
+        assert_eq!(editor.buffer_line(), 5);
+        let after = editor.markdown_block_layout(editor.window()).unwrap();
+        assert!(Arc::ptr_eq(&before, &after));
+    }
+
+    #[tokio::test]
     async fn motion_skips_a_rendered_block_and_writes_no_undo_entry() {
         let source = "above\nhidden-a\nhidden-b\nbelow\n";
         let mut editor = markdown_editor(source, 40, 16);
@@ -1042,9 +1053,9 @@ mod tests {
         editor.test_execute_action(Action::MoveUp).await.unwrap();
         assert_eq!(editor.test_buffer_line(), 0);
 
-        editor.cy = 1;
-        editor.vtop = 0;
-        let window = editor.active_window_with_editor_view().unwrap();
+        editor.window_mut().cy = 1;
+        editor.window_mut().vtop = 0;
+        let window = editor.window().clone();
         let revealed = editor.layout_for_window(&window);
         assert!(revealed.rows.iter().all(|row| row.block.is_none()));
         assert!(revealed.rows.iter().any(|row| row.line == 1));
@@ -1052,7 +1063,7 @@ mod tests {
         assert!(editor.test_undo_tree().is_empty());
 
         let mut frame = RenderBuffer::new(40, 16, &Theme::default().style);
-        editor.cy = 0;
+        editor.window_mut().cy = 0;
         editor.render(&mut frame).unwrap();
         let screen = frame
             .cells
@@ -1102,7 +1113,7 @@ mod tests {
             1..2,
             rows(&["ABCDEFGHIJKLMNOPQRSTUVWXYZ"]),
         )]);
-        let mut window = editor.active_window_with_editor_view().unwrap();
+        let mut window = editor.window().clone();
         window.wrap = false;
         window.vleft = 4;
         let layout = editor.layout_for_window(&window);

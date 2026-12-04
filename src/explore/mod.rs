@@ -521,8 +521,31 @@ impl Session {
     }
 
     pub fn root_for(&self, file: &str) -> Option<PathBuf> {
-        let path = Path::new(file);
-        repo_root(path).or_else(|| path.parent().map(Path::to_path_buf))
+        IndexOrigin::File(file.into()).resolve()
+    }
+}
+
+/// Snapshot the initiating buffer before returning control to the editor.
+/// Finding its repository may launch a subprocess, so the worker resolves it.
+enum IndexOrigin {
+    File(PathBuf),
+    WorkingDirectory(PathBuf),
+}
+
+impl IndexOrigin {
+    fn from_key(key: String) -> Self {
+        if key.starts_with("buffer:") {
+            Self::WorkingDirectory(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        } else {
+            Self::File(key.into())
+        }
+    }
+
+    fn resolve(self) -> Option<PathBuf> {
+        match self {
+            Self::File(path) => repo_root(&path).or_else(|| path.parent().map(Path::to_path_buf)),
+            Self::WorkingDirectory(path) => repo_root(&path),
+        }
     }
 }
 
@@ -539,41 +562,41 @@ pub(crate) struct ParsedBuffer {
     pub analysis: Analysis,
 }
 
-#[cfg(test)]
-static INDEX_PAUSE: std::sync::Mutex<Option<std::sync::Arc<std::sync::Barrier>>> =
-    std::sync::Mutex::new(None);
-
-/// Test hook. The index thread waits on this barrier before it reads files.
-#[cfg(test)]
-pub(crate) fn set_index_pause_for_test(barrier: Option<std::sync::Arc<std::sync::Barrier>>) {
-    *INDEX_PAUSE.lock().unwrap() = barrier;
-}
-
 pub(crate) fn spawn_index(
-    root: PathBuf,
+    key: String,
     registry: LanguageRegistry,
     review: bool,
     base: Option<String>,
+    #[cfg(test)] pause: Option<std::sync::mpsc::Receiver<()>>,
 ) -> std::sync::mpsc::Receiver<IndexEvent> {
+    let origin = IndexOrigin::from_key(key);
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("explore-index".into())
-        .spawn(move || run_index(root, registry, review, base, sender))
+        .spawn(move || {
+            #[cfg(test)]
+            if pause.is_some_and(|gate| gate.recv().is_err()) {
+                return;
+            }
+            run_index(origin, registry, review, base, sender)
+        })
         .ok();
     receiver
 }
 
 fn run_index(
-    root: PathBuf,
+    origin: IndexOrigin,
     registry: LanguageRegistry,
     review: bool,
     base: Option<String>,
     sender: std::sync::mpsc::Sender<IndexEvent>,
 ) {
-    #[cfg(test)]
-    if let Some(barrier) = INDEX_PAUSE.lock().unwrap().clone() {
-        barrier.wait();
-    }
+    let Some(root) = origin.resolve() else {
+        let _ = sender.send(IndexEvent::Failed {
+            message: "No directory to index.".into(),
+        });
+        return;
+    };
     let mut index = Index::default();
     let mut report = |done, total| {
         let _ = sender.send(IndexEvent::Progress { done, total });

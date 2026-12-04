@@ -731,7 +731,7 @@ mod tests {
         assert_eq!(editor.test_buffer_contents(), before);
         assert!(editor.test_undo_tree().is_empty());
 
-        editor.cx = 7;
+        editor.window_mut().cx = 7;
         let revealed = screen(&mut editor);
         assert!(revealed.contains("$E = mc^2$"), "{revealed}");
 
@@ -760,8 +760,8 @@ mod tests {
         let source = "$$\nE = mc^2\n$$\nafter\n";
         let mut editor = markdown_editor(source, true);
         let before = editor.test_buffer_contents();
-        editor.cy = 3;
-        editor.vtop = 0;
+        editor.window_mut().cy = 3;
+        editor.window_mut().vtop = 0;
         let drawn = screen(&mut editor);
         assert!(drawn.contains('²'), "{drawn}");
         assert!(!drawn.contains("$$"), "{drawn}");
@@ -774,8 +774,8 @@ mod tests {
         assert!(revealed.contains("$$"), "{revealed}");
         assert!(revealed.contains("E = mc^2"), "{revealed}");
 
-        editor.cy = 3;
-        editor.vtop = 0;
+        editor.window_mut().cy = 3;
+        editor.window_mut().vtop = 0;
         editor
             .test_execute_action(Action::ToggleMarkdownMath)
             .await

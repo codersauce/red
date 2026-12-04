@@ -225,7 +225,7 @@ impl Editor {
             );
             added.push(json!({
                 "id": comment.id.to_string(),
-                "href": crate::plugin::annotation_link_destination(comment.id),
+                "href": crate::ui::annotation_link_destination(comment.id),
                 "start_line": start_line,
                 "end_line": end_line,
                 "message": comment.message,

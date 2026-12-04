@@ -6,7 +6,8 @@ three-platform test matrix after every merge.
 ## Validation modes
 
 - Pull requests run Ubuntu, macOS, and Windows tests. Documentation-only pull
-  requests skip the paid test matrix.
+  requests skip the paid test matrix. Path collection includes deleted files and both
+  sides of renamed files. Each selected runner tests Red and its workspace search crate.
 - Pushes to `main` or `develop` run one Ubuntu smoke suite.
 - Manual CI runs can select either the full matrix or the smoke suite.
 - Clippy runs once on Ubuntu for code pull requests and manual runs. It is

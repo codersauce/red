@@ -1,9 +1,12 @@
 import json
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
+from scripts.check_plugin_api import check as check_api
 from scripts.ci_gate import ALWAYS_REQUIRED, gate_errors
-from scripts.ci_matrix import matrix_for, select_mode
+from scripts.ci_matrix import matrix_for, paths_between, select_mode
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +37,26 @@ class CiMatrixTest(unittest.TestCase):
             "docs",
         )
 
+    def test_deleted_and_renamed_sources_select_code_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args: str) -> str:
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+            git("init", "-q")
+            (root / "old.rs").write_text("old")
+            (root / "deleted.rs").write_text("deleted")
+            git("add", ".")
+            base = git("write-tree")
+            (root / "old.rs").rename(root / "reference.md")
+            (root / "deleted.rs").unlink()
+            git("add", "-A")
+            changed = paths_between(base, git("write-tree"), cwd=root)
+
+        self.assertCountEqual(changed, ["old.rs", "deleted.rs", "reference.md"])
+        self.assertEqual(select_mode("pull_request", changed, "full"), "full")
+
     def test_empty_or_mixed_pull_request_diff_fails_safe(self) -> None:
         self.assertEqual(select_mode("pull_request", [], "full"), "full")
         self.assertEqual(
@@ -57,6 +80,24 @@ class CiMatrixTest(unittest.TestCase):
     def test_manual_dispatch_honors_the_requested_scope(self) -> None:
         self.assertEqual(select_mode("workflow_dispatch", [], "full"), "full")
         self.assertEqual(select_mode("workflow_dispatch", [], "smoke"), "smoke")
+
+
+class PluginApiManifestTest(unittest.TestCase):
+    def test_one_pending_version_and_stable_introductions(self) -> None:
+        old = {"kind": "request", "name": "Read", "introduced": "0.1.0"}
+        new = {"kind": "execute", "name": "Change", "introduced": "0.3.0"}
+        released = {"version": "0.1.0", "calls": [old]}
+        schema = {"version": "0.3.0", "calls": [old, new]}
+        pending = {"version": "0.3.0", "symbols": ["Change"]}
+        manifest = {"api_version": "0.3.0", "changes": [pending]}
+        check_api(released, schema, manifest)
+        check_api(schema, schema, manifest)
+        with self.assertRaisesRegex(ValueError, "one manifest entry"):
+            check_api(released, schema, {**manifest, "changes": [pending, {"version": "0.2.0"}]})
+        with self.assertRaisesRegex(ValueError, "record new call"):
+            check_api(released, {**schema, "calls": [old, {**new, "introduced": "0.1.0"}]}, manifest)
+        with self.assertRaisesRegex(ValueError, "preserve released call"):
+            check_api(released, {**schema, "calls": [new]}, manifest)
 
 
 class CiGateTest(unittest.TestCase):

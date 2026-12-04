@@ -32,7 +32,7 @@ sources:
     path: src/plugin/api.rs
   - id: neotree-plugin
     type: file
-    path: plugins/neotree.hk
+    path: plugins/neotree.lua
 ---
 
 # Command Discovery And Dispatch
