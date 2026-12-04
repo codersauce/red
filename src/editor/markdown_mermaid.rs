@@ -18,32 +18,47 @@ pub(super) struct Region {
 }
 
 pub(super) fn find_blocks(text: &str) -> Vec<BlockSpec> {
-    let lines: Vec<&str> = text.lines().collect();
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+
     let mut blocks = Vec::new();
-    let mut index = 0usize;
-    while index < lines.len() {
-        let Some((marker, count)) = open_mermaid(lines[index]) else {
-            index += 1;
+    if !text.contains("mermaid") {
+        return blocks;
+    }
+
+    // Only parse actual fenced code blocks. Marker runs inside a longer
+    // fence, an indented example or a raw HTML block are literal text.
+    let mut parser = Parser::new(text).into_offset_iter();
+    let mut previous = 0;
+    let mut line = 0;
+    while let Some((event, range)) = parser.next() {
+        let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) = event else {
             continue;
         };
-        let mut end = index + 1;
-        while end < lines.len() && !closes_fence(lines[end], marker, count) {
-            end += 1;
-        }
-        let closed = end < lines.len();
-        let last = if closed { end + 1 } else { lines.len() };
-        if last <= index + 1 {
-            index += 1;
+        if info.split_whitespace().next() != Some("mermaid") {
             continue;
         }
-        let fence = lines[index..last]
+        line += text.as_bytes()[previous..range.start]
             .iter()
-            .map(|line| (*line).to_string())
-            .collect();
-        let body_end = if closed { end } else { lines.len() };
-        let body = lines[index + 1..body_end].join("\n");
-        blocks.push(BlockSpec::mermaid(index..last, Region { fence, body }));
-        index = last;
+            .filter(|&&b| b == b'\n')
+            .count();
+        previous = range.start;
+        let start = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
+        let fence: Vec<String> = text[start..range.end].lines().map(str::to_owned).collect();
+        if fence.len() < 2 {
+            continue;
+        }
+        let mut body = String::new();
+        for (event, _) in parser.by_ref() {
+            match event {
+                Event::Text(source) => body.push_str(&source),
+                Event::End(TagEnd::CodeBlock) => break,
+                _ => {}
+            }
+        }
+        blocks.push(BlockSpec::mermaid(
+            line..line + fence.len(),
+            Region { fence, body },
+        ));
     }
     blocks
 }
@@ -178,41 +193,6 @@ fn first_word(text: &str) -> &str {
             (!trimmed.is_empty()).then(|| trimmed.split_whitespace().next().unwrap_or(""))
         })
         .unwrap_or("")
-}
-
-fn open_mermaid(line: &str) -> Option<(char, usize)> {
-    let (marker, count, info) = fence(line)?;
-    info.split_whitespace()
-        .next()
-        .is_some_and(|word| word == "mermaid")
-        .then_some((marker, count))
-}
-
-fn closes_fence(line: &str, marker: char, open: usize) -> bool {
-    fence(line)
-        .is_some_and(|(char, count, info)| char == marker && count >= open && info.is_empty())
-}
-
-fn fence(line: &str) -> Option<(char, usize, &str)> {
-    let line = line.trim_end_matches('\r');
-    let rest = line.trim_start();
-    let indent = line.len() - rest.len();
-    if indent > 3 || rest.is_empty() {
-        return None;
-    }
-    let marker = rest.chars().next()?;
-    if marker != '`' && marker != '~' {
-        return None;
-    }
-    let count = rest.chars().take_while(|ch| *ch == marker).count();
-    if count < 3 {
-        return None;
-    }
-    let info = rest[count..].trim();
-    if marker == '`' && info.contains('`') {
-        return None;
-    }
-    Some((marker, count, info))
 }
 
 fn vertical_flowchart(content: &str) -> Option<String> {
@@ -629,6 +609,20 @@ mod tests {
         assert_eq!(blocks[0].lines, 4..8);
         let body = &blocks[0].mermaid.as_ref().unwrap().body;
         assert!(body.contains("A-->B"));
+    }
+
+    #[test]
+    fn a_fenced_example_stays_literal_until_its_outer_fence_closes() {
+        for outer in ["````", "~~~~"] {
+            let text = format!(
+                "{outer}markdown\n```mermaid\ngraph TD\nA-->B\n```\n{outer}\n~~~mermaid\ngraph TD\nC-->D\n~~~\n"
+            );
+            let blocks = find_blocks(&text);
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].lines, 6..10);
+            assert!(blocks[0].mermaid.as_ref().unwrap().body.contains("C-->D"));
+        }
+        assert!(find_blocks("````text\n```mermaid\ngraph TD\n```").is_empty());
     }
 
     #[test]

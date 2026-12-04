@@ -1502,10 +1502,9 @@ fn parse_css_length(raw: &str) -> Option<CssLength> {
         });
     }
     let number = raw
-        .len()
-        .checked_sub(2)
-        .filter(|_| raw[raw.len() - 2..].eq_ignore_ascii_case("px"))
-        .map_or(raw, |end| &raw[..end]);
+        .split_at_checked(raw.len().saturating_sub(2))
+        .filter(|(_, suffix)| suffix.eq_ignore_ascii_case("px"))
+        .map_or(raw, |(number, _)| number);
     let value = parse_u32(number.trim())?;
     (value > 0).then_some(CssLength {
         value,
@@ -2923,6 +2922,10 @@ mod tests {
                 unit: CssUnit::Px
             })
         );
+
+        let invalid = parse_image_line(r#"<img src="a.png" width="€" height="1😀">"#).unwrap();
+        assert_eq!((invalid.width, invalid.height), (None, None));
+        assert_eq!(parse_css_length("16pX").unwrap().value, 16);
 
         let upper =
             parse_image_line(r#"<P ALIGN="center"><IMG SRC="./A.PNG" ALT="Hi"></P>"#).unwrap();

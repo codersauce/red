@@ -33,6 +33,9 @@ pub fn headings(source: &str) -> Vec<MarkdownHeading> {
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
     );
     let mut headings = Vec::new();
+    // Parser offsets for successive headings are ordered. Count each newline once.
+    let mut previous = 0;
+    let mut line = 0;
     let mut slugs = HashMap::new();
     let mut suffixes = HashMap::new();
     let mut heading: Option<(usize, String, u8)> = None;
@@ -53,6 +56,11 @@ pub fn headings(source: &str) -> Vec<MarkdownHeading> {
             }
             Event::End(TagEnd::Heading(_)) => {
                 if let Some((offset, title, level)) = heading.take() {
+                    line += source.as_bytes()[previous..offset]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count();
+                    previous = offset;
                     let slug = unique_slug(&title, &slugs, &mut suffixes);
                     slugs.insert(slug.clone(), offset);
                     headings.push(MarkdownHeading {
@@ -60,7 +68,7 @@ pub fn headings(source: &str) -> Vec<MarkdownHeading> {
                         title,
                         slug,
                         offset,
-                        line: line_at(source, offset),
+                        line,
                     });
                 }
             }
@@ -72,7 +80,9 @@ pub fn headings(source: &str) -> Vec<MarkdownHeading> {
 
 /// Last heading whose line is at or before `line`.
 pub fn active_heading(headings: &[MarkdownHeading], line: usize) -> Option<usize> {
-    headings.iter().rposition(|heading| heading.line <= line)
+    headings
+        .partition_point(|heading| heading.line <= line)
+        .checked_sub(1)
 }
 
 /// Window of heading indexes that keeps `active` on screen.
@@ -126,13 +136,6 @@ fn unique_slug(
         slug = format!("{base}-{suffix}");
     }
     slug
-}
-
-fn line_at(source: &str, offset: usize) -> usize {
-    source[..offset.min(source.len())]
-        .bytes()
-        .filter(|byte| *byte == b'\n')
-        .count()
 }
 
 #[cfg(test)]
@@ -222,6 +225,18 @@ mod tests {
         assert!(!window.contains(&0));
         assert_eq!(window.end - window.start, 4);
         assert_eq!(visible_range(3, Some(2), 10), 0..3);
+    }
+
+    #[test]
+    fn dense_headings_keep_source_offsets_and_lines() {
+        let section = "π\r\n\r\n# €\r\n";
+        let source = section.repeat(10_000);
+        let outline = headings(&source);
+        assert_eq!(outline.len(), 10_000);
+        for (i, item) in outline.iter().enumerate() {
+            assert_eq!(item.offset, i * section.len() + "π\r\n\r\n".len());
+            assert_eq!(item.line, 3 * i + 2);
+        }
     }
 
     #[test]
