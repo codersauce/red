@@ -156,6 +156,7 @@ fn parse_concealment(source: &str, extended_marks: bool) -> ConcealedSource {
     let mut stack = Vec::new();
     let mut alerts = Vec::new();
     let mut protected = Vec::new();
+    let mut inline_html = Vec::new();
     let mut code_blocks = 0u32;
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_GFM;
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
@@ -166,13 +167,11 @@ fn parse_concealment(source: &str, extended_marks: bool) -> ConcealedSource {
         let inside_code = code_blocks > 0;
         if opening_code || matches!(event, Event::Html(_) | Event::Code(_)) {
             protected.push(range.clone());
-        } else if let Event::InlineHtml(_) = &event {
-            if source
-                .get(range.clone())
-                .is_some_and(|text| text.trim_start().starts_with("<!--"))
-            {
-                protected.push(range.clone());
-            }
+        } else if matches!(event, Event::InlineHtml(_)) {
+            // Only the parser can distinguish a live tag from escaped text,
+            // code or a tag-shaped substring of an attribute or link.
+            inline_html.push(range.clone());
+            protected.push(range.clone());
         }
         if matches!(event, Event::End(TagEnd::CodeBlock)) {
             code_blocks = code_blocks.saturating_sub(1);
@@ -222,7 +221,14 @@ fn parse_concealment(source: &str, extended_marks: bool) -> ConcealedSource {
     }
     let alert_lines = record_alerts(source, &offsets, &alerts, &mut hidden);
     let protected = super::display_layout::merge_ranges(protected);
-    let html = record_inline_spans(source, &offsets, &protected, &mut hidden, extended_marks);
+    let html = record_inline_spans(
+        source,
+        &offsets,
+        inline_html,
+        &protected,
+        &mut hidden,
+        extended_marks,
+    );
     ConcealedSource {
         lines: LineConcealments::new(hidden.into_iter().map(Concealment::new).collect()),
         alerts: AlertMap { lines: alert_lines },
@@ -523,24 +529,38 @@ const STRIKE_OVERLAY: char = '\u{0336}';
 fn record_inline_spans(
     source: &str,
     offsets: &[usize],
+    inline_html: Vec<Range<usize>>,
     protected: &[Range<usize>],
     hidden: &mut [Vec<Range<usize>>],
     extended_marks: bool,
 ) -> HtmlMap {
     let mut lines = Vec::with_capacity(offsets.len());
+    let mut tags = inline_html.into_iter().peekable();
+    let mut stack = Vec::new();
     for (index, hidden) in hidden.iter_mut().enumerate() {
         let content = line_content_range(source, offsets, index);
         let text = &source[content.clone()];
-        let marks = extended_marks && text.contains("==");
-        if !marks && !text.contains('<') {
-            lines.push(HtmlLine::default());
-            continue;
+        let mut spans = Vec::new();
+        stack.clear();
+        while let Some(range) = tags.next_if(|r| r.start < content.end) {
+            // Conceal only balanced tags contained on this source line.
+            if range.start < content.start || range.end > content.end {
+                continue;
+            }
+            let local = range.start - content.start..range.end - content.start;
+            if let Some(tag) = parse_html_tag(text, local) {
+                consume_html_tag(tag, &mut stack, hidden, &mut spans);
+            }
         }
-        let mut local = protected_on_line(protected, content);
-        let (gaps, mut spans) = scan_html_line(text, &local);
-        hidden.extend(gaps);
-        if marks {
+        if extended_marks && text.contains("==") {
+            let mut local = protected_on_line(protected, content);
             local.extend(hidden.iter().cloned());
+            local.extend(
+                spans
+                    .iter()
+                    .filter(|span| matches!(span.kind, HtmlKind::Code | HtmlKind::Kbd))
+                    .map(|span| span.start..span.end),
+            );
             let skip = super::display_layout::merge_ranges(local);
             let (gaps, marks) = scan_mark_line(text, &skip);
             hidden.extend(gaps);
@@ -551,11 +571,6 @@ fn record_inline_spans(
     HtmlMap { lines }
 }
 
-struct MarkHit {
-    open_pos: usize,
-    close_rel: usize,
-}
-
 fn valid_mark_content(content: &str) -> bool {
     !content.is_empty()
         && !content.contains('\n')
@@ -563,41 +578,32 @@ fn valid_mark_content(content: &str) -> bool {
         && !content.ends_with(' ')
 }
 
-fn find_valid_mark(text: &str, skip: &[Range<usize>], base: usize) -> Option<MarkHit> {
-    for (open_pos, _) in text.match_indices("==") {
-        let open = base + open_pos;
-        if ranges_overlap(skip, open, open + 2) {
-            continue;
-        }
-        let after = open_pos + 2;
-        let close_rel = text[after..].find("==")?;
-        if !valid_mark_content(&text[after..after + close_rel]) {
-            continue;
-        }
-        let close = base + after + close_rel;
-        if ranges_overlap(skip, open, close + 2) {
-            continue;
-        }
-        return Some(MarkHit {
-            open_pos,
-            close_rel,
-        });
-    }
-    None
-}
-
 /// Nonempty, single-line ==highlight== pairs follow leaf's spacing rules.
 fn scan_mark_line(text: &str, skip: &[Range<usize>]) -> (Vec<Range<usize>>, Vec<HtmlSpan>) {
     let mut gaps = Vec::new();
     let mut spans = Vec::new();
-    let mut rest = 0;
-    while rest < text.len() {
-        let Some(hit) = find_valid_mark(&text[rest..], skip, rest) else {
+    let mut delimiters = text
+        .match_indices("==")
+        .filter_map(|(index, _)| {
+            let slashes = text.as_bytes()[..index]
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            slashes.is_multiple_of(2).then_some(index)
+        })
+        .peekable();
+    while let Some(open) = delimiters.next() {
+        let Some(&content_end) = delimiters.peek() else {
             break;
         };
-        let open = rest + hit.open_pos;
         let content_start = open + 2;
-        let content_end = content_start + hit.close_rel;
+        if !valid_mark_content(&text[content_start..content_end])
+            || ranges_overlap(skip, open, content_end + 2)
+        {
+            continue;
+        }
+        delimiters.next();
         gaps.push(open..content_start);
         gaps.push(content_end..content_end + 2);
         spans.push(HtmlSpan {
@@ -605,7 +611,6 @@ fn scan_mark_line(text: &str, skip: &[Range<usize>]) -> (Vec<Range<usize>>, Vec<
             end: content_end,
             kind: HtmlKind::Mark,
         });
-        rest = content_end + 2;
     }
     (gaps, spans)
 }
@@ -649,42 +654,12 @@ struct ParsedTag {
     open: bool,
 }
 
-fn scan_html_line(text: &str, protected: &[Range<usize>]) -> (Vec<Range<usize>>, Vec<HtmlSpan>) {
-    let mut hidden = Vec::new();
-    let mut spans = Vec::new();
-    let mut stack = Vec::new();
-    let mut index = 0;
-    while let Some(relative) = text[index..].find('<') {
-        index += relative;
-        if let Some(end) = protected_end_at(protected, index) {
-            index = end;
-            continue;
-        }
-        if text[index..].starts_with("<!--") {
-            index = text[index + 4..]
-                .find("-->")
-                .map_or(text.len(), |offset| index + 4 + offset + 3);
-            continue;
-        }
-        let Some(tag) = parse_html_tag(text, index) else {
-            index += 1;
-            continue;
-        };
-        if ranges_overlap(protected, tag.start, tag.end) {
-            index += 1;
-            continue;
-        }
-        index = consume_html_tag(tag, &mut stack, &mut hidden, &mut spans);
-    }
-    (hidden, spans)
-}
-
 fn consume_html_tag(
     tag: ParsedTag,
     stack: &mut Vec<OpenHtml>,
     hidden: &mut Vec<Range<usize>>,
     spans: &mut Vec<HtmlSpan>,
-) -> usize {
+) {
     let literal = stack
         .last()
         .is_some_and(|open| matches!(open.kind, HtmlKind::Code | HtmlKind::Kbd));
@@ -692,11 +667,11 @@ fn consume_html_tag(
         if !tag.open && stack.last().is_some_and(|open| open.kind == tag.kind) {
             close_html_tag(&tag, stack, hidden, spans);
         }
-        return tag.end;
+        return;
     }
     if tag.kind == HtmlKind::Br {
         hidden.push(tag.start..tag.end);
-        return tag.end;
+        return;
     }
     if tag.open {
         stack.push(OpenHtml {
@@ -704,12 +679,11 @@ fn consume_html_tag(
             tag_start: tag.start,
             content_start: tag.end,
         });
-        return tag.end;
+        return;
     }
     if stack.last().is_some_and(|open| open.kind == tag.kind) {
         close_html_tag(&tag, stack, hidden, spans);
     }
-    tag.end
 }
 
 fn close_html_tag(
@@ -732,55 +706,22 @@ fn close_html_tag(
     }
 }
 
-/// Leaf's `normalize_html_tag`, plus quoted `>` inside attributes.
-fn parse_html_tag(text: &str, start: usize) -> Option<ParsedTag> {
-    let rest = text.get(start..)?;
-    if !rest.starts_with('<') {
-        return None;
-    }
-    let mut quote = None;
-    let mut end_rel = None;
-    for (offset, character) in rest.char_indices().skip(1) {
-        match (quote, character) {
-            (None, '"' | '\'') => quote = Some(character),
-            (Some(open), character) if character == open => quote = None,
-            // Another unquoted opener starts a new candidate. Rescanning
-            // the rest of a line of unmatched '<' here would be quadratic.
-            (None, '<') => return None,
-            (None, '>') => {
-                end_rel = Some(offset);
-                break;
-            }
-            _ => {}
-        }
-    }
-    let end_rel = end_rel?;
-    let inner = &rest[1..end_rel];
+/// The Markdown parser supplies the complete tag, including quoted attributes.
+fn parse_html_tag(text: &str, range: Range<usize>) -> Option<ParsedTag> {
+    let inner = text[range.clone()].strip_prefix('<')?.strip_suffix('>')?;
     let (body, open) = match inner.strip_prefix('/') {
         Some(body) => (body, false),
         None => (inner, true),
     };
-    let body = body.trim_end();
-    let body = body.trim_end_matches('/').trim_end();
-    if body.is_empty() || body.starts_with(|character: char| character.is_ascii_whitespace()) {
-        return None;
-    }
-    let name_len = body
-        .find(|character: char| !character.is_ascii_alphanumeric())
-        .unwrap_or(body.len());
-    let name = &body[..name_len];
-    if name.is_empty() {
-        return None;
-    }
-    if name_len < body.len()
-        && !body[name_len..].starts_with(|character: char| character.is_ascii_whitespace())
-    {
+    let name = body.split_ascii_whitespace().next()?.trim_end_matches('/');
+    let kind = classify_html_name(name)?;
+    if kind != HtmlKind::Br && body.ends_with('/') {
         return None;
     }
     Some(ParsedTag {
-        start,
-        end: start + end_rel + 1,
-        kind: classify_html_name(name)?,
+        start: range.start,
+        end: range.end,
+        kind,
         open,
     })
 }
@@ -1866,6 +1807,16 @@ tail
     }
 
     #[test]
+    fn escaped_tags_stay_literal_beside_live_tags() {
+        let source = r"See \<b>literal\</b> \<br> <i>live</i>";
+        assert_eq!(visible_text(source), r"See \<b>literal\</b> \<br> live");
+        assert_eq!(visible_text(r"See <b>open\</b>"), r"See <b>open\</b>");
+        assert_eq!(visible_text(r"See \\<b>live</b>"), r"See \\live");
+        let source = r#"See <span title="<b>literal</b>">ok</span>"#;
+        assert_eq!(visible_text(source), source);
+    }
+
+    #[test]
     fn inline_html_tags_conceal_balanced_pairs_only() {
         assert_eq!(
             visible_text("See <b>bold</b> and <strong>s</strong>"),
@@ -1908,6 +1859,8 @@ tail
         );
         assert_eq!(visible_text("See <b title=\"a>b\">z</b>"), "See z");
         assert_eq!(visible_text("See <STRONG>x</STRONG>"), "See x");
+        assert_eq!(visible_text("See <b/>x</b>"), "See <b/>x</b>");
+        assert_eq!(visible_text("See <kbd>==x==</kbd>"), "See ==x==");
         assert_eq!(
             line_visible("<div>\nblock <b>stay</b>\n</div>\n", 1),
             "block <b>stay</b>"
@@ -1946,11 +1899,7 @@ tail
     #[test]
     fn unmatched_openers_stop_at_the_next_tag_but_quoted_angles_do_not() {
         let source = format!(r#"{}<i title="a < b > c">ok</i>"#, "<".repeat(100_000));
-        let (hidden, spans) = scan_html_line(&source, &[]);
-        assert_eq!(hidden.len(), 2);
-        assert_eq!(hidden[0].start, 100_000);
-        assert_eq!(spans.len(), 1);
-        assert_eq!(&source[spans[0].start..spans[0].end], "ok");
+        assert_eq!(visible_text(&source), format!("{}ok", "<".repeat(100_000)));
     }
 
     #[tokio::test]
@@ -2147,6 +2096,11 @@ See <span>plain</span> unknown
         assert_eq!(visible_text("==one== ==two=="), "one two");
         assert_eq!(visible_text("==unclosed"), "==unclosed");
         assert_eq!(visible_text("===="), "====");
+        assert_eq!(
+            visible_text(r"\==literal\== ==marked=="),
+            r"\==literal\== marked"
+        );
+        assert_eq!(visible_text(r"\\==marked=="), r"\\marked");
         assert_eq!(visible_text("== text =="), "== text ==");
         assert_eq!(
             visible_text("x == y and ==marked== end"),

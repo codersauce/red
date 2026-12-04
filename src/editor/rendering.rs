@@ -2052,6 +2052,21 @@ impl Editor {
         }
     }
 
+    fn window_highlight_spans(
+        &mut self,
+        window: &crate::window::Window,
+        layout: &DisplayLayout,
+    ) -> anyhow::Result<Vec<super::HighlightSpan>> {
+        // A collapsed block can bring later source lines onto the screen.
+        // Retain the usual screenful of context for soft-wrapped lines.
+        let visible = layout
+            .rows
+            .last()
+            .map_or(0, |last| last.line.saturating_sub(window.vtop) + 1);
+        let height = visible.max(self.window_content_height(window));
+        self.viewport_highlight_spans(window.buffer_index, window.vtop, height)
+    }
+
     /// Paints the full layout or an ordered subset of its physical rows.
     fn render_main_content_in_window(
         &mut self,
@@ -2060,11 +2075,7 @@ impl Editor {
         local_rows: Option<&[usize]>,
     ) -> anyhow::Result<()> {
         let layout = self.layout_for_window(window);
-        let style_info = self.viewport_highlight_spans(
-            window.buffer_index,
-            window.vtop,
-            self.window_content_height(window),
-        )?;
+        let style_info = self.window_highlight_spans(window, &layout)?;
         let theme_style = self.theme.style.clone();
         let mut style_cursor = StyleCursor::new(&style_info);
         let gutter_width = self.gutter_width_for_window(window);
@@ -2298,11 +2309,7 @@ impl Editor {
         if layout.inline_prediction.is_empty() {
             return Ok(());
         }
-        let spans = self.viewport_highlight_spans(
-            window.buffer_index,
-            window.vtop,
-            self.window_content_height(window),
-        )?;
+        let spans = self.window_highlight_spans(window, &layout)?;
         let mut styles = StyleCursor::new(&spans);
         let normal = self.theme.style.clone();
         let ghost = Style {

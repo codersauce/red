@@ -88,18 +88,19 @@ a break.
 | `<sub>`, `<sup>` | Unicode subscripts and superscripts where a mapping exists |
 | `<br>` | nothing |
 
-`<b><i>both</i></b>` nests. An unknown tag, an unbalanced tag, a tag inside a
-code span or fence, and a tag inside an HTML block stay on screen. `<code>`
-and `<kbd>` show their contents as written, including any tags inside them.
+`<b><i>both</i></b>` nests. Escaped tags such as `\<b>text\</b>` stay
+literal. Unknown or unbalanced tags, tags inside code spans or fences, and
+tags in raw HTML blocks also stay on screen. `<code>` and `<kbd>` show their
+contents as written, including any tags inside them.
 Move onto a hidden tag, or enter Insert, Visual, or search on that line, and
 the tags come back. This follows `markdown_conceal` and has no separate switch.
 
 ## Highlight marks
 
 `==highlight==` hides the markers and paints the text with the same background
-as `<mark>`. The text cannot be empty or start or end with a space, and an
-unclosed `==` stays as written. Marks inside code spans, fences, and HTML
-blocks stay as written. This is not CommonMark. Set
+as `<mark>`. The text cannot be empty or start or end with a space. An
+unclosed or escaped `==` stays visible, as do marks inside code spans,
+fences, and HTML blocks. This is a Red extension to CommonMark. Set
 `markdown_extended_marks = false` or run `:markdown-extended-marks` to leave
 every `==` visible. It follows `markdown_conceal`.
 

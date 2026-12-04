@@ -1024,6 +1024,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn code_below_a_collapsed_block_keeps_its_syntax_color() {
+        let code = "```rust\nfn example() {}\n```\n";
+        let source = format!(
+            "intro\n{code}~~~mermaid\ngraph TD\nA-->B\n{}~~~\n{code}",
+            "\n".repeat(40)
+        );
+        let mut editor = markdown_editor(&source, 80, 24);
+        editor.apply_theme("red.json").unwrap();
+        let mut frame = RenderBuffer::new(80, 24, &Style::default());
+        editor.render(&mut frame).unwrap();
+        let window = editor.window();
+        let layout = editor.layout_for_window(window);
+        let x = editor.window_to_terminal_x(window, editor.gutter_width_for_window(window) + 1);
+        let colors: Vec<_> = layout
+            .rows
+            .iter()
+            .filter_map(|segment| {
+                let y = editor.window_to_terminal_y(window, segment.row);
+                let first = &frame.cells[y * frame.width + x];
+                (first.c == 'f').then_some(first.style.fg)
+            })
+            .collect();
+        assert_eq!(colors.len(), 2, "both functions must be on screen");
+        assert_ne!(colors[0], editor.theme.style.fg);
+        assert_eq!(colors[0], colors[1], "both fn tokens should share a color");
+    }
+
+    #[tokio::test]
     async fn moving_outside_a_diagram_reuses_its_rendered_rows() {
         let source = "above\n```mermaid\ngraph TD\nA-->B\n```\nbelow\n";
         let mut editor = markdown_editor(source, 80, 24);
