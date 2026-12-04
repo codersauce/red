@@ -4,7 +4,7 @@
 //! document's line indices stay unchanged so staging still addresses the
 //! unified patch.
 
-use super::WorkspaceDocumentLine;
+use super::{is_newline_marker, WorkspaceDocumentLine};
 
 /// One screen row in the paired layout.
 ///
@@ -128,7 +128,7 @@ fn take_kind(
         let Some(line) = lines.get(indices[cursor]) else {
             break;
         };
-        if is_newline_marker(line) || line.kind != kind {
+        if line.kind != kind {
             break;
         }
         cursor += 1;
@@ -143,10 +143,6 @@ fn marker_row(index: usize, previous: Option<&WorkspaceDocumentLine>) -> PairedR
         Some("added") => PairedRow::cells(None, Some(index)),
         _ => PairedRow::span(index),
     }
-}
-
-fn is_newline_marker(line: &WorkspaceDocumentLine) -> bool {
-    line.text.trim_start().starts_with('\\')
 }
 
 fn is_span_line(line: &WorkspaceDocumentLine) -> bool {
@@ -221,6 +217,28 @@ mod tests {
         assert_eq!(rows[8], PairedRow::cells(None, Some(10)));
         assert_eq!(rows[9], PairedRow::cells(None, Some(11)));
         assert_eq!(rows[10], PairedRow::span(12));
+    }
+
+    #[test]
+    fn backslash_content_keeps_its_side_even_if_it_matches_marker_text() {
+        let lines = [
+            line("hunk", "@@ -1,2 +1,2 @@", None, None),
+            line("context", r"\begin", Some(1), Some(1)),
+            line("removed", r"\ No newline at end of file", Some(2), None),
+            line("added", r"\new", None, Some(2)),
+            line("meta", r"\ No newline at end of file", None, None),
+            line("meta", r"\ other note", None, None),
+        ];
+        assert_eq!(
+            pair_visible(&lines, &[0, 1, 2, 3, 4, 5]),
+            [
+                PairedRow::span(0),
+                PairedRow::cells(Some(1), Some(1)),
+                PairedRow::cells(Some(2), Some(3)),
+                PairedRow::cells(None, Some(4)),
+                PairedRow::span(5),
+            ]
+        );
     }
 
     #[test]

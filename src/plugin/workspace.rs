@@ -783,7 +783,7 @@ impl PluginWorkspace {
                         self.show_metadata
                             || !has_hunks
                             || line.kind != "meta"
-                            || line.text.starts_with('\\')
+                            || is_newline_marker(line)
                     })
                     .map(|(index, _)| index)
                     .collect()
@@ -2900,7 +2900,7 @@ fn detail_paint_style(
 }
 
 fn unified_gutter(line: &WorkspaceDocumentLine, number_width: usize) -> String {
-    let marker = diff_marker(&line.kind, &line.text);
+    let marker = diff_marker(line);
     format!(
         "{:>number_width$} {:>number_width$} {marker} ",
         line.old_line.map_or(String::new(), |line| line.to_string()),
@@ -2909,7 +2909,7 @@ fn unified_gutter(line: &WorkspaceDocumentLine, number_width: usize) -> String {
 }
 
 fn side_gutter_text(line: &WorkspaceDocumentLine, number_width: usize, side: DetailSide) -> String {
-    let marker = diff_marker(&line.kind, &line.text);
+    let marker = diff_marker(line);
     let number = match side {
         DetailSide::Before => line.old_line,
         DetailSide::After => line.new_line,
@@ -2920,12 +2920,16 @@ fn side_gutter_text(line: &WorkspaceDocumentLine, number_width: usize, side: Det
     )
 }
 
-fn diff_marker(kind: &str, text: &str) -> &'static str {
-    match kind {
+fn is_newline_marker(line: &WorkspaceDocumentLine) -> bool {
+    line.kind == "meta" && line.text == r"\ No newline at end of file"
+}
+
+fn diff_marker(line: &WorkspaceDocumentLine) -> &'static str {
+    match line.kind.as_str() {
         "added" => "+",
         "removed" => "−",
         "hunk" => "@",
-        _ if text.trim_start().starts_with('\\') => "\\",
+        _ if is_newline_marker(line) => "\\",
         _ => " ",
     }
 }
