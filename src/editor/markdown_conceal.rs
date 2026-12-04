@@ -164,7 +164,7 @@ fn parse_concealment(source: &str, extended_marks: bool) -> ConcealedSource {
             code_blocks += 1;
         }
         let inside_code = code_blocks > 0;
-        if inside_code || matches!(event, Event::Html(_) | Event::Code(_)) {
+        if opening_code || matches!(event, Event::Html(_) | Event::Code(_)) {
             protected.push(range.clone());
         } else if let Event::InlineHtml(_) = &event {
             if source
@@ -221,10 +221,8 @@ fn parse_concealment(source: &str, extended_marks: bool) -> ConcealedSource {
         }
     }
     let alert_lines = record_alerts(source, &offsets, &alerts, &mut hidden);
-    let mut html = record_html(source, &offsets, &protected, &mut hidden);
-    if extended_marks {
-        record_extended_marks(source, &offsets, &protected, &mut hidden, &mut html);
-    }
+    let protected = super::display_layout::merge_ranges(protected);
+    let html = record_inline_spans(source, &offsets, &protected, &mut hidden, extended_marks);
     ConcealedSource {
         lines: LineConcealments::new(hidden.into_iter().map(Concealment::new).collect()),
         alerts: AlertMap { lines: alert_lines },
@@ -488,61 +486,35 @@ impl HtmlMap {
 /// this over the visible grapheme and the cell stays one column wide.
 const STRIKE_OVERLAY: char = '\u{0336}';
 
-fn record_html(
+fn record_inline_spans(
     source: &str,
     offsets: &[usize],
     protected: &[Range<usize>],
     hidden: &mut [Vec<Range<usize>>],
+    extended_marks: bool,
 ) -> HtmlMap {
     let mut lines = Vec::with_capacity(offsets.len());
-    for index in 0..offsets.len() {
+    for (index, hidden) in hidden.iter_mut().enumerate() {
         let content = line_content_range(source, offsets, index);
-        let text = source.get(content.clone()).unwrap_or("");
-        let local = protected_on_line(protected, content.clone());
-        let (gaps, spans) = scan_html_line(text, &local);
-        for gap in gaps {
-            push_gap(
-                source,
-                offsets,
-                hidden,
-                content.start + gap.start..content.start + gap.end,
-            );
+        let text = &source[content.clone()];
+        let marks = extended_marks && text.contains("==");
+        if !marks && !text.contains('<') {
+            lines.push(HtmlLine::default());
+            continue;
+        }
+        let mut local = protected_on_line(protected, content);
+        let (gaps, mut spans) = scan_html_line(text, &local);
+        hidden.extend(gaps);
+        if marks {
+            local.extend(hidden.iter().cloned());
+            let skip = super::display_layout::merge_ranges(local);
+            let (gaps, marks) = scan_mark_line(text, &skip);
+            hidden.extend(gaps);
+            spans.extend(marks);
         }
         lines.push(HtmlLine { spans });
     }
     HtmlMap { lines }
-}
-
-/// `==highlight==` pairs. The acceptance rules are leaf's (`markers.rs`):
-/// non-empty, no newline, no leading or trailing space. An open with no
-/// close stops the scan. Red does not insert the padding spaces leaf draws.
-fn record_extended_marks(
-    source: &str,
-    offsets: &[usize],
-    protected: &[Range<usize>],
-    hidden: &mut [Vec<Range<usize>>],
-    html: &mut HtmlMap,
-) {
-    for index in 0..offsets.len() {
-        let content = line_content_range(source, offsets, index);
-        let text = source.get(content.clone()).unwrap_or("");
-        let mut skip = protected_on_line(protected, content.clone());
-        if let Some(hidden_line) = hidden.get(index) {
-            skip.extend(hidden_line.iter().cloned());
-        }
-        let (gaps, spans) = scan_mark_line(text, &skip);
-        for gap in gaps {
-            push_gap(
-                source,
-                offsets,
-                hidden,
-                content.start + gap.start..content.start + gap.end,
-            );
-        }
-        if let Some(line) = html.lines.get_mut(index) {
-            line.spans.extend(spans);
-        }
-    }
 }
 
 struct MarkHit {
@@ -580,6 +552,7 @@ fn find_valid_mark(text: &str, skip: &[Range<usize>], base: usize) -> Option<Mar
     None
 }
 
+/// Nonempty, single-line ==highlight== pairs follow leaf's spacing rules.
 fn scan_mark_line(text: &str, skip: &[Range<usize>]) -> (Vec<Range<usize>>, Vec<HtmlSpan>) {
     let mut gaps = Vec::new();
     let mut spans = Vec::new();
@@ -603,30 +576,30 @@ fn scan_mark_line(text: &str, skip: &[Range<usize>]) -> (Vec<Range<usize>>, Vec<
     (gaps, spans)
 }
 
+/// The caller coalesces the parser's overlapping byte ranges once. Find
+/// the first possible intersection and stop at the far end of the line.
 fn protected_on_line(protected: &[Range<usize>], content: Range<usize>) -> Vec<Range<usize>> {
-    let mut local = Vec::new();
-    for range in protected {
-        let start = range.start.max(content.start);
-        let end = range.end.min(content.end);
-        if start < end {
-            local.push(start - content.start..end - content.start);
-        }
-    }
-    local
+    let first = protected.partition_point(|range| range.end <= content.start);
+    protected[first..]
+        .iter()
+        .take_while(|range| range.start < content.end)
+        .map(|range| {
+            range.start.saturating_sub(content.start)..range.end.min(content.end) - content.start
+        })
+        .collect()
 }
 
 fn protected_end_at(protected: &[Range<usize>], index: usize) -> Option<usize> {
+    let first = protected.partition_point(|r| r.end <= index);
     protected
-        .iter()
-        .filter(|range| range.contains(&index))
-        .map(|range| range.end)
-        .max()
+        .get(first)
+        .filter(|r| r.start <= index)
+        .map(|r| r.end)
 }
 
 fn ranges_overlap(ranges: &[Range<usize>], start: usize, end: usize) -> bool {
-    ranges
-        .iter()
-        .any(|range| start < range.end && range.start < end)
+    let first = ranges.partition_point(|r| r.end <= start);
+    ranges.get(first).is_some_and(|r| r.start < end)
 }
 
 struct OpenHtml {
@@ -647,7 +620,8 @@ fn scan_html_line(text: &str, protected: &[Range<usize>]) -> (Vec<Range<usize>>,
     let mut spans = Vec::new();
     let mut stack = Vec::new();
     let mut index = 0;
-    while index < text.len() {
+    while let Some(relative) = text[index..].find('<') {
+        index += relative;
         if let Some(end) = protected_end_at(protected, index) {
             index = end;
             continue;
@@ -656,10 +630,6 @@ fn scan_html_line(text: &str, protected: &[Range<usize>]) -> (Vec<Range<usize>>,
             index = text[index + 4..]
                 .find("-->")
                 .map_or(text.len(), |offset| index + 4 + offset + 3);
-            continue;
-        }
-        if !text[index..].starts_with('<') {
-            index += text[index..].chars().next().map_or(1, char::len_utf8);
             continue;
         }
         let Some(tag) = parse_html_tag(text, index) else {
@@ -1859,6 +1829,18 @@ tail
             .filter(|(byte, _)| !concealment.hides_byte(*byte))
             .map(|(_, character)| character)
             .collect()
+    }
+
+    #[test]
+    fn many_code_spans_keep_their_contents_and_adjacent_marks_distinct() {
+        let source = "`<b>==x==</b>` ==é==\r\n".repeat(20_000);
+        let map = parse_concealment(&source, true);
+        for i in 0..20_000 {
+            let line = map.lines.line(i);
+            assert!(!line.hides_byte(1)); // literal tag
+            assert!(!line.hides_byte(4)); // literal ==
+            assert!(line.hides_byte(15)); // highlight outside the span
+        }
     }
 
     #[test]

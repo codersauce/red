@@ -79,16 +79,25 @@ pub(in crate::editor) fn swaps_by_line(source: &str) -> Vec<Vec<(Range<usize>, S
     rows
 }
 
+// Share one budget across nested commands and sub-/superscripts. Failure
+// propagates to the outermost delimiter so the entire formula stays raw.
+const MAX_MATH_DEPTH: usize = 24;
+
 pub(super) fn to_unicode(input: &str) -> Option<String> {
+    convert(input, MAX_MATH_DEPTH)
+}
+
+fn convert(input: &str, budget: usize) -> Option<String> {
+    let remaining = budget.checked_sub(1)?;
     let mut out = String::new();
     let mut rest = input;
     while !rest.is_empty() {
         if rest.starts_with('\\') {
-            eat_command(&mut rest, &mut out);
+            eat_command(&mut rest, &mut out, remaining)?;
             continue;
         }
         if rest.starts_with('^') || rest.starts_with('_') {
-            eat_script(&mut rest, &mut out);
+            eat_script(&mut rest, &mut out, remaining)?;
             continue;
         }
         let ch = rest.chars().next().unwrap();
@@ -195,7 +204,7 @@ fn take_fence(line: &str, in_fence: &mut bool, marker: &mut char, count: &mut us
 }
 
 fn inline_swaps(line: &str) -> Vec<(Range<usize>, String)> {
-    if line.trim() == "$$" {
+    if !line.contains('$') || line.trim() == "$$" {
         return Vec::new();
     }
     let code = code_span_ranges(line);
@@ -203,11 +212,13 @@ fn inline_swaps(line: &str) -> Vec<(Range<usize>, String)> {
     let mut swaps = Vec::new();
     let mut index = 0usize;
     while index < bytes.len() {
-        if bytes[index] != b'$'
-            || (index > 0 && bytes[index - 1] == b'\\')
-            || code.iter().any(|range| range.contains(&index))
-        {
+        if bytes[index] != b'$' || (index > 0 && bytes[index - 1] == b'\\') {
             index += 1;
+            continue;
+        }
+        let next_code = code.get(code.partition_point(|r| r.end <= index));
+        if let Some(range) = next_code.filter(|r| r.contains(&index)) {
+            index = range.end;
             continue;
         }
         let delim = if index + 1 < bytes.len() && bytes[index + 1] == b'$' {
@@ -245,10 +256,7 @@ fn inline_swaps(line: &str) -> Vec<(Range<usize>, String)> {
             index += 1;
             continue;
         }
-        if code
-            .iter()
-            .any(|range| range.start < end && index < range.end)
-        {
+        if next_code.is_some_and(|r| r.start < end) {
             index += 1;
             continue;
         }
@@ -313,12 +321,12 @@ fn code_span_ranges(line: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-fn eat_command(rest: &mut &str, out: &mut String) {
+fn eat_command(rest: &mut &str, out: &mut String, remaining: usize) -> Option<()> {
     let after = &rest[1..];
     if after.is_empty() {
         out.push('\\');
         *rest = "";
-        return;
+        return Some(());
     }
     let ch = after.chars().next().unwrap();
     if !ch.is_ascii_alphabetic() {
@@ -337,7 +345,7 @@ fn eat_command(rest: &mut &str, out: &mut String) {
             out.push(ch);
         }
         *rest = &after[ch.len_utf8()..];
-        return;
+        return Some(());
     }
     let name_len = after
         .chars()
@@ -349,15 +357,15 @@ fn eat_command(rest: &mut &str, out: &mut String) {
     if let Some(symbol) = symbol(name) {
         out.push_str(symbol);
         *rest = next;
-        return;
+        return Some(());
     }
     match name {
         "frac" => {
             if let (Some(numerator), Some(denominator)) =
                 (parse_braced(&mut next), parse_braced(&mut next))
             {
-                let numerator = to_unicode(&numerator).unwrap_or(numerator);
-                let denominator = to_unicode(&denominator).unwrap_or(denominator);
+                let numerator = convert(numerator, remaining)?;
+                let denominator = convert(denominator, remaining)?;
                 out.push_str(&wrap_part(&numerator));
                 out.push('/');
                 out.push_str(&wrap_part(&denominator));
@@ -368,8 +376,8 @@ fn eat_command(rest: &mut &str, out: &mut String) {
         }
         "binom" => {
             if let (Some(n), Some(k)) = (parse_braced(&mut next), parse_braced(&mut next)) {
-                let n = to_unicode(&n).unwrap_or(n);
-                let k = to_unicode(&k).unwrap_or(k);
+                let n = convert(n, remaining)?;
+                let k = convert(k, remaining)?;
                 out.push_str("C(");
                 out.push_str(&n);
                 out.push(',');
@@ -382,7 +390,7 @@ fn eat_command(rest: &mut &str, out: &mut String) {
         }
         "sqrt" => {
             if let Some(inner) = parse_braced(&mut next) {
-                let inner = to_unicode(&inner).unwrap_or(inner);
+                let inner = convert(inner, remaining)?;
                 out.push('√');
                 out.push('(');
                 out.push_str(&inner);
@@ -394,7 +402,7 @@ fn eat_command(rest: &mut &str, out: &mut String) {
         }
         "text" | "mathrm" | "mathbf" => {
             if let Some(inner) = parse_braced(&mut next) {
-                let inner = to_unicode(&inner).unwrap_or(inner);
+                let inner = convert(inner, remaining)?;
                 out.push_str(&inner);
             } else {
                 out.push('\\');
@@ -415,36 +423,35 @@ fn eat_command(rest: &mut &str, out: &mut String) {
             *rest = next;
         }
     }
+    Some(())
 }
 
-fn eat_script(rest: &mut &str, out: &mut String) {
+fn eat_script(rest: &mut &str, out: &mut String, remaining: usize) -> Option<()> {
     let superscript = rest.starts_with('^');
     *rest = &rest[1..];
-    let Some(group) = take_group(rest) else {
+    if rest.is_empty() {
         out.push(if superscript { '^' } else { '_' });
-        return;
-    };
-    let converted = to_unicode(&group).unwrap_or(group);
+        return Some(());
+    }
+    let converted = take_group(rest, remaining)?;
     if let Some(mapped) = map_script(&converted, superscript) {
         out.push_str(&mapped);
-        return;
+        return Some(());
     }
     out.push(if superscript { '^' } else { '_' });
     out.push('(');
     out.push_str(&converted);
     out.push(')');
+    Some(())
 }
 
-fn take_group(rest: &mut &str) -> Option<String> {
-    if rest.is_empty() {
-        return None;
-    }
+fn take_group(rest: &mut &str, remaining: usize) -> Option<String> {
     if rest.starts_with('{') {
-        return parse_braced(rest);
+        return convert(parse_braced(rest)?, remaining);
     }
     if rest.starts_with('\\') {
         let mut command = String::new();
-        eat_command(rest, &mut command);
+        eat_command(rest, &mut command, remaining.checked_sub(1)?)?;
         return Some(command);
     }
     let ch = rest.chars().next()?;
@@ -452,7 +459,7 @@ fn take_group(rest: &mut &str) -> Option<String> {
     Some(ch.to_string())
 }
 
-fn parse_braced(rest: &mut &str) -> Option<String> {
+fn parse_braced<'a>(rest: &mut &'a str) -> Option<&'a str> {
     if !rest.starts_with('{') {
         return None;
     }
@@ -469,7 +476,7 @@ fn parse_braced(rest: &mut &str) -> Option<String> {
             '}' => {
                 depth -= 1;
                 if depth == 0 {
-                    let inner = rest[1..index].to_string();
+                    let inner = &rest[1..index];
                     *rest = &rest[index + 1..];
                     return Some(inner);
                 }
@@ -657,6 +664,30 @@ mod tests {
         );
         let fenced = swaps_by_line("```\n$\\alpha$\n```\n");
         assert!(fenced.iter().all(|row| row.is_empty()));
+    }
+
+    #[test]
+    fn dense_inline_math_skips_code_and_indexes_every_swap() {
+        use crate::editor::display_layout::LineConcealments;
+        let pair = "`$a^2$` $x^2$ ";
+        let source = pair.repeat(10_000);
+        let line = LineConcealments::empty(&source)
+            .with_swaps(swaps_by_line(&source))
+            .line(0);
+        for start in (0..source.len()).step_by(pair.len()) {
+            assert!(line.swap_at(start + 1).is_none());
+            assert!(line.swap_at(start + 8).is_some());
+        }
+    }
+
+    #[test]
+    fn excessive_command_and_script_nesting_keeps_the_whole_formula_raw() {
+        let deep = format!("{}x{}", r"\sqrt{".repeat(12_000), "}".repeat(12_000));
+        assert!(to_unicode(&deep).is_none());
+        assert!(swaps(&format!("${deep}$")).is_empty());
+        let mixed = format!("{}2{}", r"n^{\sqrt{".repeat(20), "}}".repeat(20));
+        assert!(find_blocks(&format!("$$\n{mixed}\n$$")).is_empty());
+        assert_eq!(to_unicode(r"\sqrt{x^2}").as_deref(), Some("√(x²)"));
     }
 
     #[test]

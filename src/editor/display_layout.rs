@@ -239,38 +239,42 @@ pub(super) struct Concealment {
     swaps: Vec<Swap>,
 }
 
-impl Concealment {
-    pub(super) fn new(mut hidden_bytes: Vec<Range<usize>>) -> Self {
-        hidden_bytes.retain(|range| range.start < range.end);
-        hidden_bytes.sort_by_key(|range| (range.start, range.end));
-        let mut merged: Vec<Range<usize>> = Vec::new();
-        for range in hidden_bytes {
-            if let Some(last) = merged.last_mut() {
-                if range.start <= last.end {
-                    last.end = last.end.max(range.end);
-                    continue;
-                }
-            }
-            merged.push(range);
+/// Sort and coalesce overlapping or adjacent byte ranges in place. Both
+/// endpoints are then monotone, including for nested Markdown events.
+pub(super) fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.retain(|range| !range.is_empty());
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges.dedup_by(|next, previous| {
+        if next.start > previous.end {
+            return false;
         }
+        previous.end = previous.end.max(next.end);
+        true
+    });
+    ranges
+}
+
+impl Concealment {
+    pub(super) fn new(hidden_bytes: Vec<Range<usize>>) -> Self {
         Self {
-            hidden_bytes: merged,
+            hidden_bytes: merge_ranges(hidden_bytes),
             swaps: Vec::new(),
         }
     }
 
-    pub(super) fn push_swap(&mut self, bytes: Range<usize>, text: String) {
-        if bytes.start >= bytes.end || text.is_empty() {
+    fn extend_swaps(&mut self, swaps: Vec<(Range<usize>, String)>) {
+        if swaps.is_empty() {
             return;
         }
-        let mut hidden = std::mem::take(&mut self.hidden_bytes);
-        hidden.push(bytes.clone());
-        self.hidden_bytes = Concealment::new(hidden).hidden_bytes;
-        let swap = Swap { bytes, text };
-        let index = self
-            .swaps
-            .partition_point(|existing| existing.bytes.start < swap.bytes.start);
-        self.swaps.insert(index, swap);
+        for (bytes, text) in swaps {
+            if bytes.is_empty() || text.is_empty() {
+                continue;
+            }
+            self.hidden_bytes.push(bytes.clone());
+            self.swaps.push(Swap { bytes, text });
+        }
+        self.hidden_bytes = merge_ranges(std::mem::take(&mut self.hidden_bytes));
+        self.swaps.sort_by_key(|s| s.bytes.start);
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -336,9 +340,7 @@ impl LineConcealments {
             self.lines.resize(swaps.len(), Concealment::default());
         }
         for (index, row) in swaps.into_iter().enumerate() {
-            for (range, text) in row {
-                self.lines[index].push_swap(range, text);
-            }
+            self.lines[index].extend_swaps(row);
         }
         self
     }
@@ -1915,7 +1917,7 @@ mod tests {
     fn math_replacement_uses_unicode_width() {
         let line = "$x$y";
         let mut concealment = Concealment::default();
-        concealment.push_swap(0..3, "x".to_string());
+        concealment.extend_swaps(vec![(0..3, "x".to_string())]);
         let wrapped = wrap_line_segments_with_limit(
             line,
             0,
