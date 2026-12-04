@@ -137,6 +137,13 @@ impl AlertMap {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InlineFeatures {
+    conceal: bool,
+    extended_marks: bool,
+    math: bool,
+}
+
 struct ConcealedSource {
     lines: LineConcealments,
     alerts: AlertMap,
@@ -146,10 +153,18 @@ struct ConcealedSource {
 /// Concealed byte ranges for every line in `source`.
 #[cfg(test)]
 fn conceal_markdown(source: &str) -> LineConcealments {
-    parse_concealment(source, true).lines
+    parse_concealment(
+        source,
+        InlineFeatures {
+            conceal: true,
+            extended_marks: true,
+            math: false,
+        },
+    )
+    .lines
 }
 
-fn parse_concealment(source: &str, extended_marks: bool) -> ConcealedSource {
+fn parse_concealment(source: &str, features: InlineFeatures) -> ConcealedSource {
     let mut offsets = vec![0];
     offsets.extend(source.match_indices('\n').map(|(index, _)| index + 1));
     let mut hidden = vec![Vec::new(); offsets.len()];
@@ -158,7 +173,9 @@ fn parse_concealment(source: &str, extended_marks: bool) -> ConcealedSource {
     let mut protected = Vec::new();
     let mut inline_html = Vec::new();
     let mut code_blocks = 0u32;
-    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_GFM;
+    let mut options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_GFM;
+    options.set(Options::ENABLE_MATH, features.math);
+    let mut swaps = Vec::new();
     for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
         let opening_code = matches!(event, Event::Start(Tag::CodeBlock(_)));
         if opening_code {
@@ -177,6 +194,20 @@ fn parse_concealment(source: &str, extended_marks: bool) -> ConcealedSource {
             code_blocks = code_blocks.saturating_sub(1);
         }
         if inside_code {
+            continue;
+        }
+        if let Event::InlineMath(body) | Event::DisplayMath(body) = &event {
+            protected.push(range.clone());
+            if let Some(unicode) = super::markdown_blocks::inline_formula(source, &range, body) {
+                let line = offsets.partition_point(|&offset| offset <= range.start) - 1;
+                let base = offsets[line];
+                if swaps.is_empty() {
+                    swaps.resize_with(offsets.len(), Vec::new);
+                }
+                swaps[line].push((range.start - base..range.end - base, unicode));
+            }
+        }
+        if !features.conceal {
             continue;
         }
         match event {
@@ -210,7 +241,12 @@ fn parse_concealment(source: &str, extended_marks: bool) -> ConcealedSource {
                     }
                 }
             }
-            Event::Text(_) | Event::InlineHtml(_) | Event::SoftBreak | Event::HardBreak => {
+            Event::Text(_)
+            | Event::InlineHtml(_)
+            | Event::InlineMath(_)
+            | Event::DisplayMath(_)
+            | Event::SoftBreak
+            | Event::HardBreak => {
                 if let Some(frame) = stack.last_mut() {
                     frame.visible.push(range);
                 }
@@ -227,10 +263,24 @@ fn parse_concealment(source: &str, extended_marks: bool) -> ConcealedSource {
         inline_html,
         &protected,
         &mut hidden,
-        extended_marks,
+        features.conceal && features.extended_marks,
     );
+    // Markdown treats text between inline HTML tags as prose. Red keeps
+    // balanced code and keyboard spans literal, even with concealment off.
+    for (line, row) in html.lines.iter().zip(&mut swaps) {
+        for (kind, ranges) in &line.effects {
+            if matches!(kind, HtmlKind::Code | HtmlKind::Kbd) {
+                row.retain(|(span, _)| !ranges_overlap(ranges, span.start, span.end));
+            }
+        }
+    }
+    let lines = if features.conceal {
+        LineConcealments::new(hidden.into_iter().map(Concealment::new).collect())
+    } else {
+        LineConcealments::empty(source)
+    };
     ConcealedSource {
-        lines: LineConcealments::new(hidden.into_iter().map(Concealment::new).collect()),
+        lines: lines.with_swaps(swaps),
         alerts: AlertMap { lines: alert_lines },
         html,
     }
@@ -927,9 +977,7 @@ fn apply_html_styles(
 #[derive(Debug)]
 pub(super) struct CachedConcealment {
     revision: u64,
-    extended_marks: bool,
-    conceal: bool,
-    math: bool,
+    features: InlineFeatures,
     lines: Arc<LineConcealments>,
     alerts: Arc<AlertMap>,
     html: Arc<HtmlMap>,
@@ -980,44 +1028,29 @@ impl super::Editor {
         if buffer.byte_len() > MAX_TABLE_DOCUMENT_BYTES {
             return None;
         }
-        let extended_marks = self.markdown_extended_marks_enabled(window);
+        let features = InlineFeatures {
+            conceal,
+            math,
+            extended_marks: self.markdown_extended_marks_enabled(window),
+        };
         let id = buffer.id();
         let revision = buffer.revision();
-        let source = buffer.contents();
         let mut cache = self.markdown_conceal_cache.borrow_mut();
         if cache.len() >= 8 && !cache.contains_key(&id) {
             cache.clear();
         }
         let build = || {
-            let parsed = if conceal {
-                parse_concealment(&source, extended_marks)
-            } else {
-                ConcealedSource {
-                    lines: LineConcealments::empty(&source),
-                    alerts: AlertMap::default(),
-                    html: HtmlMap::default(),
-                }
-            };
-            let mut lines = parsed.lines;
-            if math {
-                lines = lines.with_swaps(super::markdown_blocks::swaps_by_line(&source));
-            }
+            let parsed = parse_concealment(&buffer.contents(), features);
             CachedConcealment {
                 revision,
-                extended_marks,
-                conceal,
-                math,
-                lines: Arc::new(lines),
+                features,
+                lines: Arc::new(parsed.lines),
                 alerts: Arc::new(parsed.alerts),
                 html: Arc::new(parsed.html),
             }
         };
         let cached = cache.entry(id).or_insert_with(&build);
-        if cached.revision != revision
-            || cached.extended_marks != extended_marks
-            || cached.conceal != conceal
-            || cached.math != math
-        {
+        if cached.revision != revision || cached.features != features {
             *cached = build();
         }
         Some(cached.lines.clone())
@@ -1797,9 +1830,9 @@ tail
     #[test]
     fn many_code_spans_keep_their_contents_and_adjacent_marks_distinct() {
         let source = "`<b>==x==</b>` ==é==\r\n".repeat(20_000);
-        let map = parse_concealment(&source, true);
+        let map = conceal_markdown(&source);
         for i in 0..20_000 {
-            let line = map.lines.line(i);
+            let line = map.line(i);
             assert!(!line.hides_byte(1)); // literal tag
             assert!(!line.hides_byte(4)); // literal ==
             assert!(line.hides_byte(15)); // highlight outside the span

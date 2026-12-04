@@ -279,10 +279,10 @@ This is off by default, because `$` is common in prose and shell snippets.
 to start with math on.
 
 Only unambiguous delimiters render. A price such as `$20$` or `$5 and $6`
-stays as source, and so does an unknown command. Inline math follows the
-cursor: the rest of the line stays rendered, and the cursor inside the
-expression shows the dollars. A `$$` block on its own lines is a rendered
-block. The buffer and the undo history stay unchanged.
+stays as source, and so does an unknown command. Math can render in a link
+label. Link destinations, code spans, fenced code, and raw HTML blocks stay
+literal. Move onto an inline formula to reveal the source. Standalone `$$`
+formulas occupy their own rows. The buffer and undo history stay unchanged.
 
 ## Settings
 

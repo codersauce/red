@@ -8,40 +8,42 @@ use std::ops::Range;
 use super::{BlockRow, BlockSpec};
 use crate::unicode_utils::truncate_display_width;
 
+/// Only standalone display formulas reserve rows. The Markdown parser
+/// excludes link destinations, code spans, fences and raw HTML blocks.
 pub(super) fn find_blocks(text: &str) -> Vec<BlockSpec> {
-    let lines: Vec<&str> = text.lines().collect();
+    use pulldown_cmark::{Event, Options, Parser};
+
+    if !text.contains("$$") {
+        return Vec::new();
+    }
+    let lines: Vec<_> = text.lines().map(str::trim).collect();
     let mut blocks = Vec::new();
-    let mut index = 0usize;
-    let mut in_fence = false;
-    let mut marker = '`';
-    let mut count = 0usize;
-    while index < lines.len() {
-        if take_fence(lines[index], &mut in_fence, &mut marker, &mut count) {
-            index += 1;
+    let mut line = 0;
+    let mut offset = 0;
+    for (event, range) in Parser::new_ext(text, Options::ENABLE_MATH).into_offset_iter() {
+        let Event::DisplayMath(body) = event else {
             continue;
+        };
+        line += text[offset..range.start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let first = line;
+        let formula = &text[range.clone()];
+        line += formula.bytes().filter(|&b| b == b'\n').count();
+        offset = range.end;
+        let rendered = if first == line && lines[first] == formula {
+            to_unicode(body.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| vec![s])
+        } else if first < line && lines[first] == "$$" && lines[line] == "$$" {
+            convert_lines(&lines[first + 1..line])
+        } else {
+            None
+        };
+        if let Some(rows) = rendered {
+            blocks.push(BlockSpec::math(first..line + 1, rows));
         }
-        if in_fence || is_indented_code(lines[index]) {
-            index += 1;
-            continue;
-        }
-        let trimmed = lines[index].trim();
-        if trimmed == "$$" {
-            if let Some(end) = find_display_close(&lines, index + 1) {
-                if let Some(rendered) = convert_lines(&lines[index + 1..end]) {
-                    blocks.push(BlockSpec::math(index..end + 1, rendered));
-                }
-                index = end + 1;
-                continue;
-            }
-            index += 1;
-            continue;
-        }
-        if let Some(inner) = single_line_math(trimmed) {
-            if let Some(rendered) = to_unicode(inner) {
-                blocks.push(BlockSpec::math(index..index + 1, vec![rendered]));
-            }
-        }
-        index += 1;
     }
     blocks
 }
@@ -56,27 +58,23 @@ pub(super) fn render(lines: &[String], width: usize) -> Vec<BlockRow> {
         .collect()
 }
 
-/// One row of inline swaps per source line, including the empty line after a
-/// trailing newline. Ranges are byte offsets on the line without its ending.
-pub(in crate::editor) fn swaps_by_line(source: &str) -> Vec<Vec<(Range<usize>, String)>> {
-    let mut offsets = vec![0];
-    offsets.extend(source.match_indices('\n').map(|(index, _)| index + 1));
-    let mut in_fence = false;
-    let mut marker = '`';
-    let mut count = 0usize;
-    let mut rows = Vec::with_capacity(offsets.len());
-    for index in 0..offsets.len() {
-        let line = line_text(source, &offsets, index);
-        if take_fence(line, &mut in_fence, &mut marker, &mut count)
-            || in_fence
-            || is_indented_code(line)
-        {
-            rows.push(Vec::new());
-            continue;
-        }
-        rows.push(inline_swaps(line));
+/// The caller supplies an actual Markdown math event and its source bytes.
+pub(in crate::editor) fn inline_formula(
+    source: &str,
+    range: &Range<usize>,
+    body: &str,
+) -> Option<String> {
+    let bytes = source.as_bytes();
+    if bytes[..range.start]
+        .last()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        || bytes.get(range.end).is_some_and(u8::is_ascii_alphanumeric)
+        || source[range.clone()].contains(['\n', '\r'])
+        || !unambiguous_body(body)
+    {
+        return None;
     }
-    rows
+    to_unicode(body).filter(|s| !s.is_empty())
 }
 
 // Share one budget across nested commands and sub-/superscripts. Failure
@@ -113,166 +111,9 @@ fn convert_lines(lines: &[&str]) -> Option<Vec<String>> {
     }
     let mut rendered = Vec::with_capacity(lines.len());
     for line in lines {
-        rendered.push(to_unicode(line.trim())?);
+        rendered.push(to_unicode(line)?);
     }
     Some(rendered)
-}
-
-fn single_line_math(trimmed: &str) -> Option<&str> {
-    if !trimmed.starts_with("$$") || !trimmed.ends_with("$$") || trimmed.len() < 5 {
-        return None;
-    }
-    let inner = trimmed[2..trimmed.len() - 2].trim();
-    if inner.is_empty() || inner.contains("$$") {
-        return None;
-    }
-    Some(inner)
-}
-
-fn find_display_close(lines: &[&str], mut index: usize) -> Option<usize> {
-    let mut in_fence = false;
-    let mut marker = '`';
-    let mut count = 0usize;
-    while index < lines.len() {
-        if take_fence(lines[index], &mut in_fence, &mut marker, &mut count) {
-            index += 1;
-            continue;
-        }
-        if !in_fence && !is_indented_code(lines[index]) && lines[index].trim() == "$$" {
-            return Some(index);
-        }
-        index += 1;
-    }
-    None
-}
-
-fn line_text<'a>(source: &'a str, offsets: &[usize], index: usize) -> &'a str {
-    let start = offsets.get(index).copied().unwrap_or(source.len());
-    let mut end = offsets.get(index + 1).copied().unwrap_or(source.len());
-    if start >= source.len() {
-        return "";
-    }
-    end = end.min(source.len());
-    if end > start && source.as_bytes()[end - 1] == b'\n' {
-        end -= 1;
-    }
-    if end > start && source.as_bytes()[end - 1] == b'\r' {
-        end -= 1;
-    }
-    &source[start..end]
-}
-
-fn is_indented_code(line: &str) -> bool {
-    line.starts_with('\t') || line.starts_with("    ")
-}
-
-fn fence_info(line: &str) -> Option<(char, usize, &str)> {
-    let rest = line.trim_start();
-    let indent = line.len() - rest.len();
-    if indent > 3 || rest.is_empty() {
-        return None;
-    }
-    let marker = rest.chars().next()?;
-    if marker != '`' && marker != '~' {
-        return None;
-    }
-    let count = rest.chars().take_while(|ch| *ch == marker).count();
-    if count < 3 {
-        return None;
-    }
-    let info = rest[count..].trim();
-    if marker == '`' && info.contains('`') {
-        return None;
-    }
-    Some((marker, count, info))
-}
-
-fn take_fence(line: &str, in_fence: &mut bool, marker: &mut char, count: &mut usize) -> bool {
-    let Some((ch, len, info)) = fence_info(line) else {
-        return false;
-    };
-    if *in_fence {
-        if ch == *marker && len >= *count && info.is_empty() {
-            *in_fence = false;
-        }
-        return true;
-    }
-    *in_fence = true;
-    *marker = ch;
-    *count = len;
-    true
-}
-
-fn inline_swaps(line: &str) -> Vec<(Range<usize>, String)> {
-    if !line.contains('$') || line.trim() == "$$" {
-        return Vec::new();
-    }
-    let code = code_span_ranges(line);
-    let bytes = line.as_bytes();
-    let mut swaps = Vec::new();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] != b'$' || (index > 0 && bytes[index - 1] == b'\\') {
-            index += 1;
-            continue;
-        }
-        let next_code = code.get(code.partition_point(|r| r.end <= index));
-        if let Some(range) = next_code.filter(|r| r.contains(&index)) {
-            index = range.end;
-            continue;
-        }
-        let delim = if index + 1 < bytes.len() && bytes[index + 1] == b'$' {
-            2
-        } else {
-            1
-        };
-        if index > 0 && bytes[index - 1].is_ascii_alphanumeric() {
-            index += 1;
-            continue;
-        }
-        let body_start = index + delim;
-        let mut cursor = body_start;
-        let mut close = None;
-        while cursor < bytes.len() {
-            if bytes[cursor] == b'$' && bytes[cursor - 1] != b'\\' {
-                let len = if delim == 2 && cursor + 1 < bytes.len() && bytes[cursor + 1] == b'$' {
-                    2
-                } else {
-                    1
-                };
-                if len == delim {
-                    close = Some(cursor);
-                    break;
-                }
-            }
-            cursor += 1;
-        }
-        let Some(close_at) = close else {
-            index += 1;
-            continue;
-        };
-        let end = close_at + delim;
-        if end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
-            index += 1;
-            continue;
-        }
-        if next_code.is_some_and(|r| r.start < end) {
-            index += 1;
-            continue;
-        }
-        let body = &line[body_start..close_at];
-        if !unambiguous_body(body) {
-            index += 1;
-            continue;
-        }
-        if let Some(unicode) = to_unicode(body).filter(|unicode| !unicode.is_empty()) {
-            swaps.push((index..end, unicode));
-            index = end;
-            continue;
-        }
-        index += 1;
-    }
-    swaps
 }
 
 fn unambiguous_body(body: &str) -> bool {
@@ -285,40 +126,6 @@ fn unambiguous_body(body: &str) -> bool {
     !body
         .bytes()
         .all(|byte| byte.is_ascii_digit() || byte == b'.' || byte == b',')
-}
-
-fn code_span_ranges(line: &str) -> Vec<Range<usize>> {
-    let bytes = line.as_bytes();
-    let mut ranges = Vec::new();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if bytes[index] != b'`' {
-            index += 1;
-            continue;
-        }
-        let open = index;
-        while index < bytes.len() && bytes[index] == b'`' {
-            index += 1;
-        }
-        let width = index - open;
-        let mut cursor = index;
-        while cursor < bytes.len() {
-            if bytes[cursor] != b'`' {
-                cursor += 1;
-                continue;
-            }
-            let close = cursor;
-            while cursor < bytes.len() && bytes[cursor] == b'`' {
-                cursor += 1;
-            }
-            if cursor - close == width {
-                ranges.push(open..cursor);
-                index = cursor;
-                break;
-            }
-        }
-    }
-    ranges
 }
 
 fn eat_command(rest: &mut &str, out: &mut String, remaining: usize) -> Option<()> {
@@ -662,18 +469,15 @@ mod tests {
             swaps(r"energy $E = mc^2$ rest"),
             vec![(7..17, "E = mc²".to_string())]
         );
-        let fenced = swaps_by_line("```\n$\\alpha$\n```\n");
-        assert!(fenced.iter().all(|row| row.is_empty()));
+        let fenced = math_lines("~~~\n$\\alpha$\n~~~\n");
+        assert!(!fenced.line(1).has_swaps());
     }
 
     #[test]
     fn dense_inline_math_skips_code_and_indexes_every_swap() {
-        use crate::editor::display_layout::LineConcealments;
         let pair = "`$a^2$` $x^2$ ";
         let source = pair.repeat(10_000);
-        let line = LineConcealments::empty(&source)
-            .with_swaps(swaps_by_line(&source))
-            .line(0);
+        let line = math_lines(&source).line(0);
         for start in (0..source.len()).step_by(pair.len()) {
             assert!(line.swap_at(start + 1).is_none());
             assert!(line.swap_at(start + 8).is_some());
@@ -702,6 +506,13 @@ mod tests {
         let single = find_blocks("$$E = mc^2$$\n");
         assert_eq!(single[0].lines, 0..1);
         assert!(find_blocks("see $$E = mc^2$$ now\n").is_empty());
+        assert!(find_blocks("`literal\n$$E = mc^2$$\nend`").is_empty());
+        assert!(find_blocks("<pre>\n$$E = mc^2$$\n</pre>").is_empty());
+        let pair = find_blocks("$$x^2$$\r\n\r\n$$\r\ny^2\r\n$$\r\n");
+        assert_eq!(
+            pair.iter().map(|b| b.lines.clone()).collect::<Vec<_>>(),
+            [0..1, 2..5]
+        );
         assert!(find_blocks("$$\n\\notacommand\n$$\n").is_empty());
         assert!(find_blocks("$$\nE = mc^2\n").is_empty());
         assert!(find_blocks("```\n$$\nE = mc^2\n$$\n```\n").is_empty());
@@ -710,8 +521,20 @@ mod tests {
         assert!(render(&["E = mc²".into()], 0).is_empty());
     }
 
+    fn math_lines(source: &str) -> std::sync::Arc<crate::editor::display_layout::LineConcealments> {
+        let editor = markdown_editor(source, true);
+        editor.markdown_line_concealments(editor.window()).unwrap()
+    }
+
     fn swaps(source: &str) -> Vec<(Range<usize>, String)> {
-        swaps_by_line(source).into_iter().next().unwrap_or_default()
+        let line = math_lines(source).line(0);
+        source
+            .match_indices('$')
+            .filter_map(|(byte, _)| {
+                let swap = line.swap_at(byte)?;
+                Some((swap.bytes.clone(), swap.text.clone()))
+            })
+            .collect()
     }
 
     fn markdown_editor(source: &str, math: bool) -> Editor {
@@ -749,6 +572,27 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[tokio::test]
+    async fn math_renders_in_link_labels_but_not_destinations_or_literal_code() {
+        let source = "intro\n[guide $a^2$](https://example.com/$x^2$)\n\
+            `code\n$y^2$\nend` $b^2$\nSee <kbd>$z^2$</kbd>\n";
+        let mut editor = markdown_editor(source, true);
+        for conceal in [true, false] {
+            editor.window_mut().markdown_conceal = Some(conceal);
+            let drawn = screen(&mut editor);
+            assert!(
+                drawn.contains("guide a²") && drawn.contains("b²"),
+                "{drawn}"
+            );
+            assert!(!drawn.contains("x²"), "{drawn}");
+            assert!(
+                drawn.contains("$y^2$") && drawn.contains("$z^2$"),
+                "{drawn}"
+            );
+            assert_eq!(drawn.contains("https://example.com/$x^2$"), !conceal);
+        }
     }
 
     #[tokio::test]

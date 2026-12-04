@@ -27,7 +27,7 @@ mod math;
 #[path = "markdown_mermaid.rs"]
 mod mermaid;
 
-pub(super) use math::swaps_by_line;
+pub(super) use math::inline_formula;
 
 /// Documents larger than this stay in source form, matching Markdown tables.
 pub(super) const MAX_BLOCK_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
