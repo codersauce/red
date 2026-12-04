@@ -32,7 +32,7 @@ use super::display_layout::{Concealment, LineConcealments, LineSegment};
 use super::markdown_tables::MAX_TABLE_DOCUMENT_BYTES;
 use crate::color::Color;
 use crate::theme::{Style, Theme};
-use crate::unicode_utils::{display_width_with_tabs, trim_line_ending};
+use crate::unicode_utils::{display_width, display_width_with_tabs, trim_line_ending};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -468,7 +468,39 @@ struct HtmlSpan {
 
 #[derive(Clone, Debug, Default)]
 struct HtmlLine {
-    spans: Vec<HtmlSpan>,
+    // HTML effects can nest. Ranges within each effect are disjoint, so
+    // even a line with many alternating tags needs only a few lookups.
+    effects: Vec<(HtmlKind, Vec<Range<usize>>)>,
+}
+
+impl HtmlLine {
+    fn new(spans: Vec<HtmlSpan>) -> Self {
+        let mut line = Self::default();
+        for span in spans {
+            let range = span.start..span.end;
+            if let Some((_, ranges)) = line.effects.iter_mut().find(|(kind, _)| *kind == span.kind)
+            {
+                ranges.push(range);
+            } else {
+                line.effects.push((span.kind, vec![range]));
+            }
+        }
+        for (_, ranges) in &mut line.effects {
+            *ranges = super::display_layout::merge_ranges(std::mem::take(ranges));
+        }
+        line
+    }
+
+    fn styles_at(&self, byte: usize, styles: &mut Vec<(HtmlKind, usize)>) {
+        styles.clear();
+        for (kind, ranges) in &self.effects {
+            if let Some(end) = protected_end_at(ranges, byte) {
+                styles.push((*kind, end));
+            }
+        }
+        // Paint nested tags in closing order and highlights over the background.
+        styles.sort_unstable_by_key(|&(kind, end)| (kind == HtmlKind::Mark, end));
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -478,7 +510,9 @@ struct HtmlMap {
 
 impl HtmlMap {
     fn line(&self, index: usize) -> Option<&HtmlLine> {
-        self.lines.get(index).filter(|line| !line.spans.is_empty())
+        self.lines
+            .get(index)
+            .filter(|line| !line.effects.is_empty())
     }
 }
 
@@ -512,7 +546,7 @@ fn record_inline_spans(
             hidden.extend(gaps);
             spans.extend(marks);
         }
-        lines.push(HtmlLine { spans });
+        lines.push(HtmlLine::new(spans));
     }
     HtmlMap { lines }
 }
@@ -710,6 +744,9 @@ fn parse_html_tag(text: &str, start: usize) -> Option<ParsedTag> {
         match (quote, character) {
             (None, '"' | '\'') => quote = Some(character),
             (Some(open), character) if character == open => quote = None,
+            // Another unquoted opener starts a new candidate. Rescanning
+            // the rest of a line of unmatched '<' here would be quadratic.
+            (None, '<') => return None,
             (None, '>') => {
                 end_rel = Some(offset);
                 break;
@@ -911,21 +948,15 @@ fn apply_kbd_style(theme: &Theme, style: &mut Style) {
 
 fn apply_html_styles(
     theme: &Theme,
-    spans: &[HtmlSpan],
-    byte: usize,
+    kinds: impl Iterator<Item = HtmlKind>,
     grapheme: &str,
     cell: &mut super::render_buffer::Cell,
 ) {
     let mut style = cell.style.clone();
     let mut text = grapheme.to_string();
     let mut strike = false;
-    let mut touched = false;
-    for span in spans {
-        if byte < span.start || byte >= span.end {
-            continue;
-        }
-        touched = true;
-        match span.kind {
+    for kind in kinds {
+        match kind {
             HtmlKind::Bold => style.bold = true,
             HtmlKind::Italic => style.italic = true,
             HtmlKind::Underline => style.underline = true,
@@ -941,9 +972,6 @@ fn apply_html_styles(
             HtmlKind::Sup => text = mapped_script(grapheme, true),
             HtmlKind::Br => {}
         }
-    }
-    if !touched {
-        return;
     }
     if strike && !text.contains(STRIKE_OVERLAY) {
         text.push(STRIKE_OVERLAY);
@@ -1083,10 +1111,7 @@ impl super::Editor {
         let x = self.window_to_terminal_x(window, self.gutter_width_for_window(window) + 1);
         let y = self.window_to_terminal_y(window, segment.row);
         let width = self.window_content_width(window);
-        let tab_width = self
-            .indentation_for_buffer_index(window.buffer_index)
-            .shift_width
-            .max(1);
+        let tab_width = self.tab_stops_for_buffer_index(window.buffer_index);
         for gutter in &alert.gutters {
             if gutter.byte > line.len() {
                 continue;
@@ -1160,48 +1185,45 @@ impl super::Editor {
         segment: &LineSegment,
         line: &str,
     ) {
-        if self.markdown_line_revealed(window, segment.line) {
-            return;
-        }
         let Some(html) = self.markdown_html_map(window) else {
             return;
         };
         let Some(styled) = html.line(segment.line) else {
             return;
         };
+        if self.markdown_line_revealed(window, segment.line) {
+            return;
+        }
         let x = self.window_to_terminal_x(window, self.gutter_width_for_window(window) + 1);
         let y = self.window_to_terminal_y(window, segment.row);
         let width = self.window_content_width(window);
-        let tab_width = self
-            .indentation_for_buffer_index(window.buffer_index)
-            .shift_width
-            .max(1);
-        let mut byte = 0;
-        while byte < line.len() {
-            let Some(grapheme) = line[byte..].graphemes(true).next() else {
-                break;
+        let tab_width = self.tab_stops_for_buffer_index(window.buffer_index);
+        let text = &line[segment.start_byte..segment.end_byte];
+        let mut column = segment.start_grapheme_col;
+        let mut styles = Vec::new();
+        for (offset, grapheme) in text.grapheme_indices(true) {
+            let current = column;
+            column += if grapheme == "\t" {
+                tab_width.advance(current)
+            } else {
+                display_width(grapheme)
             };
-            let next = byte + grapheme.len();
-            let covered = styled
-                .spans
-                .iter()
-                .any(|span| byte >= span.start && byte < span.end);
-            if covered {
-                let column = display_width_with_tabs(&line[..byte], tab_width);
-                let on_row = !segment.hides_source_column(column)
-                    && column >= segment.start_col
-                    && column < segment.end_col;
-                if on_row {
-                    let local = segment.visual_offset + segment.visible_columns_before(column);
-                    if local < width {
-                        let pos = y * buffer.width + x + local;
-                        if let Some(cell) = buffer.cells.get_mut(pos) {
-                            apply_html_styles(&self.theme, &styled.spans, byte, grapheme, cell);
-                        }
-                    }
-                }
+            if current < segment.start_col || segment.hides_source_column(current) {
+                continue;
             }
-            byte = next;
+            let local = segment.visual_offset + segment.visible_columns_before(current);
+            if local >= width {
+                break;
+            }
+            styled.styles_at(segment.start_byte + offset, &mut styles);
+            if styles.is_empty() {
+                continue;
+            }
+            let pos = y * buffer.width + x + local;
+            if let Some(cell) = buffer.cells.get_mut(pos) {
+                let kinds = styles.iter().map(|&(kind, _)| kind);
+                apply_html_styles(&self.theme, kinds, grapheme, cell);
+            }
         }
     }
 
@@ -1921,6 +1943,42 @@ tail
         (cell.text.clone(), cell.style.clone())
     }
 
+    #[test]
+    fn unmatched_openers_stop_at_the_next_tag_but_quoted_angles_do_not() {
+        let source = format!(r#"{}<i title="a < b > c">ok</i>"#, "<".repeat(100_000));
+        let (hidden, spans) = scan_html_line(&source, &[]);
+        assert_eq!(hidden.len(), 2);
+        assert_eq!(hidden[0].start, 100_000);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&source[spans[0].start..spans[0].end], "ok");
+    }
+
+    #[tokio::test]
+    async fn long_wrapped_html_uses_the_visible_segments_and_the_buffers_tab_stops() {
+        let source = format!("intro\n界\t\t<b><i>λ{}</i></b>\n", "x".repeat(200_000));
+        let mut editor = markdown_editor("notes.md", &source, 60, 16);
+        editor.config.indentation.vartabstop = Some(vec![4, 8]);
+        editor.indentation = crate::editor::indentation::IndentationRules::new(&editor.config);
+        let mut frame = RenderBuffer::new(60, 16, &Style::default());
+        editor.render(&mut frame).unwrap();
+        let window = editor.window();
+        let x = editor.window_to_terminal_x(window, editor.gutter_width_for_window(window) + 1);
+        let layout = editor.layout_for_window(window);
+        let wrapped: Vec<_> = layout.rows.iter().filter(|s| s.line == 1).collect();
+        assert!(wrapped.len() > 1);
+        for segment in wrapped {
+            let y = editor.window_to_terminal_y(window, segment.row);
+            let col = if segment.first_segment {
+                12
+            } else {
+                segment.visual_offset
+            };
+            let cell = &frame.cells[y * frame.width + x + col];
+            assert_eq!(cell.c, if segment.first_segment { 'λ' } else { 'x' });
+            assert!(cell.style.bold && cell.style.italic);
+        }
+    }
+
     #[tokio::test]
     async fn inline_html_renders_styles_reveal_and_wraps_without_the_tags() {
         let source = "\
@@ -1932,6 +1990,7 @@ See <s>gone</s> here
 See <mark>marked</mark> here
 See <code>code</code> and <kbd>key</kbd> here
 See <sub>h2o</sub> and <sup>n2z</sup> here
+See <sup><sub>2</sub></sup> and <sub><sup>3</sup></sub>
 See <br> break
 See <b><i>both</i></b> nested
 See <b>open only
@@ -2021,6 +2080,7 @@ See <span>plain</span> unknown
 
         let scripts = source_line(source, "See <sub>h2o</sub> and <sup>n2z</sup> here");
         assert_eq!(rows[scripts], "See h₂ₒ and ⁿ²z here");
+        assert_eq!(rows[scripts + 1], "See ² and ₃");
 
         let breaks = source_line(source, "See <br> break");
         assert_eq!(rows[breaks], "See  break");
