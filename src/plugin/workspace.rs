@@ -852,8 +852,10 @@ impl PluginWorkspace {
     }
 
     fn pair_index_for_scroll(&self) -> usize {
-        if self.detail_pairs.is_empty() {
-            return 0;
+        // A paired newline notice can follow added rows with higher
+        // unified indices. Prefer the actual row over an ordered estimate.
+        if let Some(pair) = self.pair_index_for_line(self.detail_scroll) {
+            return pair;
         }
         let mut found = 0;
         for (index, row) in self.detail_pairs.iter().enumerate() {
@@ -962,6 +964,39 @@ impl PluginWorkspace {
             .map(|index| self.line_visual_rows(index, right_width.saturating_sub(gutter).max(1)))
             .unwrap_or(1);
         left.max(right)
+    }
+
+    fn horizontal_end(&self, layout: WorkspaceLayout, paired: bool) -> usize {
+        let Some(document) = &self.model.detail_document else {
+            return 0;
+        };
+        let full = layout.detail_code_width(self.gutter_width());
+        if paired {
+            let Some(line) = document.lines.get(self.detail_cursor) else {
+                return 0;
+            };
+            let side_width = layout
+                .detail
+                .and_then(|rect| paired_pane_widths(rect.width))
+                .map(|(left, right)| match self.detail_side {
+                    DetailSide::Before => left,
+                    DetailSide::After => right,
+                });
+            let spanning = self
+                .pair_index_for_line(self.detail_cursor)
+                .is_some_and(|i| self.detail_pairs[i].span.is_some());
+            let code_width = side_width
+                .filter(|_| !spanning)
+                .map_or(full, |w| w.saturating_sub(self.side_gutter_width()).max(1));
+            return display_width(&line.text).saturating_sub(code_width);
+        }
+        document
+            .lines
+            .iter()
+            .map(|line| display_width(&line.text))
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(full)
     }
 
     fn side_gutter_width(&self) -> usize {
@@ -1440,20 +1475,7 @@ impl PluginWorkspace {
                 self.detail_horizontal = 0;
             }
             "horizontal_end" if self.focus == WorkspaceFocus::Detail && !self.detail_wrap => {
-                let max_width = self
-                    .model
-                    .detail_document
-                    .as_ref()
-                    .and_then(|document| {
-                        document
-                            .lines
-                            .iter()
-                            .map(|line| display_width(&line.text))
-                            .max()
-                    })
-                    .unwrap_or_default();
-                self.detail_horizontal =
-                    max_width.saturating_sub(layout.detail_code_width(self.gutter_width()));
+                self.detail_horizontal = self.horizontal_end(layout, paired_nav);
             }
             _ => {}
         }
@@ -2969,13 +2991,15 @@ fn wrapped_slices(text: &str, width: usize) -> Vec<DisplaySlice> {
         }];
     }
     let mut result = Vec::new();
-    let mut column = 0;
-    while column < display_width(text) {
-        let slice = display_slice(text, column, width.max(1));
+    let mut offset = 0;
+    while offset < text.len() {
+        let mut slice = display_slice(&text[offset..], 0, width.max(1));
         if slice.byte_start == slice.byte_end {
             break;
         }
-        column += display_width(&slice.text).max(1);
+        slice.byte_start += offset;
+        slice.byte_end += offset;
+        offset = slice.byte_end;
         result.push(slice);
     }
     result
@@ -2983,23 +3007,27 @@ fn wrapped_slices(text: &str, width: usize) -> Vec<DisplaySlice> {
 
 fn display_slice(text: &str, start_column: usize, width: usize) -> DisplaySlice {
     let mut column = 0;
+    let mut occupied = 0;
     let mut byte_start = text.len();
     let mut byte_end = text.len();
     let mut output = String::new();
     for (start, grapheme) in text.grapheme_indices(true) {
         let grapheme_width = display_width(grapheme);
         let end_column = column + grapheme_width;
-        if end_column <= start_column {
+        // If scrolling starts inside a wide glyph, omit the partial glyph
+        // instead of displacing the last cell of the requested slice.
+        if column < start_column {
             column = end_column;
             continue;
         }
         if byte_start == text.len() {
             byte_start = start;
         }
-        if display_width(&output) + grapheme_width > width {
+        if occupied + grapheme_width > width {
             break;
         }
         output.push_str(grapheme);
+        occupied += grapheme_width;
         byte_end = start + grapheme.len();
         column = end_column;
     }
@@ -3975,6 +4003,40 @@ mod tests {
                 ..WorkspaceDocument::default()
             }),
             ..WorkspaceModel::default()
+        }
+    }
+
+    #[test]
+    fn paired_horizontal_end_reaches_the_focused_lines_last_character() {
+        assert_eq!(display_slice("界AB", 1, 3).text, "AB");
+        let wrapped = wrapped_slices("界界AB", 3);
+        assert_eq!(wrapped[1].text, "界A");
+        assert_eq!(wrapped[1].byte_start..wrapped[1].byte_end, 3..7);
+        assert_eq!(wrapped[2].text, "B");
+        let mut manager = WorkspaceManager::default();
+        let theme = Theme::default();
+        manager.open(
+            "git".into(),
+            WorkspaceConfig {
+                detail_wrap: false,
+                ..WorkspaceConfig::default()
+            },
+        );
+        let mut model = paired_diff_model();
+        let lines = &mut model.detail_document.as_mut().unwrap().lines;
+        lines[2].text = format!("{}ENDLEFT", "x".repeat(190));
+        lines[3].text = format!("{}ENDRIGHT", "界".repeat(55));
+        manager.update("git", model, &theme);
+        manager.handle_action("focus_detail".into(), 30, 160);
+        for (key, expected) in [("h", "ENDLEFT"), ("l", "ENDRIGHT"), ("v", "ENDLEFT")] {
+            manager.handle_action(key.into(), 30, 160);
+            manager.handle_action("$".into(), 30, 160);
+            let mut frame = RenderBuffer::new(160, 30, &theme.style);
+            manager.render(&mut frame, &theme, PickerIconsConfig::default());
+            assert!(
+                buffer_text(&frame).contains(expected),
+                "{key} failed to show {expected}"
+            );
         }
     }
 

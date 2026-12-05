@@ -91,13 +91,9 @@ fn flush_body(indices: &[usize], lines: &[WorkspaceDocumentLine], rows: &mut Vec
                 rows.push(PairedRow::cells(Some(index), Some(index)));
                 cursor += 1;
             }
-            "removed" => {
-                let removed_start = cursor;
-                cursor = take_kind(indices, lines, cursor, "removed");
-                let added_start = cursor;
-                cursor = take_kind(indices, lines, cursor, "added");
-                let removed = &indices[removed_start..added_start];
-                let added = &indices[added_start..cursor];
+            "removed" | "added" => {
+                let (removed, before_note) = take_run(indices, lines, &mut cursor, "removed");
+                let (added, after_note) = take_run(indices, lines, &mut cursor, "added");
                 let count = removed.len().max(added.len());
                 for offset in 0..count {
                     rows.push(PairedRow::cells(
@@ -105,10 +101,9 @@ fn flush_body(indices: &[usize], lines: &[WorkspaceDocumentLine], rows: &mut Vec
                         added.get(offset).copied(),
                     ));
                 }
-            }
-            "added" => {
-                rows.push(PairedRow::cells(None, Some(index)));
-                cursor += 1;
+                if before_note.is_some() || after_note.is_some() {
+                    rows.push(PairedRow::cells(before_note, after_note));
+                }
             }
             _ => {
                 rows.push(PairedRow::span(index));
@@ -118,22 +113,30 @@ fn flush_body(indices: &[usize], lines: &[WorkspaceDocumentLine], rows: &mut Vec
     }
 }
 
-fn take_kind(
-    indices: &[usize],
+/// Git emits a final-newline notice after the last line of either side.
+/// It annotates that run and does not interrupt replacement pairing.
+fn take_run<'a>(
+    indices: &'a [usize],
     lines: &[WorkspaceDocumentLine],
-    mut cursor: usize,
+    cursor: &mut usize,
     kind: &str,
-) -> usize {
-    while cursor < indices.len() {
-        let Some(line) = lines.get(indices[cursor]) else {
-            break;
-        };
-        if line.kind != kind {
-            break;
-        }
-        cursor += 1;
+) -> (&'a [usize], Option<usize>) {
+    let start = *cursor;
+    while indices
+        .get(*cursor)
+        .is_some_and(|&index| lines[index].kind == kind)
+    {
+        *cursor += 1;
     }
-    cursor
+    let run = &indices[start..*cursor];
+    let marker = indices
+        .get(*cursor)
+        .copied()
+        .filter(|&index| !run.is_empty() && is_newline_marker(&lines[index]));
+    if marker.is_some() {
+        *cursor += 1;
+    }
+    (run, marker)
 }
 
 fn marker_row(index: usize, previous: Option<&WorkspaceDocumentLine>) -> PairedRow {
@@ -239,6 +242,27 @@ mod tests {
                 PairedRow::span(5),
             ]
         );
+    }
+
+    #[test]
+    fn missing_final_newlines_do_not_split_a_replacement() {
+        let lines = [
+            line("hunk", "@@ -1 +1 @@", None, None),
+            line("removed", "old", Some(1), None),
+            line("meta", r"\ No newline at end of file", None, None),
+            line("added", "new", None, Some(1)),
+            line("meta", r"\ No newline at end of file", None, None),
+        ];
+        for (visible, after) in [(&[0, 1, 2, 3, 4][..], Some(4)), (&[0, 1, 2, 3][..], None)] {
+            assert_eq!(
+                pair_visible(&lines, visible),
+                [
+                    PairedRow::span(0),
+                    PairedRow::cells(Some(1), Some(3)),
+                    PairedRow::cells(Some(2), after),
+                ]
+            );
+        }
     }
 
     #[test]
