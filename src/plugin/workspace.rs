@@ -831,12 +831,7 @@ impl PluginWorkspace {
             .iter()
             .filter(|index| **index >= self.detail_scroll)
         {
-            let line = &document.lines[index];
-            let visual_rows = if self.detail_wrap {
-                display_width(&line.text).max(1).div_ceil(code_width.max(1))
-            } else {
-                1
-            };
+            let visual_rows = self.line_visual_rows(index, code_width);
             if remaining < visual_rows {
                 return index;
             }
@@ -938,7 +933,7 @@ impl PluginWorkspace {
             .and_then(|document| document.lines.get(index))
             .map(|line| line.text.as_str())
             .unwrap_or("");
-        display_width(text).max(1).div_ceil(code_width.max(1))
+        wrapped_ranges(text, code_width).count()
     }
 
     fn pair_screen_rows(
@@ -1098,22 +1093,12 @@ impl PluginWorkspace {
             return;
         }
         let code_width = layout.detail_code_width(self.gutter_width());
-        let Some(document) = self.model.detail_document.as_ref() else {
-            return;
-        };
         let occupied = self
             .detail_visible
             .iter()
             .copied()
             .filter(|index| *index >= self.detail_scroll && *index <= self.detail_cursor)
-            .map(|index| {
-                let line = &document.lines[index];
-                if self.detail_wrap {
-                    display_width(&line.text).max(1).div_ceil(code_width)
-                } else {
-                    1
-                }
-            })
+            .map(|index| self.line_visual_rows(index, code_width))
             .sum::<usize>();
         if occupied > visible_rows {
             self.detail_scroll = self.detail_cursor;
@@ -2467,15 +2452,12 @@ fn render_detail_pane(
         if screen_row >= content_height {
             break;
         }
-        let segments = if workspace.detail_wrap {
-            wrapped_slices(&line.text, code_width)
-        } else {
-            vec![display_slice(
-                &line.text,
-                workspace.detail_horizontal,
-                code_width,
-            )]
-        };
+        let segments = detail_line_segments(
+            workspace,
+            &line.text,
+            code_width,
+            content_height - screen_row,
+        );
         for (segment_index, segment) in segments.into_iter().enumerate() {
             if screen_row >= content_height {
                 break;
@@ -2660,7 +2642,12 @@ fn render_paired_columns(
             let Some(line) = document.lines.get(index) else {
                 continue;
             };
-            let segments = detail_line_segments(workspace, &line.text, full_code);
+            let segments = detail_line_segments(
+                workspace,
+                &line.text,
+                full_code,
+                content_height - screen_row,
+            );
             for (segment_index, segment) in segments.into_iter().enumerate() {
                 if screen_row >= content_height {
                     break;
@@ -2697,8 +2684,20 @@ fn render_paired_columns(
             continue;
         }
 
-        let left_segments = paired_cell_segments(workspace, document, row.left, left_code);
-        let right_segments = paired_cell_segments(workspace, document, row.right, right_code);
+        let left_segments = paired_cell_segments(
+            workspace,
+            document,
+            row.left,
+            left_code,
+            content_height - screen_row,
+        );
+        let right_segments = paired_cell_segments(
+            workspace,
+            document,
+            row.right,
+            right_code,
+            content_height - screen_row,
+        );
         let count = left_segments.len().max(right_segments.len()).max(1);
         for segment_index in 0..count {
             if screen_row >= content_height {
@@ -2746,6 +2745,7 @@ fn paired_cell_segments(
     document: &WorkspaceDocument,
     line_index: Option<usize>,
     code_width: usize,
+    max_rows: usize,
 ) -> Vec<DisplaySlice> {
     let Some(text) = line_index
         .and_then(|index| document.lines.get(index))
@@ -2757,16 +2757,17 @@ fn paired_cell_segments(
             byte_end: 0,
         }];
     };
-    detail_line_segments(workspace, text, code_width)
+    detail_line_segments(workspace, text, code_width, max_rows)
 }
 
 fn detail_line_segments(
     workspace: &PluginWorkspace,
     text: &str,
     code_width: usize,
+    max_rows: usize,
 ) -> Vec<DisplaySlice> {
     if workspace.detail_wrap {
-        wrapped_slices(text, code_width)
+        wrapped_slices(text, code_width, max_rows)
     } else {
         vec![display_slice(text, workspace.detail_horizontal, code_width)]
     }
@@ -2982,27 +2983,35 @@ struct DisplaySlice {
     byte_end: usize,
 }
 
-fn wrapped_slices(text: &str, width: usize) -> Vec<DisplaySlice> {
-    if text.is_empty() {
-        return vec![DisplaySlice {
-            text: String::new(),
-            byte_start: 0,
-            byte_end: 0,
-        }];
-    }
-    let mut result = Vec::new();
-    let mut offset = 0;
-    while offset < text.len() {
-        let mut slice = display_slice(&text[offset..], 0, width.max(1));
-        if slice.byte_start == slice.byte_end {
-            break;
+/// Painting, hit testing and scrolling must all use the same row breaks.
+/// A wide grapheme can leave an unused cell at the end of each row.
+fn wrapped_ranges(text: &str, width: usize) -> impl Iterator<Item = Range<usize>> + '_ {
+    let width = width.max(1);
+    let mut graphemes = text.grapheme_indices(true);
+    let mut next = Some((0, 0));
+    std::iter::from_fn(move || {
+        let (start, mut occupied) = next.take()?;
+        for (byte, glyph) in graphemes.by_ref() {
+            let cells = display_width(glyph);
+            if occupied > 0 && occupied + cells > width {
+                next = Some((byte, cells));
+                return Some(start..byte);
+            }
+            occupied += cells;
         }
-        slice.byte_start += offset;
-        slice.byte_end += offset;
-        offset = slice.byte_end;
-        result.push(slice);
-    }
-    result
+        Some(start..text.len())
+    })
+}
+
+fn wrapped_slices(text: &str, width: usize, max_rows: usize) -> Vec<DisplaySlice> {
+    wrapped_ranges(text, width)
+        .take(max_rows)
+        .map(|bytes| DisplaySlice {
+            byte_start: bytes.start,
+            byte_end: bytes.end,
+            text: text[bytes].to_string(),
+        })
+        .collect()
 }
 
 fn display_slice(text: &str, start_column: usize, width: usize) -> DisplaySlice {
@@ -4007,9 +4016,33 @@ mod tests {
     }
 
     #[test]
+    fn wide_continuations_select_their_pair_instead_of_the_newline_notice() {
+        let theme = Theme::default();
+        let mut workspace = PluginWorkspace::new("git".into(), WorkspaceConfig::default());
+        let mut model = paired_diff_model();
+        model.detail_document.as_mut().unwrap().lines = vec![
+            diff_line("hunk", "@@ -1 +1 @@", None, None),
+            diff_line("removed", &"界".repeat(35), Some(1), None),
+            diff_line("added", "after", None, Some(1)),
+            diff_line("meta", r"\ No newline at end of file", None, None),
+        ];
+        workspace.update(model, &theme);
+        workspace.detail_wrap = true;
+        workspace.detail_side = DetailSide::Before;
+        // The hunk occupies row 0. With 35 code cells per side the old
+        // line wraps into 17 + 17 + 1 wide characters on rows 1..=3.
+        workspace.focus_paired_visual(3, 81);
+        assert_eq!(workspace.detail_cursor, 1);
+        assert_eq!(workspace.detail_side, DetailSide::Before);
+        workspace.focus_paired_visual(4, 81);
+        assert_eq!(workspace.detail_cursor, 3);
+        assert_eq!(workspace.detail_side, DetailSide::After);
+    }
+
+    #[test]
     fn paired_horizontal_end_reaches_the_focused_lines_last_character() {
         assert_eq!(display_slice("界AB", 1, 3).text, "AB");
-        let wrapped = wrapped_slices("界界AB", 3);
+        let wrapped = wrapped_slices("界界AB", 3, 3);
         assert_eq!(wrapped[1].text, "界A");
         assert_eq!(wrapped[1].byte_start..wrapped[1].byte_end, 3..7);
         assert_eq!(wrapped[2].text, "B");
