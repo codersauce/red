@@ -28,7 +28,7 @@ use crossterm::{style, QueueableCommand};
 
 use red::assets;
 use red::buffer::Buffer;
-use red::cli::{Args, LanguageCommand, PluginCommand, RootCommand};
+use red::cli::{write_completions, Args, LanguageCommand, PluginCommand, RootCommand};
 use red::cli_style;
 use red::clipboard::{ClipboardProvider as _, SessionClipboard};
 use red::config::{
@@ -44,7 +44,7 @@ use red::logger::Logger;
 use red::lsp::{LspClient, LspManager};
 use red::preferences::PreferencesStore;
 use red::session::{SessionStore, WorkspaceSession};
-use red::theme::{parse_vscode_theme_contents, Theme};
+use red::theme::{parse_vscode_theme_contents, resolved_vscode_theme_json, Theme};
 use red::utils::expand_user_path;
 use red::{log, run_self_check_with_typecheck, LOGGER};
 
@@ -94,6 +94,16 @@ async fn run() -> anyhow::Result<()> {
         );
         let loaded = Config::load_user_file(&Config::path("config.toml"), &args.config_overrides)?;
         cli_style::print_text(&loaded.render_effective_toml());
+        let resolved = resolved_vscode_theme_json(&loaded.config.theme, &Config::config_dir())
+            .map_err(|error| {
+                anyhow::anyhow!("could not resolve theme {}: {error:#}", loaded.config.theme)
+            })?;
+        let json = serde_json::to_string_pretty(&resolved)?;
+        cli_style::print_text(&format!(
+            "# resolved theme {}\n# {}\n",
+            loaded.config.theme,
+            json.replace('\n', "\n# ")
+        ));
         return Ok(());
     }
 
@@ -135,6 +145,10 @@ async fn run() -> anyhow::Result<()> {
         }
         Some(RootCommand::Language(language)) => {
             return run_language_command(&language.command, &args.config_overrides)
+        }
+        Some(RootCommand::Completions(completions)) => {
+            write_completions(completions.shell, &mut std::io::stdout())?;
+            return Ok(());
         }
         None => {}
     }

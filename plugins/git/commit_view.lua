@@ -4,6 +4,7 @@ local git_status = require("status")
 local M = require("controller")
 
 function M.open_commit_view(oid, label)
+    M.stop_range()
     local previous = util.text(red.state.commit_view_process)
     if previous ~= "" then
         red.process.kill(previous)

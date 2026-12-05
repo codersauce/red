@@ -14,6 +14,7 @@ function M.help_menu()
         { id = "wrap", label = "W toggle diff wrapping", kind = "Action" },
         { id = "highlights", label = "H toggle line / smart word highlights", kind = "Action" },
         { id = "select", label = "v select diff lines", kind = "Action" },
+        { id = "range", label = ":GitDiff range · v split columns · p preview side", kind = "Action" },
         { id = "partial", label = "s/u/x line or range · S/U/X hunk", kind = "Staged" },
         { id = "c", label = "c commit", kind = "GitCommit" },
         { id = "f", label = "f fetch", kind = "Action" },

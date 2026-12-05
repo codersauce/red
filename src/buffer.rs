@@ -147,6 +147,9 @@ pub struct Buffer {
     /// Whether the buffer has unsaved changes
     pub dirty: bool,
 
+    /// A display label for generated, read-only text. Never a filesystem path.
+    preview_name: Option<String>,
+
     /// Counts saves, so state tied to "until the next save" can tell one has happened.
     save_generation: u64,
 
@@ -206,6 +209,7 @@ impl Buffer {
             content,
             dirty_revision: 0,
             dirty: false,
+            preview_name: None,
             save_generation: 0,
             pos: (0, 0),
             vtop: 0,
@@ -316,6 +320,40 @@ impl Buffer {
         self.refresh_dirty();
         self.syntax_selection = SyntaxSelection::Off;
         Ok(())
+    }
+
+    /// A display-only buffer whose name is not a file that can be written.
+    pub(crate) fn readonly_text(name: String, text: String) -> Self {
+        let mut buffer = Self::with_content(None, Rope::from_str(&text));
+        buffer.preview_name = Some(name);
+        buffer
+    }
+
+    /// Replaces generated preview text without an undo step or a disk write.
+    pub(crate) fn replace_generated_text(&mut self, text: &str) {
+        self.content = Rope::from_str(text);
+        self.saved_content = Some(self.content.clone());
+        self.undo_history = UndoHistory::default();
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = false;
+        self.dirty_revision = self.revision;
+        let last = self.len();
+        if self.vtop > last {
+            self.vtop = last;
+        }
+        if self.pos.1 > last {
+            self.pos.1 = last;
+        }
+    }
+
+    /// Changes the tab label without attaching a backing file.
+    pub(crate) fn set_display_name(&mut self, name: String) {
+        self.preview_name = Some(name);
+    }
+
+    /// Generated preview text, as opposed to a directory listing.
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.preview_name.is_some()
     }
 
     /// Identity for user-facing buffer lookup, without making directories text documents.
@@ -787,6 +825,7 @@ impl Buffer {
     }
 
     pub(crate) fn write(&mut self, target: Option<&str>, force: bool) -> anyhow::Result<String> {
+        anyhow::ensure!(!self.is_read_only(), "Preview is read-only");
         let new_file_name = target
             .or(self.file.as_deref())
             .ok_or_else(|| anyhow::anyhow!("No file name"))?;
@@ -868,12 +907,15 @@ impl Buffer {
 
     /// Returns the display name used by buffer and status UI.
     pub fn name(&self) -> &str {
-        self.path().unwrap_or("[No Name]")
+        self.preview_name
+            .as_deref()
+            .or_else(|| self.path())
+            .unwrap_or("[No Name]")
     }
 
     /// True when the buffer has never been associated with a file.
     pub fn is_unnamed(&self) -> bool {
-        self.path().is_none()
+        self.path().is_none() && !self.is_read_only()
     }
 
     /// True when the buffer holds no text. Unlike [`Buffer::is_empty`], this
@@ -1044,6 +1086,9 @@ impl Buffer {
 
     /// Applies an already-resolved scalar range beneath the transactional boundary.
     fn replace_char_range_raw(&mut self, start: usize, end: usize, text: &str) {
+        if self.is_read_only() {
+            return;
+        }
         self.content.remove(start..end);
         self.content.insert(start, text);
         self.mark_changed();

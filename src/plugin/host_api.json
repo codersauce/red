@@ -126,6 +126,7 @@
     { "name": "GetBufferText", "lua": "buffers.text", "description": "Read live buffer text in an optional range of lines.", "kind": "request", "signature": "(callback: fn(Json), start_line?: i32, end_line?: i32)", "introduced": "0.1.0" },
     { "name": "GetSelection", "lua": "editor.selection", "description": "Read the current selection.", "kind": "request", "signature": "(callback: fn(Json))", "introduced": "0.1.0" },
     { "name": "GetAgentContext", "lua": "agent.context", "description": "Get editor context for the agent.", "kind": "request", "signature": "(callback: fn(Json))", "introduced": "0.2.0" },
+    { "name": "OpenReadonlySplit", "lua": "buffers.readonly_split", "description": "Open or refresh a read-only preview split with a stable key, content and an optional zero-based line.", "kind": "request", "signature": "(callback: fn(Json), preview: Json)", "introduced": "0.23.0" },
     { "name": "OpenScratchBuffer", "lua": "buffers.scratch", "description": "Open an editable scratch buffer with local commands.", "kind": "request", "signature": "(callback: fn(Json), name: String, text: String, commands?: Json)", "introduced": "0.1.0" },
     { "name": "GetConfig", "lua": "config.read", "description": "Read configuration, optionally selecting a single key.", "kind": "request", "signature": "(callback: fn(Json), key?: String)", "introduced": "0.1.0" },
     { "name": "GetStorage", "lua": "storage.read", "description": "Read a saved value in the calling plugin's namespace.", "kind": "request", "signature": "(callback: fn(Json), key: String)", "introduced": "0.1.0" },
@@ -199,7 +200,7 @@
     "window:focused": {},
     "window:layout_changed": {},
     "window_bar:action:<id>": {"action": "string"},
-    "workspace:event:<id>": {"action": "string", "detail_index": "integer", "detail_line": "table?", "detail_selection": "integer[]?", "focus": "string", "row": "table?"},
+    "workspace:event:<id>": {"action": "string", "detail_index": "integer", "detail_layout": "'unified'|'paired'", "detail_side": "'before'|'after'", "detail_line": "table?", "detail_selection": "integer[]?", "focus": "string", "row": "table?"},
     "workspace_search:first_match": {"item": "table", "request_id": "integer"}
   },
   "lua_helpers": [

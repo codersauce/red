@@ -47,7 +47,7 @@ both the config file and the embedded defaults:
 
 ```shell
 red -c theme=onedark.json -c languages.rust.indent_width=2 src/main.rs
-red --print-config
+red --print-config          # effective config, then the resolved theme
 ```
 
 ## Updating Red
@@ -489,6 +489,14 @@ or discard the current changed line or selection; uppercase `S`, `U`, and `X`
 apply the same operation to the current hunk. Destructive actions remain
 confirmation-gated.
 
+`:GitDiff <range>` opens this workspace on a commit range. `cached` and
+`staged` show the index. `working` shows unstaged changes. A revision such as
+`HEAD~2` or `main..feature`, or two revisions, selects that comparison. Paths
+follow `--`, as in `:GitDiff HEAD~2 -- src/lib.rs`. `q` returns to the
+working-tree list. In a range, `v` toggles old and new columns and `h` / `l`
+move between them. `p` opens the focused side in a read-only split. `:q`
+from either window returns to the diff.
+
 ## Agent workflow
 
 Agent features require Codex CLI 0.144.1 or newer and a completed `codex login`.
@@ -651,7 +659,7 @@ Run `red --runtime-files` to list every visible plugin and theme. Eject a
 bundled asset to customize it:
 
 ```shell
-red --eject plugins/fidget.hk
+red --eject plugins/fidget.lua
 red --eject themes/red.json
 ```
 
@@ -660,6 +668,26 @@ assets with the same filename. An ejected copy continues to shadow future
 bundled updates until it is removed. Read the
 [plugin system guide](PLUGIN_SYSTEM.md) for runtime details.
 
+A theme can inherit another theme with `extends`. Red resolves the parent
+like any other theme file: a file in your config directory wins, then
+`$RED_RUNTIME`, then the bundled theme. `colors` merge one key at a time.
+`tokenColors` are appended, so a rule in the child overrides the same scope
+from the parent. `type` is kept from the parent unless the child sets it.
+Inheritance follows at most four parents. A cycle names the file chain, for
+example `a.json → b.json → a.json`.
+
+```json
+{
+  "name": "my-red",
+  "extends": "red.json",
+  "colors": { "editor.background": "#FFFFFF" }
+}
+```
+
+`red --print-config` prints the effective configuration, then the resolved
+theme JSON with `extends` already merged. The JSON appears as TOML comments
+so you can still load the output as a configuration file.
+
 ## Command-line reference
 
 ```text
@@ -667,6 +695,8 @@ red [files...]              # open one or more files
 red -r <path>               # set the working directory root
 red -c 'wrap = false'       # inline TOML override; repeatable
 red --version               # print the installed version
+red --print-config          # print effective config and the resolved theme
+red completions <shell>     # bash, zsh, fish, powershell, or elvish
 red --runtime-files         # list visible plugins/themes and their sources
 red --eject <asset>         # copy a bundled plugin/theme into your config dir
 red --agent-check           # report Codex integration prerequisites

@@ -53,6 +53,7 @@ impl Services {
                 | "DisplayColumnToCharIndex"
                 | "SetCursorPosition"
                 | "OpenBufferById"
+                | "OpenReadonlySplit"
                 | "DocumentSnapshot"
                 | "DocumentApply"
                 | "DocumentUndo"

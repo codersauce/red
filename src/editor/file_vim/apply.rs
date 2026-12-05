@@ -20,6 +20,18 @@ impl Editor {
         if !op.is_current(self.file_version()) {
             return Ok(HostOutcome::Rejected);
         }
+        if self.current_buffer().is_read_only()
+            && matches!(
+                op.kind,
+                OperationKind::Edit { .. }
+                    | OperationKind::Transform { .. }
+                    | OperationKind::History { .. }
+                    | OperationKind::Host { .. }
+            )
+        {
+            self.set_legacy_message(Some("Preview is read-only".into()));
+            return Ok(HostOutcome::Rejected);
+        }
         if let OperationKind::Host { command, count } = op.kind {
             let Some(change) = self
                 .last_semantic_change

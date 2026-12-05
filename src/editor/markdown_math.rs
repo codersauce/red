@@ -1,0 +1,636 @@
+//! LaTeX delimiters drawn as Unicode.
+//!
+//! The mapping is original. Inline `$...$` becomes a concealment swap.
+//! A `$$` block becomes rendered rows. Unknown commands stay as source.
+
+use std::ops::Range;
+
+use super::{BlockRow, BlockSpec};
+use crate::unicode_utils::truncate_display_width;
+
+/// Only standalone display formulas reserve rows. The Markdown parser
+/// excludes link destinations, code spans, fences and raw HTML blocks.
+pub(super) fn find_blocks(text: &str) -> Vec<BlockSpec> {
+    use pulldown_cmark::{Event, Options, Parser};
+
+    if !text.contains("$$") {
+        return Vec::new();
+    }
+    let lines: Vec<_> = text.lines().map(str::trim).collect();
+    let mut blocks = Vec::new();
+    let mut line = 0;
+    let mut offset = 0;
+    for (event, range) in Parser::new_ext(text, Options::ENABLE_MATH).into_offset_iter() {
+        let Event::DisplayMath(body) = event else {
+            continue;
+        };
+        line += text[offset..range.start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let first = line;
+        let formula = &text[range.clone()];
+        line += formula.bytes().filter(|&b| b == b'\n').count();
+        offset = range.end;
+        let rendered = if first == line && lines[first] == formula {
+            to_unicode(body.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| vec![s])
+        } else if first < line && lines[first] == "$$" && lines[line] == "$$" {
+            convert_lines(&lines[first + 1..line])
+        } else {
+            None
+        };
+        if let Some(rows) = rendered {
+            blocks.push(BlockSpec::math(first..line + 1, rows));
+        }
+    }
+    blocks
+}
+
+pub(super) fn render(lines: &[String], width: usize) -> Vec<BlockRow> {
+    if width == 0 {
+        return Vec::new();
+    }
+    lines
+        .iter()
+        .map(|line| BlockRow::plain(truncate_display_width(line, width)))
+        .collect()
+}
+
+/// The caller supplies an actual Markdown math event and its source bytes.
+pub(in crate::editor) fn inline_formula(
+    source: &str,
+    range: &Range<usize>,
+    body: &str,
+) -> Option<String> {
+    let bytes = source.as_bytes();
+    if bytes[..range.start]
+        .last()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        || bytes.get(range.end).is_some_and(u8::is_ascii_alphanumeric)
+        || source[range.clone()].contains(['\n', '\r'])
+        || !unambiguous_body(body)
+    {
+        return None;
+    }
+    to_unicode(body).filter(|s| !s.is_empty())
+}
+
+// Share one budget across nested commands and sub-/superscripts. Failure
+// propagates to the outermost delimiter so the entire formula stays raw.
+const MAX_MATH_DEPTH: usize = 24;
+
+pub(super) fn to_unicode(input: &str) -> Option<String> {
+    convert(input, MAX_MATH_DEPTH)
+}
+
+fn convert(input: &str, budget: usize) -> Option<String> {
+    let remaining = budget.checked_sub(1)?;
+    let mut out = String::new();
+    let mut rest = input;
+    while !rest.is_empty() {
+        if rest.starts_with('\\') {
+            eat_command(&mut rest, &mut out, remaining)?;
+            continue;
+        }
+        if rest.starts_with('^') || rest.starts_with('_') {
+            eat_script(&mut rest, &mut out, remaining)?;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    Some(out)
+}
+
+fn convert_lines(lines: &[&str]) -> Option<Vec<String>> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut rendered = Vec::with_capacity(lines.len());
+    for line in lines {
+        rendered.push(to_unicode(line)?);
+    }
+    Some(rendered)
+}
+
+fn unambiguous_body(body: &str) -> bool {
+    if body.is_empty()
+        || body.chars().next().is_some_and(char::is_whitespace)
+        || body.chars().next_back().is_some_and(char::is_whitespace)
+    {
+        return false;
+    }
+    !body
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.' || byte == b',')
+}
+
+fn eat_command(rest: &mut &str, out: &mut String, remaining: usize) -> Option<()> {
+    let after = &rest[1..];
+    let ch = after.chars().next()?;
+    if !ch.is_ascii_alphabetic() {
+        let replacement = match ch {
+            ',' | ';' | ':' => " ",
+            '!' => "",
+            '{' => "{",
+            '}' => "}",
+            '|' => "‖",
+            _ => return None,
+        };
+        out.push_str(replacement);
+        *rest = &after[ch.len_utf8()..];
+        return Some(());
+    }
+    let name_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let name = &after[..name_len];
+    *rest = &after[name_len..];
+    match name {
+        "frac" => {
+            let numerator = convert(parse_braced(rest)?, remaining)?;
+            let denominator = convert(parse_braced(rest)?, remaining)?;
+            // A following script belongs to the whole fraction.
+            let scripted = rest.trim_start().starts_with(['^', '_']);
+            if scripted {
+                out.push('(');
+            }
+            out.push_str(&wrap_part(&numerator));
+            out.push('/');
+            out.push_str(&wrap_part(&denominator));
+            if scripted {
+                out.push(')');
+            }
+        }
+        "binom" => {
+            let n = convert(parse_braced(rest)?, remaining)?;
+            let k = convert(parse_braced(rest)?, remaining)?;
+            out.push_str("C(");
+            out.push_str(&n);
+            out.push(',');
+            out.push_str(&k);
+            out.push(')');
+        }
+        "sqrt" => {
+            let inner = convert(parse_braced(rest)?, remaining)?;
+            out.push_str("√(");
+            out.push_str(&inner);
+            out.push(')');
+        }
+        "text" | "mathrm" | "mathbf" => {
+            out.push_str(&convert(parse_braced(rest)?, remaining)?);
+        }
+        "left" | "right" => emit_delimiter(rest, out)?,
+        _ => out.push_str(symbol(name)?),
+    }
+    Some(())
+}
+
+fn eat_script(rest: &mut &str, out: &mut String, remaining: usize) -> Option<()> {
+    let superscript = rest.starts_with('^');
+    *rest = &rest[1..];
+    if rest.is_empty() {
+        out.push(if superscript { '^' } else { '_' });
+        return Some(());
+    }
+    let converted = take_group(rest, remaining)?;
+    if let Some(mapped) = map_script(&converted, superscript) {
+        out.push_str(&mapped);
+        return Some(());
+    }
+    out.push(if superscript { '^' } else { '_' });
+    out.push('(');
+    out.push_str(&converted);
+    out.push(')');
+    Some(())
+}
+
+fn take_group(rest: &mut &str, remaining: usize) -> Option<String> {
+    if rest.starts_with('{') {
+        return convert(parse_braced(rest)?, remaining);
+    }
+    if rest.starts_with('\\') {
+        let mut command = String::new();
+        eat_command(rest, &mut command, remaining.checked_sub(1)?)?;
+        return Some(command);
+    }
+    let ch = rest.chars().next()?;
+    *rest = &rest[ch.len_utf8()..];
+    Some(ch.to_string())
+}
+
+fn parse_braced<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    if !rest.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut escaped = false;
+    for (index, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let inner = &rest[1..index];
+                    *rest = &rest[index + 1..];
+                    return Some(inner);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// TeX's sizing commands keep their visible delimiter. Only
+/// the bare dot is invisible. An unsupported delimiter stays as source.
+fn emit_delimiter(rest: &mut &str, out: &mut String) -> Option<()> {
+    let mut chars = rest.trim_start().chars();
+    match chars.next()? {
+        '.' => {}
+        ch @ ('(' | ')' | '[' | ']' | '{' | '}' | '|' | '/') => out.push(ch),
+        '\\' => match chars.next()? {
+            ch @ ('{' | '}') => out.push(ch),
+            '|' => out.push('‖'),
+            _ => return None,
+        },
+        _ => return None,
+    }
+    *rest = chars.as_str();
+    Some(())
+}
+
+fn wrap_part(text: &str) -> String {
+    if text.chars().any(|ch| {
+        matches!(
+            ch,
+            '+' | '-' | '−' | '=' | ' ' | '<' | '>' | '/' | '*' | '×' | '·' | '±' | '∓'
+        )
+    }) {
+        format!("({text})")
+    } else {
+        text.to_string()
+    }
+}
+
+fn map_script(text: &str, superscript: bool) -> Option<String> {
+    let mut out = String::new();
+    for ch in text.chars() {
+        out.push(script_char(ch, superscript)?);
+    }
+    Some(out)
+}
+
+fn script_char(ch: char, superscript: bool) -> Option<char> {
+    if superscript {
+        return Some(match ch {
+            '0' => '⁰',
+            '1' => '¹',
+            '2' => '²',
+            '3' => '³',
+            '4' => '⁴',
+            '5' => '⁵',
+            '6' => '⁶',
+            '7' => '⁷',
+            '8' => '⁸',
+            '9' => '⁹',
+            '+' => '⁺',
+            '-' => '⁻',
+            '=' => '⁼',
+            '(' => '⁽',
+            ')' => '⁾',
+            'n' => 'ⁿ',
+            'i' => 'ⁱ',
+            _ => return None,
+        });
+    }
+    Some(match ch {
+        '0' => '₀',
+        '1' => '₁',
+        '2' => '₂',
+        '3' => '₃',
+        '4' => '₄',
+        '5' => '₅',
+        '6' => '₆',
+        '7' => '₇',
+        '8' => '₈',
+        '9' => '₉',
+        '+' => '₊',
+        '-' => '₋',
+        '=' => '₌',
+        '(' => '₍',
+        ')' => '₎',
+        'n' => 'ₙ',
+        'i' => 'ᵢ',
+        _ => return None,
+    })
+}
+
+fn symbol(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "alpha" => "α",
+        "beta" => "β",
+        "gamma" => "γ",
+        "delta" => "δ",
+        "Delta" => "Δ",
+        "epsilon" => "ε",
+        "zeta" => "ζ",
+        "eta" => "η",
+        "theta" => "θ",
+        "kappa" => "κ",
+        "lambda" => "λ",
+        "mu" => "μ",
+        "nu" => "ν",
+        "xi" => "ξ",
+        "pi" => "π",
+        "rho" => "ρ",
+        "sigma" => "σ",
+        "tau" => "τ",
+        "phi" => "φ",
+        "chi" => "χ",
+        "psi" => "ψ",
+        "Psi" => "Ψ",
+        "omega" => "ω",
+        "Omega" => "Ω",
+        "infty" => "∞",
+        "times" => "×",
+        "cdot" => "·",
+        "pm" => "±",
+        "mp" => "∓",
+        "leq" | "le" => "≤",
+        "geq" | "ge" => "≥",
+        "neq" | "ne" => "≠",
+        "approx" => "≈",
+        "equiv" => "≡",
+        "sim" => "∼",
+        "rightarrow" | "to" => "→",
+        "leftarrow" => "←",
+        "Rightarrow" => "⇒",
+        "sum" => "∑",
+        "int" => "∫",
+        "prod" => "∏",
+        "partial" => "∂",
+        "nabla" => "∇",
+        "in" => "∈",
+        "forall" => "∀",
+        "exists" => "∃",
+        "ldots" | "dots" => "…",
+        "cdots" => "⋯",
+        "quad" => " ",
+        "qquad" => "  ",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        buffer::Buffer,
+        config::Config,
+        editor::{render_buffer::RenderBuffer, Action, Editor},
+        test_utils::EditorTestExt,
+        theme::Theme,
+        unicode_utils::display_width,
+    };
+
+    #[test]
+    fn unicode_maps_scripts_symbols_and_fractions() {
+        assert_eq!(to_unicode("E = mc^2").as_deref(), Some("E = mc²"));
+        assert_eq!(to_unicode("mc^{2}").as_deref(), Some("mc²"));
+        assert_eq!(to_unicode(r"\alpha").as_deref(), Some("α"));
+        assert_eq!(to_unicode(r"\frac{1}{2}").as_deref(), Some("1/2"));
+        assert_eq!(to_unicode(r"\frac{a+b}{c}").as_deref(), Some("(a+b)/c"));
+        assert_eq!(to_unicode(r"\sqrt{x}").as_deref(), Some("√(x)"));
+        assert_eq!(to_unicode(r"\binom{n}{k}").as_deref(), Some("C(n,k)"));
+        assert!(to_unicode(r"\notacommand").is_none());
+    }
+
+    #[test]
+    fn sizing_commands_keep_visible_delimiters_and_group_scripted_fractions() {
+        for (source, expected) in [
+            (r"\left(x+1\right)^2", "(x+1)²"),
+            (r"\left|x\right|", "|x|"),
+            (r"\left\|x\right\|", "‖x‖"),
+            (r"\left\{x\right\}", "{x}"),
+            (r"\left [a+b\right ]", "[a+b]"),
+            (r"\left.x^2\right|_0", "x²|₀"),
+            (r"\frac{x}{y}^2", "(x/y)²"),
+            (r"\frac{1}{b\cdot\alpha}", "1/(b·α)"),
+        ] {
+            assert_eq!(to_unicode(source).as_deref(), Some(expected), "{source}");
+        }
+        assert_eq!(to_unicode(r"\left\unknown x\right)"), None);
+    }
+
+    #[test]
+    fn unambiguous_delimiters_and_code_spans() {
+        assert!(swaps("$5 and $6").is_empty());
+        assert!(swaps("$20$").is_empty());
+        assert!(swaps("price$x$more").is_empty());
+        assert!(swaps("$$").is_empty());
+        assert_eq!(swaps("($x$)"), vec![(1..4, "x".to_string())]);
+        assert!(swaps("`$x$`").is_empty());
+        assert_eq!(
+            swaps(r"energy $E = mc^2$ rest"),
+            vec![(7..17, "E = mc²".to_string())]
+        );
+        let fenced = math_lines("~~~\n$\\alpha$\n~~~\n");
+        assert!(!fenced.line(1).has_swaps());
+    }
+
+    #[test]
+    fn dense_inline_math_skips_code_and_indexes_every_swap() {
+        let pair = "`$a^2$` $x^2$ ";
+        let source = pair.repeat(10_000);
+        let line = math_lines(&source).line(0);
+        for start in (0..source.len()).step_by(pair.len()) {
+            assert!(line.swap_at(start + 1).is_none());
+            assert!(line.swap_at(start + 8).is_some());
+        }
+    }
+
+    #[test]
+    fn excessive_command_and_script_nesting_keeps_the_whole_formula_raw() {
+        let deep = format!("{}x{}", r"\sqrt{".repeat(12_000), "}".repeat(12_000));
+        assert!(to_unicode(&deep).is_none());
+        assert!(swaps(&format!("${deep}$")).is_empty());
+        let mixed = format!("{}2{}", r"n^{\sqrt{".repeat(20), "}}".repeat(20));
+        assert!(find_blocks(&format!("$$\n{mixed}\n$$")).is_empty());
+        assert_eq!(to_unicode(r"\sqrt{x^2}").as_deref(), Some("√(x²)"));
+    }
+
+    #[test]
+    fn display_math_is_a_block_and_unknown_commands_stay_source() {
+        let blocks = find_blocks("$$\nE = mc^2\n$$\nafter\n");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].lines, 0..3);
+        assert_eq!(
+            blocks[0].math.as_deref(),
+            Some(&[String::from("E = mc²")][..])
+        );
+        let single = find_blocks("$$E = mc^2$$\n");
+        assert_eq!(single[0].lines, 0..1);
+        assert!(find_blocks("see $$E = mc^2$$ now\n").is_empty());
+        assert!(find_blocks("`literal\n$$E = mc^2$$\nend`").is_empty());
+        assert!(find_blocks("<pre>\n$$E = mc^2$$\n</pre>").is_empty());
+        let pair = find_blocks("$$x^2$$\r\n\r\n$$\r\ny^2\r\n$$\r\n");
+        assert_eq!(
+            pair.iter().map(|b| b.lines.clone()).collect::<Vec<_>>(),
+            [0..1, 2..5]
+        );
+        assert!(find_blocks("$$\n\\notacommand\n$$\n").is_empty());
+        assert!(find_blocks("$$\nE = mc^2\n").is_empty());
+        assert!(find_blocks("```\n$$\nE = mc^2\n$$\n```\n").is_empty());
+        let rows = render(&["E = mc²".into()], 4);
+        assert!(display_width(&rows[0].text()) <= 4);
+        assert!(render(&["E = mc²".into()], 0).is_empty());
+    }
+
+    fn math_lines(source: &str) -> std::sync::Arc<crate::editor::display_layout::LineConcealments> {
+        let editor = markdown_editor(source, true);
+        editor.markdown_line_concealments(editor.window()).unwrap()
+    }
+
+    fn swaps(source: &str) -> Vec<(Range<usize>, String)> {
+        let line = math_lines(source).line(0);
+        source
+            .match_indices('$')
+            .filter_map(|(byte, _)| {
+                let swap = line.swap_at(byte)?;
+                Some((swap.bytes.clone(), swap.text.clone()))
+            })
+            .collect()
+    }
+
+    fn markdown_editor(source: &str, math: bool) -> Editor {
+        let mut config: Config = toml::from_str(include_str!("../../default_config.toml")).unwrap();
+        config.lsp.servers.clear();
+        config.clipboard.enabled = false;
+        config.scrolloff = Some(0);
+        if math {
+            config.markdown_math = Some(true);
+        }
+        let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
+        let mut editor = Editor::with_size(
+            lsp,
+            72,
+            24,
+            config,
+            Theme::default(),
+            vec![Buffer::new(Some("notes.md".into()), source.into())],
+        )
+        .unwrap();
+        editor.test_disable_terminal_output();
+        editor
+    }
+
+    fn screen(editor: &mut Editor) -> String {
+        let mut frame = RenderBuffer::new(72, 24, &Theme::default().style);
+        editor.render(&mut frame).unwrap();
+        frame
+            .cells
+            .chunks(frame.width)
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn math_renders_in_link_labels_but_not_destinations_or_literal_code() {
+        let source = "intro\n[guide $a^2$](https://example.com/$x^2$)\n\
+            `code\n$y^2$\nend` $b^2$\nSee <kbd>$z^2$</kbd>\n";
+        let mut editor = markdown_editor(source, true);
+        for conceal in [true, false] {
+            editor.window_mut().markdown_conceal = Some(conceal);
+            let drawn = screen(&mut editor);
+            assert!(
+                drawn.contains("guide a²") && drawn.contains("b²"),
+                "{drawn}"
+            );
+            assert!(!drawn.contains("x²"), "{drawn}");
+            assert!(
+                drawn.contains("$y^2$") && drawn.contains("$z^2$"),
+                "{drawn}"
+            );
+            assert_eq!(drawn.contains("https://example.com/$x^2$"), !conceal);
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_math_renders_reveals_and_toggles() {
+        let source = "energy $E = mc^2$ rest\n";
+        let mut editor = markdown_editor(source, true);
+        let before = editor.test_buffer_contents();
+        let drawn = screen(&mut editor);
+        assert!(drawn.contains("E = mc²"), "{drawn}");
+        assert!(!drawn.contains("$E"), "{drawn}");
+        assert_eq!(editor.test_buffer_contents(), before);
+        assert!(editor.test_undo_tree().is_empty());
+
+        editor.window_mut().cx = 7;
+        let revealed = screen(&mut editor);
+        assert!(revealed.contains("$E = mc^2$"), "{revealed}");
+
+        editor
+            .test_execute_action(Action::ToggleMarkdownMath)
+            .await
+            .unwrap();
+        let off = screen(&mut editor);
+        assert!(off.contains("$E"), "{off}");
+        assert!(!off.contains('²'), "{off}");
+        assert_eq!(editor.test_buffer_contents(), before);
+        assert!(editor.test_undo_tree().is_empty());
+    }
+
+    #[test]
+    fn math_stays_source_when_the_setting_is_off() {
+        let mut editor = markdown_editor("energy $E = mc^2$ rest\n", false);
+        let drawn = screen(&mut editor);
+        assert!(drawn.contains("$E"), "{drawn}");
+        assert!(drawn.contains('^'), "{drawn}");
+        assert!(!drawn.contains('²'), "{drawn}");
+    }
+
+    #[tokio::test]
+    async fn display_math_is_a_block_until_the_cursor_or_toggle() {
+        let source = "$$\nE = mc^2\n$$\nafter\n";
+        let mut editor = markdown_editor(source, true);
+        let before = editor.test_buffer_contents();
+        editor.window_mut().cy = 3;
+        editor.window_mut().vtop = 0;
+        let drawn = screen(&mut editor);
+        assert!(drawn.contains('²'), "{drawn}");
+        assert!(!drawn.contains("$$"), "{drawn}");
+        assert_eq!(editor.test_buffer_contents(), before);
+        assert!(editor.test_undo_tree().is_empty());
+
+        editor.test_execute_action(Action::MoveUp).await.unwrap();
+        assert_eq!(editor.test_buffer_line(), 0);
+        let revealed = screen(&mut editor);
+        assert!(revealed.contains("$$"), "{revealed}");
+        assert!(revealed.contains("E = mc^2"), "{revealed}");
+
+        editor.window_mut().cy = 3;
+        editor.window_mut().vtop = 0;
+        editor
+            .test_execute_action(Action::ToggleMarkdownMath)
+            .await
+            .unwrap();
+        let off = screen(&mut editor);
+        assert!(off.contains("$$"), "{off}");
+        assert!(off.contains("mc^2"), "{off}");
+        assert_eq!(editor.test_buffer_contents(), before);
+        assert!(editor.test_undo_tree().is_empty());
+    }
+}

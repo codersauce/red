@@ -251,6 +251,7 @@ function M.apply_hunk_check_finished(event)
 end
 
 function M.deactivate()
+    M.stop_range()
     M.cancel_status()
     M.cancel_detail_timer()
     for _, job in ipairs(red.state.operation_jobs) do

@@ -299,6 +299,15 @@ named_requests! {
             submit_command: Option<String>,
             cancel_command: Option<String>,
         },
+        OpenReadonlySplit {
+            request_id: RequestId,
+            key: String,
+            name: String,
+            text: String,
+            line: usize,
+            syntax: Option<String>,
+            side: Option<String>,
+        },
         CloseScratchBuffer {
             buffer_index: usize,
         },

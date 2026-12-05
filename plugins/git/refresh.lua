@@ -54,6 +54,7 @@ red.command {
 }
 
 function M.close_dashboard()
+    M.stop_range()
     M.cancel_detail_timer()
     local commit_process = util.text(red.state.commit_view_process)
     if commit_process ~= "" then
@@ -455,7 +456,7 @@ function M.update_status(output, forced)
     local safe_sync_pending = red.state.safe_sync_pending
     if changed or forced then
         M.render_dashboard()
-        if red.state.dashboard_open and red.state.commit_view_oid == "" then
+        if red.state.dashboard_open and red.state.commit_view_oid == "" and not red.state.range then
             M.refresh_stats()
         end
     end
@@ -472,7 +473,7 @@ function M.update_status(output, forced)
 end
 
 function M.refresh_selected_detail(render_loading)
-    if not red.state.dashboard_open or red.state.detail_suppressed then
+    if not red.state.dashboard_open or red.state.detail_suppressed or red.state.range then
         return
     end
     local path = util.text(red.state.detail_path)

@@ -195,11 +195,27 @@ pub(super) struct Probe {
     pub cell_height: u16,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CssUnit {
+    Px,
+    Percent,
+}
+
+/// A `width` or `height` attribute. Pixels are CSS pixels; percent is of the
+/// window columns or of `markdown_image_max_height`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CssLength {
+    value: u32,
+    unit: CssUnit,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ImageRef {
     pub alt: String,
     pub target: String,
     source: ImageSource,
+    width: Option<CssLength>,
+    height: Option<CssLength>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -552,16 +568,41 @@ impl ImageRuntime {
             };
             self.paints.insert((id, line), paint);
             let (cols, image_rows, placeholder) = match (&pixels, presentation) {
-                (Some(image), ImagePresentation::Halfblocks | ImagePresentation::Graphics(_)) => {
-                    let (cols, image_rows) =
-                        image_cell_grid(image.width, image.height, width, max_rows, self.cell);
+                (Some(decoded), ImagePresentation::Halfblocks | ImagePresentation::Graphics(_)) => {
+                    let (cols, image_rows) = sized_cell_grid(
+                        decoded.width,
+                        decoded.height,
+                        image.width,
+                        image.height,
+                        width,
+                        max_rows,
+                        self.cell,
+                    );
                     if cols == 0 || image_rows == 0 {
                         (1, 1, true)
                     } else {
                         (cols, image_rows, false)
                     }
                 }
-                _ => (1, 1, true),
+                _ => {
+                    let (cols, image_rows) = sized_cell_grid(
+                        0,
+                        0,
+                        image.width,
+                        image.height,
+                        width,
+                        max_rows,
+                        self.cell,
+                    );
+                    if image.width.is_none() && image.height.is_none()
+                        || cols == 0
+                        || image_rows == 0
+                    {
+                        (1, 1, true)
+                    } else {
+                        (cols, image_rows, true)
+                    }
+                }
             };
             rows.insert(
                 line,
@@ -1265,6 +1306,13 @@ fn read_probe_response(_timeout: Duration) -> Vec<u8> {
 
 pub(super) fn parse_image_line(line: &str) -> Option<ImageRef> {
     let line = line.trim();
+    if line.starts_with("![") {
+        return parse_markdown_image(line);
+    }
+    parse_html_image_line(line)
+}
+
+fn parse_markdown_image(line: &str) -> Option<ImageRef> {
     let rest = line.strip_prefix("![")?;
     let (alt, rest) = split_bracket(rest)?;
     let rest = rest.strip_prefix("](")?;
@@ -1277,7 +1325,201 @@ pub(super) fn parse_image_line(line: &str) -> Option<ImageRef> {
         alt,
         target,
         source,
+        width: None,
+        height: None,
     })
+}
+
+/// A line whose only content is `<img>`, optionally wrapped in one `<p>`.
+fn parse_html_image_line(line: &str) -> Option<ImageRef> {
+    let inner = unwrap_paragraph(line)?.trim();
+    let (attrs, rest) = parse_img_tag(inner)?;
+    if !rest.trim().is_empty() {
+        return None;
+    }
+    let target = attrs.src?;
+    if target.is_empty() {
+        return None;
+    }
+    let source = classify_target(&target)?;
+    Some(ImageRef {
+        alt: attrs.alt,
+        target,
+        source,
+        width: attrs.width.as_deref().and_then(parse_css_length),
+        height: attrs.height.as_deref().and_then(parse_css_length),
+    })
+}
+
+fn unwrap_paragraph(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let is_p = bytes.len() > 2
+        && bytes[0] == b'<'
+        && bytes[1].eq_ignore_ascii_case(&b'p')
+        && !bytes
+            .get(2)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric());
+    if !is_p {
+        return Some(line);
+    }
+    if !line.to_ascii_lowercase().ends_with("</p>") {
+        return None;
+    }
+    let gt = tag_gt(line, 2)?;
+    let close = line.to_ascii_lowercase().rfind("</p>")?;
+    if close <= gt {
+        return None;
+    }
+    Some(line[gt + 1..close].trim())
+}
+
+fn tag_gt(text: &str, from: usize) -> Option<usize> {
+    let mut quote = None;
+    for (offset, character) in text.get(from..)?.char_indices() {
+        match (quote, character) {
+            (None, '"' | '\'') => quote = Some(character),
+            (Some(open), character) if character == open => quote = None,
+            (None, '>') => return Some(from + offset),
+            _ => {}
+        }
+    }
+    None
+}
+
+struct ImgAttrs {
+    src: Option<String>,
+    alt: String,
+    width: Option<String>,
+    height: Option<String>,
+}
+
+fn parse_img_tag(input: &str) -> Option<(ImgAttrs, &str)> {
+    let input = input.trim();
+    let rest = input.strip_prefix('<')?;
+    let name_end = rest.find(|character: char| !character.is_ascii_alphanumeric())?;
+    if !rest[..name_end].eq_ignore_ascii_case("img") {
+        return None;
+    }
+    let mut index = name_end;
+    let mut attrs = ImgAttrs {
+        src: None,
+        alt: String::new(),
+        width: None,
+        height: None,
+    };
+    let bytes = rest.as_bytes();
+    loop {
+        while index < rest.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if rest[index..].starts_with("/>") {
+            return Some((attrs, &rest[index + 2..]));
+        }
+        if rest[index..].starts_with('>') {
+            return Some((attrs, &rest[index + 1..]));
+        }
+        if index >= rest.len() {
+            return None;
+        }
+        let name_start = index;
+        while index < rest.len()
+            && (bytes[index].is_ascii_alphanumeric()
+                || bytes[index] == b'-'
+                || bytes[index] == b':')
+        {
+            index += 1;
+        }
+        if index == name_start {
+            return None;
+        }
+        let name = rest[name_start..index].to_ascii_lowercase();
+        while index < rest.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= rest.len() || bytes[index] != b'=' {
+            continue;
+        }
+        index += 1;
+        while index < rest.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        let (value, next) = parse_attr_value(rest, index)?;
+        // Decode after finding the attribute boundary. An encoded quote
+        // belongs to the value and must not terminate the attribute.
+        let decoded = || html_escape::decode_html_entities(value).into_owned();
+        match name.as_str() {
+            "src" => attrs.src = Some(decoded()),
+            "alt" => attrs.alt = decoded(),
+            "width" => attrs.width = Some(decoded()),
+            "height" => attrs.height = Some(decoded()),
+            _ => {}
+        }
+        index = next;
+    }
+}
+
+fn parse_attr_value(input: &str, index: usize) -> Option<(&str, usize)> {
+    let rest = input.get(index..)?;
+    let Some(quote) = rest
+        .chars()
+        .next()
+        .filter(|character| *character == '"' || *character == '\'')
+    else {
+        // Slashes belong in unquoted paths. A slash immediately before `>` is
+        // the tag's own closer (`<img src=a.png/>`).
+        let end = rest
+            .find(|character: char| character.is_ascii_whitespace() || character == '>')
+            .unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        let mut value = &rest[..end];
+        let mut next = index + end;
+        if value.ends_with('/') && rest[end..].starts_with('>') {
+            value = &value[..value.len() - 1];
+            next -= 1;
+        }
+        if value.is_empty() {
+            return None;
+        }
+        return Some((value, next));
+    };
+    let body = &rest[quote.len_utf8()..];
+    let end = body.find(quote)?;
+    Some((
+        &body[..end],
+        index + quote.len_utf8() + end + quote.len_utf8(),
+    ))
+}
+
+fn parse_css_length(raw: &str) -> Option<CssLength> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(number) = raw.strip_suffix('%') {
+        let value = parse_u32(number.trim())?;
+        return (value > 0).then_some(CssLength {
+            value,
+            unit: CssUnit::Percent,
+        });
+    }
+    let number = raw
+        .split_at_checked(raw.len().saturating_sub(2))
+        .filter(|(_, suffix)| suffix.eq_ignore_ascii_case("px"))
+        .map_or(raw, |(number, _)| number);
+    let value = parse_u32(number.trim())?;
+    (value > 0).then_some(CssLength {
+        value,
+        unit: CssUnit::Px,
+    })
+}
+
+fn parse_u32(raw: &str) -> Option<u32> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
 }
 
 fn split_bracket(input: &str) -> Option<(String, &str)> {
@@ -1347,26 +1589,50 @@ fn hex(byte: u8) -> Option<u8> {
 }
 
 fn parse_document(contents: &str, base: &Path) -> BTreeMap<usize, ImageRef> {
+    use pulldown_cmark::{Event, Parser, Tag};
+
     let mut images = BTreeMap::new();
-    let mut fenced = false;
-    for (index, line) in contents.split_inclusive('\n').enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced {
-            continue;
-        }
-        let Some(mut image) = parse_image_line(line) else {
-            continue;
+    if !contents.contains("![") && !contents.contains('<') {
+        return images;
+    }
+
+    // Only index standalone declarations in live Markdown. In particular,
+    // never schedule image loads for code, comments or raw HTML examples.
+    let mut lines = contents.split_inclusive('\n').enumerate();
+    let mut offset = 0;
+    for (event, range) in Parser::new(contents).into_offset_iter() {
+        let block = match event {
+            Event::Start(Tag::HtmlBlock) => true,
+            Event::Start(Tag::Image { .. }) | Event::InlineHtml(_) => false,
+            _ => continue,
         };
-        if let ImageSource::Local(path) = &image.source {
-            if !path.is_absolute() {
-                image.source = ImageSource::Local(base.join(path));
+        while offset < range.end {
+            let Some((index, line)) = lines.next() else {
+                break;
+            };
+            let start = offset;
+            offset += line.len();
+            if offset <= range.start {
+                continue;
             }
+            // CommonMark can group consecutive standalone HTML images in
+            // one block. Stop at any other line, including a comment opener.
+            if block && !line.trim_start().starts_with('<') {
+                break;
+            }
+            if !block && (range.start < start || range.end > offset) {
+                break;
+            }
+            let Some(mut image) = parse_image_line(line) else {
+                break;
+            };
+            if let ImageSource::Local(path) = &image.source {
+                if !path.is_absolute() {
+                    image.source = ImageSource::Local(base.join(path));
+                }
+            }
+            images.insert(index, image);
         }
-        images.insert(index, image);
     }
     images
 }
@@ -1402,6 +1668,66 @@ pub(super) fn image_cell_grid(
         cols = cols.min(max_cols).max(1);
     }
     (cols as u16, rows.min(max_rows).max(1) as u16)
+}
+
+/// Columns and rows for an image, with an optional HTML `width` / `height`.
+///
+/// CSS pixels divide by the cell size (`10×20` until the terminal reports
+/// one). A percent is a share of the window columns or of `max_rows`. When
+/// one side is missing, the decoded picture's aspect fills it in. Either
+/// viewport limit scales the entire box proportionally.
+fn sized_cell_grid(
+    natural_w: u32,
+    natural_h: u32,
+    html_w: Option<CssLength>,
+    html_h: Option<CssLength>,
+    max_cols: usize,
+    max_rows: usize,
+    cell: CellPixels,
+) -> (u16, u16) {
+    if html_w.is_none() && html_h.is_none() {
+        return image_cell_grid(natural_w, natural_h, max_cols, max_rows, cell);
+    }
+    if max_cols == 0 || max_rows == 0 {
+        return (0, 0);
+    }
+    // Products include user-supplied percentages and decoded pixel sizes.
+    let max_cols = max_cols.min(usize::from(u16::MAX)) as u128;
+    let max_rows = max_rows.min(64) as u128;
+    let cell_w = u128::from(cell.width.max(1));
+    let cell_h = u128::from(cell.height.max(1));
+    let along = |length: CssLength, span: u128, cell_px: u128| {
+        let value = u128::from(length.value);
+        match length.unit {
+            CssUnit::Px => value / cell_px,
+            CssUnit::Percent => value * span / 100,
+        }
+        .max(1)
+    };
+    let width = html_w.map(|w| along(w, max_cols, cell_w));
+    let height = html_h.map(|h| along(h, max_rows, cell_h));
+    let aspect_w = u128::from(natural_w) * cell_h;
+    let aspect_h = u128::from(natural_h) * cell_w;
+    let (mut cols, mut rows) = match (width, height) {
+        (Some(w), None) if aspect_w > 0 => {
+            let cols = w.min(max_cols);
+            (cols, (cols * aspect_h / aspect_w).max(1))
+        }
+        (None, Some(h)) if aspect_h > 0 => {
+            let rows = h.min(max_rows);
+            ((rows * aspect_w / aspect_h).max(1), rows)
+        }
+        _ => (width.unwrap_or(1), height.unwrap_or(1)),
+    };
+    // Fit both dimensions at once using whichever limit is tighter.
+    if cols > max_cols && rows * max_cols <= cols * max_rows {
+        rows = (rows * max_cols / cols).max(1);
+        cols = max_cols;
+    } else if rows > max_rows {
+        cols = (cols * max_rows / rows).max(1);
+        rows = max_rows;
+    }
+    (cols as u16, rows as u16)
 }
 
 /// Pixel size of a graphics payload. Never larger than the source, and never
@@ -2577,6 +2903,208 @@ mod tests {
     }
 
     #[test]
+    fn html_img_lines_read_quoted_and_unquoted_attributes() {
+        let quoted = parse_image_line(
+            r#"<img src="https://example.com/a.png" alt="Hello" width="200" height="40%">"#,
+        )
+        .unwrap();
+        assert_eq!(quoted.alt, "Hello");
+        assert!(matches!(quoted.source, ImageSource::Remote(_)));
+        assert_eq!(
+            quoted.width,
+            Some(CssLength {
+                value: 200,
+                unit: CssUnit::Px
+            })
+        );
+        assert_eq!(
+            quoted.height,
+            Some(CssLength {
+                value: 40,
+                unit: CssUnit::Percent
+            })
+        );
+
+        let bare = parse_image_line("<img src=./pic.png alt=shot width=50% />").unwrap();
+        assert_eq!(bare.alt, "shot");
+        assert_eq!(bare.target, "./pic.png");
+        assert!(matches!(bare.source, ImageSource::Local(_)));
+        assert_eq!(
+            bare.width,
+            Some(CssLength {
+                value: 50,
+                unit: CssUnit::Percent
+            })
+        );
+
+        let wrapped = parse_image_line(
+            r#"<p align="center"><img src='./shot.png' alt="x" width="200px"></p>"#,
+        )
+        .unwrap();
+        assert_eq!(wrapped.alt, "x");
+        assert_eq!(wrapped.target, "./shot.png");
+        assert_eq!(
+            wrapped.width,
+            Some(CssLength {
+                value: 200,
+                unit: CssUnit::Px
+            })
+        );
+
+        let invalid = parse_image_line(r#"<img src="a.png" width="€" height="1😀">"#).unwrap();
+        assert_eq!((invalid.width, invalid.height), (None, None));
+        assert_eq!(parse_css_length("16pX").unwrap().value, 16);
+
+        let upper =
+            parse_image_line(r#"<P ALIGN="center"><IMG SRC="./A.PNG" ALT="Hi"></P>"#).unwrap();
+        assert_eq!(upper.alt, "Hi");
+        assert_eq!(upper.target, "./A.PNG");
+
+        assert!(parse_image_line(r#"<img src="data:image/png;base64,aaaa">"#).is_none());
+        assert!(parse_image_line(r#"<img src="">"#).is_none());
+        assert!(parse_image_line(r#"<img alt="only">"#).is_none());
+        assert!(parse_image_line(r#"see <img src="a.png">"#).is_none());
+        assert!(parse_image_line(r#"<div><img src="a.png"></div>"#).is_none());
+        assert!(parse_image_line(r#"<img src="a.png"> trailing"#).is_none());
+        assert!(parse_image_line(r#"<p><img src="a.png"></p> extra"#).is_none());
+
+        let source = "```\n<img src=\"./pic.png\">\n```\n<img src=\"./real.png\" alt=\"real\">\n";
+        let images = parse_document(source, Path::new("/notes"));
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[&3].alt, "real");
+        match &images[&3].source {
+            ImageSource::Local(path) => {
+                assert!(path.starts_with("/notes"), "{path:?}");
+                assert!(path.ends_with("real.png"), "{path:?}");
+            }
+            ImageSource::Remote(_) => panic!("local src"),
+        }
+    }
+
+    #[test]
+    fn oversized_html_images_fit_both_axes_proportionally() {
+        let cell = CellPixels::default();
+        let width = parse_css_length("1000px");
+        let height = parse_css_length("200px");
+        for (w, h) in [(width, None), (None, height), (width, height)] {
+            assert_eq!(sized_cell_grid(1000, 200, w, h, 50, 16, cell), (50, 5));
+            assert_eq!(sized_cell_grid(1000, 200, w, h, 50, 4, cell), (40, 4));
+        }
+        let huge = parse_css_length("4294967295%");
+        assert_eq!(
+            sized_cell_grid(1, u32::MAX, huge, None, 1000, 16, cell),
+            (1, 16)
+        );
+    }
+
+    #[test]
+    fn html_width_maps_pixels_and_percent_and_caps_rows() {
+        let cell = CellPixels::default();
+        let width = Some(CssLength {
+            value: 200,
+            unit: CssUnit::Px,
+        });
+        assert_eq!(
+            sized_cell_grid(200, 100, width, None, 80, 16, cell),
+            (20, 5)
+        );
+
+        let percent = Some(CssLength {
+            value: 50,
+            unit: CssUnit::Percent,
+        });
+        assert_eq!(
+            sized_cell_grid(200, 100, percent, None, 80, 16, cell),
+            (40, 10)
+        );
+
+        let tall = Some(CssLength {
+            value: 800,
+            unit: CssUnit::Px,
+        });
+        let high = Some(CssLength {
+            value: 800,
+            unit: CssUnit::Px,
+        });
+        assert_eq!(sized_cell_grid(0, 0, tall, high, 80, 16, cell), (32, 16));
+
+        assert_eq!(
+            sized_cell_grid(200, 100, None, None, 80, 16, cell),
+            image_cell_grid(200, 100, 80, 16, cell)
+        );
+    }
+
+    #[test]
+    fn html_img_reveal_marks_the_source_line() {
+        let mut runtime = ImageRuntime::new();
+        let id = BufferId::from_test_id(11);
+        let source = "<img src=\"./missing.png\" alt=\"pic\" width=\"200\">\nnext\n";
+        runtime.sync_document(id, 1, source, Path::new("/tmp"));
+        let hidden = runtime.layout_for(id, 80, 16, None, MarkdownImagesMode::Halfblocks);
+        let span = hidden.rendered(0).unwrap()[0].image.unwrap();
+        assert!(span.placeholder);
+        assert_eq!((span.cols, span.rows), (20, 1));
+        assert!(!hidden.raw_lines.contains(&0));
+
+        let revealed =
+            runtime.layout_for(id, 80, 16, Some(&(0..1)), MarkdownImagesMode::Halfblocks);
+        assert!(revealed.raw_lines.contains(&0));
+        assert!(!revealed.raw_lines.contains(&1));
+    }
+
+    #[test]
+    fn html_images_decode_references_once_before_resolving_the_source() {
+        let local = parse_image_line(
+            r#"<img src="a&amp;b.png" alt="&quot;A&#x26;B&quot; &amp;amp;" width="&#53;0%">"#,
+        )
+        .unwrap();
+        assert_eq!(local.source, ImageSource::Local("a&b.png".into()));
+        assert_eq!(local.alt, "\"A&B\" &amp;");
+        assert_eq!(local.width, parse_css_length("50%"));
+        let remote = parse_image_line(r#"<img src="https://example.org/x?a=1&amp;b=2">"#).unwrap();
+        assert_eq!(
+            remote.source,
+            ImageSource::Remote("https://example.org/x?a=1&b=2".into())
+        );
+        assert_eq!(
+            parse_image_line("<img src=&#x03B1;.png>").unwrap().target,
+            "α.png"
+        );
+        assert!(parse_image_line("<img src=data&#58;image/png>").is_none());
+    }
+
+    #[test]
+    fn images_are_indexed_only_in_live_markdown() {
+        let source = [
+            "<!--",
+            "<img src=https://example.invalid/hidden.png>",
+            "-->",
+            "    <img src=indented.png>",
+            "",
+            "text `code",
+            "<img src=span.png>",
+            "end`",
+            "",
+            "````text",
+            "```",
+            "<img src=fenced.png>",
+            "```",
+            "````",
+            "<pre>",
+            "<img src=raw.png>",
+            "</pre>",
+            "",
+            "<img src=one.png>",
+            "<p><img src=two.png></p>",
+            "",
+            "![three](three.png)",
+        ]
+        .join("\r\n");
+        let images = parse_document(&source, Path::new("/notes"));
+        assert_eq!(images.keys().copied().collect::<Vec<_>>(), [18, 19, 21]);
+    }
+
+    #[test]
     fn fenced_images_are_not_document_images() {
         let source = "```\n![alt](pic.png)\n```\n![real](./pic.png)\n";
         let images = parse_document(source, Path::new("/notes"));
@@ -2956,6 +3484,7 @@ mod tests {
             None,
             None,
             Some(&plan),
+            None,
         );
         assert_eq!(layout.rows.len(), 5);
         assert!(layout.rows[..4]
@@ -2976,6 +3505,7 @@ mod tests {
             None,
             None,
             Some(&plan),
+            None,
         );
         let image_rows: Vec<_> = scrolled.rows.iter().filter(|row| row.line == 0).collect();
         assert_eq!(image_rows.len(), 2);
@@ -3901,6 +4431,7 @@ mod tests {
             None,
             None,
             Some(&plan),
+            None,
         );
         let mut revealed_plan = plan;
         revealed_plan.raw_lines.insert(0);
@@ -3913,6 +4444,7 @@ mod tests {
             None,
             None,
             Some(&revealed_plan),
+            None,
         );
         assert_eq!(hidden.rows.len(), revealed.rows.len());
         assert!(revealed.rows[0].image.is_none());
@@ -3952,6 +4484,7 @@ mod tests {
             None,
             None,
             Some(&long_plan),
+            None,
         );
         let revealed_long = layout_lines_with_tables(
             &long,
@@ -3962,6 +4495,7 @@ mod tests {
             None,
             None,
             Some(&revealed_long_plan),
+            None,
         );
         assert_eq!(hidden_long.rows.len(), revealed_long.rows.len());
         assert!(revealed_long.rows[0].image.is_none());

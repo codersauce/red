@@ -32,6 +32,9 @@ continue to load. Packages using the theme browser action should target `"red_ap
 
 ## Host API 0.23.0
 
+Plugins can open a [read-only split preview](#read-only-split-preview) and
+display paired columns in a workspace diff.
+
 Agent plugins can now read `session_id` when a conversation is restored and
 `update.activity` and `update.phase` during a turn. See
 [Agent event fields](#agent-event-fields) for compatibility with earlier hosts.
@@ -229,6 +232,41 @@ the submit command without writing the display name to disk, while `:q` and `:q!
 invoke the cancel command without quitting Red. `Save`, `Quit`, and configured key
 bindings follow the same routing. The options were added in host API `0.8.0`; calls
 using the original three required arguments remain compatible.
+
+## Read-only split preview
+
+Inside a Lua handler, call `red.buffers.readonly_split(preview)`. The
+request returns a result or a Red error. A callback can also be passed last.
+The underlying host request is `OpenReadonlySplit(callback, preview)`.
+
+```lua
+local result, err = red.buffers.readonly_split {
+    key = "base:main.rs",
+    name = "Base revision",
+    syntax = "main.rs",
+    text = "fn main() {}\n",
+    line = 0,
+}
+if err then red.ui.warn(err.message) end
+```
+
+| Field | Meaning |
+| --- | --- |
+| `key` | Stable key within the plugin. Repeating it updates the same preview. |
+| `name` | Display label. The preview has no backing file. |
+| `text` | Buffer contents. |
+| `line` | Zero-based line to reveal. |
+| `syntax` | Path used only to choose a highlighter. |
+| `side` | Caller label, returned on the callback as `side`. |
+
+The callback receives `buffer_index`, `reused`, and `side`.
+`markdown_link_split_focus` chooses which pane keeps focus. Opening the preview
+suspends an active workspace so the split is visible. `:q` from the source
+or preview window closes the preview and resumes the workspace. Insert,
+replace, and save are refused. The request, `WorkspaceModel.paired_columns`, and
+the workspace event fields `detail_layout` (`unified` or `paired`) and
+`detail_side` (`before` or `after`) were introduced in host API `0.23.0`.
+`0.22.0` remains accepted. Omitted `paired_columns` defaults to false.
 
 ## External package primitives
 

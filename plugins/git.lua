@@ -22,6 +22,7 @@ require("push")
 require("menus")
 require("repository")
 require("commit_view")
+require("range")
 require("commit")
 require("hunks")
 

@@ -340,6 +340,16 @@ pub enum Action {
     ToggleMarkdownTables,
     /// Shows or hides inline Markdown syntax when measuring wrapped lines.
     ToggleMarkdownConceal,
+    /// Shows or hides `==highlight==` markers in Markdown.
+    ToggleMarkdownExtendedMarks,
+    /// Opens the heading outline for the current Markdown buffer.
+    MarkdownOutline,
+    /// Shows or hides rendered Mermaid diagrams in the current window.
+    ToggleMarkdownMermaid,
+    /// Shows or hides the rendered YAML frontmatter table in the current window.
+    ToggleMarkdownFrontmatter,
+    /// Shows or hides rendered LaTeX math in the current window.
+    ToggleMarkdownMath,
     SetRelativeLineNumbers(bool),
 
     DeletePreviousChar,
@@ -603,6 +613,9 @@ pub enum Action {
 
     Yank,
     YankCurrentLine,
+    /// Copies the fenced block under the cursor without the fences.
+    #[serde(rename = "yank-code-block", alias = "YankCodeBlock")]
+    YankCodeBlock,
     YankCurrentLines(u16),
     Delete,
     ChangeSelection,

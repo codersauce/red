@@ -14,15 +14,10 @@ pub(crate) mod layout;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-/// Loads a named theme from configured, installed or embedded assets.
-pub fn load(name: &str, config_dir: &std::path::Path) -> anyhow::Result<Theme> {
-    let asset = crate::assets::resolve_theme(name, config_dir)
-        .ok_or_else(|| anyhow::anyhow!("Theme file {name} not found"))?;
-    parse_vscode_theme_contents(&asset.read_to_string()?)
-}
-
+pub use vscode::load_resolved_theme as load;
 pub use vscode::parse_vscode_theme;
 pub use vscode::parse_vscode_theme_contents;
+pub use vscode::resolved_vscode_theme_json;
 
 use crate::color::{blend_color, contrast_ratio, ensure_minimum_contrast, Color};
 

@@ -1,6 +1,7 @@
 local red = require("red")
 local util = red.util
 local git_status = require("status")
+local diff = require("range_diff")
 local M = require("controller")
 
 function M.render_dashboard()
@@ -10,7 +11,18 @@ function M.render_dashboard()
     local state = red.state.state
     local stats = red.state.stats
     local rows = red.array()
-    if red.state.commit_view_oid ~= "" then
+    local range = red.state.range
+    if range then
+        rows = M.append_section(rows, "Range", "range", range.entries, stats)
+        if range.truncated or #rows == 0 then
+            local message = range.truncated and "… range limited to 500 entries" or range.message
+            rows[#rows + 1] = {
+                id = "range-status",
+                selectable = false,
+                segments = { { text = message, style = M.muted_style() } },
+            }
+        end
+    elseif red.state.commit_view_oid ~= "" then
         rows =
             M.append_section(rows, "Commit changes", "commit", red.state.commit_view_entries, stats)
         if red.state.commit_view_truncated then
@@ -79,6 +91,7 @@ function M.render_dashboard()
         rows = rows,
         detail = red.state.detail,
         detail_document = red.state.detail_document,
+        paired_columns = range ~= nil,
         actions = M.dashboard_actions(),
         status = status,
         detail_title = red.state.detail_path,
@@ -101,6 +114,15 @@ function M.dashboard_action(id, key, label, focus, sections, priority)
 end
 
 function M.dashboard_actions()
+    if red.state.range then
+        return {
+            M.dashboard_action("q", "q", "back", "", red.array(), "essential"),
+            M.dashboard_action("activate", "Enter", "open", "", red.array(), "primary"),
+            M.dashboard_action("p", "p", "preview side", "detail", red.array(), "primary"),
+            M.dashboard_action("L", "L", "full patch", "detail", red.array(), "secondary"),
+            M.dashboard_action("r", "r", "refresh", "", red.array(), "secondary"),
+        }
+    end
     if red.state.commit_view_oid ~= "" then
         return {
             M.dashboard_action("q", "q", "back", "", red.array(), "essential"),
@@ -199,6 +221,10 @@ function M.refresh_stats()
     end
     red.state.stats = {}
     red.state.stats_process = ""
+    if red.state.range then
+        M.start_stats("range")
+        return
+    end
     if red.state.commit_view_oid ~= "" then
         M.start_commit_stats()
         return
@@ -237,7 +263,9 @@ end
 
 function M.start_stats(section)
     local args = { "diff", "--numstat", "-z", "--no-ext-diff" }
-    if section == "staged" then
+    if section == "range" then
+        args = diff.args(red.state.range, "stats")
+    elseif section == "staged" then
         table.insert(args, "--cached")
     end
     local process_id = red.process.spawn {
@@ -294,6 +322,7 @@ function M.stats_event(event)
             section == "staged"
             and red.state.dashboard_open
             and red.state.commit_view_oid == ""
+            and not red.state.range
             and #red.state.state.unstaged > 0
         then
             M.start_stats("unstaged")
@@ -338,7 +367,9 @@ function M.header_segments(state)
         { text = "  ↑" .. state.ahead .. " ↓" .. state.behind, style = M.muted_style() },
         { text = M.operation_header(), style = M.warning_style() },
     }
-    if red.state.commit_view_oid ~= "" then
+    if red.state.range then
+        table.insert(segments, { text = "  ·  " .. red.state.range.label, style = M.heading_style() })
+    elseif red.state.commit_view_oid ~= "" then
         table.insert(
             segments,
             { text = "  ·  " .. red.state.commit_view_label, style = M.heading_style() }
@@ -410,7 +441,9 @@ function M.workspace_event(_, event)
         return
     end
     if event.action == "q" or event.action == "escape" then
-        if red.state.commit_view_oid ~= "" then
+        if red.state.range then
+            M.close_range()
+        elseif red.state.commit_view_oid ~= "" then
             M.close_commit_view()
         else
             M.close_dashboard()
@@ -418,7 +451,9 @@ function M.workspace_event(_, event)
         return
     end
     if event.action == "r" then
-        if red.state.commit_view_oid ~= "" then
+        if red.state.range then
+            M.open_range(red.state.range)
+        elseif red.state.commit_view_oid ~= "" then
             M.open_commit_view(red.state.commit_view_oid, red.state.commit_view_label)
         else
             M.force_refresh()
@@ -468,6 +503,13 @@ function M.workspace_event(_, event)
                 return
             end
         end
+    end
+    if red.state.range then
+        if event.action == "p" and event.focus == "detail" then
+            M.preview_range_side(event)
+        end
+        -- Mutating dashboard actions must never run against a range.
+        return
     end
     if red.state.commit_view_oid ~= "" then
         if event.action == "l" then

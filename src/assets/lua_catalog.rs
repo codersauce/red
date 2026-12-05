@@ -50,6 +50,7 @@ fn result_type(call: &HostCall) -> &'static str {
         "GetEditorInfo" => "RedEditorInfo",
         "DocumentSnapshot" => "RedSnapshotResult",
         "DocumentApply" => "RedTransaction",
+        "OpenReadonlySplit" => "RedPreviewResult",
         "OpenThemeBrowser" | "OpenPicker" | "OpenInput" | "OpenConfirm" | "OpenComposer"
         | "MonotonicTime" => "integer",
         "SetTimeout" | "SpawnProcess" => "string",
@@ -95,6 +96,7 @@ fn call_symbol(c: &HostCall) -> Symbol {
         .map(|(n, t, optional)| Parameter {
             name: n.to_string(),
             ty: match (c.name.as_str(), n) {
+                ("OpenReadonlySplit", "preview") => "RedPreview".into(),
                 ("DocumentApply", "options") => "RedApply".into(),
                 ("DocumentUndo", "options") => "RedUndo".into(),
                 _ => lua_type(t),

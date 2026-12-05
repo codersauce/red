@@ -2,6 +2,7 @@ local red = require("red")
 local util = red.util
 local git_commands = require("commands")
 local git_patch = require("patch")
+local range_diff = require("range_diff")
 local M = require("controller")
 
 function M.clear_detail(message, clear_path)
@@ -61,7 +62,12 @@ function M.show_detail(row, render_loading)
     red.state.detail_path = data.path
     red.state.detail_section = data.section
     local args = git_commands.detail_diff_args(data.section, data.path)
-    if data.section == "commit" then
+    if data.section == "range" then
+        if not red.state.range then
+            return
+        end
+        args = range_diff.args(red.state.range, "patch", data.entry or data)
+    elseif data.section == "commit" then
         args = {
             "show",
             "--format=",

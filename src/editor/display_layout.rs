@@ -199,6 +199,7 @@ pub(super) fn image_line_segments(
             last_segment: index + 1 == rows,
             visual_offset: 0,
             concealed: Vec::new(),
+            replacements: Vec::new(),
             projection: None,
             projection_left: 0,
             image: Some(ImageSpan {
@@ -207,8 +208,24 @@ pub(super) fn image_line_segments(
                 cols,
                 placeholder,
             }),
+            block: None,
         })
         .collect()
+}
+
+/// One concealed source span drawn as different text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Swap {
+    pub bytes: Range<usize>,
+    pub text: String,
+    width: usize,
+}
+
+/// Unicode drawn in place of a concealed source-column span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VisualReplacement {
+    pub columns: Range<usize>,
+    pub text: String,
 }
 
 /// Byte ranges of one source line that occupy no screen cells.
@@ -216,35 +233,75 @@ pub(super) fn image_line_segments(
 /// Ranges are relative to the line without its line ending. They are sorted,
 /// non-overlapping, and half-open. Wrapping and screen columns skip them, while
 /// source columns stay addressable so a cursor can still enter the hidden text.
+/// Swaps are kept separate so a window can wrap their source when the
+/// replacement is too wide for a single row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Concealment {
     hidden_bytes: Vec<Range<usize>>,
+    swaps: Vec<Swap>,
+}
+
+/// Sort and coalesce overlapping or adjacent byte ranges in place. Both
+/// endpoints are then monotone, including for nested Markdown events.
+pub(super) fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.retain(|range| !range.is_empty());
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges.dedup_by(|next, previous| {
+        if next.start > previous.end {
+            return false;
+        }
+        previous.end = previous.end.max(next.end);
+        true
+    });
+    ranges
 }
 
 impl Concealment {
-    pub(super) fn new(mut hidden_bytes: Vec<Range<usize>>) -> Self {
-        hidden_bytes.retain(|range| range.start < range.end);
-        hidden_bytes.sort_by_key(|range| (range.start, range.end));
-        let mut merged: Vec<Range<usize>> = Vec::new();
-        for range in hidden_bytes {
-            if let Some(last) = merged.last_mut() {
-                if range.start <= last.end {
-                    last.end = last.end.max(range.end);
-                    continue;
-                }
-            }
-            merged.push(range);
-        }
+    pub(super) fn new(hidden_bytes: Vec<Range<usize>>) -> Self {
         Self {
-            hidden_bytes: merged,
+            hidden_bytes: merge_ranges(hidden_bytes),
+            swaps: Vec::new(),
         }
+    }
+
+    fn extend_swaps(&mut self, swaps: Vec<(Range<usize>, String)>) {
+        if swaps.is_empty() {
+            return;
+        }
+        for (bytes, text) in swaps {
+            if bytes.is_empty() || text.is_empty() {
+                continue;
+            }
+            let width = display_width(&text).max(1);
+            self.swaps.push(Swap { bytes, text, width });
+        }
+        self.swaps.sort_by_key(|s| s.bytes.start);
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.hidden_bytes.is_empty()
+        self.hidden_bytes.is_empty() && self.swaps.is_empty()
+    }
+
+    pub(super) fn has_swaps(&self) -> bool {
+        !self.swaps.is_empty()
+    }
+
+    pub(super) fn swap_at(&self, byte: usize) -> Option<&Swap> {
+        let index = self.swaps.partition_point(|swap| swap.bytes.start < byte);
+        self.swaps
+            .get(index)
+            .filter(|swap| swap.bytes.start == byte)
     }
 
     pub(super) fn hides_byte(&self, byte: usize) -> bool {
+        let next = self.swaps.partition_point(|swap| swap.bytes.end <= byte);
+        if self
+            .swaps
+            .get(next)
+            .is_some_and(|swap| swap.bytes.contains(&byte))
+        {
+            return true;
+        }
         let index = self.hidden_bytes.partition_point(|range| range.end <= byte);
         self.hidden_bytes
             .get(index)
@@ -279,23 +336,23 @@ impl LineConcealments {
     pub(super) fn line(&self, index: usize) -> Concealment {
         self.lines.get(index).cloned().unwrap_or_default()
     }
-}
 
-fn visible_columns_between(concealed: &[Range<usize>], from: usize, to: usize) -> usize {
-    if to <= from {
-        return 0;
-    }
-    let mut hidden = 0;
-    for range in concealed {
-        if range.end <= from {
-            continue;
+    pub(super) fn empty(source: &str) -> Self {
+        let count = source.matches('\n').count() + 1;
+        Self {
+            lines: vec![Concealment::default(); count],
         }
-        if range.start >= to {
-            break;
-        }
-        hidden += range.end.min(to).saturating_sub(range.start.max(from));
     }
-    (to - from).saturating_sub(hidden)
+
+    pub(super) fn with_swaps(mut self, swaps: Vec<Vec<(Range<usize>, String)>>) -> Self {
+        if swaps.len() > self.lines.len() {
+            self.lines.resize(swaps.len(), Concealment::default());
+        }
+        for (index, row) in swaps.into_iter().enumerate() {
+            self.lines[index].extend_swaps(row);
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,16 +380,21 @@ pub struct LineSegment {
     /// Source display columns drawn with zero width. Empty for ordinary text.
     /// Ranges are half-open, sorted, and non-overlapping.
     pub(super) concealed: Vec<Range<usize>>,
+    /// Unicode drawn where a concealed span starts. Columns are source display
+    /// columns, the same coordinate as `concealed`.
+    pub(super) replacements: Vec<VisualReplacement>,
     /// A table row maps disjoint cell ranges instead of one linear source slice.
     pub(super) projection: Option<std::sync::Arc<super::markdown_tables::ProjectedRow>>,
     pub(super) projection_left: usize,
     /// Set when this row is part of an inline Markdown image.
     pub(super) image: Option<ImageSpan>,
+    /// Set when this row is rendered text standing in for a source range.
+    pub(super) block: Option<super::markdown_blocks::BlockRowView>,
 }
 
 impl LineSegment {
     pub fn contains_display_col(&self, col: usize) -> bool {
-        if self.image.is_some() {
+        if self.image.is_some() || self.block.is_some() {
             return col == 0;
         }
         if let Some(projection) = &self.projection {
@@ -348,6 +410,9 @@ impl LineSegment {
     /// Includes the insertion caret after the final character, but keeps
     /// boundaries between wrapped segments exclusive on the preceding row.
     pub fn contains_cursor_col(&self, col: usize) -> bool {
+        if self.block.is_some() {
+            return false;
+        }
         if let Some(image) = self.image {
             return image.index == 0 && col == 0;
         }
@@ -358,7 +423,7 @@ impl LineSegment {
     }
 
     pub fn screen_col_for_display_col(&self, col: usize, width: usize) -> usize {
-        if self.image.is_some() {
+        if self.image.is_some() || self.block.is_some() {
             return 0;
         }
         if let Some(projection) = &self.projection {
@@ -367,39 +432,46 @@ impl LineSegment {
                 .saturating_sub(self.projection_left)
                 .min(width.saturating_sub(1));
         }
-        let visible =
-            visible_columns_between(&self.concealed, self.start_col, col.max(self.start_col));
+        let visible = self.visible_columns_between(self.start_col, col.max(self.start_col));
         (self.visual_offset + visible).min(width.saturating_sub(1))
     }
 
     pub fn display_col_for_screen_col(&self, col: usize) -> usize {
-        if self.image.is_some() {
+        if self.image.is_some() || self.block.is_some() {
             return 0;
         }
         if let Some(projection) = &self.projection {
             return projection.source_for_column(col + self.projection_left);
         }
         let target = col.saturating_sub(self.visual_offset);
-        if self.concealed.is_empty() {
+        if self.concealed.is_empty() && self.replacements.is_empty() {
             return self.start_col + target;
         }
         let mut source = self.start_col;
         let mut visual = 0usize;
-        for range in &self.concealed {
-            if range.start <= source {
-                source = source.max(range.end);
+        while source < self.end_col {
+            if let Some(replacement) = self
+                .replacements
+                .iter()
+                .find(|replacement| replacement.columns.start == source)
+            {
+                let visual_width = display_width(&replacement.text).max(1);
+                if target < visual + visual_width {
+                    return replacement.columns.start;
+                }
+                visual += visual_width;
+                source = replacement.columns.end.max(source + 1);
                 continue;
             }
-            let gap = range.start.saturating_sub(source);
-            if target < visual + gap {
-                return source + (target - visual);
+            if self.hides_source_column(source) {
+                source += 1;
+                continue;
             }
-            visual += gap;
-            source = range.end;
-        }
-        let trailing = self.end_col.saturating_sub(source);
-        if target < visual + trailing {
-            return source + (target - visual);
+            if target < visual + 1 {
+                return source;
+            }
+            visual += 1;
+            source += 1;
         }
         self.last_visible_source_col()
     }
@@ -408,12 +480,38 @@ impl LineSegment {
         self.concealed.iter().any(|range| range.contains(&column))
     }
 
+    pub(super) fn replacement_at(&self, column: usize) -> Option<(String, usize)> {
+        self.replacements
+            .iter()
+            .find(|replacement| replacement.columns.start == column)
+            .map(|replacement| (replacement.text.clone(), replacement.columns.end))
+    }
+
     pub(super) fn visible_columns_before(&self, source_col: usize) -> usize {
-        visible_columns_between(
-            &self.concealed,
-            self.start_col,
-            source_col.max(self.start_col),
-        )
+        self.visible_columns_between(self.start_col, source_col.max(self.start_col))
+    }
+
+    pub(super) fn visible_columns_between(&self, from: usize, to: usize) -> usize {
+        if to <= from {
+            return 0;
+        }
+        let mut hidden = 0usize;
+        for range in &self.concealed {
+            if range.end <= from {
+                continue;
+            }
+            if range.start >= to {
+                break;
+            }
+            hidden += range.end.min(to).saturating_sub(range.start.max(from));
+        }
+        let mut extra = 0usize;
+        for replacement in &self.replacements {
+            if replacement.columns.start >= from && replacement.columns.end <= to {
+                extra += display_width(&replacement.text).max(1);
+            }
+        }
+        (to - from).saturating_sub(hidden).saturating_add(extra)
     }
 
     /// Screen spans, including break-indent, for a source display-column range.
@@ -438,6 +536,20 @@ impl LineSegment {
         let mut column = start;
         while column < end {
             if let Some(hidden) = self.concealed.iter().find(|range| range.contains(&column)) {
+                for replacement in &self.replacements {
+                    if replacement.columns.start >= hidden.start
+                        && replacement.columns.start < hidden.end
+                        && replacement.columns.start < end
+                        && replacement.columns.end > start
+                    {
+                        let local_start = self.visual_offset
+                            + self.visible_columns_before(replacement.columns.start);
+                        let local_end = local_start + display_width(&replacement.text).max(1);
+                        if local_end > local_start {
+                            spans.push((local_start, local_end));
+                        }
+                    }
+                }
                 column = hidden.end;
                 continue;
             }
@@ -465,6 +577,11 @@ impl LineSegment {
             if range.start > column {
                 return column;
             }
+            if let Some(replacement) = self.replacements.iter().find(|replacement| {
+                replacement.columns.start >= column && replacement.columns.start < range.end
+            }) {
+                return replacement.columns.start;
+            }
             column = range.end;
         }
         if column < self.end_col {
@@ -484,6 +601,11 @@ impl LineSegment {
             if range.start < end {
                 end = range.start;
             }
+        }
+        if self.replacements.iter().any(|replacement| {
+            replacement.columns.start == end && replacement.columns.end == self.end_col
+        }) {
+            return end;
         }
         if end > self.start_col {
             end - 1
@@ -747,7 +869,9 @@ pub struct LayoutConfig {
 }
 
 pub fn layout_lines(lines: &[String], line_count: usize, config: LayoutConfig) -> DisplayLayout {
-    layout_lines_with_tables(lines, line_count, config, None, None, None, None, None)
+    layout_lines_with_tables(
+        lines, line_count, config, None, None, None, None, None, None,
+    )
 }
 
 /// The declaration takes the image rows its text occupies. A wrapped source
@@ -814,6 +938,7 @@ pub(super) fn layout_lines_with_tables(
     concealments: Option<&LineConcealments>,
     conceal_reveal: Option<&Range<usize>>,
     images: Option<&super::markdown_images::ImageLayout>,
+    blocks: Option<&super::markdown_blocks::BlockLayout>,
 ) -> DisplayLayout {
     if config.content_width == 0 || config.height == 0 {
         return DisplayLayout::default();
@@ -841,7 +966,15 @@ pub(super) fn layout_lines_with_tables(
             0
         };
         let segments =
-            if let Some(image_rows) = images.and_then(|images| images.rendered(line_index)) {
+            if let Some(block_rows) = blocks.and_then(|blocks| blocks.display_rows(line_index)) {
+                block_rows
+                    .iter()
+                    .filter(|segment| line_skipcol == 0 || segment.start_col >= line_skipcol)
+                    .cloned()
+                    .collect()
+            } else if blocks.is_some_and(|blocks| blocks.hides(line_index)) {
+                Vec::new()
+            } else if let Some(image_rows) = images.and_then(|images| images.rendered(line_index)) {
                 image_rows_with_declaration(
                     line,
                     line_index,
@@ -882,13 +1015,37 @@ pub(super) fn layout_lines_with_tables(
                     &concealment,
                 )
             } else {
-                nowrap_line_segment(
-                    line,
-                    line_index,
-                    config.content_width,
-                    config.vleft,
-                    &config.break_indent.tab_width,
-                )
+                let show_source = reveal.is_some_and(|range| range.contains(&line_index))
+                    || conceal_reveal.is_some_and(|range| range.contains(&line_index))
+                    || images.is_some_and(|images| images.raw_lines.contains(&line_index));
+                let concealment = if show_source {
+                    Concealment::default()
+                } else {
+                    concealments
+                        .map(|concealments| concealments.line(line_index))
+                        .unwrap_or_default()
+                };
+                // Horizontal scrolling uses source columns. Reveal the
+                // source then so clipped formulas remain reachable.
+                if config.vleft == 0 && concealment.has_swaps() {
+                    wrap_line_segments_with_limit(
+                        line,
+                        line_index,
+                        usize::MAX / 4,
+                        0,
+                        config.break_indent.clone(),
+                        1,
+                        &concealment,
+                    )
+                } else {
+                    nowrap_line_segment(
+                        line,
+                        line_index,
+                        config.content_width,
+                        config.vleft,
+                        &config.break_indent.tab_width,
+                    )
+                }
             };
 
         for mut segment in segments {
@@ -974,27 +1131,45 @@ fn wrap_line_segments_with_limit(
     let mut segment_visual = 0;
     let mut grapheme_count = 0;
     let mut concealed_ranges = Vec::new();
-
-    for (grapheme_index, (byte_offset, grapheme)) in line.grapheme_indices(true).enumerate() {
+    let mut replacements = Vec::new();
+    let cells = |column, grapheme: &str| {
+        if grapheme == "\t" {
+            tab_width.advance(column)
+        } else {
+            display_width(grapheme)
+        }
+    };
+    let mut graphemes = line.grapheme_indices(true).peekable();
+    while let Some((byte_offset, grapheme)) = graphemes.next() {
+        let index = grapheme_count;
         let first_segment = start_col == 0;
         let segment_width = if first_segment {
             width
         } else {
             continuation_width
         };
-        let raw_width = if grapheme == "\t" {
-            tab_width.advance(col)
-        } else {
-            display_width(grapheme)
-        };
-        let hidden = concealment.hides_span(byte_offset, grapheme.len());
-        let visual_width = if hidden { 0 } else { raw_width };
         let occupied = visual_col - segment_visual;
+        // A replacement is indivisible. If neither this row nor a fresh
+        // continuation can hold it, wrap its original graphemes instead.
+        let capacity = segment_width
+            .saturating_sub(occupied)
+            .max(continuation_width);
+        let swap = concealment
+            .swap_at(byte_offset)
+            .filter(|s| s.width <= capacity);
+        let hidden = swap.is_some() || concealment.hides_span(byte_offset, grapheme.len());
+        let raw_width = cells(col, grapheme);
+        let visual_width = match swap {
+            Some(swap) => swap.width,
+            None if hidden => 0,
+            None => raw_width,
+        };
 
         // Concealed syntax has no cells, so it never opens a new screen row.
         if visual_width > 0 && occupied > 0 && occupied + visual_width > segment_width {
             let end_col = col;
             let ranges = std::mem::take(&mut concealed_ranges);
+            let taken = std::mem::take(&mut replacements);
             if end_col > skipcol {
                 segments.push(LineSegment {
                     line: line_index,
@@ -1002,7 +1177,7 @@ fn wrap_line_segments_with_limit(
                     start_col,
                     end_col,
                     start_grapheme,
-                    end_grapheme: grapheme_index,
+                    end_grapheme: index,
                     start_byte,
                     end_byte: byte_offset,
                     start_grapheme_col: start_col,
@@ -1013,7 +1188,9 @@ fn wrap_line_segments_with_limit(
                     last_segment: false,
                     visual_offset: if first_segment { 0 } else { indent },
                     concealed: ranges,
+                    replacements: taken,
                     image: None,
+                    block: None,
                 });
                 if segments.len() == max_segments {
                     return segments;
@@ -1022,21 +1199,36 @@ fn wrap_line_segments_with_limit(
 
             start_col = end_col;
             segment_visual = visual_col;
-            start_grapheme = grapheme_index;
+            start_grapheme = index;
             start_byte = byte_offset;
         }
 
-        if hidden && raw_width > 0 {
+        let mut end_col = col + raw_width;
+        grapheme_count += 1;
+        if let Some(swap) = swap {
+            // Look ahead only through this replacement, after checking the
+            // row limit. An ordinary line needs no grapheme buffer.
+            while let Some((_, piece)) = graphemes.next_if(|(byte, _)| *byte < swap.bytes.end) {
+                end_col += cells(end_col, piece);
+                grapheme_count += 1;
+            }
+            if end_col > col {
+                replacements.push(VisualReplacement {
+                    columns: col..end_col,
+                    text: swap.text.clone(),
+                });
+            }
+        }
+        if hidden && end_col > col {
             if let Some(last) = concealed_ranges.last_mut().filter(|range| range.end == col) {
-                last.end = col + raw_width;
+                last.end = end_col;
             } else {
-                concealed_ranges.push(col..col + raw_width);
+                concealed_ranges.push(col..end_col);
             }
         }
 
-        col += raw_width;
+        col = end_col;
         visual_col += visual_width;
-        grapheme_count = grapheme_index + 1;
     }
 
     let line_width = col;
@@ -1059,7 +1251,9 @@ fn wrap_line_segments_with_limit(
             last_segment: true,
             visual_offset: if first_segment { 0 } else { indent },
             concealed: concealed_ranges,
+            replacements,
             image: None,
+            block: None,
         });
     }
 
@@ -1109,7 +1303,9 @@ fn wrap_line_segments_with_limit(
             last_segment: start_col == line_width,
             visual_offset: if first_segment { 0 } else { indent },
             concealed: Vec::new(),
+            replacements: Vec::new(),
             image: None,
+            block: None,
         });
     }
 
@@ -1174,13 +1370,73 @@ pub(super) fn nowrap_line_segment(
         last_segment: end_byte == line.len(),
         visual_offset: 0,
         concealed: Vec::new(),
+        replacements: Vec::new(),
         image: None,
+        block: None,
     }]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_math_wraps_as_source_and_renders_when_the_pane_widens() {
+        let formula = "abcdefghijklmnopqrstu";
+        let line = format!("  ${formula}$ $x^2$");
+        let mut conceal = Concealment::default();
+        let end = formula.len() + 4;
+        conceal.extend_swaps(vec![
+            (2..end, formula.to_owned()),
+            (end + 1..line.len(), "x²".to_string()),
+        ]);
+        let wrap = |width| {
+            wrap_line_segments_with_limit(
+                &line,
+                0,
+                width,
+                0,
+                BreakIndentOptions::default(),
+                4,
+                &conceal,
+            )
+        };
+
+        // A 22-column pane has 20 cells after the continuation indent.
+        let narrow = wrap(22);
+        assert_eq!(narrow.len(), 2);
+        assert!(narrow[0].concealed.is_empty());
+        assert!(!narrow[1].hides_source_column(end - 1));
+        assert!(narrow[1].replacement_at(end + 1).is_some());
+        let wide = wrap(23);
+        assert_eq!(wide[0].replacement_at(2), Some((formula.to_owned(), end)));
+        assert!(
+            conceal.hides_byte(10),
+            "cursor entry still reveals the formula"
+        );
+    }
+
+    #[test]
+    fn a_short_viewport_wraps_a_large_line_without_losing_swap_offsets() {
+        let line = format!("1234$x^2$界{}", "z".repeat(20_000_000));
+        let mut conceal = Concealment::default();
+        conceal.extend_swaps(vec![(4..9, "x²".to_string())]);
+        let rows = wrap_line_segments_with_limit(
+            &line,
+            0,
+            4,
+            0,
+            BreakIndentOptions::disabled(),
+            2,
+            &conceal,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].end_byte, 4);
+        assert_eq!(rows[1].start_byte..rows[1].end_byte, 4..12);
+        assert_eq!(rows[1].start_grapheme..rows[1].end_grapheme, 4..10);
+        assert_eq!(rows[1].start_col..rows[1].end_col, 4..11);
+        assert_eq!(rows[1].replacement_at(4), Some(("x²".to_string(), 9)));
+    }
 
     #[test]
     fn inline_prediction_inserts_virtual_rows_and_preserves_source_offsets() {
@@ -1618,8 +1874,7 @@ mod tests {
         assert!(wrapped.len() < raw.len());
         assert_eq!(wrapped.len(), 2);
         for segment in &wrapped {
-            let visible =
-                visible_columns_between(&segment.concealed, segment.start_col, segment.end_col);
+            let visible = segment.visible_columns_between(segment.start_col, segment.end_col);
             assert!(visible <= 12, "visible width {visible}");
             assert!(visible > 0);
         }
@@ -1675,5 +1930,26 @@ mod tests {
         );
         assert_eq!(segment.display_col_for_screen_col(8), after_col);
         assert_eq!(&line[label..label + "文档".len()], "文档");
+    }
+
+    #[test]
+    fn math_replacement_uses_unicode_width() {
+        let line = "$x$y";
+        let mut concealment = Concealment::default();
+        concealment.extend_swaps(vec![(0..3, "x".to_string())]);
+        let wrapped = wrap_line_segments_with_limit(
+            line,
+            0,
+            20,
+            0,
+            BreakIndentOptions::disabled(),
+            usize::MAX,
+            &concealment,
+        );
+        assert_eq!(wrapped.len(), 1);
+        let segment = &wrapped[0];
+        assert_eq!(segment.visible_columns_between(0, 4), 2);
+        assert_eq!(segment.display_col_for_screen_col(0), 0);
+        assert_eq!(segment.display_col_for_screen_col(1), 3);
     }
 }

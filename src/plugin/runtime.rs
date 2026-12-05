@@ -2402,6 +2402,51 @@ impl RedHost {
                         .map(str::to_string),
                 }
             }
+            "OpenReadonlySplit" => {
+                let preview = args
+                    .first()
+                    .map(Value::to_host_json)
+                    .ok_or_else(|| anyhow::anyhow!("OpenReadonlySplit requires a preview"))?;
+                let field = |key: &str| {
+                    preview
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let name = field("name");
+                let key = field("key");
+                anyhow::ensure!(!key.is_empty(), "OpenReadonlySplit requires a nonempty key");
+                anyhow::ensure!(
+                    preview["text"].is_string(),
+                    "OpenReadonlySplit requires text"
+                );
+                PluginRequest::OpenReadonlySplit {
+                    request_id,
+                    key: format!("{plugin}:{key}"),
+                    name: if name.is_empty() {
+                        "[preview]".to_string()
+                    } else {
+                        name
+                    },
+                    text: field("text"),
+                    line: preview
+                        .get("line")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|line| usize::try_from(line).ok())
+                        .unwrap_or(0),
+                    syntax: preview
+                        .get("syntax")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|syntax| !syntax.is_empty())
+                        .map(str::to_string),
+                    side: preview
+                        .get("side")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|side| !side.is_empty())
+                        .map(str::to_string),
+                }
+            }
             "GetConfig" => PluginRequest::GetConfig {
                 request_id,
                 key: args.first().and_then(Value::as_str).map(str::to_string),
@@ -4874,6 +4919,51 @@ mod tests {
                 assert_eq!(cancel_command.as_deref(), Some("CancelPrompt"));
             }
             _ => panic!("expected a managed scratch-buffer request"),
+        }
+    }
+
+    #[tokio::test]
+    async fn readonly_split_requests_keep_preview_fields() {
+        drain_requests();
+        let mut runtime = Runtime::new();
+        runtime
+            .load_plugin(
+                "preview_owner",
+                r#"
+                    pub fn activate() {
+                        red::request("OpenReadonlySplit", opened, Json {
+                            key: "before:src/main.rs",
+                            name: "[Git before] src/main.rs@HEAD",
+                            text: "fn main() {}\n",
+                            line: 2,
+                            syntax: "src/main.rs",
+                            side: "before"
+                        });
+                    }
+                    fn opened(event: Json) {}
+                "#,
+            )
+            .await
+            .unwrap();
+
+        match ACTION_DISPATCHER.recv_request() {
+            PluginRequest::OpenReadonlySplit {
+                key,
+                name,
+                text,
+                line,
+                syntax,
+                side,
+                ..
+            } => {
+                assert_eq!(key, "preview_owner:before:src/main.rs");
+                assert_eq!(name, "[Git before] src/main.rs@HEAD");
+                assert_eq!(text, "fn main() {}\n");
+                assert_eq!(line, 2);
+                assert_eq!(syntax.as_deref(), Some("src/main.rs"));
+                assert_eq!(side.as_deref(), Some("before"));
+            }
+            _ => panic!("expected a read-only split request"),
         }
     }
 
@@ -15853,6 +15943,269 @@ mod tests {
             .iter()
             .all(|row| !row.id.starts_with("commit:")));
         assert!(restored.actions.iter().any(|action| action.hint.id == "s"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_diff_range_lists_files_and_previews_a_side_without_changing_status() {
+        drain_requests();
+        let repository = tempfile::tempdir().unwrap();
+        let root = repository.path();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output
+        };
+        let commit = |subject: &str| {
+            git(&[
+                "-c",
+                "user.name=Red Test",
+                "-c",
+                "user.email=red@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                subject,
+            ]);
+        };
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(root.join("notes.txt"), "alpha\nbeta\n").unwrap();
+        git(&["add", "notes.txt"]);
+        fs::write(root.join("z.txt"), "alpha\nBETA\n").unwrap();
+        git(&["add", "z.txt"]);
+        commit("base");
+        fs::write(root.join("notes.txt"), "alpha\nBETA\n").unwrap();
+        git(&["add", "notes.txt"]);
+        commit("head");
+
+        // Hold only the blob read. The diff for a new selection can finish
+        // before it, without relying on the scheduler or Git's speed.
+        use std::os::unix::fs::PermissionsExt;
+        let wrapper = root.join(".git/git-wrapper");
+        fs::write(&wrapper,"#!/bin/sh\nif [ \"$1\" = cat-file ]; then\n  while [ -f .git/hold ]; do sleep 0.01; done\nfi\nexec git \"$@\"\n").unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        let source = include_str!("../../plugins/git.lua").replace(
+            "M.program = \"git\"",
+            &format!("M.program = {:?}", wrapper.to_str().unwrap()),
+        );
+        let mut runtime = load_git_runtime_source(root, &source, wrapper.to_str().unwrap()).await;
+        runtime
+            .execute_command("GitDiff HEAD~1 HEAD -- notes.txt")
+            .await
+            .unwrap();
+        let model = wait_for_git_dashboard_model(
+            &mut runtime,
+            |model| {
+                model.paired_columns
+                    && model.rows.iter().any(|row| row.id == "range:notes.txt")
+                    && model.detail_document.as_ref().is_some_and(|document| {
+                        document.path == "notes.txt"
+                            && document
+                                .lines
+                                .iter()
+                                .any(|line| line.kind == "removed" && line.text == "beta")
+                            && document
+                                .lines
+                                .iter()
+                                .any(|line| line.kind == "added" && line.text == "BETA")
+                    })
+            },
+            "GitDiff did not render the range file list and diff",
+        )
+        .await;
+        assert!(model
+            .header
+            .iter()
+            .any(|segment| segment.text.contains("HEAD~1 HEAD")));
+        assert!(model.actions.iter().any(|action| action.hint.id == "p"));
+        assert!(model.actions.iter().all(|action| action.hint.id != "s"));
+
+        let porcelain = || {
+            Command::new("git")
+                .args(["status", "--porcelain=v1", "-z"])
+                .current_dir(root)
+                .output()
+                .unwrap()
+                .stdout
+        };
+        let status_before = porcelain();
+        runtime
+            .notify(
+                "workspace:event:git-dashboard",
+                json!({ "action": "v", "focus": "detail", "row": null }),
+            )
+            .await
+            .unwrap();
+        pump_process_events(&mut runtime).await.unwrap();
+        assert_eq!(porcelain(), status_before, "v changed the worktree");
+
+        runtime
+            .notify(
+                "workspace:event:git-dashboard",
+                json!({
+                    "action": "p",
+                    "focus": "detail",
+                    "detail_side": "before",
+                    "detail_layout": "paired",
+                    "detail_line": { "kind": "removed", "old_line": 2, "text": "beta" },
+                    "row": null,
+                }),
+            )
+            .await
+            .unwrap();
+        let preview = wait_for_git_preview(&mut runtime).await;
+        assert_eq!(preview.text, "alpha\nbeta\n");
+        assert_eq!(preview.side.as_deref(), Some("before"));
+        assert!(preview.name.starts_with("[Git before] notes.txt@"));
+        assert_eq!(preview.syntax.as_deref(), Some("notes.txt"));
+        assert_eq!(porcelain(), status_before, "preview changed the worktree");
+
+        runtime
+            .notify(
+                "workspace:event:git-dashboard",
+                json!({ "action": "q", "focus": "rows", "row": null }),
+            )
+            .await
+            .unwrap();
+        let restored = wait_for_git_dashboard_model(
+            &mut runtime,
+            |model| {
+                !model.paired_columns
+                    && model.rows.iter().all(|row| !row.id.starts_with("range:"))
+                    && model.actions.iter().any(|action| action.hint.id == "s")
+            },
+            "leaving the range did not restore the working-tree dashboard",
+        )
+        .await;
+        assert!(restored.rows.iter().any(|row| row.id == "clean"
+            || row
+                .segments
+                .iter()
+                .any(|segment| segment.text.contains("clean"))));
+
+        fs::write(root.join("notes.txt"), "alpha\nBETA\ngamma\n").unwrap();
+        fs::write(root.join("z.txt"), "alpha\nBETA\nother file\n").unwrap();
+        runtime.execute_command("GitDiff working").await.unwrap();
+        let model = wait_for_git_dashboard_model(
+            &mut runtime,
+            |model| {
+                model.paired_columns
+                    && model.rows.iter().any(|row| row.id == "range:notes.txt")
+                    && model.detail_document.as_ref().is_some_and(|document| {
+                        document
+                            .lines
+                            .iter()
+                            .any(|line| line.kind == "added" && line.text == "gamma")
+                    })
+            },
+            "GitDiff working did not render the worktree change",
+        )
+        .await;
+        let status_during = porcelain();
+        let index = git(&["ls-files", "--stage", "-z"]).stdout;
+        fs::write(root.join(".git/hold"), "").unwrap();
+        runtime
+            .notify(
+                "workspace:event:git-dashboard",
+                json!({
+                    "action": "p",
+                    "focus": "detail",
+                    "detail_side": "after",
+                    "detail_layout": "unified",
+                    "detail_line": { "kind": "added", "new_line": 3, "text": "gamma" },
+                    "row": null,
+                }),
+            )
+            .await
+            .unwrap();
+        let other = model
+            .rows
+            .iter()
+            .find(|row| row.id == "range:z.txt")
+            .unwrap();
+        runtime
+            .notify(
+                "workspace:event:git-dashboard",
+                json!({
+                    "action": "down", "focus":"rows", "row":other
+                }),
+            )
+            .await
+            .unwrap();
+        let timer = runtime.lua_state("git")["detail_timer"].clone();
+        runtime
+            .notify("timeout:callback", json!({"timer_id":timer}))
+            .await
+            .unwrap();
+        wait_for_git_dashboard_model(
+            &mut runtime,
+            |model| {
+                model.detail_document.as_ref().is_some_and(|doc| {
+                    doc.path == "z.txt" && doc.lines.iter().any(|l| l.text == "other file")
+                })
+            },
+            "second diff did not finish while the first preview was held",
+        )
+        .await;
+        fs::remove_file(root.join(".git/hold")).unwrap();
+        let after = wait_for_git_preview(&mut runtime).await;
+        assert_eq!(after.text, "alpha\nBETA\ngamma\n");
+        assert_eq!(git(&["ls-files", "--stage", "-z"]).stdout, index);
+        assert_eq!(
+            fs::read(root.join("notes.txt")).unwrap(),
+            after.text.as_bytes()
+        );
+        assert_eq!(after.side.as_deref(), Some("after"));
+        assert!(after.name.starts_with("[Git after] notes.txt@"));
+        assert_eq!(
+            porcelain(),
+            status_during,
+            "worktree preview changed git status"
+        );
+    }
+
+    #[cfg(not(windows))]
+    struct OpenedGitPreview {
+        text: String,
+        side: Option<String>,
+        name: String,
+        syntax: Option<String>,
+    }
+
+    #[cfg(not(windows))]
+    async fn wait_for_git_preview(runtime: &mut Runtime) -> OpenedGitPreview {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            pump_process_events(runtime).await.unwrap();
+            while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
+                if let PluginRequest::OpenReadonlySplit {
+                    text,
+                    side,
+                    name,
+                    syntax,
+                    ..
+                } = request
+                {
+                    return OpenedGitPreview {
+                        text,
+                        side,
+                        name,
+                        syntax,
+                    };
+                }
+            }
+            assert!(Instant::now() < deadline, "read-only preview did not open");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[cfg(not(windows))]

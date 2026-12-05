@@ -16,6 +16,19 @@
 ---@field line integer
 ---@field column integer
 
+---@class RedPreview
+---@field key string Stable ID for reusing a preview.
+---@field name? string A label for the preview buffer.
+---@field text string
+---@field line? integer Zero-based line to reveal.
+---@field syntax? string A filename for choosing the highlighter.
+---@field side? string
+
+---@class RedPreviewResult
+---@field buffer_index integer
+---@field reused boolean
+---@field side? string
+
 ---@class RedEditorInfo
 ---@field buffers RedBuffer[]
 ---@field theme table
