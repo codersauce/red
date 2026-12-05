@@ -112,7 +112,7 @@ fn closing_fence(line: &str, marker: char, min_len: usize) -> bool {
         .chars()
         .take_while(|character| *character == marker)
         .count();
-    len >= min_len && rest[len..].chars().all(|character| character == ' ')
+    len >= min_len && rest[len..].bytes().all(|b| matches!(b, b' ' | b'\t'))
 }
 
 fn fence_indent(line: &str) -> Option<(usize, &str)> {
@@ -144,6 +144,22 @@ mod tests {
         );
         assert_eq!(fenced_block_content(source, 0), None);
         assert_eq!(fenced_block_content(source, 6), None);
+    }
+
+    #[test]
+    fn closing_fences_allow_horizontal_whitespace_but_not_extra_text() {
+        for marker in ["```", "~~~"] {
+            let source = format!(
+                "{marker}rust\r\nlet x = 1;\r\n{marker}\tmore\r\n  {marker}\t \t\r\nafter\r\n"
+            );
+            for line in 0..=3 {
+                assert_eq!(
+                    fenced_block_content(&source, line),
+                    Some(format!("let x = 1;\n{marker}\tmore\n"))
+                );
+            }
+            assert!(fenced_block_content(&source, 4).is_none());
+        }
     }
 
     #[test]
