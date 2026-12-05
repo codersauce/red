@@ -218,6 +218,7 @@ pub(super) fn image_line_segments(
 pub(super) struct Swap {
     pub bytes: Range<usize>,
     pub text: String,
+    width: usize,
 }
 
 /// Unicode drawn in place of a concealed source-column span.
@@ -232,7 +233,8 @@ pub(super) struct VisualReplacement {
 /// Ranges are relative to the line without its line ending. They are sorted,
 /// non-overlapping, and half-open. Wrapping and screen columns skip them, while
 /// source columns stay addressable so a cursor can still enter the hidden text.
-/// Swaps are also hidden, and their Unicode is drawn at the span's start.
+/// Swaps are kept separate so a window can wrap their source when the
+/// replacement is too wide for a single row.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Concealment {
     hidden_bytes: Vec<Range<usize>>,
@@ -270,10 +272,9 @@ impl Concealment {
             if bytes.is_empty() || text.is_empty() {
                 continue;
             }
-            self.hidden_bytes.push(bytes.clone());
-            self.swaps.push(Swap { bytes, text });
+            let width = display_width(&text).max(1);
+            self.swaps.push(Swap { bytes, text, width });
         }
-        self.hidden_bytes = merge_ranges(std::mem::take(&mut self.hidden_bytes));
         self.swaps.sort_by_key(|s| s.bytes.start);
     }
 
@@ -293,6 +294,14 @@ impl Concealment {
     }
 
     pub(super) fn hides_byte(&self, byte: usize) -> bool {
+        let next = self.swaps.partition_point(|swap| swap.bytes.end <= byte);
+        if self
+            .swaps
+            .get(next)
+            .is_some_and(|swap| swap.bytes.contains(&byte))
+        {
+            return true;
+        }
         let index = self.hidden_bytes.partition_point(|range| range.end <= byte);
         self.hidden_bytes
             .get(index)
@@ -1016,8 +1025,9 @@ pub(super) fn layout_lines_with_tables(
                         .map(|concealments| concealments.line(line_index))
                         .unwrap_or_default()
                 };
-                // One clipped row. Sideways scrolling does not apply to a math swap.
-                if concealment.has_swaps() {
+                // Horizontal scrolling uses source columns. Reveal the
+                // source then so clipped formulas remain reachable.
+                if config.vleft == 0 && concealment.has_swaps() {
                     wrap_line_segments_with_limit(
                         line,
                         line_index,
@@ -1138,15 +1148,22 @@ fn wrap_line_segments_with_limit(
         } else {
             continuation_width
         };
-        let swap = concealment.swap_at(byte_offset);
-        let hidden = concealment.hides_span(byte_offset, grapheme.len());
+        let occupied = visual_col - segment_visual;
+        // A replacement is indivisible. If neither this row nor a fresh
+        // continuation can hold it, wrap its original graphemes instead.
+        let capacity = segment_width
+            .saturating_sub(occupied)
+            .max(continuation_width);
+        let swap = concealment
+            .swap_at(byte_offset)
+            .filter(|s| s.width <= capacity);
+        let hidden = swap.is_some() || concealment.hides_span(byte_offset, grapheme.len());
         let raw_width = cells(col, grapheme);
         let visual_width = match swap {
-            Some(swap) => display_width(&swap.text).max(1),
+            Some(swap) => swap.width,
             None if hidden => 0,
             None => raw_width,
         };
-        let occupied = visual_col - segment_visual;
 
         // Concealed syntax has no cells, so it never opens a new screen row.
         if visual_width > 0 && occupied > 0 && occupied + visual_width > segment_width {
@@ -1362,6 +1379,42 @@ pub(super) fn nowrap_line_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_math_wraps_as_source_and_renders_when_the_pane_widens() {
+        let formula = "abcdefghijklmnopqrstu";
+        let line = format!("  ${formula}$ $x^2$");
+        let mut conceal = Concealment::default();
+        let end = formula.len() + 4;
+        conceal.extend_swaps(vec![
+            (2..end, formula.to_owned()),
+            (end + 1..line.len(), "x²".to_string()),
+        ]);
+        let wrap = |width| {
+            wrap_line_segments_with_limit(
+                &line,
+                0,
+                width,
+                0,
+                BreakIndentOptions::default(),
+                4,
+                &conceal,
+            )
+        };
+
+        // A 22-column pane has 20 cells after the continuation indent.
+        let narrow = wrap(22);
+        assert_eq!(narrow.len(), 2);
+        assert!(narrow[0].concealed.is_empty());
+        assert!(!narrow[1].hides_source_column(end - 1));
+        assert!(narrow[1].replacement_at(end + 1).is_some());
+        let wide = wrap(23);
+        assert_eq!(wide[0].replacement_at(2), Some((formula.to_owned(), end)));
+        assert!(
+            conceal.hides_byte(10),
+            "cursor entry still reveals the formula"
+        );
+    }
 
     #[test]
     fn a_short_viewport_wraps_a_large_line_without_losing_swap_offsets() {

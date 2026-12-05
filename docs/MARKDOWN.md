@@ -281,8 +281,10 @@ to start with math on.
 Only unambiguous delimiters render. A price such as `$20$` or `$5 and $6`
 stays as source, and so does an unknown command. Math can render in a link
 label. Link destinations, code spans, fenced code, and raw HTML blocks stay
-literal. Move onto an inline formula to reveal the source. Standalone `$$`
-formulas occupy their own rows. The buffer and undo history stay unchanged.
+literal. Move onto an inline formula to reveal the source. If a formula
+is too wide for a wrapped row, its source wraps until the pane is wide
+enough to render it. Standalone `$$` formulas occupy their own rows.
+The buffer and undo history stay unchanged.
 
 ## Settings
 
