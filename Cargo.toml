@@ -95,6 +95,7 @@ husk-package.workspace = true
 husk = { path = "crates/husk", default-features = false }
 include_dir = "0.7.4"
 ignore = "0.4.25"
+html-escape = "0.3.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
 json_comments = "0.2.2"
 lazy_static = "1.5.0"

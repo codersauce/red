@@ -1444,18 +1444,21 @@ fn parse_img_tag(input: &str) -> Option<(ImgAttrs, &str)> {
             index += 1;
         }
         let (value, next) = parse_attr_value(rest, index)?;
+        // Decode after finding the attribute boundary. An encoded quote
+        // belongs to the value and must not terminate the attribute.
+        let decoded = || html_escape::decode_html_entities(value).into_owned();
         match name.as_str() {
-            "src" => attrs.src = Some(value),
-            "alt" => attrs.alt = value,
-            "width" => attrs.width = Some(value),
-            "height" => attrs.height = Some(value),
+            "src" => attrs.src = Some(decoded()),
+            "alt" => attrs.alt = decoded(),
+            "width" => attrs.width = Some(decoded()),
+            "height" => attrs.height = Some(decoded()),
             _ => {}
         }
         index = next;
     }
 }
 
-fn parse_attr_value(input: &str, index: usize) -> Option<(String, usize)> {
+fn parse_attr_value(input: &str, index: usize) -> Option<(&str, usize)> {
     let rest = input.get(index..)?;
     let Some(quote) = rest
         .chars()
@@ -1479,12 +1482,12 @@ fn parse_attr_value(input: &str, index: usize) -> Option<(String, usize)> {
         if value.is_empty() {
             return None;
         }
-        return Some((value.to_string(), next));
+        return Some((value, next));
     };
     let body = &rest[quote.len_utf8()..];
     let end = body.find(quote)?;
     Some((
-        body[..end].to_string(),
+        &body[..end],
         index + quote.len_utf8() + end + quote.len_utf8(),
     ))
 }
@@ -3047,6 +3050,27 @@ mod tests {
             runtime.layout_for(id, 80, 16, Some(&(0..1)), MarkdownImagesMode::Halfblocks);
         assert!(revealed.raw_lines.contains(&0));
         assert!(!revealed.raw_lines.contains(&1));
+    }
+
+    #[test]
+    fn html_images_decode_references_once_before_resolving_the_source() {
+        let local = parse_image_line(
+            r#"<img src="a&amp;b.png" alt="&quot;A&#x26;B&quot; &amp;amp;" width="&#53;0%">"#,
+        )
+        .unwrap();
+        assert_eq!(local.source, ImageSource::Local("a&b.png".into()));
+        assert_eq!(local.alt, "\"A&B\" &amp;");
+        assert_eq!(local.width, parse_css_length("50%"));
+        let remote = parse_image_line(r#"<img src="https://example.org/x?a=1&amp;b=2">"#).unwrap();
+        assert_eq!(
+            remote.source,
+            ImageSource::Remote("https://example.org/x?a=1&b=2".into())
+        );
+        assert_eq!(
+            parse_image_line("<img src=&#x03B1;.png>").unwrap().target,
+            "α.png"
+        );
+        assert!(parse_image_line("<img src=data&#58;image/png>").is_none());
     }
 
     #[test]
