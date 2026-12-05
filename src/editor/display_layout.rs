@@ -1122,100 +1122,30 @@ fn wrap_line_segments_with_limit(
     let mut grapheme_count = 0;
     let mut concealed_ranges = Vec::new();
     let mut replacements = Vec::new();
-    let graphemes: Vec<(usize, &str)> = line.grapheme_indices(true).collect();
-    let mut index = 0usize;
-
-    while index < graphemes.len() {
-        let (byte_offset, grapheme) = graphemes[index];
+    let cells = |column, grapheme: &str| {
+        if grapheme == "\t" {
+            tab_width.advance(column)
+        } else {
+            display_width(grapheme)
+        }
+    };
+    let mut graphemes = line.grapheme_indices(true).peekable();
+    while let Some((byte_offset, grapheme)) = graphemes.next() {
+        let index = grapheme_count;
         let first_segment = start_col == 0;
         let segment_width = if first_segment {
             width
         } else {
             continuation_width
         };
-        if let Some(swap) = concealment.swap_at(byte_offset) {
-            let swap_end = swap.bytes.end;
-            let swap_text = swap.text.clone();
-            let mut source_width = 0usize;
-            let mut end_index = index;
-            let mut scan_col = col;
-            while end_index < graphemes.len() && graphemes[end_index].0 < swap_end {
-                let piece = graphemes[end_index].1;
-                let piece_width = if piece == "\t" {
-                    tab_width.advance(scan_col)
-                } else {
-                    display_width(piece)
-                };
-                source_width += piece_width;
-                scan_col += piece_width;
-                end_index += 1;
-            }
-            if end_index > index {
-                let visual_width = display_width(&swap_text).max(1);
-                let occupied = visual_col - segment_visual;
-                if occupied > 0 && occupied + visual_width > segment_width {
-                    let end_col = col;
-                    let ranges = std::mem::take(&mut concealed_ranges);
-                    let taken = std::mem::take(&mut replacements);
-                    if end_col > skipcol {
-                        segments.push(LineSegment {
-                            line: line_index,
-                            row: 0,
-                            start_col,
-                            end_col,
-                            start_grapheme,
-                            end_grapheme: index,
-                            start_byte,
-                            end_byte: byte_offset,
-                            start_grapheme_col: start_col,
-                            source_offset: 0,
-                            projection: None,
-                            projection_left: 0,
-                            first_segment,
-                            last_segment: false,
-                            visual_offset: if first_segment { 0 } else { indent },
-                            concealed: ranges,
-                            replacements: taken,
-                            image: None,
-                            block: None,
-                        });
-                        if segments.len() == max_segments {
-                            return segments;
-                        }
-                    }
-                    start_col = end_col;
-                    segment_visual = visual_col;
-                    start_grapheme = index;
-                    start_byte = byte_offset;
-                    continue;
-                }
-                if source_width > 0 {
-                    if let Some(last) = concealed_ranges.last_mut().filter(|range| range.end == col)
-                    {
-                        last.end = col + source_width;
-                    } else {
-                        concealed_ranges.push(col..col + source_width);
-                    }
-                    replacements.push(VisualReplacement {
-                        columns: col..col + source_width,
-                        text: swap_text,
-                    });
-                }
-                col += source_width;
-                visual_col += visual_width;
-                grapheme_count = end_index;
-                index = end_index;
-                continue;
-            }
-        }
-
-        let raw_width = if grapheme == "\t" {
-            tab_width.advance(col)
-        } else {
-            display_width(grapheme)
-        };
+        let swap = concealment.swap_at(byte_offset);
         let hidden = concealment.hides_span(byte_offset, grapheme.len());
-        let visual_width = if hidden { 0 } else { raw_width };
+        let raw_width = cells(col, grapheme);
+        let visual_width = match swap {
+            Some(swap) => display_width(&swap.text).max(1),
+            None if hidden => 0,
+            None => raw_width,
+        };
         let occupied = visual_col - segment_visual;
 
         // Concealed syntax has no cells, so it never opens a new screen row.
@@ -1256,18 +1186,32 @@ fn wrap_line_segments_with_limit(
             start_byte = byte_offset;
         }
 
-        if hidden && raw_width > 0 {
+        let mut end_col = col + raw_width;
+        grapheme_count += 1;
+        if let Some(swap) = swap {
+            // Look ahead only through this replacement, after checking the
+            // row limit. An ordinary line needs no grapheme buffer.
+            while let Some((_, piece)) = graphemes.next_if(|(byte, _)| *byte < swap.bytes.end) {
+                end_col += cells(end_col, piece);
+                grapheme_count += 1;
+            }
+            if end_col > col {
+                replacements.push(VisualReplacement {
+                    columns: col..end_col,
+                    text: swap.text.clone(),
+                });
+            }
+        }
+        if hidden && end_col > col {
             if let Some(last) = concealed_ranges.last_mut().filter(|range| range.end == col) {
-                last.end = col + raw_width;
+                last.end = end_col;
             } else {
-                concealed_ranges.push(col..col + raw_width);
+                concealed_ranges.push(col..end_col);
             }
         }
 
-        col += raw_width;
+        col = end_col;
         visual_col += visual_width;
-        grapheme_count = index + 1;
-        index += 1;
     }
 
     let line_width = col;
@@ -1418,6 +1362,28 @@ pub(super) fn nowrap_line_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_viewport_wraps_a_large_line_without_losing_swap_offsets() {
+        let line = format!("1234$x^2$界{}", "z".repeat(20_000_000));
+        let mut conceal = Concealment::default();
+        conceal.extend_swaps(vec![(4..9, "x²".to_string())]);
+        let rows = wrap_line_segments_with_limit(
+            &line,
+            0,
+            4,
+            0,
+            BreakIndentOptions::disabled(),
+            2,
+            &conceal,
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].end_byte, 4);
+        assert_eq!(rows[1].start_byte..rows[1].end_byte, 4..12);
+        assert_eq!(rows[1].start_grapheme..rows[1].end_grapheme, 4..10);
+        assert_eq!(rows[1].start_col..rows[1].end_col, 4..11);
+        assert_eq!(rows[1].replacement_at(4), Some(("x²".to_string(), 9)));
+    }
 
     #[test]
     fn inline_prediction_inserts_virtual_rows_and_preserves_source_offsets() {

@@ -1647,8 +1647,8 @@ pub(super) fn image_cell_grid(
 ///
 /// CSS pixels divide by the cell size (`10×20` until the terminal reports
 /// one). A percent is a share of the window columns or of `max_rows`. When
-/// one side is missing, the decoded picture's aspect fills it in. Rows above
-/// `max_rows` shrink the columns and keep that box's proportions.
+/// one side is missing, the decoded picture's aspect fills it in. Either
+/// viewport limit scales the entire box proportionally.
 fn sized_cell_grid(
     natural_w: u32,
     natural_h: u32,
@@ -1664,41 +1664,41 @@ fn sized_cell_grid(
     if max_cols == 0 || max_rows == 0 {
         return (0, 0);
     }
-    let max_cols = max_cols.min(usize::from(u16::MAX));
-    let max_rows = max_rows.min(64);
-    let cell_w = u64::from(cell.width.max(1));
-    let cell_h = u64::from(cell.height.max(1));
-    let along = |length: CssLength, span: usize, cell_px: u64| -> usize {
-        let value = u64::from(length.value);
-        let cells = match length.unit {
+    // Products include user-supplied percentages and decoded pixel sizes.
+    let max_cols = max_cols.min(usize::from(u16::MAX)) as u128;
+    let max_rows = max_rows.min(64) as u128;
+    let cell_w = u128::from(cell.width.max(1));
+    let cell_h = u128::from(cell.height.max(1));
+    let along = |length: CssLength, span: u128, cell_px: u128| {
+        let value = u128::from(length.value);
+        match length.unit {
             CssUnit::Px => value / cell_px,
-            CssUnit::Percent => value * span as u64 / 100,
-        };
-        cells.max(1) as usize
+            CssUnit::Percent => value * span / 100,
+        }
+        .max(1)
     };
-    let mut cols = html_w.map(|length| along(length, max_cols, cell_w));
-    let mut rows = html_h.map(|length| along(length, max_rows, cell_h));
-    if let (None, Some(rows)) = (cols, rows) {
-        if natural_w > 0 && natural_h > 0 {
-            let cols_n =
-                (rows as u64 * u64::from(natural_w) * cell_h) / (u64::from(natural_h) * cell_w);
-            cols = Some(cols_n.max(1) as usize);
+    let width = html_w.map(|w| along(w, max_cols, cell_w));
+    let height = html_h.map(|h| along(h, max_rows, cell_h));
+    let aspect_w = u128::from(natural_w) * cell_h;
+    let aspect_h = u128::from(natural_h) * cell_w;
+    let (mut cols, mut rows) = match (width, height) {
+        (Some(w), None) if aspect_w > 0 => {
+            let cols = w.min(max_cols);
+            (cols, (cols * aspect_h / aspect_w).max(1))
         }
-    }
-    if let (Some(cols_n), None) = (cols, rows) {
-        if natural_w > 0 && natural_h > 0 {
-            let rows_n =
-                (u64::from(natural_h) * cols_n as u64 * cell_w) / (u64::from(natural_w) * cell_h);
-            rows = Some(rows_n.max(1) as usize);
+        (None, Some(h)) if aspect_h > 0 => {
+            let rows = h.min(max_rows);
+            ((rows * aspect_w / aspect_h).max(1), rows)
         }
-    }
-    let mut cols = cols.unwrap_or(1).min(max_cols).max(1);
-    let mut rows = rows.unwrap_or(1).max(1);
-    if rows > max_rows {
-        let scaled = (cols as u64 * max_rows as u64) / rows as u64;
+        _ => (width.unwrap_or(1), height.unwrap_or(1)),
+    };
+    // Fit both dimensions at once using whichever limit is tighter.
+    if cols > max_cols && rows * max_cols <= cols * max_rows {
+        rows = (rows * max_cols / cols).max(1);
+        cols = max_cols;
+    } else if rows > max_rows {
+        cols = (cols * max_rows / rows).max(1);
         rows = max_rows;
-        cols = scaled.max(1) as usize;
-        cols = cols.min(max_cols).max(1);
     }
     (cols as u16, rows as u16)
 }
@@ -2952,6 +2952,22 @@ mod tests {
             }
             ImageSource::Remote(_) => panic!("local src"),
         }
+    }
+
+    #[test]
+    fn oversized_html_images_fit_both_axes_proportionally() {
+        let cell = CellPixels::default();
+        let width = parse_css_length("1000px");
+        let height = parse_css_length("200px");
+        for (w, h) in [(width, None), (None, height), (width, height)] {
+            assert_eq!(sized_cell_grid(1000, 200, w, h, 50, 16, cell), (50, 5));
+            assert_eq!(sized_cell_grid(1000, 200, w, h, 50, 4, cell), (40, 4));
+        }
+        let huge = parse_css_length("4294967295%");
+        assert_eq!(
+            sized_cell_grid(1, u32::MAX, huge, None, 1000, 16, cell),
+            (1, 16)
+        );
     }
 
     #[test]
