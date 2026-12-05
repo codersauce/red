@@ -267,10 +267,13 @@ fn parse_concealment(source: &str, features: InlineFeatures) -> ConcealedSource 
     );
     // Markdown treats text between inline HTML tags as prose. Red keeps
     // balanced code and keyboard spans literal, even with concealment off.
-    for (line, row) in html.lines.iter().zip(&mut swaps) {
+    for (index, line) in html.lines.iter().enumerate() {
         for (kind, ranges) in &line.effects {
             if matches!(kind, HtmlKind::Code | HtmlKind::Kbd) {
-                row.retain(|(span, _)| !ranges_overlap(ranges, span.start, span.end));
+                hidden[index].retain(|span| !ranges_overlap(ranges, span.start, span.end));
+                if let Some(row) = swaps.get_mut(index) {
+                    row.retain(|(span, _)| !ranges_overlap(ranges, span.start, span.end));
+                }
             }
         }
     }
@@ -1836,6 +1839,15 @@ tail
             assert!(!line.hides_byte(1)); // literal tag
             assert!(!line.hides_byte(4)); // literal ==
             assert!(line.hides_byte(15)); // highlight outside the span
+        }
+    }
+
+    #[test]
+    fn literal_html_content_keeps_markdown_delimiters_and_link_destinations() {
+        let body = "*literal* [guide](dest) `code` ~~strike~~ ==mark==";
+        for tag in ["code", "kbd"] {
+            let source = format!("**before** <{tag}>{body}</{tag}> [after](url)");
+            assert_eq!(visible_text(&source), format!("before {body} after"));
         }
     }
 
