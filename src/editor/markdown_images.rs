@@ -1586,26 +1586,50 @@ fn hex(byte: u8) -> Option<u8> {
 }
 
 fn parse_document(contents: &str, base: &Path) -> BTreeMap<usize, ImageRef> {
+    use pulldown_cmark::{Event, Parser, Tag};
+
     let mut images = BTreeMap::new();
-    let mut fenced = false;
-    for (index, line) in contents.split_inclusive('\n').enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced {
-            continue;
-        }
-        let Some(mut image) = parse_image_line(line) else {
-            continue;
+    if !contents.contains("![") && !contents.contains('<') {
+        return images;
+    }
+
+    // Only index standalone declarations in live Markdown. In particular,
+    // never schedule image loads for code, comments or raw HTML examples.
+    let mut lines = contents.split_inclusive('\n').enumerate();
+    let mut offset = 0;
+    for (event, range) in Parser::new(contents).into_offset_iter() {
+        let block = match event {
+            Event::Start(Tag::HtmlBlock) => true,
+            Event::Start(Tag::Image { .. }) | Event::InlineHtml(_) => false,
+            _ => continue,
         };
-        if let ImageSource::Local(path) = &image.source {
-            if !path.is_absolute() {
-                image.source = ImageSource::Local(base.join(path));
+        while offset < range.end {
+            let Some((index, line)) = lines.next() else {
+                break;
+            };
+            let start = offset;
+            offset += line.len();
+            if offset <= range.start {
+                continue;
             }
+            // CommonMark can group consecutive standalone HTML images in
+            // one block. Stop at any other line, including a comment opener.
+            if block && !line.trim_start().starts_with('<') {
+                break;
+            }
+            if !block && (range.start < start || range.end > offset) {
+                break;
+            }
+            let Some(mut image) = parse_image_line(line) else {
+                break;
+            };
+            if let ImageSource::Local(path) = &image.source {
+                if !path.is_absolute() {
+                    image.source = ImageSource::Local(base.join(path));
+                }
+            }
+            images.insert(index, image);
         }
-        images.insert(index, image);
     }
     images
 }
@@ -3023,6 +3047,37 @@ mod tests {
             runtime.layout_for(id, 80, 16, Some(&(0..1)), MarkdownImagesMode::Halfblocks);
         assert!(revealed.raw_lines.contains(&0));
         assert!(!revealed.raw_lines.contains(&1));
+    }
+
+    #[test]
+    fn images_are_indexed_only_in_live_markdown() {
+        let source = [
+            "<!--",
+            "<img src=https://example.invalid/hidden.png>",
+            "-->",
+            "    <img src=indented.png>",
+            "",
+            "text `code",
+            "<img src=span.png>",
+            "end`",
+            "",
+            "````text",
+            "```",
+            "<img src=fenced.png>",
+            "```",
+            "````",
+            "<pre>",
+            "<img src=raw.png>",
+            "</pre>",
+            "",
+            "<img src=one.png>",
+            "<p><img src=two.png></p>",
+            "",
+            "![three](three.png)",
+        ]
+        .join("\r\n");
+        let images = parse_document(&source, Path::new("/notes"));
+        assert_eq!(images.keys().copied().collect::<Vec<_>>(), [18, 19, 21]);
     }
 
     #[test]

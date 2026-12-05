@@ -156,8 +156,9 @@ downloaded; either way an image can be up to 8 MB. Height follows the image's
 proportions, up to `markdown_image_max_height` rows (16 by default).
 
 A line that is only an `<img>` tag is drawn the same way. It may be wrapped in
-one `<p>`. `src` and `alt` pick the file and the placeholder label. `width`
-and `height` are CSS pixels or a percent: `width="200"` is twenty columns when
+one `<p>`. Declarations in code or HTML comments stay literal and trigger
+no image loads. `src` and `alt` pick the file and the placeholder label.
+`width` and `height` use CSS pixels or a percentage. `width="200"` is twenty columns when
 a cell is 10 pixels wide, and `width="50%"` is half the window. A missing side
 follows the picture's proportions. `data:` sources stay as the tag.
 
