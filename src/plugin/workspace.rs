@@ -1758,6 +1758,12 @@ impl WorkspaceManager {
         self.update_with_registry(id, model, theme, &Arc::new(LanguageRegistry::bundled()))
     }
 
+    /// Suspension hides the workspace and disables input, but its model
+    /// and colors must stay current until it resumes.
+    fn workspace_for_update(&mut self) -> Option<&mut PluginWorkspace> {
+        self.active.as_mut().or(self.suspended.as_mut())
+    }
+
     /// Updates workspace content using the editor's current shared language registry.
     pub fn update_with_registry(
         &mut self,
@@ -1766,7 +1772,10 @@ impl WorkspaceManager {
         theme: &Theme,
         registry: &Arc<LanguageRegistry>,
     ) -> bool {
-        let Some(workspace) = self.active.as_mut().filter(|workspace| workspace.id == id) else {
+        let Some(workspace) = self
+            .workspace_for_update()
+            .filter(|workspace| workspace.id == id)
+        else {
             return false;
         };
         workspace.update_with_registry(model, theme, registry);
@@ -1811,7 +1820,7 @@ impl WorkspaceManager {
 
     /// Rebuilds workspace detail colors against the editor's shared language registry.
     pub fn update_theme_with_registry(&mut self, theme: &Theme, registry: &Arc<LanguageRegistry>) {
-        if let Some(workspace) = self.active.as_mut() {
+        if let Some(workspace) = self.workspace_for_update() {
             workspace.detail_highlights =
                 highlight_document(workspace.model.detail_document.as_ref(), theme, registry);
         }
@@ -3145,6 +3154,29 @@ mod tests {
             line.data = serde_json::json!({"section":"unstaged"});
         }
         model
+    }
+
+    #[test]
+    fn suspended_workspaces_receive_updates_without_taking_focus() {
+        let mut manager = WorkspaceManager::default();
+        let theme = Theme::default();
+        let mut model = model_with_document();
+        model.paired_columns = true;
+        manager.open("git".to_string(), WorkspaceConfig::default());
+        manager.update("git", model.clone(), &theme);
+        manager.handle_action("focus_detail".to_string(), 24, 120);
+        manager.suspend();
+
+        model.status = "+3 −2".to_string();
+        assert!(!manager.update("other", model.clone(), &theme));
+        assert!(manager.update("git", model, &theme));
+        assert!(!manager.is_active());
+        assert!(manager.handle_action("down".to_string(), 24, 120).is_none());
+        assert!(manager.resume());
+        let active = manager.active.as_ref().unwrap();
+        assert_eq!(active.model.status, "+3 −2");
+        assert_eq!(active.focus, WorkspaceFocus::Detail);
+        assert_eq!(active.detail_layout, DetailLayout::Paired);
     }
 
     #[test]
