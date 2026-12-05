@@ -102,7 +102,7 @@ fn convert(input: &str, budget: usize) -> Option<String> {
         out.push(ch);
         rest = &rest[ch.len_utf8()..];
     }
-    (!out.contains('\\')).then_some(out)
+    Some(out)
 }
 
 fn convert_lines(lines: &[&str]) -> Option<Vec<String>> {
@@ -130,105 +130,59 @@ fn unambiguous_body(body: &str) -> bool {
 
 fn eat_command(rest: &mut &str, out: &mut String, remaining: usize) -> Option<()> {
     let after = &rest[1..];
-    if after.is_empty() {
-        out.push('\\');
-        *rest = "";
-        return Some(());
-    }
-    let ch = after.chars().next().unwrap();
+    let ch = after.chars().next()?;
     if !ch.is_ascii_alphabetic() {
         let replacement = match ch {
-            ',' | ';' | ':' => Some(" "),
-            '!' => Some(""),
-            '{' => Some("{"),
-            '}' => Some("}"),
-            '|' => Some("|"),
-            _ => None,
+            ',' | ';' | ':' => " ",
+            '!' => "",
+            '{' => "{",
+            '}' => "}",
+            '|' => "‖",
+            _ => return None,
         };
-        if let Some(replacement) = replacement {
-            out.push_str(replacement);
-        } else {
-            out.push('\\');
-            out.push(ch);
-        }
+        out.push_str(replacement);
         *rest = &after[ch.len_utf8()..];
         return Some(());
     }
-    let name_len = after
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .map(char::len_utf8)
-        .sum::<usize>();
+    let name_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
     let name = &after[..name_len];
-    let mut next = &after[name_len..];
-    if let Some(symbol) = symbol(name) {
-        out.push_str(symbol);
-        *rest = next;
-        return Some(());
-    }
+    *rest = &after[name_len..];
     match name {
         "frac" => {
-            if let (Some(numerator), Some(denominator)) =
-                (parse_braced(&mut next), parse_braced(&mut next))
-            {
-                let numerator = convert(numerator, remaining)?;
-                let denominator = convert(denominator, remaining)?;
-                out.push_str(&wrap_part(&numerator));
-                out.push('/');
-                out.push_str(&wrap_part(&denominator));
-            } else {
-                out.push_str("\\frac");
+            let numerator = convert(parse_braced(rest)?, remaining)?;
+            let denominator = convert(parse_braced(rest)?, remaining)?;
+            // A following script belongs to the whole fraction.
+            let scripted = rest.trim_start().starts_with(['^', '_']);
+            if scripted {
+                out.push('(');
             }
-            *rest = next;
+            out.push_str(&wrap_part(&numerator));
+            out.push('/');
+            out.push_str(&wrap_part(&denominator));
+            if scripted {
+                out.push(')');
+            }
         }
         "binom" => {
-            if let (Some(n), Some(k)) = (parse_braced(&mut next), parse_braced(&mut next)) {
-                let n = convert(n, remaining)?;
-                let k = convert(k, remaining)?;
-                out.push_str("C(");
-                out.push_str(&n);
-                out.push(',');
-                out.push_str(&k);
-                out.push(')');
-            } else {
-                out.push_str("\\binom");
-            }
-            *rest = next;
+            let n = convert(parse_braced(rest)?, remaining)?;
+            let k = convert(parse_braced(rest)?, remaining)?;
+            out.push_str("C(");
+            out.push_str(&n);
+            out.push(',');
+            out.push_str(&k);
+            out.push(')');
         }
         "sqrt" => {
-            if let Some(inner) = parse_braced(&mut next) {
-                let inner = convert(inner, remaining)?;
-                out.push('√');
-                out.push('(');
-                out.push_str(&inner);
-                out.push(')');
-            } else {
-                out.push_str("\\sqrt");
-            }
-            *rest = next;
+            let inner = convert(parse_braced(rest)?, remaining)?;
+            out.push_str("√(");
+            out.push_str(&inner);
+            out.push(')');
         }
         "text" | "mathrm" | "mathbf" => {
-            if let Some(inner) = parse_braced(&mut next) {
-                let inner = convert(inner, remaining)?;
-                out.push_str(&inner);
-            } else {
-                out.push('\\');
-                out.push_str(name);
-            }
-            *rest = next;
+            out.push_str(&convert(parse_braced(rest)?, remaining)?);
         }
-        "left" | "right" => {
-            if !consume_delimiter(&mut next) {
-                out.push('\\');
-                out.push_str(name);
-            }
-            *rest = next;
-        }
-        _ => {
-            out.push('\\');
-            out.push_str(name);
-            *rest = next;
-        }
+        "left" | "right" => emit_delimiter(rest, out)?,
+        _ => out.push_str(symbol(name)?),
     }
     Some(())
 }
@@ -294,30 +248,31 @@ fn parse_braced<'a>(rest: &mut &'a str) -> Option<&'a str> {
     None
 }
 
-fn consume_delimiter(rest: &mut &str) -> bool {
-    if rest.starts_with("\\{")
-        || rest.starts_with("\\}")
-        || rest.starts_with("\\|")
-        || rest.starts_with("\\.")
-    {
-        *rest = &rest[2..];
-        return true;
+/// TeX's sizing commands keep their visible delimiter. Only
+/// the bare dot is invisible. An unsupported delimiter stays as source.
+fn emit_delimiter(rest: &mut &str, out: &mut String) -> Option<()> {
+    let mut chars = rest.trim_start().chars();
+    match chars.next()? {
+        '.' => {}
+        ch @ ('(' | ')' | '[' | ']' | '{' | '}' | '|' | '/') => out.push(ch),
+        '\\' => match chars.next()? {
+            ch @ ('{' | '}') => out.push(ch),
+            '|' => out.push('‖'),
+            _ => return None,
+        },
+        _ => return None,
     }
-    let Some(ch) = rest.chars().next() else {
-        return false;
-    };
-    if matches!(ch, '(' | ')' | '[' | ']' | '{' | '}' | '|' | '.') {
-        *rest = &rest[ch.len_utf8()..];
-        return true;
-    }
-    false
+    *rest = chars.as_str();
+    Some(())
 }
 
 fn wrap_part(text: &str) -> String {
-    if text
-        .chars()
-        .any(|ch| matches!(ch, '+' | '-' | '−' | '=' | ' ' | '<' | '>' | '/'))
-    {
+    if text.chars().any(|ch| {
+        matches!(
+            ch,
+            '+' | '-' | '−' | '=' | ' ' | '<' | '>' | '/' | '*' | '×' | '·' | '±' | '∓'
+        )
+    }) {
         format!("({text})")
     } else {
         text.to_string()
@@ -455,6 +410,23 @@ mod tests {
         assert_eq!(to_unicode(r"\sqrt{x}").as_deref(), Some("√(x)"));
         assert_eq!(to_unicode(r"\binom{n}{k}").as_deref(), Some("C(n,k)"));
         assert!(to_unicode(r"\notacommand").is_none());
+    }
+
+    #[test]
+    fn sizing_commands_keep_visible_delimiters_and_group_scripted_fractions() {
+        for (source, expected) in [
+            (r"\left(x+1\right)^2", "(x+1)²"),
+            (r"\left|x\right|", "|x|"),
+            (r"\left\|x\right\|", "‖x‖"),
+            (r"\left\{x\right\}", "{x}"),
+            (r"\left [a+b\right ]", "[a+b]"),
+            (r"\left.x^2\right|_0", "x²|₀"),
+            (r"\frac{x}{y}^2", "(x/y)²"),
+            (r"\frac{1}{b\cdot\alpha}", "1/(b·α)"),
+        ] {
+            assert_eq!(to_unicode(source).as_deref(), Some(expected), "{source}");
+        }
+        assert_eq!(to_unicode(r"\left\unknown x\right)"), None);
     }
 
     #[test]
