@@ -165,7 +165,10 @@ impl FelixSyntax {
             for &member in &members {
                 let range = regions[member].range;
                 // Included ranges must be ordered and disjoint; regions are sorted by start.
-                if ranges.last().is_none_or(|last| last.end_byte <= range.start_byte) {
+                if ranges
+                    .last()
+                    .is_none_or(|last| last.end_byte <= range.start_byte)
+                {
                     ranges.push(range);
                 }
             }

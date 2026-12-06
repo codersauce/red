@@ -597,6 +597,8 @@ pub(crate) struct RawInjection {
     pub(crate) content: tree_sitter::Range,
     /// The pattern index when the pattern sets `injection.combined`: every match of
     /// that pattern in one layer belongs to a single injected tree, as in Helix.
+    /// Only Helix's syntax layers read it.
+    #[cfg_attr(not(feature = "helix"), allow(dead_code))]
     pub(crate) combined: Option<usize>,
 }
 
