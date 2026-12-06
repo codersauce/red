@@ -2,6 +2,214 @@
 
 All notable changes to Red are documented in this file.
 
+## [0.13.0](https://github.com/codersauce/red/compare/v0.12.0...v0.13.0)
+
+### Features
+
+- **editor:** Add Helix editing mode, compiled in and off by default ([3d624c5](https://github.com/codersauce/red/commit/3d624c5259544f27cdba72704a5ed79c272e66f3))
+- **editor:** Render Markdown blocks and preview Git diffs side by side ([#450](https://github.com/codersauce/red/issues/450)) ([01919e5](https://github.com/codersauce/red/commit/01919e5c0567868feac99f1d703266291350b9f2))
+- **agent:** Support Claude Code in the Agent pane ([#471](https://github.com/codersauce/red/issues/471)) ([62627a3](https://github.com/codersauce/red/commit/62627a3cc61d01acc9447a5c68bfb916664f1c31))
+- **agent:** Add backend-neutral fields to agent plugin events ([#455](https://github.com/codersauce/red/issues/455)) ([d3ccbb8](https://github.com/codersauce/red/commit/d3ccbb8a34202cac374862d6cea2775114c7a210))
+- **agent:** Adapt the bundled Lua plugin and SDK to neutral agent events ([3fea29e](https://github.com/codersauce/red/commit/3fea29e9f9b53fe1438859fc560a3c3a0af3afa0))
+- **editor:** Configure tab stops and indentation ([#463](https://github.com/codersauce/red/issues/463)) ([a05bf96](https://github.com/codersauce/red/commit/a05bf96fc265707c947b12608cb9c7bff93d39ba))
+- **editor:** Use Vimlet for single-line input ([#462](https://github.com/codersauce/red/issues/462)) ([b04d8d4](https://github.com/codersauce/red/commit/b04d8d459fbc7faef1c0942f13b64bcb85d4cf15))
+- **plugins:** Migrate bundled plugins to Lua and ship an authoring SDK ([#465](https://github.com/codersauce/red/issues/465)) ([80596d1](https://github.com/codersauce/red/commit/80596d1463c904cf761e685dd5b3ec006c528c41))
+- **editor:** Use Vimlet for file and embedded editing ([#461](https://github.com/codersauce/red/issues/461)) ([8a53255](https://github.com/codersauce/red/commit/8a53255d6c601417cf1254b0b85e354e189d1085))
+- **theme:** Add terminal-aware light and dark themes ([#456](https://github.com/codersauce/red/issues/456)) ([51cffbf](https://github.com/codersauce/red/commit/51cffbf65f6e5ed677a74be8f6545021e141b514))
+- **session:** Restore unnamed scratchpads on reopen ([#460](https://github.com/codersauce/red/issues/460)) ([fc1ed44](https://github.com/codersauce/red/commit/fc1ed448d1ef385908536f530bba5178c394612c))
+- **picker:** Remember filters per Git checkout ([#457](https://github.com/codersauce/red/issues/457)) ([6cd63fb](https://github.com/codersauce/red/commit/6cd63fb281a43c17453fac7fa29513555c50dd46))
+- **agent:** Add backend-neutral fields to agent plugin events ([f52ddb7](https://github.com/codersauce/red/commit/f52ddb7abca2c39c65d1de108fd756c319d0b889))
+- **agent:** Add CodexBackend behind the AgentBackend interface ([3fd5241](https://github.com/codersauce/red/commit/3fd5241e840d97dac3b5555b41246da93d5b01e8))
+- **agent:** Add the Ledger and a scripted backend for tests ([f92a8b7](https://github.com/codersauce/red/commit/f92a8b71c57d2caf099af9376816d6bfa3f55b6e))
+- **agent:** Add the backend-neutral ids, events and AgentBackend trait ([be24fc6](https://github.com/codersauce/red/commit/be24fc67aa3f2e09957410fbe4a38dc18f24d5cd))
+- **theme:** Add a light version of the red theme ([#449](https://github.com/codersauce/red/issues/449)) ([1f683dc](https://github.com/codersauce/red/commit/1f683dc1f6b4237f667ba85826d8182018299114))
+
+### Bug Fixes
+
+- **helix:** Parse HTML tags in Markdown as one combined tree ([#474](https://github.com/codersauce/red/issues/474)) ([d7cdea2](https://github.com/codersauce/red/commit/d7cdea26e106141a06d71516a0c9e1528dcbe8a0))
+- **helix:** Accept both path separators in Windows prompt completions ([c713045](https://github.com/codersauce/red/commit/c713045201037fcca1d103f886a68e8f92fec93e))
+- **helix:** Address review findings and CI failures ([87d3a03](https://github.com/codersauce/red/commit/87d3a03f565ba4f0ac0f682a3caf57641d3b8c27))
+- **agent:** Retain the pane conversation when inline assist restarts ([5d948ee](https://github.com/codersauce/red/commit/5d948ee38ed14945433c4d5652d80d2845e30e1c))
+- **agent:** Settle worker loss before starting an inline follow-up ([56be4da](https://github.com/codersauce/red/commit/56be4dabb3cd1d65e6d0550730c93c6bdfd5bcad))
+- **agent:** Revoke tools before deferred worker loss cleanup ([f337820](https://github.com/codersauce/red/commit/f3378205002766d3cf1b679935abb217ef7f89f9))
+- **agent:** Revoke stopped tools and recover from rejected interrupts ([#470](https://github.com/codersauce/red/issues/470)) ([fbdb5f4](https://github.com/codersauce/red/commit/fbdb5f470e8c0dca54b7435c2d89f90fc4031a78))
+- **editor:** Quit only after the requested write succeeds ([#469](https://github.com/codersauce/red/issues/469)) ([b9c540f](https://github.com/codersauce/red/commit/b9c540f72f49226c2f7d992604f8f80c86baf6f6))
+- **agent:** Bind save approvals to the buffer and live tool call ([#468](https://github.com/codersauce/red/issues/468)) ([56eee90](https://github.com/codersauce/red/commit/56eee901f919d3d3fe5e8cd0c410d23300579414))
+- **buffer:** Prevent competing saves from overwriting edits ([#467](https://github.com/codersauce/red/issues/467)) ([3823e22](https://github.com/codersauce/red/commit/3823e22cfa89637238041546c358df9406f670ab))
+- **editor:** Handle split color replies and preserve Fish highlighting after jumps ([#464](https://github.com/codersauce/red/issues/464)) ([1591667](https://github.com/codersauce/red/commit/15916672eadd5bba8c52f292dcabaddb7a693b2a))
+- **agent:** Hold queued prompts when a session switch fails ([#458](https://github.com/codersauce/red/issues/458)) ([6d6fd3f](https://github.com/codersauce/red/commit/6d6fd3fe771d7ae3bc5c404e8d103a64c956ba92))
+- **agent:** Keep today's loss reporting at agent command sites ([e94640c](https://github.com/codersauce/red/commit/e94640cb7b2491401a6b528b90743b86cfd89f9d))
+- **agent:** Report a lost worker as query-only exactly when only queries started it ([ee11d53](https://github.com/codersauce/red/commit/ee11d53ccd4e51ff7418cba104a4522dba7dd379))
+- **security:** Keep local Claude settings out of git ([#444](https://github.com/codersauce/red/issues/444)) ([44cf2e4](https://github.com/codersauce/red/commit/44cf2e477f525d8bc420aab6347b33ff2d052eb1))
+- **packaging:** Drop ripgrep and bump Scoop and AUR to v0.12.0 ([#443](https://github.com/codersauce/red/issues/443)) ([3a3c07b](https://github.com/codersauce/red/commit/3a3c07b28acc5cd03820d509b0606e855c754c95))
+
+### Documentation
+
+- Document Helix editing and mention Claude Code in installers ([#473](https://github.com/codersauce/red/issues/473)) ([0b90532](https://github.com/codersauce/red/commit/0b90532bcee1c0c292127ae139575da9cfbb479e))
+
+### Refactoring
+
+- **agent:** Move Codex behind a backend-neutral interface ([#454](https://github.com/codersauce/red/issues/454)) ([370c8d6](https://github.com/codersauce/red/commit/370c8d6f4c59ea33e098acde28f3237cde87ca94))
+- **agent:** Type the Codex event payloads ([#453](https://github.com/codersauce/red/issues/453)) ([89b48a8](https://github.com/codersauce/red/commit/89b48a8b8466eecd90f925ff24b8189f9339478a))
+- Give editor state clear owners and enforce module boundaries ([#466](https://github.com/codersauce/red/issues/466)) ([14bd835](https://github.com/codersauce/red/commit/14bd835be63f015404a88a22a539d2bc34d35a2d))
+- **agent:** Hide the Codex wire module from the public docs ([a3c9b08](https://github.com/codersauce/red/commit/a3c9b08035a4924c9afeeeff8154e1f3fa1119a3))
+- **agent:** Flip the editor to the AgentBackend interface ([4abab0e](https://github.com/codersauce/red/commit/4abab0e8cb63cca743120cd266f185134577f84f))
+- **agent:** Extract the editor agent event loop and commands ([217b2fa](https://github.com/codersauce/red/commit/217b2faab22a22e04961be2895d8acc219d7ce60))
+- **agent:** Carry the Red turn id through the Codex tool host ([3bd7a6d](https://github.com/codersauce/red/commit/3bd7a6df60ac648091f5ce8c57c123e15338c058))
+- **agent:** Move workspace and executable helpers out of codex ([3f5c19e](https://github.com/codersauce/red/commit/3f5c19e97d0692206c1563f0e8ba3c8a83e28a80))
+- **agent:** Type the Codex event payloads ([4f5c1d1](https://github.com/codersauce/red/commit/4f5c1d1d1ab5fcd3f1ae1accede2faa17f60f8d6))
+
+### Testing
+
+- **helix:** Make two Helix tests independent of Windows path and line-ending defaults ([2bbb9c1](https://github.com/codersauce/red/commit/2bbb9c16c274a637ed042081cb69ac9a7cc9b450))
+- **agent:** Use absolute workspace roots on Windows ([cbdafb0](https://github.com/codersauce/red/commit/cbdafb0c0ee52f8165d335399ee1b22e64ff2bbd))
+- **agent:** Drive editor agent tests through one helper ([e7a7105](https://github.com/codersauce/red/commit/e7a71057a046502e1a3d14dadc44d76558fed7e1))
+- **agent:** Pin agent plugin payloads before typing them ([167f5da](https://github.com/codersauce/red/commit/167f5dad49b305164502467e7b6e9ae485077d6f))
+
+### Other
+
+- Open cm6 language cases under their file name in Red's runner
+
+The previous commit left this out, so CI replayed language cases as plain
+text. ([a903f54](https://github.com/codersauce/red/commit/a903f54c83c3400ea136aee490d36e5624da997d))
+- Replay helix-cm6 Markdown and code suites against Helix
+
+Language cases open as example.md, example.rs and so on, with only the
+needed grammars built for the Helix oracle. Language suite ids get a suite
+prefix, since the hand suite has a sample named code. Full runs include
+md and code; the baseline lists the remaining differences. ([9a8199b](https://github.com/codersauce/red/commit/9a8199bbd13d177d8570a6582d4b209b57d7d656))
+- Match Helix language edits: indent units, backspace pairs, linewise change
+
+- Use Helix's default indent unit per language (two spaces for Markdown,
+  TypeScript, JSON, TOML, Bash...) when neither the document nor the
+  configuration sets one.
+- Backspace deletes both characters of an auto-pair and whole indent units
+  in leading whitespace, as Helix's delete_char_backward does.
+- Linewise change reopens the line with the syntax indent of a new line.
+- Tree-sitter motions with nothing to visit still set their direction.
+- Leaving an append on a blank opened line restores the append selection
+  after dropping the indent. ([650d6a0](https://github.com/codersauce/red/commit/650d6a03d181eba65a5312b81dde7ead693765f4))
+- Run Helix typed commands from the command line in Helix mode
+
+Add :sort with -r and -i, :reflow, :pipe, :pipe-to, :insert-output,
+:append-output, :earlier and :later, and make :N and :goto N move every
+selection to the start of the line, never past the last line with
+content, saving a jump first. Typed commands keep the current mode.
+Other host line jumps keep their column. Clears 137 helix-cm6
+differences.
+
+Co-Authored-By: Claude <noreply@anthropic.com> ([05ca7bd](https://github.com/codersauce/red/commit/05ca7bdf0ae5d80720992fc94c84aa3f25e8d5ed))
+- Cache helix-cm6 Helix results per suite in CI
+
+Running Helix on every case takes about 45 minutes on a hosted runner,
+close to the job's limit. Cache results per suite so pull requests and
+full runs share them, save under a new key each run so later suites are
+kept, and allow 90 minutes for a run without cached results.
+
+Co-Authored-By: Claude <noreply@anthropic.com> ([2f07da9](https://github.com/codersauce/red/commit/2f07da962c641db2b63c16a540195771b28d5a0e))
+- Keep backward grapheme boundaries inside Indic conjuncts
+
+unicode-segmentation 1.12 can step back past several clusters inside a
+Devanagari conjunct (GB9c), so a selection's cursor jumped to the word
+start and motions such as w and miw stopped after one letter. Walk
+forward from the crate's answer, whose forward boundaries are correct.
+Clears 22 helix-cm6 differences. The baseline now notes the cases where
+Helix itself keeps the crate's result, and the other accepted ones.
+
+Co-Authored-By: Claude <noreply@anthropic.com> ([3d5096f](https://github.com/codersauce/red/commit/3d5096f2c1f63f679e8e48445e7babdc3801575d))
+- Match Helix indentation when opening lines and leaving Insert
+
+Opening a line in plain text now uses the current line's indent level in
+whole indent units, including above the first line. Leaving Insert removes
+the whitespace of a line the session only opened, as Helix's
+try_restore_indent does, and indent detection counts a whitespace-only
+final line like Helix. Clears 73 helix-cm6 differences.
+
+Co-Authored-By: Claude <noreply@anthropic.com> ([a0621a6](https://github.com/codersauce/red/commit/a0621a6132bb6380c120145246782b53317bee2d))
+- Insert the character of unbound modified keys in Helix Insert mode
+
+Helix inserts the character of a Ctrl or Alt key that has no Insert-mode
+binding, auto-pairing brackets and quotes as usual. Felix dropped them.
+Clears 105 helix-cm6 differences.
+
+Co-Authored-By: Claude <noreply@anthropic.com> ([7180efb](https://github.com/codersauce/red/commit/7180efb1b5524ee142d043ff036dff8f6ea01150))
+- Indent plain text with a tab in Helix mode
+
+Helix indents a document with a tab when neither its contents nor a
+language configuration choose otherwise. Felix used Red's 4-space default
+instead. Apply the tab only to .txt, .text and extensionless files without
+configured indentation, so files whose language Red does not recognize
+keep their current width. Clears 334 helix-cm6 differences.
+
+Co-Authored-By: Claude <noreply@anthropic.com> ([ec58c19](https://github.com/codersauce/red/commit/ec58c1982411484ba92073b3d3685bcd8838ab25))
+- Compare Felix with Helix on generated helix-cm6 key sequences
+
+Export helix-cm6's hand and fuzz cases from a pinned checkout at run time,
+record Helix 25.07.1's final state with a trimmed integration test, and
+replay each case through Red's document input path. A baseline lists the
+813 of 19,811 cases that currently differ; CI fails on any other change.
+
+Co-Authored-By: Claude <noreply@anthropic.com> ([d090963](https://github.com/codersauce/red/commit/d090963cc8bbc3ab57324f3661e3f23701a9bcb1))
+- Match Helix tutor increment, comment and split commands ([137dfd1](https://github.com/codersauce/red/commit/137dfd1309e9c944ed44a1a1de7bf996fc9b912a))
+- Expand Felix document editing across syntax, shells and navigation
+
+Implement syntax-tree selections and surrounds, shell operators, chronological history, view and window commands, and the agreed Red-native bindings. Compare the new behavior against Helix 25.07.1 and keep recursive Vim dispatch within its existing stack budget. ([3d79f15](https://github.com/codersauce/red/commit/3d79f15a9718d20910659726fe4491f1b4436af5))
+- Record and replay Helix macros across document windows ([7e58f6e](https://github.com/codersauce/red/commit/7e58f6e71e7c45cc79498c4c72a62595bb48d90d))
+- Complete Helix register copying, named search and primary clipboard support ([8f3c1cc](https://github.com/codersauce/red/commit/8f3c1ccac8fff398de66ae2a9d942cfc645011ba))
+- Support named Helix registers and Insert-mode register insertion ([52aa843](https://github.com/codersauce/red/commit/52aa84385bcea53f9bc3329578c3be7af260522c))
+- Record Linux acceptance for Felix milestone one ([bc52e49](https://github.com/codersauce/red/commit/bc52e49a7d216f318101c98681c11fd497c845c4))
+- Finish Felix milestone-one conformance and document integration ([c45a52f](https://github.com/codersauce/red/commit/c45a52f4790dadadcce303b4049650dd2eea8ab6))
+- Exercise illustrated README input and record the Vim backport comparison ([6e86868](https://github.com/codersauce/red/commit/6e86868244ba7d410f4aa9d0ad8b2421e9455d6a))
+- Reuse Markdown image pixels during editing and scrolling ([7733e37](https://github.com/codersauce/red/commit/7733e37c6ae8fcf5fc6118428b44c526898df053))
+- Record Felix input latency acceptance and verify paced terminal bursts ([006d3ab](https://github.com/codersauce/red/commit/006d3abe0ea182d114ede4479a5e3dde27dd209d))
+- Load the edit replay trace parser with Python safe-path mode enabled ([6fb46c0](https://github.com/codersauce/red/commit/6fb46c0b8963e4ada63c70ba4bc6c975f8d2ed2f))
+- Check optional dependency names independently of checkout paths ([a1a9950](https://github.com/codersauce/red/commit/a1a9950992d0e1794aa55ee3d206cef749522267))
+- Verify workspace motion reaches the editor beside the tree and agent panes ([fa4d15b](https://github.com/codersauce/red/commit/fa4d15bc82c3d4626a6aca13ab2823a961897299))
+- Replay and verify portable Felix input workloads against frozen limits ([dafac00](https://github.com/codersauce/red/commit/dafac006b2ae382081768e390498d4deb6a744be))
+- Keep Felix edits at native jump destinations and guard redraw reuse ([9ff7afd](https://github.com/codersauce/red/commit/9ff7afd5aa4e27adfb221359204598761bf26ab0))
+- Reuse unchanged Markdown injection styles and projected table layouts ([8f8e8f4](https://github.com/codersauce/red/commit/8f8e8f4fa343d776c0974d9f781aca9ea2758c1f))
+- Redraw changed Felix document windows and ordinary cursor rows ([76b4c62](https://github.com/codersauce/red/commit/76b4c62236a7b1d0ceb56c25e1ffa03be80d29b6))
+- Freeze single-cursor latency comparison rules before optimization ([a984491](https://github.com/codersauce/red/commit/a984491817802ed9fc63e10ca7858936dd46a963))
+- Measure ordinary input through completed terminal frames and verify saved edits ([43b67bb](https://github.com/codersauce/red/commit/43b67bb8ec268f7ce400c4a1c3ee0eeaf557e318))
+- Plan measured Helix input latency improvements for milestone one ([6096a6d](https://github.com/codersauce/red/commit/6096a6d1886576050bb07b36bf7fb41285fe7537))
+- Match Helix counted motions and preserve Felix selections across editor views ([8108307](https://github.com/codersauce/red/commit/81083077a3387d38dd856f2c3ad950500d84b6bb))
+- Freeze historical Felix scaling budgets and verify candidate workloads ([104d790](https://github.com/codersauce/red/commit/104d7904ef0485487f868375d9c6333a7727c20d))
+- Expand and edit mirrored snippet stops at every Felix selection ([6b054a8](https://github.com/codersauce/red/commit/6b054a8cf7c1a3c5c139fc9115582838367e22c2))
+- Match Helix newline indentation, paired cursors and Insert line boundaries ([9cc192b](https://github.com/codersauce/red/commit/9cc192be82fb22271cf53e1864f695ec20017cef))
+- Preserve multi-selection clipboard yanks and verify cross-document completion replay ([68f5324](https://github.com/codersauce/red/commit/68f53249da2d2b670b713873b619a354162acd8a))
+- Run both Felix reference suites on the same pushed revision ([3241928](https://github.com/codersauce/red/commit/3241928f9d66dfd9218aa38699916ea018fde685))
+- Batch the remaining Felix M1 work into one acceptance handoff ([24a5b0a](https://github.com/codersauce/red/commit/24a5b0af208c1b77ce735a2eff8b2869ae3b45ec))
+- Match Helix selection copies at line boundaries and preserve selection errors ([e91d601](https://github.com/codersauce/red/commit/e91d6017e5e76344feec5c371b3081355089e241))
+- Match Helix argument motions and counts across document keymaps ([678a7ff](https://github.com/codersauce/red/commit/678a7ffa7b4828b73f0f11331db50248b841f3e5))
+- Select complete Helix logical lines across mixed line endings ([573d125](https://github.com/codersauce/red/commit/573d125e6c5ca2bad0fcdcb391323271e2ea38f4))
+- Match Helix horizontal scrolling and caret placement on unwrapped Unicode ([6f9a4db](https://github.com/codersauce/red/commit/6f9a4db00abbaee3c6db7f5af18d7a29a9595737))
+- Preserve Helix cursor stops on zero-width graphemes ([683bf75](https://github.com/codersauce/red/commit/683bf754ce5f0121d96fafe171392c3a1d087882))
+- Match Helix cursor columns across wrapped Unicode text and logical lines ([16e513c](https://github.com/codersauce/red/commit/16e513cdd722719e357e1ab142c9771ec0ea25f5))
+- Keep counts active inside Helix goto and match prefixes ([3c8d925](https://github.com/codersauce/red/commit/3c8d925d8701ebe25cc5b8c5ba18dc7ecdae5367))
+- Match Helix selections for nested delimiters, quotes and paragraph boundaries ([ab879aa](https://github.com/codersauce/red/commit/ab879aa69d3c22cafc59b800cc505271a851c756))
+- Compare search and paging across wrapped rows and split views ([f1af459](https://github.com/codersauce/red/commit/f1af4591db1830d4642ea29862117cafb764cc4f))
+- Complete Helix search history with Tab and match the prompt viewport ([d39f927](https://github.com/codersauce/red/commit/d39f927e2530f371f6f5cf8cbbfe2409f17f2900))
+- Edit Helix regex prompts and navigate their search history ([53ef0fe](https://github.com/codersauce/red/commit/53ef0fece6adaa3f94d2910c83c351ae55d16ec2))
+- Replay accepted Helix completions from their trigger position ([789bce0](https://github.com/codersauce/red/commit/789bce0bdb90fca49d93c41bbd135f0b2eec4506))
+- Preview Helix completions at every cursor before applying edits ([0bc035e](https://github.com/codersauce/red/commit/0bc035ef46419ffcf8a1a78b525c70f0a0804278))
+- Expand and navigate Helix completion snippets at every selection ([0a6de37](https://github.com/codersauce/red/commit/0a6de379695c60379dd8da1952e2c9675b76a3c9))
+- Use a fixed working directory for Helix reference path comparisons ([067c894](https://github.com/codersauce/red/commit/067c89447bd3b2524b07f11ff03735b59212c303))
+- Apply accepted Helix text completions at each document selection ([7fe61a6](https://github.com/codersauce/red/commit/7fe61a6c6c406d6181b59b324d0f978d255e2580))
+- Preserve Felix insert and undo semantics when dismissing LSP completion ([cd53415](https://github.com/codersauce/red/commit/cd53415cc1af6a501186640eec53d1c6714670a8))
+- Prepare an isolated Red config directory for Felix CI ([7fe0f90](https://github.com/codersauce/red/commit/7fe0f90855c6e5e5ed7fc8eacb667c9b16fd6df9))
+- Run Felix conformance when the implementation branch is pushed ([e2787cf](https://github.com/codersauce/red/commit/e2787cf3ddf0b892399318a49d63361d935ba959))
+- Match Helix register counts and isolate bracketed paste in undo history ([26a62ca](https://github.com/codersauce/red/commit/26a62ca95e8d855e8524bbb88af917791ce3a797))
+- Replay counted Helix inserts as one undo step across documents and splits ([45ebc6c](https://github.com/codersauce/red/commit/45ebc6cec1431e0a79be5d63e493b1a45742fac2))
+- Restore Helix search previews, history, and jump origins ([63d42ca](https://github.com/codersauce/red/commit/63d42ca433c6f3688f2137ac747a5679e038e6dd))
+- Match Helix paging and wrapped vertical motions ([34bf125](https://github.com/codersauce/red/commit/34bf1257bb0399a3cad5f68361075a1c5dceb002))
+- Preserve Felix selections across jumps, language-server edits, and file reloads ([fc049cb](https://github.com/codersauce/red/commit/fc049cb314139d4541b414deffdee7e70e7fec56))
+- Extend Felix navigation, clipboard, undo, and reference coverage ([1358b50](https://github.com/codersauce/red/commit/1358b50fbe65b8c8a888d218badd78ff87c204ba))
+- Add opt-in Felix editing engine, document adapter, and Helix conformance tests ([88aa6fb](https://github.com/codersauce/red/commit/88aa6fbe8ce6a002a22c2f9b0f0ed78b64804aac))
+- Document Felix milestone gates and capture the pinned Helix editing trace ([8df3318](https://github.com/codersauce/red/commit/8df33184f852530d0cd4678bea3f5e05694fae3b))
+- Keep late Codex events and crashes from breaking the next agent message ([#447](https://github.com/codersauce/red/issues/447))
+
+Signed-off-by: Younes <git@younes.io> ([f02478e](https://github.com/codersauce/red/commit/f02478e30659ad7e1448a0d77f948be60eeb3230))
+
 ## [0.12.0](https://github.com/codersauce/red/compare/v0.11.1...v0.12.0)
 
 ### Features
