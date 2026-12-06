@@ -188,13 +188,13 @@ impl Prompt {
         self.line
             .push_str(&self.history_candidates[self.matches.start + index]);
         self.cursor = self.line.len();
-        if !backward && count == 1 && self.line.ends_with(std::path::MAIN_SEPARATOR) {
+        if !backward && count == 1 && self.line.ends_with(std::path::is_separator) {
             self.refilter();
         }
     }
 
     pub fn keep_directory_completion(&mut self) -> bool {
-        if self.selected.is_some() && self.line.ends_with(std::path::MAIN_SEPARATOR) {
+        if self.selected.is_some() && self.line.ends_with(std::path::is_separator) {
             self.refilter();
             return true;
         }
@@ -219,7 +219,7 @@ impl Prompt {
     }
 
     fn word(&self, forward: bool) -> usize {
-        let separator = |c: char| c.is_whitespace() || c == std::path::MAIN_SEPARATOR;
+        let separator = |c: char| c.is_whitespace() || std::path::is_separator(c);
         if forward {
             let mut chars = self.line[self.cursor..].char_indices().peekable();
             while chars.next_if(|(_, c)| !separator(*c)).is_some() {}
