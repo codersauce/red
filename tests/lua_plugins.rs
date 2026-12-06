@@ -124,6 +124,55 @@ fn skill_setup_is_idempotent_and_preserves_edited_files() {
 }
 
 #[test]
+fn skill_setup_adds_claude_code_launchers_when_claude_code_is_set_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let setup = |claude_config: Option<&Path>| {
+        let binary = std::env::var_os("CARGO_BIN_EXE_red")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_red").into());
+        let mut command = Command::new(binary);
+        command
+            .current_dir(dir)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env_remove("RED_RUNTIME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .args(["plugin", "skill", "setup"]);
+        if let Some(path) = claude_config {
+            command.env("CLAUDE_CONFIG_DIR", path);
+        }
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let author = |root: &Path| root.join("skills/red-plugin-author/SKILL.md");
+
+    // Without Claude Code, only the shared agents directory gets launchers.
+    setup(None);
+    assert!(author(&home.join(".agents")).exists());
+    assert!(!home.join(".claude").exists());
+
+    // Once Claude Code is set up, its skill directory gets them too.
+    fs::create_dir(home.join(".claude")).unwrap();
+    setup(None);
+    assert!(fs::read_to_string(author(&home.join(".claude")))
+        .unwrap()
+        .contains("red plugin skill show author"));
+
+    // CLAUDE_CONFIG_DIR replaces ~/.claude.
+    let custom = dir.join("claude-config");
+    fs::create_dir(&custom).unwrap();
+    setup(Some(&custom));
+    assert!(author(&custom).exists());
+}
+
+#[test]
 fn every_bundled_plugin_has_an_executable_example() {
     let tmp = tempfile::tempdir().unwrap();
     let base: toml::Value = toml::from_str(include_str!("../default_config.toml")).unwrap();

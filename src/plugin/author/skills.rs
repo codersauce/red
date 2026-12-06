@@ -33,14 +33,33 @@ pub(super) enum Operation {
     Remove,
 }
 
+/// Skill directories to manage: `--dir`, or `~/.agents/skills` plus Claude Code's
+/// skill directory when Claude Code is set up (`$CLAUDE_CONFIG_DIR` or `~/.claude`).
+fn skill_dirs(root: &Option<PathBuf>) -> Result<Vec<PathBuf>> {
+    if let Some(root) = root {
+        return Ok(vec![root.clone()]);
+    }
+    let home = std::env::home_dir().context("cannot find skill directory, pass --dir")?;
+    let claude = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"));
+    let mut dirs = vec![home.join(".agents/skills")];
+    if claude.is_dir() {
+        dirs.push(claude.join("skills"));
+    }
+    Ok(dirs)
+}
+
 pub(super) fn manage(op: Operation, root: &Option<PathBuf>) -> Result<Value> {
-    let dir = match root {
-        Some(root) => root.clone(),
-        None => std::env::home_dir()
-            .context("cannot find skill directory, pass --dir")?
-            .join(".agents/skills"),
-    };
     let mut result = Vec::new();
+    for dir in skill_dirs(root)? {
+        manage_dir(op, &dir, &mut result)?;
+    }
+    Ok(json!(result))
+}
+
+fn manage_dir(op: Operation, dir: &std::path::Path, result: &mut Vec<Value>) -> Result<()> {
     for (name, guide) in GUIDES {
         let guide = guide.replace("\r\n", "\n");
         let (front, _) = guide
@@ -76,5 +95,5 @@ pub(super) fn manage(op: Operation, root: &Option<PathBuf>) -> Result<Value> {
         };
         result.push(json!({"name":name,"status":status,"path":path}));
     }
-    Ok(json!(result))
+    Ok(())
 }

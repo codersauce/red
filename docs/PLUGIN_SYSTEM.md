@@ -162,8 +162,9 @@ red plugin skill status
 red plugin skill remove
 ```
 
-Setup writes launcher skills under `~/.agents/skills`. Pass `--dir PATH`
-to test in another directory. The installed binary supplies the guide each
+Setup writes launcher skills under `~/.agents/skills`, and also under Claude
+Code's `skills` directory when Claude Code is set up (`$CLAUDE_CONFIG_DIR`
+or `~/.claude`). Pass `--dir PATH` to write to one directory instead. The installed binary supplies the guide each
 time the skill runs. Setup and removal recognize a user-edited launcher as
 custom. The built-in agent can use `plugin_help` for guides and signatures,
 and `plugin_check` for tests against workspace source including open buffer
