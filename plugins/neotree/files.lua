@@ -1,5 +1,6 @@
 local red = require("red")
 local util = red.util
+local paths = require("path")
 local M = require("controller")
 
 function M.open_create_prompt(row, directory)
@@ -63,18 +64,34 @@ function M.path_prompt_submitted(value)
 end
 
 function M.request_path_operation(operation)
-    red.workspace.file_operation(operation, M.operation_loaded)
+    red.state.operation_request = red.workspace.file_operation(
+        { kind = operation.kind, path = M.tree_operation_path(operation.path) },
+        M.operation_loaded
+    )
 end
 
 function M.request_move_operation(operation)
-    red.workspace.file_operation(operation, M.operation_loaded)
+    red.state.operation_request = red.workspace.file_operation({
+        kind = operation.kind,
+        source = M.tree_operation_path(operation.source),
+        destination = M.tree_operation_path(operation.destination),
+    }, M.operation_loaded)
 end
 
 function M.request_paths_operation(operation)
-    red.workspace.file_operation(operation, M.operation_loaded)
+    red.state.operation_request = red.workspace.file_operation(
+        { kind = operation.kind, paths = M.tree_operation_paths(operation.paths) },
+        M.operation_loaded
+    )
 end
 
-function M.operation_loaded(result)
+-- Operation results are discarded once the tree is re-rooted or another
+-- operation has started, so a late result cannot reset the wrong tree.
+function M.operation_loaded(result, request_id)
+    if request_id ~= red.state.operation_request then
+        return
+    end
+    red.state.operation_request = 0
     local kind = util.text(red.state.pending_kind, "operation")
     if not util.boolean(result.ok) then
         red.state.select_created_file = false
@@ -86,6 +103,12 @@ function M.operation_loaded(result)
     local created_file = ""
     if util.boolean(red.state.select_created_file) and #result.created > 0 then
         created_file = result.created[1]
+        local root = util.text(red.state.document_root)
+        if root ~= "" then
+            -- The host reports workspace-relative paths; map them into this tree.
+            local workspace = util.text(red.state.workspace_root)
+            created_file = M.logical_tree_path(paths.file_path(created_file, workspace))
+        end
     end
     if kind == "trash" and util.boolean(result.undo_supported) then
         red.state.trash_history =
@@ -170,10 +193,17 @@ function M.restore_last_trash()
     local batch = history[#history]
     red.state.pending_kind = "restore"
     red.state.pending_paths = batch.paths
-    red.workspace.file_operation({ kind = "undo_trash", paths = batch.paths }, M.restore_loaded)
+    red.state.operation_request = red.workspace.file_operation(
+        { kind = "undo_trash", paths = M.tree_operation_paths(batch.paths) },
+        M.restore_loaded
+    )
 end
 
-function M.restore_loaded(result)
+function M.restore_loaded(result, request_id)
+    if request_id ~= red.state.operation_request then
+        return
+    end
+    red.state.operation_request = 0
     if not util.boolean(result.ok) then
         red.ui.message(
             "Neo-tree restore failed: " .. M.optional_text(result.error, "unknown error")
@@ -245,13 +275,18 @@ function M.run_next_paste()
         return
     end
     local entry = queue[index + 1]
-    red.workspace.file_operation(
-        { kind = entry.action, source = entry.source, destination = entry.destination },
-        M.paste_loaded
-    )
+    red.state.operation_request = red.workspace.file_operation({
+        kind = entry.action,
+        source = M.tree_operation_path(entry.source),
+        destination = M.tree_operation_path(entry.destination),
+    }, M.paste_loaded)
 end
 
-function M.paste_loaded(result)
+function M.paste_loaded(result, request_id)
+    if request_id ~= red.state.operation_request then
+        return
+    end
+    red.state.operation_request = 0
     if not util.boolean(result.ok) then
         red.ui.message("Neo-tree paste stopped: " .. M.optional_text(result.error, "unknown error"))
         M.reset_tree()

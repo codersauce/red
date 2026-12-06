@@ -1023,7 +1023,9 @@ async fn send_detached_input(
     output: &mut impl std::io::Write,
     input: DetachedInput,
 ) -> anyhow::Result<red::headless::RenderDelta> {
-    let delta = client.input_with_provider(input, clipboard).await?;
+    let delta = client
+        .input_with_provider_and_output(input, clipboard, output)
+        .await?;
     deliver_detached_clipboard(client, clipboard, output, delta).await
 }
 
@@ -1364,6 +1366,8 @@ fn finalize_runtime_config(
     mut loaded: LoadedConfig,
 ) -> anyhow::Result<(LoadedConfig, Theme, Option<Logger>)> {
     let config_dir = Config::config_dir();
+    anyhow::ensure!(cfg!(feature = "helix") || loaded.config.editing_model != red::config::EditingModel::Helix,
+        "Helix editing requires a Red build with the helix feature. Select vim or rebuild with --features helix.");
     let package_manager = red::plugin::package::PluginPackageManager::new(&config_dir);
     let packages = package_manager.active_packages()?;
     for package in &packages {

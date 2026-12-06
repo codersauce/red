@@ -57,6 +57,7 @@ impl PickerSource for Editor {
             registry: self.highlighter.registry_ref(),
             config: &self.config.picker,
             preferences: &self.preferences,
+            editing_model: self.config.editing_model,
         }
     }
 }

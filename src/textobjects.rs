@@ -3,6 +3,11 @@
 //! Tree-sitter ranges use UTF-8 bytes. This service converts them to the editor's
 //! Unicode-scalar coordinates before exposing a result, and never mutates a buffer.
 
+#[cfg(feature = "helix")]
+mod felix;
+#[cfg(feature = "helix")]
+pub(crate) use felix::FelixSyntax;
+
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -102,6 +107,8 @@ struct Capture {
 }
 
 struct DocumentCaptures {
+    #[cfg(feature = "helix")]
+    felix_layers: Option<felix::FelixSyntax>,
     revision: u64,
     language_id: String,
     contents: Arc<str>,
@@ -121,6 +128,10 @@ enum SearchGoal {
 pub(crate) struct SyntaxTextObjectService {
     registry: Arc<LanguageRegistry>,
     queries: HashMap<(String, SyntaxObjectKind), Arc<Query>>,
+    #[cfg(feature = "helix")]
+    felix_queries: HashMap<String, Query>,
+    #[cfg(feature = "helix")]
+    felix_injection_queries: HashMap<String, Query>,
     documents: HashMap<BufferId, DocumentCaptures>,
 }
 
@@ -129,6 +140,10 @@ impl SyntaxTextObjectService {
         Self {
             registry,
             queries: HashMap::new(),
+            #[cfg(feature = "helix")]
+            felix_queries: HashMap::new(),
+            #[cfg(feature = "helix")]
+            felix_injection_queries: HashMap::new(),
             documents: HashMap::new(),
         }
     }
@@ -136,6 +151,10 @@ impl SyntaxTextObjectService {
     pub(crate) fn reset(&mut self, registry: Arc<LanguageRegistry>) {
         self.registry = registry;
         self.queries.clear();
+        #[cfg(feature = "helix")]
+        self.felix_queries.clear();
+        #[cfg(feature = "helix")]
+        self.felix_injection_queries.clear();
         self.documents.clear();
     }
 
@@ -297,33 +316,27 @@ impl SyntaxTextObjectService {
         Ok(adjacent.map(|capture| (current.range, capture.range)))
     }
 
-    fn document(
+    fn ensure_tree(
         &mut self,
         buffer: &Buffer,
         language_id: &str,
-        kind: SyntaxObjectKind,
-        position: TextPosition,
-        goal: SearchGoal,
-    ) -> anyhow::Result<Option<&DocumentCaptures>> {
+        language: &tree_sitter::Language,
+    ) -> anyhow::Result<()> {
         let id = buffer.id();
-        let Some((language, source)) = self.registry.textobject_language(language_id) else {
-            self.documents.remove(&id);
-            return Ok(None);
-        };
         let current = self.documents.get(&id).is_some_and(|document| {
             document.revision == buffer.revision() && document.language_id == language_id
         });
         if !current {
-            let contents: Arc<str> = Arc::from(buffer.contents());
-            if contents.len() > MAX_STRUCTURAL_DOCUMENT_BYTES {
+            if buffer.contents_snapshot().len_bytes() > MAX_STRUCTURAL_DOCUMENT_BYTES {
                 return Err(anyhow!(
                     "structural navigation is unavailable for documents larger than {} bytes",
                     MAX_STRUCTURAL_DOCUMENT_BYTES
                 ));
             }
+            let contents: Arc<str> = Arc::from(buffer.contents());
             let mut parser = Parser::new();
             parser
-                .set_language(&language)
+                .set_language(language)
                 .with_context(|| format!("incompatible structural grammar for {language_id}"))?;
             let started = Instant::now();
             let bytes = contents.as_bytes();
@@ -342,6 +355,8 @@ impl SyntaxTextObjectService {
             self.documents.insert(
                 id,
                 DocumentCaptures {
+                    #[cfg(feature = "helix")]
+                    felix_layers: None,
                     revision: buffer.revision(),
                     language_id: language_id.to_string(),
                     contents,
@@ -351,6 +366,62 @@ impl SyntaxTextObjectService {
                 },
             );
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "helix")]
+    pub(crate) fn parent_ends(
+        &mut self,
+        buffer: &Buffer,
+        language_id: &str,
+        selections: &felix_core::Selections,
+    ) -> anyhow::Result<Option<felix_core::Selections>> {
+        let Some((language, _)) = self.registry.textobject_language(language_id) else {
+            return Ok(None);
+        };
+        self.ensure_tree(buffer, language_id, &language)?;
+        let tree = &self.documents[&buffer.id()].tree;
+        let rope = buffer.contents_snapshot();
+        let text = rope.slice(..);
+        let points = selections
+            .ranges()
+            .iter()
+            .map(|&r| {
+                let node = tree.root_node().named_descendant_for_byte_range(
+                    text.char_to_byte(r.start()),
+                    text.char_to_byte(r.end()),
+                );
+                node.map_or(r, |node| {
+                    let pos = text.byte_to_char(node.end_byte());
+                    let mut moved = felix_core::Range::at(text, pos);
+                    if r.anchor > r.head {
+                        std::mem::swap(&mut moved.anchor, &mut moved.head);
+                    }
+                    moved
+                })
+            })
+            .collect();
+        Ok(felix_core::Selections::new(
+            text,
+            points,
+            selections.primary_index(),
+        ))
+    }
+
+    fn document(
+        &mut self,
+        buffer: &Buffer,
+        language_id: &str,
+        kind: SyntaxObjectKind,
+        position: TextPosition,
+        goal: SearchGoal,
+    ) -> anyhow::Result<Option<&DocumentCaptures>> {
+        let id = buffer.id();
+        let Some((language, source)) = self.registry.textobject_language(language_id) else {
+            self.documents.remove(&id);
+            return Ok(None);
+        };
+        self.ensure_tree(buffer, language_id, &language)?;
 
         let query_key = (language_id.to_string(), kind);
         let query = if let Some(query) = self.queries.get(&query_key) {

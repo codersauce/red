@@ -38,9 +38,9 @@ use crate::{
     ui::{statusline_section_icon, statusline_slot_style, IconCatalog},
     undo::{TextPosition, TextRange},
     unicode_utils::{
-        char_prefix, display_width, display_width_with_tabs, fit_display_width, grapheme_len,
-        grapheme_to_column_with_tabs, is_printable_ascii, trim_line_ending, truncate_display_width,
-        truncate_display_width_with_marker, TruncationSide,
+        char_prefix, display_width, fit_display_width, grapheme_len, is_printable_ascii,
+        trim_line_ending, truncate_display_width, truncate_display_width_with_marker,
+        TruncationSide,
     },
     utils::{expand_user_path, get_workspace_path},
     window::WindowId,
@@ -1000,7 +1000,7 @@ fn decoration_local_x(
                 (decoration.column >= segment.start_col)
                     .then(|| decoration.column.saturating_sub(segment.start_col))
             } else if segment.contains_display_col(decoration.column) {
-                Some(decoration.column.saturating_sub(segment.start_col))
+                Some(segment.visual_offset + segment.visible_columns_before(decoration.column))
             } else {
                 None
             }
@@ -1010,7 +1010,7 @@ fn decoration_local_x(
                 return None;
             }
 
-            Some(segment.visual_offset + line_width.saturating_sub(segment.start_col))
+            Some(segment.visual_offset + segment.visible_columns_before(line_width))
         }
         DecorationAnchor::RightAlign => {
             if segment.end_col < line_width {
@@ -1174,6 +1174,7 @@ pub(super) fn resolve_cell_colors(cell_style: &Style, theme_style: &Style) -> (C
 
 #[derive(Clone, Copy)]
 struct SourceSegmentGeometry<'a> {
+    model: crate::config::EditingModel,
     x: usize,
     y: usize,
     width: usize,
@@ -1197,7 +1198,10 @@ fn render_source_segment(
         }
     };
     let text = &line[segment.start_byte..segment.end_byte];
-    if segment.concealed.is_empty() && text.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+    if segment.concealed.is_empty()
+        && segment.column_changes.is_empty()
+        && text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+    {
         let skipped = segment
             .start_col
             .saturating_sub(segment.start_grapheme_col)
@@ -1248,11 +1252,9 @@ fn render_source_segment(
         let Some(grapheme) = remaining.graphemes(true).next() else {
             break;
         };
-        let width = if grapheme == "\t" {
-            geometry.tab_width.advance(grapheme_col)
-        } else {
-            display_width(grapheme)
-        };
+        let width = geometry
+            .model
+            .source_cell_width(grapheme, grapheme_col, geometry.tab_width);
         if let Some(end_col) = skip_until_col {
             grapheme_col += width;
             byte_offset += grapheme.len();
@@ -1326,8 +1328,15 @@ fn render_source_segment(
                 continue;
             }
         }
-        if grapheme == "\t" {
-            buffer.fill_ascii_spaces(geometry.x + local_x, geometry.y, width, style);
+        if grapheme == "\t" || (width > 0 && display_width(grapheme) == 0) {
+            let cells = segment.visible_columns_before(grapheme_col + width)
+                - segment.visible_columns_before(grapheme_col);
+            buffer.fill_ascii_spaces(
+                geometry.x + local_x,
+                geometry.y,
+                cells.min(geometry.width - local_x),
+                style,
+            );
         } else {
             buffer.set_text(geometry.x + local_x, geometry.y, grapheme, style);
         }
@@ -1560,6 +1569,11 @@ impl Editor {
     }
 
     pub(crate) fn uses_synthetic_block_cursor(&self) -> bool {
+        #[cfg(feature = "helix")]
+        if self.felix_prompt().is_some() {
+            return false;
+        }
+
         let dialog_allows_editor_cursor = self
             .current_dialog
             .as_ref()
@@ -1796,6 +1810,12 @@ impl Editor {
             return self.render(buffer);
         }
         self.render_window_rows(buffer, active_window_id, &rows)?;
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix {
+            if let Some(window) = self.window_manager.window_at_index(active_window_id) {
+                self.render_felix_selections(buffer, window, Some(&rows));
+            }
+        }
         self.draw_statusline(buffer);
         self.draw_commandline(buffer);
         self.update_terminal_cursor_surface(buffer, new_cursor_position);
@@ -2142,6 +2162,7 @@ impl Editor {
                 segment,
                 line,
                 SourceSegmentGeometry {
+                    model: self.config.editing_model,
                     x: term_x,
                     y: term_y,
                     width: content_width,
@@ -2294,9 +2315,187 @@ impl Editor {
             // Render overlays within window bounds
             self.render_overlays_in_window(buffer, &window)?;
             self.render_inline_prediction_in_window(buffer, &window)?;
+            #[cfg(feature = "helix")]
+            self.render_felix_preview(buffer, &window)?;
             self.paint_explore_chrome(buffer, &window)?;
         }
 
+        Ok(())
+    }
+
+    #[cfg(feature = "helix")]
+    pub(super) fn felix_preview_layout(
+        &self,
+        window: &crate::window::Window,
+    ) -> Option<(DisplayLayout, Vec<String>, usize)> {
+        let preview = self.felix_preview(window)?;
+        let height = self.window_content_height(window);
+        let count = preview.text.len_lines();
+        let vtop = preview.projected_line(window.vtop)?;
+        let lines: Vec<_> = (vtop..count.min(vtop.saturating_add(height)))
+            .map(|line| preview.text.line(line).to_string())
+            .collect();
+        let config = super::LayoutConfig {
+            content_width: self.window_content_width(window),
+            height,
+            wrap: window.wrap,
+            vtop,
+            vleft: window.vleft,
+            skipcol: window.skipcol,
+            break_indent: self.break_indent_options_for_buffer_index(window.buffer_index),
+        };
+        let messages = self.inline_comment_display_messages_for_window(
+            window.id,
+            &self.buffer_manager[window.buffer_index],
+        );
+        let comments = messages
+            .iter()
+            .filter_map(|(line, message)| Some((preview.projected_line(*line)?, message.as_str())))
+            .collect::<Vec<_>>();
+        let tables = preview
+            .tables
+            .as_ref()
+            .filter(|_| self.markdown_tables_enabled(window))
+            .map(|tables| {
+                tables.layout(
+                    self.window_content_width(window),
+                    self.tab_stops_for_buffer_index(window.buffer_index),
+                    window.wrap,
+                    self.config.window_borders_ascii,
+                    self.config.editing_model,
+                )
+            });
+        // A completion may insert newlines before another table or place several
+        // carets inside one. Compute the reveal range in the preview document.
+        let reveal = preview.text.char_to_line(*preview.carets.first()?)
+            ..preview.text.char_to_line(*preview.carets.last()?) + 1;
+        let (content_width, height) = (config.content_width, config.height);
+        let layout = super::display_layout::layout_lines_with_tables(
+            &lines,
+            count,
+            config,
+            tables.as_ref(),
+            window.active.then_some(&reveal),
+            preview
+                .concealments
+                .as_ref()
+                .filter(|_| self.markdown_conceal_enabled(window)),
+            window.active.then_some(&reveal),
+            None,
+            None,
+        )
+        .with_inline_comments(&comments, content_width, height);
+        Some((layout, lines, vtop))
+    }
+
+    #[cfg(feature = "helix")]
+    fn felix_preview_caret(
+        &self,
+        window: &crate::window::Window,
+        layout: &DisplayLayout,
+        offset: usize,
+    ) -> Option<(usize, usize)> {
+        let preview = self.felix_preview(window)?;
+        let row = preview.text.char_to_line(offset);
+        let prefix = preview.text.slice(preview.text.line_to_char(row)..offset);
+        let col = self.config.editing_model.source_width(
+            &std::borrow::Cow::from(prefix),
+            self.tab_width_for_buffer_index(window.buffer_index),
+        );
+        let segment = layout.segment_for_cursor(row, col)?;
+        let width = self.window_content_width(window);
+        if col < segment.start_col || col - segment.start_col >= width {
+            return None;
+        }
+        Some((
+            window.position.x
+                + self.gutter_width_for_window(window)
+                + 1
+                + segment.screen_col_for_display_col(col, width),
+            self.window_to_terminal_y(window, segment.row),
+        ))
+    }
+
+    #[cfg(feature = "helix")]
+    fn render_felix_preview(
+        &mut self,
+        frame: &mut RenderBuffer,
+        window: &crate::window::Window,
+    ) -> anyhow::Result<()> {
+        let Some((layout, lines, vtop)) = self.felix_preview_layout(window) else {
+            return Ok(());
+        };
+        let width = self.window_content_width(window);
+        let x = window.position.x + self.gutter_width_for_window(window) + 1;
+        let source_layout = self.layout_for_window(window);
+        let language = self.highlight_language_id_for_buffer_index(window.buffer_index);
+        let code = lines.concat();
+        let spans = if code.len() <= MAX_HIGHLIGHT_SLICE_BYTES {
+            self.highlight_spans_for_language(language.as_deref(), &code)?
+        } else {
+            Vec::new()
+        };
+        let mut styles = StyleCursor::new(&spans);
+        for segment in &layout.rows {
+            if self.render_projected_segment_in_window(frame, window, segment) {
+                continue;
+            }
+            let line = &lines[segment.line - vtop];
+            // Preserve decorations on source rows outside the preview.
+            if source_layout.row(segment.row).is_some_and(|source| {
+                source.line == segment.line
+                    && source.projection.is_none()
+                    && source.column_changes == segment.column_changes
+                    && source.start_byte == segment.start_byte
+                    && source.end_byte == segment.end_byte
+            }) && self.buffer_manager[window.buffer_index]
+                .get(segment.line)
+                .as_deref()
+                == Some(line.as_str())
+            {
+                continue;
+            }
+            render_source_segment(
+                frame,
+                segment,
+                trim_line_ending(line),
+                SourceSegmentGeometry {
+                    model: self.config.editing_model,
+                    x,
+                    y: self.window_to_terminal_y(window, segment.row),
+                    width,
+                    tab_width: self.tab_stops_for_buffer_index(window.buffer_index),
+                },
+                &mut styles,
+                &self.theme.style,
+                &self.theme,
+            );
+        }
+        for comment in &layout.inline_comments {
+            self.render_inline_comment_row_in_window(frame, window, comment);
+        }
+        let background = self.theme.style.clone();
+        for row in layout.screen_height()..source_layout.screen_height() {
+            self.fill_line_in_window(
+                frame,
+                x,
+                self.window_to_terminal_y(window, row),
+                width,
+                &background,
+            );
+        }
+        if !window.active {
+            return Ok(());
+        }
+        if let Some(preview) = self.felix_preview(window) {
+            for &caret in &preview.carets {
+                if let Some((x, y)) = self.felix_preview_caret(window, &layout, caret) {
+                    if let Some(cell) = frame.cells.get_mut(y * frame.width + x) {
+                        cell.style = self.theme.synthetic_cursor_style(&cell.style);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2880,7 +3079,7 @@ impl Editor {
         let tab_width = self.active_tab_stops();
         let leading_width = leading_whitespace_display_width(line, tab_width);
         let line_is_blank = line.trim().is_empty();
-        let line_width = display_width_with_tabs(line, tab_width);
+        let line_width = self.config.editing_model.source_width(line, tab_width);
 
         for decoration in decorations {
             let Some(mut local_x) = decoration_local_x(
@@ -2904,14 +3103,13 @@ impl Editor {
                 }
 
                 let grapheme_width = display_width(grapheme).max(1);
-                // The cell at `local_x` displays the line's display column
-                // `start_col + (local_x - visual_offset)`. Cells inside the
+                // Cells inside the
                 // break-indent virtual area (`line_col` of None) display
                 // nothing and count as whitespace, so indent guides repeat
                 // there like in vim; cells showing wrapped text are past the
                 // leading whitespace and must not be painted over.
                 let line_col = (local_x >= segment.visual_offset)
-                    .then(|| segment.start_col + local_x - segment.visual_offset);
+                    .then(|| segment.display_col_for_screen_col(local_x));
                 let over_whitespace = line_is_blank
                     || line_col.is_none()
                     || line_col.is_some_and(|c| c < leading_width);
@@ -2980,6 +3178,9 @@ impl Editor {
         self.render_search_highlights_in_window(buffer, window)?;
         self.render_matching_brackets_in_window(buffer, window, None);
 
+        #[cfg(feature = "helix")]
+        self.render_felix_selections(buffer, window, None);
+
         let multi_cursor_ranges = self
             .multi_cursor_render_ranges(self.buffer_manager[window.buffer_index].id(), window.id);
         for (range, collapsed) in multi_cursor_ranges {
@@ -2988,14 +3189,20 @@ impl Editor {
             };
             let line = trim_line_ending(&line);
             let tab_width = self.tab_stops_for_buffer_index(window.buffer_index);
-            let start_col =
-                display_width_with_tabs(char_prefix(line, range.start.character), tab_width);
+            let start_col = self
+                .config
+                .editing_model
+                .source_width(char_prefix(line, range.start.character), tab_width);
             let end_col = if collapsed {
                 let next_character = (range.start.character + 1).min(line.chars().count());
-                display_width_with_tabs(char_prefix(line, next_character), tab_width)
+                self.config
+                    .editing_model
+                    .source_width(char_prefix(line, next_character), tab_width)
                     .max(start_col + 1)
             } else {
-                display_width_with_tabs(char_prefix(line, range.end.character), tab_width)
+                self.config
+                    .editing_model
+                    .source_width(char_prefix(line, range.end.character), tab_width)
             };
             let points = self.display_col_range_points_in_window(
                 window,
@@ -3041,8 +3248,14 @@ impl Editor {
                     continue;
                 }
                 let tab_width = self.tab_stops_for_buffer_index(window.buffer_index);
-                let start_col = display_width_with_tabs(char_prefix(line, start), tab_width);
-                let end_col = display_width_with_tabs(char_prefix(line, end), tab_width);
+                let start_col = self
+                    .config
+                    .editing_model
+                    .source_width(char_prefix(line, start), tab_width);
+                let end_col = self
+                    .config
+                    .editing_model
+                    .source_width(char_prefix(line, end), tab_width);
                 let points =
                     self.display_col_range_points_in_window(window, line_index, start_col, end_col);
                 buffer.apply_selection_for_points(
@@ -3128,9 +3341,11 @@ impl Editor {
             };
             let line = trim_line_ending(&line);
             let tab_width = self.tab_stops_for_buffer_index(window.buffer_index);
-            let start_col =
-                display_width_with_tabs(char_prefix(line, position.character), tab_width);
-            let end_col = display_width_with_tabs(
+            let start_col = self
+                .config
+                .editing_model
+                .source_width(char_prefix(line, position.character), tab_width);
+            let end_col = self.config.editing_model.source_width(
                 char_prefix(line, position.character.saturating_add(1)),
                 tab_width,
             );
@@ -3313,8 +3528,12 @@ impl Editor {
                     (start_x, end_x)
                 } else {
                     (
-                        display_width_with_tabs(char_prefix(line, start_x), tab_width),
-                        display_width_with_tabs(char_prefix(line, end_x), tab_width),
+                        self.config
+                            .editing_model
+                            .source_width(char_prefix(line, start_x), tab_width),
+                        self.config
+                            .editing_model
+                            .source_width(char_prefix(line, end_x), tab_width),
                     )
                 };
                 if let Some(bg) = bg {
@@ -3377,9 +3596,21 @@ impl Editor {
         Ok(())
     }
 
-    fn display_col_range_points_in_window(
+    pub(super) fn display_col_range_points_in_window(
         &self,
         window: &crate::window::Window,
+        line_index: usize,
+        start_col: usize,
+        end_col: usize,
+    ) -> Vec<Point> {
+        let layout = self.layout_for_window(window);
+        self.display_col_range_points_in_layout(window, &layout, line_index, start_col, end_col)
+    }
+
+    pub(super) fn display_col_range_points_in_layout(
+        &self,
+        window: &crate::window::Window,
+        layout: &DisplayLayout,
         line_index: usize,
         start_col: usize,
         end_col: usize,
@@ -3387,8 +3618,6 @@ impl Editor {
         if end_col <= start_col {
             return Vec::new();
         }
-
-        let layout = self.layout_for_window(window);
         let gutter_width = self.gutter_width_for_window(window);
         let content_start = gutter_width + 1;
         let content_width = self.window_content_width(window);
@@ -3518,7 +3747,7 @@ impl Editor {
 
             // Calculate diagnostic indicator position within window
             let gutter_width = self.gutter_width_for_window(window);
-            let line_width = display_width_with_tabs(
+            let line_width = self.config.editing_model.source_width(
                 trim_line_ending(&line),
                 self.tab_stops_for_buffer_index(window.buffer_index),
             );
@@ -3528,7 +3757,7 @@ impl Editor {
             let content_end = gutter_width
                 + 1
                 + segment.projection.as_ref().map_or_else(
-                    || segment.visual_offset + line_width.saturating_sub(segment.start_col),
+                    || segment.visual_offset + segment.visible_columns_before(line_width),
                     |projection| projection.width.saturating_sub(segment.projection_left),
                 );
             let indicator_x = content_end + 5; // Add some padding
@@ -3601,15 +3830,21 @@ impl Editor {
             };
             let line = trim_line_ending(&line);
             let tab_width = self.tab_stops_for_buffer_index(window.buffer_index);
-            let start_col = grapheme_to_column_with_tabs(line, start_x, tab_width);
-            let end_col = grapheme_to_column_with_tabs(line, end_x.saturating_add(1), tab_width);
+            let start_col = self
+                .config
+                .editing_model
+                .source_column(line, start_x, tab_width);
+            let end_col =
+                self.config
+                    .editing_model
+                    .source_column(line, end_x.saturating_add(1), tab_width);
             cells.extend(self.display_col_range_points_in_window(window, y, start_col, end_col));
             if (line.is_empty() && start_x == 0 && end_x == 0)
                 || (self.mode == Mode::Visual && end_x >= grapheme_len(line))
             {
                 // Source segments stop before their line-ending cell. Paint that
                 // cell explicitly when the inclusive selection reaches it.
-                let column = display_width_with_tabs(line, tab_width);
+                let column = self.config.editing_model.source_width(line, tab_width);
                 let layout = self.layout_for_window(window);
                 if let Some(segment) = layout.segment_for_cursor(y, column) {
                     let local_x = segment
@@ -4172,6 +4407,11 @@ impl Editor {
         let y = self.size.1 as usize - 1;
         buffer.fill_ascii_spaces(0, y, width, &style);
 
+        #[cfg(feature = "helix")]
+        if self.draw_felix_prompt(buffer) {
+            return;
+        }
+
         if !self.has_term() {
             let wc = if let Some(ref waiting_command) = self.waiting_command {
                 waiting_command.clone()
@@ -4408,6 +4648,11 @@ impl Editor {
                 .focused_text_panel_cursor_position(self.size.0 as usize, self.size.1 as usize);
         }
 
+        #[cfg(feature = "helix")]
+        if let Some(column) = self.felix_prompt_caret() {
+            return Some((column, usize::from(self.size.1).saturating_sub(1)));
+        }
+
         if self.has_term() {
             Some((
                 self.prompt_view().2,
@@ -4415,16 +4660,30 @@ impl Editor {
             ))
         } else {
             let window = self.window();
+            #[cfg(feature = "helix")]
+            if let Some(preview) = self.felix_preview(window) {
+                let (layout, _, _) = self.felix_preview_layout(window)?;
+                return self.felix_preview_caret(window, &layout, preview.carets[preview.primary]);
+            }
             let buffer_y = window.vtop + window.cy;
 
             // Calculate the actual display column for the cursor
-            let display_col =
-                if let Some(line) = self.buffer_manager[window.buffer_index].get(buffer_y) {
-                    let line = trim_line_ending(&line);
-                    self.display_col_for_cursor_goal(line, window.cursor_goal)
-                } else {
-                    window.cx
-                };
+            let display_col = if let Some(line) =
+                self.buffer_manager[window.buffer_index].get(buffer_y)
+            {
+                let line = trim_line_ending(&line);
+                match self.config.editing_model {
+                    #[cfg(feature = "helix")]
+                    crate::config::EditingModel::Helix => self.config.editing_model.source_column(
+                        line,
+                        window.cx,
+                        self.tab_stops_for_buffer_index(window.buffer_index),
+                    ),
+                    _ => self.display_col_for_cursor_goal(line, window.cursor_goal),
+                }
+            } else {
+                window.cx
+            };
 
             let layout = self.layout_for_window(window);
             let segment = layout.segment_for_cursor(buffer_y, display_col)?;
@@ -4469,6 +4728,11 @@ impl Editor {
     }
 
     pub(crate) fn active_cursor_shape(&self) -> CursorShape {
+        #[cfg(feature = "helix")]
+        if self.felix_prompt().is_some() {
+            return self.config.cursor.insert;
+        }
+
         if self.is_waiting_for_key_sequence() {
             return self.config.cursor.waiting;
         }
@@ -4927,6 +5191,7 @@ mod tests {
             last_segment: true,
             visual_offset: 0,
             concealed: Vec::new(),
+            column_changes: Vec::new(),
             replacements: Vec::new(),
             image: None,
             block: None,
@@ -4982,6 +5247,7 @@ mod tests {
             &source,
             "abcdefgh",
             SourceSegmentGeometry {
+                model: Default::default(),
                 x: 0,
                 y: 0,
                 width: 10,
@@ -4999,6 +5265,60 @@ mod tests {
         assert!(buffer.cells[7..]
             .iter()
             .all(|cell| cell.style == theme.style));
+    }
+
+    #[cfg(feature = "helix")]
+    #[test]
+    fn wrapped_helix_cells_match_painted_text_cursor_and_selection() {
+        use crate::editor::display_layout::{wrap_line_segments, BreakIndentOptions};
+        let text = "a👩‍💻\u{200b}b\tx界y";
+        let rows = wrap_line_segments(
+            text,
+            0,
+            10,
+            0,
+            BreakIndentOptions {
+                enabled: false,
+                tab_width: 4.into(),
+                model: crate::config::EditingModel::Helix,
+            },
+        );
+        let theme = Theme::default();
+        let mut buffer = RenderBuffer::new(10, 2, &theme.style);
+        assert_eq!(rows.len(), 2);
+        for (y, row) in rows.iter().enumerate() {
+            render_source_segment(
+                &mut buffer,
+                row,
+                text,
+                SourceSegmentGeometry {
+                    model: crate::config::EditingModel::Helix,
+                    x: 0,
+                    y,
+                    width: 10,
+                    tab_width: &4.into(),
+                },
+                &mut StyleCursor::new(&[]),
+                &theme.style,
+                &theme,
+            );
+        }
+        assert_eq!(buffer.cells[5].text, " ");
+        assert_eq!(buffer.cells[6].text, "b");
+        assert_eq!(buffer.cells[8].text, "x");
+        assert_eq!(buffer.cells[10].text, "界");
+        assert_eq!(buffer.cells[12].text, "y");
+        // The zero-width space owns one cursor stop after the emoji.
+        assert_eq!(rows[0].screen_col_for_display_col(5, 10), 5);
+        assert_eq!(rows[0].display_col_for_screen_col(5), 5);
+        assert_eq!(rows[0].visible_screen_spans(1, 5), [(1, 5)]);
+        assert_eq!(rows[0].visible_screen_spans(5, 6), [(5, 6)]);
+        let mut marker = decoration(DecorationAnchor::Column, "|");
+        marker.column = 6;
+        assert_eq!(
+            decoration_local_x(&marker, &rows[0], rows[1].end_col, false, 10),
+            Some(6)
+        );
     }
 
     #[test]
@@ -5020,6 +5340,7 @@ mod tests {
             &source,
             "abc",
             SourceSegmentGeometry {
+                model: Default::default(),
                 x: 1,
                 y: 0,
                 width: 10,
@@ -5065,6 +5386,7 @@ mod tests {
             &source,
             &line,
             SourceSegmentGeometry {
+                model: Default::default(),
                 x: 0,
                 y: 0,
                 width: 10,
@@ -5105,6 +5427,7 @@ mod tests {
             &source,
             LINE,
             SourceSegmentGeometry {
+                model: Default::default(),
                 x: 0,
                 y: 0,
                 width,
@@ -5163,6 +5486,7 @@ mod tests {
             &source,
             line,
             SourceSegmentGeometry {
+                model: Default::default(),
                 x: 0,
                 y: 0,
                 width: 40,
@@ -6289,7 +6613,8 @@ mod tests {
             .flat_map(|line_index| {
                 let line = editor.current_buffer().get(line_index).unwrap();
                 let start = line.find("alpha").unwrap();
-                let start_col = display_width_with_tabs(&line[..start], tab_width);
+                let start_col =
+                    crate::unicode_utils::display_width_with_tabs(&line[..start], tab_width);
                 editor.display_col_range_points_in_window(
                     &window,
                     line_index,

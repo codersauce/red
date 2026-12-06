@@ -1193,6 +1193,13 @@ impl Editor {
     }
 
     pub(super) fn multi_cursor_status_label(&self) -> Option<String> {
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix
+            && self.panel_manager.focused_panel_id().is_none()
+            && matches!(self.mode, Mode::Insert | Mode::Normal)
+        {
+            return self.felix_status();
+        }
         let session = self.current_multi_cursor()?;
         let (current, total) = session.selections.active_selection();
         let mode = match session.phase {

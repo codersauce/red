@@ -163,8 +163,11 @@ pub enum ClientMessage {
         sequence: u64,
         /// Normalized input payload.
         event: InputEvent,
+        /// Older clients omit this field and receive legacy system clipboard effects.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard: Option<crate::clipboard::ClipboardCapabilities>,
     },
-    /// Reply to a clipboard read requested by the currently executing paste action.
+    /// Result of an input-scoped clipboard request. Successful writes return no text.
     ClipboardReadResult {
         result: Result<Option<String>, String>,
     },
@@ -251,6 +254,13 @@ pub enum ServerMessage {
     },
     /// Read only in response to an explicit paste action; no polling or reconnect reads.
     ClipboardRead,
+    /// These requests are sent only during an input that advertised a primary selection.
+    PrimaryRead,
+    /// Base64 keeps even 1 MiB of control characters within the bounded JSON frame.
+    RegisterWrite {
+        target: crate::clipboard::ClipboardTarget,
+        base64: String,
+    },
     /// Transient input effect, sent before its Render response and never included in snapshots.
     ClipboardWrite { text: String, final_chunk: bool },
     /// Render response correlated with an input sequence.

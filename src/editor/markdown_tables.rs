@@ -14,9 +14,10 @@ use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::display_layout::LineSegment;
+use crate::config::EditingModel;
 use crate::{
     text_layout::{LayoutOptions, TextLayout},
-    unicode_utils::{display_width, display_width_with_tabs, trim_line_ending},
+    unicode_utils::{display_width, trim_line_ending},
 };
 
 /// Avoid flattening or parsing huge documents in the synchronous layout path.
@@ -159,7 +160,7 @@ pub(super) struct TableLayout {
 pub(super) struct CachedTables {
     revision: u64,
     parsed: MarkdownTables,
-    layouts: HashMap<(usize, TabStops, bool, bool), Arc<TableLayout>>,
+    layouts: HashMap<(usize, TabStops, bool, bool, EditingModel), Arc<TableLayout>>,
 }
 
 impl super::Editor {
@@ -205,17 +206,20 @@ impl super::Editor {
             self.tab_stops_for_buffer_index(window.buffer_index).clone(),
             window.wrap,
             self.config.window_borders_ascii,
+            self.config.editing_model,
         );
         if cached.layouts.len() >= 4 && !cached.layouts.contains_key(&key) {
             cached.layouts.clear();
         }
-        let (width, _, wrap, ascii) = key;
+        let (width, _, wrap, ascii, model) = key;
         let tab_width = self.tab_stops_for_buffer_index(window.buffer_index);
         Some(
             cached
                 .layouts
                 .entry(key)
-                .or_insert_with(|| Arc::new(cached.parsed.layout(width, tab_width, wrap, ascii)))
+                .or_insert_with(|| {
+                    Arc::new(cached.parsed.layout(width, tab_width, wrap, ascii, model))
+                })
                 .clone(),
         )
     }
@@ -256,29 +260,37 @@ impl super::Editor {
 
     /// A search landing in concealed syntax must still show what matched.
     fn markdown_hidden_search_match(&self, window: &crate::window::Window, line: usize) -> bool {
-        if self.search_highlights_suppressed || self.search_term.is_empty() {
-            return false;
-        }
+        // A Helix selection reveals the source it covers, like a search match.
+        #[cfg(feature = "helix")]
+        let selected = self.felix_active_selection().is_some();
+        #[cfg(not(feature = "helix"))]
+        let selected = false;
         let Some(buffer) = self.buffer_manager.get(window.buffer_index) else {
             return false;
         };
-        let Some(cache) = self.search_match_cache.as_ref().filter(|cache| {
-            cache.buffer_id == buffer.id()
+        let search_matches = self.search_match_cache.as_ref().filter(|cache| {
+            !self.search_highlights_suppressed
+                && !self.search_term.is_empty()
+                && cache.buffer_id == buffer.id()
                 && cache.revision == buffer.revision()
                 && cache.pattern == self.search_term
-        }) else {
+        });
+        if !selected && search_matches.is_none() {
             return false;
-        };
+        }
         let Some(text) = buffer.get(line) else {
             return false;
         };
         let prefix = text.graphemes(true).take(window.cx).collect::<String>();
-        if cache
-            .matches
-            .binary_search_by_key(&(line, prefix.chars().count()), |matched| {
-                (matched.start_y, matched.start_x)
+        if !selected
+            && !search_matches.is_some_and(|cache| {
+                cache
+                    .matches
+                    .binary_search_by_key(&(line, prefix.chars().count()), |matched| {
+                        (matched.start_y, matched.start_x)
+                    })
+                    .is_ok()
             })
-            .is_err()
         {
             return false;
         }
@@ -288,7 +300,7 @@ impl super::Editor {
         let Some(table_line) = layout.lines.get(&line) else {
             return false;
         };
-        let column = display_width_with_tabs(
+        let column = self.config.editing_model.source_width(
             &prefix,
             self.tab_stops_for_buffer_index(window.buffer_index),
         );
@@ -444,8 +456,7 @@ impl super::Editor {
             .markdown_line_segments(line, width)
             .and_then(|rows| rows.into_iter().find(|row| row.contains_cursor_col(column)))
             .and_then(|row| row.projection.clone());
-        let mut left_margin = self.sidescrolloff(width);
-        let mut right_margin = left_margin;
+        let (mut left_margin, mut right_margin, _) = self.horizontal_scroll_settings(width);
         let horizontal = if let Some(row) = projected {
             let x = row.column_for_source(column);
             let glyph_width = row
@@ -642,6 +653,7 @@ impl MarkdownTables {
         tab_width: &TabStops,
         wrap: bool,
         ascii: bool,
+        model: EditingModel,
     ) -> TableLayout {
         let mut layout = TableLayout::default();
         for table in &self.tables {
@@ -679,7 +691,7 @@ impl MarkdownTables {
                 preferred
             };
             for row in &table.rows {
-                let rows = project_row(row, &widths, &table.alignments, tab_width, ascii);
+                let rows = project_row(row, &widths, &table.alignments, tab_width, model, ascii);
                 layout.lines.insert(
                     row.line,
                     TableLine {
@@ -694,6 +706,7 @@ impl MarkdownTables {
                 &table.delimiter,
                 &widths,
                 tab_width,
+                model,
                 ascii,
             )];
             layout.lines.insert(
@@ -773,16 +786,12 @@ fn merge_cell_graphemes(cell: &mut Cell) {
 struct SourceColumns(Vec<(usize, usize)>);
 
 impl SourceColumns {
-    fn new(text: &str, tab_width: &TabStops) -> Self {
+    fn new(text: &str, tab_width: &TabStops, model: EditingModel) -> Self {
         let mut columns = Vec::new();
         let mut column = 0;
         for (byte, grapheme) in text.grapheme_indices(true) {
             columns.push((byte, column));
-            column += if grapheme == "\t" {
-                tab_width.advance(column)
-            } else {
-                display_width(grapheme)
-            };
+            column += model.source_cell_width(grapheme, column, tab_width);
         }
         columns.push((text.len(), column));
         Self(columns)
@@ -820,9 +829,10 @@ fn project_row(
     widths: &[usize],
     alignments: &[Alignment],
     tab_width: &TabStops,
+    model: EditingModel,
     ascii: bool,
 ) -> Vec<LineSegment> {
-    let source_columns = SourceColumns::new(&row.text, tab_width);
+    let source_columns = SourceColumns::new(&row.text, tab_width, model);
     let cells = row
         .cells
         .iter()
@@ -959,7 +969,7 @@ fn project_row(
             row.glyphs.push(chrome(vertical, column - 2));
         }
     }
-    let end = display_width_with_tabs(&row.text, tab_width);
+    let end = model.source_width(&row.text, tab_width);
     if let Some(position) = projected
         .iter()
         .flat_map(|row| &row.positions)
@@ -1013,9 +1023,10 @@ fn project_delimiter(
     text: &str,
     widths: &[usize],
     tab_width: &TabStops,
+    model: EditingModel,
     ascii: bool,
 ) -> LineSegment {
-    let source_columns = SourceColumns::new(text, tab_width);
+    let source_columns = SourceColumns::new(text, tab_width, model);
     let (left, middle, right, horizontal) = if ascii {
         ("+", "+", "+", "-")
     } else {
@@ -1064,7 +1075,7 @@ fn project_delimiter(
         }
         x += widths.get(index).copied().unwrap_or(0) + 3;
     }
-    let end = display_width_with_tabs(text, tab_width);
+    let end = model.source_width(text, tab_width);
     projected.positions.push(SourcePosition {
         source: end..end + 1,
         column: column.saturating_sub(2),
@@ -1107,6 +1118,7 @@ fn projected_segment(
         last_segment: index + 1 == count,
         visual_offset: 0,
         concealed: Vec::new(),
+        column_changes: Vec::new(),
         replacements: Vec::new(),
         image: None,
         block: None,
@@ -1243,11 +1255,31 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "helix")]
+    #[test]
+    fn table_hit_testing_maps_painted_cells_to_helix_source_columns() {
+        let source = "| A | B |\n| --- | --- |\n| 👩‍💻X | y |\n";
+        let tables = MarkdownTables::parse(source);
+        for (model, source_column) in [(EditingModel::Vim, 4), (EditingModel::Helix, 6)] {
+            let layout = tables.layout(32, &4.into(), true, false, model);
+            let row = &layout.lines[&2].rows[0];
+            let projected = row.projection.as_ref().unwrap();
+            let x = projected
+                .glyphs
+                .iter()
+                .find(|glyph| glyph.text == "X")
+                .unwrap()
+                .column;
+            assert_eq!(row.display_col_for_screen_col(x), source_column);
+            assert_eq!(row.screen_col_for_display_col(source_column, 32), x);
+        }
+    }
+
     #[test]
     fn aligns_columns_without_rewriting_source_spacing() {
         let source = "| Item | Count |\n| --- | ---: |\n| Apples|12 |\n|Oranges | 3|\n";
         let tables = MarkdownTables::parse(source);
-        let layout = tables.layout(80, &4.into(), true, false);
+        let layout = tables.layout(80, &4.into(), true, false, EditingModel::Vim);
         assert_eq!(layout.lines.len(), 4);
         assert!(layout.lines.values().all(|line| line.rows.len() == 1));
         assert_eq!(plain(&layout.lines[&0].rows[0]), "│ Item    │ Count │");
@@ -1259,7 +1291,8 @@ mod tests {
     #[test]
     fn borders_and_padding_are_reachable_by_keyboard_and_mouse() {
         let source = "| A | B |\n| --- | --- |\n| Cat | Dog |\n";
-        let layout = MarkdownTables::parse(source).layout(60, &4.into(), true, false);
+        let layout =
+            MarkdownTables::parse(source).layout(60, &4.into(), true, false, EditingModel::Vim);
         for (line, columns) in [
             (0, vec![0, 1, 2, 3, 6, 7, 8, 9, 12]),
             (1, (0..13).collect()),
@@ -1284,7 +1317,8 @@ mod tests {
     #[test]
     fn reveals_entire_intersecting_table_only() {
         let source = "A | B\n--- | ---\none | two\n\nC | D\n--- | ---\nthree | four\n";
-        let layout = MarkdownTables::parse(source).layout(40, &4.into(), true, false);
+        let layout =
+            MarkdownTables::parse(source).layout(40, &4.into(), true, false, EditingModel::Vim);
         assert!(layout.line(0, Some(&(2..3))).is_none());
         assert!(layout.line(1, Some(&(2..3))).is_none());
         assert!(layout.line(4, Some(&(2..3))).is_some());
@@ -1309,14 +1343,15 @@ mod tests {
     #[test]
     fn maps_wrapped_unicode_cells_and_hidden_markup_to_source() {
         let source = "Name | Description\n--- | ---\n**界🙂** | a longer [link](https://example.com) with `a\\|b` &amp; text\n";
-        let layout = MarkdownTables::parse(source).layout(25, &4.into(), true, false);
+        let layout =
+            MarkdownTables::parse(source).layout(25, &4.into(), true, false, EditingModel::Vim);
         let rows = &layout.lines[&2].rows;
         assert!(rows.len() > 1);
         for row in rows {
             assert!(display_width(&plain(row)) <= 25, "{}", plain(row));
         }
         let source_line = source.lines().nth(2).unwrap();
-        let columns = SourceColumns::new(source_line, &4.into());
+        let columns = SourceColumns::new(source_line, &4.into(), EditingModel::Vim);
         for (byte, _) in source_line.grapheme_indices(true) {
             let column = columns.at(byte);
             assert_eq!(
@@ -1359,7 +1394,7 @@ mod tests {
         let source_column = display_width(&source_line[..last_emoji]);
 
         for width in [24, 80, 40] {
-            let layout = tables.layout(width, &4.into(), true, false);
+            let layout = tables.layout(width, &4.into(), true, false, EditingModel::Vim);
             let rows = &layout.lines[&2].rows;
             assert!(
                 rows.len() > 32,
@@ -1390,7 +1425,8 @@ mod tests {
     #[test]
     fn keeps_missing_cells_empty_and_handles_crlf_and_ascii_borders() {
         let source = "| A | B |\r\n| --- | --- |\r\n| one |\r\n";
-        let layout = MarkdownTables::parse(source).layout(40, &4.into(), true, true);
+        let layout =
+            MarkdownTables::parse(source).layout(40, &4.into(), true, true, EditingModel::Vim);
         assert_eq!(plain(&layout.lines[&2].rows[0]), "| one |     |");
         assert_eq!(plain(&layout.lines[&1].rows[0]), "+-----+-----+");
     }
@@ -1398,7 +1434,8 @@ mod tests {
     #[test]
     fn joins_graphemes_split_by_inline_markup() {
         let source = "A | B\n--- | ---\na**\u{301}** | 👩**\u{200d}**💻\n";
-        let layout = MarkdownTables::parse(source).layout(30, &4.into(), true, false);
+        let layout =
+            MarkdownTables::parse(source).layout(30, &4.into(), true, false, EditingModel::Vim);
         let rendered = plain(&layout.lines[&2].rows[0]);
         assert!(rendered.contains("a\u{301}"), "{rendered}");
         assert!(rendered.contains("👩\u{200d}💻"), "{rendered}");

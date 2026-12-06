@@ -22,10 +22,12 @@ import termios
 import threading
 import time
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from perf_trace import STARTUP, TIMING
+
+
 ROOT = Path(__file__).resolve().parent.parent
-# Current traces include a span ID and clock. Archived binaries emit the
-# same completed-span payload immediately after the PERF marker.
-TIMING = re.compile(r"\[PERF\] (?:end id=\d+ t=\d+us )?(?!begin |end |timing )(\S+)(?: (.*?))?: (\d+)us$", re.MULTILINE)
 
 
 def response_text():
@@ -141,7 +143,7 @@ class Driver:
             close_fds=True)
         os.close(slave)
         threading.Thread(target=self.drain, daemon=True).start()
-        self.wait_for(lambda: (" startup:interactive:" in self.read_log()
+        self.wait_for(lambda: (STARTUP.search(self.read_log())
                                if args.perf_mode == "trace" else len(self.capture) > 1000),
                       90, "first paint")
         time.sleep(0.3)
@@ -209,12 +211,14 @@ class Driver:
             time.sleep(0.4)
             self.send(b"\x1b")
             time.sleep(0.1)
-            self.send(self.mouse(0, 15, 8) + self.mouse(0, 15, 8, True))
+            editor_x = self.args.cols * 3 // 4
+            self.send(self.mouse(0, editor_x, 8) + self.mouse(0, editor_x, 8, True))
             time.sleep(0.2)
         if self.args.layout == "workspace":
             self.command("NeoTree")
             time.sleep(0.4)
-        self.x = 65 if self.args.layout == "workspace" else 15
+        # Both docked panels occupy the left side of the fixture.
+        self.x = self.args.cols * 3 // 4 if self.args.layout != "editor" else 15
         self.y = 8
         self.send(self.mouse(0, self.x, self.y) + self.mouse(0, self.x, self.y, True))
         time.sleep(0.2)
@@ -275,8 +279,8 @@ class Driver:
                 return stream.read().decode(errors="replace")
 
         def delivered():
-            return sum(match[1] == "event" and (match[2] or "").startswith(("Mouse(", "Key("))
-                       for match in TIMING.finditer(phase_log()))
+            return sum(m[1] == "event" and (m[2] or "").startswith(("Mouse(", "Key("))
+                       for m in TIMING.finditer(phase_log()))
 
         if self.args.perf_mode != "trace":
             last_bytes, last_change = self.bytes, time.monotonic()

@@ -45,6 +45,8 @@ mod display_layout;
 mod edit_batch;
 mod edit_history;
 mod explore_ui;
+#[cfg(feature = "helix")]
+mod felix;
 mod file_vim;
 mod file_watch;
 mod indentation;
@@ -116,10 +118,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(test)]
+use crate::unicode_utils::grapheme_to_column_with_tabs;
 use crate::unicode_utils::{
-    char_prefix, char_slice, char_suffix, char_to_grapheme, column_to_grapheme_with_tabs,
-    display_width, display_width_with_tabs, grapheme_char_range, grapheme_len, grapheme_to_byte,
-    grapheme_to_char, grapheme_to_column_with_tabs, trim_line_ending, truncate_chars,
+    char_prefix, char_slice, char_suffix, char_to_grapheme, display_width, display_width_with_tabs,
+    grapheme_char_range, grapheme_len, grapheme_to_byte, grapheme_to_char, trim_line_ending,
+    truncate_chars,
 };
 
 use crossterm::{
@@ -1683,6 +1687,8 @@ impl Drop for PendingGitStatus {
 /// persistence, and live agent edits. External tasks communicate through
 /// messages; they do not mutate this state directly.
 pub struct Editor {
+    #[cfg(feature = "helix")]
+    felix: felix::FelixHost,
     /// Domain sub-controller managing open buffers and tab selection.
     buffer_manager: buffer_manager::BufferManager,
 
@@ -2278,9 +2284,10 @@ impl DetachedEditorCore {
     pub(crate) async fn input_with_clipboard_reader(
         &mut self,
         event: crate::session_ipc::InputEvent,
-        reader: tokio::sync::mpsc::UnboundedSender<crate::clipboard::ClipboardReadRequest>,
+        reader: tokio::sync::mpsc::UnboundedSender<crate::clipboard::ClipboardRequest>,
+        capabilities: Option<crate::clipboard::ClipboardCapabilities>,
     ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
-        self.client_clipboard.set_reader(reader);
+        self.client_clipboard.set_reader(reader, capabilities);
         self.input_with_clipboard(event, None).await
     }
 
@@ -2502,6 +2509,11 @@ impl DetachedEditorCore {
     pub fn client_disconnected(&mut self) {
         self.editor.set_terminal_appearance(None);
         self.client_clipboard.set_attached(false);
+        #[cfg(feature = "helix")]
+        {
+            self.editor.felix.clipboard.clear();
+            self.editor.felix.primary_clipboard.clear();
+        }
         self.editor.mouse_selection.gesture = None;
         self.editor.mouse_selection.last_click = None;
         self.editor.notification_client_attached = false;
@@ -2844,6 +2856,8 @@ fn changed_char_range(before: &str, after: &str) -> Option<(usize, usize)> {
 
 #[derive(Debug, Clone, PartialEq)]
 struct CompletionSnapshot {
+    #[cfg(feature = "helix")]
+    felix_filter: Option<std::sync::Arc<felix::FilterSavepoint>>,
     buffer_id: BufferId,
     initial_revision: u64,
     revision: u64,
@@ -2864,6 +2878,8 @@ struct PendingCompletion {
 impl From<PendingLspEdit> for CompletionSnapshot {
     fn from(pending: PendingLspEdit) -> Self {
         Self {
+            #[cfg(feature = "helix")]
+            felix_filter: None,
             buffer_id: pending.buffer_id,
             initial_revision: pending.revision,
             revision: pending.revision,
@@ -3719,6 +3735,8 @@ impl Editor {
 
         Ok(Editor {
             buffer_manager,
+            #[cfg(feature = "helix")]
+            felix: Default::default(),
             scratch_buffers: HashMap::new(),
             open_file_watcher: Box::default(),
             tree_paths: Default::default(),
@@ -4283,6 +4301,10 @@ impl Editor {
         }
         saved.view.restore(self.window_mut());
         self.check_bounds();
+        #[cfg(feature = "helix")]
+        {
+            self.felix.edit_home = None;
+        }
     }
 
     fn rendered_viewport(&self) -> Option<RenderedViewport> {
@@ -4992,8 +5014,12 @@ impl Editor {
             .collect::<HashSet<_>>();
         let previous_buffer = self.current_buffer().id();
         let previous_inline = self.active_inline_comment();
+        #[cfg(feature = "helix")]
+        let previous_selection = self.felix_active_selection().cloned();
         if update(&mut self.window_manager).is_some() {
             self.select_window_buffer();
+            #[cfg(feature = "helix")]
+            self.felix_prune_views();
             self.reconcile_readonly_previews();
             if !previous_windows.contains(&self.window().id)
                 && self.current_buffer().id() != previous_buffer
@@ -5015,6 +5041,10 @@ impl Editor {
                     .is_some_and(|window| !previous_windows.contains(&window))
             {
                 self.set_active_inline_comment(previous_inline);
+                #[cfg(feature = "helix")]
+                if let Some(selection) = previous_selection {
+                    self.set_felix_active_selection(selection);
+                }
             }
             true
         } else {
@@ -5260,6 +5290,23 @@ impl Editor {
         self.indentation.get(language, extension.as_deref())
     }
 
+    /// Indentation configured for the buffer's language or file type, if any.
+    #[cfg(feature = "helix")]
+    fn configured_indentation_for_buffer_index(&self, buffer_index: usize) -> Option<&Indentation> {
+        let buffer = self.buffer_manager.get(buffer_index);
+        let language = buffer.and_then(|buffer| self.buffer_language_id(buffer));
+        let extension = buffer.and_then(Buffer::file_type);
+        self.indentation.configured(language, extension.as_deref())
+    }
+
+    /// Uniform tab width for Helix, which has no variable tab stops.
+    #[cfg(feature = "helix")]
+    fn tab_width_for_buffer_index(&self, buffer_index: usize) -> usize {
+        self.indentation_for_buffer_index(buffer_index)
+            .tab_width
+            .max(1)
+    }
+
     fn tab_stops_for_buffer_index(&self, buffer_index: usize) -> &TabStops {
         &self.indentation_for_buffer_index(buffer_index).tab_stops
     }
@@ -5275,6 +5322,7 @@ impl Editor {
     fn break_indent_options_for_buffer_index(&self, buffer_index: usize) -> BreakIndentOptions {
         BreakIndentOptions {
             enabled: self.config.breakindent.unwrap_or(true),
+            model: self.config.editing_model,
             tab_width: self.tab_stops_for_buffer_index(buffer_index).clone(),
         }
     }
@@ -5322,7 +5370,7 @@ impl Editor {
         buf_y: usize,
     ) -> Option<(usize, usize)> {
         let line = self.buffer_manager.get(window.buffer_index)?.get(buf_y)?;
-        let display_col = grapheme_to_column_with_tabs(
+        let display_col = self.config.editing_model.source_column(
             line.trim_end_matches('\n'),
             buf_x,
             self.tab_stops_for_buffer_index(window.buffer_index),
@@ -5382,6 +5430,11 @@ impl Editor {
             line_count = line_count.max(self.buffer_line() + 1);
         }
 
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix {
+            line_count = buffer.len() + 1;
+            line_count_override = Some(line_count);
+        }
         let break_indent = self.break_indent_options_for_buffer_index(window.buffer_index);
         let prediction = self
             .visible_inline_suggestion()
@@ -5722,11 +5775,23 @@ impl Editor {
         self.config.sidescroll.unwrap_or(1).max(1)
     }
 
-    fn sidescrolloff(&self, width: usize) -> usize {
-        self.config
+    /// Left margin, right margin, and step for automatic horizontal scrolling.
+    fn horizontal_scroll_settings(&self, width: usize) -> (usize, usize, usize) {
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix {
+            let margin = self.config.scrolloff.unwrap_or(5);
+            return (
+                margin.min(width.saturating_sub(1) / 2),
+                margin.min(width / 2),
+                1,
+            );
+        }
+        let margin = self
+            .config
             .sidescrolloff
             .unwrap_or(0)
-            .min(width.saturating_sub(1))
+            .min(width.saturating_sub(1));
+        (margin, margin, self.sidescroll())
     }
 
     pub fn cursor_position(&self) -> (usize, usize) {
@@ -5808,7 +5873,10 @@ impl Editor {
     fn line_display_width(&self) -> usize {
         if let Some(line) = self.viewport_line(self.window().cy) {
             let line = line.trim_end_matches('\n');
-            return display_width_with_tabs(line, self.active_tab_stops());
+            return self
+                .config
+                .editing_model
+                .source_width(line, self.active_tab_stops());
         }
         0
     }
@@ -6118,7 +6186,10 @@ impl Editor {
         };
 
         let x = self.gutter_width()
-            + display_width_with_tabs(line.trim_end_matches('\n'), self.active_tab_stops())
+            + self
+                .config
+                .editing_model
+                .source_width(line.trim_end_matches('\n'), self.active_tab_stops())
             + 5;
 
         // otherwise, clear the line
@@ -6227,6 +6298,10 @@ impl Editor {
     }
 
     fn max_cursor_x_for_line_length(&self, line_length: usize) -> usize {
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix {
+            return line_length;
+        }
         if self.is_insert() || self.mouse_visual_allows_line_end() {
             line_length
         } else {
@@ -6288,7 +6363,7 @@ impl Editor {
             }
         }
         if let Some(line) = self.current_line_contents() {
-            return grapheme_to_column_with_tabs(
+            return self.config.editing_model.source_column(
                 trim_line_ending(&line),
                 self.window().cx,
                 self.active_tab_stops(),
@@ -6303,7 +6378,10 @@ impl Editor {
     }
 
     fn line_goal_limit(&self, line: &str) -> usize {
-        let line_width = display_width_with_tabs(line, self.active_tab_stops());
+        let line_width = self
+            .config
+            .editing_model
+            .source_width(line, self.active_tab_stops());
         if self.is_insert() {
             line_width
         } else {
@@ -6318,11 +6396,10 @@ impl Editor {
                 let tab_width = self.active_tab_stops();
                 let mut width = 0;
                 for grapheme in line.graphemes(true) {
-                    width += if grapheme == "\t" {
-                        tab_width.advance(width)
-                    } else {
-                        display_width(grapheme)
-                    };
+                    width += self
+                        .config
+                        .editing_model
+                        .source_cell_width(grapheme, width, tab_width);
                     if width >= required_width {
                         return display_col;
                     }
@@ -6342,7 +6419,9 @@ impl Editor {
         match goal {
             CursorGoal::DisplayCol(display_col) | CursorGoal::ScreenCol { display_col, .. } => {
                 let max_cursor_x = self.max_cursor_x_for_line_length(grapheme_len(line));
-                column_to_grapheme_with_tabs(line, display_col, self.active_tab_stops())
+                self.config
+                    .editing_model
+                    .source_grapheme(line, display_col, self.active_tab_stops())
                     .min(max_cursor_x)
             }
             CursorGoal::LineEnd => self.max_cursor_x_for_line_length(grapheme_len(line)),
@@ -6363,8 +6442,11 @@ impl Editor {
         let line_index = self.buffer_line();
         let line = self.current_line_contents()?;
         let line = trim_line_ending(&line);
-        let display_col =
-            grapheme_to_column_with_tabs(line, self.window().cx, self.active_tab_stops());
+        let display_col = self.config.editing_model.source_column(
+            line,
+            self.window().cx,
+            self.active_tab_stops(),
+        );
         let window = self.window_manager.active_window()?;
         let layout = self.layout_for_window(window);
         layout.segment_for_cursor(line_index, display_col).cloned()
@@ -6396,7 +6478,7 @@ impl Editor {
                 line_index,
                 usize::MAX,
                 0,
-                self.active_tab_stops(),
+                &self.break_indent_options_for_buffer_index(self.buffer_manager.active_index()),
             );
         }
         let line = trim_line_ending(&line);
@@ -6455,7 +6537,7 @@ impl Editor {
                 line_index,
                 usize::MAX,
                 0,
-                self.active_tab_stops(),
+                &self.break_indent_options_for_buffer_index(self.buffer_manager.active_index()),
             );
         }
         let break_indent =
@@ -6913,7 +6995,7 @@ impl Editor {
             .current_buffer()
             .get(line_index)
             .map(|line| {
-                grapheme_to_column_with_tabs(
+                self.config.editing_model.source_column(
                     trim_line_ending(&line),
                     self.window().cx,
                     self.active_tab_stops(),
@@ -7044,6 +7126,29 @@ impl Editor {
         width: usize,
         clamp_at_boundary: bool,
     ) -> Option<ScreenLineTarget> {
+        let goal = match self.window().cursor_goal {
+            CursorGoal::ScreenCol { screen_col, .. } => Some(screen_col),
+            _ => None,
+        };
+        self.screen_line_target(
+            line_index,
+            display_col,
+            delta,
+            width,
+            goal,
+            clamp_at_boundary,
+        )
+    }
+
+    fn screen_line_target(
+        &self,
+        line_index: usize,
+        display_col: usize,
+        delta: isize,
+        width: usize,
+        goal: Option<usize>,
+        clamp_at_boundary: bool,
+    ) -> Option<ScreenLineTarget> {
         let segments = self.navigable_line_segments(line_index, width);
         let current_index = segments
             .iter()
@@ -7052,18 +7157,13 @@ impl Editor {
         let current = &segments[current_index];
         // Preserve the screen column across rows: with break-indent the same
         // screen x maps to different line columns on different rows.
-        let screen_col = match self.window().cursor_goal {
-            CursorGoal::ScreenCol { screen_col, .. } => screen_col,
-            _ => current.screen_col_for_display_col(display_col, width),
-        };
+        let screen_col =
+            goal.unwrap_or_else(|| current.screen_col_for_display_col(display_col, width));
         let unchanged = ScreenLineTarget {
             line: line_index,
             display_col,
             screen_col,
         };
-        if delta == 0 {
-            return Some(unchanged);
-        }
         let target_position = |target: &self::display_layout::LineSegment| {
             let mapped = target.display_col_for_screen_col(screen_col);
             let display_col = if target.projection.is_some() {
@@ -7074,6 +7174,15 @@ impl Editor {
                 } else {
                     target.last_visible_source_col()
                 };
+                // A Helix cursor may rest on the newline after the last segment.
+                #[cfg(feature = "helix")]
+                let limit = if self.config.editing_model == crate::config::EditingModel::Helix
+                    && target.last_segment
+                {
+                    target.end_col
+                } else {
+                    limit
+                };
                 mapped.min(limit)
             };
             ScreenLineTarget {
@@ -7082,6 +7191,17 @@ impl Editor {
                 screen_col,
             }
         };
+        if delta == 0 {
+            #[cfg(feature = "helix")]
+            if self.config.editing_model == crate::config::EditingModel::Helix {
+                return Some(target_position(current));
+            }
+            return Some(unchanged);
+        }
+
+        if delta == 0 {
+            return Some(target_position(current));
+        }
 
         if delta > 0 {
             let mut remaining = delta as usize;
@@ -7198,7 +7318,10 @@ impl Editor {
             .graphemes(true)
             .enumerate()
             .find_map(|(index, grapheme)| {
-                let col = grapheme_to_column_with_tabs(line, index, self.active_tab_stops());
+                let col =
+                    self.config
+                        .editing_model
+                        .source_column(line, index, self.active_tab_stops());
                 (col >= segment.start_col
                     && col < segment.end_col
                     && !segment.hides_source_column(col)
@@ -7256,7 +7379,11 @@ impl Editor {
                 .get(window.buffer_index)
                 .and_then(|buffer| buffer.get(buffer_y))
                 .map(|line| {
-                    grapheme_to_column_with_tabs(line.trim_end_matches('\n'), window.cx, tab_width)
+                    self.config.editing_model.source_column(
+                        line.trim_end_matches('\n'),
+                        window.cx,
+                        tab_width,
+                    )
                 })
                 .unwrap_or(window.cx);
             window.cursor_goal = CursorGoal::DisplayCol(display_col);
@@ -7563,6 +7690,10 @@ impl Editor {
     }
 
     fn last_navigable_line(&self) -> usize {
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix {
+            return self.current_buffer().len();
+        }
         self.current_buffer().last_navigable_line()
     }
 
@@ -7582,6 +7713,14 @@ impl Editor {
             last_line
         } else {
             last_line.saturating_sub(viewport_height.saturating_sub(1))
+        };
+
+        // A Helix page may leave the final line above the bottom of the viewport.
+        #[cfg(feature = "helix")]
+        let max_vtop = if self.config.editing_model == crate::config::EditingModel::Helix {
+            last_line
+        } else {
+            max_vtop
         };
 
         let buffer_line = (self.window().cursor_line()).min(last_line);
@@ -8538,6 +8677,17 @@ impl Editor {
         }
     }
 
+    fn replace_reloaded_contents(&mut self, contents: &str) {
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix {
+            let before = self.current_buffer().contents();
+            self.replace_with_line_hunks(&before, contents);
+            return;
+        }
+        let end = self.current_buffer().char_idx_to_position(usize::MAX);
+        self.replace_range(TextRange::new(TextPosition::new(0, 0), end), contents);
+    }
+
     /// Replaces the current buffer's `before` text with `after` by rewriting only the
     /// lines that differ, inside the caller's transaction. The cursor and viewport stay
     /// on the text they showed: lines inserted or removed above them shift them, and a
@@ -8545,6 +8695,11 @@ impl Editor {
     fn replace_with_line_hunks(&mut self, before: &str, after: &str) {
         let hunks = crate::editing::line_hunks(before, after);
         if hunks.is_empty() {
+            return;
+        }
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix {
+            self.replace_felix_hunks(&hunks);
             return;
         }
         let cursor = self.cursor_snapshot();
@@ -9839,16 +9994,12 @@ impl Editor {
                         &msg,
                         InboundMessage::Notification(ParsedNotification::Progress(_))
                     );
-                    let completed_definition =
-                        if method.as_deref() == Some("textDocument/definition") {
-                            match &msg {
-                                InboundMessage::Message(response) => Some(response.id),
-                                InboundMessage::RequestError { id, .. } => Some(*id),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
+                    let completed_definition = match &msg {
+                        InboundMessage::Message(response) => Some(response.id),
+                        InboundMessage::RequestError { id, .. } => Some(*id),
+                        _ => None,
+                    }
+                    .filter(|id| self.pending_definition_requests.contains(id));
                     if let Some(action) = self.handle_lsp_message(&msg, method) {
                         // TODO: handle quit
                         let generation_before = self.render_generation;
@@ -10385,7 +10536,7 @@ impl Editor {
                 PluginRequest::GetCursorDisplayColumn { request_id } => {
                     let display_col = if let Some(line) = self.current_line_contents() {
                         let line = line.trim_end_matches('\n');
-                        grapheme_to_column_with_tabs(
+                        self.config.editing_model.source_column(
                             line,
                             self.window().cx,
                             self.active_tab_stops(),
@@ -10429,8 +10580,11 @@ impl Editor {
                     // Convert display column to character index
                     if let Some(line) = self.viewport_line(y.saturating_sub(self.window().vtop)) {
                         let line = line.trim_end_matches('\n');
-                        self.window_mut().cx =
-                            column_to_grapheme_with_tabs(line, column, self.active_tab_stops());
+                        self.window_mut().cx = self.config.editing_model.source_grapheme(
+                            line,
+                            column,
+                            self.active_tab_stops(),
+                        );
                     }
                     let viewport_height = self.vheight().max(1);
                     // Adjust viewport if needed
@@ -11576,6 +11730,10 @@ impl Editor {
         }
         Box::pin(self.drain_agent_pane_effects(runtime)).await?;
         needs_render |= self.service_shell_commands(runtime).await;
+        #[cfg(feature = "helix")]
+        if self.felix_shell_ready() {
+            needs_render |= Box::pin(self.service_felix_shell(buffer, runtime)).await?;
+        }
         needs_render |= self.service_explore_background();
         needs_render |= self.service_red_update();
         self.resume_rpc_actions(buffer, runtime).await?;
@@ -11651,6 +11809,11 @@ impl Editor {
 
         if let Some(trace) = &mut self.input_trace {
             trace.dispatch();
+        }
+        #[cfg(feature = "helix")]
+        if self.interrupt_felix_shell(&ev) {
+            self.render(buffer)?;
+            return Ok(ProcessedEvent::default());
         }
         let sensitive_input = self
             .current_dialog
@@ -11728,6 +11891,8 @@ impl Editor {
         let started_with_panel_focus = self.panel_manager.focused_panel_id().is_some();
         let started_in_normal = self.is_normal();
         let semantic_can_start = started_in_normal || self.is_visual();
+        #[cfg(feature = "helix")]
+        self.record_felix_macro_key(&ev);
         let was_recording_macro = self.file_vim.session.recording().is_some();
         let resolve_span = perf::PerfSpan::start("event:resolve_action");
         let mut action = self.handle_event_with_runtime(&ev, Some(runtime))?;
@@ -12937,6 +13102,14 @@ impl Editor {
     }
 
     fn completion_snapshot_is_current(&self, snapshot: &CompletionSnapshot) -> bool {
+        #[cfg(feature = "helix")]
+        if snapshot
+            .felix_filter
+            .as_ref()
+            .is_some_and(|savepoint| Some(savepoint.owner) != self.felix_owner())
+        {
+            return false;
+        }
         let buffer = self.current_buffer();
         buffer.id() == snapshot.buffer_id
             && buffer.revision() == snapshot.revision
@@ -12978,8 +13151,35 @@ impl Editor {
         self.show_completion_items(pending.buffer_items, snapshot)
     }
 
-    fn paste_formatting_action(&mut self, response: &ResponseMessage) -> Option<Action> {
+    fn discard_range_format_request(&mut self, id: i64) -> bool {
+        #[cfg(feature = "helix")]
+        if self.felix_format_request(id).is_some() {
+            return true;
+        }
+        self.pending_lsp_paste_formats.remove(&id).is_some()
+    }
+
+    fn range_formatting_action(&mut self, response: &ResponseMessage) -> Option<Action> {
+        #[cfg(feature = "helix")]
+        if let Some(owner) = self.felix_format_request(response.id) {
+            if !self.felix_native_owner_is_current(owner) {
+                return None;
+            }
+            let source = self.current_buffer();
+            let pending =
+                PendingLspEdit::new(source.id(), source.revision(), source.uri().ok().flatten()?);
+            return self.apply_range_format_response(response, pending, "format selection");
+        }
         let pending = self.pending_lsp_paste_formats.remove(&response.id)?;
+        self.apply_range_format_response(response, pending, "format pasted text")
+    }
+
+    fn apply_range_format_response(
+        &self,
+        response: &ResponseMessage,
+        pending: PendingLspEdit,
+        label: &str,
+    ) -> Option<Action> {
         if !self.pending_lsp_edit_is_current(&pending) || response.result.is_null() {
             return None;
         }
@@ -12987,7 +13187,7 @@ impl Editor {
             Ok(edits) if !edits.is_empty() => edits,
             Ok(_) => return None,
             Err(error) => {
-                log!("invalid LSP paste formatting response: {error}");
+                log!("invalid LSP range formatting response: {error}");
                 return None;
             }
         };
@@ -13003,7 +13203,7 @@ impl Editor {
                 }],
                 vec![(uri, pending.revision)],
                 None,
-                "format pasted text".to_string(),
+                label.to_string(),
                 None,
                 None,
                 None,
@@ -13580,6 +13780,10 @@ impl Editor {
         msg: &InboundMessage,
         method: Option<String>,
     ) -> Option<Action> {
+        #[cfg(feature = "helix")]
+        if let Some(result) = self.felix_definition_response(msg) {
+            return result;
+        }
         if self.handle_agent_lsp_message(msg) {
             return None;
         }
@@ -13659,6 +13863,12 @@ impl Editor {
                         }
                     }
 
+                    #[cfg(feature = "helix")]
+                    if method == "textDocument/documentHighlight"
+                        && self.apply_felix_highlights(msg)
+                    {
+                        return Some(Action::Refresh);
+                    }
                     if method == "textDocument/references" {
                         if let Some(request_id) = self.pending_plugin_references.remove(&msg.id) {
                             let payload = match self.plugin_references_payload(msg) {
@@ -13685,7 +13895,7 @@ impl Editor {
                     }
 
                     if method == "textDocument/rangeFormatting" {
-                        return self.paste_formatting_action(msg);
+                        return self.range_formatting_action(msg);
                     }
 
                     if method == "textDocument/codeAction" {
@@ -13835,7 +14045,7 @@ impl Editor {
                 log!("got an error: {error_msg:?}");
                 let id = error_msg.id?;
                 if method.as_deref() == Some("textDocument/rangeFormatting")
-                    && self.pending_lsp_paste_formats.remove(&id).is_some()
+                    && self.discard_range_format_request(id)
                 {
                     return None;
                 }
@@ -13857,6 +14067,12 @@ impl Editor {
                             plugin_inlay_hints_error(request_id, &error_msg.message),
                         ));
                     }
+                }
+                #[cfg(feature = "helix")]
+                if method.as_deref() == Some("textDocument/documentHighlight")
+                    && self.finish_felix_highlight_error(id, &error_msg.message)
+                {
+                    return Some(Action::Refresh);
                 }
                 if let Some(request_id) = self.take_pending_plugin_request(method.as_deref()?, id) {
                     return Some(Action::ResolvePluginRequest(
@@ -13908,7 +14124,7 @@ impl Editor {
             }
             InboundMessage::RequestError { id, error } => {
                 if method.as_deref() == Some("textDocument/rangeFormatting")
-                    && self.pending_lsp_paste_formats.remove(id).is_some()
+                    && self.discard_range_format_request(*id)
                 {
                     log!("paste formatting request failed: {error}");
                     return None;
@@ -13931,6 +14147,12 @@ impl Editor {
                             plugin_inlay_hints_error(request_id, &error.to_string()),
                         ));
                     }
+                }
+                #[cfg(feature = "helix")]
+                if method.as_deref() == Some("textDocument/documentHighlight")
+                    && self.finish_felix_highlight_error(*id, &error.to_string())
+                {
+                    return Some(Action::Refresh);
                 }
                 if let Some(request_id) = method
                     .as_deref()
@@ -14026,6 +14248,13 @@ impl Editor {
             self.mouse_selection.last_click = None;
             self.note_user_input();
         }
+        #[cfg(feature = "helix")]
+        {
+            self.cancel_unfocused_felix_input();
+            if let Some(action) = self.felix_native_prefix_event(ev) {
+                return Ok(Some(action));
+            }
+        }
         if let Some(action) = self.handle_keyboard_shortcuts_event(ev, runtime) {
             return Ok(Some(action));
         }
@@ -14117,6 +14346,11 @@ impl Editor {
             return Ok(self.handle_pane_resize_event(ev));
         }
 
+        #[cfg(feature = "helix")]
+        if let Some(action) = self.felix_completion_key(ev) {
+            return Ok(Some(action));
+        }
+
         if let Some(current_dialog) = &mut self.current_dialog {
             let action = current_dialog.handle_event(ev);
             let allows_passthrough = current_dialog.allows_event_passthrough();
@@ -14188,6 +14422,23 @@ impl Editor {
         if matches!(ev, Event::Mouse(_)) {
             if let Some(action) = self.handle_panel_event(ev, runtime) {
                 return Ok(Some(action));
+            }
+        }
+
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix
+            && self.panel_manager.focused_panel_id().is_none()
+        {
+            if let Event::Key(key) = ev {
+                return Ok(self.felix_input_action(key));
+            }
+            if let Event::Paste(text) = ev {
+                return Ok(self.felix_owner().map(|owner| {
+                    KeyAction::Single(Action::FelixPaste {
+                        text: crate::unicode_utils::normalize_newlines(text).into_owned(),
+                        owner,
+                    })
+                }));
             }
         }
 
@@ -15277,6 +15528,18 @@ impl Editor {
             }
         }
 
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix {
+            let (name, args) = cmd.split_once(' ').unwrap_or((cmd, ""));
+            if felix::is_typed_command(name) {
+                return vec![Action::FelixTypedCommand(name.into(), args.trim().into())];
+            }
+            // `:N` is Helix's `:goto N`.
+            if cmd.parse::<usize>().is_ok() {
+                return vec![Action::FelixTypedCommand("goto".into(), cmd.into())];
+            }
+        }
+
         if let Ok(line) = cmd.parse::<usize>() {
             return vec![Action::GoToLine(line)];
         }
@@ -15501,6 +15764,22 @@ impl Editor {
                 register,
                 keys: keys.to_string(),
             }];
+        }
+
+        let (name, arguments) = command::split_invocation(cmd);
+        if command::helix_split::names(self.config.editing_model).contains(&name) {
+            let mut actions = Vec::new();
+            for path in command::helix_split::paths(arguments) {
+                if path.unterminated || path.value.is_empty() {
+                    self.set_routine_error(Some("expected a filename after :hsplit".into()));
+                    return Vec::new();
+                }
+                actions.push(Action::SplitHorizontalWithFile(path.value));
+            }
+            if actions.is_empty() {
+                actions.push(Action::SplitHorizontal);
+            }
+            return actions;
         }
 
         let (name, arguments) = cmd.split_once(' ').unwrap_or((cmd, ""));
@@ -16378,6 +16657,7 @@ impl Editor {
             &mut prefix,
             direction,
             plugin_commands,
+            self.config.editing_model,
             |fragment| {
                 self.highlighter
                     .matching_language_ids(fragment)
@@ -17989,6 +18269,10 @@ impl Editor {
         tracking: bool,
         add_to_history: &mut bool,
     ) -> anyhow::Result<Option<(bool, bool)>> {
+        #[cfg(feature = "helix")]
+        if let Some(future) = self.felix_document_action(action, buffer, runtime) {
+            return Ok(Some((true, future.await?)));
+        }
         match action {
             Action::MousePress {
                 column,
@@ -19660,7 +19944,17 @@ impl Editor {
             )
             .await?
         {
-            Some((true, quit)) => return Ok(quit),
+            Some((true, quit)) => {
+                #[cfg(feature = "helix")]
+                if matches!(
+                    action,
+                    Action::FelixInput { .. } | Action::FelixPaste { .. }
+                ) && self.observe_signature_help_action(action, signature_snapshot)
+                {
+                    self.render(buffer)?;
+                }
+                return Ok(quit);
+            }
             Some((false, _)) => {}
             None => match action {
                 Action::Command(cmd) => {
@@ -19721,8 +20015,10 @@ impl Editor {
                     }
                 }
                 Action::GoToLine(line) => {
-                    self.go_to_line(*line, buffer, runtime, GoToLinePosition::Center)
-                        .await?
+                    self.position_at_line(*line, GoToLinePosition::Center);
+                    #[cfg(feature = "helix")]
+                    self.sync_felix_host_jump();
+                    self.render(buffer)?;
                 }
                 Action::ExploreCommand(command) => {
                     add_to_history = false;
@@ -19795,6 +20091,8 @@ impl Editor {
                             start: position,
                             end: position,
                         };
+                        #[cfg(feature = "helix")]
+                        let range = self.felix_code_action_range().unwrap_or(range);
                         let pending = PendingLspEdit::new(
                             self.current_buffer().id(),
                             self.current_buffer().revision(),
@@ -19826,8 +20124,9 @@ impl Editor {
                                                 diagnostic.range.end.line,
                                                 diagnostic.range.end.character,
                                             );
-                                            let cursor = (position.line, position.character);
-                                            start <= cursor && cursor <= end
+                                            let from = (range.start.line, range.start.character);
+                                            let to = (range.end.line, range.end.character);
+                                            start <= to && from <= end
                                         })
                                         .collect();
                                     (source, diagnostics)
@@ -20013,10 +20312,11 @@ impl Editor {
                         .await?;
                 }
                 Action::MoveTo(x, y) => {
-                    self.go_to_line(*y, buffer, runtime, GoToLinePosition::Center)
-                        .await?;
+                    self.position_at_line(*y, GoToLinePosition::Center);
                     self.window_mut().cx = std::cmp::min(*x, self.line_length().saturating_sub(1));
                     self.check_bounds();
+                    #[cfg(feature = "helix")]
+                    self.sync_felix_host_jump();
                     self.render(buffer)?;
                 }
                 Action::MoveToFilePos(file, x, y) => {
@@ -20401,8 +20701,8 @@ impl Editor {
                     let percent = (*percent).clamp(1, 100);
                     let line_count = self.current_buffer().navigable_line_count();
                     let line = (percent * line_count).div_ceil(100);
-                    self.go_to_line(line, buffer, runtime, GoToLinePosition::Center)
-                        .await?;
+                    self.position_at_line(line, GoToLinePosition::Center);
+                    self.render(buffer)?;
                     self.move_to_first_non_blank_on_current_line();
                     self.finish_cursor_motion(buffer, false)?;
                 }
@@ -20737,12 +21037,8 @@ impl Editor {
                     match self.current_buffer().read_backing_file() {
                         Ok((file, contents)) => {
                             let byte_count = contents.len();
-                            let end = self.current_buffer().char_idx_to_position(usize::MAX);
                             self.begin_transaction("reload file");
-                            self.replace_range(
-                                TextRange::new(TextPosition::new(0, 0), end),
-                                &contents,
-                            );
+                            self.replace_reloaded_contents(&contents);
                             self.current_buffer_mut().file = Some(file.clone());
                             self.check_bounds();
                             self.commit_transaction(self.cursor_snapshot());
@@ -20776,7 +21072,18 @@ impl Editor {
                 }
                 Action::CommandPalette => {
                     let commands = self.plugin_registry.registered_commands(runtime);
-                    let entries = command_palette::entries(&self.config.keys, &commands);
+                    let keys = &self.config.keys;
+                    #[cfg(feature = "helix")]
+                    let keys = if self.config.editing_model == crate::config::EditingModel::Helix {
+                        felix::native_keys()
+                    } else {
+                        keys
+                    };
+                    let entries = command_palette::entries_for_model(
+                        keys,
+                        &commands,
+                        self.config.editing_model,
+                    );
                     let actions = entries
                         .iter()
                         .map(|entry| (entry.id.clone(), entry.action.clone()))
@@ -21082,6 +21389,10 @@ impl Editor {
                     }
                     self.release_current_dialog_callbacks(runtime).await;
                     self.current_dialog = None;
+                    #[cfg(feature = "helix")]
+                    {
+                        self.felix.preview = None;
+                    }
                     self.completion_snapshot = None;
                     self.render(buffer)?;
                 }
@@ -21636,7 +21947,12 @@ impl Editor {
                     commit_character,
                 } => {
                     if !self
-                        .resolve_completion_item(item, *commit_character)
+                        .resolve_completion_item(
+                            item,
+                            *commit_character,
+                            #[cfg(feature = "helix")]
+                            None,
+                        )
                         .await?
                     {
                         self.apply_completion(item, *commit_character, runtime)
@@ -23405,9 +23721,19 @@ impl Editor {
         render_buffer: &mut RenderBuffer,
         index: usize,
     ) -> anyhow::Result<()> {
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix
+            && index != self.buffer_manager.active_index()
+        {
+            self.note_felix_buffer_departure();
+        }
         self.select_buffer(index);
         self.prev_highlight_y = None;
 
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix {
+            self.restore_felix_view();
+        }
         self.request_diagnostics().await?;
         self.render(render_buffer)
     }
@@ -23453,6 +23779,8 @@ impl Editor {
                 self.mark_diagnostic_cache_dirty();
             }
         }
+        #[cfg(feature = "helix")]
+        self.felix_forget_document(removed_id);
         self.lsp_coordinator.forget_buffer(removed_id);
         self.plugin_registry
             .queue_rpc_document_closed(removed_id.as_u64());
@@ -24948,20 +25276,13 @@ impl Editor {
         }
     }
 
-    async fn go_to_line(
-        &mut self,
-        line: usize,
-        buffer: &mut RenderBuffer,
-        _runtime: &mut Runtime,
-        pos: GoToLinePosition,
-    ) -> anyhow::Result<()> {
+    fn position_at_line(&mut self, line: usize, pos: GoToLinePosition) {
         if line == 0 {
             let focused = self.window_mut();
             focused.vtop = 0;
             focused.cy = 0;
             focused.skipcol = 0;
-            self.render(buffer)?;
-            return Ok(());
+            return;
         }
 
         let y = line.saturating_sub(1).min(self.last_navigable_line());
@@ -24974,9 +25295,6 @@ impl Editor {
         };
         self.window_mut().cy = y.saturating_sub(self.window().vtop);
         self.check_bounds();
-        self.render(buffer)?;
-
-        Ok(())
     }
 
     fn go_to_definition(&self, definition: &Map<String, Value>) -> Option<Action> {
@@ -25842,6 +26160,10 @@ impl Editor {
             }
         }
         perf::increment("edit:replacements", 1);
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix {
+            self.rebase_felix_views(std::slice::from_ref(&edit));
+        }
         self.update_anchors_for_edit(edit);
         self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
     }
@@ -26475,6 +26797,10 @@ impl Editor {
             }
         }
         self.macro_playback = playback;
+        #[cfg(feature = "helix")]
+        if committed && self.config.editing_model == crate::config::EditingModel::Helix {
+            self.felix_mark_modified();
+        }
         committed
     }
 
@@ -26513,11 +26839,22 @@ impl Editor {
             direction == HistoryDirection::Redo,
         );
         self.adjust_sibling_views(siblings);
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix {
+            self.rebase_felix_views(&replayed.edits);
+        }
         for edit in replayed.edits {
             self.update_anchors_for_edit(edit);
             self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
         }
         self.restore_cursor_snapshot(replayed.cursor);
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix {
+            self.restore_felix_history(
+                Some(replayed.transaction_id.as_str()),
+                direction == HistoryDirection::Undo,
+            );
+        }
         self.restore_inline_history_comments();
         self.notify_change(runtime).await?;
         self.render(render_buffer)?;
@@ -27812,8 +28149,11 @@ impl Editor {
         let buffer_line = self.buffer_line();
         let line = self.current_line_contents().unwrap_or_default();
         let line = line.trim_end_matches('\n');
-        let display_col =
-            grapheme_to_column_with_tabs(line, self.window().cx, self.active_tab_stops());
+        let display_col = self.config.editing_model.source_column(
+            line,
+            self.window().cx,
+            self.active_tab_stops(),
+        );
 
         // Image scrolling stores the visible image row in skipcol. Showing the
         // source again must not treat that row index as a horizontal offset.
@@ -27829,15 +28169,14 @@ impl Editor {
 
         if !self.window().wrap {
             self.window_mut().skipcol = 0;
-            let off = self.sidescrolloff(width);
+            let (left, right, step) = self.horizontal_scroll_settings(width);
             let right_edge = self.window().vleft + width;
-            if display_col < self.window().vleft + off {
-                self.window_mut().vleft =
-                    display_col.saturating_sub(off + self.sidescroll().saturating_sub(1));
-            } else if display_col >= right_edge.saturating_sub(off) {
+            if display_col < self.window().vleft + left {
+                self.window_mut().vleft = display_col.saturating_sub(left + step.saturating_sub(1));
+            } else if display_col >= right_edge.saturating_sub(right) {
                 self.window_mut().vleft = display_col
-                    .saturating_add(off)
-                    .saturating_add(self.sidescroll())
+                    .saturating_add(right)
+                    .saturating_add(step)
                     .saturating_sub(width);
             }
             return;
@@ -28101,6 +28440,8 @@ impl Editor {
 
     fn completion_snapshot(&self) -> CompletionSnapshot {
         CompletionSnapshot {
+            #[cfg(feature = "helix")]
+            felix_filter: None,
             buffer_id: self.current_buffer().id(),
             initial_revision: self.current_buffer().revision(),
             revision: self.current_buffer().revision(),
@@ -28196,6 +28537,10 @@ impl Editor {
             } else {
                 self.activate_completion_snapshot(snapshot)
             });
+            #[cfg(feature = "helix")]
+            if self.config.editing_model == crate::config::EditingModel::Helix {
+                self.refresh_felix_preview();
+            }
             return true;
         }
 
@@ -28203,6 +28548,12 @@ impl Editor {
             .render_cursor_position()
             .unwrap_or((self.window().cx, self.window().cy));
         let mut completion = CompletionUI::with_theme(&self.theme);
+        #[cfg(feature = "helix")]
+        if self.panel_manager.focused_panel_id().is_none()
+            && self.config.editing_model == crate::config::EditingModel::Helix
+        {
+            completion.require_explicit_selection();
+        }
         completion.show_filtered_with_bounds(
             items,
             &filter,
@@ -28367,7 +28718,6 @@ impl Editor {
             return Ok(());
         }
 
-        let contents = self.current_buffer().contents();
         let Some(main_text_edit) = self.completion_main_edit(item, snapshot.as_ref()) else {
             self.set_legacy_message(Some(
                 "completion edit could not be rebased after typing".to_string(),
@@ -28384,13 +28734,74 @@ impl Editor {
             };
             additional_text_edits.push(edit);
         }
-        let validation_edits = std::iter::once(&main_text_edit)
+        if !self
+            .apply_completion_edits(
+                snapshot.as_ref(),
+                &main_text_edit,
+                &additional_text_edits,
+                item,
+                commit_character,
+                runtime,
+            )
+            .await?
+        {
+            return Ok(());
+        }
+
+        if let Some(command) = &item.command {
+            self.execute_lsp_command(
+                command,
+                item.source.as_ref().map(|source| source.key.as_str()),
+            )
+            .await?;
+        }
+
+        if let Some(continuation) = continuation {
+            self.restore_coordinated_completion(continuation);
+        }
+
+        if let Some(character) = commit_character.filter(|c| self.is_completion_trigger_char(*c)) {
+            self.request_completion(Some(character)).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn apply_completion_edits(
+        &mut self,
+        _snapshot: Option<&CompletionSnapshot>,
+        main_text_edit: &LspTextEdit,
+        additional_text_edits: &[LspTextEdit],
+        item: &CompletionResponseItem,
+        commit_character: Option<char>,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<bool> {
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix
+            && self.is_insert()
+            && self.felix_active_selection().is_some()
+        {
+            return self
+                .apply_felix_completion(
+                    _snapshot.and_then(|s| s.felix_filter.as_deref()),
+                    main_text_edit,
+                    additional_text_edits,
+                    item.insert_text_format.as_ref(),
+                    commit_character,
+                    runtime,
+                )
+                .await;
+        }
+
+        let contents = self.current_buffer().contents();
+        let contents = contents.as_str();
+        let validation_edits = std::iter::once(main_text_edit)
             .chain(additional_text_edits.iter())
             .cloned()
             .collect::<Vec<_>>();
-        if let Err(error) = crate::lsp::apply_text_edits(&contents, &validation_edits) {
+        if let Err(error) = crate::lsp::apply_text_edits(contents, &validation_edits) {
             self.set_legacy_message(Some(format!("invalid LSP completion edit: {error}")));
-            return Ok(());
+            return Ok(false);
         }
         let resume_insert_transaction = self.transaction_active();
         if resume_insert_transaction {
@@ -28400,13 +28811,13 @@ impl Editor {
         self.begin_transaction("apply completion");
 
         let mut edits = vec![completion_edit_from_lsp(
-            &contents,
-            &main_text_edit,
+            contents,
+            main_text_edit,
             item.insert_text_format.as_ref(),
             true,
         )?];
-        for text_edit in &additional_text_edits {
-            edits.push(completion_edit_from_lsp(&contents, text_edit, None, false)?);
+        for text_edit in additional_text_edits {
+            edits.push(completion_edit_from_lsp(contents, text_edit, None, false)?);
         }
 
         edits.sort_by(|a, b| compare_text_positions_desc(a.range.start, b.range.start));
@@ -28465,23 +28876,7 @@ impl Editor {
             self.begin_transaction("insert");
         }
 
-        if let Some(command) = &item.command {
-            self.execute_lsp_command(
-                command,
-                item.source.as_ref().map(|source| source.key.as_str()),
-            )
-            .await?;
-        }
-
-        if let Some(continuation) = continuation {
-            self.restore_coordinated_completion(continuation);
-        }
-
-        if let Some(character) = commit_character.filter(|c| self.is_completion_trigger_char(*c)) {
-            self.request_completion(Some(character)).await?;
-        }
-
-        Ok(())
+        Ok(true)
     }
 
     async fn execute_lsp_command(
@@ -28778,12 +29173,19 @@ impl Editor {
             }
         }
         self.sync_diagnostic_gutter_signs();
+        #[cfg(feature = "helix")]
+        let active_helix_changed = self.config.editing_model == crate::config::EditingModel::Helix
+            && changed.contains(&self.buffer_manager.active_index());
         for index in changed {
             if let Err(error) = self.notify_change_at(index, runtime).await {
                 self.set_legacy_message(Some(format!(
                     "LSP edit applied but notification failed: {error}"
                 )));
             }
+        }
+        #[cfg(feature = "helix")]
+        if active_helix_changed {
+            self.sync_felix_cursor();
         }
         if let Some(command) = command {
             if let Err(error) = self
@@ -28891,6 +29293,10 @@ impl Editor {
     }
 
     fn select_buffer_for_edit(&mut self, index: usize) {
+        #[cfg(feature = "helix")]
+        if self.felix.edit_home.is_none() {
+            self.felix.edit_home = Some(self.current_buffer().id());
+        }
         self.remember_window_positions();
         self.buffer_manager.set_active_index_without_history(index);
         self.show_buffer_in_window();
@@ -28938,6 +29344,10 @@ fn rebase_completion_edit(
     snapshot: Option<&CompletionSnapshot>,
     is_main: bool,
 ) -> Option<LspTextEdit> {
+    #[cfg(feature = "helix")]
+    if snapshot.is_some_and(|s| s.felix_filter.is_some()) {
+        return Some(edit.clone());
+    }
     let Some(snapshot) = snapshot.filter(|s| s.initial_revision != s.revision) else {
         return Some(edit.clone());
     };
@@ -47756,6 +48166,35 @@ while True:
             .last_error
             .as_deref()
             .is_some_and(|error| { error.contains("duplicate open buffers") }));
+    }
+
+    #[cfg(feature = "helix")]
+    #[test]
+    fn helix_horizontal_split_aliases_accept_paths_and_preserve_vim_commands() {
+        let mut editor = test_editor(80, 24);
+        let runtime = Runtime::new();
+        assert!(editor.handle_command("hs", &runtime).is_empty());
+        assert_eq!(
+            editor.handle_command("sp two names", &runtime),
+            [Action::SplitHorizontalWithFile("two names".into())]
+        );
+        editor.config.editing_model = crate::config::EditingModel::Helix;
+        for alias in ["hs", "hsplit"] {
+            assert_eq!(
+                editor.handle_command(alias, &runtime),
+                [Action::SplitHorizontal]
+            );
+            assert_eq!(
+                editor.handle_command(&format!("{alias} first 'second file'"), &runtime),
+                [
+                    Action::SplitHorizontalWithFile("first".into()),
+                    Action::SplitHorizontalWithFile("second file".into()),
+                ]
+            );
+        }
+        assert!(editor
+            .handle_command("hs first 'unfinished", &runtime)
+            .is_empty());
     }
 
     #[tokio::test]

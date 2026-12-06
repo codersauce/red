@@ -307,6 +307,7 @@ pub(super) fn block_line_segments(line: usize, rows: &[BlockRow]) -> Vec<LineSeg
             last_segment: index + 1 == usize::from(count),
             visual_offset: 0,
             concealed: Vec::new(),
+            column_changes: Vec::new(),
             replacements: Vec::new(),
             projection: None,
             projection_left: 0,

@@ -37,6 +37,7 @@ pub mod copilot;
 pub mod dispatcher;
 mod download;
 pub mod editing;
+mod editing_model;
 pub mod editor;
 pub mod explore;
 mod file_io;
@@ -84,6 +85,7 @@ pub mod update;
 pub mod utils;
 pub mod whats_new;
 pub mod window;
+mod window_types;
 mod workspace_access;
 mod workspace_paths;
 

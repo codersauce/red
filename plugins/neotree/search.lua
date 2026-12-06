@@ -95,7 +95,7 @@ function M.finish_tree_search(row, reveal_only)
         end
     end
     if row.kind == "file" and not reveal_only then
-        red.editor.open_location { path = row.path, line = 0, column = 0 }
+        red.editor.open_location { path = M.tree_file_path(row.path), line = 0, column = 0 }
         M.close()
         return
     end

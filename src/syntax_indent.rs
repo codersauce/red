@@ -19,7 +19,7 @@ use tree_sitter::{
 
 use crate::{buffer::BufferId, highlighter::LanguageRegistry, indent::IndentDecision};
 
-const MAX_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EVENTS: usize = 100_000;
 const PARSE_BUDGET: Duration = Duration::from_millis(25);
 const QUERY_BUDGET: Duration = Duration::from_millis(15);

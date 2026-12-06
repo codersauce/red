@@ -78,6 +78,8 @@ pub struct PickerView<'a> {
     pub registry: &'a Arc<LanguageRegistry>,
     pub config: &'a PickerConfig,
     pub preferences: &'a PreferencesStore,
+    /// Grammar of document windows; Helix adds split-open keys to pickers.
+    pub editing_model: crate::config::EditingModel,
 }
 
 /// Supplies a read-only surface view during construction.

@@ -9,6 +9,7 @@
 //! columns. Buffer mutation and cursor validity remain editor responsibilities; this
 //! module only owns per-window presentation and split topology.
 
+pub use crate::window_types::{Direction, WindowId};
 use crate::{
     buffer::{Buffer, BufferId},
     undo::{AnchorAffinity, AppliedTextEdit, TextPosition},
@@ -64,31 +65,10 @@ impl Default for CursorGoal {
 
 static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Session-stable identity for a window.
-///
-/// Unlike the tree-order indexes accepted by the existing `WindowManager` API,
-/// this value does not change when another window is split or closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct WindowId(pub u64);
-
 impl WindowId {
     fn next() -> Self {
         Self(NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
     }
-}
-
-/// Spatial direction used for window navigation, movement, and split resizing.
-#[derive(Debug, Clone, Copy)]
-pub enum Direction {
-    /// Toward smaller terminal rows.
-    Up,
-    /// Toward larger terminal rows.
-    Down,
-    /// Toward smaller terminal columns.
-    Left,
-    /// Toward larger terminal columns.
-    Right,
 }
 
 fn interval_gap(
@@ -2101,6 +2081,57 @@ impl WindowManager {
             "Split {axis:?}, active window {} with buffer {new_buffer_index}",
             self.active_window_id
         );
+        Some(())
+    }
+
+    /// Rotate the immediate container of the focused leaf, preserving both
+    /// children, their share of the available space, and stable view IDs.
+    #[cfg(feature = "helix")]
+    pub fn transpose_active_split(&mut self) -> Option<()> {
+        fn transpose(node: &mut Split, active: WindowId) -> bool {
+            let (a, b, ratio, vertical) = match node {
+                Split::Window(_) => return false,
+                Split::Horizontal { top, bottom, ratio } => (top, bottom, *ratio, false),
+                Split::Vertical { left, right, ratio } => (left, right, *ratio, true),
+            };
+            if !matches!(**a,Split::Window(ref w) if w.id==active)
+                && !matches!(**b,Split::Window(ref w) if w.id==active)
+            {
+                return transpose(a, active) || transpose(b, active);
+            }
+            *node = if vertical {
+                Split::Horizontal {
+                    top: a.clone(),
+                    bottom: b.clone(),
+                    ratio,
+                }
+            } else {
+                Split::Vertical {
+                    left: a.clone(),
+                    right: b.clone(),
+                    ratio,
+                }
+            };
+            true
+        }
+        let active = self.active_stable_window_id()?;
+        let (origin, size) = self.layout_geometry()?;
+        transpose(&mut self.root, active).then(|| self.root.layout(origin, size))
+    }
+
+    /// Exchange neighboring leaf views while preserving the split tree and its geometry.
+    #[cfg(feature = "helix")]
+    pub fn swap_adjacent(&mut self, direction: Direction) -> Option<()> {
+        let target = self.find_window_in_direction(direction)?;
+        let active = self.active_window_id();
+        let mut windows = self.windows_mut();
+        let (first, rest) = windows.split_at_mut(active.max(target));
+        let a = &mut first[active.min(target)];
+        let b = &mut rest[0];
+        std::mem::swap(&mut **a, &mut **b);
+        std::mem::swap(&mut a.size, &mut b.size);
+        std::mem::swap(&mut a.position, &mut b.position);
+        self.set_active(target);
         Some(())
     }
 
