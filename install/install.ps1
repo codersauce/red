@@ -144,7 +144,7 @@ try {
     } else {
         Write-Output "Open a new terminal if the red command is not available yet."
     }
-    Write-Output "Agent support is optional: install Codex CLI, then run codex login."
+    Write-Output "Agent support is optional: install Codex CLI and run codex login, or install Claude Code and run claude auth login."
 } finally {
     if ($stagedBinary -and (Test-Path -LiteralPath $stagedBinary)) {
         Remove-Item -LiteralPath $stagedBinary -Force -ErrorAction SilentlyContinue

@@ -1,3 +1,4 @@
+# Document editing keys: "vim" or "helix". Takes effect after a restart.
 editing_model = "vim"
 
 # This is a sample configuration file for red.

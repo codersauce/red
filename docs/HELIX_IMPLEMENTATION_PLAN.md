@@ -67,6 +67,8 @@ Keep the Helix configuration value recognizable in feature-disabled builds so va
 
 The release pipeline can explicitly enable `helix` for that later stage. Whether to also add it to Cargo's default feature set is an implementation/distribution detail to settle before that release; runtime opt-in remains the agreed behavior either way.
 
+**Status:** #472 made `helix` a default Cargo feature, so ordinary builds and release archives include Helix with Vim selected by default. `--no-default-features` builds remain supported and are checked by the Felix conformance workflow.
+
 ## Engine architecture
 
 **Implement the headless Helix engine as a private, optional crate in Red's existing workspace.** The user accepted this architecture and wants the option to extract it later, following the same progression as Vimlet. Keep it free of terminal UI, LSP clients, plugins, and filesystem ownership so core behavior can be tested independently. Red is its first consumer, and enabling the root `helix` feature includes the crate. Standalone publication and another editor integration are outside Milestone 1; later extraction timing remains open.
