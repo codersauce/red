@@ -499,7 +499,9 @@ from either window returns to the diff.
 
 ## Agent workflow
 
-Agent features require Codex CLI 0.144.1 or newer and a completed `codex login`.
+The Agent pane uses Codex CLI 0.144.1 or newer with a completed `codex login`,
+or Claude Code 2.1.322 or newer with a completed `claude auth login` and
+`agent.backend = "claude"`. Inline assist and commit messages require Codex.
 Run `red --agent-check` for an offline prerequisite report, or use
 `red --agent-check --strict` to return a non-zero status when setup is incomplete.
 
@@ -719,8 +721,9 @@ paths are also supported.
 - **A bundled asset behaves like an old version:** an ejected file may be
   shadowing it. Delete the custom copy or replace it with
   `red --eject-force <asset>`.
-- **Agent setup fails:** run `red --agent-check`, install or update Codex, and
-  complete `codex login`.
+- **Agent setup fails:** run `red --agent-check`, then install or update Codex
+  and complete `codex login`, or do the same for Claude Code with
+  `claude auth login`.
 - **A session needs recovery:** follow
   [Session recovery](SESSION_RECOVERY.md).
 

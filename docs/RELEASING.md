@@ -156,8 +156,9 @@ The release workflow builds:
 
 Each archive contains the `red` binary, `README.md`, `LICENSE`, and
 `default_config.toml`. Runtime plugins, themes, and default config are embedded
-in `red`. Agent support requires a separately installed Codex CLI version
-0.144.1 or newer and a completed `codex login`.
+in `red`. Agent support requires a separately installed Codex CLI 0.144.1 or
+newer with a completed `codex login`, or Claude Code 2.1.322 or newer with a
+completed `claude auth login`.
 
 ## Release Candidates
 

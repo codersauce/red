@@ -255,6 +255,7 @@ The current release includes:
 
 - Normal, Insert, Visual, Visual Line, Visual Block, and Command modes with
   expanding Vim motion and editing compatibility
+- optional [Helix editing](#helix-editing), built in and off by default
 - tree-sitter highlighting for Rust, Markdown, JavaScript, TypeScript/TSX,
   JSON, TOML, YAML, HTML, Bash, PowerShell, Lua, and Husk
 - a first-party Husk language server plus built-in LSP defaults for Rust,
@@ -280,6 +281,29 @@ After installing a new version, Red opens a themed **What’s new** panel once.
 Reopen it whenever you like with `:whats-new`, `:changelog`, or the command
 palette. Release notes are bundled for offline use and refreshed from the exact
 matching GitHub release in the background.
+
+## Helix editing
+
+Red can edit documents with Helix keys instead of Vim keys. Helix editing is
+built into every release and is off by default. To turn it on, add this to
+`~/.config/red/config.toml` and restart Red:
+
+```toml
+editing_model = "helix"
+```
+
+Or try it for one session with `red -c editing_model=helix`.
+
+Document windows then follow Helix 25.07.1: select first, then act, with
+multiple selections, `m` matching and text objects, `g` goto, `Space` pickers
+and clipboard commands, and `Ctrl-w` window commands. Red's own pickers, file
+tree, Git workspace, and Agent pane keep working, and the Space menu opens
+them. Red checks this behavior against a pinned Helix build in CI. The editing
+model applies to every window and changes only after a restart.
+
+Building from source with `cargo build --no-default-features` leaves Helix out.
+That build reports an error if the configuration selects Helix, instead of
+falling back to Vim.
 
 ## Configuration
 

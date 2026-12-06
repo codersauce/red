@@ -142,4 +142,4 @@ case ":${PATH:-}:" in
 esac
 
 printf '\nRed is installed at %s/red.\n' "$install_dir"
-printf 'Agent support is optional: install Codex CLI, then run codex login.\n'
+printf 'Agent support is optional: install Codex CLI and run codex login, or install Claude Code and run claude auth login.\n'

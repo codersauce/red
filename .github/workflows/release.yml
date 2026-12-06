@@ -355,7 +355,8 @@ jobs:
           irm https://getred.dev/install.ps1 | iex
           \`\`\`
 
-          Install Codex separately and run \`codex login\` to enable agent support.
+          Agent support is optional. Install Codex and run \`codex login\`, or install
+          Claude Code, run \`claude auth login\`, and set \`agent.backend = "claude"\`.
 
           ## Checksums
 
