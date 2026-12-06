@@ -30,7 +30,7 @@ LANGUAGE_FILES = {
     "toml": "example.toml",
     "bash": "example.sh",
 }
-HELIX_GRAMMARS = ["markdown", "markdown_inline", "rust", "typescript", "json", "toml", "bash"]
+HELIX_GRAMMARS = ["markdown", "markdown_inline", "html", "rust", "typescript", "json", "toml", "bash"]
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 
