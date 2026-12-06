@@ -147,7 +147,7 @@ impl Plan {
                 continue;
             };
             column = column.min(pos);
-            nonblank.push(i);
+            nonblank.push((i, pos));
             if pos + width > l.len_chars() || l.slice(pos..pos + width) != token {
                 all = false;
             }
@@ -155,15 +155,18 @@ impl Plan {
                 margin = 0;
             }
         }
-        for i in nonblank {
-            let start = text.line_to_char(i) + column;
+        for (i, pos) in nonblank {
+            let line = text.line_to_char(i);
             self.edits.push(if all {
+                // Each marker sits at its own line's indentation.
+                let start = line + pos;
                 Edit {
                     start,
                     end: start + width + margin,
                     insert: String::new(),
                 }
             } else {
+                let start = line + column;
                 Edit {
                     start,
                     end: start,

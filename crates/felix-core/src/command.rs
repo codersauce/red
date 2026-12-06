@@ -529,7 +529,7 @@ impl Plan {
                 (Paste::After, false) => r.end(),
                 (Paste::Cursor, _) => r.cursor(text),
             };
-            let insert = match register_text(value, newline, count) {
+            let mut insert = match register_text(value, newline, count) {
                 Ok(insert) => insert,
                 Err(reason) => {
                     self.edits.clear();
@@ -537,10 +537,25 @@ impl Plan {
                     return;
                 }
             };
+            // A line pasted after an unterminated last line needs its own
+            // line break so it does not join that line.
+            let separator = if linewise
+                && placement == Paste::After
+                && pos == text.len_chars()
+                && text
+                    .chars_at(pos)
+                    .prev()
+                    .is_some_and(|c| !matches!(c, '\n' | '\r'))
+            {
+                insert.insert_str(0, newline);
+                newline.chars().count()
+            } else {
+                0
+            };
             let width = insert.chars().count();
             let from = pos + added;
             let mapped = if self.next.mode == Mode::Normal {
-                r.with_bounds(from, from + width)
+                r.with_bounds(from + separator, from + width)
             } else {
                 map_insertion(*r, pos, width, added)
             };
@@ -1939,6 +1954,84 @@ impl Session {
             Pending::Goto => &["g"],
             Pending::Match => &["m"],
             _ => &[],
+        }
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use ropey::Rope;
+
+    fn apply(source: &str, plan: &Plan) -> String {
+        let mut rope = Rope::from_str(source);
+        let mut edits: Vec<_> = plan.edits.iter().collect();
+        edits.sort_by_key(|edit| std::cmp::Reverse(edit.start));
+        for edit in edits {
+            rope.remove(edit.start..edit.end);
+            rope.insert(edit.start, &edit.insert);
+        }
+        rope.to_string()
+    }
+
+    fn whole(text: &Rope) -> Selections {
+        let len = text.len_chars();
+        Selections::single(
+            text.slice(..),
+            Range {
+                anchor: 0,
+                head: len,
+            },
+        )
+    }
+
+    #[test]
+    fn uncomment_removes_each_marker_at_its_own_indentation() {
+        let source = "# a\n    # b\n";
+        let text = Rope::from_str(source);
+        let plan = Session::default().toggle_comments(
+            text.slice(..),
+            &whole(&text),
+            CommentMode::Line,
+            Some("#"),
+            &[],
+        );
+        assert_eq!(apply(source, &plan), "a\n    b\n");
+    }
+
+    #[test]
+    fn linewise_paste_after_an_unterminated_last_line_starts_a_new_line() {
+        let source = "one\ntwo";
+        let text = Rope::from_str(source);
+        let cursor = Selections::single(text.slice(..), Range { anchor: 4, head: 5 });
+        let plan =
+            Session::default().paste(text.slice(..), &cursor, &["one\n".to_owned()], Paste::After);
+        let after = Rope::from_str(&apply(source, &plan));
+        assert_eq!(after.to_string(), "one\ntwo\none\n");
+        let pasted = plan.selections(after.slice(..));
+        let range = pasted.ranges()[0];
+        assert_eq!((range.start(), range.end()), (8, 12));
+    }
+
+    #[test]
+    fn hexadecimal_increment_above_i128_max_stays_unsigned() {
+        for (source, amount, expected) in [
+            (
+                "0x80000000000000000000000000000000",
+                1,
+                "0x80000000000000000000000000000001",
+            ),
+            (
+                "0xffffffffffffffffffffffffffffffff",
+                1,
+                "0xffffffffffffffffffffffffffffffff",
+            ),
+            ("0x01", -5, "0x00"),
+        ] {
+            let text = Rope::from_str(source);
+            let mut plan = Session::default().unchanged(&whole(&text));
+            plan.increment(text.slice(..), &whole(&text), amount, 0);
+            assert_eq!(apply(source, &plan), expected);
         }
     }
 }

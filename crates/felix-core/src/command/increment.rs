@@ -73,7 +73,13 @@ fn integer(selected: &str, amount: i64) -> Option<String> {
         }
     } else {
         let original = u128::from_str_radix(&ungrouped, radix).ok()?;
-        let value = (original as i128).saturating_add(i128::from(amount)).max(0);
+        // Unsigned literals saturate in their own domain, at zero and at u128::MAX.
+        let step = u128::from(amount.unsigned_abs());
+        let value = if amount < 0 {
+            original.saturating_sub(step)
+        } else {
+            original.saturating_add(step)
+        };
         match radix {
             2 => format!("{value:0width$b}"),
             8 => format!("{value:0width$o}"),

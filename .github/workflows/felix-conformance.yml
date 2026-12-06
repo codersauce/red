@@ -25,8 +25,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install ripgrep
-        uses: ./.github/actions/install-ripgrep
       - name: Ensure tmux is available for terminal comparisons
         run: |
           if ! command -v tmux; then
@@ -172,7 +170,8 @@ jobs:
           SUITES: ${{ github.event_name == 'pull_request' && 'hand fuzz:1' || 'hand fuzz:1 fuzz:2 fuzz:3 fuzz:4 fuzz:5 md code' }}
         run: |
           mkdir -p evidence
-          python3 scripts/felix/cm6/run.py --report evidence/cm6-report.json $SUITES
+          read -ra suites <<< "$SUITES"
+          python3 scripts/felix/cm6/run.py --report evidence/cm6-report.json "${suites[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
