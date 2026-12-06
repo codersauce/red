@@ -5,7 +5,7 @@ version: ${RED_VERSION}
 maintainer: Felipe Coury <felipe.coury@gmail.com>
 description: Modal terminal text editor with built-in Husk plugins
 homepage: https://getred.dev
-license: MIT
+license: MIT AND MPL-2.0
 section: editors
 priority: optional
 rpm:
@@ -17,6 +17,14 @@ contents:
       mode: 0755
   - src: ./LICENSE
     dst: /usr/share/doc/red-editor/copyright
+  - src: ./fff-MIT.txt
+    dst: /usr/share/doc/red-editor/fff-MIT.txt
+  - src: ./lua-MIT.txt
+    dst: /usr/share/doc/red-editor/lua-MIT.txt
+  - src: ./mlua-MIT.txt
+    dst: /usr/share/doc/red-editor/mlua-MIT.txt
+  - src: ./helix-MPL-2.0.txt
+    dst: /usr/share/doc/red-editor/helix-MPL-2.0.txt
 overrides:
   deb:
     depends:
