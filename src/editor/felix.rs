@@ -4001,6 +4001,7 @@ mod tests {
                 .success())
         };
         git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
         let path = root.path().join("sample.txt");
         std::fs::write(&path, "top\nfirst\nmiddle\nlast\nend\n").unwrap();
         git(&["add", "sample.txt"]);

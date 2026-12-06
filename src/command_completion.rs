@@ -566,7 +566,9 @@ mod tests {
         let paths: Vec<_> = command::helix_split::paths(&line[3..])
             .map(|argument| argument.value)
             .collect();
-        assert_eq!(paths, ["first", filename.to_str().unwrap()]);
+        // Completion keeps the separator the user typed.
+        let expected = format!("{}/second file", directory.path().display());
+        assert_eq!(paths, ["first", expected.as_str()]);
     }
 
     #[test]
