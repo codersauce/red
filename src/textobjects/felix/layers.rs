@@ -18,6 +18,8 @@ struct Layer {
 struct Region {
     language: String,
     range: tree_sitter::Range,
+    /// Regions with the same combined pattern share one child tree parsed over all of them.
+    combined: Option<usize>,
     /// Furthest end among this and all preceding regions, including overlaps.
     max_end: usize,
     child: Option<usize>,
@@ -39,7 +41,12 @@ impl FelixSyntax {
 
     pub(super) fn layer(&self, start: usize, end: usize) -> usize {
         let mut layer = 0;
-        while let Some(child) = self.child(layer, start, end.saturating_add(1)) {
+        while let Some(child) = self.0[layer]
+            .regions
+            .as_ref()
+            .and_then(|regions| region_for(regions, start, end.saturating_add(1)))
+            .and_then(|slot| self.0[layer].regions.as_ref()?[slot].child)
+        {
             layer = child;
         }
         layer
@@ -120,6 +127,7 @@ impl FelixSyntax {
                             regions.push(Region {
                                 language: id.to_string(),
                                 range: capture.content,
+                                combined: capture.combined,
                                 max_end: 0,
                                 child: None,
                             });
@@ -135,7 +143,7 @@ impl FelixSyntax {
                 layer.regions = Some(regions);
             }
             let regions = layer.regions.as_mut().unwrap();
-            let Some(slot) = region_at(regions, start, end) else {
+            let Some(slot) = region_for(regions, start, end) else {
                 break;
             };
             let region = &regions[slot];
@@ -146,9 +154,27 @@ impl FelixSyntax {
             let Some(grammar) = registry.grammar(&region.language) else {
                 break;
             };
+            // A combined region parses together with every region of its pattern.
+            let members: Vec<usize> = match region.combined {
+                Some(pattern) => (0..regions.len())
+                    .filter(|&other| regions[other].combined == Some(pattern))
+                    .collect(),
+                None => vec![slot],
+            };
+            let mut ranges: Vec<tree_sitter::Range> = Vec::with_capacity(members.len());
+            for &member in &members {
+                let range = regions[member].range;
+                // Included ranges must be ordered and disjoint; regions are sorted by start.
+                if ranges
+                    .last()
+                    .is_none_or(|last| last.end_byte <= range.start_byte)
+                {
+                    ranges.push(range);
+                }
+            }
             let mut parser = Parser::new();
             parser.set_language(&grammar)?;
-            parser.set_included_ranges(&[region.range])?;
+            parser.set_included_ranges(&ranges)?;
             let mut stop = |_: &ParseState| started.elapsed() >= STRUCTURAL_PARSE_BUDGET;
             let tree = parser
                 .parse_with_options(
@@ -164,12 +190,26 @@ impl FelixSyntax {
                 regions: None,
             };
             let next = layers.len();
-            layers[index].regions.as_mut().unwrap()[slot].child = Some(next);
+            let regions = layers[index].regions.as_mut().unwrap();
+            for member in members {
+                regions[member].child = Some(next);
+            }
             layers.push(child);
             index = next;
         }
         Ok(())
     }
+}
+
+/// The region whose layer holds `start..end`. Like Helix, a range that leaves one
+/// region of a combined injection for another of the same injection stays in its layer.
+fn region_for(regions: &[Region], start: usize, end: usize) -> Option<usize> {
+    region_at(regions, start, end).or_else(|| {
+        let first = region_at(regions, start, start)?;
+        let last = region_at(regions, end, end)?;
+        let pattern = regions[first].combined?;
+        (regions[last].combined == Some(pattern)).then_some(first)
+    })
 }
 
 fn region_at(regions: &[Region], start: usize, end: usize) -> Option<usize> {
@@ -228,6 +268,35 @@ impl SyntaxTextObjectService {
 mod tests {
     use super::*;
     use felix_core::Range as SelectionRange;
+
+    #[test]
+    fn inline_html_tags_in_one_paragraph_share_a_combined_tree() {
+        let src = "Line with <span>html</span> and more.\n";
+        let doc = Buffer::new(Some("sample.md".into()), src.into());
+        let mut service = SyntaxTextObjectService::new(Arc::new(LanguageRegistry::bundled()));
+        let source = doc.contents_snapshot();
+        let (open, close) = (src.find("<span>").unwrap(), src.find("</span>").unwrap());
+        let range = SelectionRange {
+            anchor: open,
+            head: close + "</span>".len(),
+        };
+        let selection = Selections::single(source.slice(..), range);
+        let syntax = service
+            .felix_syntax(&doc, "markdown", &selection)
+            .unwrap()
+            .unwrap();
+        let start_tag = syntax.layer(open, open + "<span>".len() - 1);
+        let end_tag = syntax.layer(close, close + "</span>".len() - 1);
+        assert_eq!(start_tag, end_tag);
+        assert_eq!(syntax.0[start_tag].language, "html");
+        // The whole element resolves to the HTML tree, not the Markdown inline layer.
+        assert_eq!(syntax.layer(open, close + "</span>".len() - 1), start_tag);
+        let element = syntax
+            .root(start_tag)
+            .descendant_for_byte_range(open, close + "</span>".len())
+            .unwrap();
+        assert_eq!(element.kind(), "element");
+    }
 
     #[test]
     fn injected_parses_are_lazy_and_scoped_to_the_document_revision() {

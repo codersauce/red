@@ -50,8 +50,9 @@ fn snapshot(app: &Application) -> Value {
 }
 
 fn lang_loader(name: &str) -> helix_core::syntax::Loader {
+    // Markdown injects inline Markdown and, as in Red, HTML blocks and tags.
     let keep: Vec<&str> = if name == "markdown" {
-        vec!["markdown", "markdown.inline"]
+        vec!["markdown", "markdown.inline", "html"]
     } else {
         vec![name]
     };

@@ -595,6 +595,11 @@ struct Injection {
 pub(crate) struct RawInjection {
     pub(crate) language_name: String,
     pub(crate) content: tree_sitter::Range,
+    /// The pattern index when the pattern sets `injection.combined`: every match of
+    /// that pattern in one layer belongs to a single injected tree, as in Helix.
+    /// Only Helix's syntax layers read it.
+    #[cfg_attr(not(feature = "helix"), allow(dead_code))]
+    pub(crate) combined: Option<usize>,
 }
 
 struct CachedHighlight {
@@ -2285,9 +2290,15 @@ pub(crate) fn collect_injections_with_options(
         if injections.len() >= limit {
             break;
         }
+        let combined = query
+            .property_settings(mat.pattern_index)
+            .iter()
+            .any(|property| property.key.as_ref() == "injection.combined")
+            .then_some(mat.pattern_index);
         injections.push(RawInjection {
             language_name: language_name.to_string(),
             content,
+            combined,
         });
     }
 
@@ -2912,12 +2923,14 @@ const MARKDOWN_INJECTION_QUERY: &str = r#"
   (code_fence_content) @injection.content)
 
 ((html_block) @injection.content
-  (#set! injection.language "html"))
+  (#set! injection.language "html")
+  (#set! injection.combined))
 "#;
 
 const MARKDOWN_INLINE_INJECTION_QUERY: &str = r#"
 ((html_tag) @injection.content
-  (#set! injection.language "html"))
+  (#set! injection.language "html")
+  (#set! injection.combined))
 "#;
 
 #[cfg(test)]
