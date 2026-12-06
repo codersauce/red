@@ -422,6 +422,20 @@ impl LanguageRegistry {
         })
     }
 
+    pub(crate) fn id_for_injection_name(&self, name: &str) -> Option<&str> {
+        let name = name.trim().to_ascii_lowercase();
+        let name = name.split_whitespace().next()?;
+        self.aliases
+            .get(name)
+            .or_else(|| self.extensions.get(name.trim_start_matches('.')))
+            .map(String::as_str)
+    }
+
+    #[cfg(feature = "helix")]
+    pub(crate) fn injections(&self, id: &str) -> Option<&str> {
+        self.languages.get(id)?.injection_query.as_deref()
+    }
+
     /// Returns the Tree-sitter grammar for one language, when Red has one.
     pub(crate) fn grammar(&self, id: &str) -> Option<Language> {
         let definition = self.languages.get(id)?;
@@ -578,10 +592,9 @@ struct Injection {
     content_end: usize,
 }
 
-struct RawInjection {
-    language_name: String,
-    content_start: usize,
-    content_end: usize,
+pub(crate) struct RawInjection {
+    pub(crate) language_name: String,
+    pub(crate) content: tree_sitter::Range,
 }
 
 struct CachedHighlight {
@@ -727,6 +740,9 @@ impl CachedHighlight {
 pub struct Highlighter {
     highlighters: HashMap<String, LanguageHighlighter>,
     cached_highlight: Option<CachedHighlight>,
+    // Relative spans for independent regions (inline text and fenced code) in
+    // the previous Markdown slice. Parent styles and offsets are applied afresh.
+    markdown_injections: Vec<CachedHighlight>,
     registry: Arc<LanguageRegistry>,
     theme: Theme,
     husk_styles: HuskStyles,
@@ -787,7 +803,7 @@ impl GitCommitStyles {
     }
 }
 
-const MAX_INJECTION_DEPTH: usize = 3;
+pub(crate) const MAX_INJECTION_DEPTH: usize = 3;
 const MAX_CACHED_HIGHLIGHT_BYTES: usize = 64 * 1024;
 const MAX_CACHED_HIGHLIGHT_SPANS: usize = 4_096;
 
@@ -865,6 +881,7 @@ impl Highlighter {
         Ok(Self {
             highlighters: HashMap::new(),
             cached_highlight: None,
+            markdown_injections: Vec::new(),
             registry,
             theme: theme.clone(),
             husk_styles: HuskStyles::new(theme),
@@ -1043,13 +1060,7 @@ impl Highlighter {
     }
 
     pub fn language_id_for_name(&self, name: &str) -> Option<&str> {
-        let name = name.trim().to_ascii_lowercase();
-        let name = name.split_whitespace().next().unwrap_or_default();
-        self.registry
-            .aliases
-            .get(name)
-            .map(String::as_str)
-            .or_else(|| self.language_id_for_extension(name))
+        self.registry.id_for_injection_name(name)
     }
 
     /// Returns canonical editor languages in display order, excluding the
@@ -1450,20 +1461,51 @@ impl Highlighter {
                 let language_id = self.language_id_for_name(&injection.language_name)?;
                 Some(Injection {
                     language_id: language_id.to_string(),
-                    content_start: injection.content_start,
-                    content_end: injection.content_end,
+                    content_start: injection.content.start_byte,
+                    content_end: injection.content.end_byte,
                 })
             })
             .collect::<Vec<_>>();
 
         let block_color_count = colors.len();
+        let reuse_injections =
+            depth == 0 && language_id == "markdown" && code.len() <= MAX_CACHED_HIGHLIGHT_BYTES;
+        let mut previous = if reuse_injections {
+            std::mem::take(&mut self.markdown_injections)
+        } else {
+            Vec::new()
+        }
+        .into_iter();
+        let mut cached_bytes = 0;
+        let mut cached_spans = 0;
         for injection in injections {
             let Some(injected_code) = code.get(injection.content_start..injection.content_end)
             else {
                 continue;
             };
-            let mut injected_colors =
-                self.highlight_with_depth(&injection.language_id, injected_code, depth + 1)?;
+            let cached = previous.next().filter(|entry| {
+                entry.language_id == injection.language_id && entry.code == injected_code
+            });
+            let mut injected_colors = match &cached {
+                Some(entry) => entry.styles.clone(),
+                None => {
+                    self.highlight_with_depth(&injection.language_id, injected_code, depth + 1)?
+                }
+            };
+            if reuse_injections
+                && self.markdown_injections.len() < 128
+                && cached_bytes + injected_code.len() <= MAX_CACHED_HIGHLIGHT_BYTES
+                && cached_spans + injected_colors.len() <= MAX_CACHED_HIGHLIGHT_SPANS
+            {
+                cached_bytes += injected_code.len();
+                cached_spans += injected_colors.len();
+                self.markdown_injections
+                    .push(cached.unwrap_or_else(|| CachedHighlight {
+                        language_id: injection.language_id.clone(),
+                        code: injected_code.to_owned(),
+                        styles: injected_colors.clone(),
+                    }));
+            }
             for color in &mut injected_colors {
                 color.start += injection.content_start;
                 color.end += injection.content_start;
@@ -2193,9 +2235,25 @@ fn collect_injections(
     root_node: tree_sitter::Node<'_>,
     code: &str,
 ) -> Vec<RawInjection> {
+    collect_injections_with_options(
+        query,
+        root_node,
+        code,
+        tree_sitter::QueryCursorOptions::new(),
+        usize::MAX,
+    )
+}
+
+pub(crate) fn collect_injections_with_options(
+    query: &Query,
+    root_node: tree_sitter::Node<'_>,
+    code: &str,
+    options: tree_sitter::QueryCursorOptions<'_>,
+    limit: usize,
+) -> Vec<RawInjection> {
     let mut injections = Vec::new();
     let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, root_node, code.as_bytes());
+    let mut matches = cursor.matches_with_options(query, root_node, code.as_bytes(), options);
 
     while let Some(mat) = matches.next() {
         let mut language_name = query
@@ -2214,21 +2272,22 @@ fn collect_injections(
                     }
                 }
                 "injection.content" => {
-                    content = Some((capture.node.start_byte(), capture.node.end_byte()));
+                    content = Some(capture.node.range());
                 }
                 _ => {}
             }
         }
 
-        let (Some(language_name), Some((content_start, content_end))) = (language_name, content)
-        else {
+        let (Some(language_name), Some(content)) = (language_name, content) else {
             continue;
         };
 
+        if injections.len() >= limit {
+            break;
+        }
         injections.push(RawInjection {
             language_name: language_name.to_string(),
-            content_start,
-            content_end,
+            content,
         });
     }
 
@@ -4364,6 +4423,27 @@ mod tests {
     }
 
     #[test]
+    fn retained_markdown_regions_take_their_new_offsets_and_parent_style() {
+        let mut reused = highlighter();
+        for doc in [
+            "**word**\n\n```rust\nfn a() {}\n```\n",
+            "# **word**\n\n```rust\nfn a() {}\n```\n",
+            "# **word**\n\n```text\nfn a() {}\n```\n",
+            "prefix\n\n# **word**\n\n```rust\nfn b() {}\n```\n",
+        ] {
+            let expected = highlighter().highlight("markdown", doc).unwrap();
+            let actual = reused.highlight("markdown", doc).unwrap();
+            let spans = |styles: Vec<StyleInfo>| {
+                styles
+                    .into_iter()
+                    .map(|span| (span.start, span.end, span.style))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(spans(actual), spans(expected));
+        }
+    }
+
+    #[test]
     fn markdown_heading_edits_preserve_fresh_captures_and_fenced_injections() {
         for sources in [
             vec!["# retained heading\n", "# retained. λ heading\n"],
@@ -5292,7 +5372,7 @@ mod tests {
         assert_eq!(injections.len(), 1);
         assert_eq!(injections[0].language_name, "javascript");
         assert_eq!(
-            &code[injections[0].content_start..injections[0].content_end],
+            &code[injections[0].content.start_byte..injections[0].content.end_byte],
             "const answer = true;\n"
         );
     }

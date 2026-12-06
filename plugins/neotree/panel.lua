@@ -1,5 +1,6 @@
 local red = require("red")
 local util = red.util
+local paths = require("path")
 local M = require("controller")
 
 function M.neotree()
@@ -20,7 +21,81 @@ red.command {
     run = M.neotree,
 }
 
+function M.neotree_document_directory()
+    if red.state.created then
+        M.close()
+    end
+    red.state.root_request = red.editor.windows(M.document_root_windows)
+end
+
+red.command {
+    name = "NeoTreeDocumentDirectory",
+    title = "File tree at current document",
+    category = "File",
+    description = "Open the file tree rooted in the current document's directory",
+    scope = "global",
+    run = M.neotree_document_directory,
+}
+
+function M.document_root_windows(result, request_id)
+    if request_id ~= red.state.root_request then
+        return
+    end
+    local file = ""
+    for _, window in ipairs(result.windows) do
+        if util.boolean(window.active) then
+            file = util.text(window.buffer_path)
+        end
+    end
+    red.state.current_file = file
+    red.state.root_request = red.config.read("cwd", M.document_root_cwd)
+end
+
+function M.document_root_cwd(event, request_id)
+    if request_id ~= red.state.root_request then
+        return
+    end
+    local cwd = M.normalize_path(util.text(event.value, "."))
+    local root, file = paths.document_root(util.text(red.state.current_file), cwd)
+    M.reset_root_state(root)
+    red.state.cwd = root
+    red.state.workspace_root = cwd
+    red.state.current_file = file
+    M.show_panel(true)
+end
+
+-- Switching between the workspace tree and a directory-scoped tree starts
+-- from a fresh state. The workspace tree's view, clipboard and trash history
+-- are kept aside while a directory is shown and restored with the workspace.
+function M.reset_root_state(root)
+    local previous = red.state
+    local workspace = previous.workspace
+    if util.text(previous.document_root) == "" then
+        workspace = {
+            view = { expanded = previous.expanded, selected = previous.selected },
+            clipboard = previous.clipboard,
+            trash_history = previous.trash_history,
+        }
+    end
+    red.state = M.initial_state()
+    if root == "" then
+        if util.present(workspace) then
+            red.state.expanded = workspace.view.expanded
+            red.state.selected = workspace.view.selected
+            red.state.clipboard = workspace.clipboard
+            red.state.trash_history = workspace.trash_history
+        end
+    else
+        red.state.document_root = root
+        red.state.workspace = workspace
+    end
+end
+
 function M.show()
+    if util.text(red.state.document_root) ~= "" then
+        M.reset_root_state("")
+    end
+    red.state.root_request = 0
     M.show_panel(true)
 end
 
@@ -42,8 +117,10 @@ function M.show_panel(focus)
     if focus then
         red.ui.focus_panel("neotree")
     end
-    red.state.cwd_request = red.config.read("cwd", M.cwd_loaded)
-    red.state.windows_request = red.editor.windows(M.windows_loaded)
+    if util.text(red.state.document_root) == "" then
+        red.state.cwd_request = red.config.read("cwd", M.cwd_loaded)
+        red.state.windows_request = red.editor.windows(M.windows_loaded)
+    end
     M.request_directory(".")
     M.request_git_status()
 end
@@ -95,6 +172,11 @@ end
 red.lifecycle("deactivate", M.deactivate)
 
 function M.before_exit(_, snapshot)
+    -- A directory-scoped tree is transient; persist the workspace tree's view.
+    if util.present(red.state.workspace) then
+        red.storage.set("pane_session", red.state.workspace.view)
+        return
+    end
     red.storage.set(
         "pane_session",
         { expanded = red.state.expanded, selected = red.state.selected }
@@ -177,7 +259,7 @@ function M.panel_event(_, event)
         if row.kind == "directory" then
             M.toggle_directory(row.path)
         elseif row.kind == "file" then
-            red.editor.open_location { path = row.path, line = 0, column = 0 }
+            red.editor.open_location { path = M.tree_file_path(row.path), line = 0, column = 0 }
             M.close()
         end
         return
@@ -203,7 +285,10 @@ function M.panel_event(_, event)
         return
     end
     if event.action == "i" then
-        red.workspace.file_operation({ kind = "stat", path = row.path }, M.stat_loaded)
+        red.workspace.file_operation(
+            { kind = "stat", path = M.tree_operation_path(row.path) },
+            M.stat_loaded
+        )
         return
     end
     if event.action == "r" then

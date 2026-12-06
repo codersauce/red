@@ -152,12 +152,26 @@ struct ConcealedSource {
 
 /// Concealed byte ranges for every line in `source`.
 #[cfg(test)]
-fn conceal_markdown(source: &str) -> LineConcealments {
+pub(super) fn conceal_markdown(source: &str) -> LineConcealments {
     parse_concealment(
         source,
         InlineFeatures {
             conceal: true,
             extended_marks: true,
+            math: false,
+        },
+    )
+    .lines
+}
+
+/// Concealment for text that is not a buffer, such as a completion preview.
+#[cfg(feature = "helix")]
+pub(super) fn conceal_preview(source: &str, extended_marks: bool) -> LineConcealments {
+    parse_concealment(
+        source,
+        InlineFeatures {
+            conceal: true,
+            extended_marks,
             math: false,
         },
     )

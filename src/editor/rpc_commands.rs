@@ -24,7 +24,29 @@ pub(super) enum RpcContinuation {
     Keys(Event, KeyAction),
     Commands(Vec<Action>),
     Macro,
+    #[cfg(feature = "helix")]
+    FelixMacro(felix_core::MacroReplay),
     Semantic(SemanticChange),
+}
+
+pub(super) fn interrupts_replay(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(KeyEvent {
+            kind: KeyEventKind::Press | KeyEventKind::Repeat,
+            ..
+        }) | Event::Paste(_)
+            | Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(_)
+                    | MouseEventKind::Up(_)
+                    | MouseEventKind::Drag(_)
+                    | MouseEventKind::ScrollDown
+                    | MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollLeft
+                    | MouseEventKind::ScrollRight,
+                ..
+            })
+    )
 }
 
 impl RpcCommands {
@@ -33,23 +55,7 @@ impl RpcCommands {
     }
 
     pub(super) fn interrupt(&mut self, event: &Event) {
-        if matches!(
-            event,
-            Event::Key(KeyEvent {
-                kind: KeyEventKind::Press | KeyEventKind::Repeat,
-                ..
-            }) | Event::Paste(_)
-                | Event::Mouse(MouseEvent {
-                    kind: MouseEventKind::Down(_)
-                        | MouseEventKind::Up(_)
-                        | MouseEventKind::Drag(_)
-                        | MouseEventKind::ScrollDown
-                        | MouseEventKind::ScrollUp
-                        | MouseEventKind::ScrollLeft
-                        | MouseEventKind::ScrollRight,
-                    ..
-                })
-        ) {
+        if interrupts_replay(event) {
             self.waiting.clear();
         }
     }
@@ -172,6 +178,10 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
+        #[cfg(feature = "helix")]
+        if self.felix.playback.active() {
+            return Ok(());
+        }
         if self.rpc_commands.resuming
             || self.macro_playback.is_some()
             || self.replaying_semantic_change
@@ -273,6 +283,13 @@ impl Editor {
             }
             RpcContinuation::Commands(actions) => {
                 self.execute_command_actions(actions, buffer, runtime).await
+            }
+            #[cfg(feature = "helix")]
+            RpcContinuation::FelixMacro(tail) => {
+                self.felix.playback = tail;
+                self.drain_felix_macro(buffer, runtime)
+                    .await
+                    .map(|()| false)
             }
             RpcContinuation::Macro => self
                 .drain_macro_replay(buffer, runtime)

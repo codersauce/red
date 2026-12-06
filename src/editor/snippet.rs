@@ -4,6 +4,8 @@
 //! completion is applied they become edit anchors at the canonical mutation boundary,
 //! keeping later placeholders aligned while earlier arguments are replaced.
 
+use std::collections::BTreeMap;
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
 use crate::{
@@ -28,6 +30,30 @@ pub(super) struct ParsedSnippet {
     pub(super) final_cursor: Option<usize>,
 }
 
+#[cfg(feature = "helix")]
+impl ParsedSnippet {
+    pub(super) fn insert_commit_character(&mut self, ch: char) {
+        let offset = self
+            .final_cursor
+            .unwrap_or_else(|| self.text.chars().count());
+        let byte = self
+            .text
+            .char_indices()
+            .nth(offset)
+            .map_or(self.text.len(), |(i, _)| i);
+        self.text.insert(byte, ch);
+        for stop in &mut self.placeholders {
+            if stop.start >= offset {
+                stop.start += 1;
+                stop.end += 1;
+            } else if stop.end > offset {
+                stop.end += 1;
+            }
+        }
+        self.final_cursor = Some(offset + 1);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SnippetStop {
     index: usize,
@@ -36,20 +62,56 @@ struct SnippetStop {
 }
 
 #[derive(Debug, Clone)]
+struct SnippetInstance {
+    stops: Vec<SnippetStop>,
+    final_cursor: EditAnchor,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct SnippetSession {
     buffer_id: BufferId,
-    stops: Vec<SnippetStop>,
+    instances: Vec<SnippetInstance>,
+    primary: usize,
     active: usize,
-    final_cursor: EditAnchor,
     region_start: EditAnchor,
     region_end: EditAnchor,
     selected: bool,
 }
 
 pub(super) fn parse_snippet(source: &str) -> ParsedSnippet {
+    parse_with_defaults(source, &BTreeMap::new())
+}
+
+#[cfg(feature = "helix")]
+pub(super) fn parse_felix_snippet(source: &str) -> ParsedSnippet {
+    let parsed = parse_snippet(source);
+    if !parsed
+        .placeholders
+        .windows(2)
+        .any(|pair| pair[0].index == pair[1].index)
+    {
+        return parsed;
+    }
+    let mut defaults = BTreeMap::new();
+    for stop in &parsed.placeholders {
+        if stop.start < stop.end {
+            defaults.entry(stop.index).or_insert_with(|| {
+                parsed
+                    .text
+                    .chars()
+                    .skip(stop.start)
+                    .take(stop.end - stop.start)
+                    .collect()
+            });
+        }
+    }
+    parse_with_defaults(source, &defaults)
+}
+
+fn parse_with_defaults(source: &str, defaults: &BTreeMap<usize, String>) -> ParsedSnippet {
     let characters = source.chars().collect::<Vec<_>>();
     let mut parsed = ParsedSnippet::default();
-    parse_fragment(&characters, 0, &mut parsed, false);
+    parse_fragment(&characters, 0, &mut parsed, false, defaults);
     parsed
         .placeholders
         .sort_by_key(|placeholder| placeholder.index);
@@ -61,6 +123,7 @@ fn parse_fragment(
     mut position: usize,
     parsed: &mut ParsedSnippet,
     stop_at_brace: bool,
+    defaults: &BTreeMap<usize, String>,
 ) -> Option<usize> {
     while let Some(&character) = characters.get(position) {
         if stop_at_brace && character == '}' {
@@ -94,7 +157,7 @@ fn parse_fragment(
             }
             Some(digit) if digit.is_ascii_digit() => {
                 let (next, index) = parse_index(characters, position + 1);
-                record_placeholder(parsed, index, parsed.text.chars().count(), None);
+                record_mirror(parsed, index, defaults);
                 position = next;
             }
             Some('{') => {
@@ -118,7 +181,9 @@ fn parse_fragment(
                 let text_length = parsed.text.len();
                 let placeholder_count = parsed.placeholders.len();
                 let previous_final = parsed.final_cursor;
-                if let Some(next) = parse_braced_placeholder(characters, position + 2, parsed) {
+                if let Some(next) =
+                    parse_braced_placeholder(characters, position + 2, parsed, defaults)
+                {
                     position = next;
                 } else {
                     parsed.text.truncate(text_length);
@@ -157,6 +222,7 @@ fn parse_braced_placeholder(
     characters: &[char],
     start: usize,
     parsed: &mut ParsedSnippet,
+    defaults: &BTreeMap<usize, String>,
 ) -> Option<usize> {
     if !characters.get(start)?.is_ascii_digit() {
         return None;
@@ -166,11 +232,11 @@ fn parse_braced_placeholder(
     let placeholder_start = parsed.text.chars().count();
     match characters.get(position)? {
         '}' => {
-            record_placeholder(parsed, index, placeholder_start, None);
+            record_mirror(parsed, index, defaults);
             Some(position + 1)
         }
         ':' => {
-            let next = parse_fragment(characters, position + 1, parsed, true)?;
+            let next = parse_fragment(characters, position + 1, parsed, true, defaults)?;
             record_placeholder(
                 parsed,
                 index,
@@ -210,6 +276,14 @@ fn parse_braced_placeholder(
     }
 }
 
+fn record_mirror(parsed: &mut ParsedSnippet, index: usize, defaults: &BTreeMap<usize, String>) {
+    let start = parsed.text.chars().count();
+    if let Some(value) = defaults.get(&index) {
+        parsed.text.push_str(value);
+    }
+    record_placeholder(parsed, index, start, Some(parsed.text.chars().count()));
+}
+
 fn record_placeholder(parsed: &mut ParsedSnippet, index: usize, start: usize, end: Option<usize>) {
     if index == 0 {
         parsed.final_cursor = Some(start);
@@ -224,34 +298,53 @@ fn record_placeholder(parsed: &mut ParsedSnippet, index: usize, start: usize, en
 
 impl Editor {
     pub(super) fn activate_snippet_session(&mut self, start: TextPosition, parsed: &ParsedSnippet) {
+        let base = self.current_buffer().position_to_char_idx(start);
+        self.activate_snippet_instances(&[base], 0, parsed, false);
+    }
+
+    pub(super) fn activate_snippet_instances(
+        &mut self,
+        bases: &[usize],
+        primary: usize,
+        parsed: &ParsedSnippet,
+        keep_mirrors: bool,
+    ) {
+        self.snippet_session = None;
         if parsed.placeholders.is_empty() {
             return;
         }
-
-        let base = self.current_buffer().position_to_char_idx(start);
-        let mut stops = parsed
-            .placeholders
-            .iter()
-            .map(|placeholder| SnippetStop {
-                index: placeholder.index,
-                start: self.anchor_at_char(base + placeholder.start, AnchorAffinity::Left),
-                end: self.anchor_at_char(base + placeholder.end, AnchorAffinity::Right),
-            })
-            .collect::<Vec<_>>();
-        stops.sort_by_key(|stop| stop.index);
-        stops.dedup_by_key(|stop| stop.index);
-
         let length = parsed.text.chars().count();
+        let instances = bases
+            .iter()
+            .map(|&base| {
+                let mut stops: Vec<_> = parsed
+                    .placeholders
+                    .iter()
+                    .map(|placeholder| SnippetStop {
+                        index: placeholder.index,
+                        start: self.anchor_at_char(base + placeholder.start, AnchorAffinity::Left),
+                        end: self.anchor_at_char(base + placeholder.end, AnchorAffinity::Right),
+                    })
+                    .collect();
+                if !keep_mirrors {
+                    stops.dedup_by_key(|stop| stop.index);
+                }
+                SnippetInstance {
+                    stops,
+                    final_cursor: self.anchor_at_char(
+                        base + parsed.final_cursor.unwrap_or(length),
+                        AnchorAffinity::Right,
+                    ),
+                }
+            })
+            .collect();
         self.snippet_session = Some(SnippetSession {
             buffer_id: self.current_buffer().id(),
-            stops,
+            instances,
+            primary,
             active: 0,
-            final_cursor: self.anchor_at_char(
-                base + parsed.final_cursor.unwrap_or(length),
-                AnchorAffinity::Right,
-            ),
-            region_start: self.anchor_at_char(base, AnchorAffinity::Left),
-            region_end: self.anchor_at_char(base + length, AnchorAffinity::Right),
+            region_start: self.anchor_at_char(bases[primary], AnchorAffinity::Left),
+            region_end: self.anchor_at_char(bases[primary] + length, AnchorAffinity::Right),
             selected: true,
         });
     }
@@ -263,7 +356,9 @@ impl Editor {
             return None;
         }
 
-        let stop = session.stops.get(session.active)?;
+        let stop = session.instances[session.primary]
+            .stops
+            .get(session.active)?;
         Some(TextRange::new(
             self.current_buffer()
                 .char_idx_to_position(stop.start.char_index),
@@ -282,7 +377,7 @@ impl Editor {
         let session = self.snippet_session.as_ref()?;
         (session.buffer_id == self.current_buffer().id()).then(|| {
             self.current_buffer()
-                .char_idx_to_position(session.final_cursor.char_index)
+                .char_idx_to_position(session.instances[session.primary].final_cursor.char_index)
         })
     }
 
@@ -298,11 +393,13 @@ impl Editor {
         let transform = |anchor: &mut EditAnchor| {
             (anchor).apply(edit);
         };
-        for stop in &mut session.stops {
-            transform(&mut stop.start);
-            transform(&mut stop.end);
+        for instance in &mut session.instances {
+            for stop in &mut instance.stops {
+                transform(&mut stop.start);
+                transform(&mut stop.end);
+            }
+            transform(&mut instance.final_cursor);
         }
-        transform(&mut session.final_cursor);
         transform(&mut session.region_start);
         transform(&mut session.region_end);
     }
@@ -318,6 +415,10 @@ impl Editor {
             return None;
         }
 
+        #[cfg(feature = "helix")]
+        if self.felix_active_selection().is_some() {
+            return None;
+        }
         let action = match event {
             Event::Key(KeyEvent {
                 code: KeyCode::Tab,
@@ -358,22 +459,163 @@ impl Editor {
             return;
         };
 
-        if backwards {
-            session.active = session.active.saturating_sub(1);
-        } else if session.active + 1 == session.stops.len() {
-            let final_cursor = session.final_cursor.char_index;
+        let stops = &session.instances[session.primary].stops;
+        let index = stops[session.active].index;
+        let next = if backwards {
+            let prev = stops
+                .partition_point(|stop| stop.index < index)
+                .saturating_sub(1);
+            stops.partition_point(|stop| stop.index < stops[prev].index)
+        } else {
+            stops.partition_point(|stop| stop.index <= index)
+        };
+        if next == stops.len() {
+            let final_cursor = session.instances[session.primary].final_cursor.char_index;
+            #[cfg(feature = "helix")]
+            if self.felix_active_selection().is_some() {
+                self.select_felix_snippet_stop(true);
+                self.snippet_session = None;
+                return;
+            }
             self.snippet_session = None;
             let position = self.current_buffer().char_idx_to_position(final_cursor);
             self.move_to_insert_text_position(position);
             return;
-        } else {
-            session.active += 1;
         }
+        session.active = next;
 
         session.selected = true;
-        let char_index = session.stops[session.active].start.char_index;
+        let char_index = session.instances[session.primary].stops[session.active]
+            .start
+            .char_index;
+        #[cfg(feature = "helix")]
+        if self.felix_active_selection().is_some() {
+            self.select_felix_snippet_stop(false);
+            return;
+        }
         let position = self.current_buffer().char_idx_to_position(char_index);
         self.move_to_insert_text_position(position);
+    }
+
+    #[cfg(feature = "helix")]
+    pub(super) fn select_felix_snippet_stop(&mut self, final_stop: bool) {
+        let Some(session) = &mut self.snippet_session else {
+            return;
+        };
+        // While typing into a stop, an adjacent stop on either side must
+        // stay outside the inserted text even when a deletion joins them.
+        let active = session.instances[session.primary].stops[session.active].index;
+        let mut ranges = Vec::new();
+        let mut primary = 0;
+        for (i, instance) in session.instances.iter_mut().enumerate() {
+            if i == session.primary {
+                primary = ranges.len();
+            }
+            if final_stop {
+                let pos = instance.final_cursor.char_index;
+                ranges.push(felix_core::Range {
+                    anchor: pos,
+                    head: pos,
+                });
+                continue;
+            }
+            let targets: Vec<_> = instance
+                .stops
+                .iter()
+                .filter(|stop| stop.index == active)
+                .map(|stop| stop.start.char_index..stop.end.char_index)
+                .collect();
+            for stop in &mut instance.stops {
+                stop.start.affinity = if stop.index != active
+                    && targets.iter().any(|r| r.end == stop.start.char_index)
+                {
+                    AnchorAffinity::Right
+                } else {
+                    AnchorAffinity::Left
+                };
+                stop.end.affinity = if stop.index != active
+                    && targets.iter().any(|r| r.start == stop.end.char_index)
+                {
+                    AnchorAffinity::Left
+                } else {
+                    AnchorAffinity::Right
+                };
+            }
+            ranges.extend(targets.into_iter().map(|r| felix_core::Range {
+                anchor: r.start,
+                head: r.end,
+            }));
+        }
+        let text = self.current_buffer().contents_snapshot();
+        if let Some(state) = felix_core::Selections::new(text.slice(..), ranges, primary) {
+            self.set_felix_active_selection(state);
+        }
+    }
+
+    #[cfg(feature = "helix")]
+    pub(super) fn prepare_felix_snippet_input(&mut self, key: &str) -> bool {
+        if !self.is_insert() || self.current_buffer().directory.is_some() {
+            return false;
+        }
+        let buffer_id = self.current_buffer().id();
+        let Some(session) = self.snippet_session.as_mut() else {
+            return false;
+        };
+        if session.buffer_id != buffer_id {
+            self.snippet_session = None;
+            return false;
+        }
+        if !session.selected || key == "<tab>" {
+            return false;
+        }
+        session.selected = false;
+        if key.chars().count() != 1 {
+            return false;
+        }
+        let active = session.instances[session.primary].stops[session.active].index;
+        let mut ranges = Vec::new();
+        for instance in &mut session.instances {
+            let targets: Vec<_> = instance
+                .stops
+                .iter()
+                .filter(|stop| stop.index == active)
+                .map(|stop| stop.start.char_index..stop.end.char_index)
+                .filter(|r| !r.is_empty())
+                .collect();
+            // Replacing the enclosing default removes its nested placeholders.
+            instance.stops.retain(|stop| {
+                stop.index == active
+                    || !targets.iter().any(|r| {
+                        r.start <= stop.start.char_index
+                            && stop.end.char_index <= r.end
+                            && (stop.start.char_index != stop.end.char_index
+                                || (r.start < stop.start.char_index && stop.end.char_index < r.end))
+                    })
+            });
+            ranges.extend(targets);
+        }
+        session.active = session.instances[session.primary]
+            .stops
+            .partition_point(|stop| stop.index < active);
+        ranges.sort_unstable_by_key(|r| r.start);
+        // An intervening edit can collapse originally disjoint placeholders.
+        // Applying overlapping deletions in sequence would delete unrelated text.
+        if ranges.windows(2).any(|pair| pair[0].end > pair[1].start) {
+            self.snippet_session = None;
+            return false;
+        }
+        for range in ranges.iter().rev() {
+            let buffer = self.current_buffer();
+            self.replace_range(
+                TextRange::new(
+                    buffer.char_idx_to_position(range.start),
+                    buffer.char_idx_to_position(range.end),
+                ),
+                "",
+            );
+        }
+        self.select_felix_snippet_stop(false);
+        !ranges.is_empty()
     }
 
     pub(super) fn finish_snippet_after_action(&mut self, action: &Action) {
@@ -437,6 +679,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 2, 3, 10]
         );
+    }
+
+    #[cfg(feature = "helix")]
+    #[test]
+    fn commit_character_moves_following_stops_in_character_coordinates() {
+        let mut parsed = parse_snippet("${1:λ}$0${2:位置}$3");
+        parsed.insert_commit_character('🚀');
+        assert_eq!(parsed.text, "λ🚀位置");
+        assert_eq!(parsed.final_cursor, Some(2));
+        let ranges: Vec<_> = parsed.placeholders.iter().map(|p| p.start..p.end).collect();
+        assert_eq!(ranges, [0..1, 2..4, 4..4]);
     }
 
     #[test]

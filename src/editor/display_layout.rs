@@ -103,6 +103,8 @@ pub(super) fn inline_comment_block(
 pub struct BreakIndentOptions {
     pub enabled: bool,
     pub tab_width: TabStops,
+    /// Editing grammar whose cell widths lay out source text.
+    pub model: crate::config::EditingModel,
 }
 
 impl Default for BreakIndentOptions {
@@ -110,6 +112,7 @@ impl Default for BreakIndentOptions {
         Self {
             enabled: true,
             tab_width: 4.into(),
+            model: Default::default(),
         }
     }
 }
@@ -120,6 +123,7 @@ impl BreakIndentOptions {
         Self {
             enabled: false,
             tab_width: 4.into(),
+            model: Default::default(),
         }
     }
 }
@@ -199,6 +203,7 @@ pub(super) fn image_line_segments(
             last_segment: index + 1 == rows,
             visual_offset: 0,
             concealed: Vec::new(),
+            column_changes: Vec::new(),
             replacements: Vec::new(),
             projection: None,
             projection_left: 0,
@@ -219,6 +224,15 @@ pub(super) struct Swap {
     pub bytes: Range<usize>,
     pub text: String,
     width: usize,
+}
+
+/// A visible source span drawn with a different number of cells. Helix
+/// expands a tab to the next stop on screen, so a tab on a break-indented
+/// row may be narrower or wider than its source columns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ColumnChange {
+    pub source: Range<usize>,
+    pub cells: usize,
 }
 
 /// Unicode drawn in place of a concealed source-column span.
@@ -380,6 +394,9 @@ pub struct LineSegment {
     /// Source display columns drawn with zero width. Empty for ordinary text.
     /// Ranges are half-open, sorted, and non-overlapping.
     pub(super) concealed: Vec<Range<usize>>,
+    /// Sorted visible spans whose cell count differs from their source width.
+    /// Empty unless the Helix model resizes a tab.
+    pub(super) column_changes: Vec<ColumnChange>,
     /// Unicode drawn where a concealed span starts. Columns are source display
     /// columns, the same coordinate as `concealed`.
     pub(super) replacements: Vec<VisualReplacement>,
@@ -444,12 +461,27 @@ impl LineSegment {
             return projection.source_for_column(col + self.projection_left);
         }
         let target = col.saturating_sub(self.visual_offset);
-        if self.concealed.is_empty() && self.replacements.is_empty() {
+        if self.concealed.is_empty()
+            && self.replacements.is_empty()
+            && self.column_changes.is_empty()
+        {
             return self.start_col + target;
         }
         let mut source = self.start_col;
         let mut visual = 0usize;
         while source < self.end_col {
+            if let Some(change) = self
+                .column_changes
+                .iter()
+                .find(|change| change.source.start == source)
+            {
+                if target < visual + change.cells {
+                    return source;
+                }
+                visual += change.cells;
+                source = change.source.end.max(source + 1);
+                continue;
+            }
             if let Some(replacement) = self
                 .replacements
                 .iter()
@@ -474,6 +506,12 @@ impl LineSegment {
             source += 1;
         }
         self.last_visible_source_col()
+    }
+
+    /// Whether concealment removes any source columns from this row.
+    #[cfg(feature = "helix")]
+    pub(super) fn has_hidden_columns(&self) -> bool {
+        !self.concealed.is_empty()
     }
 
     pub(super) fn hides_source_column(&self, column: usize) -> bool {
@@ -511,6 +549,21 @@ impl LineSegment {
                 extra += display_width(&replacement.text).max(1);
             }
         }
+        for change in &self.column_changes {
+            if change.source.end <= from {
+                continue;
+            }
+            if change.source.start >= to {
+                break;
+            }
+            let consumed = change.source.end.min(to) - change.source.start.max(from);
+            hidden += consumed;
+            extra += if to >= change.source.end && from <= change.source.start {
+                change.cells
+            } else {
+                consumed.min(change.cells)
+            };
+        }
         (to - from).saturating_sub(hidden).saturating_add(extra)
     }
 
@@ -528,8 +581,8 @@ impl LineSegment {
         }
         if self.concealed.is_empty() {
             return vec![(
-                self.visual_offset + start - self.start_col,
-                self.visual_offset + end - self.start_col,
+                self.visual_offset + self.visible_columns_before(start),
+                self.visual_offset + self.visible_columns_before(end),
             )];
         }
         let mut spans = Vec::new();
@@ -716,10 +769,10 @@ impl DisplayLayout {
         if insertion.is_empty() || !line.is_char_boundary(cursor_byte) {
             return self;
         }
-        let cursor_col = crate::unicode_utils::display_width_with_tabs(
-            &line[..cursor_byte],
-            &config.break_indent.tab_width,
-        );
+        let cursor_col = config
+            .break_indent
+            .model
+            .source_width(&line[..cursor_byte], &config.break_indent.tab_width);
         let Some(mut anchor) = self.segment_for_cursor(line_index, cursor_col).cloned() else {
             return self;
         };
@@ -901,7 +954,7 @@ fn image_rows_with_declaration(
                 line_index,
                 config.content_width,
                 config.vleft,
-                &config.break_indent.tab_width,
+                &config.break_indent,
             )
         };
         let count = text.len();
@@ -1043,7 +1096,7 @@ pub(super) fn layout_lines_with_tables(
                         line_index,
                         config.content_width,
                         config.vleft,
-                        &config.break_indent.tab_width,
+                        &config.break_indent,
                     )
                 }
             };
@@ -1132,12 +1185,13 @@ fn wrap_line_segments_with_limit(
     let mut grapheme_count = 0;
     let mut concealed_ranges = Vec::new();
     let mut replacements = Vec::new();
-    let cells = |column, grapheme: &str| {
-        if grapheme == "\t" {
-            tab_width.advance(column)
-        } else {
-            display_width(grapheme)
-        }
+    let mut changes: Vec<ColumnChange> = Vec::new();
+    let model = break_indent.model;
+    let cells = |column, grapheme: &str| model.source_cell_width(grapheme, column, tab_width);
+    // Helix draws a tab to the next stop on screen, not in the source line.
+    let screen_tab = |grapheme: &str, screen_col: usize| {
+        (cfg!(feature = "helix") && model == crate::config::EditingModel::Helix && grapheme == "\t")
+            .then(|| tab_width.advance(screen_col))
     };
     let mut graphemes = line.grapheme_indices(true).peekable();
     while let Some((byte_offset, grapheme)) = graphemes.next() {
@@ -1159,10 +1213,11 @@ fn wrap_line_segments_with_limit(
             .filter(|s| s.width <= capacity);
         let hidden = swap.is_some() || concealment.hides_span(byte_offset, grapheme.len());
         let raw_width = cells(col, grapheme);
-        let visual_width = match swap {
+        let row_start = if first_segment { 0 } else { indent };
+        let mut visual_width = match swap {
             Some(swap) => swap.width,
             None if hidden => 0,
-            None => raw_width,
+            None => screen_tab(grapheme, row_start + occupied).unwrap_or(raw_width),
         };
 
         // Concealed syntax has no cells, so it never opens a new screen row.
@@ -1188,6 +1243,7 @@ fn wrap_line_segments_with_limit(
                     last_segment: false,
                     visual_offset: if first_segment { 0 } else { indent },
                     concealed: ranges,
+                    column_changes: std::mem::take(&mut changes),
                     replacements: taken,
                     image: None,
                     block: None,
@@ -1201,8 +1257,17 @@ fn wrap_line_segments_with_limit(
             segment_visual = visual_col;
             start_grapheme = index;
             start_byte = byte_offset;
+            if swap.is_none() && !hidden {
+                visual_width = screen_tab(grapheme, indent).unwrap_or(visual_width);
+            }
         }
 
+        if swap.is_none() && !hidden && visual_width != raw_width {
+            changes.push(ColumnChange {
+                source: col..col + raw_width,
+                cells: visual_width,
+            });
+        }
         let mut end_col = col + raw_width;
         grapheme_count += 1;
         if let Some(swap) = swap {
@@ -1251,6 +1316,7 @@ fn wrap_line_segments_with_limit(
             last_segment: true,
             visual_offset: if first_segment { 0 } else { indent },
             concealed: concealed_ranges,
+            column_changes: changes,
             replacements,
             image: None,
             block: None,
@@ -1272,11 +1338,7 @@ fn wrap_line_segments_with_limit(
             .grapheme_indices(true)
             .enumerate()
             .scan(0, |col, (index, (byte_offset, grapheme))| {
-                let width = if grapheme == "\t" {
-                    tab_width.advance(*col)
-                } else {
-                    display_width(grapheme)
-                };
+                let width = model.source_cell_width(grapheme, *col, tab_width);
                 let grapheme_col = *col;
                 *col += width;
                 Some((index, byte_offset, grapheme_col, *col))
@@ -1303,6 +1365,7 @@ fn wrap_line_segments_with_limit(
             last_segment: start_col == line_width,
             visual_offset: if first_segment { 0 } else { indent },
             concealed: Vec::new(),
+            column_changes: Vec::new(),
             replacements: Vec::new(),
             image: None,
             block: None,
@@ -1317,9 +1380,9 @@ pub(super) fn nowrap_line_segment(
     line_index: usize,
     width: usize,
     vleft: usize,
-    tab_width: impl Into<TabStops>,
+    options: &BreakIndentOptions,
 ) -> Vec<LineSegment> {
-    let tab_width = tab_width.into();
+    let tab_width = &options.tab_width;
     let requested_end = vleft.saturating_add(width);
     let mut start = None;
     let mut end = None;
@@ -1327,11 +1390,7 @@ pub(super) fn nowrap_line_segment(
     let mut grapheme_count = 0;
 
     for (grapheme_index, (byte_offset, grapheme)) in line.grapheme_indices(true).enumerate() {
-        let grapheme_width = if grapheme == "\t" {
-            tab_width.advance(col)
-        } else {
-            display_width(grapheme)
-        };
+        let grapheme_width = options.model.source_cell_width(grapheme, col, tab_width);
         let next_col = col + grapheme_width;
 
         if start.is_none() && next_col > vleft {
@@ -1370,6 +1429,7 @@ pub(super) fn nowrap_line_segment(
         last_segment: end_byte == line.len(),
         visual_offset: 0,
         concealed: Vec::new(),
+        column_changes: Vec::new(),
         replacements: Vec::new(),
         image: None,
         block: None,
@@ -1530,9 +1590,9 @@ mod tests {
         assert_eq!(clipped.len(), 1);
         assert!(!clipped[0].contains_cursor_col(3));
 
-        let nowrap = nowrap_line_segment("abcdef", 0, 3, 0, 4);
+        let nowrap = nowrap_line_segment("abcdef", 0, 3, 0, &BreakIndentOptions::default());
         assert!(!nowrap[0].contains_cursor_col(3));
-        let nowrap_end = nowrap_line_segment("abcdef", 0, 3, 3, 4);
+        let nowrap_end = nowrap_line_segment("abcdef", 0, 3, 3, &BreakIndentOptions::default());
         assert!(nowrap_end[0].contains_cursor_col(6));
 
         let unicode = wrap_line_segments("a\t界", 0, 4, 0, BreakIndentOptions::disabled());
@@ -1610,6 +1670,7 @@ mod tests {
         let options = BreakIndentOptions {
             enabled: true,
             tab_width: 4.into(),
+            model: Default::default(),
         };
         let segments = wrap_line_segments(&line, 0, 30, 0, options);
 

@@ -19,6 +19,14 @@ function M.initial_state()
         cwd_request = 0,
         windows_request = 0,
         cwd = ".",
+        -- A non-empty document_root scopes the tree to a directory without
+        -- changing the editor cwd; workspace keeps the workspace tree's
+        -- view, clipboard and trash history until it is shown again.
+        document_root = "",
+        workspace_root = "",
+        root_request = 0,
+        workspace = nil,
+        operation_request = 0,
         current_file = "",
         selected = red.array(),
         clipboard = red.array(),

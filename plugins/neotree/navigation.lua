@@ -27,6 +27,36 @@ function M.basename(name)
     return util.text(paths.basename(name), "")
 end
 
+-- All rows use logical ./ paths. A directory-scoped tree translates paths
+-- only at the filesystem boundary, so search, navigation and file operations
+-- share the same root without changing the editor's working directory.
+function M.tree_file_path(path)
+    return util.text(paths.file_path(path, util.text(red.state.document_root)), "")
+end
+
+function M.tree_operation_path(path)
+    return util.text(
+        paths.operation_path(
+            path,
+            util.text(red.state.document_root),
+            util.text(red.state.workspace_root)
+        ),
+        ""
+    )
+end
+
+function M.tree_operation_paths(list)
+    local result = red.array()
+    for _, path in ipairs(list) do
+        table.insert(result, M.tree_operation_path(path))
+    end
+    return result
+end
+
+function M.logical_tree_path(path)
+    return util.text(paths.logical_path(path, util.text(red.state.document_root)), "")
+end
+
 function M.reload_visible_tree()
     for _, path in ipairs(red.state.expanded) do
         M.request_directory(path)
@@ -41,7 +71,7 @@ function M.request_directory(path)
             table.insert(pending, entry)
         end
     end
-    local request_id = red.workspace.list_directory(path, M.directory_loaded)
+    local request_id = red.workspace.list_directory(M.tree_file_path(path), M.directory_loaded)
     red.state.pending_directories = util.append(pending, { path = path, request_id = request_id })
 end
 
@@ -54,7 +84,7 @@ function M.request_git_status()
         return
     end
     red.time.cancel_timeout(red.state.git_refresh_timer)
-    red.state.git_request = red.workspace.git_status(".", M.git_status_loaded)
+    red.state.git_request = red.workspace.git_status(M.tree_file_path("."), M.git_status_loaded)
     red.state.git_timer = red.time.set_timeout(1000)
     red.state.git_refresh_timer = ""
     red.state.git_refresh_pending = false
@@ -78,18 +108,24 @@ function M.directory_loaded(listing, request_id)
         return
     end
     red.state.pending_directories = pending
+    local path = M.logical_tree_path(listing.path)
     if util.present(listing.error) then
         local error = listing.error
-        M.set_children_notice(
-            listing.path,
-            M.children_for(listing.path),
-            false,
-            "Cannot read · R retry"
-        )
+        M.set_children_notice(path, M.children_for(path), false, "Cannot read · R retry")
         red.ui.warn("Cannot read " .. listing.path .. ": " .. error)
     else
-        M.set_children(listing.path, listing.entries, util.boolean(listing.truncated))
-        M.watch_directory(listing.path)
+        local entries = listing.entries
+        if util.text(red.state.document_root) ~= "" then
+            entries = red.array()
+            for _, entry in ipairs(listing.entries) do
+                table.insert(
+                    entries,
+                    { name = entry.name, path = M.path_join(path, entry.name), kind = entry.kind }
+                )
+            end
+        end
+        M.set_children(path, entries, util.boolean(listing.truncated))
+        M.watch_directory(path)
     end
     if util.text(red.state.reveal_target) ~= "" then
         M.continue_reveal()
@@ -176,11 +212,12 @@ function M.cancel_git_status()
 end
 
 function M.directory_changed(event)
-    if not red.state.created or not M.is_watched(event.path) then
+    local path = M.logical_tree_path(event.path)
+    if not red.state.created or not M.is_watched(path) then
         return
     end
     red.workspace.invalidate_paths(util.text(red.state.cwd, "."))
-    M.request_directory(event.path)
+    M.request_directory(path)
     M.schedule_git_refresh()
     if red.state.search_query ~= "" then
         M.run_tree_search()
@@ -197,7 +234,7 @@ function M.watch_directory(path)
     red.on("filesystem:changed:" .. watch_id, function(_, event)
         M.directory_changed(event)
     end)
-    red.workspace.watch(path, watch_id, false, 250)
+    red.workspace.watch(M.tree_file_path(path), watch_id, false, 250)
 end
 
 function M.is_watched(path)

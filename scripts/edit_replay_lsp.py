@@ -24,8 +24,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("full", "incremental"), required=True)
     parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--completion", action="store_true", help="serve deterministic completion items")
     args = parser.parse_args()
     state = dict(opened=False, notifications=0, full=0, incremental=0, text_bytes=0)
+    if args.completion:
+        state["completion_requests"] = 0
     document = ""
     version = 0
 
@@ -55,7 +58,30 @@ def main():
             method = message.get("method")
             params = message.get("params", {})
             if method == "initialize":
-                reply(message, {"capabilities": {"textDocumentSync": 1 if args.mode == "full" else 2}})
+                capabilities = {"textDocumentSync": 1 if args.mode == "full" else 2}
+                if args.completion:
+                    capabilities["completionProvider"] = {"resolveProvider": True}
+                reply(message, {"capabilities": capabilities})
+            elif method == "textDocument/completion" and args.completion:
+                state["completion_requests"] += 1
+                save()
+                cursor = offset(document, params["position"])
+                item = {"label": "FelixCandidate", "kind": 6}
+                if document[:cursor].endswith("S"):
+                    item = {"label": "SnippetCandidate", "kind": 15, "insertTextFormat": 2,
+                            "insertText": "${1:one}=${2:two}$0"}
+                elif document[:cursor].endswith("M"):
+                    item = {"label": "MirrorCandidate", "kind": 15, "insertTextFormat": 2,
+                            "insertText": "${1:one}=$1 ${2:two}$0"}
+                elif document[:cursor].endswith("N"):
+                    item = {"label": "NestedCandidate", "kind": 15, "insertTextFormat": 2,
+                            "insertText": "${1:outer ${2:inner}}:${3:end}$0"}
+                items = [item]
+                if document[:cursor].endswith("F"):
+                    items.append({"label": "FelixOther", "kind": 6, "data": {"id": "other"}})
+                reply(message, items)
+            elif method == "completionItem/resolve" and args.completion:
+                reply(message, params)
             elif method == "textDocument/didOpen":
                 document = params["textDocument"]["text"]
                 version = params["textDocument"]["version"]

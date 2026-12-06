@@ -471,7 +471,11 @@ pub fn column_to_grapheme_with_tabs(
     grapheme_count
 }
 
-fn printable_ascii_coordinate(line: &str, position: usize, reverse: bool) -> Option<usize> {
+pub(crate) fn printable_ascii_coordinate(
+    line: &str,
+    position: usize,
+    reverse: bool,
+) -> Option<usize> {
     let cursor = position.min(line.len());
     let end = if reverse {
         cursor.saturating_add(1).min(line.len())

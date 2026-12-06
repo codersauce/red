@@ -78,6 +78,18 @@ impl IndentationRules {
         }
     }
 
+    /// Settings a language definition configures, without built-in or fallback widths.
+    #[cfg(feature = "helix")]
+    pub fn configured(
+        &self,
+        language: Option<&str>,
+        extension: Option<&str>,
+    ) -> Option<&Indentation> {
+        language
+            .and_then(|key| self.configured.get(key))
+            .or_else(|| extension.and_then(|key| self.configured.get(key)))
+    }
+
     pub fn get(&self, language: Option<&str>, extension: Option<&str>) -> &Indentation {
         for rules in [&self.configured, &self.builtin] {
             if let Some(settings) = language

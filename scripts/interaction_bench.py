@@ -16,9 +16,9 @@ from collections import defaultdict
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import pty
-import re
 import struct
 import subprocess
 import sys
@@ -27,10 +27,13 @@ import termios
 import threading
 import time
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from perf_trace import STARTUP, TIMING
+
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "target" / "release" / "red"
-TIMING = re.compile(r"\[PERF\] (\S+)(?: (.*?))?: (\d+)us")
 
 
 def percentile(samples, value):
@@ -65,6 +68,12 @@ def run(args):
             f"log_file = {json.dumps(str(log))}\n"
             "show_whats_new = false\nfetch_release_notes = false\n"
         )
+        typing = args.scenario in ("typing", "signature")
+        if typing:
+            # The saved copy verifies that both editing models applied the workload.
+            original = file_path.read_bytes()
+            file_path = temp / file_path.name
+            file_path.write_bytes(original)
         if args.scenario == "signature":
             server_args = [
                 str(ROOT / "tests" / "fixtures" / "signature_help_lsp.py"),
@@ -96,6 +105,8 @@ def run(args):
         ]
         for override in args.config_override:
             argv.extend(["--config-override", override])
+        if typing:
+            argv.extend(["--config-override", "formatting.on_save=false"])
         argv.append(str(file_path))
 
         launched = time.monotonic()
@@ -109,8 +120,11 @@ def run(args):
         )
         os.close(slave)
         drained = [0]
+        await_signature = threading.Event()
+        painted_signature = threading.Event()
 
         def drain():
+            tail = b""
             while True:
                 try:
                     data = os.read(master, 1 << 20)
@@ -119,14 +133,19 @@ def run(args):
                 if not data:
                     return
                 drained[0] += len(data)
+                if await_signature.is_set() and not painted_signature.is_set():
+                    tail = (tail + data)[-65536:]
+                    visible = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", tail)
+                    if b"fn outer(" in visible and b"y: f32" in visible:
+                        painted_signature.set()
 
         threading.Thread(target=drain, daemon=True).start()
 
         deadline = launched + args.startup_timeout
         while time.monotonic() < deadline:
-            if log.exists() and "[PERF] startup:interactive:" in log.read_text(
+            if log.exists() and STARTUP.search(log.read_text(
                 encoding="utf-8", errors="replace"
-            ):
+            )):
                 break
             if process.poll() is not None:
                 raise SystemExit(f"editor exited before first paint: {process.returncode}")
@@ -158,6 +177,7 @@ def run(args):
                 process.kill()
                 process.wait(timeout=5)
                 raise SystemExit("signature benchmark server did not initialize")
+            await_signature.set()
             os.write(master, b"ggiouter(")
             deadline = time.monotonic() + args.startup_timeout
             while time.monotonic() < deadline:
@@ -170,8 +190,11 @@ def run(args):
             else:
                 process.kill()
                 process.wait(timeout=5)
-                raise SystemExit("signature benchmark did not display parameter help")
-            time.sleep(0.2)
+                raise SystemExit("signature benchmark did not request parameter help")
+            if not painted_signature.wait(timeout=args.startup_timeout):
+                process.kill()
+                process.wait(timeout=5)
+                raise SystemExit("signature benchmark received no painted parameter label")
         if args.scenario == "typing" and args.typing_context != "source":
             if args.typing_context == "heading":
                 position = b"0f 8l"
@@ -210,7 +233,8 @@ def run(args):
         started = time.monotonic()
         delay = args.delay_ms / 1000
 
-        if args.scenario in ("typing", "signature"):
+        typed = bytearray()
+        if typing:
             if args.scenario == "typing":
                 os.write(master, b"i")
             for index in range(args.cycles):
@@ -219,6 +243,7 @@ def run(args):
                 else:
                     punctuation = b"." if args.typing_context != "source" else b"a"
                     inserted = punctuation if index % 2 == 0 else "\u03bb".encode()
+                typed.extend(inserted)
                 os.write(master, inserted)
                 time.sleep(delay)
             os.write(master, b"\x1b")
@@ -245,7 +270,7 @@ def run(args):
         elapsed = time.monotonic() - started
         with log.open("a", encoding="utf-8") as stream:
             stream.write("[BENCH] end\n")
-        os.write(master, b":q!\r")
+        os.write(master, b":wq\r" if typing else b":q!\r")
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -273,13 +298,12 @@ def run(args):
                     label = f"{label} {detail.split()[0]}"
                 samples[label].append(micros)
 
-        if args.scenario in ("typing", "signature"):
-            observed_edits = len(samples.get("edit:replace_char", []))
-            if observed_edits < args.cycles:
-                raise SystemExit(
-                    "typing benchmark did not observe the expected text insertions "
-                    f"({observed_edits}/{args.cycles}); a modal dialog may be intercepting input"
-                )
+        if not samples.get("event"):
+            raise SystemExit("interaction benchmark recorded no completed events")
+        if typing:
+            saved = file_path.read_bytes()
+            if saved.count(typed) <= original.count(typed):
+                raise SystemExit("typing benchmark could not verify the inserted sequence")
 
         print(
             f"\n=== {args.scenario} {args.rows}x{args.cols}, cycles={args.cycles}, "

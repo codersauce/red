@@ -41,6 +41,64 @@ pub enum Action {
     /// A resolved modal command from file input. The host executes it against the active revision.
     #[serde(skip)]
     VimletInput(vimlet::Input),
+    #[cfg(feature = "helix")]
+    #[serde(skip)]
+    FelixInput {
+        key: String,
+        owner: (BufferId, crate::window_types::WindowId, u64, u64),
+    },
+    #[cfg(feature = "helix")]
+    #[serde(skip)]
+    FelixPaste {
+        text: String,
+        owner: (BufferId, crate::window_types::WindowId, u64, u64),
+    },
+    #[cfg(feature = "helix")]
+    #[serde(skip)]
+    FelixPreviewCompletion,
+    #[cfg(feature = "helix")]
+    #[serde(skip)]
+    FelixCompletionKey {
+        item: Box<CompletionResponseItem>,
+        key: crossterm::event::KeyEvent,
+        owner: (BufferId, crate::window_types::WindowId, u64, u64),
+        resolve: bool,
+    },
+    #[cfg(feature = "helix")]
+    FelixDocumentDiagnostics,
+    #[cfg(feature = "helix")]
+    FelixChangedFiles,
+    #[cfg(feature = "helix")]
+    FelixFormatRange,
+    #[cfg(feature = "helix")]
+    FelixSymbolHighlights,
+    #[cfg(feature = "helix")]
+    FelixToggleComments,
+    #[cfg(feature = "helix")]
+    FelixLineComments,
+    #[cfg(feature = "helix")]
+    FelixBlockComments,
+    #[cfg(feature = "helix")]
+    FelixSwapWindow(crate::window_types::Direction),
+    #[cfg(feature = "helix")]
+    FelixTransposeWindow,
+    #[cfg(feature = "helix")]
+    FelixSplitAtFile(bool),
+    #[cfg(feature = "helix")]
+    FelixCopyBetweenRegisters,
+    /// A Helix typed command and its raw arguments, such as `sort -r`.
+    #[cfg(feature = "helix")]
+    FelixTypedCommand(String, String),
+    #[cfg(feature = "helix")]
+    FelixClipboardYank,
+    #[cfg(feature = "helix")]
+    FelixClipboardYankPrimary,
+    #[cfg(feature = "helix")]
+    FelixClipboardReplace,
+    #[cfg(feature = "helix")]
+    FelixClipboardBefore,
+    #[cfg(feature = "helix")]
+    FelixClipboardAfter,
     /// Starts an editor-owned pointer gesture in terminal-cell coordinates.
     MousePress {
         column: u16,
