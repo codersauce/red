@@ -148,47 +148,55 @@ impl Editor {
                     .filter(|&&id| id != doc)
                     .find_map(|&id| self.buffer_manager.iter().position(|b| b.id() == id));
                 if let Some(idx) = idx {
+                    self.felix_save_jump();
                     self.set_current_buffer(frame, idx).await?;
                     self.felix.session = Session::default();
                     self.mode = Mode::Normal;
                 }
                 None
             }
-            Navigation::LastEdit => self
-                .current_buffer()
-                .undo_history
-                .latest_transaction()
-                .and_then(|tx| {
-                    let primary = self
-                        .felix
-                        .history
-                        .get(&(doc, tx.id.clone()))
-                        .map(|(s, _)| s.primary());
-                    let mut pos = None;
-                    for edit in &tx.edits {
-                        let crate::undo::TextEdit::Replace {
-                            start_char,
-                            old_text,
-                            new_text,
-                            ..
-                        } = edit;
-                        let removed = old_text.chars().count();
-                        let added = new_text.chars().count();
-                        let end = start_char + removed;
-                        let target = pos.get_or_insert(start_char + added);
-                        if primary.is_some_and(|r| r.start() <= end && *start_char <= r.end())
-                            || (*start_char <= *target && *target <= end)
-                        {
-                            *target = start_char + added;
-                        } else if end < *target {
-                            *target = *target - removed + added;
+            Navigation::LastEdit => {
+                let next = self
+                    .current_buffer()
+                    .undo_history
+                    .latest_transaction()
+                    .and_then(|tx| {
+                        let primary = self
+                            .felix
+                            .history
+                            .get(&(doc, tx.id.clone()))
+                            .map(|(s, _)| s.primary());
+                        let mut pos = None;
+                        for edit in &tx.edits {
+                            let crate::undo::TextEdit::Replace {
+                                start_char,
+                                old_text,
+                                new_text,
+                                ..
+                            } = edit;
+                            let removed = old_text.chars().count();
+                            let added = new_text.chars().count();
+                            let end = start_char + removed;
+                            let target = pos.get_or_insert(start_char + added);
+                            if primary.is_some_and(|r| r.start() <= end && *start_char <= r.end())
+                                || (*start_char <= *target && *target <= end)
+                            {
+                                *target = start_char + added;
+                            } else if end < *target {
+                                *target = *target - removed + added;
+                            }
                         }
-                    }
-                    pos.map(|p| {
-                        selections
-                            .transform(text, |r| r.move_to(text, p.min(text.len_chars()), extend))
-                    })
-                }),
+                        pos.map(|p| {
+                            selections.transform(text, |r| {
+                                r.move_to(text, p.min(text.len_chars()), extend)
+                            })
+                        })
+                    });
+                if next.is_some() {
+                    self.felix_save_jump();
+                }
+                next
+            }
             Navigation::CenterHorizontal => {
                 if !self.window().wrap {
                     let width = self
@@ -222,16 +230,29 @@ impl Editor {
                 }
                 None
             }
-            Navigation::Diagnostic { forward, edge } => self.current_uri()?.and_then(|uri| {
-                let diagnostics = self.diagnostics.get(&uri)?;
-                let cursor = selections.primary().cursor(text);
-                let r = diagnostic_destination(text, diagnostics, cursor, forward, edge)?;
-                Some(Selections::single(text, r))
-            }),
+            Navigation::Diagnostic { forward, edge } => {
+                let next = self.current_uri()?.and_then(|uri| {
+                    let diagnostics = self.diagnostics.get(&uri)?;
+                    let cursor = selections.primary().cursor(text);
+                    let r = diagnostic_destination(text, diagnostics, cursor, forward, edge)?;
+                    Some(Selections::single(text, r))
+                });
+                if next.is_some() {
+                    self.felix_save_jump();
+                }
+                next
+            }
             Navigation::Change { .. } | Navigation::ChangeObject => {
                 match self.current_file_name() {
                     Some(file) => match felix_git_hunks(&file, rope.clone()).await {
                         Some(hunks) => {
+                            if let Navigation::Change { edge, .. } = command {
+                                // Helix pushes on every next/previous change once a diff
+                                // exists, and on first/last only when a hunk is present.
+                                if !edge || !hunks.is_empty() {
+                                    self.felix_save_jump();
+                                }
+                            }
                             Some(hunk_destinations(text, selections, &hunks, command, extend))
                         }
                         None => {
