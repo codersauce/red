@@ -406,12 +406,18 @@ impl Editor {
         });
 
         let routed = destination.is_some() || opening == LinkOpening::Split;
+        #[cfg(feature = "helix")]
+        let mut felix_previous = None;
         let previous = if let Some(destination) = destination {
             let index = self
                 .window_manager
                 .window_index(destination)
                 .expect("validated Markdown destination must exist");
             self.set_active_window(index);
+            #[cfg(feature = "helix")]
+            {
+                felix_previous = self.felix_jump_origin();
+            }
             Some(self.current_jump_entry())
         } else if routed {
             let index = self.buffer_manager.active_index();
@@ -434,6 +440,9 @@ impl Editor {
             if let Some(previous) = previous {
                 self.save_to_history(previous);
             }
+            // The destination pane owns this jump in Helix too, so its Ctrl-o returns.
+            #[cfg(feature = "helix")]
+            self.felix_save_recorded_jump(felix_previous);
             let window = self
                 .window_manager
                 .active_stable_window_id()

@@ -537,7 +537,7 @@ impl Editor {
 
     /// Push the current Helix selection so `Ctrl-o` can return to it.
     pub(super) fn felix_save_jump(&mut self) {
-        let Some(origin) = self.felix_stored_jump() else {
+        let Some(origin) = self.felix_jump_origin() else {
             return;
         };
         self.felix_push_jump(origin);
@@ -577,6 +577,7 @@ impl Editor {
                 | Action::FollowLink
                 | Action::NextBuffer
                 | Action::PreviousBuffer
+                | Action::AlternateBuffer
         )
     }
 
@@ -598,7 +599,13 @@ impl Editor {
             .get(&(doc, view))
             .cloned()
             .unwrap_or_else(|| self.felix_selection_at_cursor());
-        let moved = doc != origin.doc || current != origin.selection;
+        // A host jump collapses the selection to the cursor, so compare cursors:
+        // a jump that leaves the cursor in place is not a move.
+        let moved = doc != origin.doc || {
+            let rope = self.current_buffer().contents_snapshot();
+            let text = rope.slice(..);
+            current.primary().cursor(text) != origin.selection.primary().cursor(text)
+        };
         if !moved {
             return;
         }
@@ -4747,6 +4754,66 @@ mod tests {
         ctrl(&mut editor, 'o').await;
         assert_eq!(file_name(&editor), "example.txt");
         assert_eq!(cursor(&editor).line, 4);
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_records_links_followed_into_a_destination_pane() {
+        let source = "[first](#first)\n[second](#second)\n\n\n\n## first\n\n\n\n\n## second\n";
+        let (mut editor, _, _) = named_fixture_editor("notes.md", source);
+        let origin = editor.window_manager.active_stable_window_id().unwrap();
+        editor
+            .test_execute_production_action(Action::FollowLinkInSplit)
+            .await
+            .unwrap();
+        editor.set_active_window(editor.window_manager.window_index(origin).unwrap());
+        let target = editor.markdown_link_destination().unwrap();
+        chars(&mut editor, "j").await;
+        assert_eq!(cursor(&editor).line, 1);
+        editor
+            .test_execute_production_action(Action::FollowLink)
+            .await
+            .unwrap();
+        editor.set_active_window(editor.window_manager.window_index(target).unwrap());
+        assert_eq!(cursor(&editor).line, 10);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor).line, 5);
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_records_alternate_buffer() {
+        let (mut editor, _, _) = fixture_editor("a\nb\nc\nd\ne\nf\n");
+        ex(&mut editor, "bn").await;
+        assert_eq!(file_name(&editor), "other.txt");
+        chars(&mut editor, "jj").await;
+        let line = cursor(&editor).line;
+        editor
+            .test_execute_production_action(Action::AlternateBuffer)
+            .await
+            .unwrap();
+        assert_eq!(file_name(&editor), "example.txt");
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(file_name(&editor), "other.txt");
+        assert_eq!(cursor(&editor).line, line);
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_ignores_a_host_jump_that_keeps_the_cursor() {
+        let text: String = (0..12).map(|n| format!("line {n}\n")).collect();
+        let (mut editor, _, _) = fixture_editor(&text);
+        chars(&mut editor, "jjjjj").await;
+        chars(&mut editor, "gg").await;
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor).line, 5);
+        // A word selection, then a host move to the cursor it already has.
+        chars(&mut editor, "w").await;
+        let here = cursor(&editor);
+        editor
+            .test_execute_production_action(Action::MoveTo(here.character, here.line + 1))
+            .await
+            .unwrap();
+        assert_eq!(cursor(&editor), here);
+        ctrl(&mut editor, 'i').await;
+        assert_eq!(cursor(&editor).line, 0, "forward history should survive");
     }
 
     #[tokio::test]
