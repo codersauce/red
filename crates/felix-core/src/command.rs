@@ -1424,7 +1424,9 @@ impl Session {
             Pending::Goto => {
                 p.next.count = None;
                 p.next.pending = Pending::None;
-                p.save_jump = matches!(key, "g" | "e").then(|| selections.clone());
+                // `gg`/`ge`/`g|` always land in this plan. Host jumps (`g.`, `gd`,
+                // `gr`) record a jump only once a destination exists.
+                p.save_jump = matches!(key, "g" | "e" | "|").then(|| selections.clone());
                 match key {
                     "w" => p.start_word_labels(text, selections.primary(), context),
                     "t" | "c" | "b" => p.goto_window(text, selections, key, count, context),
@@ -2032,6 +2034,75 @@ mod review_tests {
             let mut plan = Session::default().unchanged(&whole(&text));
             plan.increment(text.slice(..), &whole(&text), amount, 0);
             assert_eq!(apply(source, &plan), expected);
+        }
+    }
+
+    fn last_plan(source: &str, keys: &[&str]) -> Plan {
+        let text = Rope::from_str(source);
+        let sel = Selections::single(text.slice(..), Range::at(text.slice(..), 0));
+        let ctx = Context::default();
+        let mut session = Session::default();
+        let mut keys = keys.iter();
+        let mut key = keys.next().expect("key sequence");
+        loop {
+            let plan = session.plan(text.slice(..), &sel, key, &ctx);
+            match keys.next() {
+                Some(next) => {
+                    session = plan.next;
+                    key = next;
+                }
+                None => return plan,
+            }
+        }
+    }
+
+    #[test]
+    fn helix_motions_save_a_jump_only_when_the_engine_completes_them() {
+        let source = "alpha beta gamma\nsecond line\n";
+        for keys in [
+            &["g", "g"][..],
+            &["g", "e"],
+            &["g", "|"],
+            &["5", "G"],
+            &["<c-s>"],
+            &["g", "w", "a", "a"],
+        ] {
+            assert!(
+                last_plan(source, keys).save_jump.is_some(),
+                "expected a saved jump for {keys:?}"
+            );
+        }
+        let column = last_plan(source, &["g", "|"]);
+        let text = Rope::from_str(source);
+        let origin = Selections::single(text.slice(..), Range::at(text.slice(..), 0));
+        assert_eq!(column.save_jump.as_ref(), Some(&origin));
+
+        // These either move in the host after a destination is known, or are
+        // not Helix jumps. Saving here would record a jump that never happened.
+        for keys in [
+            &["G"][..],
+            &["j"],
+            &["n"],
+            &["g", "."],
+            &["g", "d"],
+            &["g", "D"],
+            &["g", "i"],
+            &["g", "y"],
+            &["g", "r"],
+            &["g", "w"],
+            &["g", "w", "a"],
+            &["]", "d"],
+            &["]", "D"],
+            &["[", "d"],
+            &["[", "D"],
+            &["]", "f"],
+            &["]", "g"],
+            &["]", "G"],
+        ] {
+            assert!(
+                last_plan(source, keys).save_jump.is_none(),
+                "did not expect a saved jump for {keys:?}"
+            );
         }
     }
 }

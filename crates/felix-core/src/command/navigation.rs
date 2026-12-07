@@ -458,6 +458,7 @@ impl Plan {
         let idx = usize::from(key.as_bytes()[0] - b'a');
         if let Some(group) = group {
             if let Some(&word) = words.get(group * 26 + idx) {
+                self.save_jump = Some(sels.clone());
                 let primary = sels.primary();
                 let target = if self.next.mode != Mode::Select {
                     Range {

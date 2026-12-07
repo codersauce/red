@@ -272,6 +272,13 @@ impl felix_core::VisualLines for FelixVisualLines<'_> {
     }
 }
 
+/// Selection captured before a host jump. `Ctrl-o` reads this view's list.
+pub(super) struct FelixJumpOrigin {
+    doc: BufferId,
+    view: WindowId,
+    selection: Selections,
+}
+
 impl Editor {
     /// Build a future only for Felix actions. Keeping its construction here keeps
     /// recursive Vim block replay within the standard 2 MiB input-thread stack.
@@ -496,9 +503,12 @@ impl Editor {
                     .parse::<usize>()
                     .map_err(|_| format!("{name} requires a line number"))?;
                 if line > 0 {
+                    // Capture the origin before centering moves the cursor.
+                    // A missing selection falls back to that cursor.
+                    let origin = self.felix_jump_origin();
                     // Center the destination as Red's own line jumps do.
                     self.position_at_line(line, GoToLinePosition::Center);
-                    self.felix_goto_line(line);
+                    self.felix_goto_line(line, origin);
                 }
                 Ok(())
             }
@@ -525,14 +535,119 @@ impl Editor {
         }
     }
 
-    /// Helix's `:goto` and `:N`: save a jump, then move every selection to the
-    /// start of `line` (1-based), never past the last line with content.
-    pub(super) fn felix_goto_line(&mut self, line: usize) {
+    /// Push the current Helix selection so `Ctrl-o` can return to it.
+    pub(super) fn felix_save_jump(&mut self) {
+        let Some(origin) = self.felix_jump_origin() else {
+            return;
+        };
+        self.felix_push_jump(origin);
+    }
+
+    /// Origin for an editor action, taken before that action moves the cursor.
+    pub(super) fn felix_jump_origin(&self) -> Option<FelixJumpOrigin> {
+        if let Some(stored) = self.felix_stored_jump() {
+            return Some(stored);
+        }
+        if self.config.editing_model != crate::config::EditingModel::Helix {
+            return None;
+        }
+        let (doc, view, _, _) = self.felix_owner()?;
+        Some(FelixJumpOrigin {
+            doc,
+            view,
+            selection: self.felix_selection_at_cursor(),
+        })
+    }
+
+    /// Actions whose successful move should join the Helix jumplist.
+    ///
+    /// LSP, picker, link, buffer-cycle, and command jumps land here. The inner
+    /// positioning move of `OpenLocation` and `MoveToFilePos` runs with history
+    /// tracking off, so only the outer jump is recorded.
+    pub(super) fn felix_action_records_jump(action: &Action) -> bool {
+        matches!(
+            action,
+            Action::MoveTo(_, _)
+                | Action::MoveToFilePos(_, _, _)
+                | Action::GoToLine(_)
+                | Action::OpenLocation(_, _)
+                | Action::OpenFile(_)
+                | Action::OpenBuffer(_)
+                | Action::OpenBufferById(_)
+                | Action::FollowLink
+                | Action::NextBuffer
+                | Action::PreviousBuffer
+                | Action::AlternateBuffer
+        )
+    }
+
+    /// Record `origin` on the window that actually moved.
+    ///
+    /// A split leaves the origin window where it was. Pushing there would make
+    /// `Ctrl-o` in that window jump to a place the user never left. The new
+    /// window gets the origin instead.
+    pub(super) fn felix_save_recorded_jump(&mut self, origin: Option<FelixJumpOrigin>) {
+        let Some(origin) = origin else {
+            return;
+        };
         let Some((doc, view, _, _)) = self.felix_owner() else {
             return;
         };
-        if let Some(saved) = self.felix.selections.get(&(doc, view)).cloned() {
-            self.felix.jumps.entry(view).or_default().save(doc, &saved);
+        let current = self
+            .felix
+            .selections
+            .get(&(doc, view))
+            .cloned()
+            .unwrap_or_else(|| self.felix_selection_at_cursor());
+        // A host jump collapses the selection to the cursor, so compare cursors:
+        // a jump that leaves the cursor in place is not a move.
+        let moved = doc != origin.doc || {
+            let rope = self.current_buffer().contents_snapshot();
+            let text = rope.slice(..);
+            current.primary().cursor(text) != origin.selection.primary().cursor(text)
+        };
+        if !moved {
+            return;
+        }
+        if view == origin.view {
+            self.felix_push_jump(origin);
+            return;
+        }
+        self.felix
+            .jumps
+            .entry(view)
+            .or_default()
+            .save(origin.doc, &origin.selection);
+    }
+
+    fn felix_stored_jump(&self) -> Option<FelixJumpOrigin> {
+        if self.config.editing_model != crate::config::EditingModel::Helix {
+            return None;
+        }
+        let (doc, view, _, _) = self.felix_owner()?;
+        Some(FelixJumpOrigin {
+            doc,
+            view,
+            selection: self.felix.selections.get(&(doc, view))?.clone(),
+        })
+    }
+
+    fn felix_push_jump(&mut self, origin: FelixJumpOrigin) {
+        self.felix
+            .jumps
+            .entry(origin.view)
+            .or_default()
+            .save(origin.doc, &origin.selection);
+    }
+
+    /// Helix's `:goto` and `:N`: save a jump, then move every selection to the
+    /// start of `line` (1-based), never past the last line with content.
+    ///
+    /// `origin` is captured before the viewport moves. It uses the cursor when
+    /// the view has no selection yet.
+    pub(super) fn felix_goto_line(&mut self, line: usize, origin: Option<FelixJumpOrigin>) {
+        if let Some(origin) = origin {
+            self.felix_push_jump(origin);
         }
         let rope = self.current_buffer().contents_snapshot();
         let text = rope.slice(..);
@@ -1791,8 +1906,11 @@ impl Editor {
                     let current = self.buffer_manager.active_index();
                     let step = count % len;
                     let delta = if forward { step } else { len - step };
-                    self.set_current_buffer(frame, (current + delta) % len)
-                        .await?;
+                    let next = (current + delta) % len;
+                    if next != current {
+                        self.felix_save_jump();
+                    }
+                    self.set_current_buffer(frame, next).await?;
                     self.felix.session = Session::default();
                     self.mode = Mode::Normal;
                 }
@@ -1842,7 +1960,14 @@ impl Editor {
                         action,
                         repetitions,
                     ) {
-                        Ok(Some(updated)) => self.set_felix_active_selection(updated),
+                        Ok(Some(updated)) => {
+                            // Helix's `]f`/`[c`/… motions push whenever a syntax
+                            // tree is available. Expand and shrink do not.
+                            if matches!(action, felix_core::Structure::Motion { .. }) {
+                                self.felix_save_jump();
+                            }
+                            self.set_felix_active_selection(updated);
+                        }
                         Ok(None) => {}
                         Err(error) => plan.message = Some(error.to_string()),
                     }
@@ -4228,6 +4353,513 @@ mod tests {
             "a.rs"
         );
         assert_eq!(editor.cursor_text_position(), TextPosition::new(0, 1));
+    }
+
+    async fn ctrl(editor: &mut Editor, ch: char) {
+        editor
+            .test_execute_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::CONTROL,
+            )))
+            .await
+            .unwrap();
+    }
+
+    async fn alt(editor: &mut Editor, ch: char) {
+        editor
+            .test_execute_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::ALT,
+            )))
+            .await
+            .unwrap();
+    }
+
+    fn cursor(editor: &Editor) -> TextPosition {
+        editor.cursor_text_position()
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_returns_from_goto_last_modification() {
+        let text: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+        let (mut editor, _, _) = fixture_editor(&text);
+        chars(&mut editor, "ix").await;
+        editor
+            .test_execute_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .await
+            .unwrap();
+        chars(&mut editor, "jjjjj").await;
+        assert_eq!(cursor(&editor).line, 5);
+        // Character motion does not populate the list, so Ctrl-o stays put.
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor).line, 5);
+
+        chars(&mut editor, "g.").await;
+        assert_ne!(
+            cursor(&editor).line,
+            5,
+            "g. should leave the line it jumped from"
+        );
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor).line, 5);
+
+        chars(&mut editor, "gg").await;
+        assert_eq!(cursor(&editor).line, 0);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor).line, 5);
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_ignores_jumps_that_do_not_land() {
+        let text: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        let (mut editor, _, _) = fixture_editor(&text);
+        chars(&mut editor, "jjjjj").await;
+        chars(&mut editor, "g.]d").await;
+        chars(&mut editor, "jjj").await;
+        assert_eq!(cursor(&editor).line, 8);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor).line, 8);
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_records_diagnostic_column_label_buffer_and_location_jumps() {
+        let text: String = (0..12).map(|n| format!("line {n}\n")).collect();
+        let (mut editor, _, _) = fixture_editor(&text);
+        let uri = editor.current_uri().unwrap().unwrap();
+        editor.diagnostics.insert(
+            uri,
+            vec![serde_json::from_value(json!({
+                "range": {
+                    "start": {"line": 9, "character": 0},
+                    "end": {"line": 9, "character": 4}
+                },
+                "message": "later"
+            }))
+            .unwrap()],
+        );
+        chars(&mut editor, "jjjjj").await;
+        assert_eq!(cursor(&editor).line, 5);
+        chars(&mut editor, "]d").await;
+        assert_eq!(cursor(&editor).line, 9);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor).line, 5);
+
+        let (mut editor, _, _) = fixture_editor("abcdefghijklmnopqrstuvwxyz\n");
+        chars(&mut editor, "5g|").await;
+        assert_eq!(cursor(&editor).character, 4);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor), TextPosition::new(0, 0));
+
+        let (mut editor, _, _) = fixture_editor("one two three\n");
+        chars(&mut editor, "gwaa").await;
+        assert_ne!(cursor(&editor).character, 0);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor), TextPosition::new(0, 0));
+
+        let (mut editor, _, _) = fixture_editor("a\nb\nc\nd\ne\nf\n");
+        chars(&mut editor, "jjjj").await;
+        assert_eq!(cursor(&editor).line, 4);
+        chars(&mut editor, "gn").await;
+        assert_eq!(
+            std::path::Path::new(&editor.current_file_name().unwrap())
+                .file_name()
+                .unwrap(),
+            "other.txt"
+        );
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(
+            std::path::Path::new(&editor.current_file_name().unwrap())
+                .file_name()
+                .unwrap(),
+            "example.txt"
+        );
+        assert_eq!(cursor(&editor).line, 4);
+
+        let root = tempfile::tempdir().unwrap();
+        let here = root.path().join("here.txt");
+        let there = root.path().join("there.txt");
+        let here_text = "h0\nh1\nh2\nh3\nh4\nh5\n";
+        std::fs::write(&here, here_text).unwrap();
+        std::fs::write(&there, "t0\nt1\nt2\nt3\n").unwrap();
+        let (mut editor, _, _) = named_fixture_editor(here.to_str().unwrap(), here_text);
+        chars(&mut editor, "jjjj").await;
+        editor
+            .test_execute_production_action(Action::OpenLocation(
+                plugin::PluginLocation {
+                    path: there.to_string_lossy().into_owned(),
+                    line: 2,
+                    column: 0,
+                    column_encoding: plugin::LocationColumnEncoding::Utf8Byte,
+                },
+                plugin::OpenLocationTarget::Current,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::path::Path::new(&editor.current_file_name().unwrap())
+                .file_name()
+                .unwrap(),
+            "there.txt"
+        );
+        assert_eq!(cursor(&editor).line, 2);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(
+            std::path::Path::new(&editor.current_file_name().unwrap())
+                .file_name()
+                .unwrap(),
+            "here.txt"
+        );
+        assert_eq!(cursor(&editor).line, 4);
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_records_syntax_and_change_motions_but_not_tree_expansion() {
+        let source = "fn first(one: i32, two: i32) { say(\"a)b\", two); }\n// café\nstruct Last { value: i32 }\nfn second() {}\n";
+        let (mut editor, _, _) = named_fixture_editor("example.rs", source);
+        chars(&mut editor, "]f").await;
+        assert_ne!(nav_range(&editor).start(), 0);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(nav_range(&editor).start(), 0);
+
+        chars(&mut editor, "4l").await;
+        let before = nav_range(&editor);
+        alt(&mut editor, 'o').await;
+        let expanded = nav_range(&editor);
+        assert_ne!(expanded, before);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(nav_range(&editor), expanded);
+
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            assert!(std::process::Command::new("git")
+                .current_dir(root.path())
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
+        let path = root.path().join("sample.txt");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        git(&["add", "sample.txt"]);
+        git(&[
+            "-c",
+            "user.name=Felix",
+            "-c",
+            "user.email=felix@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ]);
+        let (mut editor, _, _) = named_fixture_editor(path.to_str().unwrap(), "alpha\nCHANGED\n");
+        chars(&mut editor, "]g").await;
+        assert_ne!(nav_range(&editor).start(), 0);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(nav_range(&editor).start(), 0);
+    }
+
+    async fn ex(editor: &mut Editor, command: &str) {
+        editor
+            .test_execute_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(':'),
+                KeyModifiers::NONE,
+            )))
+            .await
+            .unwrap();
+        for ch in command.chars() {
+            editor
+                .test_execute_event(Event::Key(KeyEvent::new(
+                    KeyCode::Char(ch),
+                    KeyModifiers::NONE,
+                )))
+                .await
+                .unwrap();
+        }
+        editor
+            .test_execute_event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .await
+            .unwrap();
+    }
+
+    fn file_name(editor: &Editor) -> String {
+        std::path::Path::new(&editor.current_file_name().unwrap())
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn show_picker(editor: &mut Editor, title: &str, action: Action) {
+        let items = vec![PickerItem {
+            id: "0".into(),
+            label: title.into(),
+            annotation: None,
+            kind: Some("FilePath".into()),
+            icon: None,
+            detail: None,
+            data: Value::Null,
+            matches: Vec::new(),
+            detail_matches: Vec::new(),
+            preview: None,
+        }];
+        let picker = Picker::builder()
+            .title(title)
+            .structured_items(items)
+            .select_action(move |_| action.clone())
+            .build(editor);
+        editor.current_dialog = Some(Box::new(picker));
+    }
+
+    async fn accept_picker(editor: &mut Editor) {
+        editor
+            .test_execute_event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_records_definition_references_and_picker_jumps() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("lib.rs");
+        let text: String = (0..20).map(|n| format!("fn item_{n}() {{}}\n")).collect();
+        std::fs::write(&source, &text).unwrap();
+        let other = root.path().join("other.rs");
+        std::fs::write(&other, "ref\n").unwrap();
+        let (mut editor, _, _) = named_fixture_editor(source.to_str().unwrap(), &text);
+        chars(&mut editor, "jjjjj").await;
+        assert_eq!(cursor(&editor).line, 5);
+
+        let uri = crate::lsp::file_uri(&source).unwrap();
+        editor
+            .felix
+            .definition_owners
+            .insert(7, editor.felix_owner().unwrap());
+        let response = InboundMessage::Message(ResponseMessage {
+            id: 7,
+            result: json!({
+                "uri": uri,
+                "range": {
+                    "start": {"line": 0, "character": 0},
+                    "end": {"line": 0, "character": 2}
+                }
+            }),
+            request: Some(crate::lsp::Request::new(
+                "textDocument/definition",
+                json!({}),
+            )),
+        });
+        let action = editor
+            .handle_lsp_message(&response, Some("textDocument/definition".into()))
+            .expect("definition response");
+        editor.test_execute_production_action(action).await.unwrap();
+        assert_eq!(cursor(&editor).line, 0);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor).line, 5);
+
+        show_picker(
+            &mut editor,
+            "References",
+            Action::OpenLocation(
+                plugin::PluginLocation {
+                    path: other.to_string_lossy().into_owned(),
+                    line: 0,
+                    column: 0,
+                    column_encoding: plugin::LocationColumnEncoding::Utf8Byte,
+                },
+                plugin::OpenLocationTarget::Current,
+            ),
+        );
+        accept_picker(&mut editor).await;
+        assert_eq!(file_name(&editor), "other.rs");
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(file_name(&editor), "lib.rs");
+        assert_eq!(cursor(&editor).line, 5);
+
+        let picked = root.path().join("picked.rs");
+        std::fs::write(&picked, "picked\n").unwrap();
+        chars(&mut editor, "jj").await;
+        let before = cursor(&editor);
+        show_picker(
+            &mut editor,
+            "Files",
+            Action::OpenFile(picked.to_string_lossy().into_owned()),
+        );
+        accept_picker(&mut editor).await;
+        assert_eq!(file_name(&editor), "picked.rs");
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(file_name(&editor), "lib.rs");
+        assert_eq!(cursor(&editor), before);
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_records_goto_with_and_without_a_selection() {
+        let text: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        let (mut editor, _, _) = fixture_editor(&text);
+        chars(&mut editor, "jjj").await;
+        assert_eq!(cursor(&editor).line, 3);
+        ex(&mut editor, "10").await;
+        assert_eq!(cursor(&editor).line, 9);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor).line, 3);
+
+        let (mut editor, _, _) = fixture_editor(&text);
+        chars(&mut editor, "jjj").await;
+        let (doc, view, _, _) = editor.felix_owner().unwrap();
+        editor.felix.selections.remove(&(doc, view));
+        assert_eq!(cursor(&editor).line, 3);
+        ex(&mut editor, "goto 12").await;
+        assert_eq!(cursor(&editor).line, 11);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor).line, 3);
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_records_follow_link_and_buffer_cycling() {
+        let source = "[later](#later)\n\n\n\n\n\n\n\n\n## later\n";
+        let (mut editor, _, _) = named_fixture_editor("notes.md", source);
+        editor
+            .test_execute_production_action(Action::FollowLink)
+            .await
+            .unwrap();
+        assert!(
+            cursor(&editor).line > 0,
+            "follow link should leave the link"
+        );
+        let destination = cursor(&editor).line;
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor).line, 0);
+        assert_ne!(cursor(&editor).line, destination);
+
+        let (mut editor, _, _) = fixture_editor("a\nb\nc\nd\ne\nf\n");
+        chars(&mut editor, "jjjj").await;
+        assert_eq!(cursor(&editor).line, 4);
+        ex(&mut editor, "bn").await;
+        assert_eq!(file_name(&editor), "other.txt");
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(file_name(&editor), "example.txt");
+        assert_eq!(cursor(&editor).line, 4);
+
+        let (mut editor, _, _) = fixture_editor("a\nb\nc\nd\ne\nf\n");
+        chars(&mut editor, "jjjj").await;
+        ex(&mut editor, "bp").await;
+        assert_eq!(file_name(&editor), "other.txt");
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(file_name(&editor), "example.txt");
+        assert_eq!(cursor(&editor).line, 4);
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_records_links_followed_into_a_destination_pane() {
+        let source = "[first](#first)\n[second](#second)\n\n\n\n## first\n\n\n\n\n## second\n";
+        let (mut editor, _, _) = named_fixture_editor("notes.md", source);
+        let origin = editor.window_manager.active_stable_window_id().unwrap();
+        editor
+            .test_execute_production_action(Action::FollowLinkInSplit)
+            .await
+            .unwrap();
+        editor.set_active_window(editor.window_manager.window_index(origin).unwrap());
+        let target = editor.markdown_link_destination().unwrap();
+        chars(&mut editor, "j").await;
+        assert_eq!(cursor(&editor).line, 1);
+        editor
+            .test_execute_production_action(Action::FollowLink)
+            .await
+            .unwrap();
+        editor.set_active_window(editor.window_manager.window_index(target).unwrap());
+        assert_eq!(cursor(&editor).line, 10);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor).line, 5);
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_records_alternate_buffer() {
+        let (mut editor, _, _) = fixture_editor("a\nb\nc\nd\ne\nf\n");
+        ex(&mut editor, "bn").await;
+        assert_eq!(file_name(&editor), "other.txt");
+        chars(&mut editor, "jj").await;
+        let line = cursor(&editor).line;
+        editor
+            .test_execute_production_action(Action::AlternateBuffer)
+            .await
+            .unwrap();
+        assert_eq!(file_name(&editor), "example.txt");
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(file_name(&editor), "other.txt");
+        assert_eq!(cursor(&editor).line, line);
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_ignores_a_host_jump_that_keeps_the_cursor() {
+        let text: String = (0..12).map(|n| format!("line {n}\n")).collect();
+        let (mut editor, _, _) = fixture_editor(&text);
+        chars(&mut editor, "jjjjj").await;
+        chars(&mut editor, "gg").await;
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(cursor(&editor).line, 5);
+        // A word selection, then a host move to the cursor it already has.
+        chars(&mut editor, "w").await;
+        let here = cursor(&editor);
+        editor
+            .test_execute_production_action(Action::MoveTo(here.character, here.line + 1))
+            .await
+            .unwrap();
+        assert_eq!(cursor(&editor), here);
+        ctrl(&mut editor, 'i').await;
+        assert_eq!(cursor(&editor).line, 0, "forward history should survive");
+    }
+
+    #[tokio::test]
+    async fn helix_jumplist_split_does_not_leave_a_stale_origin_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let here = root.path().join("here.txt");
+        let there = root.path().join("there.txt");
+        let here_text: String = (0..12).map(|n| format!("h{n}\n")).collect();
+        std::fs::write(&here, &here_text).unwrap();
+        std::fs::write(&there, "t0\nt1\nt2\n").unwrap();
+        let (mut editor, _, _) = named_fixture_editor(here.to_str().unwrap(), &here_text);
+        let origin = editor.window_manager.active_stable_window_id().unwrap();
+        chars(&mut editor, "jjjjj").await;
+        assert_eq!(cursor(&editor).line, 5);
+        editor
+            .test_execute_production_action(Action::OpenLocation(
+                plugin::PluginLocation {
+                    path: there.to_string_lossy().into_owned(),
+                    line: 2,
+                    column: 0,
+                    column_encoding: plugin::LocationColumnEncoding::Utf8Byte,
+                },
+                plugin::OpenLocationTarget::Horizontal,
+            ))
+            .await
+            .unwrap();
+        assert_ne!(
+            editor.window_manager.active_stable_window_id(),
+            Some(origin)
+        );
+        assert_eq!(file_name(&editor), "there.txt");
+        editor.set_active_window(editor.window_manager.window_index(origin).unwrap());
+        assert_eq!(
+            editor.window_manager.active_stable_window_id(),
+            Some(origin)
+        );
+        assert_eq!(cursor(&editor).line, 5);
+        chars(&mut editor, "j").await;
+        assert_eq!(cursor(&editor).line, 6);
+        ctrl(&mut editor, 'o').await;
+        assert_eq!(
+            editor.window_manager.active_stable_window_id(),
+            Some(origin)
+        );
+        assert_eq!(cursor(&editor).line, 6);
+        assert_eq!(file_name(&editor), "here.txt");
     }
 
     #[tokio::test]

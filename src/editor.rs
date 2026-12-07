@@ -19925,6 +19925,14 @@ impl Editor {
         let event_snapshot_before_action = self.event_snapshot();
         let action_cause = Self::action_cause(action);
         let jump_entry_before_action = self.jump_origin_for_action(action);
+        #[cfg(feature = "helix")]
+        let felix_jump_origin = if self.config.editing_model == crate::config::EditingModel::Helix
+            && Self::felix_action_records_jump(action)
+        {
+            self.felix_jump_origin()
+        } else {
+            None
+        };
         let picker_handle_before_action = self
             .current_dialog
             .as_ref()
@@ -22373,6 +22381,10 @@ impl Editor {
 
         if add_to_history && Self::records_jump(action) {
             self.save_jump_after_action(jump_entry_before_action, action);
+        }
+        #[cfg(feature = "helix")]
+        if add_to_history && Self::felix_action_records_jump(action) {
+            self.felix_save_recorded_jump(felix_jump_origin);
         }
 
         if self.current_buffer().id() == action_buffer_id
