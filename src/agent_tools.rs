@@ -137,6 +137,11 @@ pub struct EditorTextEdit {
     pub end: EditorPosition,
     /// Replacement UTF-8 text.
     pub new_text: String,
+    /// Exact text the range must contain now. When present, a mismatch rejects
+    /// the whole batch, so a miscounted line or column cannot replace the wrong
+    /// code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_text: Option<String>,
 }
 
 /// Scope of a bounded diagnostic query; workspace means known reports, not a scan.
@@ -666,7 +671,7 @@ pub fn editor_tool_schemas(schema_key: &str) -> Vec<Value> {
         ),
         (
             "apply_edits",
-            "Atomically apply up to 128 non-overlapping, half-open UTF-16 text edits through Red and save the file, creating missing parent directories.",
+            "Atomically apply up to 128 non-overlapping, half-open text edits through Red and save the file, creating missing parent directories. Lines are zero-based: the first line of read_file content is line 0. Characters are zero-based UTF-16 offsets within the line. Set old_text to the exact text currently in [start, end) (empty for an insertion). If any old_text differs, Red applies nothing and reports what the range contains.",
             json!({
                 "type": "object",
                 "properties": {
@@ -681,9 +686,10 @@ pub fn editor_tool_schemas(schema_key: &str) -> Vec<Value> {
                             "properties": {
                                 "start": position,
                                 "end": position,
-                                "new_text": {"type": "string"}
+                                "new_text": {"type": "string"},
+                                "old_text": {"type": "string"}
                             },
-                            "required": ["start", "end", "new_text"],
+                            "required": ["start", "end", "old_text", "new_text"],
                             "additionalProperties": false
                         }
                     }
@@ -817,7 +823,7 @@ pub fn apply_text_edits(contents: &str, edits: &[EditorTextEdit]) -> anyhow::Res
             .map(|edit| [edit.start, edit.end].map(|p| (p.line, p.character))),
     );
     let mut replacements = Vec::with_capacity(edits.len());
-    for (edit, [start, end]) in edits.iter().zip(ranges) {
+    for (index, (edit, [start, end])) in edits.iter().zip(ranges).enumerate() {
         anyhow::ensure!(
             !edit.new_text.contains('\0'),
             "editor edit text cannot contain NUL bytes"
@@ -825,6 +831,20 @@ pub fn apply_text_edits(contents: &str, edits: &[EditorTextEdit]) -> anyhow::Res
         let start = start.map_err(position_error)?;
         let end = end.map_err(position_error)?;
         anyhow::ensure!(start <= end, "editor edit end precedes its start");
+        if let Some(expected) = &edit.old_text {
+            let actual = &contents[start..end];
+            if !same_text(actual, expected) {
+                anyhow::bail!(
+                    "edit {index} old_text does not match the text at {}:{}-{}:{} \
+                     (zero-based lines); nothing was applied. That range contains: {}",
+                    edit.start.line,
+                    edit.start.character,
+                    edit.end.line,
+                    edit.end.character,
+                    excerpt(actual),
+                );
+            }
+        }
         replacements.push(Replacement {
             bytes: start..end,
             text: &edit.new_text,
@@ -835,6 +855,24 @@ pub fn apply_text_edits(contents: &str, edits: &[EditorTextEdit]) -> anyhow::Res
             anyhow::anyhow!("editor edits overlap or share an ambiguous insertion point")
         })?;
     Ok(batch.apply())
+}
+
+/// Compare range text, treating CRLF and LF line endings as equal.
+fn same_text(actual: &str, expected: &str) -> bool {
+    actual == expected || actual.replace("\r\n", "\n") == expected.replace("\r\n", "\n")
+}
+
+/// Quote a bounded prefix of mismatched range text for the agent.
+fn excerpt(text: &str) -> String {
+    const LIMIT: usize = 400;
+    match text.char_indices().nth(LIMIT) {
+        Some((cut, _)) => format!(
+            "{:?}… ({} more characters)",
+            &text[..cut],
+            text[cut..].chars().count()
+        ),
+        None => format!("{text:?}"),
+    }
 }
 
 /// Convert a zero-based UTF-16 position to a byte offset and reject split surrogates.
@@ -1027,17 +1065,67 @@ mod tests {
                 start: position(0, 1),
                 end: position(0, 3),
                 new_text: "λ".to_string(),
+                old_text: None,
             },
             EditorTextEdit {
                 start: position(1, 6),
                 end: position(1, 6),
                 new_text: "!".to_string(),
+                old_text: None,
             },
         ];
         assert_eq!(
             apply_text_edits(contents, &edits).unwrap(),
             "aλb\r\nsecond!\n"
         );
+    }
+
+    #[test]
+    fn old_text_rejects_a_miscounted_range_and_applies_nothing() {
+        let contents = "/// doc\nfn refill() {\n    a;\n    b;\n}\n";
+        let edit = |line: usize, old: &str| EditorTextEdit {
+            start: position(line, 0),
+            end: position(line + 1, 0),
+            new_text: "    c;\n".to_string(),
+            old_text: Some(old.to_string()),
+        };
+        // One line too high: the signature, not `a;`.
+        let error = apply_text_edits(contents, &[edit(3, "    b;\n"), edit(1, "    a;\n")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("edit 1"), "{error}");
+        assert!(error.contains("fn refill() {"), "{error}");
+        assert!(error.contains("nothing was applied"), "{error}");
+        assert_eq!(
+            apply_text_edits(contents, &[edit(2, "    a;\n")]).unwrap(),
+            "/// doc\nfn refill() {\n    c;\n    b;\n}\n"
+        );
+        // An insertion expects an empty range, and CRLF files accept LF old_text.
+        let insert = EditorTextEdit {
+            start: position(0, 0),
+            end: position(1, 0),
+            new_text: String::new(),
+            old_text: Some("x\n".to_string()),
+        };
+        assert_eq!(apply_text_edits("x\r\ny", &[insert]).unwrap(), "y");
+    }
+
+    #[test]
+    fn apply_edits_schema_requires_old_text() {
+        let tools = editor_tool_schemas("parameters");
+        let apply = tools
+            .iter()
+            .find(|tool| tool["name"] == "apply_edits")
+            .expect("apply_edits schema");
+        let item = &apply["parameters"]["properties"]["edits"]["items"];
+        assert_eq!(
+            item["required"],
+            json!(["start", "end", "old_text", "new_text"])
+        );
+        assert!(apply["description"]
+            .as_str()
+            .unwrap()
+            .contains("zero-based"));
     }
 
     #[test]
@@ -1049,6 +1137,7 @@ mod tests {
             start: position(0, 0),
             end: position(0, 2),
             new_text: String::new(),
+            old_text: None,
         };
         assert!(apply_text_edits("abc", &[edit.clone(), edit]).is_err());
     }

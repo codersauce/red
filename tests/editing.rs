@@ -452,6 +452,7 @@ async fn agent_editor_tools_navigate_select_and_apply_saved_unicode_edits() {
                 path: "second.rs".to_string(),
                 expected_revision: revision,
                 edits: vec![EditorTextEdit {
+                    old_text: None,
                     start: EditorPosition {
                         line: 0,
                         character: 1,
@@ -559,6 +560,7 @@ async fn agent_editor_tools_reject_workspace_escape_and_stale_edits() {
                 path: "main.rs".to_string(),
                 expected_revision: 999,
                 edits: vec![EditorTextEdit {
+                    old_text: None,
                     start: EditorPosition {
                         line: 0,
                         character: 0,
