@@ -34,3 +34,11 @@ summary = "The AUR, DEB and RPM packages now install every third-party notice sh
 status = "improved"
 pull_requests = [476]
 channels = ["github"]
+
+[[stories]]
+id = "serde-json-advisories"
+title = "serde_json security update"
+summary = "Red now builds with serde_json 1.0.157, which fixes RUSTSEC-2026-0649 (RawValue deserialized from a Map skipped JSON validation) and RUSTSEC-2026-0650 (a stack overflow when parsing a Value from untrusted input)."
+status = "improved"
+pull_requests = [481]
+channels = ["github"]

@@ -10,7 +10,6 @@ All notable changes to Red are documented in this file.
 
 ### Bug Fixes
 
-- **deps:** Update serde_json to 1.0.157 ([c1b9524](https://github.com/codersauce/red/commit/c1b9524854778b51b408f68112efc6bc4eff60f1))
 - **helix:** Record editor-level jumps in the Helix jumplist ([#480](https://github.com/codersauce/red/issues/480)) ([f178e56](https://github.com/codersauce/red/commit/f178e567105891bf95c3fd7dc7933305302080d4))
 - **packaging:** Bump Scoop and AUR to v0.13.0 and ship license notices ([#476](https://github.com/codersauce/red/issues/476)) ([3197c85](https://github.com/codersauce/red/commit/3197c85d160a9d01ae6896c2ae31580c5a2a5437))
 
