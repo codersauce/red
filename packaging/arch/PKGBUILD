@@ -1,5 +1,5 @@
 pkgname=red-editor-bin
-pkgver=0.13.0
+pkgver=0.13.1
 pkgrel=1
 pkgdesc='Modal terminal text editor with built-in Husk plugins'
 arch=('x86_64')
@@ -11,7 +11,7 @@ provides=("red-editor=$pkgver")
 conflicts=('red-editor')
 options=('!strip' '!debug')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/codersauce/red/releases/download/v$pkgver/red-x86_64-unknown-linux-gnu.tar.gz")
-sha256sums=('ac7f79745517372cdbaf938dd2ef8f8d2321b6008c1be7e441b7bcfae4836057')
+sha256sums=('78bc7c11d04ecf0551b407353c520037a256d87cb594d6ea055c593057a7369e')
 
 check() {
   export HOME="$srcdir/test-home"
