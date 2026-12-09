@@ -197,6 +197,18 @@ pub(crate) fn git_checkout_root(directory: &Path) -> Option<&Path> {
         .find(|ancestor| ancestor.join(".git").exists())
 }
 
+/// Prefer the whole checkout over a nested language project. A language
+/// server can fall back to the editor cwd, even for a file outside it.
+pub(crate) fn file_workspace_root(
+    directory: &Path,
+    language_root: impl FnOnce() -> Option<PathBuf>,
+) -> PathBuf {
+    git_checkout_root(directory)
+        .map(Path::to_owned)
+        .or_else(|| language_root().filter(|root| directory.starts_with(root)))
+        .unwrap_or_else(|| directory.to_owned())
+}
+
 /// Get the current working directory
 pub fn get_workspace_path() -> PathBuf {
     env::current_dir()
@@ -266,6 +278,30 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_workspace_prefers_the_nearest_checkout_including_worktrees() {
+        let repo = tempfile::tempdir().unwrap();
+        let nested = repo.path().join("nested");
+        let src = nested.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        std::fs::write(nested.join(".git"), "gitdir: elsewhere").unwrap();
+        assert_eq!(file_workspace_root(&src, || unreachable!()), nested);
+    }
+
+    #[test]
+    fn file_workspace_uses_only_a_containing_language_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let src = project.join("src");
+        assert_eq!(file_workspace_root(&src, || Some(project.clone())), project);
+        assert_eq!(
+            file_workspace_root(&src, || Some(tmp.path().join("pro"))),
+            src
+        );
+        assert_eq!(file_workspace_root(&src, || None), src);
+    }
 
     #[test]
     fn breadcrumbs_prefer_cwd_then_home_and_match_whole_components() {

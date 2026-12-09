@@ -10794,6 +10794,7 @@ impl Editor {
                             "cwd" => json!(std::env::current_dir()
                                 .ok()
                                 .map(|path| path.to_string_lossy().to_string())),
+                            "file_workspace" => self.file_workspace_context(),
                             "executable" => json!(std::env::current_exe()
                                 .ok()
                                 .map(|path| path.to_string_lossy().to_string())),
@@ -23974,6 +23975,28 @@ impl Editor {
                 })
             })
             .ok_or_else(|| anyhow::anyhow!("document is not open in Red: {path}"))
+    }
+
+    fn file_workspace_context(&self) -> Value {
+        let Some(name) = self
+            .current_buffer()
+            .file
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        else {
+            return Value::Null;
+        };
+        let Ok(file) = normalized_file_path(name) else {
+            return Value::Null;
+        };
+        let directory = file.parent().unwrap_or(&file);
+        let root =
+            crate::utils::file_workspace_root(directory, || self.lsp.workspace_root_for_file(name));
+        json!({
+            "file": file.to_string_lossy(),
+            "root": root.to_string_lossy(),
+            "cwd": std::env::current_dir().unwrap_or_default().to_string_lossy(),
+        })
     }
 
     fn plugin_document_snapshot(

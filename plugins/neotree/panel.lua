@@ -21,6 +21,36 @@ red.command {
     run = M.neotree,
 }
 
+function M.neotree_file_workspace()
+    M.close()
+    red.state.root_request = red.config.read("file_workspace", M.file_workspace_loaded)
+end
+
+red.command {
+    name = "NeoTreeFileWorkspace",
+    title = "Reveal file in its workspace",
+    category = "File",
+    description = "Open the file tree at the active file's workspace and select the file",
+    scope = "global",
+    run = M.neotree_file_workspace,
+}
+
+function M.file_workspace_loaded(event, request_id)
+    if request_id ~= red.state.root_request then
+        return
+    end
+    if not util.present(event.value) then
+        M.show()
+        return
+    end
+    local context = event.value
+    M.show_rooted_tree(
+        M.normalize_path(context.root),
+        M.normalize_path(context.file),
+        M.normalize_path(context.cwd)
+    )
+end
+
 function M.neotree_document_directory()
     if red.state.created then
         M.close()
@@ -57,10 +87,15 @@ function M.document_root_cwd(event, request_id)
     end
     local cwd = M.normalize_path(util.text(event.value, "."))
     local root, file = paths.document_root(util.text(red.state.current_file), cwd)
+    M.show_rooted_tree(root, file, cwd)
+end
+
+function M.show_rooted_tree(root, file, cwd)
     M.reset_root_state(root)
     red.state.cwd = root
     red.state.workspace_root = cwd
     red.state.current_file = file
+    M.prepare_reveal(M.tree_path_for_file(file, root))
     M.show_panel(true)
 end
 
@@ -266,6 +301,14 @@ function M.panel_event(_, event)
     end
     if event.action == "Tab" then
         M.toggle_selection(row.path)
+        return
+    end
+    if
+        #event.action == 1
+        and string.find("aAdTirbcmyxp", event.action, 1, true)
+        and paths.is_absolute(M.tree_operation_path(row.path))
+    then
+        red.ui.message("Neo-tree file operations are limited to the session workspace")
         return
     end
     if event.action == "a" then
