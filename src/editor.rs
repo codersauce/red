@@ -10794,6 +10794,7 @@ impl Editor {
                             "cwd" => json!(std::env::current_dir()
                                 .ok()
                                 .map(|path| path.to_string_lossy().to_string())),
+                            "file_workspace" => self.file_workspace_context(),
                             "executable" => json!(std::env::current_exe()
                                 .ok()
                                 .map(|path| path.to_string_lossy().to_string())),
@@ -14768,6 +14769,25 @@ impl Editor {
                             self.panel_global_key_action(ev, runtime)
                         {
                             return Some(action);
+                        }
+                        "toggle"
+                    }
+                    KeyCode::Char(' ')
+                        if event.modifiers.is_empty()
+                            && self.panel_manager.focused_panel_id() == Some("neotree") =>
+                    {
+                        // Only turn Space into a prefix when the user bound a tree
+                        // command. Otherwise preserve single-key row activation.
+                        if let Some(KeyAction::Nested(mut keys)) =
+                            self.panel_global_key_action(ev, runtime)
+                        {
+                            keys.retain(|_, action| matches!(action,
+                                KeyAction::Single(Action::PluginCommand(command))
+                                    if runtime.and_then(|r| r.command_plugin(command)).as_deref() == Some("neotree")
+                            ));
+                            if !keys.is_empty() {
+                                return Some(KeyAction::Nested(keys));
+                            }
                         }
                         "toggle"
                     }
@@ -23974,6 +23994,28 @@ impl Editor {
                 })
             })
             .ok_or_else(|| anyhow::anyhow!("document is not open in Red: {path}"))
+    }
+
+    fn file_workspace_context(&self) -> Value {
+        let Some(name) = self
+            .current_buffer()
+            .file
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        else {
+            return Value::Null;
+        };
+        let Ok(file) = normalized_file_path(name) else {
+            return Value::Null;
+        };
+        let directory = file.parent().unwrap_or(&file);
+        let root =
+            crate::utils::file_workspace_root(directory, || self.lsp.workspace_root_for_file(name));
+        json!({
+            "file": file.to_string_lossy(),
+            "root": root.to_string_lossy(),
+            "cwd": std::env::current_dir().unwrap_or_default().to_string_lossy(),
+        })
     }
 
     fn plugin_document_snapshot(
@@ -49052,6 +49094,46 @@ while True:
             Some(Action::NotifyPlugins(topic, payload))
                 if topic == "panel:event:agent-conversation"
                     && payload["action"] != "history"
+        ));
+    }
+
+    #[tokio::test]
+    async fn neotree_file_workspace_binding_toggles_from_the_focused_sidebar() {
+        drain_plugin_requests();
+        let mut editor = test_editor(80, 24);
+        let mut buffer = RenderBuffer::new(80, 24, &Style::default());
+        let mut runtime = Runtime::new();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
+        editor.config.keys.normal.insert(
+            " ".into(),
+            KeyAction::Nested(HashMap::from([(
+                ".".into(),
+                KeyAction::Single(Action::PluginCommand("NeoTreeFileWorkspace".into())),
+            )])),
+        );
+        for expected in [Some("neotree"), None, Some("neotree")] {
+            for key in [' ', '.'] {
+                editor
+                    .process_editor_event(
+                        Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE)),
+                        &mut buffer,
+                        &mut runtime,
+                        EventRenderMode::Immediate,
+                    )
+                    .await
+                    .unwrap();
+                editor
+                    .service_background(&mut buffer, &mut runtime)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(editor.panel_manager.focused_panel_id(), expected);
+        }
+        editor.config = toml::from_str(include_str!("../default_config.toml")).unwrap();
+        let space = Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(matches!(
+            editor.handle_panel_event(&space, Some(&runtime)),
+            Some(KeyAction::Multiple(_))
         ));
     }
 

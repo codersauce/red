@@ -18785,6 +18785,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn neotree_file_workspace_reveals_nested_files_and_restores_session_tree() {
+        drain_requests();
+        let mut runtime = Runtime::new();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
+        runtime.execute_command("NeoTree").await.unwrap();
+        let listing = |runtime: &Runtime, expected: &str| {
+            std::iter::from_fn(|| runtime.try_recv_request())
+                .find_map(|r| match r {
+                    PluginRequest::ListDirectory { path, request_id } if path == expected => {
+                        Some(request_id)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let old = listing(&runtime, ".");
+        runtime
+            .execute_command("NeoTreeFileWorkspace")
+            .await
+            .unwrap();
+        let context = std::iter::from_fn(|| runtime.try_recv_request())
+            .find_map(|r| match r {
+                PluginRequest::GetConfig { key, request_id }
+                    if key.as_deref() == Some("file_workspace") =>
+                {
+                    Some(request_id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        runtime
+            .resolve_request(
+                context,
+                json!({"value":{
+                    "cwd":"/session", "root":"/other", "file":"/other/src/main.rs"
+                }}),
+            )
+            .await
+            .unwrap();
+        let root = listing(&runtime, "/other");
+        runtime
+            .resolve_request(old, json!({"path":".","entries":[]}))
+            .await
+            .unwrap();
+        runtime
+            .resolve_request(
+                root,
+                json!({"path":"/other","entries":[
+                    {"name":"src","kind":"directory"}
+                ]}),
+            )
+            .await
+            .unwrap();
+        let src = listing(&runtime, "/other/src");
+        runtime
+            .resolve_request(
+                src,
+                json!({"path":"/other/src","entries":[
+                    {"name":"main.rs","kind":"file"}
+                ]}),
+            )
+            .await
+            .unwrap();
+        assert!(std::iter::from_fn(|| runtime.try_recv_request()).any(|r|
+            matches!(r, PluginRequest::SelectPanelRow { row_id, .. } if row_id == "./src/main.rs")));
+        let row = json!({"path":"./src/main.rs","kind":"file","id":"./src/main.rs"});
+        runtime
+            .notify("panel:event:neotree", json!({"action":"r","row":row}))
+            .await
+            .unwrap();
+        assert!(std::iter::from_fn(|| runtime.try_recv_request())
+            .all(|r| !matches!(r, PluginRequest::OpenCallbackInput { .. })));
+        runtime
+            .notify(
+                "panel:event:neotree",
+                json!({"action":"activate","row":row}),
+            )
+            .await
+            .unwrap();
+        assert!(std::iter::from_fn(|| runtime.try_recv_request()).any(|r|
+            matches!(r, PluginRequest::OpenLocation { location, .. } if location.path == "/other/src/main.rs")));
+        runtime.execute_command("NeoTree").await.unwrap();
+        listing(&runtime, ".");
+    }
+
+    #[tokio::test]
     async fn felix_native_neotree_lists_watches_and_opens_relative_to_the_document_directory() {
         drain_requests();
         let mut runtime = Runtime::new();
