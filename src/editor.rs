@@ -32688,6 +32688,7 @@ mod test {
                 path: "other/nested/main.go".to_string(),
                 expected_revision: 0,
                 edits: vec![crate::agent_tools::EditorTextEdit {
+                    old_text: None,
                     start: crate::agent_tools::EditorPosition {
                         line: 0,
                         character: 0,
@@ -32868,11 +32869,13 @@ mod test {
                 expected_revision: read["revision"].as_u64().unwrap(),
                 edits: vec![
                     crate::agent_tools::EditorTextEdit {
+                        old_text: None,
                         start: at(2, 0),
                         end: at(2, 0),
                         new_text: "/// doc\n/// more\n".to_string(),
                     },
                     crate::agent_tools::EditorTextEdit {
+                        old_text: None,
                         start: at(30, 5),
                         end: at(30, 7),
                         new_text: "thirty".to_string(),
@@ -32943,6 +32946,7 @@ mod test {
                         path: "document.rs".to_string(),
                         expected_revision: editor.current_buffer().revision(),
                         edits: vec![crate::agent_tools::EditorTextEdit {
+                            old_text: None,
                             start: at(0),
                             end: at(width),
                             new_text: text.to_string(),
@@ -33434,6 +33438,7 @@ mod test {
                 path: "document.rs".to_string(),
                 expected_revision: read["revision"].as_u64().unwrap(),
                 edits: vec![crate::agent_tools::EditorTextEdit {
+                    old_text: None,
                     start: at(0),
                     end: at(7),
                     new_text: "line ten".to_string(),
@@ -33925,6 +33930,7 @@ mod test {
                         path: "second.rs".to_string(),
                         expected_revision: 0,
                         edits: vec![crate::agent_tools::EditorTextEdit {
+                            old_text: None,
                             start: crate::agent_tools::EditorPosition {
                                 line: 1,
                                 character: 0,

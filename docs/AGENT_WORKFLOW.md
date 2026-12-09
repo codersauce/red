@@ -507,7 +507,7 @@ Codex receives these bounded dynamic tools:
 | `get_editor_state` | Returns bounded active-file, cursor, selection, window, diagnostic, and current-annotation state. |
 | `open_file` | Opens a safe workspace file in the requested split. |
 | `select_text` | Creates a UTF-16-addressed editor selection. |
-| `apply_edits` | Applies atomic, revision-checked UTF-16 edits, creates missing parent directories, and saves the buffer. |
+| `apply_edits` | Applies atomic, revision-checked UTF-16 edits, creates missing parent directories, and saves the buffer. Each edit names the exact text it replaces; if any differs, nothing is applied. |
 | `add_annotations` | Adds up to 16 revision-checked source annotation cards without editing or saving the file. |
 | `dismiss_annotations` | Hides visible annotation cards by stable ID without deleting source or conversation history. |
 | `run_editor_action` | Runs an allow-listed navigation or LSP action, including annotation traversal and overlap cycling. |
