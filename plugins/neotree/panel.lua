@@ -22,15 +22,20 @@ red.command {
 }
 
 function M.neotree_file_workspace()
+    local was_open = red.state.file_workspace
     M.close()
+    if was_open then
+        return
+    end
+    red.state.file_workspace = true
     red.state.root_request = red.config.read("file_workspace", M.file_workspace_loaded)
 end
 
 red.command {
     name = "NeoTreeFileWorkspace",
-    title = "Reveal file in its workspace",
+    title = "Toggle file workspace tree",
     category = "File",
-    description = "Open the file tree at the active file's workspace and select the file",
+    description = "Reveal the active file in its workspace or close that tree",
     scope = "global",
     run = M.neotree_file_workspace,
 }
@@ -39,22 +44,21 @@ function M.file_workspace_loaded(event, request_id)
     if request_id ~= red.state.root_request then
         return
     end
-    if not util.present(event.value) then
+    if util.present(event.value) then
+        local context = event.value
+        M.show_rooted_tree(
+            M.normalize_path(context.root),
+            M.normalize_path(context.file),
+            M.normalize_path(context.cwd)
+        )
+    else
         M.show()
-        return
     end
-    local context = event.value
-    M.show_rooted_tree(
-        M.normalize_path(context.root),
-        M.normalize_path(context.file),
-        M.normalize_path(context.cwd)
-    )
+    red.state.file_workspace = true
 end
 
 function M.neotree_document_directory()
-    if red.state.created then
-        M.close()
-    end
+    M.close()
     red.state.root_request = red.editor.windows(M.document_root_windows)
 end
 
@@ -127,6 +131,7 @@ function M.reset_root_state(root)
 end
 
 function M.show()
+    red.state.file_workspace = false
     if util.text(red.state.document_root) ~= "" then
         M.reset_root_state("")
     end
@@ -181,6 +186,8 @@ function M.neotree_session_loaded(event)
 end
 
 function M.close()
+    red.state.file_workspace = false
+    red.state.root_request = 0
     if not red.state.created then
         return
     end

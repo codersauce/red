@@ -25,6 +25,7 @@ function M.initial_state()
         document_root = "",
         workspace_root = "",
         root_request = 0,
+        file_workspace = false,
         workspace = nil,
         operation_request = 0,
         current_file = "",

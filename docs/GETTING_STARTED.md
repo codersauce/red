@@ -331,13 +331,16 @@ The command palette includes descriptions, effective keymaps, and accepted
 ### Searching the file tree
 
 Run `:NeoTreeFileWorkspace` to reveal the active file in its own workspace.
+Run it again to close the sidebar. If the session tree is already open,
+the first invocation switches to the file's workspace.
 Red looks for the nearest Git checkout, then a language-server workspace
 containing the file, then the file's parent directory. An unnamed buffer opens
 the session tree. The command leaves the working directory unchanged and tree
 file operations remain confined to the session workspace.
 
 To bind the command to `Space .` in Vim mode, add this to your config.
-Code Actions remain available on `Space c a`.
+With this binding, `Space .` also works in the focused sidebar. Use `Enter`
+to open a file or toggle a folder there. Code Actions remain on `Space c a`.
 
 ```toml
 [keys.normal." "]
