@@ -1366,22 +1366,7 @@ pub(crate) fn agent_revision_matches(buffer: &Buffer, expected_revision: u64) ->
 }
 
 /// Keep Codex's existing keys, including archives created before provider selection.
-fn provider_storage_key<'a>(
-    backend: BackendKind,
-    contract: u32,
-    plugin: &str,
-    key: &'a str,
-) -> &'a str {
-    if backend == BackendKind::Claude
-        && contract == crate::agent_conversation::NATIVE_CLAUDE_CONTRACT
-        && plugin == "agent"
-    {
-        return match key {
-            "transcript" => "claude-native.transcript",
-            "prompt_history" => "claude-native.prompt_history",
-            _ => key,
-        };
-    }
+fn provider_storage_key<'a>(backend: BackendKind, plugin: &str, key: &'a str) -> &'a str {
     match (backend, plugin, key) {
         (BackendKind::Claude, "agent", "transcript") => "claude.transcript",
         (BackendKind::Claude, "agent", "prompt_history") => "claude.prompt_history",
@@ -1393,12 +1378,7 @@ fn scoped_plugin_storage_key_for_workspace(plugin: &str, key: &str, workspace: &
     if (plugin == "agent"
         && matches!(
             key,
-            "transcript"
-                | "prompt_history"
-                | "claude.transcript"
-                | "claude.prompt_history"
-                | "claude-native.transcript"
-                | "claude-native.prompt_history"
+            "transcript" | "prompt_history" | "claude.transcript" | "claude.prompt_history"
         ))
         || (plugin == "session_restore" && key == "latest")
     {
@@ -1424,22 +1404,12 @@ fn plugin_storage_value_for_workspace<'a>(
 
 impl Editor {
     fn scoped_plugin_storage_key(&self, plugin: &str, key: &str) -> String {
-        let key = provider_storage_key(
-            self.agent_manager.agents().kind(),
-            self.agent_manager.agents().contract().get(),
-            plugin,
-            key,
-        );
+        let key = provider_storage_key(self.agent_manager.agents().kind(), plugin, key);
         scoped_plugin_storage_key_for_workspace(plugin, key, &get_workspace_path())
     }
 
     fn plugin_storage_value(&self, plugin: &str, key: &str) -> Option<&Value> {
-        let key = provider_storage_key(
-            self.agent_manager.agents().kind(),
-            self.agent_manager.agents().contract().get(),
-            plugin,
-            key,
-        );
+        let key = provider_storage_key(self.agent_manager.agents().kind(), plugin, key);
         plugin_storage_value_for_workspace(&self.preferences, plugin, key, &get_workspace_path())
     }
 
@@ -10054,12 +10024,13 @@ impl Editor {
                     needs_render |= self.panel_manager.set_text_panel_header_detail(&id, detail);
                 }
                 PluginRequest::AgentNewSession { cwd } => {
-                    self.start_agent_in_workspace(runtime, cwd, agent_trust::Start::New)
+                    self.start_interactive_agent(buffer, runtime, cwd, agent_trust::Start::New)
                         .await?;
                     needs_render = true;
                 }
                 PluginRequest::AgentResumeSession { cwd, session_id } => {
-                    self.start_agent_in_workspace(
+                    self.start_interactive_agent(
+                        buffer,
                         runtime,
                         cwd,
                         agent_trust::Start::Resume(session_id),
@@ -10072,7 +10043,8 @@ impl Editor {
                     session_id,
                     resume,
                 } => {
-                    self.start_agent_in_workspace(
+                    self.start_interactive_agent(
+                        buffer,
                         runtime,
                         cwd,
                         agent_trust::Start::Switch { session_id, resume },
@@ -17731,6 +17703,26 @@ impl Editor {
         TextPosition::new(last_line, self.length_for_line(last_line))
     }
 
+    fn reenter_terminal(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
+        terminal::enable_raw_mode()?;
+        self.terminal_active = true;
+        self.stdout
+            .execute(event::EnableMouseCapture)?
+            .execute(event::EnableFocusChange)?
+            .execute(event::EnableBracketedPaste)?
+            .execute(terminal::EnterAlternateScreen)?;
+        self.keyboard_protocol = crate::keyboard::KeyboardProtocol::start(
+            &mut self.stdout,
+            crate::keyboard::KeyboardPreference::Auto,
+        )?;
+        self.stdout
+            .execute(terminal::Clear(terminal::ClearType::All))?;
+        self.set_terminal_appearance(None);
+        crate::terminal_input::start_appearance_reports(&mut self.stdout)?;
+        self.invalidate_terminal_render_state(buffer);
+        Ok(())
+    }
+
     fn invalidate_terminal_render_state(&mut self, buffer: &mut RenderBuffer) {
         buffer.reset(
             self.size.0 as usize,
@@ -19281,9 +19273,9 @@ impl Editor {
                 self.set_legacy_message(message);
                 self.draw_commandline(buffer);
             }
-            Action::ConfirmAgentWorkspace { id, mode } => {
+            Action::ConfirmCodexWorkspace { id, allow } => {
                 *add_to_history = false;
-                Box::pin(self.confirm_agent_workspace(runtime, *id, *mode)).await?;
+                Box::pin(self.confirm_codex_workspace(runtime, *id, *allow)).await?;
             }
             Action::AgentNativeApproval { id, accept } => {
                 *add_to_history = false;
@@ -21746,22 +21738,7 @@ impl Editor {
                         self.cleanup()?;
                         let pid = Pid::from_raw(/*raw*/ 0);
                         signal::kill(pid, Signal::SIGSTOP)?;
-                        terminal::enable_raw_mode()?;
-                        self.terminal_active = true;
-                        self.stdout
-                            .execute(event::EnableMouseCapture)?
-                            .execute(event::EnableFocusChange)?
-                            .execute(event::EnableBracketedPaste)?
-                            .execute(terminal::EnterAlternateScreen)?;
-                        self.keyboard_protocol = crate::keyboard::KeyboardProtocol::start(
-                            &mut self.stdout,
-                            crate::keyboard::KeyboardPreference::Auto,
-                        )?;
-                        self.stdout
-                            .execute(terminal::Clear(terminal::ClearType::All))?;
-                        self.set_terminal_appearance(None);
-                        crate::terminal_input::start_appearance_reports(&mut self.stdout)?;
-                        self.invalidate_terminal_render_state(buffer);
+                        self.reenter_terminal(buffer)?;
                         self.render(buffer)?;
                     }
                     #[cfg(not(unix))]
@@ -27261,20 +27238,7 @@ impl Editor {
         }
         self.agent_manager
             .set_root(Some(PathBuf::from(snapshot.cwd.clone())));
-        self.restore_claude_mode(Path::new(&snapshot.cwd));
-        let compatible_history = snapshot
-            .agent_conversation
-            .as_ref()
-            .is_none_or(|conversation| {
-                conversation.backend != BackendKind::Claude
-                    || conversation.tool_contract_version
-                        == self.agent_manager.agents().contract().get()
-            });
-        if let Some(conversation) = snapshot
-            .agent_conversation
-            .clone()
-            .filter(|_| compatible_history)
-        {
+        if let Some(conversation) = snapshot.agent_conversation.clone() {
             self.agent_manager.restore_conversation(conversation);
         }
         if self.config.persist_inline_history.unwrap_or(true) {
@@ -27341,7 +27305,7 @@ impl Editor {
         if let Some(transcript) = snapshot
             .agent_transcript
             .as_ref()
-            .filter(|_| compatible_history && saved_backend == self.agent_manager.agents().kind())
+            .filter(|_| saved_backend == self.agent_manager.agents().kind())
         {
             let transcript_persisted = if let Err(error) = self.preferences.set_plugin_storage(
                 "agent",

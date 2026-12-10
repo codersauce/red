@@ -11687,69 +11687,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bundled_agent_refreshes_claude_history_after_the_first_workspace_choice() {
-        drain_requests();
-        let mut runtime = Runtime::new();
-        runtime.load_bundled_plugin("agent").await.unwrap();
-        agent_core_for(&runtime);
-        AGENT_CORE.with(|core| {
-            core.borrow_mut().pane = crate::editor::agent_pane_host::AgentPaneHost::new(
-                crate::agent_backend::ids::BackendKind::Claude,
-            );
-        });
-        runtime.execute_command("Agent").await.unwrap();
-        let PluginRequest::GetPluginStorage { request_id, .. } = ACTION_DISPATCHER.recv_request()
-        else {
-            panic!("expected initial prompt history");
-        };
-        runtime
-            .resolve_request(request_id, json!({"value":["native prompt"]}))
-            .await
-            .unwrap();
-        let composer = recv_agent_composer().0;
-        runtime
-            .notify_composer(composer, ComposerCallback::Submitted("follow up".into()))
-            .unwrap();
-        core_settle(&mut runtime).await;
-        drain_requests();
-
-        core_notify(
-            &mut runtime,
-            "agent:transcript_restored",
-            json!({"transcript":"You: earlier"}),
-        )
-        .await;
-        let request_id = collect_requests()
-            .into_iter()
-            .find_map(|request| match request {
-                PluginRequest::GetPluginStorage {
-                    key, request_id, ..
-                } if key == "prompt_history" => Some(request_id),
-                _ => None,
-            })
-            .expect("read the newly selected history");
-        runtime
-            .resolve_request(request_id, json!({"value":["earlier"]}))
-            .await
-            .unwrap();
-        drain_requests();
-        core_notify(
-            &mut runtime,
-            "agent:session_created",
-            json!({"session_id":"fresh"}),
-        )
-        .await;
-        let sent = sent_prompts(&collect_requests());
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].contains("You: earlier") && sent[0].ends_with("follow up"));
-        submit_agent_prompt(&mut runtime, "next").await;
-        assert!(collect_requests().iter().any(|request| matches!(request,
-            PluginRequest::SetPluginStorage { key, value, .. }
-            if key == "prompt_history" && value == &json!(["next", "follow up", "earlier"])
-        )));
-    }
-
-    #[tokio::test]
     async fn bundled_agent_plugin_bounds_history_preserves_text_and_ignores_picker_events() {
         drain_requests();
         let mut runtime = Runtime::new();

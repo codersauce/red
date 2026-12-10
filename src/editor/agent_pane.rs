@@ -759,7 +759,6 @@ impl AgentPaneLifecycle {
             }
             "agent:session_restore_failed" => self.restore_failed(session_id),
             "agent:transcript_restored" => {
-                self.set_transcript(text("transcript"));
                 self.archived_transcript_restored(!text("transcript").trim().is_empty());
                 Vec::new()
             }

@@ -20,36 +20,29 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
-        Self::with_native(false)
+        Self::configured(true)
     }
 
-    fn with_native(native_claude: bool) -> Self {
-        Self::configured(native_claude, true)
-    }
-
-    fn configured(native_claude: bool, trusted: bool) -> Self {
+    fn configured(trusted: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("claude");
         fs::write(&script, include_str!("tests/cli.py")).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let config = AgentConfig {
             backend: BackendKind::Claude,
-            native_claude,
+
             claude_command: Some(script.to_string_lossy().into()),
             ..Default::default()
         };
         let (tx, tools) = editor_tool_channel(4);
         let (codex, auxiliary) = open_scripted();
         let mut backend = ClaudeBackend::new(&config, EditorToolHost::new(tx), codex);
-        if trusted && native_claude {
-            backend.set_claude_mode(&dir.path().canonicalize().unwrap(), WorkspaceMode::Provider);
-        }
         backend.launch.locks = dir.path().join("locks");
         let user = dir.path().join("settings");
         fs::create_dir(&user).unwrap();
-        fs::write(user.join("settings.json"),json!({
-            "env":{"ANTHROPIC_API_KEY":"fixture-api-key"}, "hooks":{"SessionStart":["do not run"]}
-        }).to_string()).unwrap();
+        if trusted {
+            fs::write(user.join(".claude.json"),json!({"projects":{(dir.path().canonicalize().unwrap().to_str().unwrap()):{"hasTrustDialogAccepted":true}}}).to_string()).unwrap();
+        }
         backend.launch.config_dir = Some(user);
         Self {
             dir,
@@ -201,7 +194,7 @@ async fn rejecting_a_stop_does_not_revive_old_approvals() {
 }
 
 #[tokio::test]
-async fn claude_refuses_native_tools_and_isolates_a_lost_session() {
+async fn claude_refuses_disconnected_editor_and_isolates_a_lost_session() {
     let mut rig = Rig::new();
     let a = rig.open().await;
     let b = rig.open().await;
@@ -219,7 +212,7 @@ async fn claude_refuses_native_tools_and_isolates_a_lost_session() {
 
 #[tokio::test]
 async fn claude_reports_its_catalog_and_confirms_effort() {
-    let mut rig = Rig::with_native(true);
+    let mut rig = Rig::new();
     rig.backend.ensure(rig.dir.path()).unwrap();
     rig.backend.list_models(QueryId(1)).unwrap();
     assert!(
@@ -318,7 +311,7 @@ async fn claude_rejects_a_foreign_session_and_releases_the_process_on_close() {
 #[tokio::test]
 async fn claude_bash_requires_an_exact_one_shot_decision_and_reports_results() {
     use crate::agent_backend::types::{Activity, ToolStatus};
-    let mut rig = Rig::with_native(true);
+    let mut rig = Rig::new();
     let session = rig.open().await;
     for prompt in [
         "bash",
@@ -329,7 +322,7 @@ async fn claude_bash_requires_an_exact_one_shot_decision_and_reports_results() {
         "bash-override",
     ] {
         let turn = rig.prompt(&session, prompt);
-        if matches!(prompt, "bash" | "bash-error" | "bash-denied") {
+        if prompt != "bash-mismatch" {
             let call = rig.tool().await;
             assert_eq!(call.request.session_id, session);
             assert_eq!(call.request.turn, Some(turn));
@@ -337,7 +330,9 @@ async fn claude_bash_requires_an_exact_one_shot_decision_and_reports_results() {
                 matches!(call.request.call, EditorToolCall::ApproveNative { message } if message.contains("cargo test"))
             );
             call.response
-                .send(Ok(json!({"approved": prompt != "bash-denied"})))
+                .send(Ok(
+                    json!({"approved": matches!(prompt,"bash"|"bash-error")}),
+                ))
                 .unwrap();
         }
         assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
@@ -347,7 +342,7 @@ async fn claude_bash_requires_an_exact_one_shot_decision_and_reports_results() {
             if *t == turn && tool.tool_call_id == "cmd" && match prompt {
                 "bash" => tool.status == ToolStatus::Completed && tool.detail == "passed",
                 "bash-error" => tool.status == ToolStatus::Failed && tool.detail == "Exit code 7",
-                "bash-denied" => tool.status == ToolStatus::Cancelled,
+                "bash-denied" | "bash-background" | "bash-override" => tool.status == ToolStatus::Cancelled,
                 _ => tool.status == ToolStatus::Failed,
             })));
     }
@@ -356,7 +351,7 @@ async fn claude_bash_requires_an_exact_one_shot_decision_and_reports_results() {
 
 #[tokio::test]
 async fn stopping_claude_bash_expires_the_dialog_without_blocking_another_session() {
-    let mut rig = Rig::with_native(true);
+    let mut rig = Rig::new();
     let first = rig.open().await;
     let other = rig.open().await;
     let turn = rig.prompt(&first, "bash");
@@ -374,7 +369,7 @@ async fn stopping_claude_bash_expires_the_dialog_without_blocking_another_sessio
 #[tokio::test]
 async fn claude_provider_runs_automatic_commands_and_ask_mode_requests_a_decision() {
     use crate::agent_backend::types::{Activity, ToolStatus};
-    let mut rig = Rig::with_native(true);
+    let mut rig = Rig::new();
     let session = rig.open().await;
     let turn = rig.prompt(&session, "policy-denial");
     assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
@@ -390,11 +385,7 @@ async fn claude_provider_runs_automatic_commands_and_ask_mode_requests_a_decisio
         Event::Turn(TurnEvent { kind: TurnEventKind::Activity(Activity::ToolFinished(tool)), .. })
         if tool.status == ToolStatus::Completed && tool.detail == "/workspace")));
 
-    let mut rig = Rig::with_native(true);
-    rig.backend.set_claude_mode(
-        &rig.dir.path().canonicalize().unwrap(),
-        WorkspaceMode::AskEveryTime,
-    );
+    let mut rig = Rig::new();
     let session = rig.open().await;
     let turn = rig.prompt(&session, "bash-always");
     let call = rig.tool().await;
@@ -404,20 +395,11 @@ async fn claude_provider_runs_automatic_commands_and_ask_mode_requests_a_decisio
     ));
     call.response.send(Ok(json!({"approved":true}))).unwrap();
     assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
-
-    let mut rig = Rig::with_native(true);
-    rig.backend.set_claude_mode(
-        &rig.dir.path().canonicalize().unwrap(),
-        WorkspaceMode::EditorOnly,
-    );
-    let session = rig.open().await;
-    let turn = rig.prompt(&session, "normal");
-    assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
 }
 
 #[tokio::test]
 async fn model_discovery_cannot_authorize_a_native_claude_start_or_resume() {
-    let mut rig = Rig::configured(true, false);
+    let mut rig = Rig::configured(false);
     let cwd = rig.dir.path();
     rig.backend.ensure(cwd).unwrap();
     let saved = SavedSession {
@@ -428,14 +410,11 @@ async fn model_discovery_cannot_authorize_a_native_claude_start_or_resume() {
     };
     assert!(rig.backend.new_session(cwd, None).is_err());
     assert!(rig.backend.restore(cwd, &saved).is_err());
-    rig.backend
-        .set_claude_mode(cwd.parent().unwrap(), WorkspaceMode::Provider);
-    assert!(rig.backend.new_session(cwd, None).is_err());
 }
 
 #[tokio::test]
-async fn claude_retires_reused_approval_ids_and_rejects_permission_bypass() {
-    let mut rig = Rig::with_native(true);
+async fn claude_retires_reused_approval_ids_and_accepts_claude_bypass_mode() {
+    let mut rig = Rig::new();
     let session = rig.open().await;
     let turn = rig.prompt(&session, "bash-reused");
     assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
@@ -443,7 +422,5 @@ async fn claude_retires_reused_approval_ids_and_rejects_permission_bypass() {
         assert!(call.response.is_expired());
     }
     let turn = rig.prompt(&session, "bypass");
-    assert!(
-        matches!(rig.end(turn).await, TurnEnd::Failed(f) if f.cause == FailureCause::BackendLost)
-    );
+    assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
 }

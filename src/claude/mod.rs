@@ -1,4 +1,4 @@
-//! A restricted Claude Code process per full conversation. Inline assist and
+//! A Claude Code process per full conversation. Inline assist and
 //! commit generation retain their separate Codex worker and failure scope.
 
 mod history;
@@ -35,7 +35,6 @@ use crate::{
     agent_conversation::AGENT_TOOL_CONTRACT_VERSION,
     agent_tools::EditorToolHost,
     config::AgentConfig,
-    preferences::WorkspaceMode,
 };
 use launch::{Catalog, Launch, SETUP_TIMEOUT};
 use session::{Command, Session};
@@ -58,7 +57,6 @@ impl Drop for Worker {
 
 pub(crate) struct ClaudeBackend {
     launch: Launch,
-    trusted_root: Option<PathBuf>,
     host: EditorToolHost,
     root: Option<PathBuf>,
     workers: HashMap<SessionId, Worker>,
@@ -81,18 +79,10 @@ impl ClaudeBackend {
         auxiliary: Box<dyn AgentBackend>,
     ) -> Self {
         Self {
-            trusted_root: None,
-            launch: Launch {
-                mode: if config.native_claude {
-                    WorkspaceMode::Provider
-                } else {
-                    WorkspaceMode::EditorOnly
-                },
-                ..Launch::new(
-                    config.claude_command.as_deref(),
-                    config.allow_sensitive_paths,
-                )
-            },
+            launch: Launch::new(
+                config.claude_command.as_deref(),
+                config.allow_sensitive_paths,
+            ),
             host,
             auxiliary,
             root: None,
@@ -112,13 +102,15 @@ impl ClaudeBackend {
         resume: bool,
         model: Option<ModelSelection>,
     ) -> Result<(), AgentError> {
-        // Model discovery can initialize the backend before workspace trust.
-        // Bind the worker to the physical directory the user actually approved.
         let workspace = cwd.canonicalize().map_err(unavailable)?;
-        if self.launch.mode != WorkspaceMode::EditorOnly
-            && self.trusted_root.as_ref() != Some(&workspace)
+        if !self
+            .launch
+            .workspace_trusted(&workspace)
+            .map_err(unavailable)?
         {
-            return Err(unavailable("Claude requires trust for this workspace"));
+            return Err(unavailable(
+                "Claude Code has not trusted this workspace. No prompt was sent.",
+            ));
         }
         self.ensure(cwd)?;
         if self.workers.contains_key(&id) {
@@ -306,18 +298,8 @@ impl AgentBackend for ClaudeBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::Claude
     }
-    fn set_claude_mode(&mut self, root: &Path, mode: WorkspaceMode) {
-        if self.launch.mode != WorkspaceMode::EditorOnly {
-            self.trusted_root = Some(root.to_path_buf());
-            self.launch.mode = mode;
-        }
-    }
     fn contract(&self) -> ContractStamp {
-        ContractStamp::new(if self.launch.mode != WorkspaceMode::EditorOnly {
-            crate::agent_conversation::NATIVE_CLAUDE_CONTRACT
-        } else {
-            AGENT_TOOL_CONTRACT_VERSION
-        })
+        ContractStamp::new(AGENT_TOOL_CONTRACT_VERSION)
     }
     fn continuity(&self, saved: &SavedSession) -> Continuity {
         if saved.backend != self.kind()

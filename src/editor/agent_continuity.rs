@@ -275,78 +275,6 @@ const IDLE_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1
 const STREAMING_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl super::Editor {
-    pub(super) fn restore_claude_mode(&mut self, workspace: &Path) {
-        if self.agent_manager.agents().contract().get()
-            == crate::agent_conversation::NATIVE_CLAUDE_CONTRACT
-        {
-            if let Ok(root) = workspace.canonicalize() {
-                if let Some(mode) = self.preferences.claude_mode(&root) {
-                    self.apply_claude_mode(&root, mode);
-                }
-            }
-        }
-    }
-
-    pub(super) fn apply_claude_mode(
-        &mut self,
-        root: &Path,
-        mode: crate::preferences::WorkspaceMode,
-    ) {
-        self.agent_manager.agents_mut().set_claude_mode(root, mode);
-        if mode == crate::preferences::WorkspaceMode::EditorOnly {
-            // A first-time decision can arrive after startup selected the native store.
-            if let Some(store) = &mut self.agent_continuity {
-                if store.directory.ends_with("claude-native") {
-                    *store = ConversationStore::new(store.directory.with_file_name("claude"));
-                    self.agent_continuity_saved = None;
-                    self.agent_continuity_workspace = None;
-                    self.agent_continuity_adopted_age = None;
-                    self.agent_manager.discard_conversation();
-                }
-            }
-        }
-    }
-
-    /// The pane has already queued the first prompt by the time the user chooses
-    /// Editor only. Claim the old record just as at startup, but resume it now.
-    pub(super) async fn restore_editor_only_start(
-        &mut self,
-        runtime: &mut super::Runtime,
-        workspace: &Path,
-    ) -> anyhow::Result<bool> {
-        // An explicit :AgentNew starts without a prompt and must stay fresh.
-        let continuing = !self.agent_pane.snapshot().queued.is_empty();
-        if continuing {
-            if let Some(mut store) = self.agent_continuity.take() {
-                self.adopt_saved_agent_conversation(&mut store, workspace);
-                self.agent_continuity = Some(store);
-            }
-        }
-        let transcript = if let Some(conversation) = self.agent_manager.conversation() {
-            conversation.flat_transcript()
-        } else if continuing {
-            self.plugin_storage_value("agent", "transcript")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        } else {
-            String::new()
-        };
-        // Replace both the pane's cache and the recap used if resuming fails.
-        self.notify_agent(
-            runtime,
-            "agent:transcript_restored",
-            serde_json::json!({ "transcript": transcript }),
-        )
-        .await?;
-        if self.take_adopted_agent_conversation_age().is_some() {
-            // A pending restore dispatches one resume through the pane lifecycle.
-            self.restore_agent_plugin_state(runtime).await?;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     /// Saves the Agent pane's conversation per workspace and adopts the one an
     /// earlier editor saved here, so the next message continues that Codex thread.
     pub fn enable_agent_continuity(&mut self, directory: PathBuf) {
@@ -356,16 +284,6 @@ impl super::Editor {
                 directory.join("codex-native")
             }
             crate::agent_backend::ids::BackendKind::Codex => directory,
-            crate::agent_backend::ids::BackendKind::Claude if self.config.agent.native_claude => {
-                self.restore_claude_mode(&workspace);
-                if self.agent_manager.agents().contract().get()
-                    == crate::agent_conversation::NATIVE_CLAUDE_CONTRACT
-                {
-                    directory.join("claude-native")
-                } else {
-                    directory.join("claude")
-                }
-            }
             crate::agent_backend::ids::BackendKind::Claude => directory.join("claude"),
         };
         self.enable_agent_continuity_in(ConversationStore::new(directory), &workspace);
@@ -488,12 +406,7 @@ impl super::Editor {
     ) {
         let key = super::scoped_plugin_storage_key_for_workspace(
             "agent",
-            super::provider_storage_key(
-                conversation.backend,
-                conversation.tool_contract_version,
-                "agent",
-                "transcript",
-            ),
+            super::provider_storage_key(conversation.backend, "agent", "transcript"),
             workspace,
         );
         let kept = self

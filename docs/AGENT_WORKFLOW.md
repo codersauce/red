@@ -25,34 +25,19 @@ backend = "claude"
 
 `red --agent-check` checks the selected executable and version offline. Use
 `claude auth status` if a prompt fails to sign in. Red uses the CLI's login
-or inherited API credentials. Red remembers your choice for the exact workspace,
-separately from Codex. Escape cancels without granting trust.
+or inherited API credentials. Claude Code loads its usual settings,
+tools, hooks, and MCP servers. Configure these in Claude Code. Red passes
+through Claude's tool questions and does not set a permission mode. When
+a project needs trust, Claude opens its own setup screen in the terminal.
+Declining stops the session before Red sends the prompt.
 
-- **Claude permissions** (default) lets Claude Code run permitted Bash
-  commands automatically. Red shows the prompts Claude sends. A denied
-  command stays blocked.
-- **Ask every time** requests a prompt for all Bash commands, including
-  read-only commands. Existing ask-only trust grants keep this behavior.
-- **Editor only** disables Bash. You can also force this mode with
-  `red -c agent.native_claude=false` without changing the saved choice.
-
-Red uses restricted mode with the CLI's manual permission policy. It reads
-`apiKeyHelper`, `env` and `model` from the Claude user settings file. For
-Bash it also forwards Bash-specific `permissions.allow`, `ask` and `deny`
-rules. Ask every time omits user allows and requests a blanket Bash prompt.
-Red does not load project settings, user or project hooks, or plugins.
-Managed policy still applies and can override these rules. Red can only
-display prompts the CLI sends. Choose Editor only to prevent shell execution.
-
-Both Bash modes share native Claude history. Editor only retains earlier
-Claude transcripts and prompt history separately. Bash sees only saved files.
-Save pending edits before running tests. Bash can change files outside the
-workspace and Red undo. Follow previews edits made through Red's tools.
-The activity row shows command results.
+Follow shows edits made through Red. Native tools see saved files, and
+their changes are outside Red's undo history. Save pending changes before
+running tests. Expand Activity to see command results.
 
 - Press `Space A` or use `:Agent` to send a prompt. Use `:AgentModel` or
   `Alt-m` to choose a model and reasoning effort for this conversation.
-- Claude edits through Red. If a file contains your unsaved work, you can
+- For edits through Red in a buffer with unsaved work, you can
   apply the edit without saving, apply and save, or decline it.
 - Use `Ctrl-C` to stop. You can retry a refused stop. If Claude exits and
   reconnects, `:AgentRecover` shows choices for an interrupted reply.
@@ -530,7 +515,7 @@ the editor's revision and save rules. Editor-only and Native sessions keep
 separate conversation files. To return to a workspace conversation from
 Red 0.13.1, launch in editor-only mode.
 Inline assist and commit messages stay restricted. The Claude Code pane
-uses its own [workspace permission choice](#claude-code).
+uses [Claude Code’s own settings](#claude-code).
 
 **Save before running tests.** A command such as `cargo test` sees the
 saved workspace. Check the exit status above the reply and expand Activity

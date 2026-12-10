@@ -87,10 +87,10 @@ struct Actor {
     session: Session,
     process: Process,
     authorized: HashSet<String>,
-    bash_available: bool,
+    native_names: HashSet<String>,
     turn: Option<Running>,
     calls: JoinSet<ToolReply>,
-    bash: super::native::Bash,
+    native: super::native::NativeTools,
     model: ModelInfo,
 }
 
@@ -181,9 +181,9 @@ impl Session {
             model,
             turn: None,
             calls: JoinSet::new(),
-            bash: Default::default(),
+            native: Default::default(),
             authorized: HashSet::new(),
-            bash_available: false,
+            native_names: HashSet::new(),
         }
         .run(commands)
         .await
@@ -205,9 +205,9 @@ impl Actor {
                     None=>return Ok(()),
                 },
                 f=self.process.read()=>self.frame(f?).await?,
-                Some(answer)=self.bash.answers.join_next(), if !self.bash.answers.is_empty()=> {
+                Some(answer)=self.native.answers.join_next(), if !self.native.answers.is_empty()=> {
                     if let Ok((id, approved)) = answer {
-                        if let Some(response) = self.bash.answer(&id, approved) {
+                        if let Some(response) = self.native.answer(&id, approved) {
                             self.process.write(response).await?;
                         }
                     }
@@ -299,7 +299,7 @@ impl Actor {
         };
         turn.cancelled.store(true, Ordering::Relaxed);
         turn.offered.clear();
-        self.bash.stop();
+        self.native.stop();
         let nonce = uuid::Uuid::new_v4().to_string();
         self.process
             .control(&nonce, json!({"subtype":"interrupt","cancel_queued":true}))
@@ -365,7 +365,7 @@ impl Actor {
         };
         turn.cancelled.store(true, Ordering::Relaxed);
         self.calls.shutdown().await;
-        for tool in std::mem::take(&mut self.bash).unfinished() {
+        for tool in std::mem::take(&mut self.native).unfinished() {
             self.session
                 .emit(
                     turn.id,
@@ -388,7 +388,7 @@ impl Actor {
         match tag {
             "control_cancel_request" => {
                 if let Some(id) = f["request_id"].as_str() {
-                    self.bash.cancel(id);
+                    self.native.cancel(id);
                 }
                 return Ok(());
             }
@@ -396,13 +396,14 @@ impl Actor {
             "control_request" => return self.control(&f).await,
             "system" if f["subtype"] == "init" => {
                 self.process.validate(&f, self.session.id.as_str())?;
-                // A global deny can remove Bash from the advertised catalog.
-                self.bash_available = self.process.native
-                    && f["tools"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|tool| tool == "Bash");
+                self.native_names = f["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|name| !name.starts_with("mcp__"))
+                    .map(str::to_owned)
+                    .collect();
                 self.authorized = f["tools"]
                     .as_array()
                     .unwrap()
@@ -441,14 +442,16 @@ impl Actor {
                 turn.accepted = true;
                 self.session.emit(turn.id, TurnEventKind::Accepted).await?;
             }
-            "user" if turn.accepted && self.process.native && f["isReplay"] != true => {
+            "user" if turn.accepted && f["isReplay"] != true => {
                 for block in f["message"]["content"].as_array().into_iter().flatten() {
                     if block["type"] == "tool_result" {
-                        if let Some(tool) = self.bash.finish(
+                        if let Some(id) = block["tool_use_id"].as_str() {
+                            turn.offered.remove(id);
+                        }
+                        if let Some(tool) = self.native.finish(
                             block,
                             f["tool_use_result"]["interrupted"] == true || turn.interrupt.is_some(),
                         ) {
-                            turn.offered.remove(&tool.tool_call_id);
                             self.session
                                 .emit(
                                     turn.id,
@@ -501,8 +504,12 @@ impl Actor {
                         if turn.seen.insert(id.to_string())
                             && serde_json::to_vec(block)?.len() <= TOOL_CONTENT_BYTES
                         {
-                            if self.bash_available && block["name"] == "Bash" {
-                                if let Some(tool) = self.bash.start(id, &block["input"]) {
+                            let name = block["name"].as_str().unwrap_or_default();
+                            if self.native_names.contains(name) {
+                                if let Some(tool) =
+                                    self.native
+                                        .start(id, name, &block["input"], &self.session.cwd)
+                                {
                                     self.session
                                         .emit(
                                             turn.id,
@@ -551,12 +558,11 @@ impl Actor {
         let request = &f["request"];
         // A reused control ID must never let a late answer approve another request.
         if let Some(id) = f["request_id"].as_str() {
-            self.bash.cancel(id);
+            self.native.cancel(id);
         }
         if request["subtype"] == "can_use_tool" {
             if let Some(turn) = self.turn.as_mut().filter(|t| {
-                self.bash_available
-                    && t.accepted
+                t.accepted
                     && !self.authorized.is_empty()
                     && !t.cancelled.load(Ordering::Relaxed)
                     && f["parent_tool_use_id"].is_null()
@@ -567,12 +573,12 @@ impl Actor {
                         .is_none_or(|v| v == &t.id.to_string())
             }) {
                 let id = request["tool_use_id"].as_str().unwrap_or_default();
-                if let Some(offer) = turn.offered.remove(id) {
+                if let Some(offer) = turn.offered.get(id) {
                     if self
-                        .bash
+                        .native
                         .ask(
                             f,
-                            &offer,
+                            offer,
                             &self.session.cwd,
                             self.session.host.clone(),
                             self.session.id.to_string(),

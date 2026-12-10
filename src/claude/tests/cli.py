@@ -14,25 +14,14 @@ def arg(key):
     return args[args.index(key) + 1]
 
 
-native = os.environ["CLAUDE_CODE_ENTRYPOINT"] == "red-native"
-assert arg("--tools") == ("Bash" if native else "")
-assert arg("--permission-mode") == ("manual" if native else "dontAsk")
-assert "Bash" not in arg("--allowedTools")
+native = "--no-session-persistence" not in args
+assert os.environ["CLAUDE_CODE_ENTRYPOINT"] == "red"
+assert arg("--permission-prompt-tool") == "stdio"
+assert not {"--permission-mode", "--settings", "--allowedTools", "--dangerously-skip-permissions"} & set(args)
 if native:
-    assert arg("--permission-prompt-tool") == "stdio"
-    assert "--session-id" in args or "--resume" in args
-assert {"--strict-mcp-config", "--restricted", "--disable-slash-commands",
-        "--replay-user-messages", "--include-partial-messages"} <= set(args)
-assert native or os.environ["CLAUDE_CODE_ENTRYPOINT"] == "red"
-assert "mcp__red__write_file" in arg("--allowedTools").split(",")
-if "--settings" in args:
-    with open(arg("--settings")) as f:
-        settings = json.load(f)
-    if native:
-        rules = settings.pop("permissions", {})
-        assert rules in ({}, {"ask": ["Bash"]})
-    assert not (settings.keys() - {"model", "env", "apiKeyHelper"})
-    assert "fixture-api-key" not in " ".join(args)
+    assert not {"--tools", "--restricted", "--strict-mcp-config", "--disable-slash-commands"} & set(args)
+else:
+    assert "--restricted" in args
 
 session = (arg("--resume") if "--resume" in args else
            arg("--session-id") if "--session-id" in args else "")
@@ -104,20 +93,18 @@ for line in sys.stdin:
             tools.append("Bash")
         frame("system", subtype="init", model=model, tools=tools,
               permissionMode="bypassPermissions" if prompt == "bypass" else "default",
-              mcp_servers=[dict(name="red", source="sdk", status="connected")],
+              mcp_servers=[dict(name="red", source="sdk", status="failed" if prompt=="unsafe" else "connected")],
               capabilities=["interrupt_receipt_v1", "interrupt_cancel_queued_v1"])
         frame("user", isReplay=True, uuid=turn)
         if prompt in ["automatic", "policy-denial"]:
             denied = prompt == "policy-denial"
-            assert native and not rules
+            assert native
             frame("assistant", user_message_uuid=turn, message=dict(content=[
                 dict(type="tool_use", id="auto", name="Bash", input=dict(command="pwd"))]))
             frame("user", message=dict(content=[dict(type="tool_result", tool_use_id="auto",
                   is_error=denied, content="Permission denied" if denied else "/workspace")]))
             result()
         elif prompt.startswith("bash"):
-            if prompt == "bash-always":
-                assert rules == {"ask": ["Bash"]}
             payload = dict(command="cargo test")
             if prompt == "bash-background":
                 payload["run_in_background"] = True
@@ -136,7 +123,7 @@ for line in sys.stdin:
             write_call("original", mismatch=prompt=="mismatch")
         elif prompt == "crash":
             sys.exit(1)
-        elif prompt == "normal":
+        elif prompt in ["normal","bypass"]:
             frame("stream_event", event=dict(delta=dict(type="text_delta", text="Done")))
             result()
         elif prompt == "api-error":

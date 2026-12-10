@@ -36,7 +36,6 @@ pub const AGENT_TOOL_CONTRACT_VERSION: u32 = 2;
 /// The execution environment is fixed when the thread starts. Reserve the
 /// high bit so native threads cannot resume with an editor-only policy.
 pub(crate) const NATIVE_CODEX_CONTRACT: u32 = AGENT_TOOL_CONTRACT_VERSION | (1 << 31);
-pub(crate) const NATIVE_CLAUDE_CONTRACT: u32 = AGENT_TOOL_CONTRACT_VERSION | (1 << 30);
 
 /// Maximum source annotations retained with one Agent conversation.
 pub const MAX_AGENT_ANNOTATIONS: usize = 512;

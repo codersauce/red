@@ -88,7 +88,8 @@ fn message_text(content: &Value) -> String {
 }
 
 fn belongs_to(line: &Value, cwd: &Path, id: &str, entrypoint: &str) -> bool {
-    line["entrypoint"] == entrypoint
+    (line["entrypoint"] == entrypoint
+        || (entrypoint == "red" && line["entrypoint"] == "red-native"))
         && line["sessionId"] == id
         && line["cwd"].as_str().is_some_and(|v| {
             Path::new(v) == cwd || Path::new(v) == Path::new(&display_workspace(cwd))
@@ -385,7 +386,7 @@ mod tests {
             .unwrap();
             if entrypoint == "red" && cwd == "example-workspace" {
                 good = id;
-            } else {
+            } else if entrypoint != "red-native" {
                 assert!(read(tmp.path(), root, &id, "red").is_err());
             }
         }
@@ -404,8 +405,8 @@ mod tests {
             1
         );
         let page = sessions(tmp.path(), query, "red").unwrap();
-        assert_eq!(page.sessions.len(), 1);
-        assert_eq!(page.sessions[0].id, good);
+        assert_eq!(page.sessions.len(), 2);
+        assert!(page.sessions.iter().any(|item| item.id == good));
         let history = read(tmp.path(), root, &good, "red").unwrap();
         assert_eq!(history.turns[0].id.as_deref(), Some("id"));
         assert_eq!(
