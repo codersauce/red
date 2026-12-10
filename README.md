@@ -225,7 +225,7 @@ save ordinary edits to clean files and ask before saving your unsaved work.
 Queue follow-ups, resume earlier conversations or follow links to review
 comments in your code.
 
-Starting with the release after 0.13.1, Red defaults to **Native** Codex.
+Red 0.14.0 defaults to **Native** Codex.
 Red asks you to trust the workspace before its first Native session.
 Once approved, Codex can run commands such as `cargo test` under its
 configured policy, sometimes without asking again. Commands and native

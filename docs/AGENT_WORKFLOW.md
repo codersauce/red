@@ -56,7 +56,7 @@ for the protocol, history limits and safety decisions.
 
 Red launches the installed Codex CLI as an app-server and speaks its JSONL
 protocol directly. There is no ACP client, adapter, or companion executable.
-Starting with the release after 0.13.1, the pane defaults to **Native** Codex.
+Starting with Red 0.14.0, the pane defaults to **Native** Codex.
 Read [Choosing execution access](#choosing-execution-access) before trusting
 a project or to keep using editor tools only.
 

@@ -1,44 +1,44 @@
 schema_version = 1
 version = "0.14.0"
-headline = "Helix jumps you can return from"
-summary = "Red v0.13.1 fixes the Helix jumplist: jumps made through the editor now land on it, so Ctrl-o and Ctrl-i take you back and forth in Helix mode. Plugin authoring skills also install for Claude Code."
+headline = "Run tests with Claude Code and Codex inside Red"
+summary = "Ask Claude Code or Codex to run a failing test, fix the bug and run it again. Expand Activity to see the command output, or turn on Follow to watch edits as they happen in Red."
 website = "https://github.com/codersauce/red/releases/latest"
 
-x_post = """{launch}. In Helix mode, Ctrl-o now returns from goto definition, references, pickers, links, :goto and buffer switches, not only from manual Ctrl-s saves.
+x_post = """{launch}. Ask Claude Code or Codex to run your tests, fix a failure and rerun them inside Red. Follow the edits and review the results without leaving the editor.
 
 {url}"""
-bluesky_post = """{launch}. Helix mode now records editor jumps on its jumplist, so Ctrl-o and Ctrl-i return from goto definition, references, pickers, links, :goto and buffer switches.
+bluesky_post = """{launch}. Claude Code and Codex can run tests inside Red. Watch edits with Follow and expand Activity to see the results.
 
 {url}"""
 
 [[stories]]
-id = "helix-jumplist"
-title = "Return from jumps in Helix mode"
-summary = "Helix mode now records jumps made through the editor: goto definition and references, picker selections, g., ]d and [d, syntax motions, :goto, Markdown links (including links that open in a link pane) and buffer switches. Ctrl-o and Ctrl-i move back and forth through them, as in Helix, without a manual Ctrl-s first. A jump that leaves the cursor in place adds nothing, and opening a location in a split records the jump on the pane that moved."
-status = "improved"
-pull_requests = [480]
+id = "claude-code-commands"
+title = "Run commands with Claude Code"
+summary = "Start Red with red -c agent.backend=claude and press Space A to ask Claude Code to run your tests. Red uses your installed Claude Code CLI, including its tools, hooks and permission settings. Expand Activity to inspect command output."
+status = "new"
+pull_requests = [487]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "plugin-skills-claude-code"
-title = "Plugin authoring skills for Claude Code"
-summary = "red plugin skill setup now installs the Red plugin authoring, porting and usage skills for Claude Code as well as Codex when Claude Code is set up, and the guides cover the API details that most often cost time."
+id = "native-codex"
+title = "Run Codex commands in trusted workspaces"
+summary = "Native Codex is now the default. Red asks for workspace trust before the first native session. Commands follow your Codex policy and can change files outside editor undo. For editor-only sessions, set native_codex = false under [agent]."
+status = "new"
+pull_requests = [486]
+channels = ["github", "discord", "x", "bluesky", "in_app"]
+
+[[stories]]
+id = "follow-edits"
+title = "Follow edits without losing your place"
+summary = "Press Alt-f to follow edits made through Red without moving your cursor. Jump to edited lines from Changes or use :AgentHistory to review and revert editor edits. Native tools work on saved files outside that history."
 status = "improved"
-pull_requests = [477]
+pull_requests = [486]
 channels = ["github", "discord", "in_app"]
 
 [[stories]]
-id = "package-license-notices"
-title = "License notices in Linux packages"
-summary = "The AUR, DEB and RPM packages now install every third-party notice shipped in the release archives, including the MPL-2.0 notice for the embedded Helix queries."
-status = "improved"
-pull_requests = [476]
-channels = ["github"]
-
-[[stories]]
-id = "serde-json-advisories"
-title = "serde_json security update"
-summary = "Red now builds with serde_json 1.0.157, which fixes RUSTSEC-2026-0649 (RawValue deserialized from a Map skipped JSON validation) and RUSTSEC-2026-0650 (a stack overflow when parsing a Value from untrusted input)."
-status = "improved"
-pull_requests = [481]
-channels = ["github"]
+id = "neotree-file-workspace"
+title = "Open the file tree for another project"
+summary = "When the current file belongs to another project, use :NeoTreeFileWorkspace to reveal it in that project’s tree. Ctrl-e still opens the session tree."
+status = "new"
+pull_requests = [485]
+channels = ["github", "discord", "in_app"]

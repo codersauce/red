@@ -14,11 +14,6 @@ All notable changes to Red are documented in this file.
 
 - **packaging:** Bump Scoop and AUR to v0.13.1 ([#483](https://github.com/codersauce/red/issues/483)) ([1ca5b15](https://github.com/codersauce/red/commit/1ca5b15e9ffe9b3a0453e899ef3b98a250844c1e))
 
-## Unreleased
-
-- **Agent** — Native Codex is on by default. Red asks before the first native session in a workspace. Commands follow Codex permissions and may change files outside editor undo. Set `native_codex = false` under `[agent]` to keep editor-only execution and resume earlier editor-only conversations.
-- **Agent** — Review saved and unsaved changes by file, jump to edited lines, and toggle Follow without moving your editing cursor.
-
 ## [0.13.1](https://github.com/codersauce/red/compare/v0.13.0...v0.13.1)
 
 ### Features
