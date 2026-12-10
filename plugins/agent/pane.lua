@@ -297,6 +297,14 @@ function M.ensure_conversation_panel()
             composer = { placeholder = "Ask a follow-up…", rows = 3 },
             header_actions = {
                 {
+                    id = "agent_follow",
+                    key = "Alt-f",
+                    label = "Follow",
+                    compact_label = "Follow",
+                    description = "Toggle the agent edit preview",
+                    show_in_header = true,
+                },
+                {
                     id = "sessions",
                     key = "Alt-s",
                     label = "sessions",
@@ -330,7 +338,7 @@ function M.ensure_conversation_panel()
                 },
             },
         })
-        -- Listed under the composer; only closing stays in the header.
+        -- Keep Follow and Close available while the composer has focus.
         red.state.panel_created = true
         if #red.state.prompt_history > 0 then
             M.sync_text_panel_prompt_history()

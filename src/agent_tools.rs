@@ -203,6 +203,9 @@ pub enum EditorActionName {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditorToolCall {
+    /// A provider request. Never exposed as a model-callable editor tool.
+    #[serde(skip)]
+    ApproveNative { message: String },
     /// Read installed Lua SDK help, recipes or workflow guidance.
     PluginHelp { query: String },
     /// Validate a workspace Lua package in a disposable worker.
@@ -371,7 +374,10 @@ impl EditorToolCall {
 
     /// File writes may wait for the user to decide what happens to unsaved changes.
     pub fn may_wait_for_user(&self) -> bool {
-        matches!(self, Self::WriteFile { .. } | Self::ApplyEdits { .. })
+        matches!(
+            self,
+            Self::ApproveNative { .. } | Self::WriteFile { .. } | Self::ApplyEdits { .. }
+        )
     }
 
     /// LSP calls retain their response while the editor continues polling servers.
@@ -390,6 +396,7 @@ impl EditorToolCall {
     /// Formats a bounded user-facing description of the in-progress call.
     pub fn activity_title(&self) -> String {
         match self {
+            Self::ApproveNative { .. } => "Waiting for approval".to_string(),
             Self::LspStatus { path } => format!("Inspecting language server for {path}"),
             Self::LspDiagnostics { .. } => "Reading language-server diagnostics".to_string(),
             Self::LspPrepareRename { path, .. } => format!("Checking rename in {path}"),
@@ -596,13 +603,6 @@ pub struct PendingEditorTool {
     pub request: EditorToolRequest,
     /// One-shot result channel back to the Codex worker.
     pub response: EditorToolReply,
-}
-
-/// Completed editor tool held briefly so its visible result can be followed.
-#[derive(Debug)]
-pub struct PendingEditorToolResponse {
-    pub response: EditorToolReply,
-    pub result: Result<Value, String>,
 }
 
 /// Create the bounded editor-tool request channel owned by one editor instance.

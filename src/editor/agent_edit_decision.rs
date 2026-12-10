@@ -50,6 +50,7 @@ pub(super) struct PendingAgentEditDecision {
 pub(super) struct AgentEditDecisions {
     choices: HashMap<(String, PathBuf), AgentEditAnswer>,
     pending: Option<PendingAgentEditDecision>,
+    approval: Option<(uuid::Uuid, PendingEditorTool)>,
 }
 
 impl AgentEditDecisions {
@@ -66,11 +67,75 @@ impl AgentEditDecisions {
     }
 
     pub(super) fn is_waiting(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.approval.is_some()
     }
 }
 
 impl Editor {
+    pub(super) fn hold_native_approval(&mut self, tool: PendingEditorTool) {
+        self.agent_edit_decisions.approval = Some((uuid::Uuid::new_v4(), tool));
+    }
+
+    pub(super) fn answer_native_approval(&mut self, id: uuid::Uuid, accept: bool) {
+        if let Some((_, tool)) = self
+            .agent_edit_decisions
+            .approval
+            .take_if(|(current, _)| *current == id)
+        {
+            let accept = accept
+                && self
+                    .agent_manager
+                    .tool_is_live(&tool.request, &tool.response);
+            let _ = tool.response.send(Ok(json!({"approved": accept})));
+        }
+    }
+
+    fn service_native_approval(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
+        const TITLE: &str = "Codex approval";
+        let Some((id, tool)) = self.agent_edit_decisions.approval.as_ref() else {
+            return Ok(());
+        };
+        if !self
+            .agent_manager
+            .tool_is_live(&tool.request, &tool.response)
+        {
+            self.answer_native_approval(*id, false);
+            if self
+                .current_dialog
+                .as_ref()
+                .is_some_and(|d| d.shortcut_context() == TITLE)
+            {
+                self.current_dialog = None;
+                self.render(buffer)?;
+            }
+            return Ok(());
+        }
+        if self.current_dialog.is_some()
+            || self
+                .last_user_input_at
+                .is_some_and(|at| at.elapsed() < TYPING_PAUSE)
+        {
+            return Ok(());
+        }
+        let EditorToolCall::ApproveNative { message } = &tool.request.call else {
+            return Ok(());
+        };
+        let action = |accept| Action::AgentNativeApproval { id: *id, accept };
+        let dialog = Confirmation::new_choices(
+            self,
+            TITLE,
+            message,
+            vec![
+                ConfirmationChoice::new("Decline", Some('n'), action(false)),
+                ConfirmationChoice::new("Allow once", None, action(true)),
+            ],
+            0,
+            0,
+        );
+        self.current_dialog = Some(Box::new(dialog));
+        self.render(buffer)
+    }
+
     /// Records that the user typed, so an unprompted question can wait for a pause.
     pub(super) fn note_user_input(&mut self) {
         self.last_user_input_at = Some(Instant::now());
@@ -210,6 +275,9 @@ impl Editor {
         &mut self,
         render_buffer: &mut RenderBuffer,
     ) -> anyhow::Result<()> {
+        if self.agent_edit_decisions.approval.is_some() {
+            return self.service_native_approval(render_buffer);
+        }
         let ours_open = self.agent_decision_dialog_open();
         if self.pending_agent_edit_generation().is_none() {
             if ours_open {

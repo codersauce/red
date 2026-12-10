@@ -219,18 +219,23 @@ versioned behavior contract.
 
 ### The full Agent workspace
 
-1. **Ask.** Press `Space A`; Red provides a bounded source excerpt, current
-   selection, relevant diagnostics, and authoritative unsaved buffer contents.
-2. **Work through the editor.** The agent reads and changes files through
-   Red's workspace-confined, revision-checked editor tools. Agent edits are
-   attributed to their conversation and **saved to disk** through Red.
-3. **Keep the conversation.** Follow tool progress, queue another request, and
-   resume the same conversation without losing editor context. Source-linked
-   annotations turn explanations into navigable code walkthroughs.
+Press `Space A` to ask about your selection or request a change. Red's editor
+tools can read unsaved work and check the file revision before editing. They
+save ordinary edits to clean files and ask before saving your unsaved work.
+Queue follow-ups, resume earlier conversations or follow links to review
+comments in your code.
 
-File-tool playback is optional and disabled by default; set
-`[agent] follow_tool_calls = true` to reveal each target and pause before the
-operation. Full Agent writes still save to disk.
+Starting with the release after 0.13.1, Red defaults to **Native** Codex.
+Red asks you to trust the workspace before its first Native session.
+Once approved, Codex can run commands such as `cargo test` under its
+configured policy, sometimes without asking again. Commands and native
+patches work on disk, outside Red's edit history.
+To keep editor tools only, set `native_codex = false` under `[agent]` in
+your Red configuration.
+
+Click **Follow** or press `Alt-f` to watch editor edits without changing
+permissions or moving your cursor. **Changes** links to edited lines.
+`:AgentHistory` shows the editor transactions you can review or revert.
 
 ### Focused inline assistance
 

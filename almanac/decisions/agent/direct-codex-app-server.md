@@ -17,7 +17,7 @@ sources:
     path: docs/AGENT_WORKFLOW.md
 ---
 
-Red's accepted agent integration decision is to speak directly to the installed Codex CLI through `codex app-server --stdio`. ADR 0003 supersedes the earlier ACP foundation and removes the ACP client, generic ACP adapters, OpenAI Responses companion, and Codex ACP translation companion from the supported workflow [@adr-0003]. The consequence for future agent work is narrow but important: Red owns the app-server process, JSONL framing, threads, turns, cancellation, request correlation, and dynamic-tool dispatch, while Codex runs read-only with native approvals denied [@adr-0003] [@codex].
+Red speaks directly to the installed Codex CLI through `codex app-server --stdio`. ADR 0003 removed the ACP client and companion processes. Red owns framing, session and turn lifecycle, cancellation and dynamic-tool dispatch [@adr-0003] [@codex].
 
 ## Status
 
@@ -33,9 +33,9 @@ ADR 0001 therefore made provider qualification a gate: Phase 2 had to either sel
 
 ## Decision
 
-Red integrates directly with `codex app-server --stdio` and supports one agent backend [@adr-0003]. Red no longer ships or supports ACP adapters or companion executables for the agent path [@adr-0003]. The app-server worker in `src/codex/mod.rs` launches Codex with `app-server --stdio`, disables apps, connectors, plugins, and remote plugins, initializes with experimental app-server capability enabled, verifies authentication through `account/read`, starts ephemeral threads, and submits turns with read-only sandboxing, no execution environments, and `approvalPolicy = "never"` [@codex].
+ADR 0003 originally limited Red to Codex and denied native execution. The direct integration remains. Red now also supports Claude Code in the Agent pane [@adr-0003] [@workflow].
 
-The current implementation keeps Red-owned dynamic tools as the only supported write path [@workflow] [@codex]. Codex receives dynamic tool definitions and base instructions telling it to use Red's read and editor tools rather than a shell or native patch tool; successful full-agent edits update Red's visible buffer and are saved to disk through the editor [@codex]. Native file-change, command-execution, and permission approval requests are declined or reduced to empty permissions at the app-server boundary [@codex].
+Native Codex is the default after workspace approval. Codex applies its configured execution policy. Set `agent.native_codex = false` to retain editor-only sessions. Only Red's editor tools participate in attributed undo history [@workflow] [@codex].
 
 ## Consequences
 
@@ -43,4 +43,4 @@ Release archives contain one `red` binary, while users install and authenticate 
 
 The architecture is simpler in process count and product surface, but tighter in protocol dependency. ADR 0003 states that Codex dynamic tools are experimental, Red requires Codex CLI 0.144.1 or newer, opts into the experimental app-server capability, and fails closed if the required contract is unavailable [@adr-0003]. The app-server implementation follows that by enabling experimental API capability during initialization and relying on direct protocol methods such as `thread/start`, `turn/start`, and app-server item notifications [@codex].
 
-Future work on agent behavior should extend the direct [Codex App-Server Workflow](../../architecture/agent/codex-app-server-workflow) rather than reintroducing a generic backend selector. A new transport or backend would need a fresh decision because ADR 0003 intentionally removed backend and API-key setup choices in favor of one Codex app-server integration [@adr-0003].
+See [Codex App-Server Workflow](../../architecture/agent/codex-app-server-workflow) for the current execution policy.

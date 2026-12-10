@@ -19,7 +19,7 @@ sources:
 
 # Inspect Agent History
 
-Use this guide after inline assist or the full Agent workflow has changed a buffer and you need to inspect what Codex did. Full-agent edits are followed, revision-checked, applied as agent-origin transactions, and saved through Red, while inline replacements are agent-origin transactions that remain unsaved until the user saves [@workflow] [@editor]. `:AgentHistory` is the operational view for those transactions.
+Use `:AgentChanges` to jump to a recent editor edit and `:AgentHistory` to inspect or revert a recorded transaction. Editor tool writes and inline replacements have attribution even with Follow off. Native command and patch writes fall outside this history [@workflow] [@editor].
 
 ## Open The History Workspace
 
@@ -29,7 +29,7 @@ Run:
 :AgentHistory
 ```
 
-The bundled agent plugin registers `AgentHistory` with the alias `transactions`, opens a workspace titled `Attributed edit history`, requests `EditHistory`, and renders up to 500 transaction rows [@agent-plugin]. Rows whose origin kind is `agent` show the originating session and turn id on the right side of the workspace [@agent-plugin].
+The bundled plugin opens the Edit history workspace for transactions in open files. Agent rows show the turn when available [@agent-plugin].
 
 ## Inspect A Transaction
 

@@ -151,7 +151,7 @@ impl AgentBackend for ScriptedBackend {
     }
 
     fn contract(&self) -> ContractStamp {
-        ContractStamp::new(1)
+        ContractStamp::new(crate::agent_conversation::AGENT_TOOL_CONTRACT_VERSION)
     }
 
     fn continuity(&self, saved: &SavedSession) -> Continuity {
@@ -774,7 +774,9 @@ mod tests {
             model: None,
             backend: BackendKind::Codex,
             session: sid("old"),
-            contract: Some(ContractStamp::new(1)),
+            contract: Some(ContractStamp::new(
+                crate::agent_conversation::AGENT_TOOL_CONTRACT_VERSION,
+            )),
         };
         let query = SessionQuery {
             cwd: cwd.clone(),
@@ -991,7 +993,10 @@ mod tests {
     fn continuity_rejoins_only_the_stamp_the_backend_writes() {
         let (backend, _script) = ScriptedBackend::new();
         assert_eq!(backend.kind(), BackendKind::Codex);
-        assert_eq!(backend.contract(), ContractStamp::new(1));
+        assert_eq!(
+            backend.contract(),
+            ContractStamp::new(crate::agent_conversation::AGENT_TOOL_CONTRACT_VERSION)
+        );
 
         let saved = |contract| SavedSession {
             model: None,
@@ -1000,13 +1005,17 @@ mod tests {
             contract,
         };
         assert_eq!(
-            backend.continuity(&saved(Some(ContractStamp::new(1)))),
+            backend.continuity(&saved(Some(ContractStamp::new(
+                crate::agent_conversation::AGENT_TOOL_CONTRACT_VERSION
+            )))),
             Continuity::Rejoin
         );
         for stamp in [
             None,
             Some(ContractStamp::new(0)),
-            Some(ContractStamp::new(2)),
+            Some(ContractStamp::new(
+                crate::agent_conversation::NATIVE_CODEX_CONTRACT,
+            )),
         ] {
             assert_eq!(backend.continuity(&saved(stamp)), Continuity::Fork);
         }
@@ -1043,7 +1052,10 @@ mod tests {
         assert_turn_discipline(&events);
         assert_eq!(script.pending(), 0);
         assert_eq!(backend.kind(), BackendKind::Codex);
-        assert_eq!(backend.contract(), ContractStamp::new(1));
+        assert_eq!(
+            backend.contract(),
+            ContractStamp::new(crate::agent_conversation::AGENT_TOOL_CONTRACT_VERSION)
+        );
         assert!(backend.is_running());
     }
 
@@ -1105,7 +1117,9 @@ mod tests {
             model: None,
             backend: BackendKind::Codex,
             session: session.clone(),
-            contract: Some(ContractStamp::new(1)),
+            contract: Some(ContractStamp::new(
+                crate::agent_conversation::AGENT_TOOL_CONTRACT_VERSION,
+            )),
         };
 
         backend.ensure(&cwd).unwrap();

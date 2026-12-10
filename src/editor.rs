@@ -16,9 +16,12 @@
 //! model.
 
 mod agent_annotations;
+mod agent_changes;
 mod agent_commands;
 mod agent_continuity;
 mod agent_edit_decision;
+mod agent_follow;
+mod agent_trust;
 use agent_edit_decision::{AgentEditAnswer, AgentWrite};
 mod agent_lsp;
 mod save;
@@ -170,7 +173,7 @@ use crate::{
     agent_tools::{
         apply_text_edits, editor_tool_channel, utf16_byte_offset, EditorActionName,
         EditorOpenTarget, EditorSelectionKind, EditorToolCall, EditorToolHost, EditorToolReply,
-        EditorToolRequest, PendingEditorTool, PendingEditorToolResponse, MAX_AGENT_READ_BYTES,
+        EditorToolRequest, PendingEditorTool, MAX_AGENT_READ_BYTES,
     },
     buffer::{Buffer, BufferId, ExternalFileChange, SearchMatch, SyntaxSelection},
     clipboard::{ClipboardProvider, CopyOutcome, DisabledClipboardProvider, SessionClipboard},
@@ -1713,6 +1716,8 @@ pub struct Editor {
     agent_manager: agent_manager::AgentManager,
     /// Agent writes waiting for, and answers about, the user's unsaved changes.
     agent_edit_decisions: agent_edit_decision::AgentEditDecisions,
+    agent_follow: agent_follow::Follow,
+    pending_native_start: Option<agent_trust::PendingStart>,
     /// Last key or paste, so unprompted questions wait for a pause in typing.
     last_user_input_at: Option<Instant>,
     /// Readable diffs of recent agent transactions for `:AgentHistory`.
@@ -3747,6 +3752,8 @@ impl Editor {
             agent_pane: agent_pane_host::AgentPaneHost::new(config.agent.backend),
             agent_manager,
             agent_edit_decisions: Default::default(),
+            agent_follow: Default::default(),
+            pending_native_start: None,
             last_user_input_at: None,
             edit_previews: Default::default(),
             inline_assist: None,
@@ -8507,7 +8514,16 @@ impl Editor {
         let (index, _, _) = self
             .load_or_reuse_file_buffer(&normalized.to_string_lossy())
             .await?;
-        self.set_current_buffer(render_buffer, index).await?;
+        if index != self.buffer_manager.active_index() {
+            if create {
+                // A tool write may need the buffer for one transaction. Don't
+                // make this hidden switch the user's alternate file.
+                self.select_buffer_for_edit(index);
+                self.request_diagnostics().await?;
+            } else {
+                self.set_current_buffer(render_buffer, index).await?;
+            }
+        }
         Ok(Some(index))
     }
 
@@ -8692,15 +8708,19 @@ impl Editor {
     /// lines that differ, inside the caller's transaction. The cursor and viewport stay
     /// on the text they showed: lines inserted or removed above them shift them, and a
     /// cursor on a rewritten line keeps its column.
-    fn replace_with_line_hunks(&mut self, before: &str, after: &str) {
+    fn replace_with_line_hunks(
+        &mut self,
+        before: &str,
+        after: &str,
+    ) -> Vec<crate::editing::LineHunk> {
         let hunks = crate::editing::line_hunks(before, after);
         if hunks.is_empty() {
-            return;
+            return hunks;
         }
         #[cfg(feature = "helix")]
         if self.config.editing_model == crate::config::EditingModel::Helix {
             self.replace_felix_hunks(&hunks);
-            return;
+            return hunks;
         }
         let cursor = self.cursor_snapshot();
         for hunk in hunks.iter().rev() {
@@ -8715,6 +8735,7 @@ impl Editor {
         let y = crate::editing::map_line(cursor.y, &hunks);
         let vtop = crate::editing::map_line(cursor.vtop, &hunks).min(y);
         self.restore_cursor_snapshot(CursorSnapshot::new(cursor.x, y, vtop));
+        hunks
     }
 
     async fn apply_agent_contents(
@@ -8784,6 +8805,7 @@ impl Editor {
         }
         let before = self.current_buffer().contents();
         let created = !path.exists();
+        let placeholder = created && before == "\n" && !self.current_buffer().is_dirty();
         self.check_inline_agent_receipt_capacity(session_id, &before, &contents)?;
         let turn_id = self
             .agent_manager
@@ -8801,7 +8823,7 @@ impl Editor {
                 turn_id,
             },
         );
-        self.replace_with_line_hunks(&before, &contents);
+        let hunks = self.replace_with_line_hunks(&before, &contents);
         self.commit_transaction(self.cursor_snapshot());
         let transaction_id = self
             .current_buffer()
@@ -8827,6 +8849,28 @@ impl Editor {
             self.save_current_agent_buffer(&root, path, runtime).await
         };
         self.remember_agent_edit_answer(&write, path);
+        let saved = persistence["saved"] == true;
+        let changed = !hunks.is_empty() || (created && saved);
+        if changed {
+            // A new buffer starts with a placeholder newline. This is not
+            // a removed line, or an unchanged blank line in the new file.
+            let hunks = if placeholder {
+                crate::editing::line_hunks("", &contents)
+            } else {
+                hunks
+            };
+            self.agent_edit_effect(path, created, saved, &hunks);
+            let change = agent_changes::FileChange::new(
+                &root,
+                path,
+                created,
+                saved,
+                &hunks,
+                self.current_buffer().len(),
+            );
+            self.report_agent_changes(runtime, session_id, &[change])
+                .await;
+        }
         if before != contents {
             if let Some(transaction_id) = transaction_id {
                 self.record_edit_preview(&transaction_id, &before, &contents);
@@ -8851,7 +8895,9 @@ impl Editor {
         Ok(json!({
             "ok": !expired && (keep_unsaved || persistence["saved"].as_bool().unwrap_or(false)) && operational_error.is_none(),
             "applied": true,
-            "saved": persistence["saved"],
+            "saved": saved,
+            "changed": changed,
+            "created": created && changed,
             "message": persistence["message"],
             "error": persistence.get("error").cloned().filter(|error| !error.is_null()).or_else(|| operational_error.map(Value::String)),
             "path": path,
@@ -9035,6 +9081,7 @@ impl Editor {
                 )
                 .await
             }
+            EditorToolCall::ApproveNative { .. } => anyhow::bail!("approval requires a dialog"),
             EditorToolCall::GetEditorState {} => Ok(self.agent_editor_state()),
             EditorToolCall::OpenFile {
                 path,
@@ -9253,100 +9300,6 @@ impl Editor {
         }
         self.render(buffer)?;
         Ok(())
-    }
-
-    async fn prepare_agent_follow_step(
-        &mut self,
-        request: &EditorToolRequest,
-        render_buffer: &mut RenderBuffer,
-        runtime: &mut Runtime,
-    ) -> anyhow::Result<Duration> {
-        let Some(root) = self.agent_manager.root().map(Path::to_path_buf) else {
-            anyhow::bail!("no agent workspace is active");
-        };
-        let (path, position, create, delay) = match &request.call {
-            EditorToolCall::LspStatus { .. }
-            | EditorToolCall::LspDiagnostics { .. }
-            | EditorToolCall::LspPrepareRename { .. }
-            | EditorToolCall::LspPreviewRename { .. }
-            | EditorToolCall::LspApplyEdit { .. }
-            | EditorToolCall::InlineContext { .. }
-            | EditorToolCall::CreateDirectory { .. }
-            | EditorToolCall::DismissAnnotations { .. } => return Ok(Duration::ZERO),
-            EditorToolCall::ReadFile { path, .. } => {
-                (Some(path.as_str()), None, false, Duration::from_millis(300))
-            }
-            EditorToolCall::WriteFile { path, .. } => {
-                (Some(path.as_str()), None, true, Duration::from_millis(700))
-            }
-            EditorToolCall::ApplyEdits { path, edits, .. } => (
-                Some(path.as_str()),
-                edits.first().map(|edit| edit.start),
-                true,
-                Duration::from_millis(700),
-            ),
-            EditorToolCall::AddAnnotations {
-                path, annotations, ..
-            } => (
-                Some(path.as_str()),
-                annotations
-                    .first()
-                    .map(|annotation| crate::agent_tools::EditorPosition {
-                        line: annotation.start_line,
-                        character: 0,
-                    }),
-                false,
-                Duration::from_millis(300),
-            ),
-            EditorToolCall::OpenFile {
-                path,
-                line,
-                character,
-                ..
-            } => (
-                Some(path.as_str()),
-                Some(crate::agent_tools::EditorPosition {
-                    line: *line,
-                    character: *character,
-                }),
-                false,
-                Duration::from_millis(300),
-            ),
-            EditorToolCall::SelectText { path, start, .. } => (
-                Some(path.as_str()),
-                Some(*start),
-                false,
-                Duration::from_millis(300),
-            ),
-            EditorToolCall::PluginCommand { .. }
-            | EditorToolCall::PluginHelp { .. }
-            | EditorToolCall::PluginCheck { .. }
-            | EditorToolCall::GetEditorState {}
-            | EditorToolCall::RunEditorAction { .. } => (None, None, false, Duration::ZERO),
-        };
-        let Some(path) = path else {
-            return Ok(delay);
-        };
-        let path = resolve_agent_tool_path_with_policy(
-            &root,
-            path,
-            self.config.agent.allow_sensitive_paths,
-        )?;
-        if self
-            .open_agent_buffer(&path, create, render_buffer)
-            .await?
-            .is_none()
-        {
-            return Ok(delay);
-        }
-        if let Some(position) = position {
-            let line = self.current_buffer().get(position.line).unwrap_or_default();
-            let x = utf16_to_grapheme(line.trim_end_matches(['\r', '\n']), position.character);
-            self.execute(&Action::SetCursor(x, position.line), render_buffer, runtime)
-                .await?;
-        }
-        self.render(render_buffer)?;
-        Ok(delay)
     }
 
     /// Starts the main editor loop
@@ -9635,6 +9588,7 @@ impl Editor {
 
     /// Forgets what the editor tracked about an agent that is not running.
     fn reset_agent_state(&mut self, reason: &str) {
+        self.agent_follow.clear();
         self.stop_inline_agent_outcomes(reason);
         self.agent_manager.clear_active_sessions();
         self.agent_manager.clear_turns();
@@ -9702,7 +9656,7 @@ impl Editor {
             .await
     }
 
-    /// Runs an agent editor tool whose follow-mode dwell has elapsed and answers it.
+    /// Runs a validated editor request and responds independently of the preview.
     /// Returns a copy of the result sent to the agent.
     async fn run_staged_agent_tool(
         &mut self,
@@ -9711,41 +9665,36 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> Result<Value, String> {
-        let post_delay = if self.config.agent.follow_tool_calls && pending.request.call.is_edit() {
-            Duration::from_millis(700)
-        } else {
-            Duration::ZERO
-        };
-        let restore_buffer = (!self.config.agent.follow_tool_calls
-            && !matches!(
-                &pending.request.call,
-                EditorToolCall::OpenFile { .. }
-                    | EditorToolCall::SelectText { .. }
-                    | EditorToolCall::RunEditorAction { .. }
-            ))
-        .then(|| self.buffer_manager.active_index());
-        let mut result = self
+        let navigation = matches!(
+            pending.request.call,
+            EditorToolCall::OpenFile { .. }
+                | EditorToolCall::SelectText { .. }
+                | EditorToolCall::RunEditorAction { .. }
+        );
+        if navigation {
+            self.agent_follow.clear();
+        }
+        let restore_buffer = (!navigation).then(|| self.active_buffer_view());
+        let deferring = self.defer_motion_render;
+        self.defer_motion_render |= !navigation;
+        let result = self
             .dispatch_agent_editor_tool(pending.request, &pending.response, answer, buffer, runtime)
             .await
             .map_err(|error| error.to_string());
-        if let Some(index) =
-            restore_buffer.filter(|&index| index != self.buffer_manager.active_index())
+        if let Some(original) = restore_buffer.filter(|view| view.id != self.current_buffer().id())
         {
-            if let Err(error) = self.set_current_buffer(buffer, index).await {
-                result = Err(error.to_string());
+            self.restore_active_view(original);
+            self.request_motion_render(MotionRender::Full);
+        }
+        self.defer_motion_render = deferring;
+        if !navigation && !deferring {
+            if let Err(error) = self.flush_deferred_motion_render(buffer) {
+                self.set_routine_warning(Some(format!(
+                    "Could not refresh the editor after an agent tool: {error}"
+                )));
             }
         }
-        if post_delay.is_zero() {
-            let _ = pending.response.send(result.clone());
-        } else {
-            self.agent_manager.stage_playback_response(
-                PendingEditorToolResponse {
-                    response: pending.response,
-                    result: result.clone(),
-                },
-                Instant::now() + post_delay,
-            );
-        }
+        let _ = pending.response.send(result.clone());
         result
     }
 
@@ -9779,15 +9728,11 @@ impl Editor {
         if self.agent_lsp.has_work() {
             self.service_agent_lsp(buffer, runtime).await?;
         }
-        if let Some(completed) = self
-            .agent_manager
-            .take_ready_playback_response(Instant::now())
-        {
-            let _ = completed.response.send(completed.result);
-        }
-        if !self.agent_manager.has_playback_work() && !self.agent_edit_decisions.is_waiting() {
+        if !self.agent_edit_decisions.is_waiting() {
             if let Some(pending) = self.agent_manager.try_recv_tool_request() {
-                if matches!(pending.request.call, EditorToolCall::InlineContext { .. }) {
+                if matches!(pending.request.call, EditorToolCall::ApproveNative { .. }) {
+                    self.hold_native_approval(pending);
+                } else if matches!(pending.request.call, EditorToolCall::InlineContext { .. }) {
                     self.dispatch_inline_context_request(pending);
                 } else if matches!(
                     pending.request.call,
@@ -9798,31 +9743,15 @@ impl Editor {
                     self.dispatch_agent_plugin(pending, runtime);
                 } else if pending.request.call.is_lsp() {
                     self.dispatch_agent_lsp(pending, buffer, runtime).await;
-                } else if self.config.agent.follow_tool_calls {
-                    match self
-                        .prepare_agent_follow_step(&pending.request, buffer, runtime)
-                        .await
-                    {
-                        Ok(delay) => self
-                            .agent_manager
-                            .stage_playback_tool(pending, Instant::now() + delay),
-                        Err(error) => {
-                            let _ = pending.response.send(Err(error.to_string()));
-                        }
-                    }
+                } else if let Some((path, buffer_id)) =
+                    self.agent_write_needing_decision(&pending.request)
+                {
+                    self.hold_agent_write_for_decision(pending, path, buffer_id);
                 } else {
-                    self.agent_manager
-                        .stage_playback_tool(pending, Instant::now());
+                    let _ = self
+                        .run_staged_agent_tool(pending, None, buffer, runtime)
+                        .await;
                 }
-            }
-        }
-        if let Some(pending) = self.agent_manager.take_ready_playback_tool(Instant::now()) {
-            if let Some((path, buffer_id)) = self.agent_write_needing_decision(&pending.request) {
-                self.hold_agent_write_for_decision(pending, path, buffer_id);
-            } else {
-                let _ = self
-                    .run_staged_agent_tool(pending, None, buffer, runtime)
-                    .await;
             }
         }
         self.service_agent_edit_decision(buffer)?;
@@ -9913,7 +9842,8 @@ impl Editor {
         let overlay_animation_changed = self.overlay_manager.poll_animation();
         let inline_activity_changed = self.poll_inline_activity_animation(Instant::now());
         let inline_notice_changed = self.poll_inline_completion_notice(Instant::now());
-        let full_animation_changed = signature_help_changed
+        let full_animation_changed = self.poll_agent_preview()
+            || signature_help_changed
             || inline_notice_changed
             || completion_changed
             || startup_release_changed
@@ -10094,18 +10024,31 @@ impl Editor {
                     needs_render |= self.panel_manager.set_text_panel_header_detail(&id, detail);
                 }
                 PluginRequest::AgentNewSession { cwd } => {
-                    self.agent_new_session(runtime, cwd).await?;
+                    self.start_agent_in_workspace(runtime, cwd, agent_trust::Start::New)
+                        .await?;
+                    needs_render = true;
                 }
                 PluginRequest::AgentResumeSession { cwd, session_id } => {
-                    self.agent_resume_session(runtime, cwd, session_id).await?;
+                    self.start_agent_in_workspace(
+                        runtime,
+                        cwd,
+                        agent_trust::Start::Resume(session_id),
+                    )
+                    .await?;
+                    needs_render = true;
                 }
                 PluginRequest::AgentSwitchSession {
                     cwd,
                     session_id,
                     resume,
                 } => {
-                    self.agent_switch_session(runtime, cwd, session_id, resume)
-                        .await?;
+                    self.start_agent_in_workspace(
+                        runtime,
+                        cwd,
+                        agent_trust::Start::Switch { session_id, resume },
+                    )
+                    .await?;
+                    needs_render = true;
                 }
                 PluginRequest::AgentPrompt { session_id, text } => {
                     let context = self.agent_context_payload();
@@ -11278,9 +11221,19 @@ impl Editor {
                 PluginRequest::InvalidateWorkspacePaths { path } => {
                     self.invalidate_workspace_paths(Path::new(&path));
                 }
-                PluginRequest::CreateTextPanel { id, config } => {
+                PluginRequest::CreateTextPanel { id, mut config } => {
+                    if id == "agent-conversation"
+                        && self.config.agent.native_codex
+                        && self.config.agent.backend
+                            == crate::agent_backend::ids::BackendKind::Codex
+                    {
+                        config.title = Some("Agent · Native".to_owned());
+                    }
                     self.clear_replaced_panel_zoom(&id);
                     self.panel_manager.create_text_panel(id.clone(), config);
+                    if id == "agent-conversation" {
+                        self.sync_follow_label();
+                    }
                     self.restore_panel_layout(&id);
                     self.panel_manager.apply_pending_shell_restore(&id);
                     self.apply_panel_layout();
@@ -14303,6 +14256,11 @@ impl Editor {
             return Ok(self.handle_substitute_confirmation_event(ev));
         }
 
+        if let Event::Mouse(mouse) = ev {
+            if let Some(action) = self.handle_preview_mouse(mouse) {
+                return Ok(Some(action));
+            }
+        }
         if let Some(action) = self.inline_completion_click(ev) {
             return Ok(Some(action));
         }
@@ -14623,6 +14581,13 @@ impl Editor {
         ev: &event::Event,
         runtime: Option<&Runtime>,
     ) -> Option<KeyAction> {
+        if self.panel_manager.focused_panel_id() == Some("agent-conversation") {
+            if let Event::Key(key) = ev {
+                if key.modifiers == KeyModifiers::ALT && self.handle_follow_key(key.code) {
+                    return Some(KeyAction::Single(Action::Refresh));
+                }
+            }
+        }
         if let Some(event) = Self::key_string_for_event(ev)
             .and_then(|key| self.panel_manager.header_shortcut_event(&key))
         {
@@ -19286,6 +19251,14 @@ impl Editor {
                 self.set_legacy_message(message);
                 self.draw_commandline(buffer);
             }
+            Action::ConfirmCodexWorkspace { id, allow } => {
+                *add_to_history = false;
+                Box::pin(self.confirm_codex_workspace(runtime, *id, *allow)).await?;
+            }
+            Action::AgentNativeApproval { id, accept } => {
+                *add_to_history = false;
+                self.answer_native_approval(*id, *accept);
+            }
             Action::AgentUnsavedEditChoice(choice) => {
                 *add_to_history = false;
                 Box::pin(self.resolve_agent_edit_decision(*choice, buffer, runtime)).await?;
@@ -22099,6 +22072,20 @@ impl Editor {
                     timer_stats::log_timer_stats();
                 }
                 Action::NotifyPlugins(method, params) => {
+                    if method == "panel:event:agent-conversation" {
+                        match params["action"].as_str() {
+                            Some("agent_follow") => self.toggle_agent_follow(),
+                            Some("new" | "clear" | "sessions") => self.agent_follow.clear(),
+                            Some("activate_block")
+                                if params["text"]
+                                    .as_str()
+                                    .is_some_and(|id| id.starts_with("change:")) =>
+                            {
+                                self.agent_follow.clear()
+                            }
+                            _ => {}
+                        }
+                    }
                     self.plugin_registry
                         .notify(runtime, method, params.clone())
                         .await?;
@@ -32558,13 +32545,6 @@ mod test {
         };
         let mut render_buffer = RenderBuffer::new(80, 24, &Style::default());
         let mut runtime = Runtime::new();
-        assert_eq!(
-            editor
-                .prepare_agent_follow_step(&request, &mut render_buffer, &mut runtime)
-                .await
-                .unwrap(),
-            Duration::ZERO
-        );
         let (reply, _receiver) = tokio::sync::oneshot::channel();
         assert!(editor
             .dispatch_agent_editor_tool(
@@ -33938,60 +33918,70 @@ mod test {
     }
 
     #[tokio::test]
-    async fn agent_follow_reveals_the_edit_location_before_its_mandatory_dwell() {
+    async fn agent_follow_preserves_the_active_file_while_previewing_an_edit() {
         let root = tempfile::tempdir().unwrap();
-        let first = root.path().join("first.rs");
-        let second = root.path().join("second.rs");
-        std::fs::write(&first, "first\n").unwrap();
-        std::fs::write(&second, "zero\none\ntwo\n").unwrap();
-        let mut editor = test_editor(/*width*/ 80, /*height*/ 24);
+        let first = root.path().join("notes.txt");
+        let mut editor = test_editor(120, 28);
+        editor.test_set_agent_root(root.path());
         editor.buffer_manager.replace_buffers(vec![Buffer::new(
             Some(first.to_string_lossy().into_owned()),
-            "first\n".to_string(),
+            "my draft\n".to_string(),
         )]);
-        editor
-            .agent_manager
-            .set_root(Some(root.path().to_path_buf()));
-        editor.agent_manager.mark_session_active("session-1");
-        let mut render_buffer =
-            RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
+        editor.test_create_text_panel(
+            "agent-conversation",
+            plugin::PanelConfig {
+                title: Some("Agent".into()),
+                side: plugin::PanelSide::Left,
+                width: 42,
+                composer: Some(plugin::TextPanelComposerConfig {
+                    placeholder: String::new(),
+                    rows: 3,
+                }),
+                ..Default::default()
+            },
+        );
+        editor.test_focus_text_panel_composer("agent-conversation");
+        editor.config.agent.follow_tool_calls = true;
+        editor.agent_manager.mark_session_active("test");
+        let mut frame = RenderBuffer::new(120, 28, &Style::default());
         let mut runtime = Runtime::new();
-        let delay = editor
-            .prepare_agent_follow_step(
-                &EditorToolRequest {
-                    session_id: crate::agent_backend::ids::SessionId::from_raw(
-                        "session-1".to_string(),
-                    ),
-                    turn: None,
-                    call: EditorToolCall::ApplyEdits {
-                        path: "second.rs".to_string(),
-                        expected_revision: 0,
-                        edits: vec![crate::agent_tools::EditorTextEdit {
-                            start: crate::agent_tools::EditorPosition {
-                                line: 1,
-                                character: 0,
-                            },
-                            end: crate::agent_tools::EditorPosition {
-                                line: 1,
-                                character: 3,
-                            },
-                            new_text: "changed".to_string(),
-                        }],
-                    },
+        let (reply, mut receiver) = tokio::sync::oneshot::channel();
+        let original = editor.current_buffer().id();
+        let pending = PendingEditorTool {
+            request: EditorToolRequest {
+                session_id: crate::agent_backend::ids::SessionId::from_raw("test".into()),
+                turn: None,
+                call: EditorToolCall::WriteFile {
+                    path: "garden.txt".into(),
+                    expected_revision: 0,
+                    content: "seed\nplants\n".into(),
                 },
-                &mut render_buffer,
-                &mut runtime,
-            )
+            },
+            response: reply.into(),
+        };
+        editor
+            .run_staged_agent_tool(pending, None, &mut frame, &mut runtime)
             .await
             .unwrap();
-
-        assert_eq!(delay, Duration::from_millis(700));
-        assert_eq!(
-            editor.current_buffer().file.as_deref(),
-            Some(second.to_string_lossy().as_ref())
-        );
-        assert_eq!(editor.buffer_line(), 1);
-        assert_eq!(editor.current_buffer().contents(), "zero\none\ntwo\n");
+        assert_eq!(receiver.try_recv().unwrap().unwrap()["saved"], true);
+        assert_eq!(editor.current_buffer().id(), original);
+        assert_eq!(editor.current_buffer().contents(), "my draft\n");
+        editor.render(&mut frame).unwrap();
+        let rows: Vec<String> = frame
+            .cells
+            .chunks(120)
+            .map(|row| row.iter().map(|cell| cell.c).collect())
+            .collect();
+        assert!(rows[0].contains("garden.txt"), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("plants")));
+        assert!(rows[26].contains("garden.txt"), "{rows:?}");
+        assert!(editor.handle_follow_key(KeyCode::Char('q')));
+        assert!(editor.handle_follow_key(KeyCode::Char('f')));
+        assert!(editor.agent_preview().is_none());
+        editor.render(&mut frame).unwrap();
+        let text: String = frame.cells.iter().map(|cell| cell.c).collect();
+        assert!(text.contains("my draft"));
+        assert!(text.contains("About garden.txt at line 1"));
     }
 
     #[test]

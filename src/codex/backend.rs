@@ -109,7 +109,8 @@ impl<H: ToolHost + Clone> CodexBackend<H> {
                     config.allow_sensitive_paths,
                     config.enabled_mcp_servers.clone(),
                     config.enabled_codex_features.clone(),
-                ),
+                )
+                .with_native_execution(config.native_codex),
             },
             host,
             worker: None,
@@ -396,7 +397,11 @@ impl<H: ToolHost + Clone> AgentBackend for CodexBackend<H> {
     }
 
     fn contract(&self) -> ContractStamp {
-        ContractStamp::new(AGENT_TOOL_CONTRACT_VERSION)
+        ContractStamp::new(if self.launch.policy.native_execution {
+            crate::agent_conversation::NATIVE_CODEX_CONTRACT
+        } else {
+            AGENT_TOOL_CONTRACT_VERSION
+        })
     }
 
     fn continuity(&self, saved: &SavedSession) -> Continuity {

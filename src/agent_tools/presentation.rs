@@ -101,3 +101,106 @@ pub(crate) fn label(text: &str, limit: usize) -> String {
     }
     result
 }
+
+/// Both providers can report successful delivery of a refused edit. Classify
+/// the editor's outcome separately, without displaying the raw result.
+pub(crate) fn edit_outcome(activity: &mut ToolActivity, result: &Value) {
+    if !matches!(activity.kind, ToolKind::Edit | ToolKind::Create) {
+        return;
+    }
+    if result["ok"] == false {
+        activity.status = if result["declined"] == true {
+            ToolStatus::Cancelled
+        } else {
+            ToolStatus::Failed
+        };
+        if let Some(error) = result["error"].as_str() {
+            activity.detail = label(error, 2048);
+        }
+    }
+    let verb = if result["declined"] == true {
+        "Declined"
+    } else if result["applied"] == false {
+        "Blocked"
+    } else if result["already_exists"] == true {
+        "Already exists"
+    } else if result["changed"] == false {
+        "Unchanged"
+    } else if result["created"] == true || result["already_exists"] == false {
+        "Created"
+    } else if result["changed"] == true {
+        "Modified"
+    } else if let Some(files) = result["files"]
+        .as_array()
+        .filter(|_| result["applied"] == true)
+    {
+        let title = if files.is_empty() {
+            "No language-server changes"
+        } else {
+            "Applied language-server edits · Unsaved"
+        };
+        activity.title = title.into();
+        activity.full_title = title.into();
+        return;
+    } else {
+        return;
+    };
+    let save = if result["applied"] == true && result["saved"] == true {
+        " · Saved"
+    } else if result["applied"] == true && result["saved"] == false {
+        " · Unsaved"
+    } else {
+        ""
+    };
+    for title in [&mut activity.title, &mut activity.full_title] {
+        if let Some(path) = title
+            .strip_prefix("Editing ")
+            .or_else(|| title.strip_prefix("Creating "))
+        {
+            *title = format!("{verb} {path}{save}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn delivery_success_does_not_imply_a_saved_edit() {
+        for (result, status, title) in [
+            (
+                json!({"ok":false,"applied":false}),
+                ToolStatus::Failed,
+                "Blocked main",
+            ),
+            (
+                json!({"ok":false,"applied":false,"declined":true}),
+                ToolStatus::Cancelled,
+                "Declined main",
+            ),
+            (
+                json!({"ok":false,"applied":true,"changed":true,"saved":false}),
+                ToolStatus::Failed,
+                "Modified main · Unsaved",
+            ),
+            (
+                json!({"ok":true,"applied":true,"changed":false,"saved":true}),
+                ToolStatus::Completed,
+                "Unchanged main · Saved",
+            ),
+            (
+                json!({"ok":true,"applied":true,"changed":true,"created":true,"saved":true}),
+                ToolStatus::Completed,
+                "Created main · Saved",
+            ),
+        ] {
+            let mut activity = started("1", "write_file", &json!({"path":"main"}), Path::new("."));
+            activity.status = ToolStatus::Completed;
+            edit_outcome(&mut activity, &result);
+            assert_eq!(activity.title, title);
+            assert_eq!(activity.status, status);
+        }
+    }
+}

@@ -80,7 +80,7 @@ The editor applies that boundary consistently. `open_file` passes `LocationColum
 
 ## Followed Mutation And Activity
 
-Mutating editor tools are serialized before they apply. When `agent.follow_tool_calls` is enabled, `prepare_agent_follow_step` resolves the target, opens the file, moves the cursor to the first edit range when available, renders, and delays execution so the user can see it. The default skips those deliberate playback pauses and restores the active buffer after incidental file tools; explicit navigation tools retain their focus-changing behavior [@editor]. `apply_agent_contents` still checks the expected revision, starts an `EditOrigin::Agent` transaction, replaces the buffer, commits, notifies change consumers, renders, and saves [@editor].
+The owner serializes editor tools. With `agent.follow_tool_calls` enabled, committed editor changes appear in a separate preview. Explicit navigation still changes the active file. Neither ordinary reads nor preview effects delay tool responses [@editor]. `apply_agent_contents` still checks the expected revision, starts an `EditOrigin::Agent` transaction, replaces the buffer, commits, notifies change consumers, renders, and saves [@editor].
 
 The editor dispatcher checks more than schema validity before executing a tool. It requires an active session and workspace root, resolves paths through the workspace, rejects ignored paths, requires explicit consent for secret-like filenames, and rejects stale revisions before text changes apply [@editor]. Editor-tool requests travel over a bounded channel and time out if the dispatcher is backpressured or stops [@tools].
 

@@ -375,6 +375,7 @@ mod tests {
             red_turn: None,
             pending_interrupt_turn_id: None,
             cancelled: Arc::new(AtomicBool::new(false)),
+            native: None,
             allow_sensitive_paths: false,
             kind,
         }

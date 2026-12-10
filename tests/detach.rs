@@ -374,16 +374,47 @@ async fn running_codex_process_survives_disconnect_and_reattach() {
         ACTION_DISPATCHER.send_request(PluginRequest::AgentNewSession {
             cwd: directory.path().to_path_buf(),
         });
+        let key = |code| InputEvent::Key {
+            code,
+            modifiers: Vec::new(),
+            key_kind: red::headless::KeyKind::Press,
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let buttons = loop {
+                let frame = first.heartbeat().await.unwrap();
+                if let Some(row) = frame
+                    .lines
+                    .into_iter()
+                    .find(|row| row.text.contains("Trust workspace"))
+                {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert!(
+                !pid_file.exists(),
+                "Codex started before workspace approval"
+            );
+            // The dialog initially ignores keys. Wait for the selection to
+            // move off Cancel before sending Enter, regardless of runner speed.
+            loop {
+                let frame = first.input(key(KeyCode::Right)).await.unwrap();
+                if frame
+                    .lines
+                    .iter()
+                    .any(|row| row.text == buttons.text && row.spans != buttons.spans)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            first.input(key(KeyCode::Enter)).await.unwrap();
+        })
+        .await
+        .expect("could not select Trust workspace in the attached editor");
         let original_pid = wait_for_pid(&pid_file).await;
 
-        first
-            .input(InputEvent::Key {
-                code: KeyCode::Character('i'),
-                modifiers: Vec::new(),
-                key_kind: red::headless::KeyKind::Press,
-            })
-            .await
-            .unwrap();
+        first.input(key(KeyCode::Character('i'))).await.unwrap();
         first
             .input(InputEvent::Paste {
                 text: "kept ".to_string(),

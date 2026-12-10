@@ -1,6 +1,7 @@
 local red = require("red")
 local util = red.util
 local M = require("controller")
+require("changes")
 
 function M.activity(_, event)
     if not M.is_current_session(event.session_id) then
@@ -186,8 +187,11 @@ end
 function M.activity_summary(rows)
     local failed = 0
     local stopped = 0
+    local retries = 0
     for _, row in ipairs(rows) do
-        if row.status == "failed" then
+        if row.retried then
+            retries = retries + 1
+        elseif row.status == "failed" then
             failed = failed + 1
         elseif row.status == "cancelled" then
             stopped = stopped + 1
@@ -195,6 +199,7 @@ function M.activity_summary(rows)
     end
     local text = M.add_activity_count("Activity", #rows, "action", "actions")
     text = M.add_activity_count(text, failed, "issue", "issues")
+    text = M.add_activity_count(text, retries, "retry", "retries")
     text = M.add_activity_count(text, stopped, "stopped", "stopped")
     return text
 end
@@ -205,9 +210,9 @@ function M.short_activity_row(row)
         if util.starts_with(title, "Reading ") then
             title = "Read " .. util.slice(title, 8)
         elseif util.starts_with(title, "Editing ") then
-            title = "Edited " .. util.slice(title, 8)
+            title = "Edit request · " .. util.slice(title, 8)
         elseif util.starts_with(title, "Creating ") then
-            title = "Created " .. util.slice(title, 9)
+            title = "Create request · " .. util.slice(title, 9)
         elseif util.starts_with(title, "Searching for ") then
             title = "Searched for " .. util.slice(title, 14)
         elseif util.starts_with(title, "Checking language-server status for ") then
@@ -219,13 +224,20 @@ function M.short_activity_row(row)
         elseif util.starts_with(title, "Previewing rename in ") then
             title = "Previewed rename in " .. util.slice(title, 21)
         elseif util.starts_with(title, "Applying language-server edits") then
-            title = "Applied language-server edits"
+            title = "Language-server edit request"
         end
     end
-    local reason = ""
-    if row.status == "failed" then
-        reason = M.failed_activity_reason(row.detail)
-        title = title .. " — " .. reason
+    if row.status == "failed" and not util.starts_with(title, "Exit ") then
+        if util.starts_with(title, "Editing ") then
+            title = "Failed edit · " .. util.slice(title, 8)
+        end
+        local reason = M.failed_activity_reason(row.detail)
+        if reason ~= "failed" or row.kind ~= "edit" then
+            title = title .. " — " .. reason
+        end
+        if row.retried then
+            title = title .. " · retried"
+        end
     end
     return "  " .. M.activity_glyph(row.status) .. " " .. title
 end
@@ -240,6 +252,8 @@ function M.failed_activity_reason(detail)
     end
     if
         #util.split(detail, "stale revision") > 1
+        or #util.split(detail, "stale editor revision") > 1
+        or #util.split(detail, "stale_revision") > 1
         or #util.split(detail, "file changed") > 1
         or #util.split(detail, "changed since") > 1
         or #util.split(detail, "revision mismatch") > 1
@@ -272,6 +286,7 @@ function M.failed_activity_reason(detail)
     end
     if
         #util.split(detail, "invalid argument") > 1
+        or #util.split(detail, "invalid_argument") > 1
         or #util.split(detail, "invalid parameter") > 1
         or #util.split(detail, "invalid scope") > 1
     then
@@ -298,10 +313,10 @@ end
 
 function M.remember_activity(block_id, rows)
     local history = red.array()
-    local expanded = false
+    local current = { id = block_id, expanded = false }
     for _, entry in ipairs(red.state.activity_history) do
         if entry.id == block_id then
-            expanded = entry.expanded
+            current = entry
         else
             table.insert(history, entry)
         end
@@ -317,10 +332,9 @@ function M.remember_activity(block_id, rows)
         end
         history = bounded
     end
-    table.insert(
-        history,
-        { id = block_id, details = M.activity_details(rows), rows = rows, expanded = expanded }
-    )
+    current.details = M.activity_details(rows)
+    current.rows = rows
+    table.insert(history, current)
     red.state.activity_history = history
 end
 
@@ -345,7 +359,7 @@ function M.render_activity()
     M.render_conversation()
 end
 
-function M.collapse_activity(elapsed_ms)
+function M.collapse_activity(elapsed_ms, turn_id)
     local block_id = util.text(red.state.activity_block_id)
     local blocks = red.state.transcript_blocks
     local previous_visible = M.flat_transcript(blocks)
@@ -362,7 +376,8 @@ function M.collapse_activity(elapsed_ms)
     red.state.thought = ""
     local elapsed = M.format_turn_elapsed(elapsed_ms)
     local count = #rows
-    if block_id == "" and count == 0 and elapsed == "" then
+    local recorded = util.text(turn_id) ~= ""
+    if block_id == "" and count == 0 and elapsed == "" and not recorded then
         return
     end
     local updated = red.array()
@@ -371,7 +386,7 @@ function M.collapse_activity(elapsed_ms)
             table.insert(updated, block)
         end
     end
-    if count > 0 then
+    if count > 0 or block_id ~= "" or recorded then
         local summary_id = block_id
         if summary_id == "" then
             local generation = util.integer(red.state.block_generation) + 1
@@ -379,11 +394,20 @@ function M.collapse_activity(elapsed_ms)
             summary_id = "activity:" .. generation
         end
         M.remember_activity(summary_id, rows)
+        local history = red.state.activity_history
+        local files = history[#history].changes or {}
+        local summary = count > 0 and ("▸ " .. M.activity_summary(rows)) or ""
+        if recorded and #files == 0 then
+            if summary ~= "" then
+                summary = summary .. "\n"
+            end
+            summary = summary .. "Changes · 0 files in Red"
+        end
         updated = M.place_activity_summary(blocks, block_id, {
             id = summary_id,
             kind = "activity",
             format = "plain",
-            text = "▸ " .. M.activity_summary(rows),
+            text = summary,
         })
     end
     if elapsed ~= "" then
@@ -513,6 +537,8 @@ function M.panel_event(_, event)
     elseif event.action == "activate_block" then
         if red.state.session_browser_open then
             M.activate_session_browser_block(event.text)
+        elseif util.starts_with(event.text, "change:") then
+            M.open_change(event.text)
         else
             M.activate_activity_block(event.text)
         end
@@ -538,11 +564,13 @@ function M.toggle_activity()
         M.close_session_browser()
     end
     local history = red.state.activity_history
-    if #history > 0 then
-        M.activate_activity_block(history[#history].id)
-    else
-        M.render_conversation()
+    for index = #history, 1, -1 do
+        if #history[index].rows > 0 then
+            M.activate_activity_block(history[index].id)
+            return
+        end
     end
+    M.render_conversation()
 end
 
 red.command {

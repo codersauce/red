@@ -87,7 +87,7 @@ async fn inline_context_dispatch_is_request_bound_and_does_not_move_focus() {
     assert_eq!(result["content"], "unsaved helper\n");
     assert_eq!(editor.current_buffer().id(), buffer_id);
     assert_eq!(editor.cursor_snapshot(), cursor);
-    assert!(!editor.agent_manager.has_playback_work());
+    assert!(editor.agent_manager.try_recv_tool_request().is_none());
     assert!(!root.join("helper.c").exists());
     let agent = AgentTestHandle::install(&mut editor);
     agent.emit_inline_context_read("request", "Read helper.c:1–1 · editor revision 0");

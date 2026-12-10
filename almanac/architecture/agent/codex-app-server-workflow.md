@@ -1,6 +1,6 @@
 ---
 title: "Codex App-Server Workflow"
-summary: "Red runs Codex as a direct app-server worker while keeping all edits behind Red-owned dynamic tools, followed application, and agent attribution."
+summary: "Red runs the installed Codex CLI and provides editor tools. Native sessions also use Codex execution and approval settings."
 topics: [architecture, agent, codex, agent-edits, persistence]
 sources:
   - id: codex
@@ -11,7 +11,7 @@ sources:
     path: src/codex/models.rs
   - id: codex-activity
     type: file
-    path: src/codex/activity.rs
+    path: src/codex/translate.rs
   - id: editor
     type: file
     path: src/editor.rs
@@ -29,7 +29,7 @@ sources:
     path: plugins/agent.lua
 ---
 
-The Codex app-server workflow is Red's direct integration with the installed Codex CLI. Red starts `codex app-server --stdio`, initializes the app-server protocol, verifies the Codex account, starts an app-server thread, and then drives turns through JSONL requests and events [@codex]. Codex is never given native workspace mutation authority: Red starts threads and turns with read-only sandboxing, denied native approvals, explicitly granted extension surfaces, and Red-owned dynamic tools that read, edit, and save through the editor [@workflow] [@codex]. The editor side owns the bridge, active-session state, and bounded editor-tool channel through `AgentManager`, so app-server events can be polled from the editor loop without making Codex a direct editor owner [@manager] [@editor].
+Red starts `codex app-server --stdio`, verifies the Codex account and drives threads and turns through JSONL requests and events [@codex]. Red's editor tools can read unsaved text and apply revision-checked edits in either execution mode [@workflow]. `AgentManager` owns the bridge, session state and bounded editor-tool channel [@manager] [@editor].
 
 ## Process And Session Ownership
 
@@ -39,13 +39,13 @@ The user-visible lifecycle follows the workflow document: `Space A` or `:Agent` 
 
 The editor owns the bridge rather than the app-server owning the UI. When an agent session is requested, the editor creates a bounded editor-tool channel, starts Codex with `EditorToolHost`, stores the resulting bridge and task in `AgentManager`, records the workspace root, and then sends `NewSession` [@editor]. Active sessions and turn timing are tracked in `AgentManager`, which lets the editor reject stale editor-tool calls and measure completed turns without putting that state inside the Codex worker [@manager] [@editor].
 
-## Read-Only Safety Boundary
+## Execution policy
 
-The workflow's safety rule is that Codex may inspect and request edits, but Red keeps mutation authority [@workflow]. Red starts each app-server thread with `approvalPolicy = "never"`, `sandbox = "read-only"`, empty execution environments, a restricted config, Red's dynamic tool definitions, and base instructions that tell Codex it has no shell or native patch tool and must use `apply_edits` or `write_file` for every edit [@codex]. Each turn also carries `approvalPolicy = "never"`, a read-only sandbox policy, and no execution environments [@codex].
+Native Codex is the default. Red asks for trust before a workspace's first Native session. Approval is stored locally. Cancellation leaves the prompt unsent. Codex may also remember trust for the Git repository across worktrees [@workflow].
 
-Native Codex requests are denied at the app-server boundary. File-change and command-execution approval requests receive a declined decision, permission requests receive an empty permission set with strict auto-review, and unknown server requests with ids get a JSON-RPC method-not-found error [@codex]. The documented workflow states the same product contract: native command, file-change, and permission escalation requests are denied, and Red never asks Codex to edit the workspace directly [@workflow].
+Native sessions inherit Codex execution settings on thread start, resume and each turn. Codex policy can allow commands or patches without another prompt. When a supported request needs approval, Red offers one-time confirmation, defaults to decline and expires the request on stop. Native changes to disk bypass Red's undo history [@workflow] [@codex].
 
-This boundary connects the workflow to [Agent-Attributed Edits](../../concepts/agent-attributed-edits). App-server availability alone is not enough; Codex must use [Dynamic Tools And Editor Tools](dynamic-tools-and-editor-tools) so unsaved buffers, cursor state, diagnostics, revision checks, saves, and transaction attribution remain authoritative on Red's side.
+With `agent.native_codex = false`, Red requests a read-only sandbox, no execution environments and `approvalPolicy = "never"`. Red's own tools can still edit files. The two modes have separate conversation files and thread contracts. Inline assist and commit messages stay restricted [@workflow] [@codex].
 
 ## Turn And Event Flow
 
@@ -59,9 +59,9 @@ The editor polls both directions from `service_background`. It follows and execu
 
 Agent model choice is conversation-scoped. The bundled agent plugin exposes `:AgentModel` and the Agent-pane model header, while `Editor::handle_agent_model_request` routes `AgentReadDefaultModel`, `AgentListModels`, and `AgentSetModel` callbacks through the Codex bridge without changing global Codex configuration [@workflow] [@agent-plugin] [@editor-models]. If the user chooses a model before a thread exists, the editor stores that selection as the next conversation model; otherwise the request must match the current conversation id before Red sends it to Codex [@editor-models] [@manager]. A metadata-only model request may start the app-server bridge, but bridge failure resolves the plugin callback instead of reporting a lost agent conversation [@editor-models].
 
-The Codex worker reads default model settings with `config/read`, pages the visible model catalog with `model/list`, and updates a running conversation with `thread/settings/update` using the selected model and optional reasoning effort [@codex-models]. Catalog reads filter hidden entries, deduplicate model ids, and stop if pagination exceeds Red's page or cursor bounds, so a malformed model catalog cannot keep the worker paginating forever [@codex-models]. Confirmed `thread/settings/updated` events update the session model, and `model/rerouted` is forwarded only when it names the active turn for an agent session [@codex-models]. Starting a new conversation with an explicit selection adds the selected model and optional `model_reasoning_effort` to the `thread/start` request without weakening the read-only tool and approval settings [@codex].
+The Codex worker reads default model settings with `config/read`, pages the visible model catalog with `model/list`, and updates a running conversation with `thread/settings/update` using the selected model and optional reasoning effort [@codex-models]. Catalog reads filter hidden entries, deduplicate model ids, and stop if pagination exceeds Red's page or cursor bounds, so a malformed model catalog cannot keep the worker paginating forever [@codex-models]. Confirmed `thread/settings/updated` events update the session model, and `model/rerouted` is forwarded only when it names the active turn for an agent session [@codex-models]. Starting a new conversation with an explicit selection adds the selected model and optional `model_reasoning_effort` to the `thread/start` request without changing the execution policy [@codex].
 
-Activity updates are presentation data, not raw app-server frames. The worker converts active-turn `item/started` and `item/completed` events into bounded labels for recognized dynamic tools and reasoning progress, dropping unrelated items and omitting raw arguments or file contents [@codex] [@codex-activity]. The agent plugin keeps live rows for the current turn, collapses them into a compact activity summary when the turn ends, and opens a separate activity workspace for full row details [@agent-plugin]. Live progress is therefore visible without making private reasoning text, full file contents, or stale inactive-turn tools part of the conversation transcript [@codex-activity] [@agent-plugin].
+The worker turns active-turn tool and progress events into bounded Activity rows [@codex] [@codex-activity]. Native command rows show the exit status and can include output. Red file edits appear separately in Changes, with links to the affected lines and the save state at the time of the edit [@workflow] [@agent-plugin].
 
 ## Conversation UI State
 

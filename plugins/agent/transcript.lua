@@ -41,21 +41,24 @@ function M.render_conversation()
     local blocks = M.normalize_transcript_blocks(red.state.transcript_blocks)
     red.state.transcript_blocks = blocks
     local presented = red.array()
+    local activity = {}
+    for _, entry in ipairs(red.state.activity_history) do
+        activity[entry.id] = entry
+    end
     for _, block in ipairs(blocks) do
         local block = util.copy(block)
         local preview = ""
-        if block.kind == "activity" then
-            for _, entry in ipairs(red.state.activity_history) do
-                if entry.id == block.id then
-                    block.kind = "action"
-                    if entry.expanded then
-                        block.text = "▾ " .. util.slice(block.text, 2)
-                        preview = M.activity_preview(entry.rows)
-                    end
-                end
+        local entry = block.kind == "activity" and activity[block.id]
+        if entry and #entry.rows > 0 then
+            block.kind = "action"
+            if entry.expanded then
+                block.text = "▾ " .. util.slice(block.text, 2)
+                preview = M.activity_preview(entry.rows)
             end
         end
-        table.insert(presented, block)
+        if not entry or block.text ~= "" then
+            table.insert(presented, block)
+        end
         if preview ~= "" then
             table.insert(presented, {
                 id = "activity-details:" .. block.id,
@@ -63,6 +66,9 @@ function M.render_conversation()
                 format = "plain",
                 text = preview,
             })
+        end
+        if entry then
+            M.present_changes(presented, entry)
         end
     end
     blocks = presented

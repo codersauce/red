@@ -12,9 +12,7 @@ use crate::{
         ids::{SessionId, TurnId},
     },
     agent_conversation::{AgentAnnotationRecord, AgentConversationSnapshot},
-    agent_tools::{
-        EditorToolReply, EditorToolRequest, PendingEditorTool, PendingEditorToolResponse,
-    },
+    agent_tools::{EditorToolReply, EditorToolRequest, PendingEditorTool},
 };
 
 /// Encapsulates the agent backend, active turn metrics, and the tool channel.
@@ -24,10 +22,6 @@ pub struct AgentManager {
     /// Tool calls from the agent, for the editor's whole lifetime. A lost agent
     /// leaves it open: the next one reuses it through the same tool host.
     tool_requests: tokio::sync::mpsc::Receiver<PendingEditorTool>,
-    playback_tool: Option<PendingEditorTool>,
-    playback_ready_at: Option<Instant>,
-    playback_response: Option<PendingEditorToolResponse>,
-    playback_response_ready_at: Option<Instant>,
     /// Sessions with a turn in flight; absent sessions are idle.
     turn_phases: HashMap<String, AgentTurnPhase>,
     active_turn_ids: HashMap<String, String>,
@@ -68,10 +62,6 @@ impl AgentManager {
             agents,
             root: None,
             tool_requests,
-            playback_tool: None,
-            playback_ready_at: None,
-            playback_response: None,
-            playback_response_ready_at: None,
             turn_phases: HashMap::new(),
             active_turn_ids: HashMap::new(),
             turn_started_at: HashMap::new(),
@@ -145,16 +135,11 @@ impl AgentManager {
         self.root = root;
     }
 
-    /// Answers every tool call still waiting and drops the staged playback, for
-    /// an agent that is gone: nothing is left to use the results.
+    /// Answers pending tool calls when the agent stops.
     pub fn clear_tool_requests(&mut self) {
         while let Ok(pending) = self.tool_requests.try_recv() {
             let _ = pending.response.send(Err("the agent stopped".to_string()));
         }
-        self.playback_tool = None;
-        self.playback_ready_at = None;
-        self.playback_response = None;
-        self.playback_response_ready_at = None;
     }
 
     pub fn try_recv_tool_request(&mut self) -> Option<PendingEditorTool> {
@@ -191,53 +176,6 @@ impl AgentManager {
             && !self.agents.has_ended()
             && request.turn == self.live_turn(session)
             && (request.turn.is_none() || self.is_session_active(session))
-    }
-
-    pub fn has_playback_work(&self) -> bool {
-        self.playback_tool.is_some() || self.playback_response.is_some()
-    }
-
-    pub fn stage_playback_tool(&mut self, tool: PendingEditorTool, ready_at: Instant) {
-        self.playback_tool = Some(tool);
-        self.playback_ready_at = Some(ready_at);
-    }
-
-    pub fn take_ready_playback_tool(&mut self, now: Instant) -> Option<PendingEditorTool> {
-        if self
-            .playback_ready_at
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.playback_ready_at = None;
-            self.playback_tool
-                .take()
-                .filter(|tool| self.tool_is_live(&tool.request, &tool.response))
-        } else {
-            None
-        }
-    }
-
-    pub fn stage_playback_response(
-        &mut self,
-        response: PendingEditorToolResponse,
-        ready_at: Instant,
-    ) {
-        self.playback_response = Some(response);
-        self.playback_response_ready_at = Some(ready_at);
-    }
-
-    pub fn take_ready_playback_response(
-        &mut self,
-        now: Instant,
-    ) -> Option<PendingEditorToolResponse> {
-        if self
-            .playback_response_ready_at
-            .is_some_and(|deadline| now >= deadline)
-        {
-            self.playback_response_ready_at = None;
-            self.playback_response.take()
-        } else {
-            None
-        }
     }
 
     /// Marks a session's turn as running.
@@ -421,6 +359,7 @@ impl AgentManager {
         self.forgotten_conversations.remove(&thread_id);
         self.conversation_revision += 1;
         let mut conversation = AgentConversationSnapshot::new(thread_id, cwd.to_string_lossy());
+        conversation.tool_contract_version = self.agents.contract().get();
         conversation.backend = self.agents.kind();
         self.conversation = Some(conversation);
     }
@@ -446,6 +385,7 @@ impl AgentManager {
             .filter(|conversation| conversation.thread_id == thread_id)
             .unwrap_or_else(|| AgentConversationSnapshot::new(thread_id, cwd.to_string_lossy()));
         self.conversation_revision += 1;
+        cached.tool_contract_version = self.agents.contract().get();
         cached.backend = self.agents.kind();
         self.conversation = Some(cached.reconciled_with_thread(thread));
         self.conversation.as_ref()
@@ -553,15 +493,8 @@ impl AgentManager {
 #[cfg(test)]
 mod tests {
     use super::AgentManager;
-    use crate::{
-        agent_conversation::{AgentConversationSnapshot, AGENT_TOOL_CONTRACT_VERSION},
-        agent_tools::PendingEditorToolResponse,
-    };
-    use serde_json::json;
-    use std::{
-        path::Path,
-        time::{Duration, Instant},
-    };
+    use crate::agent_conversation::AgentConversationSnapshot;
+    use std::path::Path;
 
     #[test]
     fn owns_session_and_turn_lifecycle() {
@@ -594,7 +527,7 @@ mod tests {
         manager.begin_conversation("current", Path::new("/workspace"));
         assert_eq!(
             manager.conversation_tool_contract_version("current"),
-            Some(AGENT_TOOL_CONTRACT_VERSION)
+            Some(manager.agents().contract().get())
         );
 
         let mut old = AgentConversationSnapshot::new("old", "/workspace");
@@ -630,29 +563,6 @@ mod tests {
         );
         assert!(manager.take_all_queued_prompts().is_empty());
         assert!(!manager.is_session_busy("session-1"));
-    }
-
-    #[tokio::test]
-    async fn holds_completed_edits_until_the_follow_deadline() {
-        let mut manager = AgentManager::for_test();
-        let (response, received) = tokio::sync::oneshot::channel();
-        let now = Instant::now();
-        manager.stage_playback_response(
-            PendingEditorToolResponse {
-                response: response.into(),
-                result: Ok(json!({ "saved": true })),
-            },
-            now + Duration::from_millis(700),
-        );
-
-        assert!(manager.has_playback_work());
-        assert!(manager.take_ready_playback_response(now).is_none());
-        let completed = manager
-            .take_ready_playback_response(now + Duration::from_millis(700))
-            .unwrap();
-        completed.response.send(completed.result).unwrap();
-        assert_eq!(received.await.unwrap().unwrap()["saved"], true);
-        assert!(!manager.has_playback_work());
     }
 }
 

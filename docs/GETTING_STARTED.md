@@ -546,12 +546,24 @@ an unsent draft until you submit it yourself.
 
 Press `Space A` from Normal or Visual mode. Red sends a bounded source excerpt,
 selection, relevant diagnostics, and authoritative unsaved buffer contents.
-Codex reads and changes files through Red's workspace-confined editor tools;
-revision-checked Agent writes are attributed to the conversation and **saved
-to disk**. This differs intentionally from unsaved inline edits.
+Red checks the file revision before editing through its tools. Ordinary
+edits save to disk. If the buffer contains unsaved work, you can keep the
+edit unsaved, save both changes or decline.
 
-Tool calls run without forced playback pauses by default; set
-`[agent] follow_tool_calls = true` to reveal each target and pause before it runs.
+Starting with the release after 0.13.1, Red defaults to **Native** Codex.
+Red asks for trust before the first Native session in each workspace and
+remembers your approval locally. Cancel leaves your prompt unsent. Codex
+may also remember trust across worktrees of the same Git repository.
+
+Save the files you want to test, ask Codex to run `cargo test`, then check
+the exit status above the reply. Codex's sandbox and approval policy govern
+native commands and patches. Some can run without a prompt. To disable
+them, set `native_codex = false` under `[agent]` in your Red configuration.
+
+Click **Follow** or press `Alt-f` in the pane to preview editor edits.
+Follow leaves permissions and your cursor alone. Use **Changes** or
+`:AgentChanges` to jump to an edited line. `:AgentHistory` lets you review
+and revert editor transactions. Native disk changes fall outside that history.
 
 Ask the Agent to explain a subsystem and follow links in its answer directly
 to source-anchored annotations. Click the model in the Agent header, press

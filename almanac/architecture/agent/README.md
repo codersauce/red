@@ -31,7 +31,7 @@ sources:
 
 # Agent Architecture
 
-Red's agent architecture is a direct Codex app-server integration wrapped in editor-owned followed editing. Red starts `codex app-server --stdio`, manages Codex threads and turns, exposes bounded dynamic tools, and denies native mutation or approval escalation while routing writes through revision-checked editor tools [@workflow] [@codex]. The editor owns the bridge, active-session state, and editor-tool request channel through `AgentManager`, while the bundled Lua agent plugin owns the terminal-facing conversation and history UI [@editor] [@manager] [@agent-plugin]. Use this hub to choose the page for the layer you need to change.
+Red supports Codex and Claude Code in the Agent pane. Both use revision-checked editor tools. Native Codex is the default after workspace approval and uses the installed Codex sandbox and approval policy. Set `agent.native_codex = false` for editor-only sessions [@workflow] [@codex].
 
 ## Reading Order
 
@@ -51,4 +51,4 @@ Keep that Copilot route out of the Codex app-server reading path. Copilot is a c
 
 ## Boundaries To Preserve
 
-Do not collapse the Codex transport, editor transaction path, and Husk UI into one ownership model. The Codex worker owns the app-server protocol and dynamic-tool dispatch [@codex]. `AgentManager` owns bridge state, turn state, conversation state, and editor-tool channels inside the editor core [@manager]. Text writes enter the visible editor through editor-owned transactions and saves, not through Codex native file changes [@workflow] [@editor]. The bundled agent plugin listens to `agent:*` events and sends `Agent*` requests; it does not own the Codex process or mutate buffers directly [@agent-plugin].
+The Codex worker handles the app-server protocol and tool dispatch [@codex]. `AgentManager` owns sessions and editor-tool channels [@manager]. Red attributes editor transactions to a session and turn. Native disk writes happen outside that history [@workflow] [@editor]. The bundled Lua plugin displays the conversation, tool activity and editor receipts [@agent-plugin].

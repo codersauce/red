@@ -231,6 +231,18 @@ pub enum Action {
     RevertTransaction(String),
     /// The user's answer about an agent edit to a buffer with unsaved changes.
     AgentUnsavedEditChoice(AgentUnsavedChoice),
+    /// Bound to a pending thread start, never available to config or plugins.
+    #[serde(skip)]
+    ConfirmCodexWorkspace {
+        id: uuid::Uuid,
+        allow: bool,
+    },
+    /// Only the live confirmation dialog can grant a single native request.
+    #[serde(skip)]
+    AgentNativeApproval {
+        id: uuid::Uuid,
+        accept: bool,
+    },
     RepeatLastChange,
     PlayMacro(char),
     SetMark(char),

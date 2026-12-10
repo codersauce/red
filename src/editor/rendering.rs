@@ -39,8 +39,8 @@ use crate::{
     undo::{TextPosition, TextRange},
     unicode_utils::{
         char_prefix, display_width, fit_display_width, grapheme_len, is_printable_ascii,
-        trim_line_ending, truncate_display_width, truncate_display_width_with_marker,
-        TruncationSide,
+        trim_line_ending, truncate_display_width, truncate_display_width_from_end,
+        truncate_display_width_with_marker, TruncationSide,
     },
     utils::{expand_user_path, get_workspace_path},
     window::WindowId,
@@ -1480,6 +1480,7 @@ impl Editor {
 
         // Startup splash over the pristine scratch window (docs/SPLASH.md)
         self.render_splash(buffer);
+        self.paint_agent_preview(buffer)?;
 
         let mut active_panel_dividers = Vec::with_capacity(3);
         if let Some(super::DividerDrag {
@@ -1692,6 +1693,7 @@ impl Editor {
         } else {
             self.render_window(buffer, self.window_manager.active_window_id())?;
         }
+        self.paint_agent_preview(buffer)?;
         self.render_ui_chrome(buffer)?;
         let cursor_position = self.update_and_render_overlays(buffer)?;
         self.render_learn_coach(buffer);
@@ -2296,6 +2298,131 @@ impl Editor {
                 x += span.text.chars().count();
             }
         }
+    }
+
+    /// Draw a separate viewport from the actual edited buffer. Reuse Red's syntax
+    /// and layout engine without activating this window or changing the user's view.
+    fn paint_agent_preview(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
+        let Some((mut window, target)) = self.agent_preview() else {
+            return Ok(());
+        };
+        let target = target.clone();
+        let width = window.inner_width();
+        let x = window.position.x;
+        let y = window.position.y;
+        let frame = self.agent_follow.frame;
+        // Reserve a title even when the breadcrumb plugin is disabled.
+        if self.window_content_top(&window) == 0 {
+            window.position.y += 1;
+            window.size.1 -= 1;
+        }
+        buffer.fill_rect(
+            x,
+            y,
+            width,
+            window.size.1,
+            ' ',
+            &self.theme.style,
+            &self.theme,
+        );
+        self.render_main_content_in_window(buffer, &window, None)?;
+        let layout = self.layout_for_window(&window);
+        let gutter = self.gutter_width_for_window(&window) + 1;
+        let mut accent = self.theme.ui_style.popup_title.clone();
+        accent.bold = true;
+        let mut marker_row = None;
+        for segment in &layout.rows {
+            let row = self.window_to_terminal_y(&window, segment.row);
+            let added = target.lines.iter().any(|h| h.contains(&segment.line));
+            let deleted = target
+                .lines
+                .iter()
+                .any(|h| h.is_empty() && h.start == segment.line);
+            let sign = if added {
+                "+"
+            } else if deleted {
+                "−"
+            } else {
+                " "
+            };
+            let digits = gutter.saturating_sub(3);
+            let label = format!("{:>digits$}{sign} ", segment.line + 1);
+            if gutter >= 3 {
+                buffer.set_text(
+                    x + 1,
+                    row,
+                    &truncate_display_width_from_end(&label, gutter - 1),
+                    &self.theme.gutter_style,
+                );
+            }
+            if added || deleted {
+                let tint = if added {
+                    Color::Rgba {
+                        r: 54,
+                        g: 192,
+                        b: 127,
+                        a: 32 + (10 - frame) * 6,
+                    }
+                } else {
+                    Color::Rgba {
+                        r: 212,
+                        g: 82,
+                        b: 80,
+                        a: 44,
+                    }
+                };
+                for col in x..x + width {
+                    buffer.set_bg(col, row, &tint, &self.theme);
+                }
+            }
+            if segment.line == target.anchor {
+                marker_row = Some(row);
+            }
+        }
+        if let Some(row) = marker_row {
+            let start = self.window_to_terminal_y(&window, 0);
+            let at = row
+                .saturating_sub(usize::from(5u8.saturating_sub(frame)))
+                .max(start);
+            if frame < 8 && at > start {
+                buffer.set_text(x, at - 1, "·", &accent);
+            }
+            buffer.set_text(x, at, "◆", &accent);
+        }
+        let icon = if target.created && target.saved {
+            match frame {
+                0..=1 => "·",
+                2..=3 => "✧",
+                4..=6 => "✦",
+                7..=8 => "✧",
+                _ => "+",
+            }
+        } else {
+            "◆"
+        };
+        let state = if !target.saved {
+            "Unsaved"
+        } else if target.created {
+            "Created"
+        } else {
+            "Saved"
+        };
+        let summary = format!(" · {state} +{} −{}", target.added, target.removed);
+        let mut title = format!(
+            " {icon} {}{}",
+            truncate_display_width_from_end(
+                &target.name,
+                width.saturating_sub(3 + display_width(&summary))
+            ),
+            summary
+        );
+        for hint in ["  Alt-q ask", "  Alt-j/k jump"] {
+            if display_width(&title) + hint.len() <= width {
+                title.push_str(hint);
+            }
+        }
+        buffer.set_text(x, y, &fit_display_width(&title, width), &accent);
+        Ok(())
     }
 
     fn render_window(&mut self, buffer: &mut RenderBuffer, window_id: usize) -> anyhow::Result<()> {
@@ -3959,6 +4086,7 @@ impl Editor {
             return;
         }
 
+        let preview = self.agent_preview().map(|(window, _)| window);
         let left_sections = self.config.statusline.left.clone();
         let right_sections = self.config.statusline.right.clone();
         let configured = |candidate| {
@@ -3978,7 +4106,10 @@ impl Editor {
             cursor_line,
             byte_len,
             line_endings,
-        ) = if let Some(window) = self.window_manager.active_window() {
+        ) = if let Some(window) = preview
+            .as_ref()
+            .or_else(|| self.window_manager.active_window())
+        {
             let window_buffer = &self.buffer_manager[window.buffer_index];
             let dirty = window_buffer.is_dirty();
             let window_count = self.window_manager.window_count();
