@@ -91,9 +91,9 @@ capability set stays conservative [@lsp].
 
 ## Agent And Session Boundaries
 
-[Agent-attributed edits](agent-attributed-edits) is the core concept for Red's
-Codex integration: agent writes enter editor-owned transactions with session and
-turn attribution instead of using native Codex workspace writes [@agent-edits].
+[Agent-attributed edits](agent-attributed-edits) explains how Red records
+editor transactions by session and turn, and why native Codex disk writes
+fall outside that history [@agent-edits].
 Read it before the agent architecture or history guide.
 
 [Detach versus recovery](sessions/detach-vs-recovery) separates live Unix owner

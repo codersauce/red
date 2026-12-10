@@ -560,15 +560,14 @@ impl Actor {
                         text.len() <= TOOL_CONTENT_BYTES,
                         "Editor tool result too large"
                     );
-                    Ok(text)
-                });
-            let is_error = result.is_err();
-            let text = match result {
-                Ok(value) => {
                     activity.status = ToolStatus::Completed;
                     activity.detail = format!("{} ms", started.elapsed().as_millis());
-                    value
-                }
+                    presentation::edit_outcome(&mut activity, &value);
+                    Ok(text)
+                });
+            let is_error = result.is_err() || activity.status != ToolStatus::Completed;
+            let text = match result {
+                Ok(value) => value,
                 Err(error) => {
                     activity.status = if cancelled.load(Ordering::Relaxed) {
                         ToolStatus::Cancelled

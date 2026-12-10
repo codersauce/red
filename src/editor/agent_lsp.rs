@@ -974,6 +974,7 @@ impl Editor {
                 .to_string(),
         };
         let mut changed = Vec::new();
+        let mut changes = Vec::new();
         // All targets and snapshots have been validated. Do not await between mutations.
         for (document, (path, index)) in prepared.documents.into_iter().zip(targets) {
             if !document.text_changed {
@@ -987,6 +988,15 @@ impl Editor {
                 self.buffer_manager.len() - 1
             });
             self.apply_prepared_document(index, &document, "LSP rename", origin.clone());
+            let hunks = crate::editing::line_hunks(&document.original_contents, &document.contents);
+            changes.push(super::agent_changes::FileChange::new(
+                &context.root,
+                Path::new(&path),
+                false,
+                false,
+                &hunks,
+                self.current_buffer().len(),
+            ));
             if let Some(transaction) = self.current_buffer().undo_history.latest_transaction() {
                 let transaction_id = transaction.id.clone();
                 self.record_inline_agent_edit(
@@ -1004,6 +1014,8 @@ impl Editor {
             changed.push(index);
         }
         self.restore_active_view(view);
+        self.report_agent_changes(runtime, &context.session, &changes)
+            .await;
         let mut files = Vec::new();
         let mut errors = Vec::new();
         for index in changed {

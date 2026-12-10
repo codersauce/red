@@ -178,8 +178,13 @@ backend = "codex"
 # Read-only Lua commands deliberately exposed to the agent, as "plugin-id/Command".
 plugin_commands = []
 # command = "/path/to/codex"
-# Run file tools immediately by default. Set this to true to reveal each target
-# and retain the deliberate playback pauses used by followed editing.
+# Red asks once per workspace before starting native Codex sessions.
+# Commands follow Codex permissions and can change disk files outside Red undo.
+# Set false for editor-only tools.
+native_codex = true
+# Keep highlights static without the cursor trail or file creation sparkle.
+reduced_motion = false
+# Preview edits without leaving the current file. Alt-f toggles it in the pane.
 follow_tool_calls = false
 # Apply edits confined to the exact inline target immediately. These edits stay
 # unsaved and undoable. Wider same-file proposals always require review.

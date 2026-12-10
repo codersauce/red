@@ -26,6 +26,7 @@ impl CodexToolHost for NoHost {
 }
 
 pub(crate) struct Harness {
+    pub(super) policy: AgentRuntimePolicy,
     events: mpsc::Sender<CodexEvent>,
     received: mpsc::Receiver<CodexEvent>,
     pending: HashMap<String, Pending>,
@@ -42,6 +43,7 @@ impl Harness {
         let (events, received) = mpsc::channel(1024);
         let (internal, _) = mpsc::channel(8);
         Self {
+            policy: AgentRuntimePolicy::default(),
             events,
             received,
             pending: HashMap::new(),
@@ -75,6 +77,7 @@ impl Harness {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
             },
@@ -103,7 +106,7 @@ impl Harness {
             &mut self.pending,
             &mut self.sessions,
             &mut self.next_id,
-            &AgentRuntimePolicy::default(),
+            &self.policy,
             Arc::clone(&self.host),
             self.internal.clone(),
         )

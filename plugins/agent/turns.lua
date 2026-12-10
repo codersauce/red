@@ -150,7 +150,7 @@ function M.completed(_, event)
     if stop_reason == "end_turn" or stop_reason == "completed" then
         M.finish_agent_turn()
     end
-    M.collapse_activity(event.elapsed_ms)
+    M.collapse_activity(event.elapsed_ms, event.turn_id)
     M.set_phase("idle", "")
     if stop_reason == "end_turn" or stop_reason == "completed" then
         if not red.state.panel_open or not red.state.panel_in_view then
@@ -237,7 +237,7 @@ function M.failed(event)
         return
     end
     M.ensure_conversation_panel()
-    M.collapse_activity(red.json.null)
+    M.collapse_activity(red.json.null, event.turn_id)
     M.set_phase("idle", "")
     M.append_transcript("Error", event.message)
     if util.text(red.state.session_id) == "" then

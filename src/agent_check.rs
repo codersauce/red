@@ -96,6 +96,59 @@ pub fn find_executable_on_path(command: &str) -> Option<PathBuf> {
     crate::utils::find_executable(command)
 }
 
+/// A directly installed Codex release needs its matching Code Mode host.
+/// Scripts (npm, DotSlash, etc.) locate their own package at runtime.
+pub(crate) fn missing_code_mode_host(
+    executable: &std::path::Path,
+    version: &str,
+    args: &[impl AsRef<std::ffi::OsStr>],
+) -> bool {
+    if args.iter().any(|arg| {
+        arg.as_ref()
+            .to_str()
+            .is_some_and(|s| s == "--code-mode-host" || s.starts_with("--code-mode-host="))
+    }) {
+        return false;
+    }
+    use std::io::Read;
+    if semver::Version::parse(version).map_or(true, |v| v < semver::Version::new(0, 175, 0)) {
+        return false;
+    }
+    let Ok(exe) = executable.canonicalize() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let mut bytes = [0; 4];
+    if std::fs::File::open(&exe)
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_err()
+    {
+        return false;
+    }
+    // Native ELF, PE, or Mach-O binaries. A launcher script is opaque.
+    if !(bytes == *b"\x7fELF"
+        || bytes.starts_with(b"MZ")
+        || matches!(
+            u32::from_be_bytes(bytes),
+            0xcffaedfe | 0xfeedfacf | 0xcafebabe
+        ))
+    {
+        return false;
+    }
+    let host = format!("codex-code-mode-host{}", std::env::consts::EXE_SUFFIX);
+    ![
+        dir.to_owned(),
+        dir.join("codex-resources"),
+        dir.join("../codex-resources"),
+    ]
+    .into_iter()
+    .any(|base| base.join(&host).is_file())
+}
+
+pub(crate) const MISSING_HOST: &str = "Missing codex-code-mode-host. Install the complete matching Codex CLI package and retry. No files were written.";
+
 #[must_use]
 /// Performs the offline executable and version readiness check.
 ///
@@ -150,13 +203,26 @@ pub fn run(config: &Config) -> AgentCheckReport {
                 .and_then(|s| semver::Version::parse(s).ok())
                 .is_some_and(|v| v >= semver::Version::parse(minimum).unwrap()),
         });
-    let production_ready = executable.is_some() && version_ready;
+    let missing_host = backend == BackendKind::Codex
+        && executable
+            .as_deref()
+            .zip(installed_version.as_deref())
+            .is_some_and(|(exe, description)| {
+                missing_code_mode_host(
+                    exe,
+                    description.split_whitespace().last().unwrap_or_default(),
+                    &config.agent.args,
+                )
+            });
+    let production_ready = executable.is_some() && version_ready && !missing_host;
     let mut messages = Vec::new();
     if executable.is_none() {
         messages.push(format!(
             "{} was not found. Check the executable path and sign in with the CLI.",
             backend.name()
         ));
+    } else if missing_host {
+        messages.push(MISSING_HOST.into());
     } else if !version_ready {
         messages.push(format!(
             "{} {minimum} or newer is required for the Red tool contract.",
@@ -185,5 +251,39 @@ pub fn run(config: &Config) -> AgentCheckReport {
         authentication: authentication.to_string(),
         production_ready,
         messages,
+    }
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+    #[test]
+    fn checks_native_packages_but_leaves_wrappers_to_the_launcher() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("codex");
+        std::fs::write(&exe, b"#!/bin/sh").unwrap();
+        assert!(!missing_code_mode_host(&exe, "0.175.0", &[] as &[String]));
+        std::fs::write(&exe, b"\x7fELF").unwrap();
+        assert!(!missing_code_mode_host(&exe, "0.144.1", &[] as &[String]));
+        assert!(missing_code_mode_host(&exe, "0.175.0", &[] as &[String]));
+        assert!(!missing_code_mode_host(
+            &exe,
+            "0.175.0",
+            &["--code-mode-host", "http://localhost:9000"]
+        ));
+        assert!(!missing_code_mode_host(
+            &exe,
+            "0.175.0",
+            &["--code-mode-host=http://localhost:9000"]
+        ));
+        std::fs::write(
+            root.path().join(format!(
+                "codex-code-mode-host{}",
+                std::env::consts::EXE_SUFFIX
+            )),
+            b"host",
+        )
+        .unwrap();
+        assert!(!missing_code_mode_host(&exe, "0.175.0", &[] as &[String]));
     }
 }

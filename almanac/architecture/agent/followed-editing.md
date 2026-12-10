@@ -1,6 +1,6 @@
 ---
 title: "Followed Editing"
-summary: "Followed editing is Red's full-agent mutation path: Codex can only change files through Red-owned dynamic tools that check revisions, apply an attributed editor transaction, and save through the editor."
+summary: "Follow previews editor transactions independently of agent execution."
 topics: [architecture, agent, codex, agent-edits, safety]
 sources:
   - id: workflow
@@ -12,15 +12,15 @@ sources:
   - id: editor
     type: file
     path: src/editor.rs
-  - id: agent-manager
+  - id: preview
     type: file
-    path: src/editor/agent_manager.rs
+    path: src/editor/agent_follow.rs
   - id: tools
     type: file
     path: src/agent_tools.rs
 ---
 
-Followed editing is Red's current safety boundary for full Codex agent writes. The Codex process runs with a read-only sandbox and denied native approvals, but Red exposes dynamic tools whose mutating calls are executed by the editor owner task, not by Codex writing the workspace directly [@workflow] [@codex]. Mutating tools apply as `EditOrigin::Agent` transactions and save through the editor. Tool calls are serialized but run without deliberate delays by default; users can enable target-revealing playback with `agent.follow_tool_calls` [@workflow] [@editor].
+Follow is off by default. It previews editor transactions without changing permissions. In trusted workspaces, Native Codex can also run commands under its own policy. Set `agent.native_codex = false` to disable native execution. Native writes go directly to disk, outside the preview and Red's undo history [@workflow] [@codex].
 
 ## Tool Entry Points
 
@@ -28,11 +28,9 @@ The full agent's non-LSP tools include `list_files`, `search_files`, `read_file`
 
 The tool host is a bounded channel from the Codex worker into the editor loop. `EditorToolHost` packages each read, write, navigation, selection, or editor action as an `EditorToolRequest`, waits for the editor owner to answer, and times out if the dispatcher stalls [@tools]. The Codex worker rejects tool calls for unknown sessions, inactive turns, cancelled turns, commit-message sessions, and oversized arguments before it forwards a request [@codex].
 
-## Serialized And Optional Follow Playback
+## Independent preview
 
-The editor serializes tool execution through `service_background`. By default, it dispatches the next tool immediately and restores the user's active buffer after incidental file tools. Explicit navigation tools still change focus. With `agent.follow_tool_calls = true`, it first resolves and opens the target when relevant, moves the cursor to the first affected range for `apply_edits`, renders, and uses the configured dwell period before dispatch [@workflow] [@editor].
-
-Follow playback also gates the response after an edit. When a followed mutating tool completes, `service_background` holds the `PendingEditorToolResponse` for 700 milliseconds and `AgentManager::has_playback_work` remains true until that deadline, so the next tool is not dequeued until the user has had a chance to see the completed edit state [@editor] [@agent-manager].
+The editor owner serializes requests in `service_background`. An applied write records the buffer identity, revision, changed line ranges and save outcome. The rendered preview uses a separate viewport while the pane has focus. It expires on revision mismatch. The animation clock has no effect on dispatch or reply delivery. The header and Alt-f toggle the preview. Alt-j and Alt-k move between hunks, Alt-q prepares a question, and explicit navigation still opens files [@workflow] [@editor] [@preview].
 
 Path resolution stays fail-closed. Agent tool paths must be non-empty, remain under the active workspace root after lexical normalization, avoid symlink components, and avoid ignored workspace paths. Secret-like filenames require the explicit `agent.allow_sensitive_paths` grant [@editor]. `list_files` and `search_files` apply the same policy, avoid symlink-following workspace walks, and use bounded safe reads for content search on Unix [@codex] [@workflow].
 

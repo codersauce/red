@@ -111,6 +111,8 @@ fn write_picker_filter_slot(path: &Path, value: &Value) -> anyhow::Result<()> {
 pub struct Preferences {
     #[serde(default)]
     command_history: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    native_codex_workspaces: Vec<PathBuf>,
     #[serde(default)]
     search_history: Vec<String>,
     #[serde(default)]
@@ -170,6 +172,22 @@ impl PreferencesStore {
             plugin_storage_dirty: false,
             memory_picker_filters: MemoryPickerFilters::default(),
         }
+    }
+
+    /// Exact physical paths only. Trust never flows from a parent to its children.
+    pub(crate) fn trusts_native_codex(&self, root: &Path) -> bool {
+        self.preferences
+            .native_codex_workspaces
+            .iter()
+            .any(|p| p == root)
+    }
+
+    pub(crate) fn trust_native_codex(&mut self, root: PathBuf) -> anyhow::Result<()> {
+        if !self.trusts_native_codex(&root) {
+            self.preferences.native_codex_workspaces.push(root);
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// Whether the store can remember a release across separate editor sessions.

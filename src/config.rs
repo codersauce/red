@@ -489,7 +489,13 @@ pub struct AgentConfig {
     /// Environment additions supplied only to the Codex child process.
     #[serde(default)]
     pub env: HashMap<String, String>,
-    /// Show each file tool in the active editor with deliberate playback delays.
+    /// Let the Codex sidebar use its configured execution environment and approval policy.
+    #[serde(default = "default_true")]
+    pub native_codex: bool,
+    /// Keep agent markers static.
+    #[serde(default)]
+    pub reduced_motion: bool,
+    /// Preview committed changes while the Agent pane has focus.
     #[serde(default)]
     pub follow_tool_calls: bool,
     /// Apply exact-target inline edits immediately as unsaved, undoable transactions.
@@ -514,6 +520,8 @@ impl Default for AgentConfig {
             command: None,
             args: Vec::new(),
             env: HashMap::new(),
+            native_codex: true,
+            reduced_motion: false,
             follow_tool_calls: false,
             auto_apply_inline_edits: true,
             allow_sensitive_paths: false,
@@ -1932,6 +1940,8 @@ fn known_schema_path(path: &[String]) -> bool {
                 | "args"
                 | "env"
                 | "follow_tool_calls"
+                | "native_codex"
+                | "reduced_motion"
                 | "auto_apply_inline_edits"
                 | "allow_sensitive_paths"
                 | "plugin_commands"
@@ -3670,11 +3680,29 @@ env = { NO_BROWSER = "1" }
             config.agent.env.get("NO_BROWSER").map(String::as_str),
             Some("1")
         );
+        assert!(config.agent.native_codex);
         assert!(!config.agent.follow_tool_calls);
         assert!(config.agent.auto_apply_inline_edits);
         assert!(!config.agent.allow_sensitive_paths);
         assert!(config.agent.enabled_mcp_servers.is_empty());
         assert!(config.agent.enabled_codex_features.is_empty());
+    }
+
+    #[test]
+    fn native_codex_is_the_default_and_editor_only_is_sticky() {
+        assert!(AgentConfig::default().native_codex);
+        let load = |user: &str, overrides: &[String]| {
+            Config::from_user_toml_with_overrides(user, overrides)
+                .unwrap()
+                .agent
+                .native_codex
+        };
+        assert!(load("", &[]));
+        assert!(load("[agent]\nfollow_tool_calls = true", &[]));
+        let restricted = "[agent]\nnative_codex = false";
+        assert!(!load(restricted, &[]));
+        assert!(!load("", &["agent.native_codex=false".into()]));
+        assert!(load(restricted, &["agent.native_codex=true".into()]));
     }
 
     #[test]

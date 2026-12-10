@@ -7726,6 +7726,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bundled_agent_shows_editor_receipts_and_command_exits_above_the_answer() {
+        use serde_json::json;
+        drain_requests();
+        let mut runtime = Runtime::new();
+        runtime.load_bundled_plugin("agent").await.unwrap();
+        core_notify(
+            &mut runtime,
+            "agent:session_created",
+            json!({"session_id": "review"}),
+        )
+        .await;
+        drain_requests();
+        submit_agent_prompt(&mut runtime, "edit this file").await;
+        core_notify(
+            &mut runtime,
+            "agent:message_completed",
+            json!({"session_id": "review", "text": "Check the result."}),
+        )
+        .await;
+        core_notify(
+            &mut runtime,
+            "agent:activity",
+            json!({
+                "session_id":"review", "update":{"activity":"tool","phase":"finished",
+                    "tool_call_id":"attempt","kind":"edit","status":"failed",
+                    "title":"Editing x.py", "detail":"invalid_argument"}
+            }),
+        )
+        .await;
+        for turn_id in ["stale", "turn-1"] {
+            let receipt = json!({"session_id": "review", "turn_id": turn_id, "changes": [{
+                "label":"x.py", "path":"/workspace/x.py", "lines":[6, 14],
+                "created":false, "saved":false, "added":2, "removed":1
+            }]});
+            assert!(runtime
+                .notify_plugin_isolated("agent", "agent:changes", receipt)
+                .is_empty());
+        }
+        core_notify(
+            &mut runtime,
+            "agent:activity",
+            json!({
+                "session_id":"review", "update":{"activity":"tool","phase":"finished",
+                    "tool_call_id":"cmd","kind":"tool","status":"failed",
+                    "title":"Exit 1 · $ pytest", "detail":"Exit 1 · no tests"}
+            }),
+        )
+        .await;
+        drain_requests();
+        core_notify(
+            &mut runtime,
+            "agent:completed",
+            json!({
+                "session_id":"review","turn_id":"turn-1","stop_reason":"completed"
+            }),
+        )
+        .await;
+        let mut link = None;
+        while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
+            if let PluginRequest::UpdateTextPanel { blocks, .. } = request {
+                let file = blocks
+                    .iter()
+                    .position(|b| b.text.contains("Modified x.py +2 −1 · Unsaved"));
+                let answer = blocks.iter().position(|b| b.text == "Check the result.");
+                if let (Some(file), Some(answer)) = (file, answer) {
+                    if file < answer
+                        && blocks[..answer]
+                            .iter()
+                            .any(|b| b.text.contains("Exit 1 · $ pytest"))
+                    {
+                        assert!(blocks[..answer]
+                            .iter()
+                            .any(|b| b.text.contains("1 issue · 1 retry")));
+                        assert!(!blocks[..answer]
+                            .iter()
+                            .any(|b| b.text.contains("Failed edit")));
+                        link = Some(blocks[file].id.clone());
+                    }
+                }
+            }
+        }
+        runtime
+            .notify(
+                "panel:event:agent-conversation",
+                json!({"action":"activate_block","text":link.expect("review before answer")}),
+            )
+            .await
+            .unwrap();
+        core_settle(&mut runtime).await;
+        let mut jumped = false;
+        while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
+            if let PluginRequest::OpenLocation { location, .. } = request {
+                jumped |= location.path == "/workspace/x.py" && location.line == 6;
+            }
+        }
+        assert!(jumped);
+    }
+
+    #[tokio::test]
     async fn bundled_agent_progress_groups_actions_and_retains_failure_details() {
         drain_requests();
         let mut runtime = Runtime::new();
@@ -8360,6 +8459,7 @@ mod tests {
                         .iter()
                         .map(|action| (action.id.as_str(), action.key.as_str()))
                         .eq([
+                            ("agent_follow", "Alt-f"),
                             ("sessions", "Alt-s"),
                             ("new", "Alt-n"),
                             ("clear", "Alt-c"),

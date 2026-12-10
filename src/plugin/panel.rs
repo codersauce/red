@@ -3642,6 +3642,19 @@ impl PanelManager {
         true
     }
 
+    pub(crate) fn set_header_action_label(&mut self, id: &str, action_id: &str, label: &str) {
+        if let Some(action) = self.text_panels.get_mut(id).and_then(|panel| {
+            panel
+                .config
+                .header_actions
+                .iter_mut()
+                .find(|a| a.id == action_id)
+        }) {
+            label.clone_into(&mut action.label);
+            action.compact_label = Some(label.to_owned());
+        }
+    }
+
     pub fn set_text_panel_actions(
         &mut self,
         id: &str,

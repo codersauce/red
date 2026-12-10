@@ -1,6 +1,8 @@
 # ADR 0003: Direct Codex app-server integration
 
 - Status: accepted. [ADR 0011](0011-claude-code-agent.md) supersedes the single-provider restriction.
+  The [current execution policy](../AGENT_WORKFLOW.md#choosing-execution-access)
+  supersedes the original restriction on native execution.
 - Date: 2026-07-19
 - Supersedes: ADR 0001
 

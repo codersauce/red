@@ -41,7 +41,7 @@ Managed organization settings still apply.
   conversations and your Codex archive separate.
 
 Inline assist and generated Git commit messages still use Codex. The
-`command`, `args`, `env`, `enabled_mcp_servers` and
+`command`, `args`, `env`, `native_codex`, `enabled_mcp_servers` and
 `enabled_codex_features` agent settings apply to Codex only. The full pane
 works without Codex installed. See [ADR 0011](adr/0011-claude-code-agent.md)
 for the protocol, history limits and safety decisions.
@@ -50,9 +50,9 @@ for the protocol, history limits and safety decisions.
 
 Red launches the installed Codex CLI as an app-server and speaks its JSONL
 protocol directly. There is no ACP client, adapter, or companion executable.
-The bundled Lua plugin owns the terminal UI; Rust core owns the Codex process,
-thread and turn lifecycle, dynamic tools, optional followed playback, saving, and attributed
-application.
+Starting with the release after 0.13.1, the pane defaults to **Native** Codex.
+Read [Choosing execution access](#choosing-execution-access) before trusting
+a project or to keep using editor tools only.
 
 ### Prerequisites
 
@@ -65,7 +65,11 @@ red --agent-check --strict
 
 The check is offline. It locates `codex`, reads `codex --version`, and reports
 whether the installed version supports Red's app-server contract.
-Authentication is verified by `account/read` when the first session starts.
+For direct native Codex packages from 0.175.0 onward, Red also looks for
+the matching `codex-code-mode-host` companion. Install the full distribution
+if it is missing. Wrapper scripts locate their own resources, so passing the
+offline check cannot guarantee their tools will start. Authentication is
+verified by `account/read` when the first session starts.
 
 ## Inline assist
 
@@ -405,8 +409,9 @@ Select **View all details** to inspect full paths and bounded error text.
 **New** starts a fresh Codex session and focuses the pane composer directly,
 without opening another ask popup. Details are
 bounded and retained for the current conversation view; restored conversations
-may contain only their saved summaries. Raw file contents are not shown in the
-activity log. Scrolling back continues to pause automatic tail-following.
+may contain only their saved summaries. Editor tool summaries omit file
+contents. Native command output can include them. Scrolling back pauses
+automatic tail-following.
 
 `/` searches forward through visible prompt and answer text; `?` searches
 backward. Search is literal and case-sensitive, previews matches as you type,
@@ -476,23 +481,51 @@ waits with the queue if you had pressed Stop.
 
 ## Followed editing
 
-Every Codex thread is started with:
+### Choosing execution access
 
-- `sandbox = "read-only"`
-- `approvalPolicy = "never"`
-- no execution environments
-- configured MCP servers disabled unless named in `agent.enabled_mcp_servers`
-- apps, connectors, plugins, remote plugins, skill MCP dependency installation,
-  and orchestrator MCP disabled unless named in `agent.enabled_codex_features`
-- notifications disabled
-- hooks disabled unless the managed Codex policy requires them; when required,
-  Codex may also load trusted user, workspace, or plugin hooks
-- Red's bounded dynamic tools and live-edit instructions
+**Native** is the default for the Codex pane (`agent.native_codex = true`).
+Red asks you to trust the workspace before its first Native session and
+remembers your approval locally. Cancel leaves the prompt unsent. Codex
+may also persist trust for the Git repository, including related worktrees.
 
-Native command, file-change, and permission escalation requests are denied.
-Red never asks Codex to edit the workspace directly.
+**Check your Codex policy before approving.** Native sessions inherit the
+installed Codex sandbox and approval settings, including managed restrictions.
+A permitted command can run without asking, read files excluded by Red's
+tools or change files on disk. If Codex requests approval for a command or
+patch, you can allow it once or decline. Decline is the default. Red declines
+unsupported grants.
 
-Codex receives these bounded dynamic tools:
+To disable native commands and patches, run `red -c agent.native_codex=false`
+for one launch, or add this to your Red user configuration and restart.
+
+```toml
+[agent]
+native_codex = false
+```
+
+Editor-only sessions use a read-only Codex sandbox, no execution environments
+and `approvalPolicy = "never"`. Red's own tools can still write files under
+the editor's revision and save rules. Editor-only and Native sessions keep
+separate conversation files. To return to a workspace conversation from
+Red 0.13.1, launch in editor-only mode.
+Inline assist, commit messages and Claude Code stay restricted.
+
+**Save before running tests.** A command such as `cargo test` sees the
+saved workspace. Check the exit status above the reply and expand Activity
+for bounded output. Background commands can outlive a turn and stop
+reporting output. Native disk writes bypass Red's unsaved-buffer decisions,
+Follow, Changes and undo history. Review external changes before saving.
+
+Both Codex modes keep these limits.
+
+- Red enables only MCP servers listed in `agent.enabled_mcp_servers`.
+- Apps, connectors, plugins, remote plugins, skill MCP dependency installation
+  and orchestrator MCP require explicit `agent.enabled_codex_features` grants.
+- Notifications are disabled. Hooks are disabled unless managed Codex policy
+  requires them. In that case Codex may also load trusted user, workspace
+  or plugin hooks.
+
+Red provides the following tools in both Codex modes.
 
 | Tool | Behavior |
 | --- | --- |
@@ -610,23 +643,40 @@ from the physical workspace root. It fails closed on symlinks and special files.
 Content search is unavailable on platforms without that safe read boundary;
 Codex must use `read_file` through Red instead.
 
-Tool calls remain serialized. By default they run without deliberate playback
-pauses, and incidental file tools restore the user's active buffer after they
-finish. Explicit navigation tools still change the active location. Set
-`[agent] follow_tool_calls = true` to reveal each file target, move to the first
-affected range when available, render it, and wait briefly before the operation.
-Mutations always pass through the editor's transaction boundary with
-session/turn attribution and save through the editor.
+### Watch and review
+
+Click **Follow** in the Agent header or press Alt-f in the pane to preview
+editor edits. Follow is off by default and never changes execution access.
+Set `follow_tool_calls = true` under `[agent]` to start with Follow on.
+The preview uses a separate viewport while the pane is focused. Detach or
+return to the editor to see your own file. Explicit navigation requests such
+as “open the definition” still move the real editor. Background reads stay
+in Activity. No tool waits for the animation.
+
+The diamond points to a changed line. A short sparkle marks creation on disk.
+Use Alt-j and Alt-k in the preview to cycle changes in the file. Alt-q starts
+a draft with the path and line and keeps an existing draft intact. At completion
+the preview favors the first source file over tests, manifests and README
+files. A new buffer revision invalidates the old preview. Set
+`[agent] reduced_motion = true` to keep static markers without animation.
+
+**Changes** above a reply lists editor writes and their save status at the
+time of the edit. Select a file to open its first changed line or the heading
+to pick a location. Use `:AgentChanges` for the most recent edits while
+the conversation details are available. Repeated writes count each edit and
+use the latest edit's locations. Later edits can move those lines. Use
+`:AgentHistory` for the underlying undo transactions and guarded revert.
+An empty file can be created with no added lines. Stopping a turn keeps
+completed edits.
 
 ## Limits and failure behavior
 
-App-server frames are capped at 1 MiB and tool content at 960 KiB. File-list
+App-server frames are capped at 8 MiB and tool content at 960 KiB. File-list
 pages, workspace-walk work, search results, search bytes, queues, and callback
 duration are bounded. File listings and reads expose continuation metadata;
 search reports when its bounded scan was truncated. There is no per-turn tool
 call count limit.
-Oversized or malformed frames stop the Codex runtime without being rendered into
-the terminal.
+Red bounds incoming frames and keeps raw protocol data out of the terminal.
 
 App-server stderr is isolated from the TUI. Structured failures appear in the
 conversation and status line. A stopped process is restarted and the persisted
@@ -654,6 +704,7 @@ protocol is unavailable; it does not fall back to `codex exec` or native edits.
 | `:AgentClear` / `Alt+c` | Clear visible conversation while retaining current context. |
 | `:AgentNew` / `Alt+n` | Close the current thread and start a new one. |
 | `:AgentClose` / `Alt+w` | Hide the conversation panel without discarding state. |
+| `:AgentChanges` | Review recent editor writes and jump to a changed line. |
 | `:AgentActivity` | Expand or collapse the latest activity summary. |
 | `:AgentHistory` | Inspect attributed agent transactions. |
 

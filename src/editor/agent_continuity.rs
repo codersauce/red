@@ -280,6 +280,9 @@ impl super::Editor {
     pub fn enable_agent_continuity(&mut self, directory: PathBuf) {
         let workspace = std::env::current_dir().unwrap_or_else(|_| super::get_workspace_path());
         let directory = match self.agent_manager.agents().kind() {
+            crate::agent_backend::ids::BackendKind::Codex if self.config.agent.native_codex => {
+                directory.join("codex-native")
+            }
             crate::agent_backend::ids::BackendKind::Codex => directory,
             crate::agent_backend::ids::BackendKind::Claude => directory.join("claude"),
         };
@@ -354,7 +357,7 @@ impl super::Editor {
                     return;
                 }
                 let compatible = saved.conversation.tool_contract_version
-                    == crate::agent_conversation::AGENT_TOOL_CONTRACT_VERSION
+                    == self.agent_manager.agents().contract().get()
                     && !saved.conversation.thread_id.is_empty()
                     && !saved.conversation.items.is_empty();
                 if !compatible {
@@ -966,6 +969,12 @@ mod tests {
 
     #[test]
     fn a_relaunch_restores_saved_annotations_and_keeps_those_on_unopened_files() {
+        for native in [false, true] {
+            check_restored_annotations(native);
+        }
+    }
+
+    fn check_restored_annotations(native: bool) {
         let config = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let open = workspace.path().join("open.rs");
@@ -984,13 +993,17 @@ mod tests {
                 expected_fingerprint: None,
             };
         let mut saved = conversation("thread", workspace.path());
+        if native {
+            saved.tool_contract_version = crate::agent_conversation::NATIVE_CODEX_CONTRACT;
+        }
         saved.annotations = vec![record(&open, "Entry point"), record(&closed, "Helper")];
         let mut store = ConversationStore::new(config.path().to_path_buf());
         store.claim(workspace.path()).unwrap();
         store.save(workspace.path(), &saved).unwrap();
         store.release_all();
 
-        let config_value = crate::config::Config::default();
+        let mut config_value = crate::config::Config::default();
+        config_value.agent.native_codex = native;
         let lsp = Box::new(crate::lsp::LspManager::new(config_value.lsp.clone()));
         let mut editor = crate::editor::Editor::with_size(
             lsp,

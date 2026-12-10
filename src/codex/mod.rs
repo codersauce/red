@@ -1,6 +1,6 @@
 //! Direct client for the installed Codex app-server.
 //!
-//! Red deliberately runs Codex read-only and exposes bounded dynamic tools for
+//! Red offers native and editor-only execution with bounded dynamic tools for
 //! editor-aware reads and attributed editor writes. No ACP adapter sits
 //! between the editor and Codex.
 
@@ -35,6 +35,7 @@ mod backend;
 pub(crate) mod golden_support;
 mod history;
 mod models;
+mod native;
 #[cfg(test)]
 mod payload_goldens;
 mod sessions;
@@ -79,6 +80,7 @@ const INLINE_INSTRUCTIONS: &str = "You are Red's inline code editor, working wit
 /// Explicit user grants layered onto Red's otherwise isolated Codex sessions.
 #[derive(Debug, Clone, Default)]
 pub struct AgentRuntimePolicy {
+    native_execution: bool,
     allow_sensitive_paths: bool,
     enabled_mcp_servers: HashSet<String>,
     enabled_codex_features: HashSet<AgentCodexFeature>,
@@ -92,10 +94,18 @@ impl AgentRuntimePolicy {
         enabled_codex_features: impl IntoIterator<Item = AgentCodexFeature>,
     ) -> Self {
         Self {
+            native_execution: false,
             allow_sensitive_paths,
             enabled_mcp_servers: enabled_mcp_servers.into_iter().collect(),
             enabled_codex_features: enabled_codex_features.into_iter().collect(),
         }
+    }
+
+    /// Let sidebar conversations use the installed Codex execution policy.
+    #[must_use]
+    pub fn with_native_execution(mut self, enabled: bool) -> Self {
+        self.native_execution = enabled;
+        self
     }
 
     fn allows_feature(&self, feature: AgentCodexFeature) -> bool {
@@ -460,6 +470,7 @@ impl CodexBridgeWorker {
 
 #[derive(Debug)]
 struct Session {
+    native: Option<native::NativeTurn>,
     model_info: Option<ModelInfo>,
     cwd: PathBuf,
     active_turn: Option<String>,
@@ -589,6 +600,7 @@ enum Pending {
 }
 
 enum InternalEvent {
+    Approval(native::Answer),
     ToolResult {
         id: Value,
         session_id: String,
@@ -656,7 +668,7 @@ async fn run<H: CodexToolHost>(
     let mut output = BufReader::new(child.stdout.take().context("Codex stdout is unavailable")?);
 
     let result: Result<()> = async {
-        request(
+        let initialized = request(
         &mut input,
         &mut output,
         json!({
@@ -675,6 +687,18 @@ async fn run<H: CodexToolHost>(
     )
         .await
         .context("Codex app-server initialization failed")?;
+        if let Some((_, version)) = initialized
+            .pointer("/result/userAgent")
+            .and_then(Value::as_str)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.rsplit_once('/'))
+        {
+            anyhow::ensure!(
+                !crate::agent_check::missing_code_mode_host(&spec.command, version, &spec.args),
+                "{}",
+                crate::agent_check::MISSING_HOST
+            );
+        }
         write_message(&mut input, &json!({"method": "initialized", "params": {}})).await?;
         let account = request(
         &mut input,
@@ -764,6 +788,12 @@ async fn run<H: CodexToolHost>(
                 ).await?;
             }
             internal = internal_rx.recv() => {
+                if let Some(InternalEvent::Approval(answer)) = internal {
+                    if let Some(response) = answer.response(&mut sessions) {
+                        write_message(&mut input, &response).await?;
+                    }
+                    continue;
+                }
                 let Some(InternalEvent::ToolResult {
                     id,
                     session_id,
@@ -1235,23 +1265,23 @@ async fn start_turn(
             session_id: session_id.clone(),
         },
     );
-    write_message(
-        input,
-        &json!({
-            "id": id,
-            "method": "turn/start",
-            "params": {
-                "threadId": session_id,
-                "input": input_items,
-                "approvalPolicy": "never",
-                "sandboxPolicy": {
-                    "type": "readOnly"
-                },
-                "environments": []
-            }
-        }),
-    )
-    .await
+    let mut request = json!({
+        "id": id,
+        "method": "turn/start",
+        "params": {
+            "threadId": session_id,
+            "input": input_items,
+            "approvalPolicy": "never",
+            "sandboxPolicy": {
+                "type": "readOnly"
+            },
+            "environments": []
+        }
+    });
+    if session.native.is_some() {
+        native::inherit_policy(&mut request["params"]);
+    }
+    write_message(input, &request).await
 }
 
 async fn stop_session(
@@ -1276,6 +1306,9 @@ async fn stop_session(
         && sessions
             .get(&session_id)
             .is_none_or(|session| matches!(session.kind, SessionKind::Agent));
+    if let Some(native) = sessions.get(&session_id).and_then(|s| s.native.as_ref()) {
+        native.stop();
+    }
     let newly_cancelled = sessions
         .get_mut(&session_id)
         .is_none_or(|session| !session.cancelled.swap(true, Ordering::Relaxed));
@@ -1411,18 +1444,29 @@ async fn handle_message<H: CodexToolHost>(
         .unwrap_or_default();
     // Activity belongs only to the currently active, visible agent turn.
     // Inline and commit-message sessions have their own progress surfaces.
-    if matches!(method, "item/started" | "item/completed") {
+    if matches!(
+        method,
+        "item/started"
+            | "item/completed"
+            | "item/commandExecution/outputDelta"
+            | "item/fileChange/patchUpdated"
+    ) {
         let params = &message["params"];
         let session_id = params["threadId"].as_str().unwrap_or_default();
         let turn_id = params["turnId"].as_str().unwrap_or_default();
-        if let Some(session) = sessions.get(session_id).filter(|session| {
+        if let Some(session) = sessions.get_mut(session_id).filter(|session| {
             session.active_turn.as_deref() == Some(turn_id)
                 && !session.cancelled.load(Ordering::Relaxed)
                 && matches!(session.kind, SessionKind::Agent)
         }) {
-            if let Some(update) =
-                translate::activity(&params["item"], method == "item/completed", &session.cwd)
-            {
+            let activity = session
+                .native
+                .as_mut()
+                .and_then(|native| native.activity(method, params))
+                .or_else(|| {
+                    translate::activity(&params["item"], method == "item/completed", &session.cwd)
+                });
+            if let Some(update) = activity {
                 events
                     .send(CodexEvent::Activity {
                         session_id: session_id.to_string(),
@@ -1522,6 +1566,9 @@ async fn handle_message<H: CodexToolHost>(
                 if session.active_turn.as_deref() == Some(turn_id) {
                     let was_cancelled = session.cancelled.swap(true, Ordering::Relaxed);
                     session.active_turn = None;
+                    if let Some(native) = &mut session.native {
+                        *native = native::NativeTurn::default();
+                    }
                     session.red_turn = None;
                     session.pending_interrupt_turn_id = None;
                     completed_event = Some(match &mut session.kind {
@@ -1568,7 +1615,20 @@ async fn handle_message<H: CodexToolHost>(
         "item/tool/call" => {
             handle_tool_call(message, input, sessions, host, internal).await?;
         }
+        "serverRequest/resolved" => {
+            let params = &message["params"];
+            if let Some(native) = params["threadId"]
+                .as_str()
+                .and_then(|id| sessions.get_mut(id))
+                .and_then(|s| s.native.as_mut())
+            {
+                native.resolved(&params["requestId"]);
+            }
+        }
         "item/fileChange/requestApproval" | "item/commandExecution/requestApproval" => {
+            if native::ask(&message, sessions, host, internal).is_some() {
+                return Ok(());
+            }
             if let Some(id) = message.get("id") {
                 write_message(input, &json!({"id": id, "result": {"decision": "decline"}})).await?;
             }
@@ -1876,6 +1936,9 @@ async fn handle_response(
                     }
                 }),
             };
+            if session_policy.native_execution {
+                native::inherit_policy(&mut rpc_request["params"]);
+            }
             if let ThreadRequest::Agent {
                 selection: Some(selection),
                 ..
@@ -1964,6 +2027,8 @@ async fn handle_response(
                         pending_interrupt_turn_id: None,
                         cancelled: Arc::new(AtomicBool::new(false)),
                         allow_sensitive_paths: policy.allow_sensitive_paths,
+                        native: (policy.native_execution && matches!(kind, SessionKind::Agent))
+                            .then(native::NativeTurn::default),
                         kind,
                     },
                 );
@@ -2801,6 +2866,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
             },
@@ -2852,6 +2918,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
             },
@@ -2940,7 +3007,9 @@ mod tests {
         assert_eq!(sessions["agent"].active_turn.as_deref(), Some("turn"));
 
         drop(guard);
-        let InternalEvent::ToolResult { result, .. } = results.recv().await.unwrap();
+        let InternalEvent::ToolResult { result, .. } = results.recv().await.unwrap() else {
+            panic!("expected a tool result")
+        };
         assert!(result.is_err());
         assert!(
             calls.lock().unwrap().is_empty(),
@@ -2950,7 +3019,9 @@ mod tests {
         handle_tool_call(tool, &mut output, &mut sessions, host, internal)
             .await
             .unwrap();
-        let InternalEvent::ToolResult { result, .. } = results.recv().await.unwrap();
+        let InternalEvent::ToolResult { result, .. } = results.recv().await.unwrap() else {
+            panic!("expected a tool result")
+        };
         assert!(result.is_ok(), "the resumed turn must admit new calls");
         assert_eq!(calls.lock().unwrap().len(), 1);
 
@@ -2984,6 +3055,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
             },
@@ -3072,6 +3144,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
             },
@@ -3110,6 +3183,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
             },
@@ -3233,6 +3307,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
             },
@@ -3332,6 +3407,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
             },
@@ -3397,6 +3473,7 @@ mod tests {
             red_turn,
             pending_interrupt_turn_id: None,
             cancelled: Arc::new(AtomicBool::new(false)),
+            native: None,
             allow_sensitive_paths: false,
             kind: SessionKind::Agent,
         };
@@ -3457,6 +3534,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Inline {
                     request_id: "request".into(),
@@ -3480,7 +3558,10 @@ mod tests {
             result,
             inline_context,
             ..
-        } = received.recv().await.unwrap();
+        } = received.recv().await.unwrap()
+        else {
+            panic!("expected a tool result")
+        };
         assert_eq!(result.unwrap()["revision"], 9);
         assert!(inline_context.unwrap().1.contains("editor revision 9"));
         assert!(
@@ -3521,7 +3602,9 @@ mod tests {
             )
             .await
             .unwrap();
-            let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap();
+            let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap() else {
+                panic!("expected a tool result")
+            };
             assert_eq!(result.unwrap()["revision"], 9);
         }
         assert_eq!(calls.lock().unwrap().len(), 14);
@@ -3648,6 +3731,7 @@ mod tests {
                 red_turn: Some(turn),
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
             },
@@ -3664,7 +3748,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap();
+        let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap() else {
+            panic!("expected a tool result")
+        };
         assert!(result.is_ok());
         assert_eq!(
             calls.lock().unwrap()[0],
@@ -3691,6 +3777,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
             },
@@ -3711,7 +3798,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap();
+        let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap() else {
+            panic!("expected a tool result")
+        };
         assert_eq!(result.unwrap()["revision"], 7);
 
         handle_tool_call(
@@ -3723,7 +3812,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap();
+        let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap() else {
+            panic!("expected a tool result")
+        };
         assert_eq!(result.unwrap()["content"], "line 2\n");
 
         handle_tool_call(
@@ -3735,7 +3826,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap();
+        let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap() else {
+            panic!("expected a tool result")
+        };
         assert_eq!(result.unwrap()["content"], "line 165\n");
 
         handle_tool_call(
@@ -3752,7 +3845,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap();
+        let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap() else {
+            panic!("expected a tool result")
+        };
         assert_eq!(result.unwrap()["content"], "line 2\n");
 
         *revision.lock().unwrap() = 8;
@@ -3770,7 +3865,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap();
+        let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap() else {
+            panic!("expected a tool result")
+        };
         assert!(result
             .unwrap_err()
             .contains("revision changed during paged read"));
@@ -3788,6 +3885,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
             },
@@ -3822,7 +3920,9 @@ mod tests {
             )
             .await
             .unwrap();
-            let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap();
+            let InternalEvent::ToolResult { result, .. } = received.recv().await.unwrap() else {
+                panic!("expected a tool result")
+            };
             let error: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
             assert_eq!(error["ok"], false);
             assert_eq!(error["error"]["code"], "invalid_argument");
@@ -4060,6 +4160,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::CommitMessage {
                     request_id: 17,
