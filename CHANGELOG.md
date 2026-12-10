@@ -2,10 +2,17 @@
 
 All notable changes to Red are documented in this file.
 
-## Unreleased
+## [0.14.0](https://github.com/codersauce/red/compare/v0.13.1...v0.14.0)
 
-- **Agent** — Native Codex is on by default. Red asks before the first native session in a workspace. Commands follow Codex permissions and may change files outside editor undo. Set `native_codex = false` under `[agent]` to keep editor-only execution and resume earlier editor-only conversations.
-- **Agent** — Review saved and unsaved changes by file, jump to edited lines, and toggle Follow without moving your editing cursor.
+### Features
+
+- **agent:** Run Claude Code commands in trusted workspaces ([#487](https://github.com/codersauce/red/issues/487)) ([99ea69b](https://github.com/codersauce/red/commit/99ea69b98d6c1713142e4ebfcc0ae021cb9b68dc))
+- **agent:** Run Codex commands in trusted workspaces and follow editor changes ([#486](https://github.com/codersauce/red/issues/486)) ([777f7b7](https://github.com/codersauce/red/commit/777f7b7d465ce87db64446fa56bef42b8960c78e))
+- **neotree:** Toggle the tree for the active file’s workspace ([#485](https://github.com/codersauce/red/issues/485)) ([5cc1285](https://github.com/codersauce/red/commit/5cc1285f828dc5d5bf909279da53cc4ad7fb12a9))
+
+### Bug Fixes
+
+- **packaging:** Bump Scoop and AUR to v0.13.1 ([#483](https://github.com/codersauce/red/issues/483)) ([1ca5b15](https://github.com/codersauce/red/commit/1ca5b15e9ffe9b3a0453e899ef3b98a250844c1e))
 
 ## [0.13.1](https://github.com/codersauce/red/compare/v0.13.0...v0.13.1)
 

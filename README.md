@@ -19,9 +19,9 @@ configuration. The optional Agent pane can use Codex or Claude Code.
 [Documentation](#documentation) ·
 [Community](https://discord.gg/5PWvAUNRHU)
 
-<!-- current-release: 0.13.1 -->
+<!-- current-release: 0.14.0 -->
 The current documented release is
-[v0.13.1](https://github.com/codersauce/red/releases/tag/v0.13.1).
+[v0.14.0](https://github.com/codersauce/red/releases/tag/v0.14.0).
 
 ![Red editing its Rust rendering pipeline with the project tree open](docs/images/editor-overview.jpg)
 
@@ -88,7 +88,7 @@ The PowerShell installer verifies the release checksum, installs to
 To pin a release or choose another directory:
 
 ```shell
-RED_VERSION=0.13.1 RED_INSTALL_DIR="$HOME/bin" \
+RED_VERSION=0.14.0 RED_INSTALL_DIR="$HOME/bin" \
   sh -c "$(curl --proto '=https' --tlsv1.2 -fsSL https://getred.dev/install.sh)"
 ```
 
@@ -225,7 +225,7 @@ save ordinary edits to clean files and ask before saving your unsaved work.
 Queue follow-ups, resume earlier conversations or follow links to review
 comments in your code.
 
-Starting with the release after 0.13.1, Red defaults to **Native** Codex.
+Red 0.14.0 defaults to **Native** Codex.
 Red asks you to trust the workspace before its first Native session.
 Once approved, Codex can run commands such as `cargo test` under its
 configured policy, sometimes without asking again. Commands and native

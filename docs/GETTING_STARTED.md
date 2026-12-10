@@ -550,7 +550,7 @@ Red checks the file revision before editing through its tools. Ordinary
 edits save to disk. If the buffer contains unsaved work, you can keep the
 edit unsaved, save both changes or decline.
 
-Starting with the release after 0.13.1, Red defaults to **Native** Codex.
+Red 0.14.0 defaults to **Native** Codex.
 Red asks for trust before the first Native session in each workspace and
 remembers your approval locally. Cancel leaves your prompt unsent. Codex
 may also remember trust across worktrees of the same Git repository.
