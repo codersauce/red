@@ -1,5 +1,5 @@
 schema_version = 1
-version = "0.13.1"
+version = "0.14.0"
 headline = "Helix jumps you can return from"
 summary = "Red v0.13.1 fixes the Helix jumplist: jumps made through the editor now land on it, so Ctrl-o and Ctrl-i take you back and forth in Helix mode. Plugin authoring skills also install for Claude Code."
 website = "https://github.com/codersauce/red/releases/latest"
