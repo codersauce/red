@@ -1366,7 +1366,22 @@ pub(crate) fn agent_revision_matches(buffer: &Buffer, expected_revision: u64) ->
 }
 
 /// Keep Codex's existing keys, including archives created before provider selection.
-fn provider_storage_key<'a>(backend: BackendKind, plugin: &str, key: &'a str) -> &'a str {
+fn provider_storage_key<'a>(
+    backend: BackendKind,
+    contract: u32,
+    plugin: &str,
+    key: &'a str,
+) -> &'a str {
+    if backend == BackendKind::Claude
+        && contract == crate::agent_conversation::NATIVE_CLAUDE_CONTRACT
+        && plugin == "agent"
+    {
+        return match key {
+            "transcript" => "claude-native.transcript",
+            "prompt_history" => "claude-native.prompt_history",
+            _ => key,
+        };
+    }
     match (backend, plugin, key) {
         (BackendKind::Claude, "agent", "transcript") => "claude.transcript",
         (BackendKind::Claude, "agent", "prompt_history") => "claude.prompt_history",
@@ -1378,7 +1393,12 @@ fn scoped_plugin_storage_key_for_workspace(plugin: &str, key: &str, workspace: &
     if (plugin == "agent"
         && matches!(
             key,
-            "transcript" | "prompt_history" | "claude.transcript" | "claude.prompt_history"
+            "transcript"
+                | "prompt_history"
+                | "claude.transcript"
+                | "claude.prompt_history"
+                | "claude-native.transcript"
+                | "claude-native.prompt_history"
         ))
         || (plugin == "session_restore" && key == "latest")
     {
@@ -1404,12 +1424,22 @@ fn plugin_storage_value_for_workspace<'a>(
 
 impl Editor {
     fn scoped_plugin_storage_key(&self, plugin: &str, key: &str) -> String {
-        let key = provider_storage_key(self.agent_manager.agents().kind(), plugin, key);
+        let key = provider_storage_key(
+            self.agent_manager.agents().kind(),
+            self.agent_manager.agents().contract().get(),
+            plugin,
+            key,
+        );
         scoped_plugin_storage_key_for_workspace(plugin, key, &get_workspace_path())
     }
 
     fn plugin_storage_value(&self, plugin: &str, key: &str) -> Option<&Value> {
-        let key = provider_storage_key(self.agent_manager.agents().kind(), plugin, key);
+        let key = provider_storage_key(
+            self.agent_manager.agents().kind(),
+            self.agent_manager.agents().contract().get(),
+            plugin,
+            key,
+        );
         plugin_storage_value_for_workspace(&self.preferences, plugin, key, &get_workspace_path())
     }
 
@@ -19251,9 +19281,9 @@ impl Editor {
                 self.set_legacy_message(message);
                 self.draw_commandline(buffer);
             }
-            Action::ConfirmCodexWorkspace { id, allow } => {
+            Action::ConfirmAgentWorkspace { id, mode } => {
                 *add_to_history = false;
-                Box::pin(self.confirm_codex_workspace(runtime, *id, *allow)).await?;
+                Box::pin(self.confirm_agent_workspace(runtime, *id, *mode)).await?;
             }
             Action::AgentNativeApproval { id, accept } => {
                 *add_to_history = false;
@@ -27231,7 +27261,20 @@ impl Editor {
         }
         self.agent_manager
             .set_root(Some(PathBuf::from(snapshot.cwd.clone())));
-        if let Some(conversation) = snapshot.agent_conversation.clone() {
+        self.restore_claude_mode(Path::new(&snapshot.cwd));
+        let compatible_history = snapshot
+            .agent_conversation
+            .as_ref()
+            .is_none_or(|conversation| {
+                conversation.backend != BackendKind::Claude
+                    || conversation.tool_contract_version
+                        == self.agent_manager.agents().contract().get()
+            });
+        if let Some(conversation) = snapshot
+            .agent_conversation
+            .clone()
+            .filter(|_| compatible_history)
+        {
             self.agent_manager.restore_conversation(conversation);
         }
         if self.config.persist_inline_history.unwrap_or(true) {
@@ -27298,7 +27341,7 @@ impl Editor {
         if let Some(transcript) = snapshot
             .agent_transcript
             .as_ref()
-            .filter(|_| saved_backend == self.agent_manager.agents().kind())
+            .filter(|_| compatible_history && saved_backend == self.agent_manager.agents().kind())
         {
             let transcript_persisted = if let Err(error) = self.preferences.set_plugin_storage(
                 "agent",

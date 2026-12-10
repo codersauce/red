@@ -87,15 +87,15 @@ fn message_text(content: &Value) -> String {
         .join("\n")
 }
 
-fn belongs_to(line: &Value, cwd: &Path, id: &str) -> bool {
-    line["entrypoint"] == "red"
+fn belongs_to(line: &Value, cwd: &Path, id: &str, entrypoint: &str) -> bool {
+    line["entrypoint"] == entrypoint
         && line["sessionId"] == id
         && line["cwd"].as_str().is_some_and(|v| {
             Path::new(v) == cwd || Path::new(v) == Path::new(&display_workspace(cwd))
         })
 }
 
-fn open(project: &Path, cwd: &Path, id: &str) -> Result<(fs::File, String)> {
+fn open(project: &Path, cwd: &Path, id: &str, entrypoint: &str) -> Result<(fs::File, String)> {
     ensure!(valid_id(id), "Invalid Claude session ID");
     let mut file =
         private_storage::open_regular(&project.join(format!("{id}.jsonl")), "Claude transcript")?;
@@ -108,7 +108,7 @@ fn open(project: &Path, cwd: &Path, id: &str) -> Result<(fs::File, String)> {
         };
         if first["type"] == "user" && first["isSidechain"] != true && first["isMeta"] != true {
             ensure!(
-                belongs_to(&first, cwd, id),
+                belongs_to(&first, cwd, id, entrypoint),
                 "Claude conversation does not belong to Red in this workspace"
             );
             title = Some(label(
@@ -121,12 +121,22 @@ fn open(project: &Path, cwd: &Path, id: &str) -> Result<(fs::File, String)> {
     Ok((file, title.context("Claude transcript has no user turn")?))
 }
 
-pub(super) fn read(config: &Path, cwd: &Path, id: &str) -> Result<RestoredHistory> {
-    let (file, _) = open(&project_path(config, cwd)?, cwd, id)?;
-    read_history(file, cwd, id)
+pub(super) fn read(
+    config: &Path,
+    cwd: &Path,
+    id: &str,
+    entrypoint: &str,
+) -> Result<RestoredHistory> {
+    let (file, _) = open(&project_path(config, cwd)?, cwd, id, entrypoint)?;
+    read_history(file, cwd, id, entrypoint)
 }
 
-fn read_history(mut file: fs::File, cwd: &Path, id: &str) -> Result<RestoredHistory> {
+fn read_history(
+    mut file: fs::File,
+    cwd: &Path,
+    id: &str,
+    entrypoint: &str,
+) -> Result<RestoredHistory> {
     let len = file.metadata()?.len();
     let mut history = RestoredHistory {
         truncated: len > SCAN_LIMIT,
@@ -152,7 +162,7 @@ fn read_history(mut file: fs::File, cwd: &Path, id: &str) -> Result<RestoredHist
             continue;
         }
         ensure!(
-            belongs_to(&frame, cwd, id),
+            belongs_to(&frame, cwd, id, entrypoint),
             "Claude transcript contains another conversation"
         );
         let content = &frame["message"]["content"];
@@ -207,7 +217,11 @@ pub(super) fn preview(id: &str, history: &RestoredHistory) -> SessionPreview {
     preview
 }
 
-pub(super) fn sessions(config: &Path, query: SessionQuery) -> Result<SessionPage> {
+pub(super) fn sessions(
+    config: &Path,
+    query: SessionQuery,
+    entrypoint: &str,
+) -> Result<SessionPage> {
     let mut page = SessionPage {
         sessions: Vec::new(),
         more: false,
@@ -247,7 +261,7 @@ pub(super) fn sessions(config: &Path, query: SessionQuery) -> Result<SessionPage
     files.sort_unstable_by(|a, b| b.cmp(a));
     let needle = query.query.trim().to_lowercase();
     for (modified, id) in files {
-        let Ok((file, heading)) = open(&path, &query.cwd, &id) else {
+        let Ok((file, heading)) = open(&path, &query.cwd, &id, entrypoint) else {
             continue;
         };
         let mut snippet = String::new();
@@ -255,7 +269,7 @@ pub(super) fn sessions(config: &Path, query: SessionQuery) -> Result<SessionPage
             if !query.search_contents {
                 continue;
             }
-            let Ok(history) = read_history(file, &query.cwd, &id) else {
+            let Ok(history) = read_history(file, &query.cwd, &id, entrypoint) else {
                 continue;
             };
             let matched = history
@@ -328,11 +342,11 @@ mod tests {
             exclude_session_id: None,
             search_contents: false,
         };
-        let exact = sessions(tmp.path(), query.clone()).unwrap();
+        let exact = sessions(tmp.path(), query.clone(), "red").unwrap();
         assert_eq!(exact.sessions.len(), 1);
         assert!(!exact.more);
         query.query.clear();
-        let all = sessions(tmp.path(), query).unwrap();
+        let all = sessions(tmp.path(), query, "red").unwrap();
         assert_eq!(all.sessions.len(), LIST_LIMIT);
         assert!(all.more);
     }
@@ -347,6 +361,7 @@ mod tests {
         for (entrypoint, cwd) in [
             ("red", "example-workspace"),
             ("cli", "example-workspace"),
+            ("red-native", "example-workspace"),
             ("red", "example/workspace"),
         ] {
             let id = Uuid::new_v4().to_string();
@@ -371,7 +386,7 @@ mod tests {
             if entrypoint == "red" && cwd == "example-workspace" {
                 good = id;
             } else {
-                assert!(read(tmp.path(), root, &id).is_err());
+                assert!(read(tmp.path(), root, &id, "red").is_err());
             }
         }
         let query = SessionQuery {
@@ -381,10 +396,17 @@ mod tests {
             exclude_session_id: None,
             search_contents: false,
         };
-        let page = sessions(tmp.path(), query).unwrap();
+        assert_eq!(
+            sessions(tmp.path(), query.clone(), "red-native")
+                .unwrap()
+                .sessions
+                .len(),
+            1
+        );
+        let page = sessions(tmp.path(), query, "red").unwrap();
         assert_eq!(page.sessions.len(), 1);
         assert_eq!(page.sessions[0].id, good);
-        let history = read(tmp.path(), root, &good).unwrap();
+        let history = read(tmp.path(), root, &good, "red").unwrap();
         assert_eq!(history.turns[0].id.as_deref(), Some("id"));
         assert_eq!(
             preview(&good, &history),

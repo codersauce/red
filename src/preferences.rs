@@ -106,6 +106,15 @@ fn write_picker_filter_slot(path: &Path, value: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Execution choice for one trusted workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceMode {
+    Provider,
+    AskEveryTime,
+    EditorOnly,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 /// Serialized convenience state owned by [`PreferencesStore`].
 pub struct Preferences {
@@ -113,6 +122,11 @@ pub struct Preferences {
     command_history: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     native_codex_workspaces: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    // Legacy grants only authorized interactive approval.
+    native_claude_workspaces: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    claude_workspace_modes: HashMap<PathBuf, WorkspaceMode>,
     #[serde(default)]
     search_history: Vec<String>,
     #[serde(default)]
@@ -188,6 +202,29 @@ impl PreferencesStore {
             self.save()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn claude_mode(&self, root: &Path) -> Option<WorkspaceMode> {
+        self.preferences
+            .claude_workspace_modes
+            .get(root)
+            .copied()
+            .or_else(|| {
+                self.preferences
+                    .native_claude_workspaces
+                    .iter()
+                    .any(|p| p == root)
+                    .then_some(WorkspaceMode::AskEveryTime)
+            })
+    }
+
+    pub(crate) fn set_claude_mode(
+        &mut self,
+        root: PathBuf,
+        mode: WorkspaceMode,
+    ) -> anyhow::Result<()> {
+        self.preferences.claude_workspace_modes.insert(root, mode);
+        self.save()
     }
 
     /// Whether the store can remember a release across separate editor sessions.

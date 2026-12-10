@@ -303,6 +303,10 @@ impl<B: AgentBackend> AgentBackend for Ledger<B> {
         self.inner.kind()
     }
 
+    fn set_claude_mode(&mut self, root: &Path, mode: crate::preferences::WorkspaceMode) {
+        self.inner.set_claude_mode(root, mode);
+    }
+
     fn contract(&self) -> ContractStamp {
         self.inner.contract()
     }

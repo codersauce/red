@@ -3,11 +3,11 @@
 
 mod history;
 pub(crate) mod launch;
+mod native;
 mod session;
 #[cfg(all(test, unix))]
 mod tests;
 
-use path_absolutize::Absolutize;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
@@ -35,6 +35,7 @@ use crate::{
     agent_conversation::AGENT_TOOL_CONTRACT_VERSION,
     agent_tools::EditorToolHost,
     config::AgentConfig,
+    preferences::WorkspaceMode,
 };
 use launch::{Catalog, Launch, SETUP_TIMEOUT};
 use session::{Command, Session};
@@ -57,6 +58,7 @@ impl Drop for Worker {
 
 pub(crate) struct ClaudeBackend {
     launch: Launch,
+    trusted_root: Option<PathBuf>,
     host: EditorToolHost,
     root: Option<PathBuf>,
     workers: HashMap<SessionId, Worker>,
@@ -79,10 +81,18 @@ impl ClaudeBackend {
         auxiliary: Box<dyn AgentBackend>,
     ) -> Self {
         Self {
-            launch: Launch::new(
-                config.claude_command.as_deref(),
-                config.allow_sensitive_paths,
-            ),
+            trusted_root: None,
+            launch: Launch {
+                mode: if config.native_claude {
+                    WorkspaceMode::Provider
+                } else {
+                    WorkspaceMode::EditorOnly
+                },
+                ..Launch::new(
+                    config.claude_command.as_deref(),
+                    config.allow_sensitive_paths,
+                )
+            },
             host,
             auxiliary,
             root: None,
@@ -102,6 +112,14 @@ impl ClaudeBackend {
         resume: bool,
         model: Option<ModelSelection>,
     ) -> Result<(), AgentError> {
+        // Model discovery can initialize the backend before workspace trust.
+        // Bind the worker to the physical directory the user actually approved.
+        let workspace = cwd.canonicalize().map_err(unavailable)?;
+        if self.launch.mode != WorkspaceMode::EditorOnly
+            && self.trusted_root.as_ref() != Some(&workspace)
+        {
+            return Err(unavailable("Claude requires trust for this workspace"));
+        }
         self.ensure(cwd)?;
         if self.workers.contains_key(&id) {
             return Err(unavailable("Claude conversation is already open"));
@@ -110,7 +128,7 @@ impl ClaudeBackend {
         let (tx, events) = mpsc::channel(64);
         let session = Session {
             launch: self.launch.clone(),
-            cwd: self.root.clone().unwrap(),
+            cwd: workspace,
             id: id.clone(),
             host: self.host.clone(),
             events: tx.clone(),
@@ -288,11 +306,23 @@ impl AgentBackend for ClaudeBackend {
     fn kind(&self) -> BackendKind {
         BackendKind::Claude
     }
+    fn set_claude_mode(&mut self, root: &Path, mode: WorkspaceMode) {
+        if self.launch.mode != WorkspaceMode::EditorOnly {
+            self.trusted_root = Some(root.to_path_buf());
+            self.launch.mode = mode;
+        }
+    }
     fn contract(&self) -> ContractStamp {
-        ContractStamp::new(AGENT_TOOL_CONTRACT_VERSION)
+        ContractStamp::new(if self.launch.mode != WorkspaceMode::EditorOnly {
+            crate::agent_conversation::NATIVE_CLAUDE_CONTRACT
+        } else {
+            AGENT_TOOL_CONTRACT_VERSION
+        })
     }
     fn continuity(&self, saved: &SavedSession) -> Continuity {
-        if saved.backend != self.kind() {
+        if saved.backend != self.kind()
+            || saved.contract.is_some_and(|stamp| stamp != self.contract())
+        {
             return Continuity::Foreign;
         }
         // The SDK re-registers the current catalog on every launch.
@@ -316,7 +346,7 @@ impl AgentBackend for ClaudeBackend {
         false
     } // Worker losses are scoped to a single session.
     fn ensure(&mut self, root: &Path) -> Result<(), AgentError> {
-        let root = root.absolutize().map_err(unavailable)?.into_owned();
+        let root = root.canonicalize().map_err(unavailable)?;
         if self.root.as_ref().is_some_and(|current| *current != root) {
             return Err(unavailable(
                 "Claude session root differs from the active workspace",
@@ -412,6 +442,7 @@ impl AgentBackend for ClaudeBackend {
     fn list_sessions(&mut self, id: QueryId, mut query: SessionQuery) -> Result<(), AgentError> {
         self.ensure(&query.cwd)?;
         query.cwd = self.root.clone().unwrap();
+        let entrypoint = self.launch.entrypoint();
         let config = self
             .launch
             .config_dir
@@ -419,7 +450,8 @@ impl AgentBackend for ClaudeBackend {
             .ok_or_else(|| unavailable("Claude settings directory is unavailable"))?;
         self.query(id, QueryKind::ListSessions, async move {
             Ok(ReplyBody::Sessions(
-                tokio::task::spawn_blocking(move || history::sessions(&config, query)).await??,
+                tokio::task::spawn_blocking(move || history::sessions(&config, query, entrypoint))
+                    .await??,
             ))
         });
         Ok(())
@@ -432,6 +464,7 @@ impl AgentBackend for ClaudeBackend {
     ) -> Result<(), AgentError> {
         self.ensure(cwd)?;
         let cwd = self.root.clone().unwrap();
+        let entrypoint = self.launch.entrypoint();
         let config = self
             .launch
             .config_dir
@@ -440,7 +473,7 @@ impl AgentBackend for ClaudeBackend {
         let session = session.to_string();
         self.query(id, QueryKind::PreviewSession, async move {
             tokio::task::spawn_blocking(move || {
-                let history = history::read(&config, &cwd, &session)?;
+                let history = history::read(&config, &cwd, &session, entrypoint)?;
                 Ok(ReplyBody::Preview(history::preview(&session, &history)))
             })
             .await?

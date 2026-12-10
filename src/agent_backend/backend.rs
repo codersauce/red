@@ -44,6 +44,8 @@ impl From<Missing> for AgentError {
 pub trait AgentBackend: Send {
     /// Which agent this is.
     fn kind(&self) -> BackendKind;
+    /// Apply the workspace decision before selecting Claude history or starting a worker.
+    fn set_claude_mode(&mut self, _root: &Path, _mode: crate::preferences::WorkspaceMode) {}
     /// The stamp to record in new snapshots.
     fn contract(&self) -> ContractStamp;
     /// Whether `restore` rejoins, forks, or cannot restore a saved session.

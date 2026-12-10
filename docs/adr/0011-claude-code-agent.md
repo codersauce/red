@@ -18,7 +18,14 @@ protocol carries user messages, model selection, interrupts and an in-process
 Model Context Protocol (MCP) server on standard input and output. This avoids
 a network listener, an adapter binary and another copy of the editor tools.
 
-The CLI launches in restricted mode with built-in tools disabled. Only Red's
+The CLI always launches with `--restricted`. Trusted native conversations
+enable only Bash with manual permissions and the stdio permission handler.
+Claude Code makes automatic decisions. In Ask every time, Red omits user
+allows and requests a blanket Bash ask rule while retaining user denies.
+Managed policy may supersede those settings.
+Red matches each permission request against a live assistant tool offer
+and returns a one-time decision. Red declines prompts for background execution
+and sandbox overrides. Automatic decisions do not pass through this handler. Editor-only conversations disable all built-ins. Only Red's
 tools are preapproved. Red checks the session, server, tool list and interrupt
 capabilities in the initialization event. A forwarded call must match a tool
 ID, name and arguments issued during the current acknowledged turn. The editor
@@ -27,7 +34,7 @@ required save decision. A cancellation permanently expires outstanding calls,
 even when the user can retry a rejected stop.
 
 Restricted mode omits project and user hooks. Red forwards only the user's
-model, environment and credential helper. An organization can enforce managed
+model, environment, credential helper and applicable Bash rules. An organization can enforce managed
 settings and hooks. Users must trust the installed executable, their own
 credential helper and managed policy. Editor-tool restrictions do not sandbox
 those programs.
@@ -52,11 +59,14 @@ Red keeps provider-specific archives. Snapshots without a provider remain
 Codex conversations. The Claude picker reads only Red-created conversations
 in the current workspace. It checks session ID, working directory and origin
 against Claude's local transcript and omits tool results and injected context.
+Native conversations use the `red-native` entrypoint and a separate
+continuity directory. Editor-only conversations retain `red`.
 Claude registers the current tools again on resume.
 
 Both the stream protocol and Claude's local transcript format can change.
 Red requires Claude Code 2.1.322 or later. The initial verification used
-2.1.322 and 2.1.335 with a local mock Messages API. CI replays the protocol
+2.1.322 and 2.1.335 with a local mock Messages API. Bash permission
+routing was checked with 2.1.340 against a local mock. CI replays the protocol
 without a CLI installation or account. Unexpected tools, missing interrupt
 capabilities or unrecognized history prevent the affected operation.
 

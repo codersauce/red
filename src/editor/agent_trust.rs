@@ -1,6 +1,7 @@
-//! Confirm the workspace before the first native Codex thread can run.
+//! Confirm the workspace before the first native agent thread can run.
 //! The model picker can start a worker without starting a thread.
 use super::*;
+use crate::preferences::WorkspaceMode;
 use crate::ui::{Confirmation, ConfirmationChoice};
 
 pub(super) struct PendingStart {
@@ -8,6 +9,7 @@ pub(super) struct PendingStart {
     root: PathBuf,
     cwd: PathBuf,
     request: Start,
+    contract: u32,
 }
 
 pub(super) enum Start {
@@ -66,17 +68,28 @@ impl Editor {
         cwd: PathBuf,
         request: Start,
     ) -> anyhow::Result<()> {
-        if self.agent_manager.agents().contract().get()
-            != crate::agent_conversation::NATIVE_CODEX_CONTRACT
-        {
+        use crate::agent_conversation::{NATIVE_CLAUDE_CONTRACT, NATIVE_CODEX_CONTRACT};
+        let contract = self.agent_manager.agents().contract().get();
+        if !matches!(contract, NATIVE_CLAUDE_CONTRACT | NATIVE_CODEX_CONTRACT) {
             return request.dispatch(self, runtime, cwd).await;
         }
+        let claude = contract == NATIVE_CLAUDE_CONTRACT;
         let Ok(root) = cwd.canonicalize() else {
             return request
-                .cancel(self, runtime, "Could not resolve the Codex workspace.")
+                .cancel(self, runtime, "Could not resolve the agent workspace.")
                 .await;
         };
-        if self.preferences.trusts_native_codex(&root) {
+        let trusted = if claude {
+            if let Some(mode) = self.preferences.claude_mode(&root) {
+                self.apply_claude_mode(&root, mode);
+                true
+            } else {
+                false
+            }
+        } else {
+            self.preferences.trusts_native_codex(&root)
+        };
+        if trusted {
             return request.dispatch(self, runtime, cwd).await;
         }
         if self.current_dialog.is_some() {
@@ -84,57 +97,76 @@ impl Editor {
                 .cancel(
                     self,
                     runtime,
-                    "Close the current dialog and retry to confirm the Codex workspace.",
+                    "Close the current dialog and retry to confirm the agent workspace.",
                 )
                 .await;
         }
         let id = uuid::Uuid::new_v4();
-        let message = format!(
-            "Allow native Codex in {:?}?\n\nCommands can run automatically and change files outside Red undo. Codex may remember trust for the whole Git repository, including other worktrees.\n\nFor editor-only tools, restart with -c agent.native_codex=false.",
-            root
-        );
-        let answer = |allow| Action::ConfirmCodexWorkspace { id, allow };
-        let dialog = Confirmation::new_choices(
-            self,
-            "Trust this workspace?",
-            &message,
-            vec![
-                ConfirmationChoice::new("Cancel", Some('n'), answer(false)),
-                ConfirmationChoice::new("Trust workspace", None, answer(true)),
-            ],
-            0,
-            0,
-        );
+        let answer = |mode| Action::ConfirmAgentWorkspace { id, mode };
+        let cancel = ConfirmationChoice::new("Cancel", Some('n'), answer(None));
+        let (message, choices, escape) = if claude {
+            (
+                format!("Remember a Claude Code mode for {root:?}?\n\nClaude permissions lets allowed Bash commands run automatically. Red shows prompts from Claude. Ask every time requests a prompt for each command. Managed policy applies. Denied commands stay blocked.\n\nBash can change files outside this workspace and Red undo. Editor only disables Bash."),
+                vec![
+                    ConfirmationChoice::new("Claude permissions", None, answer(Some(WorkspaceMode::Provider))),
+                    ConfirmationChoice::new("Ask every time", None, answer(Some(WorkspaceMode::AskEveryTime))),
+                    ConfirmationChoice::new("Editor only", None, answer(Some(WorkspaceMode::EditorOnly))),
+                    cancel,
+                ],
+                3,
+            )
+        } else {
+            (
+                format!("Allow native Codex in {root:?}?\n\nCommands can run automatically and change files outside Red undo. Codex may remember trust for the whole Git repository, including other worktrees.\n\nFor editor-only tools, restart with -c agent.native_codex=false."),
+                vec![cancel, ConfirmationChoice::new("Trust workspace", None, answer(Some(WorkspaceMode::Provider)))],
+                0,
+            )
+        };
+        let dialog =
+            Confirmation::new_choices(self, "Trust this workspace?", message, choices, 0, escape);
         self.pending_native_start = Some(PendingStart {
             id,
             root,
             cwd,
             request,
+            contract,
         });
         self.current_dialog = Some(Box::new(dialog));
         Ok(())
     }
 
-    pub(super) async fn confirm_codex_workspace(
+    pub(super) async fn confirm_agent_workspace(
         &mut self,
         runtime: &mut Runtime,
         id: uuid::Uuid,
-        allow: bool,
+        mode: Option<WorkspaceMode>,
     ) -> anyhow::Result<()> {
         let Some(pending) = self.pending_native_start.take_if(|p| p.id == id) else {
             return Ok(());
         };
-        if !allow || pending.cwd.canonicalize().as_ref().ok() != Some(&pending.root) {
+        if mode.is_none()
+            || (pending.contract == crate::agent_conversation::NATIVE_CODEX_CONTRACT
+                && mode != Some(WorkspaceMode::Provider))
+            || pending.contract != self.agent_manager.agents().contract().get()
+            || pending.cwd.canonicalize().as_ref().ok() != Some(&pending.root)
+        {
             return pending
                 .request
-                .cancel(self, runtime, "Native Codex cancelled. No prompt was sent.")
+                .cancel(
+                    self,
+                    runtime,
+                    "Native session cancelled. No prompt was sent.",
+                )
                 .await;
         }
-        if self
-            .preferences
-            .trust_native_codex(pending.root.clone())
-            .is_err()
-        {
+        let saved = if pending.contract == crate::agent_conversation::NATIVE_CLAUDE_CONTRACT {
+            let mode = mode.unwrap();
+            self.apply_claude_mode(&pending.root, mode);
+            self.preferences.set_claude_mode(pending.root.clone(), mode)
+        } else {
+            self.preferences.trust_native_codex(pending.root.clone())
+        };
+        if saved.is_err() {
             self.set_routine_warning(Some(
                 "Workspace trust applies only to this Red session. Could not save preferences."
                     .into(),
@@ -149,7 +181,13 @@ mod tests {
     use super::*;
 
     fn editor() -> Editor {
+        provider_editor(crate::agent_backend::ids::BackendKind::Codex)
+    }
+
+    fn provider_editor(backend: crate::agent_backend::ids::BackendKind) -> Editor {
         let mut config = crate::config::Config::default();
+        config.agent.backend = backend;
+        config.agent.claude_command = Some("/missing/test-claude".into());
         config.agent.command = Some("/missing/test-codex".into());
         let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
         let mut editor = Editor::with_size(
@@ -186,20 +224,91 @@ mod tests {
             let id = editor.pending_native_start.as_ref().unwrap().id;
             assert!(!editor.agent_manager.is_running());
             editor
-                .confirm_codex_workspace(&mut runtime, uuid::Uuid::new_v4(), true)
+                .confirm_agent_workspace(
+                    &mut runtime,
+                    uuid::Uuid::new_v4(),
+                    Some(WorkspaceMode::Provider),
+                )
                 .await
                 .unwrap();
             assert!(!editor.preferences.trusts_native_codex(&cwd));
             editor
-                .confirm_codex_workspace(&mut runtime, id, false)
+                .confirm_agent_workspace(&mut runtime, id, None)
                 .await
                 .unwrap();
             assert!(editor.pending_native_start.is_none());
             editor
-                .confirm_codex_workspace(&mut runtime, id, true)
+                .confirm_agent_workspace(&mut runtime, id, Some(WorkspaceMode::Provider))
                 .await
                 .unwrap();
             assert!(!editor.preferences.trusts_native_codex(&cwd));
+        }
+    }
+
+    #[test]
+    fn legacy_claude_trust_does_not_grant_automatic_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(
+            &path,
+            json!({"native_claude_workspaces":[root]}).to_string(),
+        )
+        .unwrap();
+        let saved = crate::preferences::PreferencesStore::load(path);
+        assert_eq!(saved.claude_mode(&root), Some(WorkspaceMode::AskEveryTime));
+    }
+
+    #[tokio::test]
+    async fn claude_requires_its_own_workspace_trust_even_after_codex_approval() {
+        for mode in [
+            WorkspaceMode::Provider,
+            WorkspaceMode::AskEveryTime,
+            WorkspaceMode::EditorOnly,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().canonicalize().unwrap();
+            let path = cwd.join("preferences.json");
+            let mut editor = provider_editor(crate::agent_backend::ids::BackendKind::Claude);
+            editor.preferences = crate::preferences::PreferencesStore::load(&path);
+            editor.preferences.trust_native_codex(cwd.clone()).unwrap();
+            let mut runtime = Runtime::new();
+            editor
+                .start_agent_in_workspace(&mut runtime, cwd.clone(), Start::New)
+                .await
+                .unwrap();
+            let id = editor.pending_native_start.as_ref().unwrap().id;
+            assert!(editor.preferences.claude_mode(&cwd).is_none());
+            editor.current_dialog = None;
+            editor
+                .confirm_agent_workspace(&mut runtime, id, Some(mode))
+                .await
+                .unwrap();
+            let saved = crate::preferences::PreferencesStore::load(path);
+            assert_eq!(saved.claude_mode(&cwd), Some(mode));
+            let mut restarted = provider_editor(crate::agent_backend::ids::BackendKind::Claude);
+            restarted.preferences =
+                crate::preferences::PreferencesStore::load(cwd.join("preferences.json"));
+            restarted.restore_claude_mode(&cwd);
+            assert_eq!(
+                restarted.agent_manager.agents().contract(),
+                editor.agent_manager.agents().contract()
+            );
+            for key in ["transcript", "prompt_history"] {
+                let archived = restarted.scoped_plugin_storage_key("agent", key);
+                let prefix = if mode == WorkspaceMode::EditorOnly {
+                    "claude."
+                } else {
+                    "claude-native."
+                };
+                assert!(archived.starts_with(&format!("{prefix}{key}:")));
+            }
+            assert!(saved.claude_mode(&cwd.join("other")).is_none());
+            assert_eq!(
+                editor.agent_manager.agents().contract().get()
+                    == crate::agent_conversation::NATIVE_CLAUDE_CONTRACT,
+                mode != WorkspaceMode::EditorOnly
+            );
         }
     }
 
@@ -218,11 +327,12 @@ mod tests {
         let id = editor.pending_native_start.as_ref().unwrap().id;
         editor.current_dialog = None;
         editor
-            .confirm_codex_workspace(&mut runtime, id, true)
+            .confirm_agent_workspace(&mut runtime, id, Some(WorkspaceMode::Provider))
             .await
             .unwrap();
         let saved = crate::preferences::PreferencesStore::load(path);
         assert!(saved.trusts_native_codex(&cwd));
+        assert!(saved.claude_mode(&cwd).is_none());
         assert!(!saved.trusts_native_codex(cwd.parent().unwrap()));
         assert!(!saved.trusts_native_codex(&cwd.join("other")));
         editor

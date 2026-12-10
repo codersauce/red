@@ -25,9 +25,30 @@ backend = "claude"
 
 `red --agent-check` checks the selected executable and version offline. Use
 `claude auth status` if a prompt fails to sign in. Red uses the CLI's login
-or inherited API credentials. From the Claude user settings it forwards only
-`apiKeyHelper`, `env` and `model`. User and project hooks are disabled.
-Managed organization settings still apply.
+or inherited API credentials. Red remembers your choice for the exact workspace,
+separately from Codex. Escape cancels without granting trust.
+
+- **Claude permissions** (default) lets Claude Code run permitted Bash
+  commands automatically. Red shows the prompts Claude sends. A denied
+  command stays blocked.
+- **Ask every time** requests a prompt for all Bash commands, including
+  read-only commands. Existing ask-only trust grants keep this behavior.
+- **Editor only** disables Bash. You can also force this mode with
+  `red -c agent.native_claude=false` without changing the saved choice.
+
+Red uses restricted mode with the CLI's manual permission policy. It reads
+`apiKeyHelper`, `env` and `model` from the Claude user settings file. For
+Bash it also forwards Bash-specific `permissions.allow`, `ask` and `deny`
+rules. Ask every time omits user allows and requests a blanket Bash prompt.
+Red does not load project settings, user or project hooks, or plugins.
+Managed policy still applies and can override these rules. Red can only
+display prompts the CLI sends. Choose Editor only to prevent shell execution.
+
+Both Bash modes share native Claude history. Editor only retains earlier
+Claude transcripts and prompt history separately. Bash sees only saved files.
+Save pending edits before running tests. Bash can change files outside the
+workspace and Red undo. Follow previews edits made through Red's tools.
+The activity row shows command results.
 
 - Press `Space A` or use `:Agent` to send a prompt. Use `:AgentModel` or
   `Alt-m` to choose a model and reasoning effort for this conversation.
@@ -508,7 +529,8 @@ and `approvalPolicy = "never"`. Red's own tools can still write files under
 the editor's revision and save rules. Editor-only and Native sessions keep
 separate conversation files. To return to a workspace conversation from
 Red 0.13.1, launch in editor-only mode.
-Inline assist, commit messages and Claude Code stay restricted.
+Inline assist and commit messages stay restricted. The Claude Code pane
+uses its own [workspace permission choice](#claude-code).
 
 **Save before running tests.** A command such as `cargo test` sees the
 saved workspace. Check the exit status above the reply and expand Activity

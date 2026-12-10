@@ -233,9 +233,9 @@ pub enum Action {
     AgentUnsavedEditChoice(AgentUnsavedChoice),
     /// Bound to a pending thread start, never available to config or plugins.
     #[serde(skip)]
-    ConfirmCodexWorkspace {
+    ConfirmAgentWorkspace {
         id: uuid::Uuid,
-        allow: bool,
+        mode: Option<crate::preferences::WorkspaceMode>,
     },
     /// Only the live confirmation dialog can grant a single native request.
     #[serde(skip)]

@@ -492,6 +492,9 @@ pub struct AgentConfig {
     /// Let the Codex sidebar use its configured execution environment and approval policy.
     #[serde(default = "default_true")]
     pub native_codex: bool,
+    /// Offer Bash in trusted Claude sidebar sessions.
+    #[serde(default = "default_true")]
+    pub native_claude: bool,
     /// Keep agent markers static.
     #[serde(default)]
     pub reduced_motion: bool,
@@ -521,6 +524,7 @@ impl Default for AgentConfig {
             args: Vec::new(),
             env: HashMap::new(),
             native_codex: true,
+            native_claude: true,
             reduced_motion: false,
             follow_tool_calls: false,
             auto_apply_inline_edits: true,
@@ -1941,6 +1945,7 @@ fn known_schema_path(path: &[String]) -> bool {
                 | "env"
                 | "follow_tool_calls"
                 | "native_codex"
+                | "native_claude"
                 | "reduced_motion"
                 | "auto_apply_inline_edits"
                 | "allow_sensitive_paths"
@@ -3686,6 +3691,22 @@ env = { NO_BROWSER = "1" }
         assert!(!config.agent.allow_sensitive_paths);
         assert!(config.agent.enabled_mcp_servers.is_empty());
         assert!(config.agent.enabled_codex_features.is_empty());
+    }
+
+    #[test]
+    fn native_claude_can_be_disabled_independently() {
+        let legacy: AgentConfig =
+            toml::from_str("backend = 'claude'\nnative_codex = false").unwrap();
+        assert!(legacy.native_claude);
+        assert!(!legacy.native_codex);
+
+        let config = Config::from_user_toml_with_overrides(
+            "[agent]\nbackend = 'claude'",
+            &["agent.native_claude=false".into()],
+        )
+        .unwrap();
+        assert!(!config.agent.native_claude);
+        assert!(config.agent.native_codex);
     }
 
     #[test]

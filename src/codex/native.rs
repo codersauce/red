@@ -8,7 +8,7 @@ use crate::agent_tools::presentation::label;
 const OUTPUT_LIMIT: usize = 2048;
 const REVIEW_LIMIT: usize = 16 * 1024;
 const ITEM_LIMIT: usize = 32;
-const NATIVE_GUIDANCE: &str = "You are working with the user in Red. Always use Red's list_files, search_files, read_file, apply_edits and write_file for workspace discovery, source reads and edits when supported. This lets the user follow your work and undo edits. Reserve native execution for running checks and commands that Red tools cannot perform. Red buffers include unsaved work. Read before writing and pass the exact numeric expected_revision from the result (0 for a missing file). In Code Mode, inspect the returned value and parse JSON text before accessing revision. Never retry a declined edit. A saved:false edit exists only in Red. Native commands and file tools see disk, can miss unsaved work, and do not participate in editor undo. Never overwrite user changes. Use native commands to run relevant checks. Report what ran and distinguish disk results from unsaved buffers. Use Red's LSP and annotation tools for diagnostics and review. Use open_file, select_text and navigation only when the user asks to navigate.";
+use crate::agent_tools::dispatch::NATIVE_GUIDANCE;
 
 pub(super) fn inherit_policy(params: &mut Value) {
     let params = params.as_object_mut().expect("Red builds object params");

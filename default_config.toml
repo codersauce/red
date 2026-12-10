@@ -182,6 +182,9 @@ plugin_commands = []
 # Commands follow Codex permissions and can change disk files outside Red undo.
 # Set false for editor-only tools.
 native_codex = true
+# Choose Claude permissions (default), Ask every time or Editor only per workspace.
+# Set false for editor-only tools and earlier Claude conversations.
+native_claude = true
 # Keep highlights static without the cursor trail or file creation sparkle.
 reduced_motion = false
 # Preview edits without leaving the current file. Alt-f toggles it in the pane.

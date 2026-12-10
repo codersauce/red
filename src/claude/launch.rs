@@ -18,9 +18,10 @@ use tokio::{
 use crate::{
     agent_backend::types::{EffortOption, ModelInfo, ModelOption, ModelSelection},
     agent_tools::{
-        dispatch::{tool_definitions, INSTRUCTIONS},
+        dispatch::{tool_definitions, INSTRUCTIONS, NATIVE_GUIDANCE},
         presentation::label,
     },
+    preferences::WorkspaceMode,
     private_storage, utils,
 };
 
@@ -38,6 +39,7 @@ pub(crate) fn supported(version: &str) -> bool {
 
 #[derive(Clone)]
 pub(super) struct Launch {
+    pub mode: WorkspaceMode,
     pub command: String,
     pub config_dir: Option<PathBuf>,
     pub locks: PathBuf,
@@ -47,6 +49,7 @@ pub(super) struct Launch {
 impl Launch {
     pub fn new(command: Option<&str>, allow_sensitive_paths: bool) -> Self {
         Self {
+            mode: WorkspaceMode::EditorOnly,
             command: command.unwrap_or("claude").into(),
             locks: crate::config::Config::path("agent/claude-locks"),
             config_dir: std::env::var_os("CLAUDE_CONFIG_DIR")
@@ -57,11 +60,18 @@ impl Launch {
         }
     }
 
-    /// Only import sign-in and model settings from the user. In particular,
-    /// neither hooks nor MCP configuration may come from a project.
-    fn settings(&self, cwd: &Path) -> Result<Option<NamedTempFile>> {
+    pub fn entrypoint(&self) -> &'static str {
+        if self.mode != WorkspaceMode::EditorOnly {
+            "red-native"
+        } else {
+            "red"
+        }
+    }
+
+    /// Never pass the entire user settings file or load project customizations.
+    fn user_settings(&self, cwd: &Path, native: bool) -> Result<Value> {
         let Some(dir) = &self.config_dir else {
-            return Ok(None);
+            return Ok(json!({}));
         };
         ensure!(dir.is_absolute(), "CLAUDE_CONFIG_DIR must be absolute");
         let project = cwd.join(".claude");
@@ -76,13 +86,48 @@ impl Launch {
             private_storage::read_json::<Value>(&path, "Claude user settings", 1024 * 1024)
                 .context("Cannot read Claude Code user settings")?
         else {
-            return Ok(None);
+            return Ok(json!({}));
         };
         let mut settings = json!({});
         for key in ["apiKeyHelper", "env", "model"] {
             if let Some(value) = source.get_mut(key) {
                 settings[key] = value.take();
             }
+        }
+        if native {
+            for key in ["allow", "ask", "deny"] {
+                let Some(rules) = source["permissions"].get(key) else {
+                    continue;
+                };
+                let mut bash = Vec::new();
+                for rule in rules.as_array().context("Invalid Claude permission list")? {
+                    let rule = rule
+                        .as_str()
+                        .context("Invalid Claude permission rule")?
+                        .trim();
+                    if rule == "Bash" || (rule.starts_with("Bash(") && rule.ends_with(')')) {
+                        bash.push(rule);
+                    } else if rule == "*" && key != "allow" {
+                        bash.push("Bash");
+                    }
+                }
+                if !bash.is_empty() {
+                    settings["permissions"][key] = json!(bash);
+                }
+            }
+        }
+        Ok(settings)
+    }
+
+    fn settings(&self, cwd: &Path, native: bool) -> Result<Option<NamedTempFile>> {
+        let mut settings = self.user_settings(cwd, native)?;
+        if native && self.mode == WorkspaceMode::AskEveryTime {
+            // Manual mode alone auto-approves some read-only commands.
+            settings["permissions"]["ask"] = json!(["Bash"]);
+            settings["permissions"]
+                .as_object_mut()
+                .unwrap()
+                .remove("allow");
         }
         if settings.as_object().unwrap().is_empty() {
             return Ok(None);
@@ -112,7 +157,8 @@ impl Launch {
             version.status.success() && supported(&String::from_utf8_lossy(&version.stdout)),
             "Red requires Claude Code {MINIMUM_VERSION} or newer. Update Claude Code and retry."
         );
-        let settings = self.settings(cwd)?;
+        let native = self.mode != WorkspaceMode::EditorOnly && conversation.is_some();
+        let settings = self.settings(cwd, native)?;
         let tools = tool_definitions();
         let names = tools
             .as_array()
@@ -127,7 +173,10 @@ impl Launch {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .env("CLAUDE_CODE_ENTRYPOINT", "red")
+            .env(
+                "CLAUDE_CODE_ENTRYPOINT",
+                if native { self.entrypoint() } else { "red" },
+            )
             .env("ENABLE_TOOL_SEARCH", "false")
             .args([
                 "-p",
@@ -142,14 +191,21 @@ impl Launch {
                 "--strict-mcp-config",
                 "--disable-slash-commands",
                 "--permission-mode",
-                "dontAsk",
+                if native { "manual" } else { "dontAsk" },
                 "--tools",
-                "",
+                if native { "Bash" } else { "" },
                 "--allowedTools",
                 &names.join(","),
                 "--system-prompt",
-                INSTRUCTIONS,
+                if native {
+                    NATIVE_GUIDANCE
+                } else {
+                    INSTRUCTIONS
+                },
             ]);
+        if native {
+            command.args(["--permission-prompt-tool", "stdio"]);
+        }
         if let Some(file) = &settings {
             command.arg("--settings").arg(file.path());
         }
@@ -180,6 +236,7 @@ impl Launch {
             _settings: settings,
             child,
             tools,
+            native,
             names,
         })
     }
@@ -208,6 +265,7 @@ pub(super) struct Process {
     output: BufReader<ChildStdout>,
     partial: Vec<u8>,
     _settings: Option<NamedTempFile>,
+    pub native: bool,
     tools: Value,
     names: Vec<String>,
 }
@@ -279,7 +337,7 @@ impl Process {
             return self.mcp_reply(id, &rpc["id"], result).await;
         }
         let response = if request["subtype"] == "can_use_tool" {
-            json!({"subtype":"success","request_id":id,"response":{"behavior":"deny","message":"Only Red tools are available"}})
+            json!({"subtype":"success","request_id":id,"response":{"behavior":"deny","message":"Unsupported or inactive tool request"}})
         } else {
             json!({"subtype":"error","request_id":id,"error":"Unsupported Claude control request"})
         };
@@ -338,6 +396,10 @@ impl Process {
             frame["session_id"] == session,
             "Claude Code returned a different session"
         );
+        ensure!(
+            frame["permissionMode"] != "bypassPermissions",
+            "Claude Code reported permission bypass"
+        );
         let caps = frame["capabilities"]
             .as_array()
             .context("Claude omitted its interrupt capabilities")?;
@@ -358,11 +420,10 @@ impl Process {
                 && servers[0]["name"] == "red"
                 && servers[0]["source"] == "sdk"
                 && servers[0]["status"] == "connected"
-                && !tools.is_empty()
-                && tools
-                    .iter()
-                    .all(|t| self.names.iter().any(|name| t == name.as_str())),
-            "Claude Code must use only the connected Red tools"
+                && tools.iter().any(|t| t != "Bash")
+                && tools.iter().all(|t| (self.native && t == "Bash")
+                    || self.names.iter().any(|name| t == name.as_str())),
+            "Claude Code reported unexpected tools or a disconnected Red server"
         );
         Ok(())
     }
@@ -404,6 +465,36 @@ fn model_option(model: &Value, info: &ModelInfo) -> Option<ModelOption> {
 mod tests {
     use super::*;
     #[test]
+    fn bash_rules_are_scoped_and_interactive_mode_preserves_denials() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = Launch::new(None, false);
+        launch.config_dir = Some(dir.path().into());
+        let profile = json!({
+            "enabledPlugins":{"untrusted":true}, "hooks":{"SessionStart":[]},
+            "permissions":{"defaultMode":"bypassPermissions","allow":["Bash(mkdir:*)","Read","mcp__other"],
+                "ask":["Bash(printf:*)","Write"],"deny":["Bash(rm:*)","Edit"]}
+        });
+        std::fs::write(dir.path().join("settings.json"), profile.to_string()).unwrap();
+        for (mode, expected) in [
+            (
+                WorkspaceMode::Provider,
+                json!({"allow":["Bash(mkdir:*)"],"ask":["Bash(printf:*)"],"deny":["Bash(rm:*)"]}),
+            ),
+            (
+                WorkspaceMode::AskEveryTime,
+                json!({"ask":["Bash"],"deny":["Bash(rm:*)"]}),
+            ),
+        ] {
+            launch.mode = mode;
+            let file = launch.settings(dir.path(), true).unwrap().unwrap();
+            let settings: Value =
+                serde_json::from_slice(&std::fs::read(file.path()).unwrap()).unwrap();
+            assert_eq!(settings, json!({"permissions":expected}));
+        }
+        assert!(launch.settings(dir.path(), false).unwrap().is_none());
+    }
+
+    #[test]
     fn only_user_auth_and_model_settings_cross_the_process_boundary() {
         let tmp = tempfile::tempdir().unwrap();
         let project = tmp.path().join("workspace");
@@ -418,7 +509,7 @@ mod tests {
         .unwrap();
         let mut launch = Launch::new(None, false);
         launch.config_dir = Some(project_dir);
-        assert!(launch.settings(&project).is_err());
+        assert!(launch.settings(&project, false).is_err());
         let expected =
             json!({"env":{"ANTHROPIC_BASE_URL":"local"},"model":"sonnet","apiKeyHelper":"trusted"});
         let mut profile = expected.clone();
@@ -426,7 +517,7 @@ mod tests {
         profile["permissions"] = json!({"allow":["Bash"]});
         std::fs::write(user.join("settings.json"), profile.to_string()).unwrap();
         launch.config_dir = Some(user);
-        let file = launch.settings(&project).unwrap().unwrap();
+        let file = launch.settings(&project, false).unwrap().unwrap();
         let path = file.path().to_owned();
         assert_eq!(
             serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
