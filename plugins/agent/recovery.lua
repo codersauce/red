@@ -3,6 +3,19 @@ local util = red.util
 local M = require("controller")
 
 function M.transcript_restored(_, event)
+    -- A first-use workspace choice can change storage after the composer
+    -- opened. Only queued prompts belong in both the old and new views.
+    if M.pane_phase() == "starting" and red.state.pane.backend == "claude" then
+        local history = red.array()
+        for _, prompt in ipairs(red.state.pane.queued) do
+            table.insert(history, 1, prompt.text)
+        end
+        red.state.prompt_history = history
+        red.storage.read("prompt_history", function(result)
+            M.docked_prompt_history_loaded(result)
+            red.storage.set("prompt_history", red.state.prompt_history)
+        end)
+    end
     red.state.activity_history = red.array()
     local transcript = util.text(event.transcript)
     local blocks = M.legacy_transcript_blocks(transcript)

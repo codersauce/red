@@ -300,9 +300,51 @@ impl super::Editor {
                     *store = ConversationStore::new(store.directory.with_file_name("claude"));
                     self.agent_continuity_saved = None;
                     self.agent_continuity_workspace = None;
+                    self.agent_continuity_adopted_age = None;
+                    self.agent_manager.discard_conversation();
                 }
             }
         }
+    }
+
+    /// The pane has already queued the first prompt by the time the user chooses
+    /// Editor only. Claim the old record just as at startup, but resume it now.
+    pub(super) async fn restore_editor_only_start(
+        &mut self,
+        runtime: &mut super::Runtime,
+        workspace: &Path,
+    ) -> anyhow::Result<bool> {
+        // An explicit :AgentNew starts without a prompt and must stay fresh.
+        let continuing = !self.agent_pane.snapshot().queued.is_empty();
+        if continuing {
+            if let Some(mut store) = self.agent_continuity.take() {
+                self.adopt_saved_agent_conversation(&mut store, workspace);
+                self.agent_continuity = Some(store);
+            }
+        }
+        let transcript = if let Some(conversation) = self.agent_manager.conversation() {
+            conversation.flat_transcript()
+        } else if continuing {
+            self.plugin_storage_value("agent", "transcript")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            String::new()
+        };
+        // Replace both the pane's cache and the recap used if resuming fails.
+        self.notify_agent(
+            runtime,
+            "agent:transcript_restored",
+            serde_json::json!({ "transcript": transcript }),
+        )
+        .await?;
+        if self.take_adopted_agent_conversation_age().is_some() {
+            // A pending restore dispatches one resume through the pane lifecycle.
+            self.restore_agent_plugin_state(runtime).await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Saves the Agent pane's conversation per workspace and adopts the one an

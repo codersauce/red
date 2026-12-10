@@ -172,6 +172,14 @@ impl Editor {
                     .into(),
             ));
         }
+        if mode == Some(WorkspaceMode::EditorOnly)
+            && matches!(pending.request, Start::New)
+            && self
+                .restore_editor_only_start(runtime, &pending.root)
+                .await?
+        {
+            return Ok(());
+        }
         pending.request.dispatch(self, runtime, pending.cwd).await
     }
 }
@@ -310,6 +318,64 @@ mod tests {
                 mode != WorkspaceMode::EditorOnly
             );
         }
+    }
+
+    #[tokio::test]
+    async fn first_editor_only_choice_resumes_the_saved_claude_thread_before_sending() {
+        use crate::agent_backend::ids::BackendKind;
+        use crate::agent_conversation::AgentConversationSnapshot;
+        use crate::editor::agent_continuity::ConversationStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let mut store = ConversationStore::new(cwd.join("claude"));
+        let mut saved = AgentConversationSnapshot::new("old", cwd.to_string_lossy());
+        saved.backend = BackendKind::Claude;
+        saved.append_user("t1", "Remember HERON");
+        store.claim(&cwd).unwrap();
+        assert!(store.save(&cwd, &saved).unwrap());
+        store.release_all();
+
+        let mut editor = provider_editor(BackendKind::Claude);
+        editor.preferences =
+            crate::preferences::PreferencesStore::load(cwd.join("preferences.json"));
+        editor.enable_agent_continuity(cwd.clone());
+        let mut runtime = Runtime::new();
+        editor.handle_agent_pane_request(PluginRequest::AgentSubmit {
+            text: "What was the word?".into(),
+            transcript: String::new(),
+        });
+        editor.agent_pane.drain(
+            || cwd.clone(),
+            |r| {
+                assert!(matches!(r, PluginRequest::AgentNewSession { .. }));
+            },
+        );
+        editor
+            .start_agent_in_workspace(&mut runtime, cwd.clone(), Start::New)
+            .await
+            .unwrap();
+        let id = editor.pending_native_start.as_ref().unwrap().id;
+        editor.current_dialog = None;
+        editor
+            .confirm_agent_workspace(&mut runtime, id, Some(WorkspaceMode::EditorOnly))
+            .await
+            .unwrap();
+
+        assert_eq!(editor.agent_manager.conversation(), Some(&saved));
+        let mut effects = vec![];
+        editor.agent_pane.drain(|| cwd.clone(), |r| effects.push(r));
+        assert!(
+            matches!(effects.as_slice(), [PluginRequest::AgentResumeSession { session_id, .. }] if session_id == "old")
+        );
+        editor
+            .agent_pane
+            .observe("agent:session_restored", &json!({"session_id":"old"}));
+        effects.clear();
+        editor.agent_pane.drain(|| cwd.clone(), |r| effects.push(r));
+        assert!(
+            matches!(effects.as_slice(), [PluginRequest::AgentPrompt { session_id, text }] if session_id == "old" && text == "What was the word?")
+        );
     }
 
     #[tokio::test]

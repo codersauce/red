@@ -29,7 +29,7 @@ pub(crate) enum PaneIntentResult {
 }
 
 impl AgentPaneHost {
-    pub(super) fn new(backend: BackendKind) -> Self {
+    pub(crate) fn new(backend: BackendKind) -> Self {
         let mut pane = Self::default();
         pane.lifecycle.backend = backend;
         pane
@@ -118,7 +118,6 @@ impl AgentPaneHost {
         self.dirty = false;
     }
 
-    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> AgentPaneSnapshot {
         self.lifecycle.snapshot()
     }
