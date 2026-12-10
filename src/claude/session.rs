@@ -87,8 +87,10 @@ struct Actor {
     session: Session,
     process: Process,
     authorized: HashSet<String>,
+    native_names: HashSet<String>,
     turn: Option<Running>,
     calls: JoinSet<ToolReply>,
+    native: super::native::NativeTools,
     model: ModelInfo,
 }
 
@@ -138,10 +140,12 @@ impl Session {
                 .context("Claude settings directory is unavailable")?;
             let cwd = self.cwd.clone();
             let id = self.id.clone();
-            let history =
-                tokio::task::spawn_blocking(move || history::read(&config, &cwd, id.as_str()))
-                    .await?
-                    .context("Cannot resume this Claude conversation in the current workspace")?;
+            let entrypoint = self.launch.entrypoint();
+            let history = tokio::task::spawn_blocking(move || {
+                history::read(&config, &cwd, id.as_str(), entrypoint)
+            })
+            .await?
+            .context("Cannot resume this Claude conversation in the current workspace")?;
             SessionEvent::Restored {
                 session: self.id.clone(),
                 history,
@@ -177,7 +181,9 @@ impl Session {
             model,
             turn: None,
             calls: JoinSet::new(),
+            native: Default::default(),
             authorized: HashSet::new(),
+            native_names: HashSet::new(),
         }
         .run(commands)
         .await
@@ -199,6 +205,13 @@ impl Actor {
                     None=>return Ok(()),
                 },
                 f=self.process.read()=>self.frame(f?).await?,
+                Some(answer)=self.native.answers.join_next(), if !self.native.answers.is_empty()=> {
+                    if let Ok((id, approved)) = answer {
+                        if let Some(response) = self.native.answer(&id, approved) {
+                            self.process.write(response).await?;
+                        }
+                    }
+                },
                 Some(call)=self.calls.join_next(),if !self.calls.is_empty()=> {
                     let reply=call.context("A Claude tool request failed")?;
                     if self.turn.as_ref().is_some_and(|t|t.id==reply.turn) {
@@ -286,6 +299,7 @@ impl Actor {
         };
         turn.cancelled.store(true, Ordering::Relaxed);
         turn.offered.clear();
+        self.native.stop();
         let nonce = uuid::Uuid::new_v4().to_string();
         self.process
             .control(&nonce, json!({"subtype":"interrupt","cancel_queued":true}))
@@ -351,6 +365,14 @@ impl Actor {
         };
         turn.cancelled.store(true, Ordering::Relaxed);
         self.calls.shutdown().await;
+        for tool in std::mem::take(&mut self.native).unfinished() {
+            self.session
+                .emit(
+                    turn.id,
+                    TurnEventKind::Activity(Activity::ToolFinished(tool)),
+                )
+                .await?;
+        }
         if matches!(outcome, TurnEnd::Completed(_)) && !turn.answer.is_empty() {
             self.session
                 .emit(turn.id, TurnEventKind::MessageDone(turn.answer.clone()))
@@ -364,10 +386,24 @@ impl Actor {
     async fn frame(&mut self, f: Value) -> Result<()> {
         let tag = f["type"].as_str().unwrap_or_default();
         match tag {
+            "control_cancel_request" => {
+                if let Some(id) = f["request_id"].as_str() {
+                    self.native.cancel(id);
+                }
+                return Ok(());
+            }
             "control_response" => return self.receipt(&f["response"]).await,
             "control_request" => return self.control(&f).await,
             "system" if f["subtype"] == "init" => {
                 self.process.validate(&f, self.session.id.as_str())?;
+                self.native_names = f["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|name| !name.starts_with("mcp__"))
+                    .map(str::to_owned)
+                    .collect();
                 self.authorized = f["tools"]
                     .as_array()
                     .unwrap()
@@ -405,6 +441,26 @@ impl Actor {
             {
                 turn.accepted = true;
                 self.session.emit(turn.id, TurnEventKind::Accepted).await?;
+            }
+            "user" if turn.accepted && f["isReplay"] != true => {
+                for block in f["message"]["content"].as_array().into_iter().flatten() {
+                    if block["type"] == "tool_result" {
+                        if let Some(id) = block["tool_use_id"].as_str() {
+                            turn.offered.remove(id);
+                        }
+                        if let Some(tool) = self.native.finish(
+                            block,
+                            f["tool_use_result"]["interrupted"] == true || turn.interrupt.is_some(),
+                        ) {
+                            self.session
+                                .emit(
+                                    turn.id,
+                                    TurnEventKind::Activity(Activity::ToolFinished(tool)),
+                                )
+                                .await?;
+                        }
+                    }
+                }
             }
             "stream_event"
                 if turn.accepted && !self.authorized.is_empty() && turn.interrupt.is_none() =>
@@ -448,6 +504,20 @@ impl Actor {
                         if turn.seen.insert(id.to_string())
                             && serde_json::to_vec(block)?.len() <= TOOL_CONTENT_BYTES
                         {
+                            let name = block["name"].as_str().unwrap_or_default();
+                            if self.native_names.contains(name) {
+                                if let Some(tool) =
+                                    self.native
+                                        .start(id, name, &block["input"], &self.session.cwd)
+                                {
+                                    self.session
+                                        .emit(
+                                            turn.id,
+                                            TurnEventKind::Activity(Activity::ToolStarted(tool)),
+                                        )
+                                        .await?;
+                                }
+                            }
                             turn.offered.insert(id.into(), block.clone());
                         }
                     }
@@ -486,6 +556,42 @@ impl Actor {
 
     async fn control(&mut self, f: &Value) -> Result<()> {
         let request = &f["request"];
+        // A reused control ID must never let a late answer approve another request.
+        if let Some(id) = f["request_id"].as_str() {
+            self.native.cancel(id);
+        }
+        if request["subtype"] == "can_use_tool" {
+            if let Some(turn) = self.turn.as_mut().filter(|t| {
+                t.accepted
+                    && !self.authorized.is_empty()
+                    && !t.cancelled.load(Ordering::Relaxed)
+                    && f["parent_tool_use_id"].is_null()
+                    && request["parent_tool_use_id"].is_null()
+                    && f.get("session_id")
+                        .is_none_or(|v| v == self.session.id.as_str())
+                    && f.get("user_message_uuid")
+                        .is_none_or(|v| v == &t.id.to_string())
+            }) {
+                let id = request["tool_use_id"].as_str().unwrap_or_default();
+                if let Some(offer) = turn.offered.get(id) {
+                    if self
+                        .native
+                        .ask(
+                            f,
+                            offer,
+                            &self.session.cwd,
+                            self.session.host.clone(),
+                            self.session.id.to_string(),
+                            turn.id,
+                        )
+                        .is_some()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            return self.process.respond(f).await;
+        }
         let rpc = &request["message"];
         if request["subtype"] != "mcp_message"
             || request["server_name"] != "red"

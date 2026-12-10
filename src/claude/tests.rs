@@ -20,12 +20,17 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::configured(true)
+    }
+
+    fn configured(trusted: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("claude");
         fs::write(&script, include_str!("tests/cli.py")).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let config = AgentConfig {
             backend: BackendKind::Claude,
+
             claude_command: Some(script.to_string_lossy().into()),
             ..Default::default()
         };
@@ -35,9 +40,9 @@ impl Rig {
         backend.launch.locks = dir.path().join("locks");
         let user = dir.path().join("settings");
         fs::create_dir(&user).unwrap();
-        fs::write(user.join("settings.json"),json!({
-            "env":{"ANTHROPIC_API_KEY":"fixture-api-key"}, "hooks":{"SessionStart":["do not run"]}
-        }).to_string()).unwrap();
+        if trusted {
+            fs::write(user.join(".claude.json"),json!({"projects":{(dir.path().canonicalize().unwrap().to_str().unwrap()):{"hasTrustDialogAccepted":true}}}).to_string()).unwrap();
+        }
         backend.launch.config_dir = Some(user);
         Self {
             dir,
@@ -189,7 +194,7 @@ async fn rejecting_a_stop_does_not_revive_old_approvals() {
 }
 
 #[tokio::test]
-async fn claude_refuses_native_tools_and_isolates_a_lost_session() {
+async fn claude_refuses_disconnected_editor_and_isolates_a_lost_session() {
     let mut rig = Rig::new();
     let a = rig.open().await;
     let b = rig.open().await;
@@ -301,4 +306,121 @@ async fn claude_rejects_a_foreign_session_and_releases_the_process_on_close() {
         .unwrap();
     assert!(write.response.is_expired());
     assert!(!rig.backend.is_connected(&session));
+}
+
+#[tokio::test]
+async fn claude_bash_requires_an_exact_one_shot_decision_and_reports_results() {
+    use crate::agent_backend::types::{Activity, ToolStatus};
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    for prompt in [
+        "bash",
+        "bash-error",
+        "bash-denied",
+        "bash-mismatch",
+        "bash-background",
+        "bash-override",
+    ] {
+        let turn = rig.prompt(&session, prompt);
+        if prompt != "bash-mismatch" {
+            let call = rig.tool().await;
+            assert_eq!(call.request.session_id, session);
+            assert_eq!(call.request.turn, Some(turn));
+            assert!(
+                matches!(call.request.call, EditorToolCall::ApproveNative { message } if message.contains("cargo test"))
+            );
+            call.response
+                .send(Ok(
+                    json!({"approved": matches!(prompt,"bash"|"bash-error")}),
+                ))
+                .unwrap();
+        }
+        assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+        assert!(rig.tools.try_recv().is_err());
+        assert!(rig.trace.iter().any(|event| matches!(event,
+            Event::Turn(TurnEvent { turn: t, kind: TurnEventKind::Activity(Activity::ToolFinished(tool)), .. })
+            if *t == turn && tool.tool_call_id == "cmd" && match prompt {
+                "bash" => tool.status == ToolStatus::Completed && tool.detail == "passed",
+                "bash-error" => tool.status == ToolStatus::Failed && tool.detail == "Exit code 7",
+                "bash-denied" | "bash-background" | "bash-override" => tool.status == ToolStatus::Cancelled,
+                _ => tool.status == ToolStatus::Failed,
+            })));
+    }
+    assert_turn_discipline(&rig.trace);
+}
+
+#[tokio::test]
+async fn stopping_claude_bash_expires_the_dialog_without_blocking_another_session() {
+    let mut rig = Rig::new();
+    let first = rig.open().await;
+    let other = rig.open().await;
+    let turn = rig.prompt(&first, "bash");
+    let question = rig.tool().await;
+    let second = rig.prompt(&other, "normal");
+    assert_eq!(
+        rig.end(second).await,
+        TurnEnd::Completed(Completion::EndTurn)
+    );
+    rig.backend.stop(&first, turn).unwrap();
+    assert_eq!(rig.end(turn).await, TurnEnd::Stopped);
+    assert!(question.response.is_expired());
+}
+
+#[tokio::test]
+async fn claude_provider_runs_automatic_commands_and_ask_mode_requests_a_decision() {
+    use crate::agent_backend::types::{Activity, ToolStatus};
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let turn = rig.prompt(&session, "policy-denial");
+    assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+    assert!(rig.tools.try_recv().is_err());
+    assert!(rig.trace.iter().any(|event| matches!(event,
+        Event::Turn(TurnEvent { kind: TurnEventKind::Activity(Activity::ToolFinished(tool)), .. })
+        if tool.status == ToolStatus::Failed && tool.detail == "Permission denied")));
+
+    let turn = rig.prompt(&session, "automatic");
+    assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+    assert!(rig.tools.try_recv().is_err());
+    assert!(rig.trace.iter().any(|event| matches!(event,
+        Event::Turn(TurnEvent { kind: TurnEventKind::Activity(Activity::ToolFinished(tool)), .. })
+        if tool.status == ToolStatus::Completed && tool.detail == "/workspace")));
+
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let turn = rig.prompt(&session, "bash-always");
+    let call = rig.tool().await;
+    assert!(matches!(
+        call.request.call,
+        EditorToolCall::ApproveNative { .. }
+    ));
+    call.response.send(Ok(json!({"approved":true}))).unwrap();
+    assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+}
+
+#[tokio::test]
+async fn model_discovery_cannot_authorize_a_native_claude_start_or_resume() {
+    let mut rig = Rig::configured(false);
+    let cwd = rig.dir.path();
+    rig.backend.ensure(cwd).unwrap();
+    let saved = SavedSession {
+        backend: BackendKind::Claude,
+        session: SessionId::from_raw(Uuid::new_v4().to_string()),
+        model: None,
+        contract: Some(rig.backend.contract()),
+    };
+    assert!(rig.backend.new_session(cwd, None).is_err());
+    assert!(rig.backend.restore(cwd, &saved).is_err());
+}
+
+#[tokio::test]
+async fn claude_retires_reused_approval_ids_and_accepts_claude_bypass_mode() {
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let turn = rig.prompt(&session, "bash-reused");
+    assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+    while let Ok(call) = rig.tools.try_recv() {
+        assert!(call.response.is_expired());
+    }
+    let turn = rig.prompt(&session, "bypass");
+    assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
 }

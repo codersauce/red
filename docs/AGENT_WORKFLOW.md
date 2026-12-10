@@ -25,13 +25,19 @@ backend = "claude"
 
 `red --agent-check` checks the selected executable and version offline. Use
 `claude auth status` if a prompt fails to sign in. Red uses the CLI's login
-or inherited API credentials. From the Claude user settings it forwards only
-`apiKeyHelper`, `env` and `model`. User and project hooks are disabled.
-Managed organization settings still apply.
+or inherited API credentials. Claude Code loads its usual settings,
+tools, hooks, and MCP servers. Configure these in Claude Code. Red passes
+through Claude's tool questions and does not set a permission mode. When
+a project needs trust, Claude opens its own setup screen in the terminal.
+Declining stops the session before Red sends the prompt.
+
+Follow shows edits made through Red. Native tools see saved files, and
+their changes are outside Red's undo history. Save pending changes before
+running tests. Expand Activity to see command results.
 
 - Press `Space A` or use `:Agent` to send a prompt. Use `:AgentModel` or
   `Alt-m` to choose a model and reasoning effort for this conversation.
-- Claude edits through Red. If a file contains your unsaved work, you can
+- For edits through Red in a buffer with unsaved work, you can
   apply the edit without saving, apply and save, or decline it.
 - Use `Ctrl-C` to stop. You can retry a refused stop. If Claude exits and
   reconnects, `:AgentRecover` shows choices for an interrupted reply.
@@ -508,7 +514,8 @@ and `approvalPolicy = "never"`. Red's own tools can still write files under
 the editor's revision and save rules. Editor-only and Native sessions keep
 separate conversation files. To return to a workspace conversation from
 Red 0.13.1, launch in editor-only mode.
-Inline assist, commit messages and Claude Code stay restricted.
+Inline assist and commit messages stay restricted. The Claude Code pane
+uses [Claude Code’s own settings](#claude-code).
 
 **Save before running tests.** A command such as `cargo test` sees the
 saved workspace. Check the exit status above the reply and expand Activity

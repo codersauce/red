@@ -1,4 +1,4 @@
-//! Confirm the workspace before the first native Codex thread can run.
+//! Hand workspace trust to Claude Code or confirm a native Codex workspace.
 //! The model picker can start a worker without starting a thread.
 use super::*;
 use crate::ui::{Confirmation, ConfirmationChoice};
@@ -60,6 +60,38 @@ impl Start {
 }
 
 impl Editor {
+    pub(super) async fn start_interactive_agent(
+        &mut self,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+        cwd: PathBuf,
+        request: Start,
+    ) -> anyhow::Result<()> {
+        if self.terminal_active
+            && self.agent_manager.agents().kind() == crate::agent_backend::ids::BackendKind::Claude
+        {
+            if let Some(mut command) =
+                crate::claude::launch::trust_command(&self.config.agent, &cwd)
+            {
+                // Let Claude render its own first-run UI on the real terminal.
+                // Never send the user's prompt or answer on their behalf.
+                self.cleanup()?;
+                let status = command.status();
+                self.reenter_terminal(buffer)?;
+                if !status.is_ok_and(|exit| exit.success()) {
+                    return request
+                        .cancel(
+                            self,
+                            runtime,
+                            "Claude Code setup cancelled. No prompt was sent.",
+                        )
+                        .await;
+                }
+            }
+        }
+        self.start_agent_in_workspace(runtime, cwd, request).await
+    }
+
     pub(super) async fn start_agent_in_workspace(
         &mut self,
         runtime: &mut Runtime,

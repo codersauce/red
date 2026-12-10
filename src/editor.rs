@@ -10024,12 +10024,13 @@ impl Editor {
                     needs_render |= self.panel_manager.set_text_panel_header_detail(&id, detail);
                 }
                 PluginRequest::AgentNewSession { cwd } => {
-                    self.start_agent_in_workspace(runtime, cwd, agent_trust::Start::New)
+                    self.start_interactive_agent(buffer, runtime, cwd, agent_trust::Start::New)
                         .await?;
                     needs_render = true;
                 }
                 PluginRequest::AgentResumeSession { cwd, session_id } => {
-                    self.start_agent_in_workspace(
+                    self.start_interactive_agent(
+                        buffer,
                         runtime,
                         cwd,
                         agent_trust::Start::Resume(session_id),
@@ -10042,7 +10043,8 @@ impl Editor {
                     session_id,
                     resume,
                 } => {
-                    self.start_agent_in_workspace(
+                    self.start_interactive_agent(
+                        buffer,
                         runtime,
                         cwd,
                         agent_trust::Start::Switch { session_id, resume },
@@ -17701,6 +17703,26 @@ impl Editor {
         TextPosition::new(last_line, self.length_for_line(last_line))
     }
 
+    fn reenter_terminal(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
+        terminal::enable_raw_mode()?;
+        self.terminal_active = true;
+        self.stdout
+            .execute(event::EnableMouseCapture)?
+            .execute(event::EnableFocusChange)?
+            .execute(event::EnableBracketedPaste)?
+            .execute(terminal::EnterAlternateScreen)?;
+        self.keyboard_protocol = crate::keyboard::KeyboardProtocol::start(
+            &mut self.stdout,
+            crate::keyboard::KeyboardPreference::Auto,
+        )?;
+        self.stdout
+            .execute(terminal::Clear(terminal::ClearType::All))?;
+        self.set_terminal_appearance(None);
+        crate::terminal_input::start_appearance_reports(&mut self.stdout)?;
+        self.invalidate_terminal_render_state(buffer);
+        Ok(())
+    }
+
     fn invalidate_terminal_render_state(&mut self, buffer: &mut RenderBuffer) {
         buffer.reset(
             self.size.0 as usize,
@@ -21716,22 +21738,7 @@ impl Editor {
                         self.cleanup()?;
                         let pid = Pid::from_raw(/*raw*/ 0);
                         signal::kill(pid, Signal::SIGSTOP)?;
-                        terminal::enable_raw_mode()?;
-                        self.terminal_active = true;
-                        self.stdout
-                            .execute(event::EnableMouseCapture)?
-                            .execute(event::EnableFocusChange)?
-                            .execute(event::EnableBracketedPaste)?
-                            .execute(terminal::EnterAlternateScreen)?;
-                        self.keyboard_protocol = crate::keyboard::KeyboardProtocol::start(
-                            &mut self.stdout,
-                            crate::keyboard::KeyboardPreference::Auto,
-                        )?;
-                        self.stdout
-                            .execute(terminal::Clear(terminal::ClearType::All))?;
-                        self.set_terminal_appearance(None);
-                        crate::terminal_input::start_appearance_reports(&mut self.stdout)?;
-                        self.invalidate_terminal_render_state(buffer);
+                        self.reenter_terminal(buffer)?;
                         self.render(buffer)?;
                     }
                     #[cfg(not(unix))]

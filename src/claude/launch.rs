@@ -1,4 +1,4 @@
-//! Restricted CLI launch and bounded, cancellation-safe stream-json framing.
+//! Claude Code launch and bounded, cancellation-safe stream-json framing.
 
 use std::{
     path::{Path, PathBuf},
@@ -8,7 +8,6 @@ use std::{
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -17,15 +16,13 @@ use tokio::{
 
 use crate::{
     agent_backend::types::{EffortOption, ModelInfo, ModelOption, ModelSelection},
-    agent_tools::{
-        dispatch::{tool_definitions, INSTRUCTIONS},
-        presentation::label,
-    },
+    agent_tools::{dispatch::tool_definitions, presentation::label},
     private_storage, utils,
 };
 
 pub(crate) const MINIMUM_VERSION: &str = "2.1.322";
 pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+const NATIVE_GUIDANCE: &str = "You are working in Red. Prefer Red's editor tools for reading and editing open buffers so the user can follow changes and undo them. Respect unsaved edits. Native commands see saved files on disk.";
 const FRAME_LIMIT: usize = 8 * 1024 * 1024;
 
 pub(crate) fn supported(version: &str) -> bool {
@@ -44,6 +41,25 @@ pub(super) struct Launch {
     pub allow_sensitive_paths: bool,
 }
 
+/// An interactive /exit runs Claude's onboarding and trust dialog without a
+/// model turn. The backend rechecks Claude's record even after a clean exit.
+pub(crate) fn trust_command(
+    config: &crate::config::AgentConfig,
+    cwd: &Path,
+) -> Option<std::process::Command> {
+    let launch = Launch::new(
+        config.claude_command.as_deref(),
+        config.allow_sensitive_paths,
+    );
+    let root = cwd.canonicalize().ok()?;
+    if launch.workspace_trusted(&root).ok()? {
+        return None;
+    }
+    let mut command = std::process::Command::new(utils::find_executable(&launch.command)?);
+    command.current_dir(root).arg("/exit");
+    Some(command)
+}
+
 impl Launch {
     pub fn new(command: Option<&str>, allow_sensitive_paths: bool) -> Self {
         Self {
@@ -57,41 +73,36 @@ impl Launch {
         }
     }
 
-    /// Only import sign-in and model settings from the user. In particular,
-    /// neither hooks nor MCP configuration may come from a project.
-    fn settings(&self, cwd: &Path) -> Result<Option<NamedTempFile>> {
-        let Some(dir) = &self.config_dir else {
-            return Ok(None);
+    pub fn entrypoint(&self) -> &'static str {
+        "red"
+    }
+
+    // Print mode skips Claude's trust dialog and can run project hooks.
+    // Only Claude itself may record trust. Never infer it from Red preferences.
+    pub fn workspace_trusted(&self, cwd: &Path) -> Result<bool> {
+        let dir = self
+            .config_dir
+            .as_ref()
+            .context("Missing Claude configuration directory")?;
+        let local = dir.join(".claude.json");
+        let path = if local.exists() || std::env::var_os("CLAUDE_CONFIG_DIR").is_some() {
+            local
+        } else {
+            dir.with_extension("json")
         };
-        ensure!(dir.is_absolute(), "CLAUDE_CONFIG_DIR must be absolute");
-        let project = cwd.join(".claude");
-        if let (Ok(project), Ok(dir)) = (project.canonicalize(), dir.canonicalize()) {
-            ensure!(
-                dir != project,
-                "Claude user settings must be outside the project's .claude directory"
-            );
-        }
-        let path = dir.join("settings.json");
-        let Some(mut source) =
-            private_storage::read_json::<Value>(&path, "Claude user settings", 1024 * 1024)
-                .context("Cannot read Claude Code user settings")?
-        else {
-            return Ok(None);
-        };
-        let mut settings = json!({});
-        for key in ["apiKeyHelper", "env", "model"] {
-            if let Some(value) = source.get_mut(key) {
-                settings[key] = value.take();
+        let state =
+            private_storage::read_json::<Value>(&path, "Claude workspace trust", 16 * 1024 * 1024)?
+                .unwrap_or_default();
+        for root in cwd.ancestors() {
+            if state["projects"][root.to_string_lossy().as_ref()]["hasTrustDialogAccepted"] == true
+            {
+                return Ok(true);
+            }
+            if root.join(".git").exists() {
+                break;
             }
         }
-        if settings.as_object().unwrap().is_empty() {
-            return Ok(None);
-        }
-        // --settings also accepts inline JSON. A private file keeps secrets
-        // out of the process listing and is removed when the worker exits.
-        let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
-        serde_json::to_writer(&mut file, &settings)?;
-        Ok(Some(file))
+        Ok(false)
     }
 
     pub async fn start(
@@ -112,14 +123,7 @@ impl Launch {
             version.status.success() && supported(&String::from_utf8_lossy(&version.stdout)),
             "Red requires Claude Code {MINIMUM_VERSION} or newer. Update Claude Code and retry."
         );
-        let settings = self.settings(cwd)?;
         let tools = tool_definitions();
-        let names = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|t| format!("mcp__red__{}", t["name"].as_str().unwrap()))
-            .collect::<Vec<_>>();
         let mut command = Command::new(executable);
         command
             .current_dir(cwd)
@@ -127,8 +131,7 @@ impl Launch {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .env("CLAUDE_CODE_ENTRYPOINT", "red")
-            .env("ENABLE_TOOL_SEARCH", "false")
+            .env("CLAUDE_CODE_ENTRYPOINT", self.entrypoint())
             .args([
                 "-p",
                 "--verbose",
@@ -138,20 +141,14 @@ impl Launch {
                 "stream-json",
                 "--include-partial-messages",
                 "--replay-user-messages",
-                "--restricted",
-                "--strict-mcp-config",
-                "--disable-slash-commands",
-                "--permission-mode",
-                "dontAsk",
-                "--tools",
-                "",
-                "--allowedTools",
-                &names.join(","),
-                "--system-prompt",
-                INSTRUCTIONS,
+                "--permission-prompt-tool",
+                "stdio",
+                "--append-system-prompt",
+                NATIVE_GUIDANCE,
             ]);
-        if let Some(file) = &settings {
-            command.arg("--settings").arg(file.path());
+        if conversation.is_none() {
+            // Catalog lookup must never execute repository hooks.
+            command.args(["--restricted", "--strict-mcp-config", "--tools", ""]);
         }
         match conversation {
             Some((id, resume)) => {
@@ -177,10 +174,9 @@ impl Launch {
             output: BufReader::new(child.stdout.take().unwrap()),
             input: child.stdin.take().unwrap(),
             partial: vec![],
-            _settings: settings,
+
             child,
             tools,
-            names,
         })
     }
 }
@@ -207,9 +203,8 @@ pub(super) struct Process {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     partial: Vec<u8>,
-    _settings: Option<NamedTempFile>,
+
     tools: Value,
-    names: Vec<String>,
 }
 
 impl Process {
@@ -279,7 +274,7 @@ impl Process {
             return self.mcp_reply(id, &rpc["id"], result).await;
         }
         let response = if request["subtype"] == "can_use_tool" {
-            json!({"subtype":"success","request_id":id,"response":{"behavior":"deny","message":"Only Red tools are available"}})
+            json!({"subtype":"success","request_id":id,"response":{"behavior":"deny","message":"Unsupported or inactive tool request"}})
         } else {
             json!({"subtype":"error","request_id":id,"error":"Unsupported Claude control request"})
         };
@@ -350,19 +345,12 @@ impl Process {
         let servers = frame["mcp_servers"]
             .as_array()
             .context("Claude did not report its MCP servers")?;
-        let tools = frame["tools"]
-            .as_array()
-            .context("Claude did not report its tools")?;
+        ensure!(frame["tools"].is_array(), "Claude did not report its tools");
         ensure!(
-            servers.len() == 1
-                && servers[0]["name"] == "red"
-                && servers[0]["source"] == "sdk"
-                && servers[0]["status"] == "connected"
-                && !tools.is_empty()
-                && tools
-                    .iter()
-                    .all(|t| self.names.iter().any(|name| t == name.as_str())),
-            "Claude Code must use only the connected Red tools"
+            servers
+                .iter()
+                .any(|s| s["name"] == "red" && s["source"] == "sdk" && s["status"] == "connected"),
+            "Claude Code disconnected the Red server"
         );
         Ok(())
     }
@@ -398,49 +386,4 @@ fn model_option(model: &Value, info: &ModelInfo) -> Option<ModelOption> {
         supported_reasoning_efforts: efforts,
         extra: Default::default(),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn only_user_auth_and_model_settings_cross_the_process_boundary() {
-        let tmp = tempfile::tempdir().unwrap();
-        let project = tmp.path().join("workspace");
-        let user = tmp.path().join("user");
-        let project_dir = project.join(".claude");
-        std::fs::create_dir_all(&project_dir).unwrap();
-        std::fs::create_dir_all(&user).unwrap();
-        std::fs::write(
-            project_dir.join("settings.json"),
-            r#"{"apiKeyHelper":"never"}"#,
-        )
-        .unwrap();
-        let mut launch = Launch::new(None, false);
-        launch.config_dir = Some(project_dir);
-        assert!(launch.settings(&project).is_err());
-        let expected =
-            json!({"env":{"ANTHROPIC_BASE_URL":"local"},"model":"sonnet","apiKeyHelper":"trusted"});
-        let mut profile = expected.clone();
-        profile["hooks"] = json!({"SessionStart":["never"]});
-        profile["permissions"] = json!({"allow":["Bash"]});
-        std::fs::write(user.join("settings.json"), profile.to_string()).unwrap();
-        launch.config_dir = Some(user);
-        let file = launch.settings(&project).unwrap().unwrap();
-        let path = file.path().to_owned();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
-            expected
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
-                0
-            );
-        }
-        drop(file);
-        assert!(!path.exists());
-    }
 }

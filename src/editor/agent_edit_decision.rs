@@ -91,7 +91,7 @@ impl Editor {
     }
 
     fn service_native_approval(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        const TITLE: &str = "Codex approval";
+        const TITLE: &str = "Agent approval";
         let Some((id, tool)) = self.agent_edit_decisions.approval.as_ref() else {
             return Ok(());
         };

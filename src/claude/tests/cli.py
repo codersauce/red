@@ -14,16 +14,14 @@ def arg(key):
     return args[args.index(key) + 1]
 
 
-assert arg("--tools") == "" and arg("--permission-mode") == "dontAsk"
-assert {"--strict-mcp-config", "--restricted", "--disable-slash-commands",
-        "--replay-user-messages", "--include-partial-messages"} <= set(args)
+native = "--no-session-persistence" not in args
 assert os.environ["CLAUDE_CODE_ENTRYPOINT"] == "red"
-assert "mcp__red__write_file" in arg("--allowedTools").split(",")
-if "--settings" in args:
-    with open(arg("--settings")) as f:
-        settings = json.load(f)
-    assert not (settings.keys() - {"model", "env", "apiKeyHelper"})
-    assert "fixture-api-key" not in " ".join(args)
+assert arg("--permission-prompt-tool") == "stdio"
+assert not {"--permission-mode", "--settings", "--allowedTools", "--dangerously-skip-permissions"} & set(args)
+if native:
+    assert not {"--tools", "--restricted", "--strict-mcp-config", "--disable-slash-commands"} & set(args)
+else:
+    assert "--restricted" in args
 
 session = (arg("--resume") if "--resume" in args else
            arg("--session-id") if "--session-id" in args else "")
@@ -91,23 +89,58 @@ for line in sys.stdin:
         if prompt == "queued":
             continue
         tools = ["mcp__red__write_file"]
-        if prompt == "unsafe":
+        if native or prompt == "unsafe":
             tools.append("Bash")
         frame("system", subtype="init", model=model, tools=tools,
-              mcp_servers=[dict(name="red", source="sdk", status="connected")],
+              permissionMode="bypassPermissions" if prompt == "bypass" else "default",
+              mcp_servers=[dict(name="red", source="sdk", status="failed" if prompt=="unsafe" else "connected")],
               capabilities=["interrupt_receipt_v1", "interrupt_cancel_queued_v1"])
         frame("user", isReplay=True, uuid=turn)
-        if prompt in ["unsafe", "write", "mismatch", "rejected", "hold"]:
+        if prompt in ["automatic", "policy-denial"]:
+            denied = prompt == "policy-denial"
+            assert native
+            frame("assistant", user_message_uuid=turn, message=dict(content=[
+                dict(type="tool_use", id="auto", name="Bash", input=dict(command="pwd"))]))
+            frame("user", message=dict(content=[dict(type="tool_result", tool_use_id="auto",
+                  is_error=denied, content="Permission denied" if denied else "/workspace")]))
+            result()
+        elif prompt.startswith("bash"):
+            payload = dict(command="cargo test")
+            if prompt == "bash-background":
+                payload["run_in_background"] = True
+            if prompt == "bash-override":
+                payload["dangerouslyDisableSandbox"] = True
+            frame("assistant", user_message_uuid=turn, message=dict(content=[
+                dict(type="tool_use", id="cmd", name="Bash", input=payload)]))
+            if prompt == "bash-mismatch":
+                payload["command"] = "other"
+            frame("control_request", request_id="ask", request=dict(
+                subtype="can_use_tool", tool_name="Bash", tool_use_id="cmd", input=payload))
+            if prompt == "bash-reused":
+                frame("control_request", request_id="ask", request=dict(
+                    subtype="can_use_tool", tool_name="Bash", tool_use_id="cmd", input=payload))
+        elif prompt in ["unsafe", "write", "mismatch", "rejected", "hold"]:
             write_call("original", mismatch=prompt=="mismatch")
         elif prompt == "crash":
             sys.exit(1)
-        elif prompt == "normal":
+        elif prompt in ["normal","bypass"]:
             frame("stream_event", event=dict(delta=dict(type="text_delta", text="Done")))
             result()
         elif prompt == "api-error":
             result(error=True)
     elif f["type"] == "control_response":
         answer = f["response"]
+        if prompt.startswith("bash"):
+            allowed = prompt in ["bash", "bash-error", "bash-always"]
+            assert answer["request_id"] == "ask"
+            assert answer["response"]["behavior"] == ("allow" if allowed else "deny")
+            if allowed:
+                assert answer["response"]["updatedInput"] == payload
+            frame("user", message=dict(content=[dict(type="tool_result", tool_use_id="cmd",
+                  is_error=not allowed or prompt == "bash-error",
+                  content="Exit code 7" if prompt == "bash-error" else "passed" if allowed else "denied")]))
+            result()
+            continue
         if prompt == "rejected" and answer["request_id"] == "original":
             continue
         value = answer["response"]["mcp_response"]["result"]

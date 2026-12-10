@@ -18,19 +18,22 @@ protocol carries user messages, model selection, interrupts and an in-process
 Model Context Protocol (MCP) server on standard input and output. This avoids
 a network listener, an adapter binary and another copy of the editor tools.
 
-The CLI launches in restricted mode with built-in tools disabled. Only Red's
-tools are preapproved. Red checks the session, server, tool list and interrupt
-capabilities in the initialization event. A forwarded call must match a tool
-ID, name and arguments issued during the current acknowledged turn. The editor
-still checks the turn ID, cancellation flag, file policy, revision and any
-required save decision. A cancellation permanently expires outstanding calls,
-even when the user can retry a rejected stop.
+Conversation workers inherit Claude Code's settings, permission mode,
+built-in tools, and MCP servers. Red registers its editor tools alongside
+them and appends editor guidance. Red answers a tool question only for
+the matching live offer. Claude evaluates its own rules. Red neither grants
+blanket access to editor tools nor synthesizes a settings file.
 
-Restricted mode omits project and user hooks. Red forwards only the user's
-model, environment and credential helper. An organization can enforce managed
-settings and hooks. Users must trust the installed executable, their own
-credential helper and managed policy. Editor-tool restrictions do not sandbox
-those programs.
+Print mode skips workspace trust. Before starting a conversation Red checks
+Claude's local trust record for the canonical directory up to the repository
+root. For a new workspace, Red returns the terminal to interactive Claude
+Code with `/exit` to run setup without a model turn. The backend checks
+the record again before starting a worker. Catalog discovery remains
+restricted so opening the model picker cannot run repository hooks.
+
+Red checks the session, editor server and interrupt capabilities during
+initialization. The editor checks tool identities, revisions, cancellation
+and save decisions for its own tools. Native tools operate on disk.
 
 ## Turn ownership
 
@@ -52,12 +55,14 @@ Red keeps provider-specific archives. Snapshots without a provider remain
 Codex conversations. The Claude picker reads only Red-created conversations
 in the current workspace. It checks session ID, working directory and origin
 against Claude's local transcript and omits tool results and injected context.
-Claude registers the current tools again on resume.
+Red accepts both earlier `red-native` and `red` transcripts and uses `red`
+for new conversations. Claude registers the current tools again on resume.
 
 Both the stream protocol and Claude's local transcript format can change.
 Red requires Claude Code 2.1.322 or later. The initial verification used
-2.1.322 and 2.1.335 with a local mock Messages API. CI replays the protocol
-without a CLI installation or account. Unexpected tools, missing interrupt
+2.1.322 and 2.1.335 with a local mock Messages API. Bash permission
+routing was checked with 2.1.340 against a local mock. CI replays the protocol
+without a CLI installation or account. Missing interrupt
 capabilities or unrecognized history prevent the affected operation.
 
 [Agent setup and recovery](../AGENT_WORKFLOW.md#claude-code) describes how to
