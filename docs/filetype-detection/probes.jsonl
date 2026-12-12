@@ -1,0 +1,601 @@
+{"probe":1,"path":"ghostty/config","text":"# Look and feel\nfont-family = \"Maple Mono\"","neovim":["conf"],"fallback":true,"metadata":{},"red":null}
+{"probe":2,"path":"ghostty/config","text":"font-family = \"Maple Mono\"","neovim":[],"fallback":false,"metadata":{},"red":null}
+{"probe":3,"path":"ghostty/config","text":" # ignored","neovim":[],"fallback":false,"metadata":{},"red":null}
+{"probe":4,"path":"ghostty/config","text":"\n\n\n\n# five","neovim":["conf"],"fallback":true,"metadata":{},"red":null}
+{"probe":5,"path":"ghostty/config","text":"\n\n\n\n\n# six","neovim":[],"fallback":false,"metadata":{},"red":null}
+{"probe":6,"path":"ghostty/config","text":"#!/usr/bin/env fictional-exe","neovim":["conf"],"fallback":true,"metadata":{},"red":null}
+{"probe":7,"path":"ghostty/config","text":"#!/usr/bin/env -S python3 -u","neovim":["python"],"fallback":false,"metadata":{},"red":null}
+{"probe":8,"path":"mystery.conf","text":"","neovim":["conf"],"fallback":true,"metadata":{},"red":null}
+{"probe":9,"path":"mystery.CONF","text":"","neovim":[],"fallback":false,"metadata":{},"red":null}
+{"probe":10,"path":".env","text":"","neovim":["env"],"fallback":false,"metadata":{},"red":null}
+{"probe":11,"path":".zshrc","text":"","neovim":["zsh"],"fallback":false,"metadata":{},"red":null}
+{"probe":12,"path":".bashrc","text":"","neovim":["sh"],"fallback":false,"metadata":{"is_bash":1},"red":null}
+{"probe":13,"path":"README","text":"# default","neovim":["text"],"fallback":false,"metadata":{},"red":null}
+{"probe":14,"path":"README.md","text":"# default","neovim":["markdown"],"fallback":false,"metadata":{},"red":"markdown"}
+{"probe":15,"path":"notes.txt","text":"# default","neovim":["text"],"fallback":false,"metadata":{},"red":null}
+{"probe":16,"path":"notes.xyz","text":"# default","neovim":["conf"],"fallback":true,"metadata":{},"red":null}
+{"probe":17,"path":".git/config","text":"","neovim":["gitconfig"],"fallback":false,"metadata":{},"red":null}
+{"probe":18,"path":".cargo/config","text":"","neovim":["toml"],"fallback":false,"metadata":{},"red":null}
+{"probe":19,"path":"Dockerfile","text":"","neovim":["dockerfile"],"fallback":false,"metadata":{},"red":null}
+{"probe":20,"path":"Dockerfile.dev","text":"","neovim":["dockerfile"],"fallback":false,"metadata":{},"red":null}
+{"probe":21,"path":"settings.json","text":"# default","neovim":["json"],"fallback":false,"metadata":{},"red":"json"}
+{"probe":22,"path":"tsconfig.json","text":"","neovim":["jsonc"],"fallback":false,"metadata":{},"red":"json"}
+{"probe":23,"path":"package.json","text":"","neovim":["json"],"fallback":false,"metadata":{},"red":"json"}
+{"probe":24,"path":"config.fish.bak","text":"","neovim":["fish"],"fallback":false,"metadata":{},"red":null}
+{"probe":25,"path":"foo.rs.in","text":"","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":26,"path":"configure.in","text":"","neovim":["config"],"fallback":false,"metadata":{},"red":null}
+{"probe":27,"path":"foo.rs~~~~","text":"","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":28,"path":"src.c","text":"","neovim":["c"],"fallback":false,"metadata":{},"red":null}
+{"probe":29,"path":"src.C","text":"","neovim":["cpp"],"fallback":false,"metadata":{},"red":null}
+{"probe":30,"path":"table.l","text":"","neovim":["lex"],"fallback":false,"metadata":{},"red":null}
+{"probe":31,"path":"table.L","text":"","neovim":["lisp"],"fallback":false,"metadata":{},"red":null}
+{"probe":32,"path":"thing.gts","text":"","neovim":["typescript.glimmer"],"fallback":false,"metadata":{},"red":null}
+{"probe":33,"path":"thing.gjs","text":"","neovim":["javascript.glimmer"],"fallback":false,"metadata":{},"red":null}
+{"probe":34,"path":"queries/rust/highlights.scm","text":"","neovim":["query"],"fallback":false,"metadata":{},"red":null}
+{"probe":35,"path":"kitty.conf","text":"","neovim":["kitty"],"fallback":false,"metadata":{},"red":null}
+{"probe":36,"path":"unknown.ghostty","text":"","neovim":[],"fallback":false,"metadata":{},"red":null}
+{"probe":37,"path":".kube/config","text":"","neovim":["yaml"],"fallback":false,"metadata":{},"red":null}
+{"probe":38,"path":"x.gz","text":"# default","neovim":["conf"],"fallback":true,"metadata":{},"red":null}
+{"probe":39,"path":"messages.ts","text":"<?xml version=\"1.0\"?>","neovim":["xml"],"fallback":false,"metadata":{},"red":"typescript"}
+{"probe":40,"path":"messages.ts","text":"const x = 1;","neovim":["typescript"],"fallback":false,"metadata":{},"red":"typescript"}
+{"probe":41,"path":"test.m","text":"% test","neovim":["matlab"],"fallback":false,"metadata":{},"red":null}
+{"probe":42,"path":"test.m","text":"# test","neovim":["octave"],"fallback":false,"metadata":{},"red":null}
+{"probe":43,"path":"test.m","text":"// test","neovim":["objc"],"fallback":false,"metadata":{},"red":null}
+{"probe":44,"path":"test.m","text":"(* test","neovim":["mma"],"fallback":false,"metadata":{},"red":null}
+{"probe":45,"path":"test.m","text":"type test","neovim":["murphi"],"fallback":false,"metadata":{},"red":null}
+{"probe":46,"path":"test.m","text":"x=1;","neovim":["matlab"],"fallback":false,"metadata":{},"red":null}
+{"probe":47,"path":"test.h","text":"@interface Foo","neovim":["objcpp"],"fallback":false,"metadata":{},"red":null}
+{"probe":48,"path":"test.h","text":"\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n@interface Foo","neovim":["objcpp"],"fallback":false,"metadata":{},"red":null}
+{"probe":49,"path":"test.h","text":"\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n@interface Foo","neovim":["cpp"],"fallback":false,"metadata":{},"red":null}
+{"probe":50,"path":"foo.sh","text":"#!/bin/zsh","neovim":["zsh"],"fallback":false,"metadata":{},"red":"bash"}
+{"probe":51,"path":"foo.sh","text":"#!/bin/sh","neovim":["sh"],"fallback":false,"metadata":{"is_sh":1},"red":"bash"}
+{"probe":52,"path":"foo.sh","text":"#!/bin/bash","neovim":["sh"],"fallback":false,"metadata":{"is_bash":1},"red":"bash"}
+{"probe":53,"path":"foo.sh","text":"#!/bin/dash","neovim":["sh"],"fallback":false,"metadata":{"is_sh":1},"red":"bash"}
+{"probe":54,"path":"foo.sh","text":"#!/bin/tcsh","neovim":["tcsh"],"fallback":false,"metadata":{},"red":"bash"}
+{"probe":55,"path":"foo.sh","text":"#!/bin/ksh","neovim":["sh"],"fallback":false,"metadata":{"is_kornshell":1},"red":"bash"}
+{"probe":56,"path":"foo.sh","text":"#!/bin/fish","neovim":["sh"],"fallback":false,"metadata":{},"red":"bash"}
+{"probe":57,"path":"sample.tf","text":"","neovim":["tf"],"fallback":false,"metadata":{},"red":null}
+{"probe":58,"path":"sample.tf","text":"\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nprovider \"aws\" {}","neovim":["terraform"],"fallback":false,"metadata":{},"red":null}
+{"probe":59,"path":"doc/guide.txt","text":"Intro\nvim:ft=help:","neovim":["help"],"fallback":false,"metadata":{},"red":null}
+{"probe":60,"path":"unknown","text":"#!/usr/bin/env --split-string=python3 -S","neovim":["python"],"fallback":false,"metadata":{},"red":null}
+{"probe":61,"path":"unknown","text":"#!/usr/bin/env bun","neovim":["conf"],"fallback":true,"metadata":{},"red":null}
+{"probe":62,"path":"unknown","text":"#!/usr/bin/env rs","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":63,"path":"unknown","text":"#!c:/program files/python.exe --version","neovim":["python"],"fallback":false,"metadata":{},"red":null}
+{"probe":64,"path":"unknown","text":"#!/bin/sh\n# ...\nexec wish x","neovim":["tcl"],"fallback":false,"metadata":{},"red":"bash"}
+{"probe":65,"path":"unknown","text":"%PDF-1.6","neovim":["pdf"],"fallback":false,"metadata":{},"red":null}
+{"probe":66,"path":"unknown","text":"%YAML 1.2","neovim":["yaml"],"fallback":false,"metadata":{},"red":null}
+{"probe":67,"path":"unknown","text":"<!DOCTYPE html>","neovim":["html"],"fallback":false,"metadata":{},"red":null}
+{"probe":68,"path":"unknown","text":"<?xml version=\"1.0\"?>","neovim":["xml"],"fallback":false,"metadata":{},"red":null}
+{"probe":69,"path":"unknown","text":"#compdef x","neovim":["zsh"],"fallback":false,"metadata":{},"red":null}
+{"probe":70,"path":"unknown","text":"--- old\n+++ new","neovim":["diff"],"fallback":false,"metadata":{},"red":null}
+{"probe":71,"path":"unknown","text":"--- old\n+++ new\n@@ -1,1 +1,1 @@","neovim":["diff"],"fallback":false,"metadata":{},"red":null}
+{"probe":72,"path":"unknown","text":"# Router\n\nfoo = bar","neovim":["conf"],"fallback":true,"metadata":{},"red":null}
+{"probe":73,"path":"unknown","text":"commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","neovim":["git"],"fallback":false,"metadata":{},"red":null}
+{"probe":74,"path":"unknown","text":"\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nCVS: hi","neovim":["cvs"],"fallback":false,"metadata":{},"red":null}
+{"probe":75,"path":"example.asa","text":"","neovim":["aspvbs"],"fallback":false,"metadata":{},"red":null}
+{"probe":76,"path":"example.asm","text":"","neovim":["asm"],"fallback":false,"metadata":{"asmsyntax":"asm"},"red":null}
+{"probe":77,"path":"example.lst","text":"","neovim":["asm"],"fallback":false,"metadata":{"asmsyntax":"asm"},"red":null}
+{"probe":78,"path":"example.asp","text":"","neovim":["aspvbs"],"fallback":false,"metadata":{},"red":null}
+{"probe":79,"path":"example.com","text":"","neovim":["dcl"],"fallback":false,"metadata":{},"red":null}
+{"probe":80,"path":"example.db","text":"$ORIGIN test.","neovim":["bindzone"],"fallback":false,"metadata":{},"red":null}
+{"probe":81,"path":"example.btm","text":"","neovim":["btm"],"fallback":false,"metadata":{},"red":null}
+{"probe":82,"path":"example.hgrc","text":"","neovim":["cfg"],"fallback":false,"metadata":{},"red":null}
+{"probe":83,"path":"example.ch","text":"","neovim":["chill"],"fallback":false,"metadata":{},"red":null}
+{"probe":84,"path":"example.control","text":"Package: sample","neovim":["debcontrol"],"fallback":false,"metadata":{},"red":null}
+{"probe":85,"path":"example.copyright","text":"Format: copyright","neovim":["debcopyright"],"fallback":false,"metadata":{},"red":null}
+{"probe":86,"path":"example.csh","text":"","neovim":["csh"],"fallback":false,"metadata":{},"red":null}
+{"probe":87,"path":"example.H","text":"","neovim":["cpp"],"fallback":false,"metadata":{},"red":null}
+{"probe":88,"path":"example.cpp","text":"","neovim":["cpp"],"fallback":false,"metadata":{},"red":null}
+{"probe":89,"path":"example.cc","text":"","neovim":["cpp"],"fallback":false,"metadata":{},"red":null}
+{"probe":90,"path":"example.decl","text":"<!SGML","neovim":["sgmldecl"],"fallback":false,"metadata":{},"red":null}
+{"probe":91,"path":"example.dec","text":"<!SGML","neovim":["sgmldecl"],"fallback":false,"metadata":{},"red":null}
+{"probe":92,"path":"example.e","text":"","neovim":["eiffel"],"fallback":false,"metadata":{},"red":null}
+{"probe":93,"path":"example.E","text":"","neovim":["eiffel"],"fallback":false,"metadata":{},"red":null}
+{"probe":94,"path":"example.edn","text":"","neovim":["clojure"],"fallback":false,"metadata":{},"red":null}
+{"probe":95,"path":"example.am","text":"","neovim":["elf"],"fallback":false,"metadata":{},"red":null}
+{"probe":96,"path":"example.ent","text":"","neovim":["dtd"],"fallback":false,"metadata":{},"red":null}
+{"probe":97,"path":"example.eu","text":"","neovim":["euphoria3"],"fallback":false,"metadata":{},"red":null}
+{"probe":98,"path":"example.EU","text":"","neovim":["euphoria3"],"fallback":false,"metadata":{},"red":null}
+{"probe":99,"path":"example.ew","text":"","neovim":["euphoria3"],"fallback":false,"metadata":{},"red":null}
+{"probe":100,"path":"example.EW","text":"","neovim":["euphoria3"],"fallback":false,"metadata":{},"red":null}
+{"probe":101,"path":"example.EX","text":"","neovim":["euphoria3"],"fallback":false,"metadata":{},"red":null}
+{"probe":102,"path":"example.exu","text":"","neovim":["euphoria3"],"fallback":false,"metadata":{},"red":null}
+{"probe":103,"path":"example.EXU","text":"","neovim":["euphoria3"],"fallback":false,"metadata":{},"red":null}
+{"probe":104,"path":"example.exw","text":"","neovim":["euphoria3"],"fallback":false,"metadata":{},"red":null}
+{"probe":105,"path":"example.EXW","text":"","neovim":["euphoria3"],"fallback":false,"metadata":{},"red":null}
+{"probe":106,"path":"example.FOR","text":"","neovim":["fortran"],"fallback":false,"metadata":{},"red":null}
+{"probe":107,"path":"example.F95","text":"","neovim":["fortran"],"fallback":false,"metadata":{},"red":null}
+{"probe":108,"path":"example.F03","text":"","neovim":["fortran"],"fallback":false,"metadata":{},"red":null}
+{"probe":109,"path":"example.FTN","text":"","neovim":["fortran"],"fallback":false,"metadata":{},"red":null}
+{"probe":110,"path":"example.F90","text":"","neovim":["fortran"],"fallback":false,"metadata":{},"red":null}
+{"probe":111,"path":"example.F77","text":"","neovim":["fortran"],"fallback":false,"metadata":{},"red":null}
+{"probe":112,"path":"example.FPP","text":"","neovim":["fortran"],"fallback":false,"metadata":{},"red":null}
+{"probe":113,"path":"example.F","text":"","neovim":["fortran"],"fallback":false,"metadata":{},"red":null}
+{"probe":114,"path":"example.F08","text":"","neovim":["fortran"],"fallback":false,"metadata":{},"red":null}
+{"probe":115,"path":"example.cpt","text":"","neovim":["html"],"fallback":false,"metadata":{},"red":null}
+{"probe":116,"path":"example.dtml","text":"","neovim":["html"],"fallback":false,"metadata":{},"red":null}
+{"probe":117,"path":"example.pt","text":"","neovim":["html"],"fallback":false,"metadata":{},"red":null}
+{"probe":118,"path":"example.stm","text":"","neovim":["html"],"fallback":false,"metadata":{},"red":null}
+{"probe":119,"path":"example.hw","text":"","neovim":["virata"],"fallback":false,"metadata":{},"red":null}
+{"probe":120,"path":"example.module","text":"","neovim":["virata"],"fallback":false,"metadata":{},"red":null}
+{"probe":121,"path":"example.pkg","text":"","neovim":["virata"],"fallback":false,"metadata":{},"red":null}
+{"probe":122,"path":"example.idl","text":"","neovim":["idl"],"fallback":false,"metadata":{},"red":null}
+{"probe":123,"path":"example.inp","text":"* sample","neovim":["abaqus"],"fallback":false,"metadata":{},"red":null}
+{"probe":124,"path":"example.ms","text":"","neovim":["xmath"],"fallback":false,"metadata":{},"red":null}
+{"probe":125,"path":"example.Just","text":"","neovim":["just"],"fallback":false,"metadata":{},"red":null}
+{"probe":126,"path":"example.JUST","text":"","neovim":["just"],"fallback":false,"metadata":{},"red":null}
+{"probe":127,"path":"upstream.Log","text":"","neovim":["upstreamlog"],"fallback":false,"metadata":{},"red":null}
+{"probe":128,"path":"example.mc","text":"","neovim":["m4"],"fallback":false,"metadata":{},"red":null}
+{"probe":129,"path":"example.mm","text":"","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":130,"path":"example.mms","text":"","neovim":["mmix"],"fallback":false,"metadata":{},"red":null}
+{"probe":131,"path":"example.Mod","text":"","neovim":["modsim3"],"fallback":false,"metadata":{},"red":null}
+{"probe":132,"path":"example.MOD","text":"","neovim":["modsim3"],"fallback":false,"metadata":{},"red":null}
+{"probe":133,"path":"example.0","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":134,"path":"example.2","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":135,"path":"example.3","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":136,"path":"example.4","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":137,"path":"example.5","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":138,"path":"example.6","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":139,"path":"example.8","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":140,"path":"example.9","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":141,"path":"example.0p","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":142,"path":"example.1p","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":143,"path":"example.1x","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":144,"path":"example.2x","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":145,"path":"example.3x","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":146,"path":"example.4x","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":147,"path":"example.5x","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":148,"path":"example.6x","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":149,"path":"example.7x","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":150,"path":"example.8x","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":151,"path":"example.3am","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":152,"path":"example.3perl","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":153,"path":"example.3pm","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":154,"path":"example.3posix","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":155,"path":"example.3type","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":156,"path":"example.n","text":".TH FOO 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":157,"path":"example.man","text":"","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":158,"path":"example.php0","text":"","neovim":["php"],"fallback":false,"metadata":{},"red":null}
+{"probe":159,"path":"example.php1","text":"","neovim":["php"],"fallback":false,"metadata":{},"red":null}
+{"probe":160,"path":"example.php2","text":"","neovim":["php"],"fallback":false,"metadata":{},"red":null}
+{"probe":161,"path":"example.php3","text":"","neovim":["php"],"fallback":false,"metadata":{},"red":null}
+{"probe":162,"path":"example.php4","text":"","neovim":["php"],"fallback":false,"metadata":{},"red":null}
+{"probe":163,"path":"example.php5","text":"","neovim":["php"],"fallback":false,"metadata":{},"red":null}
+{"probe":164,"path":"example.php6","text":"","neovim":["php"],"fallback":false,"metadata":{},"red":null}
+{"probe":165,"path":"example.php7","text":"","neovim":["php"],"fallback":false,"metadata":{},"red":null}
+{"probe":166,"path":"example.php8","text":"","neovim":["php"],"fallback":false,"metadata":{},"red":null}
+{"probe":167,"path":"example.PL","text":"","neovim":["perl"],"fallback":false,"metadata":{},"red":null}
+{"probe":168,"path":"example.R","text":"","neovim":["r"],"fallback":false,"metadata":{},"red":null}
+{"probe":169,"path":"example.sysX","text":"","neovim":["rapid"],"fallback":false,"metadata":{},"red":null}
+{"probe":170,"path":"example.modX","text":"","neovim":["rapid"],"fallback":false,"metadata":{},"red":null}
+{"probe":171,"path":"example.Rd","text":"","neovim":["rhelp"],"fallback":false,"metadata":{},"red":null}
+{"probe":172,"path":"example.Rmd","text":"","neovim":["rmd"],"fallback":false,"metadata":{},"red":null}
+{"probe":173,"path":"example.Smd","text":"","neovim":["rmd"],"fallback":false,"metadata":{},"red":null}
+{"probe":174,"path":"example.Rnw","text":"","neovim":["rnoweb"],"fallback":false,"metadata":{},"red":null}
+{"probe":175,"path":"example.Snw","text":"","neovim":["rnoweb"],"fallback":false,"metadata":{},"red":null}
+{"probe":176,"path":"example.Srst","text":"","neovim":["rrst"],"fallback":false,"metadata":{},"red":null}
+{"probe":177,"path":"example.Rrst","text":"","neovim":["rrst"],"fallback":false,"metadata":{},"red":null}
+{"probe":178,"path":"example.ebuild","text":"","neovim":["sh"],"fallback":false,"metadata":{"is_bash":1},"red":null}
+{"probe":179,"path":"example.eclass","text":"","neovim":["sh"],"fallback":false,"metadata":{"is_bash":1},"red":null}
+{"probe":180,"path":"example.ksh","text":"","neovim":["sh"],"fallback":false,"metadata":{"is_kornshell":1},"red":null}
+{"probe":181,"path":"example.tutor","text":"","neovim":["tutor"],"fallback":false,"metadata":{},"red":null}
+{"probe":182,"path":"example.pag","text":"","neovim":["vb"],"fallback":false,"metadata":{},"red":null}
+{"probe":183,"path":"example.web","text":"","neovim":["winbatch"],"fallback":false,"metadata":{},"red":null}
+{"probe":184,"path":"example.w","text":"","neovim":["cweb"],"fallback":false,"metadata":{},"red":null}
+{"probe":185,"path":"example.p","text":"","neovim":["progress"],"fallback":false,"metadata":{},"red":null}
+{"probe":186,"path":"example.rdf","text":"Template-Type: ReDIF-Paper","neovim":["redif"],"fallback":false,"metadata":{},"red":null}
+{"probe":187,"path":"example.tcsh","text":"","neovim":["tcsh"],"fallback":false,"metadata":{},"red":null}
+{"probe":188,"path":"example.sql","text":"","neovim":["sql"],"fallback":false,"metadata":{},"red":null}
+{"probe":189,"path":"example.zsql","text":"","neovim":["sql"],"fallback":false,"metadata":{},"red":null}
+{"probe":190,"path":"example.xml","text":"","neovim":["xml"],"fallback":false,"metadata":{},"red":null}
+{"probe":191,"path":"example.y","text":"","neovim":["yacc"],"fallback":false,"metadata":{},"red":null}
+{"probe":192,"path":"example.rul","text":"","neovim":["diva"],"fallback":false,"metadata":{},"red":null}
+{"probe":193,"path":"example.cpy","text":"","neovim":["cobol"],"fallback":false,"metadata":{},"red":null}
+{"probe":194,"path":"example.smil","text":"","neovim":["smil"],"fallback":false,"metadata":{},"red":null}
+{"probe":195,"path":"example.smi","text":"","neovim":["mib"],"fallback":false,"metadata":{},"red":null}
+{"probe":196,"path":"example.install","text":"","neovim":["sh"],"fallback":false,"metadata":{"is_bash":1},"red":null}
+{"probe":197,"path":"example.pm","text":"","neovim":["perl"],"fallback":false,"metadata":{},"red":null}
+{"probe":198,"path":"example.me","text":"","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":199,"path":"example.reg","text":"REGEDIT4","neovim":["registry"],"fallback":false,"metadata":{},"red":null}
+{"probe":200,"path":"example.class","text":"","neovim":["stata"],"fallback":false,"metadata":{},"red":null}
+{"probe":201,"path":"example.sgml","text":"","neovim":["sgml"],"fallback":false,"metadata":{},"red":null}
+{"probe":202,"path":"example.sgm","text":"","neovim":["sgml"],"fallback":false,"metadata":{},"red":null}
+{"probe":203,"path":"file.rs.dpkg-bak","text":"","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":204,"path":"file.rs.dpkg-dist","text":"","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":205,"path":"file.rs.dpkg-old","text":"","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":206,"path":"file.rs.dpkg-new","text":"","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":207,"path":"file.rs.new","text":"","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":208,"path":"file.rs.old","text":"","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":209,"path":"file.rs.orig","text":"","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":210,"path":"file.rs.pacsave","text":"","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":211,"path":"file.rs.pacnew","text":"","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":212,"path":"file.rs.rpmsave","text":"","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":213,"path":"file.rs.rmpnew","text":"","neovim":["rust"],"fallback":false,"metadata":{},"red":null}
+{"probe":214,"path":".cling_history","text":"","neovim":["cpp"],"fallback":false,"metadata":{},"red":null}
+{"probe":215,"path":".alias","text":"","neovim":["csh"],"fallback":false,"metadata":{},"red":null}
+{"probe":216,"path":".cshrc","text":"","neovim":["csh"],"fallback":false,"metadata":{},"red":null}
+{"probe":217,"path":".login","text":"","neovim":["csh"],"fallback":false,"metadata":{},"red":null}
+{"probe":218,"path":"csh.cshrc","text":"","neovim":["csh"],"fallback":false,"metadata":{},"red":null}
+{"probe":219,"path":"csh.login","text":"","neovim":["csh"],"fallback":false,"metadata":{},"red":null}
+{"probe":220,"path":"csh.logout","text":"","neovim":["csh"],"fallback":false,"metadata":{},"red":null}
+{"probe":221,"path":"/DEBIAN/control","text":"","neovim":["debcontrol"],"fallback":false,"metadata":{},"red":null}
+{"probe":222,"path":"fvSchemes","text":"FoamFile\n    object velocity;","neovim":["foam"],"fallback":false,"metadata":{},"red":null}
+{"probe":223,"path":"fvSolution","text":"FoamFile\n    object velocity;","neovim":["foam"],"fallback":false,"metadata":{},"red":null}
+{"probe":224,"path":"fvConstraints","text":"FoamFile\n    object velocity;","neovim":["foam"],"fallback":false,"metadata":{},"red":null}
+{"probe":225,"path":"fvModels","text":"FoamFile\n    object velocity;","neovim":["foam"],"fallback":false,"metadata":{},"red":null}
+{"probe":226,"path":".Justfile","text":"","neovim":["just"],"fallback":false,"metadata":{},"red":null}
+{"probe":227,"path":".JUSTFILE","text":"","neovim":["just"],"fallback":false,"metadata":{},"red":null}
+{"probe":228,"path":"JUSTFILE","text":"","neovim":["just"],"fallback":false,"metadata":{},"red":null}
+{"probe":229,"path":".lsl","text":"default {","neovim":["lsl"],"fallback":false,"metadata":{},"red":null}
+{"probe":230,"path":"NEWS","text":"red (1.0); urgency=low","neovim":["debchangelog"],"fallback":false,"metadata":{},"red":null}
+{"probe":231,"path":"printcap","text":"","neovim":["ptcap"],"fallback":false,"metadata":{"ptcap_type":"print"},"red":null}
+{"probe":232,"path":"termcap","text":"","neovim":["ptcap"],"fallback":false,"metadata":{"ptcap_type":"term"},"red":null}
+{"probe":233,"path":"indent.pro","text":"","neovim":["indent"],"fallback":false,"metadata":{},"red":null}
+{"probe":234,"path":"INDEX","text":"bundle","neovim":["psf"],"fallback":false,"metadata":{},"red":null}
+{"probe":235,"path":"INFO","text":"bundle","neovim":["psf"],"fallback":false,"metadata":{},"red":null}
+{"probe":236,"path":"bash.bashrc","text":"","neovim":["sh"],"fallback":false,"metadata":{"is_bash":1},"red":null}
+{"probe":237,"path":"bashrc","text":"","neovim":["sh"],"fallback":false,"metadata":{"is_bash":1},"red":null}
+{"probe":238,"path":".kshrc","text":"","neovim":["sh"],"fallback":false,"metadata":{"is_kornshell":1},"red":null}
+{"probe":239,"path":".profile","text":"","neovim":["sh"],"fallback":false,"metadata":{},"red":null}
+{"probe":240,"path":"/etc/profile","text":"","neovim":["sh"],"fallback":false,"metadata":{},"red":null}
+{"probe":241,"path":".tcshrc","text":"","neovim":["tcsh"],"fallback":false,"metadata":{},"red":null}
+{"probe":242,"path":"tcsh.login","text":"","neovim":["tcsh"],"fallback":false,"metadata":{},"red":null}
+{"probe":243,"path":"tcsh.tcshrc","text":"","neovim":["tcsh"],"fallback":false,"metadata":{},"red":null}
+{"probe":244,"path":"Cargo.lock","text":"","neovim":["toml"],"fallback":false,"metadata":{},"red":null}
+{"probe":245,"path":"/.cargo/config","text":"","neovim":["toml"],"fallback":false,"metadata":{},"red":null}
+{"probe":246,"path":"/.cargo/credentials","text":"","neovim":["toml"],"fallback":false,"metadata":{},"red":null}
+{"probe":247,"path":"black","text":"[tool.black]","neovim":["toml"],"fallback":false,"metadata":{},"red":null}
+{"probe":248,"path":"XF86Config","text":"","neovim":["xf86conf"],"fallback":false,"metadata":{},"red":null}
+{"probe":249,"path":"pkg/debian/changelog","text":"","neovim":["debchangelog"],"fallback":false,"metadata":{},"red":null}
+{"probe":250,"path":"tree/etc/modutils/unit","text":"","neovim":["modconf"],"fallback":false,"metadata":{},"red":null}
+{"probe":251,"path":"tree/etc/profile","text":"","neovim":["sh"],"fallback":false,"metadata":{},"red":null}
+{"probe":252,"path":"/etc/containers/systemd/users/unit/unit.artifact","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":253,"path":"/etc/containers/systemd/users/unit/unit.build","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":254,"path":"/etc/containers/systemd/users/unit/unit.container","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":255,"path":"/etc/containers/systemd/users/unit/unit.image","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":256,"path":"/etc/containers/systemd/users/unit/unit.kube","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":257,"path":"/etc/containers/systemd/users/unit/unit.network","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":258,"path":"/etc/containers/systemd/users/unit/unit.pod","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":259,"path":"/etc/containers/systemd/users/unit/unit.volume","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":260,"path":"/etc/containers/systemd/users/unit.artifact","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":261,"path":"/etc/containers/systemd/users/unit.build","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":262,"path":"/etc/containers/systemd/users/unit.container","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":263,"path":"/etc/containers/systemd/users/unit.image","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":264,"path":"/etc/containers/systemd/users/unit.kube","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":265,"path":"/etc/containers/systemd/users/unit.network","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":266,"path":"/etc/containers/systemd/users/unit.pod","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":267,"path":"/etc/containers/systemd/users/unit.volume","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":268,"path":"/etc/containers/systemd/users/unit/unit.d/unit.conf","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":269,"path":"/log/auth.crit.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":270,"path":"/log/auth.err.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":271,"path":"/log/auth.info.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":272,"path":"/log/auth.log.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":273,"path":"/log/auth.notice.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":274,"path":"/log/auth.warn.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":275,"path":"/log/auth.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":276,"path":"/log/cron.crit.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":277,"path":"/log/cron.err.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":278,"path":"/log/cron.info.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":279,"path":"/log/cron.log.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":280,"path":"/log/cron.notice.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":281,"path":"/log/cron.warn.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":282,"path":"/log/cron.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":283,"path":"/log/daemon.crit.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":284,"path":"/log/daemon.err.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":285,"path":"/log/daemon.info.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":286,"path":"/log/daemon.log.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":287,"path":"/log/daemon.notice.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":288,"path":"/log/daemon.warn.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":289,"path":"/log/daemon.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":290,"path":"/log/debug.crit.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":291,"path":"/log/debug.err.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":292,"path":"/log/debug.info.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":293,"path":"/log/debug.log.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":294,"path":"/log/debug.notice.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":295,"path":"/log/debug.warn.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":296,"path":"/log/debug.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":297,"path":"/log/kern.crit.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":298,"path":"/log/kern.err.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":299,"path":"/log/kern.info.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":300,"path":"/log/kern.log.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":301,"path":"/log/kern.notice.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":302,"path":"/log/kern.warn.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":303,"path":"/log/kern.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":304,"path":"/log/lpr.crit.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":305,"path":"/log/lpr.err.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":306,"path":"/log/lpr.info.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":307,"path":"/log/lpr.log.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":308,"path":"/log/lpr.notice.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":309,"path":"/log/lpr.warn.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":310,"path":"/log/lpr.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":311,"path":"/log/mail.crit.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":312,"path":"/log/mail.err.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":313,"path":"/log/mail.info.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":314,"path":"/log/mail.log.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":315,"path":"/log/mail.notice.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":316,"path":"/log/mail.warn.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":317,"path":"/log/mail.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":318,"path":"/log/messages.crit.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":319,"path":"/log/messages.err.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":320,"path":"/log/messages.info.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":321,"path":"/log/messages.log.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":322,"path":"/log/messages.notice.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":323,"path":"/log/messages.warn.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":324,"path":"/log/messages.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":325,"path":"/log/news/news.crit.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":326,"path":"/log/news/news.err.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":327,"path":"/log/news/news.info.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":328,"path":"/log/news/news.log.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":329,"path":"/log/news/news.notice.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":330,"path":"/log/news/news.warn.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":331,"path":"/log/news/news.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":332,"path":"/log/syslog.crit.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":333,"path":"/log/syslog.err.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":334,"path":"/log/syslog.info.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":335,"path":"/log/syslog.log.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":336,"path":"/log/syslog.notice.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":337,"path":"/log/syslog.warn.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":338,"path":"/log/syslog.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":339,"path":"/log/user.crit.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":340,"path":"/log/user.err.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":341,"path":"/log/user.info.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":342,"path":"/log/user.log.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":343,"path":"/log/user.notice.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":344,"path":"/log/user.warn.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":345,"path":"/log/user.93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":346,"path":"/log/auth.crit-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":347,"path":"/log/auth.err-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":348,"path":"/log/auth.info-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":349,"path":"/log/auth.log-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":350,"path":"/log/auth.notice-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":351,"path":"/log/auth.warn-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":352,"path":"/log/auth-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":353,"path":"/log/cron.crit-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":354,"path":"/log/cron.err-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":355,"path":"/log/cron.info-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":356,"path":"/log/cron.log-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":357,"path":"/log/cron.notice-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":358,"path":"/log/cron.warn-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":359,"path":"/log/cron-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":360,"path":"/log/daemon.crit-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":361,"path":"/log/daemon.err-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":362,"path":"/log/daemon.info-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":363,"path":"/log/daemon.log-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":364,"path":"/log/daemon.notice-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":365,"path":"/log/daemon.warn-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":366,"path":"/log/daemon-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":367,"path":"/log/debug.crit-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":368,"path":"/log/debug.err-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":369,"path":"/log/debug.info-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":370,"path":"/log/debug.log-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":371,"path":"/log/debug.notice-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":372,"path":"/log/debug.warn-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":373,"path":"/log/debug-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":374,"path":"/log/kern.crit-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":375,"path":"/log/kern.err-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":376,"path":"/log/kern.info-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":377,"path":"/log/kern.log-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":378,"path":"/log/kern.notice-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":379,"path":"/log/kern.warn-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":380,"path":"/log/kern-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":381,"path":"/log/lpr.crit-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":382,"path":"/log/lpr.err-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":383,"path":"/log/lpr.info-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":384,"path":"/log/lpr.log-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":385,"path":"/log/lpr.notice-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":386,"path":"/log/lpr.warn-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":387,"path":"/log/lpr-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":388,"path":"/log/mail.crit-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":389,"path":"/log/mail.err-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":390,"path":"/log/mail.info-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":391,"path":"/log/mail.log-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":392,"path":"/log/mail.notice-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":393,"path":"/log/mail.warn-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":394,"path":"/log/mail-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":395,"path":"/log/messages.crit-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":396,"path":"/log/messages.err-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":397,"path":"/log/messages.info-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":398,"path":"/log/messages.log-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":399,"path":"/log/messages.notice-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":400,"path":"/log/messages.warn-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":401,"path":"/log/messages-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":402,"path":"/log/news/news.crit-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":403,"path":"/log/news/news.err-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":404,"path":"/log/news/news.info-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":405,"path":"/log/news/news.log-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":406,"path":"/log/news/news.notice-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":407,"path":"/log/news/news.warn-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":408,"path":"/log/news/news-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":409,"path":"/log/syslog.crit-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":410,"path":"/log/syslog.err-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":411,"path":"/log/syslog.info-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":412,"path":"/log/syslog.log-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":413,"path":"/log/syslog.notice-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":414,"path":"/log/syslog.warn-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":415,"path":"/log/syslog-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":416,"path":"/log/user.crit-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":417,"path":"/log/user.err-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":418,"path":"/log/user.info-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":419,"path":"/log/user.log-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":420,"path":"/log/user.notice-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":421,"path":"/log/user.warn-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":422,"path":"/log/user-93","text":"","neovim":["messages"],"fallback":false,"metadata":{},"red":null}
+{"probe":423,"path":".cabal/config","text":"","neovim":["cabalconfig"],"fallback":false,"metadata":{},"red":null}
+{"probe":424,"path":".git/modules/config","text":"","neovim":["gitconfig"],"fallback":false,"metadata":{},"red":null}
+{"probe":425,"path":".cargo/credentials","text":"","neovim":["toml"],"fallback":false,"metadata":{},"red":null}
+{"probe":426,"path":"asterisk/voicemail.conf.dpkg-tmp","text":"","neovim":["asterisk","asteriskvm"],"fallback":false,"metadata":{},"red":null}
+{"probe":427,"path":"${GNUPGHOME}/gpg.conf","text":"","neovim":["gpg"],"fallback":false,"metadata":{},"red":null}
+{"probe":428,"path":"xorg.conf.d/display.conf","text":"","neovim":["xf86conf"],"fallback":false,"metadata":{"xf86conf_xfree86_version":4},"red":null}
+{"probe":429,"path":".profile.custom","text":"","neovim":["sh"],"fallback":false,"metadata":{},"red":null}
+{"probe":430,"path":"s6/service/down","text":"","neovim":["execline"],"fallback":false,"metadata":{},"red":null}
+{"probe":431,"path":"s6/service/finish","text":"","neovim":["execline"],"fallback":false,"metadata":{},"red":null}
+{"probe":432,"path":"muttABCDEF","text":"","neovim":["mail"],"fallback":false,"metadata":{},"red":null}
+{"probe":433,"path":"neomutt-abc-xyz","text":"","neovim":["mail"],"fallback":false,"metadata":{},"red":null}
+{"probe":434,"path":"neomuttABCDEF","text":"","neovim":["mail"],"fallback":false,"metadata":{},"red":null}
+{"probe":435,"path":".muttng/muttngrc-test","text":"","neovim":["muttrc"],"fallback":false,"metadata":{},"red":null}
+{"probe":436,"path":".muttng/muttrc-test","text":"","neovim":["muttrc"],"fallback":false,"metadata":{},"red":null}
+{"probe":437,"path":".neomutt/neomuttrc-test","text":"","neovim":["neomuttrc"],"fallback":false,"metadata":{},"red":null}
+{"probe":438,"path":".cshrc-test","text":"","neovim":["csh"],"fallback":false,"metadata":{},"red":null}
+{"probe":439,"path":".login-test","text":"","neovim":["csh"],"fallback":false,"metadata":{},"red":null}
+{"probe":440,"path":".kshrc-test","text":"","neovim":["sh"],"fallback":false,"metadata":{"is_kornshell":1},"red":null}
+{"probe":441,"path":".tcshrc-test","text":"","neovim":["tcsh"],"fallback":false,"metadata":{},"red":null}
+{"probe":442,"path":"ChangeLog.extra","text":"","neovim":["changelog"],"fallback":false,"metadata":{},"red":null}
+{"probe":443,"path":"constant/g","text":"FoamFile\n    object velocity;","neovim":["foam"],"fallback":false,"metadata":{},"red":null}
+{"probe":444,"path":"Transport.example","text":"FoamFile\n    object velocity;","neovim":["foam"],"fallback":false,"metadata":{},"red":null}
+{"probe":445,"path":"${GNUPGHOME}/options","text":"","neovim":["gpg"],"fallback":false,"metadata":{},"red":null}
+{"probe":446,"path":"${HOME}/.settings/Code/User/settings.json","text":"","neovim":["jsonc"],"fallback":false,"metadata":{},"red":"json"}
+{"probe":447,"path":"/tmp/SLRN01A.B","text":"","neovim":["mail"],"fallback":false,"metadata":{},"red":null}
+{"probe":448,"path":"pkl-lsp://doc","text":"","neovim":["pkl"],"fallback":false,"metadata":{},"red":null}
+{"probe":449,"path":"myprintcap42","text":"","neovim":["ptcap"],"fallback":false,"metadata":{},"red":null}
+{"probe":450,"path":"mytermcap42","text":"","neovim":["ptcap"],"fallback":false,"metadata":{},"red":null}
+{"probe":451,"path":"XF86Config-4-sample","text":"","neovim":["xf86conf"],"fallback":false,"metadata":{},"red":null}
+{"probe":452,"path":"XF86Config-custom","text":"","neovim":["xf86conf"],"fallback":false,"metadata":{},"red":null}
+{"probe":453,"path":"unknown","text":"#autoload title","neovim":["zsh"],"fallback":false,"metadata":{},"red":null}
+{"probe":454,"path":"unknown","text":"From person@host? Tue Dec 31 1999","neovim":["mail"],"fallback":false,"metadata":{},"red":null}
+{"probe":455,"path":"unknown","text":"From person@host? Tue Dec 31 2000","neovim":["mail"],"fallback":false,"metadata":{},"red":null}
+{"probe":456,"path":"unknown","text":"From - Tue Dec 31 1999","neovim":["mail"],"fallback":false,"metadata":{},"red":null}
+{"probe":457,"path":"unknown","text":"From - Tue Dec 31 2000","neovim":["mail"],"fallback":false,"metadata":{},"red":null}
+{"probe":458,"path":"unknown","text":"<% x %>","neovim":["mason"],"fallback":false,"metadata":{},"red":null}
+{"probe":459,"path":"unknown","text":"\" vim","neovim":[],"fallback":false,"metadata":{},"red":null}
+{"probe":460,"path":"unknown","text":"** LambdaMOO Database, Format Version 4 **","neovim":["moo"],"fallback":false,"metadata":{},"red":null}
+{"probe":461,"path":"unknown","text":"diff foo bar","neovim":["diff"],"fallback":false,"metadata":{},"red":null}
+{"probe":462,"path":"unknown","text":"%!PS","neovim":["postscr"],"fallback":false,"metadata":{},"red":null}
+{"probe":463,"path":"unknown","text":"dnl example","neovim":["m4"],"fallback":false,"metadata":{},"red":null}
+{"probe":464,"path":"unknown","text":"PROCN","neovim":["sicad"],"fallback":false,"metadata":{},"red":null}
+{"probe":465,"path":"unknown","text":"****  Purify","neovim":["purifylog"],"fallback":false,"metadata":{},"red":null}
+{"probe":466,"path":"unknown","text":"<!DOCTYPE x PUBLIC \"-//W3C//DTD XHTML 1.0//EN\">","neovim":[],"fallback":false,"metadata":{},"red":null}
+{"probe":467,"path":"unknown","text":"00000000: 01 02 03 04 05","neovim":[],"fallback":false,"metadata":{},"red":null}
+{"probe":468,"path":"unknown","text":"RCS file: tmp","neovim":["rcslog"],"fallback":false,"metadata":{},"red":null}
+{"probe":469,"path":"unknown","text":"x\nCVS:tag\nend","neovim":["cvs"],"fallback":false,"metadata":{},"red":null}
+{"probe":470,"path":"unknown","text":"!R!","neovim":["prescribe"],"fallback":false,"metadata":{},"red":null}
+{"probe":471,"path":"unknown","text":"SEND-PR:","neovim":["sendpr"],"fallback":false,"metadata":{},"red":null}
+{"probe":472,"path":"unknown","text":"SNNS network definition file","neovim":["snnsnet"],"fallback":false,"metadata":{},"red":null}
+{"probe":473,"path":"unknown","text":"SNNS pattern definition file","neovim":["snnspat"],"fallback":false,"metadata":{},"red":null}
+{"probe":474,"path":"unknown","text":"SNNS result file","neovim":["snnsres"],"fallback":false,"metadata":{},"red":null}
+{"probe":475,"path":"unknown","text":"* $$ JOB 000","neovim":["vsejcl"],"fallback":false,"metadata":{},"red":null}
+{"probe":476,"path":"unknown","text":"//JOB 1","neovim":["vsejcl"],"fallback":false,"metadata":{},"red":null}
+{"probe":477,"path":"unknown","text":"\n\n\nK & K  Associates","neovim":["takout"],"fallback":false,"metadata":{},"red":null}
+{"probe":478,"path":"unknown","text":"\nTAK 2000","neovim":["takout"],"fallback":false,"metadata":{},"red":null}
+{"probe":479,"path":"unknown","text":"\n\nS Y S T E M S   I M P R O V E D ","neovim":["syndaout"],"fallback":false,"metadata":{},"red":null}
+{"probe":480,"path":"unknown","text":"\n\n\n\n\nRun Date: 0","neovim":["takcmp"],"fallback":false,"metadata":{},"red":null}
+{"probe":481,"path":"unknown","text":"\n\n\n\n\n\n\n\nNode    File  1","neovim":["sindacmp"],"fallback":false,"metadata":{},"red":null}
+{"probe":482,"path":"unknown","text":"$ORIGIN hello\n1\n2\n3","neovim":["bindzone"],"fallback":false,"metadata":{},"red":null}
+{"probe":483,"path":"unknown","text":"==1== valgrind","neovim":["valgrind"],"fallback":false,"metadata":{},"red":null}
+{"probe":484,"path":"unknown","text":"x\ny\n==2== Using valgrind","neovim":["valgrind"],"fallback":false,"metadata":{},"red":null}
+{"probe":485,"path":"unknown","text":"PACKAGE DOCUMENTATION","neovim":["godoc"],"fallback":false,"metadata":{},"red":null}
+{"probe":486,"path":"unknown","text":"##RenderMan","neovim":["rib"],"fallback":false,"metadata":{},"red":null}
+{"probe":487,"path":"unknown","text":"exec +scheme","neovim":["scheme"],"fallback":false,"metadata":{},"red":null}
+{"probe":488,"path":"unknown","text":"Flat profile:\n\nEach sample counts as 0.01 seconds.","neovim":["gprof"],"fallback":false,"metadata":{},"red":null}
+{"probe":489,"path":"unknown","text":"-*- erlang -*-","neovim":["erlang"],"fallback":false,"metadata":{},"red":null}
+{"probe":490,"path":"unknown","text":"# by RouterOS","neovim":["routeros"],"fallback":false,"metadata":{},"red":null}
+{"probe":491,"path":"unknown","text":"File: x.info,  Node: First,  Prev: Before,  Up: Top","neovim":["info"],"fallback":false,"metadata":{},"red":null}
+{"probe":492,"path":"unknown","text":"This is the top of the INFO tree.","neovim":["info"],"fallback":false,"metadata":{},"red":null}
+{"probe":493,"path":"unnamed-test","text":"#!/usr/bin/env hgrc","neovim":["cfg"],"fallback":false,"metadata":{},"red":null}
+{"probe":494,"path":"unnamed-test","text":"\\<DTD\\s\\XHTML\\s","neovim":["xhtml"],"fallback":false,"metadata":{},"red":null}
+{"probe":495,"path":"unnamed-test","text":"0000000: 01 02 03 04 05","neovim":["xxd"],"fallback":false,"metadata":{},"red":null}
+{"probe":496,"path":"unnamed-test","text":"\" vim$","neovim":[],"fallback":false,"metadata":{},"red":null}
+{"probe":497,"path":".muttng/muttngrc.x/rc","text":"","neovim":["muttrc"],"fallback":false,"metadata":{},"red":null}
+{"probe":498,"path":".muttng/muttrc.x/rc","text":"","neovim":["muttrc"],"fallback":false,"metadata":{},"red":null}
+{"probe":499,"path":".neomutt/neomuttrc.x/rc","text":"","neovim":["neomuttrc"],"fallback":false,"metadata":{},"red":null}
+{"probe":500,"path":"project/containers/systemd/custom.artifact","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":501,"path":"project/containers/systemd/custom.build","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":502,"path":"project/containers/systemd/custom.container","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":503,"path":"project/containers/systemd/custom.image","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":504,"path":"project/containers/systemd/custom.kube","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":505,"path":"project/containers/systemd/custom.network","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":506,"path":"project/containers/systemd/custom.pod","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":507,"path":"project/containers/systemd/custom.volume","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":508,"path":"project/containers/systemd/x.d/custom.conf","text":"","neovim":["systemd"],"fallback":false,"metadata":{},"red":null}
+{"probe":509,"path":"project/.gnuradio/sample.conf","text":"","neovim":["confini"],"fallback":false,"metadata":{},"red":null}
+{"probe":510,"path":"variant.asm","text":"; generated\n.XMM","neovim":["masm"],"fallback":false,"metadata":{"asmsyntax":"masm"},"red":null}
+{"probe":511,"path":"variant.asm","text":"* TI setup","neovim":["tiasm"],"fallback":false,"metadata":{"asmsyntax":"tiasm"},"red":null}
+{"probe":512,"path":"variant.asm","text":"; start\n.macro RUN","neovim":["vmasm"],"fallback":false,"metadata":{"asmsyntax":"vmasm"},"red":null}
+{"probe":513,"path":"variant.mac","text":"; generated\n.XMM","neovim":["masm"],"fallback":false,"metadata":{"asmsyntax":"masm"},"red":null}
+{"probe":514,"path":"variant.mac","text":"* TI setup","neovim":["tiasm"],"fallback":false,"metadata":{"asmsyntax":"tiasm"},"red":null}
+{"probe":515,"path":"variant.mac","text":"; start\n.macro RUN","neovim":["vmasm"],"fallback":false,"metadata":{"asmsyntax":"vmasm"},"red":null}
+{"probe":516,"path":"variant.i","text":"; generated\n.XMM","neovim":["masm"],"fallback":false,"metadata":{"asmsyntax":"masm"},"red":null}
+{"probe":517,"path":"variant.i","text":"* TI setup","neovim":["tiasm"],"fallback":false,"metadata":{"asmsyntax":"tiasm"},"red":null}
+{"probe":518,"path":"variant.i","text":"; start\n.macro RUN","neovim":["vmasm"],"fallback":false,"metadata":{"asmsyntax":"vmasm"},"red":null}
+{"probe":519,"path":"variant.inc","text":"; generated\n.XMM","neovim":["masm"],"fallback":false,"metadata":{"asmsyntax":"masm"},"red":null}
+{"probe":520,"path":"variant.inc","text":"* TI setup","neovim":["tiasm"],"fallback":false,"metadata":{"asmsyntax":"tiasm"},"red":null}
+{"probe":521,"path":"variant.inc","text":"; start\n.macro RUN","neovim":["vmasm"],"fallback":false,"metadata":{"asmsyntax":"vmasm"},"red":null}
+{"probe":522,"path":".bashrc","text":"# loader\nexec wish \"$0\"","neovim":["tcl"],"fallback":false,"metadata":{"is_bash":1},"red":null}
+{"probe":523,"path":"boot.csh","text":"# loader\nexec wish \"$0\"","neovim":["tcl"],"fallback":false,"metadata":{},"red":null}
+{"probe":524,"path":"tool.install","text":"# loader\nexec wish \"$0\"","neovim":["tcl"],"fallback":false,"metadata":{"is_bash":1},"red":null}
+{"probe":525,"path":"x.ksh","text":"# loader\nexec wish \"$0\"","neovim":["tcl"],"fallback":false,"metadata":{"is_kornshell":1},"red":null}
+{"probe":526,"path":"z.sh","text":"# loader\nexec wish \"$0\"","neovim":["tcl"],"fallback":false,"metadata":{},"red":"bash"}
+{"probe":527,"path":".tcshrc","text":"# loader\nexec wish \"$0\"","neovim":["tcl"],"fallback":false,"metadata":{},"red":null}
+{"probe":528,"path":"demo.asp","text":"language=\"PerlScript\"","neovim":["aspperl"],"fallback":false,"metadata":{},"red":null}
+{"probe":529,"path":"demo.ch","text":"#include","neovim":["ch"],"fallback":false,"metadata":{},"red":null}
+{"probe":530,"path":"demo.ch","text":"@x","neovim":["change"],"fallback":false,"metadata":{},"red":null}
+{"probe":531,"path":"demo.control","text":"Tests: hello","neovim":["autopkgtest"],"fallback":false,"metadata":{},"red":null}
+{"probe":532,"path":"demo.def","text":"%% layout","neovim":["tex"],"fallback":false,"metadata":{},"red":null}
+{"probe":533,"path":"demo.e","text":"<'","neovim":["specman"],"fallback":false,"metadata":{},"red":null}
+{"probe":534,"path":"demo.edn","text":"(edif sample)","neovim":["edif"],"fallback":false,"metadata":{},"red":null}
+{"probe":535,"path":"demo.ent","text":"# includes","neovim":["cl"],"fallback":false,"metadata":{},"red":null}
+{"probe":536,"path":"demo.html","text":"<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0//EN\">","neovim":["xhtml"],"fallback":false,"metadata":{},"red":"html"}
+{"probe":537,"path":"demo.hw","text":"<?php","neovim":["php"],"fallback":false,"metadata":{},"red":null}
+{"probe":538,"path":"demo.idl","text":"import \"unknwn\".idl","neovim":["msidl"],"fallback":false,"metadata":{},"red":null}
+{"probe":539,"path":"demo.inp","text":"%% macros","neovim":["tex"],"fallback":false,"metadata":{},"red":null}
+{"probe":540,"path":"demo.inp","text":"header surface data","neovim":["trasys"],"fallback":false,"metadata":{},"red":null}
+{"probe":541,"path":"demo.install","text":"<?php","neovim":["php"],"fallback":false,"metadata":{},"red":null}
+{"probe":542,"path":"demo.mc","text":"; 10","neovim":["msmessages"],"fallback":false,"metadata":{},"red":null}
+{"probe":543,"path":"demo.mm","text":"@import Test","neovim":["objcpp"],"fallback":false,"metadata":{},"red":null}
+{"probe":544,"path":"demo.mms","text":"# Makefile","neovim":["make"],"fallback":false,"metadata":{},"red":null}
+{"probe":545,"path":"demo.pm","text":"XPM","neovim":["xpm"],"fallback":false,"metadata":{},"red":null}
+{"probe":546,"path":"demo.pm","text":"XPM2","neovim":["xpm2"],"fallback":false,"metadata":{},"red":null}
+{"probe":547,"path":"demo.w","text":"&ANALYZE-SUSPEND","neovim":["progress"],"fallback":false,"metadata":{},"red":null}
+{"probe":548,"path":"demo.p","text":"program Demo;","neovim":["pascal"],"fallback":false,"metadata":{},"red":null}
+{"probe":549,"path":"demo.pro","text":"/* A */\n/* Generated automatically */","neovim":["c"],"fallback":false,"metadata":{},"red":null}
+{"probe":550,"path":"demo.pro","text":"// note\nvoid demo();","neovim":["cpp"],"fallback":false,"metadata":{},"red":null}
+{"probe":551,"path":"demo.r","text":"REBOL []","neovim":["rebol"],"fallback":false,"metadata":{},"red":null}
+{"probe":552,"path":"demo.r","text":"/* script */","neovim":["rexx"],"fallback":false,"metadata":{},"red":null}
+{"probe":553,"path":"demo.rul","text":"InstallShield","neovim":["ishd"],"fallback":false,"metadata":{},"red":null}
+{"probe":554,"path":"demo.rules","text":"","neovim":["hog"],"fallback":false,"metadata":{},"red":null}
+{"probe":555,"path":"demo.sc","text":"object Example","neovim":["scala"],"fallback":false,"metadata":{},"red":null}
+{"probe":556,"path":"demo.scd","text":"SinOsc.ar","neovim":["supercollider"],"fallback":false,"metadata":{},"red":null}
+{"probe":557,"path":"demo.sgml","text":"<!DOCTYPE book PUBLIC \"DocBook\">","neovim":["docbk"],"fallback":false,"metadata":{"docbk_type":"sgml","docbk_ver":4},"red":null}
+{"probe":558,"path":"demo.sgml","text":"<!DOCTYPE linuxdoc article>","neovim":["sgmllnx"],"fallback":false,"metadata":{},"red":null}
+{"probe":559,"path":"demo.sh","text":"#!/bin/csh","neovim":["csh"],"fallback":false,"metadata":{},"red":"bash"}
+{"probe":560,"path":"demo.smi","text":"<smil>","neovim":["smil"],"fallback":false,"metadata":{},"red":null}
+{"probe":561,"path":"demo.web","text":"% Demo","neovim":["web"],"fallback":false,"metadata":{},"red":null}
+{"probe":562,"path":"demo.xml","text":"<book xmlns=\"http://docbook.org/ns/docbook\"/>","neovim":["docbk"],"fallback":false,"metadata":{"docbk_type":"xml","docbk_ver":5},"red":null}
+{"probe":563,"path":"demo.xml","text":"<!DOCTYPE book PUBLIC \"DocBook\">","neovim":["docbk"],"fallback":false,"metadata":{"docbk_type":"xml","docbk_ver":4},"red":null}
+{"probe":564,"path":"demo.xml","text":"<node xmlns:xbl=\"http://www.mozilla.org/xbl\"/>","neovim":["xbl"],"fallback":false,"metadata":{},"red":null}
+{"probe":565,"path":"demo.y","text":"class Demo","neovim":["racc"],"fallback":false,"metadata":{},"red":null}
+{"probe":566,"path":"demo.toc","text":"\\contentsline {part}","neovim":["tex"],"fallback":false,"metadata":{},"red":null}
+{"probe":567,"path":"demo.lot","text":"\\contentsline {table}","neovim":["tex"],"fallback":false,"metadata":{},"red":null}
+{"probe":568,"path":"demo.lpr","text":"<?xml encoding=\"utf-8\"?>","neovim":["xml"],"fallback":false,"metadata":{},"red":null}
+{"probe":569,"path":"demo.smil","text":"<?xml version=\"1.0\"?>","neovim":["xml"],"fallback":false,"metadata":{},"red":null}
+{"probe":570,"path":"demo.cpy","text":"## Python","neovim":["python"],"fallback":false,"metadata":{},"red":null}
+{"probe":571,"path":"demo.xpm","text":"!XPM2","neovim":["xpm2"],"fallback":false,"metadata":{},"red":null}
+{"probe":572,"path":"demo.com","text":"$ORIGIN example.","neovim":["bindzone"],"fallback":false,"metadata":{},"red":null}
+{"probe":573,"path":"demo.dcl","text":"<!sgml","neovim":["sgmldecl"],"fallback":false,"metadata":{},"red":null}
+{"probe":574,"path":"demo.t","text":"use strict;","neovim":["perl"],"fallback":false,"metadata":{},"red":null}
+{"probe":575,"path":"demo.t","text":".TH EXAMPLE 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":576,"path":"demo.ms","text":".TH EXAMPLE 1","neovim":["nroff"],"fallback":false,"metadata":{},"red":null}
+{"probe":577,"path":"ChangeLog.extra","text":"example (1.0); urgency=medium","neovim":["debchangelog"],"fallback":false,"metadata":{},"red":null}
+{"probe":578,"path":"/etc/ufw/sample.rules","text":"","neovim":["conf"],"fallback":false,"metadata":{},"red":null}
+{"probe":579,"path":"/etc/polkit-1/rules.d/sample.rules","text":"","neovim":["javascript"],"fallback":false,"metadata":{},"red":null}
+{"probe":580,"path":"header.h","text":"","neovim":["ch"],"fallback":false,"metadata":{},"red":null,"globals":{"ch_syntax_for_h":1}}
+{"probe":581,"path":"header.h","text":"","neovim":["c"],"fallback":false,"metadata":{},"red":null,"globals":{"c_syntax_for_h":1}}
+{"probe":582,"path":"header.h","text":"@interface Demo","neovim":["objc"],"fallback":false,"metadata":{},"red":null,"globals":{"c_syntax_for_h":1}}
+{"probe":583,"path":"sample.cpp","text":"","neovim":["cynlib"],"fallback":false,"metadata":{},"red":null,"globals":{"cynlib_syntax_for_cpp":1}}
+{"probe":584,"path":"variant.csh","text":"","neovim":["tcsh"],"fallback":false,"metadata":{},"red":null,"globals":{"filetype_csh":"tcsh"}}
+{"probe":585,"path":"hello.c","text":"inherit \"/demo\";","neovim":["lpc"],"fallback":false,"metadata":{},"red":null,"globals":{"lpc_syntax_for_c":1}}
+{"probe":586,"path":"test.asa","text":"","neovim":["aspperl"],"fallback":false,"metadata":{},"red":null,"globals":{"filetype_asa":"aspperl"}}
+{"probe":587,"path":"test.btm","text":"","neovim":["dosbatch"],"fallback":false,"metadata":{},"red":null,"globals":{"dosbatch_syntax_for_btm":1}}
+{"probe":588,"path":"main.asm","text":"","neovim":["masm"],"fallback":false,"metadata":{"asmsyntax":"masm"},"red":null,"globals":{"asmsyntax":"masm"}}
+{"probe":589,"path":"main.sh","text":"","neovim":["sh"],"fallback":false,"metadata":{"is_bash":1},"red":"bash","globals":{"bash_is_sh":1}}
+{"probe":590,"path":"Makefile","text":"","neovim":["make"],"fallback":false,"metadata":{"make_flavor":"microsoft"},"red":null,"globals":{"make_microsoft":1}}
+{"probe":591,"path":"Makefile","text":"","neovim":["make"],"fallback":false,"metadata":{"make_flavor":"bsd"},"red":null,"globals":{"make_flavor":"bsd"}}
+{"probe":592,"path":"test.mod","text":"MODULE Foo;","neovim":["modula2"],"fallback":false,"metadata":{"modula2":{"extension":"","dialect":"iso"}},"red":null,"globals":{"modula2_default_dialect":"iso"}}
+{"probe":593,"path":"test.mod","text":"MODULE Foo;","neovim":["modula2"],"fallback":false,"metadata":{"modula2":{"extension":"gm2","dialect":"pim"}},"red":null,"globals":{"modula2_default_extension":"gm2"}}
+{"probe":594,"path":"custom.conf","text":"# hello","neovim":[],"fallback":false,"metadata":{},"red":null,"globals":{"ft_ignore_pat":"custom"}}
+{"probe":595,"path":"test.asm","text":" asmsyntax=customdialect ","neovim":["customdialect"],"fallback":false,"metadata":{"asmsyntax":"customdialect"},"red":null}
+{"probe":596,"path":"unknown","text":":","neovim":["sh"],"fallback":false,"metadata":{},"red":null}
+{"probe":597,"path":"unknown","text":"\nemulate -LR zsh","neovim":[],"fallback":false,"metadata":{},"red":null}
+{"probe":598,"path":"unknown","text":"? file\nIndex: sample.c","neovim":["diff"],"fallback":false,"metadata":{},"red":null}
+{"probe":599,"path":"en_US","text":"LC_CTYPE","neovim":["fdcc"],"fallback":false,"metadata":{},"red":null}
+{"probe":600,"path":"unknown","text":"|****\nVRC sample\nx\nx","neovim":["baan"],"fallback":false,"metadata":{},"red":null}
+{"probe":601,"path":"unknown","text":"; set directory","neovim":["amiga"],"fallback":false,"metadata":{},"red":null,"env":{"TERM":"amiga"}}
