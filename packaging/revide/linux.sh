@@ -11,3 +11,5 @@ for n in 16 24 32 48 64 96 128 256 512 1024; do
 done
 install -m 644 images/revide/revide.svg "$icons/scalable/apps/revide.svg"
 install -m 644 packaging/revide/revide.desktop "$prefix/share/applications/revide.desktop"
+mkdir -p "$prefix/share/doc/revide"
+install -m 644 LICENSE licenses/*.txt "$prefix/share/doc/revide/"

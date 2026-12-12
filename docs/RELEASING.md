@@ -12,6 +12,32 @@ This document describes how to publish a Red release.
   Contents and Pull requests read/write permissions. This lets the release-preparation
   pull request trigger the normal CI gates.
 
+### Revide desktop signing
+
+Each tag build and manual release rerun packages Revide from the selected tag.
+The standalone Revide workflow produces previews without Apple credentials.
+All four desktop packages are covered by Red's Minisign signature on
+`SHA256SUMS.txt`. The Windows installer has no Authenticode signature.
+
+Configure these secrets in the `revide-signing` GitHub environment before tagging.
+Restrict deployment to `v*` tags and the `main` branch. For a manual release,
+run the Release workflow from `main` and supply the existing tag.
+
+| Secret | Value |
+| --- | --- |
+| `REVIDE_P12_BASE64` | Base64 of a password-protected .p12 containing one [Developer ID Application](https://developer.apple.com/developer-id/) certificate and its private key |
+| `REVIDE_P12_PASSWORD` | Export password for the .p12 |
+| `REVIDE_APPLE_ID` | Apple Account email for notarization |
+| `REVIDE_APP_PASSWORD` | App-specific password for that account |
+| `REVIDE_TEAM_ID` | Apple Developer team ID for the certificate |
+
+Only the dedicated Mac signing job uses this environment. Missing secrets or
+failed signing, notarization, stapling or assessment stop the draft release.
+The standalone preview workflow labels its Mac downloads `-adhoc.zip`.
+Those builds lack Developer ID signing and notarization.
+
+### Release permissions and notes
+
 The release workflow uses the repository `GITHUB_TOKEN` to create a draft
 release, so `.github/workflows/release.yml` grants `contents: write` only to
 the release publishing job.
@@ -101,13 +127,14 @@ automatically posted announcement.
    ```
 
 6. Watch the **Release** workflow in GitHub Actions. It verifies the package version
-   and matching `CHANGELOG.md` section, builds all four archives, and runs the
+   and matching `CHANGELOG.md` section, builds four CLI archives and four Revide packages, and runs the
    extracted editor's embedded-runtime self-check on each target platform. It also
    generates GitHub release notes with the reviewed campaign highlights followed
    by the complete grouped changelog, pull request authors, and a contributors
    section that identifies first-time contributors.
 7. Review the draft GitHub release and confirm:
-   - all four archives are attached
+   - all four Red CLI archives are attached
+   - the four `revide-*` downloads (Apple Silicon and Intel Mac ZIPs, Linux x86_64 tarball and Windows x64 installer) match the signed checksums and expected signing status
    - `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig` are attached
    - `install.sh` and `install.ps1` are attached
    - install instructions match the release tag

@@ -162,10 +162,16 @@ jobs:
             }
           }
 
+  revide:
+    if: github.event_name != 'release'
+    uses: ./.github/workflows/revide.yml
+    with:
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
+
   publish:
     name: Publish draft release
     if: github.event_name != 'release'
-    needs: [build, smoke]
+    needs: [build, smoke, revide]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -185,6 +191,7 @@ jobs:
       - name: Download release archives
         uses: actions/download-artifact@v4
         with:
+          pattern: '{red-*,revide-*}'
           path: dist
           merge-multiple: true
 
@@ -288,7 +295,11 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum red-* > SHA256SUMS.txt
+          test -f revide-x86_64-unknown-linux-gnu.tar.gz
+          test -f revide-x86_64-pc-windows-msvc-setup.exe
+          test -f revide-aarch64-apple-darwin.zip
+          test -f revide-x86_64-apple-darwin.zip
+          sha256sum red-* revide-* > SHA256SUMS.txt
 
       # Red's updater installs unattended only when a release key signed SHA256SUMS.txt for
       # this exact tag. The public half lives in install/release-signing.pub and src/update.rs.
@@ -357,6 +368,13 @@ jobs:
 
           Agent support is optional. Install Codex and run \`codex login\`, or install
           Claude Code, run \`claude auth login\`, and set \`agent.backend = "claude"\`.
+
+          ### Revide desktop preview
+
+          Download the revide-* asset for your platform. Choose aarch64 for Apple
+          Silicon or x86_64 for Intel. Both Mac apps are signed with Developer
+          ID and notarized by Apple. The Windows installer has no Authenticode
+          signature. The signed checksums below cover all desktop packages.
 
           ## Checksums
 
