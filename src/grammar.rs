@@ -117,6 +117,11 @@ impl GrammarTrustStore {
         })
     }
 
+    /// Check an existing approval without staging, approving or loading native code.
+    pub(crate) fn is_approved(&self, path: &Path) -> Result<bool> {
+        NativeGrammar::inspect(path)?.is_approved(&self.load()?)
+    }
+
     /// Load a digest-bound approval. Configuration consent can establish the
     /// first approval. Every later content change needs explicit confirmation.
     pub(crate) fn approved_grammar_path(

@@ -1,4 +1,6 @@
 [
+  {"name":"python suite","language":"python","source":"def f():\n\n","line":1,"expected":4},
+  {"name":"python nested suite","language":"python","source":"def f():\n    if ready:\n\n","line":2,"expected":8},
   {"name":"javascript block","language":"javascript","source":"function f() {\n  if (ready) {\n\n  }\n}","line":2,"expected":4,"width":2},
   {"name":"javascript compound closers","language":"javascript","source":"function f() {\n  const value = {\n    field: wrap({\n    }),\n    \n  };\n}","line":4,"expected":4,"width":2},
   {"name":"typescript block","language":"typescript","source":"function f(): void {\n  if (ready) {\n\n  }\n}","line":2,"expected":4,"width":2},

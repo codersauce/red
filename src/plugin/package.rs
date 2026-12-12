@@ -31,7 +31,9 @@ use tokio::{io::AsyncWriteExt as _, process::Command};
 use crate::{config::LanguageConfig, grammar::GrammarTrustStore};
 
 use super::{
-    catalog::{validate_catalog_url, CatalogArtifact, CatalogPackage, PluginCatalog},
+    catalog::{
+        is_legacy_python_pack, validate_catalog_url, CatalogArtifact, CatalogPackage, PluginCatalog,
+    },
     registry::{
         host_api_requirement_is_supported, host_api_requirement_requires_at_least,
         SUPPORTED_HOST_API_VERSIONS,
@@ -181,6 +183,13 @@ pub enum PluginInstallSource {
     },
 }
 
+impl PluginInstallSource {
+    fn is_legacy_python_pack(&self, id: &PluginId) -> bool {
+        matches!(self, Self::Catalog { catalog_url, package, .. }
+            if package == id && is_legacy_python_pack(catalog_url, package))
+    }
+}
+
 /// Crash-safe record associated with an installed plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -227,6 +236,10 @@ pub struct PluginPackageManager {
 }
 
 impl InstalledPlugin {
+    pub(crate) fn is_legacy_python_pack(&self) -> bool {
+        self.source.is_legacy_python_pack(&self.id)
+    }
+
     pub(crate) fn restart_required(&self) -> bool {
         self.has_lua || self.has_husk || self.has_rpc || self.has_companion
     }
@@ -794,6 +807,7 @@ impl PluginPackageManager {
         catalog_url: &str,
         id: &PluginId,
     ) -> Result<PreparedInstallation> {
+        ensure_external_pack(catalog_url, id)?;
         let catalog = PluginCatalog::fetch(catalog_url).await?;
         let package = catalog.installable(id, host_target())?;
         self.prepare_catalog_package(catalog_url, package).await
@@ -806,6 +820,7 @@ impl PluginPackageManager {
         package: &CatalogPackage,
         trust_native_grammars: bool,
     ) -> Result<InstalledPlugin> {
+        ensure_external_pack(catalog_url, &package.id)?;
         let prepared = self.prepare_catalog_package(catalog_url, package).await?;
         self.activate(prepared, trust_native_grammars, None)
     }
@@ -987,10 +1002,22 @@ impl PluginPackageManager {
 
     /// Snapshots current manifests in identifier order for one configuration pass.
     pub fn active_packages(&self) -> Result<Vec<ActivePackage>> {
-        Ok(self
-            .inventory()?
+        let mut packages = self.inventory()?;
+        packages.retain(|(plugin, _)| plugin.enabled && plugin.compatible);
+        // A legacy formatter must never claim the Python slot ahead of a custom pack.
+        let custom_python = packages.iter().any(|(plugin, manifest)| {
+            manifest.languages.contains_key("python") && !plugin.is_legacy_python_pack()
+        });
+        Ok(packages
             .into_iter()
-            .filter(|(plugin, _)| plugin.enabled && plugin.compatible)
+            .filter(|(plugin, manifest)| {
+                !plugin.is_legacy_python_pack()
+                    || (!custom_python
+                        && manifest
+                            .languages
+                            .get("python")
+                            .is_some_and(|python| python.formatter.is_some()))
+            })
             .map(|(plugin, manifest)| ActivePackage {
                 root: plugin.package_root,
                 manifest,
@@ -1018,7 +1045,7 @@ impl PluginPackageManager {
             let Some(record) = read_record(&entry.path())? else {
                 continue;
             };
-            plugins.push(installed_from_record(record)?);
+            plugins.push(installed_from_record(record, &self.config_dir)?);
         }
         plugins.sort_by(|(left, _), (right, _)| left.id.cmp(&right.id));
         Ok(plugins)
@@ -1080,7 +1107,9 @@ impl PluginPackageManager {
         &self,
         id: &PluginId,
     ) -> Result<Option<(InstalledPlugin, PluginPackageManifest)>> {
-        self.record(id)?.map(installed_from_record).transpose()
+        self.record(id)?
+            .map(|record| installed_from_record(record, &self.config_dir))
+            .transpose()
     }
 
     /// Enables or disables an installed package without deleting its state.
@@ -1178,6 +1207,14 @@ impl PluginPackageManager {
 
     /// Updates every enabled installed package.
     pub async fn update_all(&self) -> Vec<(PluginId, Result<InstalledPlugin>)> {
+        self.update_all_with_trust(false).await
+    }
+
+    /// Skip superseded official packages for both forms of bulk update.
+    pub async fn update_all_with_trust(
+        &self,
+        trust_native_grammars: bool,
+    ) -> Vec<(PluginId, Result<InstalledPlugin>)> {
         let plugins = match self.list() {
             Ok(plugins) => plugins,
             Err(error) => {
@@ -1188,9 +1225,12 @@ impl PluginPackageManager {
             }
         };
         let mut results = Vec::with_capacity(plugins.len());
-        for plugin in plugins.into_iter().filter(|plugin| plugin.enabled) {
+        for plugin in plugins
+            .into_iter()
+            .filter(|plugin| plugin.enabled && !plugin.is_legacy_python_pack())
+        {
             let id = plugin.id;
-            let result = self.update(&id).await;
+            let result = self.update_with_trust(&id, trust_native_grammars).await;
             results.push((id, result));
         }
         results
@@ -1553,10 +1593,37 @@ impl StagedArtifact {
     }
 }
 
+/// Retire the official pack's grammar before checking for files that the
+/// built-in language no longer uses. Leave the installation on disk intact.
+fn legacy_python_manifest(root: &Path, config_dir: &Path) -> Result<PluginPackageManifest> {
+    let mut manifest = PluginPackageManifest::parse(&root.join(PLUGIN_MANIFEST_FILE))?;
+    if let Some(python) = manifest.languages.get_mut("python") {
+        let old = std::mem::take(python);
+        // An unapproved pack was quarantined as a whole. Only carry over Black
+        // if those exact grammar bytes were approved, without ever loading them.
+        if let Some(path) = old.grammar.and_then(|grammar| grammar.path) {
+            if old.formatter.is_some()
+                && validate_package_file(root, &path, &mut |_| {}).is_ok()
+                && GrammarTrustStore::new(config_dir)
+                    .is_approved(&root.join(path))
+                    .unwrap_or(false)
+            {
+                python.formatter = old.formatter;
+            }
+        }
+    }
+    manifest.validate(root)?;
+    Ok(manifest)
+}
+
 fn installed_from_record(
     record: PluginInstallRecord,
+    config_dir: &Path,
 ) -> Result<(InstalledPlugin, PluginPackageManifest)> {
     let manifest = match &record.source {
+        source if source.is_legacy_python_pack(&record.id) => {
+            legacy_python_manifest(&record.package_root, config_dir)?
+        }
         PluginInstallSource::Path { path } if path != &record.package_root => {
             anyhow::ensure!(
                 path.parent() == Some(record.package_root.as_path()),
@@ -1777,6 +1844,14 @@ fn safe_archive_path(path: &Path) -> Result<PathBuf> {
         "catalog package archive contains an empty path"
     );
     Ok(safe)
+}
+
+fn ensure_external_pack(url: &str, id: &PluginId) -> Result<()> {
+    anyhow::ensure!(
+        !is_legacy_python_pack(url, id),
+        "Python is built into Red. No language pack is needed."
+    );
+    Ok(())
 }
 
 fn validate_catalog_manifest(
@@ -2877,6 +2952,136 @@ symbol = "tree_sitter_buildspec"
             .unwrap_err()
             .to_string()
             .contains(INDENTATION_API_VERSION));
+    }
+
+    #[tokio::test]
+    async fn official_python_pack_keeps_only_a_previously_active_formatter() {
+        use crate::{
+            language::finalize_language_configuration, plugin::catalog::DEFAULT_PLUGIN_CATALOG_URL,
+        };
+
+        let config = tempfile::tempdir().unwrap();
+        let manager = PluginPackageManager::new(config.path());
+        let id = PluginId::parse("python-language").unwrap();
+        let root = manager.packages_dir().join(id.as_str());
+        fs::create_dir_all(&root).unwrap();
+        let grammar = root.join("python.so");
+        fs::write(&grammar, b"this must never be loaded").unwrap();
+        fs::write(
+            root.join(PLUGIN_MANIFEST_FILE),
+            r#"
+[plugin]
+id = "python-language"
+name = "Python language support"
+version = "0.3.0"
+red_api = "^0.12.0"
+[languages.python]
+extensions = ["py", "pyw", "pyi"]
+[languages.python.grammar]
+path = "python.so"
+[languages.python.lsp]
+command = "pyright-langserver"
+[languages.python.formatter]
+name = "Black"
+command = "black"
+"#,
+        )
+        .unwrap();
+        let version = Version::parse("0.3.0").unwrap();
+        let record = PluginInstallRecord {
+            schema_version: 1,
+            id: id.clone(),
+            version: version.clone(),
+            enabled: true,
+            source: PluginInstallSource::Catalog {
+                catalog_url: DEFAULT_PLUGIN_CATALOG_URL.into(),
+                package: id.clone(),
+                version,
+                resolved_commit: "0".repeat(40),
+                artifact_url: "https://github.com/codersauce/red-language-packs/releases/download/python/python.tar.gz".into(),
+                artifact_sha256: "a".repeat(64),
+            },
+            package_root: root.clone(),
+            installed_at_ms: 0,
+        };
+        write_record(&root, &record).unwrap();
+        let python = |source: &str| {
+            let mut loaded =
+                Config::load_user_toml(source, &config.path().join("config.toml"), &[]).unwrap();
+            finalize_language_configuration(&mut loaded, config.path()).unwrap();
+            assert!(loaded.is_clean(), "{:?}", loaded.diagnostics);
+            loaded.config.languages.remove("python").unwrap_or_default()
+        };
+
+        assert_eq!(python(""), LanguageConfig::default());
+        GrammarTrustStore::new(config.path())
+            .trust_path(&grammar)
+            .unwrap();
+        let active = python("[languages.python]\nshiftwidth = 2");
+        assert!(active.grammar.is_none() && active.lsp.is_none());
+        assert_eq!(active.indentation.shiftwidth, Some(2));
+        assert_eq!(active.formatter.unwrap().command, "black");
+        let custom = python("[languages.python.formatter]\nname = 'Custom'\ncommand = 'custom'");
+        assert_eq!(custom.formatter.unwrap().command, "custom");
+        assert!(!config.path().join("grammar-cache").exists());
+        assert_eq!(manager.require_record(&id).unwrap(), record);
+        assert!(manager.update_all().await.is_empty());
+        assert!(manager.update_all_with_trust(true).await.is_empty());
+        assert!(manager
+            .update(&id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("built into Red"));
+
+        let custom = tempfile::tempdir().unwrap();
+        write_custom_python_pack(custom.path(), "z-python");
+        let other = manager.install_path(custom.path()).await.unwrap();
+        assert_eq!(python("").grammar.unwrap().builtin.as_deref(), Some("rust"));
+        manager.remove(&other.id, false).unwrap();
+
+        manager.set_enabled(&id, false).unwrap();
+        assert_eq!(python(""), LanguageConfig::default());
+        manager.set_enabled(&id, true).unwrap();
+        fs::write(&grammar, b"displaced grammar").unwrap();
+        assert_eq!(python(""), LanguageConfig::default());
+        fs::remove_file(&grammar).unwrap();
+        assert_eq!(python(""), LanguageConfig::default());
+        manager.remove(&id, false).unwrap();
+        assert_eq!(python(""), LanguageConfig::default());
+    }
+
+    fn write_custom_python_pack(root: &Path, id: &str) {
+        fs::write(
+            root.join(PLUGIN_MANIFEST_FILE),
+            format!(
+                r#"
+[plugin]
+id = "{id}"
+name = "Custom Python"
+version = "1.0.0"
+red_api = "^0.12.0"
+[languages.python.grammar]
+builtin = "rust"
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_python_pack_with_the_official_id_keeps_its_grammar() {
+        let config = tempfile::tempdir().unwrap();
+        let package = tempfile::tempdir().unwrap();
+        write_custom_python_pack(package.path(), "python-language");
+        let manager = PluginPackageManager::new(config.path());
+        manager.install_path(package.path()).await.unwrap();
+        let active = manager.active_packages().unwrap();
+        let python = &active[0].manifest.languages["python"];
+        assert_eq!(
+            python.grammar.as_ref().unwrap().builtin.as_deref(),
+            Some("rust")
+        );
     }
 
     #[tokio::test]

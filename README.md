@@ -199,10 +199,10 @@ The current release includes:
 - Normal, Insert, Visual, Visual Line, Visual Block, and Command modes with
   expanding Vim motion and editing compatibility
 - optional [Helix editing](#helix-editing), built in and off by default
-- tree-sitter highlighting for Rust, Markdown, JavaScript, TypeScript/TSX,
-  JSON, TOML, YAML, HTML, Bash, PowerShell, Lua, and Husk
+- tree-sitter highlighting for Rust, Python, Markdown, JavaScript, TypeScript/TSX,
+  JSON, TOML, YAML, HTML, Bash, Fish, PowerShell, Lua, and Husk
 - a first-party Husk language server plus built-in LSP defaults for Rust,
-  TypeScript/JavaScript, Markdown, JSON, TOML, YAML, and Lua
+  Python, Fish, TypeScript/JavaScript, Markdown, JSON, TOML, YAML, and Lua
 - command and keymap discovery, fuzzy files, buffer navigation, symbols,
   references, project search, and diagnostics
 - native Git gutter signs, hunk actions, and a full-screen workspace for
@@ -313,9 +313,13 @@ Markdown comes back. `gx` follows links to files, headings, and `file:line`
 references, `Ctrl-w x` keeps the document open beside what it links to, and
 `gT` toggles a task. See the [Markdown guide](docs/MARKDOWN.md).
 
+Python files and type stubs work out of the box. Red uses Pyright when
+`pyright-langserver` is on `PATH`. See [Python support](docs/LANGUAGES.md#python)
+for optional Black formatting and migration from the old pack.
+
 Add new highlighting, exact filenames, comment syntax, indentation, and language
 servers through a unified `[languages.<id>]` configuration or an installable
-language pack. Native Tree-sitter grammars require explicit digest-bound trust;
+language pack. External native Tree-sitter grammars require explicit digest-bound trust.
 `:languages reload` applies validated changes without restarting the editor.
 See the [language extensions guide](docs/LANGUAGES.md).
 

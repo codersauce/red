@@ -909,6 +909,7 @@ mod tests {
             "bash",
             "fish",
             "powershell",
+            "python",
             "lua",
             "html",
         ] {
@@ -1150,6 +1151,42 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(buffer.text_in_range(function.range), "return value;");
+    }
+
+    #[test]
+    fn python_selects_class_method_parameter_call_and_comment_without_a_pack() {
+        let buffer = Buffer::new(
+            Some("example.py".into()),
+            "class Greeter:\n    def greet(self, name):\n        # hello\n        print(name)\n"
+                .into(),
+        );
+        let mut service = SyntaxTextObjectService::new(Arc::new(LanguageRegistry::bundled()));
+        for (line, column, kind, expected) in [
+            (0, 6, SyntaxObjectKind::Class, "class Greeter:"),
+            (1, 8, SyntaxObjectKind::Function, "def greet(self, name):"),
+            (1, 21, SyntaxObjectKind::Parameter, "name"),
+            (2, 11, SyntaxObjectKind::Comment, "# hello"),
+            (3, 10, SyntaxObjectKind::Call, "print(name)"),
+        ] {
+            let selection = service
+                .select(
+                    &buffer,
+                    "python",
+                    TextPosition::new(line, column),
+                    kind,
+                    if kind == SyntaxObjectKind::Parameter {
+                        TextObjectScope::Inner
+                    } else {
+                        TextObjectScope::Around
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                buffer.text_in_range(selection.range).trim().lines().next(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

@@ -22,6 +22,12 @@ pub const DEFAULT_PLUGIN_CATALOG_URL: &str =
     "https://github.com/codersauce/red-language-packs/releases/download/catalog-v1/v1.json";
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 
+/// Older releases still use the official Python pack. A custom catalog can
+/// independently publish a package with the same id.
+pub(super) fn is_legacy_python_pack(url: &str, id: &PluginId) -> bool {
+    url == DEFAULT_PLUGIN_CATALOG_URL && id.as_str() == "python-language"
+}
+
 /// Returns the official catalog URL, allowing an explicit development override.
 #[must_use]
 pub fn catalog_url() -> String {
@@ -66,7 +72,15 @@ impl PluginCatalog {
             &format!("plugin catalog exceeds the {MAX_CATALOG_BYTES} byte safety limit"),
         )
         .await?;
-        Self::from_slice(&bytes)
+        Self::from_catalog_bytes(url, &bytes)
+    }
+
+    fn from_catalog_bytes(url: &str, bytes: &[u8]) -> Result<Self> {
+        let mut catalog = Self::from_slice(bytes)?;
+        catalog
+            .packages
+            .retain(|package| !is_legacy_python_pack(url, &package.id));
+        Ok(catalog)
     }
 
     /// Fetches the official catalog or the explicit development override.
@@ -281,6 +295,23 @@ mod tests {
         assert_eq!(catalog.packages.len(), 1);
         assert_eq!(catalog.packages[0].id.as_str(), "go-language");
         assert_eq!(catalog.packages[0].tier.label(), "Official");
+    }
+
+    #[test]
+    fn only_the_official_catalog_hides_the_legacy_python_pack() {
+        let mut value = valid_catalog();
+        let mut python = value["packages"][0].clone();
+        python["id"] = "python-language".into();
+        value["packages"].as_array_mut().unwrap().push(python);
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let official =
+            PluginCatalog::from_catalog_bytes(DEFAULT_PLUGIN_CATALOG_URL, &bytes).unwrap();
+        assert_eq!(official.packages.len(), 1);
+        assert_eq!(official.packages[0].id.as_str(), "go-language");
+        let custom =
+            PluginCatalog::from_catalog_bytes("https://github.com/example/catalog", &bytes)
+                .unwrap();
+        assert_eq!(custom.packages.len(), 2);
     }
 
     #[test]

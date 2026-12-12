@@ -159,12 +159,16 @@ impl Editor {
                     } else {
                         "enable"
                     };
-                    let mut actions = vec![plugin_manager_action_item(
-                        format!("update\t{id}"),
-                        "Check for updates",
-                        format!("Installed v{}", installed.version),
-                        "Update",
-                    )];
+                    let legacy_python = installed.is_legacy_python_pack();
+                    let mut actions = Vec::new();
+                    if !legacy_python {
+                        actions.push(plugin_manager_action_item(
+                            format!("update\t{id}"),
+                            "Check for updates",
+                            format!("Installed v{}", installed.version),
+                            "Update",
+                        ));
+                    }
                     actions.push(plugin_manager_action_item(
                         format!("{toggle}\t{id}"),
                         if installed.enabled {
@@ -172,7 +176,9 @@ impl Editor {
                         } else {
                             "Enable language pack"
                         },
-                        if installed.enabled {
+                        if legacy_python {
+                            "Python stays built in"
+                        } else if installed.enabled {
                             "Preserves files and saved data"
                         } else {
                             "Restore language support"
@@ -194,7 +200,11 @@ impl Editor {
                     actions.push(plugin_manager_action_item(
                         format!("remove\t{id}"),
                         "Remove language pack",
-                        "Saved data is preserved",
+                        if legacy_python {
+                            "Keep Python and remove the pack's Black settings"
+                        } else {
+                            "Saved data is preserved"
+                        },
                         "Delete",
                     ));
                     let status = format!(
