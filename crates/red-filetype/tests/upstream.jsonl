@@ -1,0 +1,2751 @@
+{"ft":"8th","path":"file.8th"}
+{"ft":"a2ps","path":"/etc/a2ps.cfg"}
+{"ft":"a2ps","path":"/etc/a2ps/file.cfg"}
+{"ft":"a2ps","path":"a2psrc"}
+{"ft":"a2ps","path":".a2psrc"}
+{"ft":"a2ps","path":"any/etc/a2ps.cfg"}
+{"ft":"a2ps","path":"any/etc/a2ps/file.cfg"}
+{"ft":"a65","path":"file.a65"}
+{"ft":"aap","path":"file.aap"}
+{"ft":"abap","path":"file.abap"}
+{"ft":"abc","path":"file.abc"}
+{"ft":"abel","path":"file.abl"}
+{"ft":"abnf","path":"file.abnf"}
+{"ft":"acedb","path":"file.wrm"}
+{"ft":"ada","path":"file.adb"}
+{"ft":"ada","path":"file.ads"}
+{"ft":"ada","path":"file.ada"}
+{"ft":"ada","path":"file.gpr"}
+{"ft":"ahdl","path":"file.tdf"}
+{"ft":"aidl","path":"file.aidl"}
+{"ft":"alsaconf","path":".asoundrc"}
+{"ft":"alsaconf","path":"/usr/share/alsa/alsa.conf"}
+{"ft":"alsaconf","path":"/etc/asound.conf"}
+{"ft":"alsaconf","path":"any/etc/asound.conf"}
+{"ft":"alsaconf","path":"any/usr/share/alsa/alsa.conf"}
+{"ft":"aml","path":"file.aml"}
+{"ft":"ampl","path":"file.run"}
+{"ft":"ant","path":"build.xml"}
+{"ft":"antlr4","path":"parser.g4"}
+{"ft":"apache","path":".htaccess"}
+{"ft":"apache","path":"/etc/httpd/file.conf"}
+{"ft":"apache","path":"/etc/apache2/sites-2/file.com"}
+{"ft":"apache","path":"/etc/apache2/some.config"}
+{"ft":"apache","path":"/etc/apache2/conf.file/conf"}
+{"ft":"apache","path":"/etc/apache2/mods-some/file"}
+{"ft":"apache","path":"/etc/apache2/sites-some/file"}
+{"ft":"apache","path":"/etc/httpd/conf.d/file.config"}
+{"ft":"apache","path":"/etc/apache2/conf.file/file"}
+{"ft":"apache","path":"/etc/apache2/file.conf"}
+{"ft":"apache","path":"/etc/apache2/file.conf-file"}
+{"ft":"apache","path":"/etc/apache2/mods-file/file"}
+{"ft":"apache","path":"/etc/apache2/sites-file/file"}
+{"ft":"apache","path":"/etc/apache2/sites-file/file.com"}
+{"ft":"apache","path":"/etc/httpd/conf.d/file.conf"}
+{"ft":"apache","path":"/etc/httpd/conf.d/file.conf-file"}
+{"ft":"apache","path":"access.conf"}
+{"ft":"apache","path":"access.conf-file"}
+{"ft":"apache","path":"any/etc/apache2/conf.file/file"}
+{"ft":"apache","path":"any/etc/apache2/file.conf"}
+{"ft":"apache","path":"any/etc/apache2/file.conf-file"}
+{"ft":"apache","path":"any/etc/apache2/mods-file/file"}
+{"ft":"apache","path":"any/etc/apache2/sites-file/file"}
+{"ft":"apache","path":"any/etc/apache2/sites-file/file.com"}
+{"ft":"apache","path":"any/etc/httpd/conf.d/file.conf"}
+{"ft":"apache","path":"any/etc/httpd/conf.d/file.conf-file"}
+{"ft":"apache","path":"any/etc/httpd/file.conf"}
+{"ft":"apache","path":"apache.conf"}
+{"ft":"apache","path":"apache.conf-file"}
+{"ft":"apache","path":"apache2.conf"}
+{"ft":"apache","path":"apache2.conf-file"}
+{"ft":"apache","path":"httpd.conf"}
+{"ft":"apache","path":"httpd.conf-file"}
+{"ft":"apache","path":"httpd-some.conf"}
+{"ft":"apache","path":"httpd-some.conf-file"}
+{"ft":"apache","path":"srm.conf"}
+{"ft":"apache","path":"srm.conf-file"}
+{"ft":"apache","path":"proxy-html.conf"}
+{"ft":"apache","path":"proxy-html.conf-file"}
+{"ft":"apache","path":"/etc/httpd/mods-some/file"}
+{"ft":"apache","path":"/etc/httpd/sites-some/file"}
+{"ft":"apache","path":"/etc/httpd/conf.file/conf"}
+{"ft":"apachestyle","path":"/etc/proftpd/file.config,/etc/proftpd/conf.file/file"}
+{"ft":"apachestyle","path":"/etc/proftpd/conf.file/file"}
+{"ft":"apachestyle","path":"/etc/proftpd/file.conf"}
+{"ft":"apachestyle","path":"/etc/proftpd/file.conf-file"}
+{"ft":"apachestyle","path":"any/etc/proftpd/conf.file/file"}
+{"ft":"apachestyle","path":"any/etc/proftpd/file.conf"}
+{"ft":"apachestyle","path":"any/etc/proftpd/file.conf-file"}
+{"ft":"apachestyle","path":"proftpd.conf"}
+{"ft":"apachestyle","path":"proftpd.conf-file"}
+{"ft":"apkbuild","path":"APKBUILD"}
+{"ft":"applescript","path":"file.scpt"}
+{"ft":"applescript","path":"file.applescript"}
+{"ft":"aptconf","path":"apt.conf"}
+{"ft":"aptconf","path":"/.aptitude/config"}
+{"ft":"aptconf","path":"any/.aptitude/config"}
+{"ft":"arch","path":".arch-inventory"}
+{"ft":"arch","path":"=tagging-method"}
+{"ft":"arduino","path":"file.ino"}
+{"ft":"arduino","path":"file.pde"}
+{"ft":"art","path":"file.art"}
+{"ft":"asciidoc","path":"file.asciidoc"}
+{"ft":"asciidoc","path":"file.adoc"}
+{"ft":"asm","path":"file.s"}
+{"ft":"asm","path":"file.S"}
+{"ft":"asm","path":"file.a"}
+{"ft":"asm","path":"file.A"}
+{"ft":"asn","path":"file.asn"}
+{"ft":"asn","path":"file.asn1"}
+{"ft":"asterisk","path":"asterisk/file.conf"}
+{"ft":"asterisk","path":"asterisk/file.conf-file"}
+{"ft":"asterisk","path":"some-asterisk/file.conf"}
+{"ft":"asterisk","path":"some-asterisk/file.conf-file"}
+{"ft":"astro","path":"file.astro"}
+{"ft":"asy","path":"file.asy"}
+{"ft":"atlas","path":"file.atl"}
+{"ft":"atlas","path":"file.as"}
+{"ft":"authzed","path":"schema.zed"}
+{"ft":"autohotkey","path":"file.ahk"}
+{"ft":"autoit","path":"file.au3"}
+{"ft":"automake","path":"GNUmakefile.am"}
+{"ft":"automake","path":"makefile.am"}
+{"ft":"automake","path":"Makefile.am"}
+{"ft":"autopkgtest","path":"/debian/tests/control"}
+{"ft":"autopkgtest","path":"any/debian/tests/control"}
+{"ft":"ave","path":"file.ave"}
+{"ft":"awk","path":"file.awk"}
+{"ft":"awk","path":"file.gawk"}
+{"ft":"b","path":"file.mch"}
+{"ft":"b","path":"file.ref"}
+{"ft":"b","path":"file.imp"}
+{"ft":"basic","path":"file.bas"}
+{"ft":"basic","path":"file.bi"}
+{"ft":"basic","path":"file.bm"}
+{"ft":"bass","path":"file.bass"}
+{"ft":"bc","path":"file.bc"}
+{"ft":"bdf","path":"file.bdf"}
+{"ft":"beancount","path":"file.beancount"}
+{"ft":"bib","path":"file.bib"}
+{"ft":"bicep","path":"file.bicep"}
+{"ft":"bicep-params","path":"file.bicepparam"}
+{"ft":"bindzone","path":"named.root"}
+{"ft":"bindzone","path":"/bind/db.file"}
+{"ft":"bindzone","path":"/named/db.file"}
+{"ft":"bindzone","path":"any/bind/db.file"}
+{"ft":"bindzone","path":"any/named/db.file"}
+{"ft":"bindzone","path":"foobar.zone"}
+{"ft":"bitbake","path":"file.bb"}
+{"ft":"bitbake","path":"file.bbappend"}
+{"ft":"bitbake","path":"file.bbclass"}
+{"ft":"bitbake","path":"build/conf/local.conf"}
+{"ft":"bitbake","path":"meta/conf/layer.conf"}
+{"ft":"bitbake","path":"build/conf/bbappend.conf"}
+{"ft":"bitbake","path":"meta-layer/conf/distro/foo.conf"}
+{"ft":"bitbake","path":"project-spec/configs/zynqmp-generic-xczu7ev.conf"}
+{"ft":"blade","path":"file.blade.php"}
+{"ft":"blank","path":"file.bl"}
+{"ft":"blueprint","path":"file.blp"}
+{"ft":"bp","path":"Android.bp"}
+{"ft":"bpftrace","path":"file.bt"}
+{"ft":"brighterscript","path":"file.bs"}
+{"ft":"brightscript","path":"file.brs"}
+{"ft":"bsdl","path":"file.bsd"}
+{"ft":"bsdl","path":"file.bsdl"}
+{"ft":"bst","path":"file.bst"}
+{"ft":"bzl","path":"file.bazel"}
+{"ft":"bzl","path":"file.bzl"}
+{"ft":"bzl","path":"file.bxl"}
+{"ft":"bzl","path":"WORKSPACE"}
+{"ft":"bzl","path":"WORKSPACE.bzlmod"}
+{"ft":"bzr","path":"bzr_log.any"}
+{"ft":"bzr","path":"bzr_log.file"}
+{"ft":"c","path":"enlightenment/file.cfg"}
+{"ft":"c","path":"file.qc"}
+{"ft":"c","path":"file.c"}
+{"ft":"c","path":"some-enlightenment/file.cfg"}
+{"ft":"c","path":"file.mdh"}
+{"ft":"c","path":"file.epro"}
+{"ft":"c3","path":"file.c3"}
+{"ft":"c3","path":"file.c3i"}
+{"ft":"c3","path":"file.c3t"}
+{"ft":"cabal","path":"file.cabal"}
+{"ft":"cabalconfig","path":"cabal.config"}
+{"ft":"cabalconfig","path":"${HOME}/.config/cabal/config"}
+{"ft":"cabalconfig","path":"${XDG_CONFIG_HOME}/cabal/config"}
+{"ft":"cabalproject","path":"cabal.project"}
+{"ft":"cabalproject","path":"cabal.project.local"}
+{"ft":"cairo","path":"file.cairo"}
+{"ft":"calendar","path":"calendar"}
+{"ft":"calendar","path":"/.calendar/file"}
+{"ft":"calendar","path":"/share/calendar/any/calendar.file"}
+{"ft":"calendar","path":"/share/calendar/calendar.file"}
+{"ft":"calendar","path":"any/share/calendar/any/calendar.file"}
+{"ft":"calendar","path":"any/share/calendar/calendar.file"}
+{"ft":"cangjie","path":"file.cj"}
+{"ft":"capnp","path":"file.capnp"}
+{"ft":"catalog","path":"catalog"}
+{"ft":"catalog","path":"sgml.catalogfile"}
+{"ft":"catalog","path":"sgml.catalog"}
+{"ft":"catalog","path":"sgml.catalog-file"}
+{"ft":"cdc","path":"file.cdc"}
+{"ft":"cdl","path":"file.cdl"}
+{"ft":"cdrdaoconf","path":"/etc/cdrdao.conf"}
+{"ft":"cdrdaoconf","path":"/etc/defaults/cdrdao"}
+{"ft":"cdrdaoconf","path":"/etc/default/cdrdao"}
+{"ft":"cdrdaoconf","path":".cdrdao"}
+{"ft":"cdrdaoconf","path":"any/etc/cdrdao.conf"}
+{"ft":"cdrdaoconf","path":"any/etc/default/cdrdao"}
+{"ft":"cdrdaoconf","path":"any/etc/defaults/cdrdao"}
+{"ft":"cdrtoc","path":"file.toc"}
+{"ft":"cedar","path":"file.cedar"}
+{"ft":"cel","path":"file.cel"}
+{"ft":"cf","path":"file.cfm"}
+{"ft":"cf","path":"file.cfi"}
+{"ft":"cf","path":"file.cfc"}
+{"ft":"cfengine","path":"cfengine.conf"}
+{"ft":"cfg","path":"file.hgrc"}
+{"ft":"cfg","path":"filehgrc"}
+{"ft":"cfg","path":"hgrc"}
+{"ft":"cfg","path":"some-hgrc"}
+{"ft":"cgdbrc","path":"cgdbrc"}
+{"ft":"ch","path":"file.chf"}
+{"ft":"chaiscript","path":"file.chai"}
+{"ft":"chaskell","path":"file.chs"}
+{"ft":"chatito","path":"file.chatito"}
+{"ft":"chill","path":"file..ch"}
+{"ft":"chordpro","path":"file.chopro"}
+{"ft":"chordpro","path":"file.crd"}
+{"ft":"chordpro","path":"file.cho"}
+{"ft":"chordpro","path":"file.crdpro"}
+{"ft":"chordpro","path":"file.chordpro"}
+{"ft":"chuck","path":"file.ck"}
+{"ft":"cl","path":"file.eni"}
+{"ft":"clean","path":"file.dcl"}
+{"ft":"clean","path":"file.icl"}
+{"ft":"clojure","path":"file.clj"}
+{"ft":"clojure","path":"file.cljs"}
+{"ft":"clojure","path":"file.cljx"}
+{"ft":"clojure","path":"file.cljc"}
+{"ft":"clojure","path":"init.trans"}
+{"ft":"clojure","path":"any/etc/translate-shell"}
+{"ft":"clojure","path":".trans"}
+{"ft":"cmake","path":"CMakeLists.txt"}
+{"ft":"cmake","path":"file.cmake"}
+{"ft":"cmake","path":"file.cmake.in"}
+{"ft":"cmakecache","path":"CMakeCache.txt"}
+{"ft":"cmod","path":"file.cmod"}
+{"ft":"cmusrc","path":"any/.cmus/autosave"}
+{"ft":"cmusrc","path":"any/.cmus/rc"}
+{"ft":"cmusrc","path":"any/.cmus/command-history"}
+{"ft":"cmusrc","path":"any/.cmus/file.theme"}
+{"ft":"cmusrc","path":"any/cmus/rc"}
+{"ft":"cmusrc","path":"any/cmus/file.theme"}
+{"ft":"cmusrc","path":"/.cmus/autosave"}
+{"ft":"cmusrc","path":"/.cmus/command-history"}
+{"ft":"cmusrc","path":"/.cmus/file.theme"}
+{"ft":"cmusrc","path":"/.cmus/rc"}
+{"ft":"cmusrc","path":"/cmus/file.theme"}
+{"ft":"cmusrc","path":"/cmus/rc"}
+{"ft":"cobol","path":"file.cbl"}
+{"ft":"cobol","path":"file.cob"}
+{"ft":"coco","path":"file.atg"}
+{"ft":"codeowners","path":"CODEOWNERS"}
+{"ft":"conaryrecipe","path":"file.recipe"}
+{"ft":"concerto","path":"file.cto"}
+{"ft":"conf","path":"auto.master"}
+{"ft":"conf","path":"file.conf"}
+{"ft":"conf","path":"texdoc.cnf"}
+{"ft":"conf","path":".x11vncrc"}
+{"ft":"conf","path":".chktexrc"}
+{"ft":"conf","path":".ripgreprc"}
+{"ft":"conf","path":"ripgreprc"}
+{"ft":"conf","path":"file.ctags"}
+{"ft":"config","path":"/etc/hostname.file"}
+{"ft":"config","path":"any/etc/hostname.file"}
+{"ft":"config","path":"configure.in"}
+{"ft":"config","path":"configure.ac"}
+{"ft":"config","path":"file.at"}
+{"ft":"config","path":"aclocal.m4"}
+{"ft":"confini","path":"pacman.conf"}
+{"ft":"confini","path":"paru.conf"}
+{"ft":"confini","path":"mpv.conf"}
+{"ft":"confini","path":"any/.aws/config"}
+{"ft":"confini","path":"any/.aws/credentials"}
+{"ft":"confini","path":"any/.aws/cli/alias"}
+{"ft":"confini","path":"file.nmconnection"}
+{"ft":"confini","path":"any/.gnuradio/grc.conf"}
+{"ft":"confini","path":"any/gnuradio/config.conf"}
+{"ft":"confini","path":"any/gnuradio/conf.d/modtool.conf"}
+{"ft":"context","path":"tex/context/any/file.tex"}
+{"ft":"context","path":"file.mkii"}
+{"ft":"context","path":"file.mkiv"}
+{"ft":"context","path":"file.mkvi"}
+{"ft":"context","path":"file.mkxl"}
+{"ft":"context","path":"file.mklx"}
+{"ft":"cook","path":"file.cook"}
+{"ft":"corn","path":"file.corn"}
+{"ft":"cpon","path":"file.cpon"}
+{"ft":"cpp","path":"file.cxx"}
+{"ft":"cpp","path":"file.c++"}
+{"ft":"cpp","path":"file.hh"}
+{"ft":"cpp","path":"file.hxx"}
+{"ft":"cpp","path":"file.hpp"}
+{"ft":"cpp","path":"file.ipp"}
+{"ft":"cpp","path":"file.ixx"}
+{"ft":"cpp","path":"file.moc"}
+{"ft":"cpp","path":"file.tcc"}
+{"ft":"cpp","path":"file.inl"}
+{"ft":"cpp","path":"file.tlh"}
+{"ft":"cpp","path":"file.cppm"}
+{"ft":"cpp","path":"file.ccm"}
+{"ft":"cpp","path":"file.cxxm"}
+{"ft":"cpp","path":"file.c++m"}
+{"ft":"cpp","path":"file.mpp"}
+{"ft":"cqlang","path":"file.cql"}
+{"ft":"crm","path":"file.crm"}
+{"ft":"crontab","path":"crontab"}
+{"ft":"crontab","path":"crontab.file"}
+{"ft":"crontab","path":"/etc/cron.d/file"}
+{"ft":"crontab","path":"any/etc/cron.d/file"}
+{"ft":"crystal","path":"file.cr"}
+{"ft":"cs","path":"file.cs"}
+{"ft":"cs","path":"file.csx"}
+{"ft":"cs","path":"file.cake"}
+{"ft":"csc","path":"file.csc"}
+{"ft":"csdl","path":"file.csdl"}
+{"ft":"csp","path":"file.csp"}
+{"ft":"csp","path":"file.fdr"}
+{"ft":"css","path":"file.css"}
+{"ft":"csv","path":"file.csv"}
+{"ft":"cterm","path":"file.con"}
+{"ft":"cucumber","path":"file.feature"}
+{"ft":"cuda","path":"file.cu"}
+{"ft":"cuda","path":"file.cuh"}
+{"ft":"cue","path":"file.cue"}
+{"ft":"cupl","path":"file.pld"}
+{"ft":"cuplsim","path":"file.si"}
+{"ft":"cvs","path":"cvs123"}
+{"ft":"cvsrc","path":".cvsrc"}
+{"ft":"cynpp","path":"file.cyn"}
+{"ft":"cypher","path":"file.cypher"}
+{"ft":"d","path":"file.d"}
+{"ft":"dafny","path":"file.dfy"}
+{"ft":"dart","path":"file.dart"}
+{"ft":"dart","path":"file.drt"}
+{"ft":"datascript","path":"file.ds"}
+{"ft":"dax","path":"file.dax"}
+{"ft":"dcd","path":"file.dcd"}
+{"ft":"deb822sources","path":"/etc/apt/sources.list.d/file.sources"}
+{"ft":"deb822sources","path":"any/etc/apt/sources.list.d/file.sources"}
+{"ft":"debchangelog","path":"changelog.Debian"}
+{"ft":"debchangelog","path":"changelog.dch"}
+{"ft":"debchangelog","path":"NEWS.Debian"}
+{"ft":"debchangelog","path":"NEWS.dch"}
+{"ft":"debchangelog","path":"/debian/changelog"}
+{"ft":"debcontrol","path":"/debian/control"}
+{"ft":"debcontrol","path":"any/debian/control"}
+{"ft":"debcontrol","path":"any/DEBIAN/control"}
+{"ft":"debcopyright","path":"/debian/copyright"}
+{"ft":"debcopyright","path":"any/debian/copyright"}
+{"ft":"debsources","path":"/etc/apt/sources.list"}
+{"ft":"debsources","path":"/etc/apt/sources.list.d/file.list"}
+{"ft":"debsources","path":"any/etc/apt/sources.list"}
+{"ft":"debsources","path":"any/etc/apt/sources.list.d/file.list"}
+{"ft":"def","path":"file.def"}
+{"ft":"denyhosts","path":"denyhosts.conf"}
+{"ft":"desc","path":"file.desc"}
+{"ft":"desktop","path":"file.desktop"}
+{"ft":"desktop","path":".directory"}
+{"ft":"desktop","path":"file.directory"}
+{"ft":"dhall","path":"file.dhall"}
+{"ft":"dictconf","path":"dict.conf"}
+{"ft":"dictconf","path":".dictrc"}
+{"ft":"dictdconf","path":"dictd.conf"}
+{"ft":"dictdconf","path":"dictdfile.conf"}
+{"ft":"dictdconf","path":"dictd-file.conf"}
+{"ft":"diff","path":"file.diff"}
+{"ft":"diff","path":"file.rej"}
+{"ft":"dircolors","path":".dir_colors"}
+{"ft":"dircolors","path":".dircolors"}
+{"ft":"dircolors","path":"/etc/DIR_COLORS"}
+{"ft":"dircolors","path":"any/etc/DIR_COLORS"}
+{"ft":"djot","path":"file.dj"}
+{"ft":"djot","path":"file.djot"}
+{"ft":"dnsmasq","path":"/etc/dnsmasq.conf"}
+{"ft":"dnsmasq","path":"/etc/dnsmasq.d/file"}
+{"ft":"dnsmasq","path":"any/etc/dnsmasq.conf"}
+{"ft":"dnsmasq","path":"any/etc/dnsmasq.d/file"}
+{"ft":"dockerfile","path":"Containerfile"}
+{"ft":"dockerfile","path":"Dockerfile"}
+{"ft":"dockerfile","path":"dockerfile"}
+{"ft":"dockerfile","path":"file.Dockerfile"}
+{"ft":"dockerfile","path":"file.dockerfile"}
+{"ft":"dockerfile","path":"Dockerfile.debian"}
+{"ft":"dockerfile","path":"Containerfile.something"}
+{"ft":"dosbatch","path":"file.bat"}
+{"ft":"dosini","path":"/etc/yum.conf"}
+{"ft":"dosini","path":"/etc/nfs.conf"}
+{"ft":"dosini","path":"/etc/nfsmount.conf"}
+{"ft":"dosini","path":"file.ini"}
+{"ft":"dosini","path":"npmrc"}
+{"ft":"dosini","path":".npmrc"}
+{"ft":"dosini","path":"php.ini"}
+{"ft":"dosini","path":"php.ini-5"}
+{"ft":"dosini","path":"php.ini-file"}
+{"ft":"dosini","path":"php-fpm.conf"}
+{"ft":"dosini","path":"php-fpm.conf.default"}
+{"ft":"dosini","path":"www.conf"}
+{"ft":"dosini","path":"www.conf.default"}
+{"ft":"dosini","path":"/etc/yum.repos.d/file"}
+{"ft":"dosini","path":"any/etc/yum.conf"}
+{"ft":"dosini","path":"any/etc/yum.repos.d/file"}
+{"ft":"dosini","path":"file.wrap"}
+{"ft":"dosini","path":"file.vbp"}
+{"ft":"dosini","path":"ja2.ini"}
+{"ft":"dosini","path":"JA2.INI"}
+{"ft":"dosini","path":"mimeapps.list"}
+{"ft":"dosini","path":"pip.conf"}
+{"ft":"dosini","path":"setup.cfg"}
+{"ft":"dosini","path":"pudb.cfg"}
+{"ft":"dosini","path":".coveragerc"}
+{"ft":"dosini","path":".pypirc"}
+{"ft":"dosini","path":".gitlint"}
+{"ft":"dosini","path":".oelint.cfg"}
+{"ft":"dosini","path":"pylintrc"}
+{"ft":"dosini","path":".pylintrc"}
+{"ft":"dosini","path":"/home/user/.config/bpython/config"}
+{"ft":"dosini","path":"/home/user/.config/mypy/config"}
+{"ft":"dosini","path":".wakatime.cfg"}
+{"ft":"dosini","path":".replyrc"}
+{"ft":"dosini","path":"psprint.conf"}
+{"ft":"dosini","path":"sofficerc"}
+{"ft":"dosini","path":"any/.config/lxqt/globalkeyshortcuts.conf"}
+{"ft":"dosini","path":"any/.config/screengrab/screengrab.conf"}
+{"ft":"dosini","path":"any/.local/share/flatpak/repo/config"}
+{"ft":"dosini","path":".alsoftrc"}
+{"ft":"dosini","path":"alsoft.conf"}
+{"ft":"dosini","path":"alsoft.ini"}
+{"ft":"dosini","path":"alsoftrc.sample"}
+{"ft":"dosini","path":"/etc/wireguard/wg0.conf"}
+{"ft":"dosini","path":".notmuch-config"}
+{"ft":"dosini","path":".notmuch-config.myprofile"}
+{"ft":"dosini","path":"~/.config/notmuch/myprofile/config"}
+{"ft":"dosini","path":"${XDG_CONFIG_HOME}/notmuch/myprofile/config"}
+{"ft":"dot","path":"file.dot"}
+{"ft":"dot","path":"file.gv"}
+{"ft":"dracula","path":"file.drac"}
+{"ft":"dracula","path":"file.drc"}
+{"ft":"dracula","path":"file.lvs"}
+{"ft":"dracula","path":"file.lpe"}
+{"ft":"dracula","path":"drac.file"}
+{"ft":"dtd","path":"file.dtd"}
+{"ft":"dtrace","path":"/usr/lib/dtrace/io.d"}
+{"ft":"dts","path":"file.dts"}
+{"ft":"dts","path":"file.dtsi"}
+{"ft":"dts","path":"file.dtso"}
+{"ft":"dts","path":"file.its"}
+{"ft":"dts","path":"file.keymap"}
+{"ft":"dts","path":"file.overlay"}
+{"ft":"dune","path":"jbuild"}
+{"ft":"dune","path":"dune"}
+{"ft":"dune","path":"dune-project"}
+{"ft":"dune","path":"dune-workspace"}
+{"ft":"dune","path":"dune-file"}
+{"ft":"dylan","path":"file.dylan"}
+{"ft":"dylanintr","path":"file.intr"}
+{"ft":"dylanlid","path":"file.lid"}
+{"ft":"earthfile","path":"Earthfile"}
+{"ft":"ecd","path":"file.ecd"}
+{"ft":"edif","path":"file.edf"}
+{"ft":"edif","path":"file.edif"}
+{"ft":"edif","path":"file.edo"}
+{"ft":"editorconfig","path":".editorconfig"}
+{"ft":"eelixir","path":"file.eex"}
+{"ft":"eelixir","path":"file.leex"}
+{"ft":"elinks","path":"elinks.conf"}
+{"ft":"elixir","path":"file.ex"}
+{"ft":"elixir","path":"file.exs"}
+{"ft":"elixir","path":"mix.lock"}
+{"ft":"elm","path":"file.elm"}
+{"ft":"elmfilt","path":"filter-rules"}
+{"ft":"elsa","path":"file.lc"}
+{"ft":"elvish","path":"file.elv"}
+{"ft":"env","path":".env"}
+{"ft":"env","path":".env.file"}
+{"ft":"env","path":"file.env"}
+{"ft":"epuppet","path":"file.epp"}
+{"ft":"erlang","path":"file.erl"}
+{"ft":"erlang","path":"file.hrl"}
+{"ft":"erlang","path":"file.yaws"}
+{"ft":"erlang","path":"file.app.src"}
+{"ft":"erlang","path":"rebar.config"}
+{"ft":"eruby","path":"file.erb"}
+{"ft":"eruby","path":"file.rhtml"}
+{"ft":"esdl","path":"file.esdl"}
+{"ft":"esmtprc","path":"anyesmtprc"}
+{"ft":"esmtprc","path":"esmtprc"}
+{"ft":"esmtprc","path":"some-esmtprc"}
+{"ft":"esqlc","path":"file.ec"}
+{"ft":"esqlc","path":"file.EC"}
+{"ft":"esterel","path":"file.strl"}
+{"ft":"eterm","path":"anyEterm/file.cfg"}
+{"ft":"eterm","path":"Eterm/file.cfg"}
+{"ft":"eterm","path":"some-Eterm/file.cfg"}
+{"ft":"execline","path":"/etc/s6-rc/run"}
+{"ft":"execline","path":"./s6-rc/src/dbus-srv/up"}
+{"ft":"execline","path":"/sbin/s6-shutdown"}
+{"ft":"exim","path":"exim.conf"}
+{"ft":"expect","path":"file.exp"}
+{"ft":"exports","path":"exports"}
+{"ft":"factor","path":"file.factor"}
+{"ft":"falcon","path":"file.fal"}
+{"ft":"fan","path":"file.fan"}
+{"ft":"fan","path":"file.fwt"}
+{"ft":"faust","path":"file.dsp"}
+{"ft":"faust","path":"file.lib"}
+{"ft":"fennel","path":"file.fnl"}
+{"ft":"fennel","path":".fennelrc"}
+{"ft":"fennel","path":"fennelrc"}
+{"ft":"fennel","path":"file.fnlm"}
+{"ft":"fetchmail","path":".fetchmailrc"}
+{"ft":"fga","path":"file.fga"}
+{"ft":"fgl","path":"file.4gl"}
+{"ft":"fgl","path":"file.4gh"}
+{"ft":"fgl","path":"file.m4gl"}
+{"ft":"firrtl","path":"file.fir"}
+{"ft":"fish","path":"file.fish"}
+{"ft":"flix","path":"file.flix"}
+{"ft":"fluent","path":"file.ftl"}
+{"ft":"focexec","path":"file.fex"}
+{"ft":"focexec","path":"file.focexec"}
+{"ft":"form","path":"file.frm"}
+{"ft":"forth","path":"file.ft"}
+{"ft":"forth","path":"file.fth"}
+{"ft":"forth","path":"file.4th"}
+{"ft":"fortran","path":"file.f"}
+{"ft":"fortran","path":"file.for"}
+{"ft":"fortran","path":"file.fortran"}
+{"ft":"fortran","path":"file.fpp"}
+{"ft":"fortran","path":"file.ftn"}
+{"ft":"fortran","path":"file.f77"}
+{"ft":"fortran","path":"file.f90"}
+{"ft":"fortran","path":"file.f95"}
+{"ft":"fortran","path":"file.f03"}
+{"ft":"fortran","path":"file.f08"}
+{"ft":"fpcmake","path":"file.fpc"}
+{"ft":"framescript","path":"file.fsl"}
+{"ft":"freebasic","path":"file.fb"}
+{"ft":"fsh","path":"file.fsh"}
+{"ft":"fsharp","path":"file.fs"}
+{"ft":"fsharp","path":"file.fsi"}
+{"ft":"fsharp","path":"file.fsx"}
+{"ft":"fstab","path":"fstab"}
+{"ft":"fstab","path":"mtab"}
+{"ft":"func","path":"file.fc"}
+{"ft":"fusion","path":"file.fusion"}
+{"ft":"fvwm","path":"/.fvwm/file"}
+{"ft":"fvwm","path":"any/.fvwm/file"}
+{"ft":"fvwm","path":".fvwmrc"}
+{"ft":"fvwm","path":"foo.fvwmrc"}
+{"ft":"fvwm","path":"fvwmrc.foo"}
+{"ft":"fvwm","path":".fvwm2rc"}
+{"ft":"fvwm","path":"foo.fvwm2rc"}
+{"ft":"fvwm","path":"fvwm2rc.foo"}
+{"ft":"fvwm","path":"foo.fvwm95.hook"}
+{"ft":"fvwm","path":"fvwm95.foo.hook"}
+{"ft":"fvwm2m4","path":".fvwm2rc.m4"}
+{"ft":"fvwm2m4","path":"foo.fvwm2rc.m4"}
+{"ft":"fvwm2m4","path":"fvwm2rc.foo.m4"}
+{"ft":"gdb","path":".gdbinit"}
+{"ft":"gdb","path":"gdbinit"}
+{"ft":"gdb","path":".cuda-gdbinit"}
+{"ft":"gdb","path":"cuda-gdbinit"}
+{"ft":"gdb","path":"file.gdb"}
+{"ft":"gdb","path":".config/gdbearlyinit"}
+{"ft":"gdb","path":".gdbearlyinit"}
+{"ft":"gdmo","path":"file.mo"}
+{"ft":"gdmo","path":"file.gdmo"}
+{"ft":"gdresource","path":"file.tscn"}
+{"ft":"gdresource","path":"file.tres"}
+{"ft":"gdscript","path":"file.gd"}
+{"ft":"gdshader","path":"file.gdshader"}
+{"ft":"gdshader","path":"file.shader"}
+{"ft":"gedcom","path":"file.ged"}
+{"ft":"gedcom","path":"lltxxxxx.txt"}
+{"ft":"gedcom","path":"/tmp/lltmp"}
+{"ft":"gedcom","path":"/tmp/lltmp-file"}
+{"ft":"gedcom","path":"any/tmp/lltmp"}
+{"ft":"gedcom","path":"any/tmp/lltmp-file"}
+{"ft":"gel","path":"file.gel"}
+{"ft":"gemtext","path":"file.gmi"}
+{"ft":"gemtext","path":"file.gemini"}
+{"ft":"gift","path":"file.gift"}
+{"ft":"gitattributes","path":"file.git/info/attributes"}
+{"ft":"gitattributes","path":".gitattributes"}
+{"ft":"gitattributes","path":"/.config/git/attributes"}
+{"ft":"gitattributes","path":"/etc/gitattributes"}
+{"ft":"gitattributes","path":"/usr/local/etc/gitattributes"}
+{"ft":"gitattributes","path":"some.git/info/attributes"}
+{"ft":"gitattributes","path":"${XDG_CONFIG_HOME}/git/attributes"}
+{"ft":"gitcommit","path":"COMMIT_EDITMSG"}
+{"ft":"gitcommit","path":"MERGE_MSG"}
+{"ft":"gitcommit","path":"TAG_EDITMSG"}
+{"ft":"gitcommit","path":"NOTES_EDITMSG"}
+{"ft":"gitcommit","path":"EDIT_DESCRIPTION"}
+{"ft":"gitconfig","path":"file.git/config"}
+{"ft":"gitconfig","path":"file.git/config.worktree"}
+{"ft":"gitconfig","path":"file.git/worktrees/x/config.worktree"}
+{"ft":"gitconfig","path":".gitconfig"}
+{"ft":"gitconfig","path":".gitmodules"}
+{"ft":"gitconfig","path":"file.git/modules//config"}
+{"ft":"gitconfig","path":"/.config/git/config"}
+{"ft":"gitconfig","path":"/etc/gitconfig"}
+{"ft":"gitconfig","path":"/usr/local/etc/gitconfig"}
+{"ft":"gitconfig","path":"/etc/gitconfig.d/file"}
+{"ft":"gitconfig","path":"any/etc/gitconfig.d/file"}
+{"ft":"gitconfig","path":"/.gitconfig.d/file"}
+{"ft":"gitconfig","path":"any/.config/git/config"}
+{"ft":"gitconfig","path":"any/.gitconfig.d/file"}
+{"ft":"gitconfig","path":"some.git/config"}
+{"ft":"gitconfig","path":"some.git/modules/any/config"}
+{"ft":"gitconfig","path":"${XDG_CONFIG_HOME}/git/config"}
+{"ft":"gitignore","path":"file.git/info/exclude"}
+{"ft":"gitignore","path":".gitignore"}
+{"ft":"gitignore","path":"/.config/git/ignore"}
+{"ft":"gitignore","path":"some.git/info/exclude"}
+{"ft":"gitignore","path":"${XDG_CONFIG_HOME}/git/ignore"}
+{"ft":"gitignore","path":".prettierignore"}
+{"ft":"gitignore","path":".fdignore"}
+{"ft":"gitignore","path":"/.config/fd/ignore"}
+{"ft":"gitignore","path":".ignore"}
+{"ft":"gitignore","path":".rgignore"}
+{"ft":"gitignore","path":".dockerignore"}
+{"ft":"gitignore","path":".containerignore"}
+{"ft":"gitignore","path":".npmignore"}
+{"ft":"gitignore","path":".vscodeignore"}
+{"ft":"gitolite","path":"gitolite.conf"}
+{"ft":"gitolite","path":"/gitolite-admin/conf/file"}
+{"ft":"gitolite","path":"any/gitolite-admin/conf/file"}
+{"ft":"gitrebase","path":"git-rebase-todo"}
+{"ft":"gitsendemail","path":".gitsendemail.msg.xxxxxx"}
+{"ft":"gkrellmrc","path":"gkrellmrc"}
+{"ft":"gkrellmrc","path":"gkrellmrc_x"}
+{"ft":"gleam","path":"file.gleam"}
+{"ft":"glsl","path":"file.glsl"}
+{"ft":"glsl","path":"file.vert"}
+{"ft":"glsl","path":"file.tesc"}
+{"ft":"glsl","path":"file.tese"}
+{"ft":"glsl","path":"file.geom"}
+{"ft":"glsl","path":"file.frag"}
+{"ft":"glsl","path":"file.comp"}
+{"ft":"glsl","path":"file.rgen"}
+{"ft":"glsl","path":"file.rmiss"}
+{"ft":"glsl","path":"file.rchit"}
+{"ft":"glsl","path":"file.rahit"}
+{"ft":"glsl","path":"file.rint"}
+{"ft":"glsl","path":"file.rcall"}
+{"ft":"gn","path":"file.gn"}
+{"ft":"gn","path":"file.gni"}
+{"ft":"gnash","path":"gnashrc"}
+{"ft":"gnash","path":".gnashrc"}
+{"ft":"gnash","path":"gnashpluginrc"}
+{"ft":"gnash","path":".gnashpluginrc"}
+{"ft":"gnuplot","path":"file.gpi"}
+{"ft":"gnuplot","path":".gnuplot"}
+{"ft":"gnuplot","path":"file.gnuplot"}
+{"ft":"gnuplot","path":".gnuplot_history"}
+{"ft":"go","path":"file.go"}
+{"ft":"goaccess","path":"goaccess.conf"}
+{"ft":"gomod","path":"go.mod"}
+{"ft":"gosum","path":"go.sum"}
+{"ft":"gosum","path":"go.work.sum"}
+{"ft":"gowork","path":"go.work"}
+{"ft":"gp","path":"file.gp"}
+{"ft":"gp","path":".gprc"}
+{"ft":"gpg","path":"/.gnupg/options"}
+{"ft":"gpg","path":"/.gnupg/gpg.conf"}
+{"ft":"gpg","path":"/usr/any/gnupg/options.skel"}
+{"ft":"gpg","path":"any/.gnupg/gpg.conf"}
+{"ft":"gpg","path":"any/.gnupg/options"}
+{"ft":"gpg","path":"any/usr/any/gnupg/options.skel"}
+{"ft":"grads","path":"file.gs"}
+{"ft":"graphql","path":"file.graphql"}
+{"ft":"graphql","path":"file.graphqls"}
+{"ft":"graphql","path":"file.gql"}
+{"ft":"gretl","path":"file.gretl"}
+{"ft":"groff","path":"file.groff"}
+{"ft":"groff","path":"file.mom"}
+{"ft":"groovy","path":"file.gradle"}
+{"ft":"groovy","path":"file.groovy"}
+{"ft":"groovy","path":"Jenkinsfile"}
+{"ft":"group","path":"any/etc/group"}
+{"ft":"group","path":"any/etc/group-"}
+{"ft":"group","path":"any/etc/group.edit"}
+{"ft":"group","path":"any/etc/gshadow"}
+{"ft":"group","path":"any/etc/gshadow-"}
+{"ft":"group","path":"any/etc/gshadow.edit"}
+{"ft":"group","path":"any/var/backups/group.bak"}
+{"ft":"group","path":"any/var/backups/gshadow.bak"}
+{"ft":"group","path":"/etc/group"}
+{"ft":"group","path":"/etc/group-"}
+{"ft":"group","path":"/etc/group.edit"}
+{"ft":"group","path":"/etc/gshadow"}
+{"ft":"group","path":"/etc/gshadow-"}
+{"ft":"group","path":"/etc/gshadow.edit"}
+{"ft":"group","path":"/var/backups/group.bak"}
+{"ft":"group","path":"/var/backups/gshadow.bak"}
+{"ft":"grub","path":"/boot/grub/menu.lst"}
+{"ft":"grub","path":"/boot/grub/grub.conf"}
+{"ft":"grub","path":"/etc/grub.conf"}
+{"ft":"grub","path":"any/boot/grub/grub.conf"}
+{"ft":"grub","path":"any/boot/grub/menu.lst"}
+{"ft":"grub","path":"any/etc/grub.conf"}
+{"ft":"gsp","path":"file.gsp"}
+{"ft":"gtkrc","path":".gtkrc"}
+{"ft":"gtkrc","path":"gtkrc"}
+{"ft":"gtkrc","path":".gtkrc-file"}
+{"ft":"gtkrc","path":"gtkrc-file"}
+{"ft":"gyp","path":"file.gyp"}
+{"ft":"gyp","path":"file.gypi"}
+{"ft":"hack","path":"file.hack"}
+{"ft":"hack","path":"file.hackpartial"}
+{"ft":"haml","path":"file.haml"}
+{"ft":"hamster","path":"file.hsm"}
+{"ft":"handlebars","path":"file.hbs"}
+{"ft":"hare","path":"file.ha"}
+{"ft":"haskell","path":"file.hs"}
+{"ft":"haskell","path":"file.hsc"}
+{"ft":"haskell","path":"file.hs-boot"}
+{"ft":"haskell","path":"file.hsig"}
+{"ft":"haskellpersistent","path":"file.persistentmodels"}
+{"ft":"haste","path":"file.ht"}
+{"ft":"hastepreproc","path":"file.htpp"}
+{"ft":"haxe","path":"file.hx"}
+{"ft":"hb","path":"file.hb"}
+{"ft":"hcl","path":"file.hcl"}
+{"ft":"heex","path":"file.heex"}
+{"ft":"hercules","path":"file.vc"}
+{"ft":"hercules","path":"file.ev"}
+{"ft":"hercules","path":"file.sum"}
+{"ft":"hercules","path":"file.errsum"}
+{"ft":"hex","path":"file.hex"}
+{"ft":"hex","path":"file.ihex"}
+{"ft":"hex","path":"file.ihe"}
+{"ft":"hex","path":"file.ihx"}
+{"ft":"hex","path":"file.int"}
+{"ft":"hex","path":"file.mcs"}
+{"ft":"hex","path":"file.h32"}
+{"ft":"hex","path":"file.h80"}
+{"ft":"hex","path":"file.h86"}
+{"ft":"hex","path":"file.a43"}
+{"ft":"hex","path":"file.a90"}
+{"ft":"hgcommit","path":"hg-editor-file.txt"}
+{"ft":"hjson","path":"file.hjson"}
+{"ft":"hlsplaylist","path":"file.m3u"}
+{"ft":"hlsplaylist","path":"file.m3u8"}
+{"ft":"hog","path":"file.hog"}
+{"ft":"hog","path":"snort.conf"}
+{"ft":"hog","path":"vision.conf"}
+{"ft":"hollywood","path":"file.hws"}
+{"ft":"hoon","path":"file.hoon"}
+{"ft":"hostconf","path":"/etc/host.conf"}
+{"ft":"hostconf","path":"any/etc/host.conf"}
+{"ft":"hostsaccess","path":"/etc/hosts.allow"}
+{"ft":"hostsaccess","path":"/etc/hosts.deny"}
+{"ft":"hostsaccess","path":"any/etc/hosts.allow"}
+{"ft":"hostsaccess","path":"any/etc/hosts.deny"}
+{"ft":"html","path":"file.html"}
+{"ft":"html","path":"file.htm"}
+{"ft":"html","path":"file.component.html"}
+{"ft":"htmlm4","path":"file.html.m4"}
+{"ft":"httest","path":"file.htt"}
+{"ft":"httest","path":"file.htb"}
+{"ft":"http","path":"file.http"}
+{"ft":"hurl","path":"file.hurl"}
+{"ft":"hy","path":"file.hy"}
+{"ft":"hy","path":".hy-history"}
+{"ft":"hylo","path":"file.hylo"}
+{"ft":"hyprlang","path":"hyprlock.conf"}
+{"ft":"hyprlang","path":"hyprland.conf"}
+{"ft":"hyprlang","path":"hypridle.conf"}
+{"ft":"hyprlang","path":"hyprpaper.conf"}
+{"ft":"hyprlang","path":"/hypr/foo.conf"}
+{"ft":"i3config","path":"/home/user/.i3/config"}
+{"ft":"i3config","path":"/home/user/.config/i3/config"}
+{"ft":"i3config","path":"/etc/i3/config"}
+{"ft":"i3config","path":"/etc/xdg/i3/config"}
+{"ft":"ibasic","path":"file.iba"}
+{"ft":"ibasic","path":"file.ibi"}
+{"ft":"icemenu","path":"/.icewm/menu"}
+{"ft":"icemenu","path":"any/.icewm/menu"}
+{"ft":"icon","path":"file.icn"}
+{"ft":"idris2","path":"file.idr"}
+{"ft":"indent","path":".indent.pro"}
+{"ft":"indent","path":"indentrc"}
+{"ft":"inform","path":"file.inf"}
+{"ft":"inform","path":"file.INF"}
+{"ft":"initng","path":"/etc/initng/any/file.i"}
+{"ft":"initng","path":"file.ii"}
+{"ft":"initng","path":"any/etc/initng/any/file.i"}
+{"ft":"inittab","path":"inittab"}
+{"ft":"inko","path":"file.inko"}
+{"ft":"ipfilter","path":"ipf.conf"}
+{"ft":"ipfilter","path":"ipf6.conf"}
+{"ft":"ipfilter","path":"ipf.rules"}
+{"ft":"ipkg","path":"file.ipkg"}
+{"ft":"iss","path":"file.iss"}
+{"ft":"ist","path":"file.ist"}
+{"ft":"ist","path":"file.mst"}
+{"ft":"j","path":"file.ijs"}
+{"ft":"jal","path":"file.jal"}
+{"ft":"jal","path":"file.JAL"}
+{"ft":"jam","path":"file.jpl"}
+{"ft":"jam","path":"file.jpr"}
+{"ft":"jam","path":"JAM-file.file"}
+{"ft":"jam","path":"JAM.file"}
+{"ft":"jam","path":"Prl-file.file"}
+{"ft":"jam","path":"Prl.file"}
+{"ft":"janet","path":"file.janet"}
+{"ft":"java","path":"file.java"}
+{"ft":"java","path":"file.jav"}
+{"ft":"java","path":"file.jsh"}
+{"ft":"javacc","path":"file.jj"}
+{"ft":"javacc","path":"file.jjt"}
+{"ft":"javascript","path":"file.js"}
+{"ft":"javascript","path":"file.jsm"}
+{"ft":"javascript","path":"file.javascript"}
+{"ft":"javascript","path":"file.es"}
+{"ft":"javascript","path":"file.mjs"}
+{"ft":"javascript","path":"file.cjs"}
+{"ft":"javascript","path":".node_repl_history"}
+{"ft":"javascript","path":".bun_repl_history"}
+{"ft":"javascript","path":"deno_history.txt"}
+{"ft":"javascript.glimmer","path":"file.gjs"}
+{"ft":"javascriptreact","path":"file.jsx"}
+{"ft":"jess","path":"file.clp"}
+{"ft":"jgraph","path":"file.jgr"}
+{"ft":"jinja","path":"file.jinja"}
+{"ft":"jjdescription","path":"file.jjdescription"}
+{"ft":"jovial","path":"file.jov"}
+{"ft":"jovial","path":"file.j73"}
+{"ft":"jovial","path":"file.jovial"}
+{"ft":"jproperties","path":"file.properties"}
+{"ft":"jproperties","path":"file.properties_xx"}
+{"ft":"jproperties","path":"file.properties_xx_xx"}
+{"ft":"jproperties","path":"some.properties_xx_xx_file"}
+{"ft":"jproperties","path":"org.eclipse.xyz.prefs"}
+{"ft":"jq","path":"file.jq"}
+{"ft":"json","path":"file.json"}
+{"ft":"json","path":"file.jsonp"}
+{"ft":"json","path":"file.json-patch"}
+{"ft":"json","path":"file.geojson"}
+{"ft":"json","path":"file.webmanifest"}
+{"ft":"json","path":"Pipfile.lock"}
+{"ft":"json","path":"file.ipynb"}
+{"ft":"json","path":"file.jupyterlab-settings"}
+{"ft":"json","path":"file.cps"}
+{"ft":"json","path":".prettierrc"}
+{"ft":"json","path":".firebaserc"}
+{"ft":"json","path":".stylelintrc"}
+{"ft":"json","path":".lintstagedrc"}
+{"ft":"json","path":"file.slnf"}
+{"ft":"json","path":"file.sublime-project"}
+{"ft":"json","path":"file.sublime-settings"}
+{"ft":"json","path":"file.sublime-workspace"}
+{"ft":"json","path":"file.bd"}
+{"ft":"json","path":"file.bda"}
+{"ft":"json","path":"file.xci"}
+{"ft":"json","path":"flake.lock"}
+{"ft":"json","path":"pack.mcmeta"}
+{"ft":"json","path":"deno.lock"}
+{"ft":"json","path":".swcrc"}
+{"ft":"json","path":"composer.lock"}
+{"ft":"json","path":"symfony.lock"}
+{"ft":"json5","path":"file.json5"}
+{"ft":"jsonc","path":"file.jsonc"}
+{"ft":"jsonc","path":".babelrc"}
+{"ft":"jsonc","path":".eslintrc"}
+{"ft":"jsonc","path":".jsfmtrc"}
+{"ft":"jsonc","path":".jshintrc"}
+{"ft":"jsonc","path":".jscsrc"}
+{"ft":"jsonc","path":".vsconfig"}
+{"ft":"jsonc","path":".hintrc"}
+{"ft":"jsonc","path":".swrc"}
+{"ft":"jsonc","path":"jsconfig.json"}
+{"ft":"jsonc","path":"tsconfig.json"}
+{"ft":"jsonc","path":"tsconfig.test.json"}
+{"ft":"jsonc","path":"tsconfig-test.json"}
+{"ft":"jsonc","path":".luaurc"}
+{"ft":"jsonc","path":"bun.lock"}
+{"ft":"jsonc","path":"${HOME}/.config/VSCodium/User/settings.json"}
+{"ft":"jsonc","path":"/home/user/.config/waybar/config"}
+{"ft":"jsonl","path":"file.jsonl"}
+{"ft":"jsonnet","path":"file.jsonnet"}
+{"ft":"jsonnet","path":"file.libsonnet"}
+{"ft":"jsp","path":"file.jsp"}
+{"ft":"julia","path":"file.jl"}
+{"ft":"just","path":"justfile"}
+{"ft":"just","path":"Justfile"}
+{"ft":"just","path":".justfile"}
+{"ft":"just","path":"config.just"}
+{"ft":"karel","path":"file.kl"}
+{"ft":"karel","path":"file.KL"}
+{"ft":"kconfig","path":"Kconfig"}
+{"ft":"kconfig","path":"Kconfig.debug"}
+{"ft":"kconfig","path":"Kconfig.file"}
+{"ft":"kconfig","path":"Config.in"}
+{"ft":"kconfig","path":"Config.in.host"}
+{"ft":"kdl","path":"file.kdl"}
+{"ft":"kerml","path":"file.kerml"}
+{"ft":"kitty","path":"kitty.conf"}
+{"ft":"kitty","path":"~/.config/kitty/colorscheme.conf"}
+{"ft":"kivy","path":"file.kv"}
+{"ft":"kix","path":"file.kix"}
+{"ft":"koka","path":"file.kk"}
+{"ft":"kos","path":"file.kos"}
+{"ft":"kotlin","path":"file.kt"}
+{"ft":"kotlin","path":"file.ktm"}
+{"ft":"kotlin","path":"file.kts"}
+{"ft":"krl","path":"file.sub"}
+{"ft":"krl","path":"file.Sub"}
+{"ft":"krl","path":"file.SUB"}
+{"ft":"kscript","path":"file.ks"}
+{"ft":"kwt","path":"file.k"}
+{"ft":"lace","path":"file.ace"}
+{"ft":"lace","path":"file.ACE"}
+{"ft":"lalrpop","path":"file.lalrpop"}
+{"ft":"latte","path":"file.latte"}
+{"ft":"latte","path":"file.lte"}
+{"ft":"ld","path":"file.ld"}
+{"ft":"ld","path":"any/usr/lib/aarch64-xilinx-linux/ldscripts/aarch64elf32b.x"}
+{"ft":"ldapconf","path":"ldap.conf"}
+{"ft":"ldapconf","path":".ldaprc"}
+{"ft":"ldapconf","path":"ldaprc"}
+{"ft":"ldif","path":"file.ldif"}
+{"ft":"lean","path":"file.lean"}
+{"ft":"ledger","path":"file.ldg"}
+{"ft":"ledger","path":"file.ledger"}
+{"ft":"ledger","path":"file.journal"}
+{"ft":"leex","path":"file.xrl"}
+{"ft":"leo","path":"file.leo"}
+{"ft":"less","path":"file.less"}
+{"ft":"lex","path":"file.lex"}
+{"ft":"lex","path":"file.l"}
+{"ft":"lex","path":"file.lxx"}
+{"ft":"lex","path":"file.l++"}
+{"ft":"lf","path":"lfrc"}
+{"ft":"lftp","path":"lftp.conf"}
+{"ft":"lftp","path":".lftprc"}
+{"ft":"lftp","path":"anylftp/rc"}
+{"ft":"lftp","path":"lftp/rc"}
+{"ft":"lftp","path":"some-lftp/rc"}
+{"ft":"lhaskell","path":"file.lhs"}
+{"ft":"libao","path":"/etc/libao.conf"}
+{"ft":"libao","path":"/.libao"}
+{"ft":"libao","path":"any/.libao"}
+{"ft":"libao","path":"any/etc/libao.conf"}
+{"ft":"lidris2","path":"file.lidr"}
+{"ft":"lifelines","path":"file.ll"}
+{"ft":"lilo","path":"lilo.conf"}
+{"ft":"lilo","path":"lilo.conf-file"}
+{"ft":"lilypond","path":"file.ly"}
+{"ft":"lilypond","path":"file.ily"}
+{"ft":"limits","path":"/etc/limits"}
+{"ft":"limits","path":"/etc/anylimits.conf"}
+{"ft":"limits","path":"/etc/anylimits.d/file.conf"}
+{"ft":"limits","path":"/etc/limits.conf"}
+{"ft":"limits","path":"/etc/limits.d/file.conf"}
+{"ft":"limits","path":"/etc/some-limits.conf"}
+{"ft":"limits","path":"/etc/some-limits.d/file.conf"}
+{"ft":"limits","path":"any/etc/limits"}
+{"ft":"limits","path":"any/etc/limits.conf"}
+{"ft":"limits","path":"any/etc/limits.d/file.conf"}
+{"ft":"limits","path":"any/etc/some-limits.conf"}
+{"ft":"limits","path":"any/etc/some-limits.d/file.conf"}
+{"ft":"liquid","path":"file.liquid"}
+{"ft":"liquidsoap","path":"file.liq"}
+{"ft":"lisp","path":"file.lsp"}
+{"ft":"lisp","path":"file.lisp"}
+{"ft":"lisp","path":"file.asd"}
+{"ft":"lisp","path":"file.el"}
+{"ft":"lisp","path":".emacs"}
+{"ft":"lisp","path":".sawfishrc"}
+{"ft":"lisp","path":"sbclrc"}
+{"ft":"lisp","path":".sbclrc"}
+{"ft":"lite","path":"file.lite"}
+{"ft":"lite","path":"file.lt"}
+{"ft":"litestep","path":"/LiteStep/any/file.rc"}
+{"ft":"litestep","path":"any/LiteStep/any/file.rc"}
+{"ft":"livebook","path":"file.livemd"}
+{"ft":"logcheck","path":"/etc/logcheck/file.d-some/file"}
+{"ft":"logcheck","path":"/etc/logcheck/file.d/file"}
+{"ft":"logcheck","path":"any/etc/logcheck/file.d-some/file"}
+{"ft":"logcheck","path":"any/etc/logcheck/file.d/file"}
+{"ft":"loginaccess","path":"/etc/login.access"}
+{"ft":"loginaccess","path":"any/etc/login.access"}
+{"ft":"logindefs","path":"/etc/login.defs"}
+{"ft":"logindefs","path":"any/etc/login.defs"}
+{"ft":"logtalk","path":"file.lgt"}
+{"ft":"lotos","path":"file.lot"}
+{"ft":"lotos","path":"file.lotos"}
+{"ft":"lout","path":"file.lou"}
+{"ft":"lout","path":"file.lout"}
+{"ft":"lpc","path":"file.lpc"}
+{"ft":"lpc","path":"file.ulpc"}
+{"ft":"lsl","path":"file.lsl"}
+{"ft":"lss","path":"file.lss"}
+{"ft":"lua","path":"file.lua"}
+{"ft":"lua","path":"file.tlu"}
+{"ft":"lua","path":"file.rockspec"}
+{"ft":"lua","path":"file.nse"}
+{"ft":"lua","path":".lua_history"}
+{"ft":"lua","path":".luacheckrc"}
+{"ft":"lua","path":".busted"}
+{"ft":"lua","path":"rock_manifest"}
+{"ft":"lua","path":"config.ld"}
+{"ft":"luau","path":"file.luau"}
+{"ft":"lynx","path":"lynx.cfg"}
+{"ft":"lyrics","path":"file.lrc"}
+{"ft":"m17ndb","path":"any/m17n/file.ali"}
+{"ft":"m17ndb","path":"any/m17n/file.cs"}
+{"ft":"m17ndb","path":"any/m17n/file.dir"}
+{"ft":"m17ndb","path":"any/m17n/file.flt"}
+{"ft":"m17ndb","path":"any/m17n/file.fst"}
+{"ft":"m17ndb","path":"any/m17n/file.lnm"}
+{"ft":"m17ndb","path":"any/m17n/file.mic"}
+{"ft":"m17ndb","path":"any/m17n/file.mim"}
+{"ft":"m17ndb","path":"any/m17n/file.tbl"}
+{"ft":"m17ndb","path":"any/.m17n.d/file.ali"}
+{"ft":"m17ndb","path":"any/.m17n.d/file.cs"}
+{"ft":"m17ndb","path":"any/.m17n.d/file.dir"}
+{"ft":"m17ndb","path":"any/.m17n.d/file.flt"}
+{"ft":"m17ndb","path":"any/.m17n.d/file.fst"}
+{"ft":"m17ndb","path":"any/.m17n.d/file.lnm"}
+{"ft":"m17ndb","path":"any/.m17n.d/file.mic"}
+{"ft":"m17ndb","path":"any/.m17n.d/file.mim"}
+{"ft":"m17ndb","path":"any/.m17n.d/file.tbl"}
+{"ft":"m17ndb","path":"any/m17n-db/file.ali"}
+{"ft":"m17ndb","path":"any/m17n-db/file.cs"}
+{"ft":"m17ndb","path":"any/m17n-db/file.dir"}
+{"ft":"m17ndb","path":"any/m17n-db/FLT/file.flt"}
+{"ft":"m17ndb","path":"any/m17n-db/file.fst"}
+{"ft":"m17ndb","path":"any/m17n-db/LANGDATA/file.lnm"}
+{"ft":"m17ndb","path":"any/m17n-db/file.mic"}
+{"ft":"m17ndb","path":"any/m17n-db/MIM/file.mim"}
+{"ft":"m17ndb","path":"any/m17n-db/file.tbl"}
+{"ft":"m3build","path":"m3makefile"}
+{"ft":"m3build","path":"m3overrides"}
+{"ft":"m3quake","path":"file.quake"}
+{"ft":"m3quake","path":"cm3.cfg"}
+{"ft":"m4","path":".m4_history"}
+{"ft":"mail","path":"snd.123"}
+{"ft":"mail","path":".letter"}
+{"ft":"mail","path":".letter.123"}
+{"ft":"mail","path":".followup"}
+{"ft":"mail","path":".article"}
+{"ft":"mail","path":".article.123"}
+{"ft":"mail","path":"pico.123"}
+{"ft":"mail","path":"mutt-xx-xxx"}
+{"ft":"mail","path":"muttng-xx-xxx"}
+{"ft":"mail","path":"ae123.txt"}
+{"ft":"mail","path":"file.eml"}
+{"ft":"mail","path":"reportbug-file"}
+{"ft":"mailaliases","path":"/etc/mail/aliases"}
+{"ft":"mailaliases","path":"/etc/aliases"}
+{"ft":"mailaliases","path":"any/etc/aliases"}
+{"ft":"mailaliases","path":"any/etc/mail/aliases"}
+{"ft":"mailcap","path":".mailcap"}
+{"ft":"mailcap","path":"mailcap"}
+{"ft":"make","path":"file.mk"}
+{"ft":"make","path":"file.mak"}
+{"ft":"make","path":"makefile"}
+{"ft":"make","path":"Makefile"}
+{"ft":"make","path":"makefile-file"}
+{"ft":"make","path":"Makefile-file"}
+{"ft":"make","path":"some-makefile"}
+{"ft":"make","path":"some-Makefile"}
+{"ft":"make","path":"Kbuild"}
+{"ft":"mallard","path":"file.page"}
+{"ft":"manconf","path":"/etc/man.conf"}
+{"ft":"manconf","path":"man.config"}
+{"ft":"manconf","path":"any/etc/man.conf"}
+{"ft":"maple","path":"file.mv"}
+{"ft":"maple","path":"file.mpl"}
+{"ft":"maple","path":"file.mws"}
+{"ft":"markdown","path":"file.markdown"}
+{"ft":"markdown","path":"file.mdown"}
+{"ft":"markdown","path":"file.mkd"}
+{"ft":"markdown","path":"file.mkdn"}
+{"ft":"markdown","path":"file.mdwn"}
+{"ft":"markdown","path":"file.md"}
+{"ft":"masm","path":"file.masm"}
+{"ft":"mason","path":"file.mason"}
+{"ft":"mason","path":"file.mhtml"}
+{"ft":"master","path":"file.mas"}
+{"ft":"master","path":"file.master"}
+{"ft":"matlab","path":"file.m"}
+{"ft":"maxima","path":"file.demo"}
+{"ft":"maxima","path":"file.dmt"}
+{"ft":"maxima","path":"file.dm1"}
+{"ft":"maxima","path":"file.dm2"}
+{"ft":"maxima","path":"file.dm3"}
+{"ft":"maxima","path":"file.wxm"}
+{"ft":"maxima","path":"maxima-init.mac"}
+{"ft":"mbsync","path":".mbsyncrc"}
+{"ft":"mbsync","path":"file.mbsyncrc"}
+{"ft":"mbsync","path":"isyncrc"}
+{"ft":"mediawiki","path":"file.mw"}
+{"ft":"mediawiki","path":"file.wiki"}
+{"ft":"mel","path":"file.mel"}
+{"ft":"mermaid","path":"file.mmd"}
+{"ft":"mermaid","path":"file.mmdc"}
+{"ft":"mermaid","path":"file.mermaid"}
+{"ft":"meson","path":"meson.build"}
+{"ft":"meson","path":"meson.options"}
+{"ft":"meson","path":"meson_options.txt"}
+{"ft":"messages","path":"/log/auth"}
+{"ft":"messages","path":"/log/cron"}
+{"ft":"messages","path":"/log/daemon"}
+{"ft":"messages","path":"/log/debug"}
+{"ft":"messages","path":"/log/kern"}
+{"ft":"messages","path":"/log/lpr"}
+{"ft":"messages","path":"/log/mail"}
+{"ft":"messages","path":"/log/messages"}
+{"ft":"messages","path":"/log/news/news"}
+{"ft":"messages","path":"/log/syslog"}
+{"ft":"messages","path":"/log/user"}
+{"ft":"messages","path":"/log/auth.log"}
+{"ft":"messages","path":"/log/cron.log"}
+{"ft":"messages","path":"/log/daemon.log"}
+{"ft":"messages","path":"/log/debug.log"}
+{"ft":"messages","path":"/log/kern.log"}
+{"ft":"messages","path":"/log/lpr.log"}
+{"ft":"messages","path":"/log/mail.log"}
+{"ft":"messages","path":"/log/messages.log"}
+{"ft":"messages","path":"/log/news/news.log"}
+{"ft":"messages","path":"/log/syslog.log"}
+{"ft":"messages","path":"/log/user.log"}
+{"ft":"messages","path":"/log/auth.err"}
+{"ft":"messages","path":"/log/cron.err"}
+{"ft":"messages","path":"/log/daemon.err"}
+{"ft":"messages","path":"/log/debug.err"}
+{"ft":"messages","path":"/log/kern.err"}
+{"ft":"messages","path":"/log/lpr.err"}
+{"ft":"messages","path":"/log/mail.err"}
+{"ft":"messages","path":"/log/messages.err"}
+{"ft":"messages","path":"/log/news/news.err"}
+{"ft":"messages","path":"/log/syslog.err"}
+{"ft":"messages","path":"/log/user.err"}
+{"ft":"messages","path":"/log/auth.info"}
+{"ft":"messages","path":"/log/cron.info"}
+{"ft":"messages","path":"/log/daemon.info"}
+{"ft":"messages","path":"/log/debug.info"}
+{"ft":"messages","path":"/log/kern.info"}
+{"ft":"messages","path":"/log/lpr.info"}
+{"ft":"messages","path":"/log/mail.info"}
+{"ft":"messages","path":"/log/messages.info"}
+{"ft":"messages","path":"/log/news/news.info"}
+{"ft":"messages","path":"/log/syslog.info"}
+{"ft":"messages","path":"/log/user.info"}
+{"ft":"messages","path":"/log/auth.warn"}
+{"ft":"messages","path":"/log/cron.warn"}
+{"ft":"messages","path":"/log/daemon.warn"}
+{"ft":"messages","path":"/log/debug.warn"}
+{"ft":"messages","path":"/log/kern.warn"}
+{"ft":"messages","path":"/log/lpr.warn"}
+{"ft":"messages","path":"/log/mail.warn"}
+{"ft":"messages","path":"/log/messages.warn"}
+{"ft":"messages","path":"/log/news/news.warn"}
+{"ft":"messages","path":"/log/syslog.warn"}
+{"ft":"messages","path":"/log/user.warn"}
+{"ft":"messages","path":"/log/auth.crit"}
+{"ft":"messages","path":"/log/cron.crit"}
+{"ft":"messages","path":"/log/daemon.crit"}
+{"ft":"messages","path":"/log/debug.crit"}
+{"ft":"messages","path":"/log/kern.crit"}
+{"ft":"messages","path":"/log/lpr.crit"}
+{"ft":"messages","path":"/log/mail.crit"}
+{"ft":"messages","path":"/log/messages.crit"}
+{"ft":"messages","path":"/log/news/news.crit"}
+{"ft":"messages","path":"/log/syslog.crit"}
+{"ft":"messages","path":"/log/user.crit"}
+{"ft":"messages","path":"/log/auth.notice"}
+{"ft":"messages","path":"/log/cron.notice"}
+{"ft":"messages","path":"/log/daemon.notice"}
+{"ft":"messages","path":"/log/debug.notice"}
+{"ft":"messages","path":"/log/kern.notice"}
+{"ft":"messages","path":"/log/lpr.notice"}
+{"ft":"messages","path":"/log/mail.notice"}
+{"ft":"messages","path":"/log/messages.notice"}
+{"ft":"messages","path":"/log/news/news.notice"}
+{"ft":"messages","path":"/log/syslog.notice"}
+{"ft":"messages","path":"/log/user.notice"}
+{"ft":"mf","path":"file.mf"}
+{"ft":"mgl","path":"file.mgl"}
+{"ft":"mgp","path":"file.mgp"}
+{"ft":"mib","path":"file.mib"}
+{"ft":"mib","path":"file.my"}
+{"ft":"mix","path":"file.mix"}
+{"ft":"mix","path":"file.mixal"}
+{"ft":"mlir","path":"file.mlir"}
+{"ft":"mma","path":"file.nb"}
+{"ft":"mma","path":"file.wl"}
+{"ft":"mmp","path":"file.mmp"}
+{"ft":"modconf","path":"/etc/modules.conf"}
+{"ft":"modconf","path":"/etc/modules"}
+{"ft":"modconf","path":"/etc/conf.modules"}
+{"ft":"modconf","path":"/etc/modprobe.file"}
+{"ft":"modconf","path":"any/etc/conf.modules"}
+{"ft":"modconf","path":"any/etc/modprobe.file"}
+{"ft":"modconf","path":"any/etc/modules"}
+{"ft":"modconf","path":"any/etc/modules.conf"}
+{"ft":"modula3","path":"file.m3"}
+{"ft":"modula3","path":"file.mg"}
+{"ft":"modula3","path":"file.i3"}
+{"ft":"modula3","path":"file.ig"}
+{"ft":"modula3","path":"file.lm3"}
+{"ft":"mojo","path":"file.mojo"}
+{"ft":"mojo","path":"file.\ud83d\udd25"}
+{"ft":"monk","path":"file.isc"}
+{"ft":"monk","path":"file.monk"}
+{"ft":"monk","path":"file.ssc"}
+{"ft":"monk","path":"file.tsc"}
+{"ft":"moo","path":"file.moo"}
+{"ft":"moonscript","path":"file.moon"}
+{"ft":"move","path":"file.move"}
+{"ft":"mp","path":"file.mp"}
+{"ft":"mp","path":"file.mpxl"}
+{"ft":"mp","path":"file.mpiv"}
+{"ft":"mp","path":"file.mpvi"}
+{"ft":"mplayerconf","path":"mplayer.conf"}
+{"ft":"mplayerconf","path":"/.mplayer/config"}
+{"ft":"mplayerconf","path":"any/.mplayer/config"}
+{"ft":"mrxvtrc","path":"mrxvtrc"}
+{"ft":"mrxvtrc","path":".mrxvtrc"}
+{"ft":"msidl","path":"file.odl"}
+{"ft":"msidl","path":"file.mof"}
+{"ft":"msmtp","path":".msmtprc"}
+{"ft":"msql","path":"file.msql"}
+{"ft":"mss","path":"file.mss"}
+{"ft":"mupad","path":"file.mu"}
+{"ft":"mush","path":"file.mush"}
+{"ft":"mustache","path":"file.mustache"}
+{"ft":"muttrc","path":"Muttngrc"}
+{"ft":"muttrc","path":"Muttrc"}
+{"ft":"muttrc","path":".muttngrc"}
+{"ft":"muttrc","path":".muttngrc-file"}
+{"ft":"muttrc","path":".muttrc"}
+{"ft":"muttrc","path":".muttrc-file"}
+{"ft":"muttrc","path":"/.mutt/muttngrc"}
+{"ft":"muttrc","path":"/.mutt/muttngrc-file"}
+{"ft":"muttrc","path":"/.mutt/muttrc"}
+{"ft":"muttrc","path":"/.mutt/muttrc-file"}
+{"ft":"muttrc","path":"/.muttng/muttngrc"}
+{"ft":"muttrc","path":"/.muttng/muttngrc-file"}
+{"ft":"muttrc","path":"/.muttng/muttrc"}
+{"ft":"muttrc","path":"/.muttng/muttrc-file"}
+{"ft":"muttrc","path":"/etc/Muttrc.d/file"}
+{"ft":"muttrc","path":"/etc/Muttrc.d/file.rc"}
+{"ft":"muttrc","path":"Muttngrc-file"}
+{"ft":"muttrc","path":"Muttrc-file"}
+{"ft":"muttrc","path":"any/.mutt/muttngrc"}
+{"ft":"muttrc","path":"any/.mutt/muttngrc-file"}
+{"ft":"muttrc","path":"any/.mutt/muttrc"}
+{"ft":"muttrc","path":"any/.mutt/muttrc-file"}
+{"ft":"muttrc","path":"any/.muttng/muttngrc"}
+{"ft":"muttrc","path":"any/.muttng/muttngrc-file"}
+{"ft":"muttrc","path":"any/.muttng/muttrc"}
+{"ft":"muttrc","path":"any/.muttng/muttrc-file"}
+{"ft":"muttrc","path":"any/etc/Muttrc.d/file"}
+{"ft":"muttrc","path":"muttngrc"}
+{"ft":"muttrc","path":"muttngrc-file"}
+{"ft":"muttrc","path":"muttrc"}
+{"ft":"muttrc","path":"muttrc-file"}
+{"ft":"mysql","path":"file.mysql"}
+{"ft":"mysql","path":".mysql_history"}
+{"ft":"n1ql","path":"file.n1ql"}
+{"ft":"n1ql","path":"file.nql"}
+{"ft":"named","path":"namedfile.conf"}
+{"ft":"named","path":"rndcfile.conf"}
+{"ft":"named","path":"named-file.conf"}
+{"ft":"named","path":"named.conf"}
+{"ft":"named","path":"rndc-file.conf"}
+{"ft":"named","path":"rndc-file.key"}
+{"ft":"named","path":"rndc.conf"}
+{"ft":"named","path":"rndc.key"}
+{"ft":"nanorc","path":"/etc/nanorc"}
+{"ft":"nanorc","path":"file.nanorc"}
+{"ft":"nanorc","path":"any/etc/nanorc"}
+{"ft":"nasm","path":"file.nasm"}
+{"ft":"natural","path":"file.NSA"}
+{"ft":"natural","path":"file.NSC"}
+{"ft":"natural","path":"file.NSG"}
+{"ft":"natural","path":"file.NSL"}
+{"ft":"natural","path":"file.NSM"}
+{"ft":"natural","path":"file.NSN"}
+{"ft":"natural","path":"file.NSP"}
+{"ft":"natural","path":"file.NSS"}
+{"ft":"ncf","path":"file.ncf"}
+{"ft":"neomuttlog","path":"/home/user/.neomuttdebug1"}
+{"ft":"neomuttrc","path":"Neomuttrc"}
+{"ft":"neomuttrc","path":".neomuttrc"}
+{"ft":"neomuttrc","path":".neomuttrc-file"}
+{"ft":"neomuttrc","path":"/.neomutt/neomuttrc"}
+{"ft":"neomuttrc","path":"/.neomutt/neomuttrc-file"}
+{"ft":"neomuttrc","path":"Neomuttrc"}
+{"ft":"neomuttrc","path":"Neomuttrc-file"}
+{"ft":"neomuttrc","path":"any/.neomutt/neomuttrc"}
+{"ft":"neomuttrc","path":"any/.neomutt/neomuttrc-file"}
+{"ft":"neomuttrc","path":"neomuttrc"}
+{"ft":"neomuttrc","path":"neomuttrc-file"}
+{"ft":"neon","path":"file.neon"}
+{"ft":"netlinx","path":"file.axs"}
+{"ft":"netlinx","path":"file.axi"}
+{"ft":"netrc","path":".netrc"}
+{"ft":"nginx","path":"file.nginx"}
+{"ft":"nginx","path":"nginxfile.conf"}
+{"ft":"nginx","path":"filenginx.conf"}
+{"ft":"nginx","path":"any/etc/nginx/file"}
+{"ft":"nginx","path":"any/usr/local/nginx/conf/file"}
+{"ft":"nginx","path":"any/nginx/file.conf"}
+{"ft":"nickel","path":"file.ncl"}
+{"ft":"nim","path":"file.nim"}
+{"ft":"nim","path":"file.nims"}
+{"ft":"nim","path":"file.nimble"}
+{"ft":"ninja","path":"file.ninja"}
+{"ft":"nix","path":"file.nix"}
+{"ft":"","path":"bsd"}
+{"ft":"","path":"some-bsd"}
+{"ft":"norg","path":"file.norg"}
+{"ft":"nq","path":"file.nq"}
+{"ft":"nqc","path":"file.nqc"}
+{"ft":"nroff","path":"file.tr"}
+{"ft":"nroff","path":"file.nr"}
+{"ft":"nroff","path":"file.roff"}
+{"ft":"nroff","path":"file.tmac"}
+{"ft":"nroff","path":"tmac.file"}
+{"ft":"nsis","path":"file.nsi"}
+{"ft":"nsis","path":"file.nsh"}
+{"ft":"ntriples","path":"file.nt"}
+{"ft":"nu","path":"file.nu"}
+{"ft":"numbat","path":"file.nbt"}
+{"ft":"obj","path":"file.obj"}
+{"ft":"objdump","path":"file.objdump"}
+{"ft":"objdump","path":"file.cppobjdump"}
+{"ft":"obse","path":"file.obl"}
+{"ft":"obse","path":"file.obse"}
+{"ft":"obse","path":"file.oblivion"}
+{"ft":"obse","path":"file.obscript"}
+{"ft":"ocaml","path":"file.ml"}
+{"ft":"ocaml","path":"file.mli"}
+{"ft":"ocaml","path":"file.mll"}
+{"ft":"ocaml","path":"file.mly"}
+{"ft":"ocaml","path":".ocamlinit"}
+{"ft":"ocaml","path":"file.mlt"}
+{"ft":"ocaml","path":"file.mlp"}
+{"ft":"ocaml","path":"file.mlip"}
+{"ft":"ocaml","path":"file.mli.cppo"}
+{"ft":"ocaml","path":"file.ml.cppo"}
+{"ft":"occam","path":"file.occ"}
+{"ft":"octave","path":"octaverc"}
+{"ft":"octave","path":".octaverc"}
+{"ft":"octave","path":"octave.conf"}
+{"ft":"octave","path":"any/.local/share/octave/history"}
+{"ft":"odin","path":"file.odin"}
+{"ft":"omnimark","path":"file.xom"}
+{"ft":"omnimark","path":"file.xin"}
+{"ft":"ondir","path":".ondirrc"}
+{"ft":"opam","path":"opam"}
+{"ft":"opam","path":"file.opam"}
+{"ft":"opam","path":"file.opam.template"}
+{"ft":"opam","path":"opam.locked"}
+{"ft":"opam","path":"file.opam.locked"}
+{"ft":"openroad","path":"file.or"}
+{"ft":"openscad","path":"file.scad"}
+{"ft":"openvpn","path":"file.ovpn"}
+{"ft":"openvpn","path":"/etc/openvpn/client/client.conf"}
+{"ft":"openvpn","path":"/usr/share/openvpn/examples/server.conf"}
+{"ft":"opl","path":"file.OPL"}
+{"ft":"opl","path":"file.OPl"}
+{"ft":"opl","path":"file.OpL"}
+{"ft":"opl","path":"file.Opl"}
+{"ft":"opl","path":"file.oPL"}
+{"ft":"opl","path":"file.oPl"}
+{"ft":"opl","path":"file.opL"}
+{"ft":"opl","path":"file.opl"}
+{"ft":"ora","path":"file.ora"}
+{"ft":"org","path":"file.org"}
+{"ft":"org","path":"file.org_archive"}
+{"ft":"pamconf","path":"/etc/pam.conf"}
+{"ft":"pamconf","path":"/etc/pam.d/file"}
+{"ft":"pamconf","path":"any/etc/pam.conf"}
+{"ft":"pamconf","path":"any/etc/pam.d/file"}
+{"ft":"pamenv","path":"/etc/security/pam_env.conf"}
+{"ft":"pamenv","path":"/home/user/.pam_environment"}
+{"ft":"pamenv","path":".pam_environment"}
+{"ft":"pamenv","path":"pam_env.conf"}
+{"ft":"pandoc","path":"file.pandoc"}
+{"ft":"pandoc","path":"file.pdk"}
+{"ft":"pandoc","path":"file.pd"}
+{"ft":"pandoc","path":"file.pdc"}
+{"ft":"papp","path":"file.papp"}
+{"ft":"papp","path":"file.pxml"}
+{"ft":"papp","path":"file.pxsl"}
+{"ft":"pascal","path":"file.pas"}
+{"ft":"pascal","path":"file.dpr"}
+{"ft":"pascal","path":"file.lpr"}
+{"ft":"passwd","path":"any/etc/passwd"}
+{"ft":"passwd","path":"any/etc/passwd-"}
+{"ft":"passwd","path":"any/etc/passwd.edit"}
+{"ft":"passwd","path":"any/etc/shadow"}
+{"ft":"passwd","path":"any/etc/shadow-"}
+{"ft":"passwd","path":"any/etc/shadow.edit"}
+{"ft":"passwd","path":"any/var/backups/passwd.bak"}
+{"ft":"passwd","path":"any/var/backups/shadow.bak"}
+{"ft":"passwd","path":"/etc/passwd"}
+{"ft":"passwd","path":"/etc/passwd-"}
+{"ft":"passwd","path":"/etc/passwd.edit"}
+{"ft":"passwd","path":"/etc/shadow"}
+{"ft":"passwd","path":"/etc/shadow-"}
+{"ft":"passwd","path":"/etc/shadow.edit"}
+{"ft":"passwd","path":"/var/backups/passwd.bak"}
+{"ft":"passwd","path":"/var/backups/shadow.bak"}
+{"ft":"pbtxt","path":"file.txtpb"}
+{"ft":"pbtxt","path":"file.textproto"}
+{"ft":"pbtxt","path":"file.textpb"}
+{"ft":"pbtxt","path":"file.pbtxt"}
+{"ft":"pbtxt","path":"file.aconfig"}
+{"ft":"pccts","path":"file.g"}
+{"ft":"pcmk","path":"file.pcmk"}
+{"ft":"pdf","path":"file.pdf"}
+{"ft":"pem","path":"file.pem"}
+{"ft":"pem","path":"file.cer"}
+{"ft":"pem","path":"file.crt"}
+{"ft":"pem","path":"file.csr"}
+{"ft":"perl","path":"file.plx"}
+{"ft":"perl","path":"file.al"}
+{"ft":"perl","path":"file.psgi"}
+{"ft":"perl","path":"gitolite.rc"}
+{"ft":"perl","path":".gitolite.rc"}
+{"ft":"perl","path":"example.gitolite.rc"}
+{"ft":"perl","path":".latexmkrc"}
+{"ft":"perl","path":"latexmkrc"}
+{"ft":"pf","path":"pf.conf"}
+{"ft":"pfmain","path":"main.cf"}
+{"ft":"pfmain","path":"main.cf.proto"}
+{"ft":"php","path":"file.php"}
+{"ft":"php","path":"file.php9"}
+{"ft":"php","path":"file.phtml"}
+{"ft":"php","path":"file.ctp"}
+{"ft":"php","path":"file.phpt"}
+{"ft":"php","path":"file.theme"}
+{"ft":"pike","path":"file.pike"}
+{"ft":"pike","path":"file.pmod"}
+{"ft":"pilrc","path":"file.rcp"}
+{"ft":"pine","path":".pinerc"}
+{"ft":"pine","path":"pinerc"}
+{"ft":"pine","path":".pinercex"}
+{"ft":"pine","path":"pinercex"}
+{"ft":"pinfo","path":"/etc/pinforc"}
+{"ft":"pinfo","path":"/.pinforc"}
+{"ft":"pinfo","path":"any/.pinforc"}
+{"ft":"pinfo","path":"any/etc/pinforc"}
+{"ft":"pkl","path":"file.pkl"}
+{"ft":"pkl","path":"file.pcf"}
+{"ft":"pli","path":"file.pli"}
+{"ft":"pli","path":"file.pl1"}
+{"ft":"plm","path":"file.plm"}
+{"ft":"plm","path":"file.p36"}
+{"ft":"plm","path":"file.pac"}
+{"ft":"plp","path":"file.plp"}
+{"ft":"plsql","path":"file.pls"}
+{"ft":"plsql","path":"file.plsql"}
+{"ft":"po","path":"file.po"}
+{"ft":"po","path":"file.pot"}
+{"ft":"pod","path":"file.pod"}
+{"ft":"poefilter","path":"file.filter"}
+{"ft":"poke","path":"file.pk"}
+{"ft":"pony","path":"file.pony"}
+{"ft":"postscr","path":"file.ps"}
+{"ft":"postscr","path":"file.pfa"}
+{"ft":"postscr","path":"file.afm"}
+{"ft":"postscr","path":"file.eps"}
+{"ft":"postscr","path":"file.epsf"}
+{"ft":"postscr","path":"file.epsi"}
+{"ft":"postscr","path":"file.ai"}
+{"ft":"pov","path":"file.pov"}
+{"ft":"povini","path":".povrayrc"}
+{"ft":"ppd","path":"file.ppd"}
+{"ft":"ppwiz","path":"file.it"}
+{"ft":"ppwiz","path":"file.ih"}
+{"ft":"pq","path":"file.pq"}
+{"ft":"prisma","path":"file.prisma"}
+{"ft":"privoxy","path":"file.action"}
+{"ft":"proc","path":"file.pc"}
+{"ft":"procmail","path":".procmail"}
+{"ft":"procmail","path":".procmailrc"}
+{"ft":"prolog","path":"file.pdb"}
+{"ft":"promela","path":"file.pml"}
+{"ft":"proto","path":"file.proto"}
+{"ft":"protocols","path":"/etc/protocols"}
+{"ft":"protocols","path":"any/etc/protocols"}
+{"ft":"prql","path":"file.prql"}
+{"ft":"ps1","path":"file.ps1"}
+{"ft":"ps1","path":"file.psd1"}
+{"ft":"ps1","path":"file.psm1"}
+{"ft":"ps1","path":"file.pssc"}
+{"ft":"ps1xml","path":"file.ps1xml"}
+{"ft":"psf","path":"file.psf"}
+{"ft":"psl","path":"file.psl"}
+{"ft":"ptx","path":"file.ptx"}
+{"ft":"pug","path":"file.pug"}
+{"ft":"puppet","path":"file.pp"}
+{"ft":"purescript","path":"file.purs"}
+{"ft":"pymanifest","path":"MANIFEST.in"}
+{"ft":"pyret","path":"file.arr"}
+{"ft":"pyrex","path":"file.pyx"}
+{"ft":"pyrex","path":"file.pxd"}
+{"ft":"pyrex","path":"file.pxi"}
+{"ft":"pyrex","path":"file.pyx+"}
+{"ft":"python","path":"file.py"}
+{"ft":"python","path":"file.pyw"}
+{"ft":"python","path":".pythonstartup"}
+{"ft":"python","path":".pythonrc"}
+{"ft":"python","path":".python_history"}
+{"ft":"python","path":".jline-jython.history"}
+{"ft":"python","path":"file.ptl"}
+{"ft":"python","path":"file.pyi"}
+{"ft":"python","path":"SConstruct"}
+{"ft":"python","path":"file.ipy"}
+{"ft":"ql","path":"file.ql"}
+{"ft":"ql","path":"file.qll"}
+{"ft":"qml","path":"file.qml"}
+{"ft":"qml","path":"file.qbs"}
+{"ft":"qmldir","path":"qmldir"}
+{"ft":"quake","path":"anybaseq2/file.cfg"}
+{"ft":"quake","path":"anyid1/file.cfg"}
+{"ft":"quake","path":"quake3/file.cfg"}
+{"ft":"quake","path":"baseq2/file.cfg"}
+{"ft":"quake","path":"id1/file.cfg"}
+{"ft":"quake","path":"quake1/file.cfg"}
+{"ft":"quake","path":"some-baseq2/file.cfg"}
+{"ft":"quake","path":"some-id1/file.cfg"}
+{"ft":"quake","path":"some-quake1/file.cfg"}
+{"ft":"quarto","path":"file.qmd"}
+{"ft":"quickbms","path":"file.bms"}
+{"ft":"r","path":"file.r"}
+{"ft":"r","path":".Rhistory"}
+{"ft":"r","path":".Rprofile"}
+{"ft":"r","path":"Rprofile"}
+{"ft":"r","path":"Rprofile.site"}
+{"ft":"racket","path":"file.rkt"}
+{"ft":"racket","path":"file.rktd"}
+{"ft":"racket","path":"file.rktl"}
+{"ft":"radiance","path":"file.rad"}
+{"ft":"radiance","path":"file.mat"}
+{"ft":"raku","path":"file.pm6"}
+{"ft":"raku","path":"file.p6"}
+{"ft":"raku","path":"file.t6"}
+{"ft":"raku","path":"file.pod6"}
+{"ft":"raku","path":"file.raku"}
+{"ft":"raku","path":"file.rakumod"}
+{"ft":"raku","path":"file.rakudoc"}
+{"ft":"raku","path":"file.rakutest"}
+{"ft":"raml","path":"file.raml"}
+{"ft":"rapid","path":"file.sysx"}
+{"ft":"rapid","path":"file.Sysx"}
+{"ft":"rapid","path":"file.SysX"}
+{"ft":"rapid","path":"file.SYSx"}
+{"ft":"rapid","path":"file.SYSX"}
+{"ft":"rapid","path":"file.modx"}
+{"ft":"rapid","path":"file.Modx"}
+{"ft":"rapid","path":"file.ModX"}
+{"ft":"rapid","path":"file.MODx"}
+{"ft":"rapid","path":"file.MODX"}
+{"ft":"rasi","path":"file.rasi"}
+{"ft":"rasi","path":"file.rasinc"}
+{"ft":"ratpoison","path":".ratpoisonrc"}
+{"ft":"ratpoison","path":"ratpoisonrc"}
+{"ft":"razor","path":"file.cshtml"}
+{"ft":"razor","path":"file.razor"}
+{"ft":"rbs","path":"file.rbs"}
+{"ft":"rc","path":"file.rc"}
+{"ft":"rc","path":"file.rch"}
+{"ft":"rcs","path":"file,v"}
+{"ft":"readline","path":".inputrc"}
+{"ft":"readline","path":"inputrc"}
+{"ft":"rego","path":"file.rego"}
+{"ft":"remind","path":".reminders"}
+{"ft":"remind","path":"file.remind"}
+{"ft":"remind","path":"file.rem"}
+{"ft":"remind","path":".reminders-file"}
+{"ft":"requirements","path":"file.pip"}
+{"ft":"requirements","path":"requirements.txt"}
+{"ft":"requirements","path":"dev-requirements.txt"}
+{"ft":"requirements","path":"requirements-dev.txt"}
+{"ft":"requirements","path":"constraints.txt"}
+{"ft":"requirements","path":"requirements.in"}
+{"ft":"requirements","path":"requirements/dev.txt"}
+{"ft":"requirements","path":"requires/dev.txt"}
+{"ft":"rescript","path":"file.res"}
+{"ft":"rescript","path":"file.resi"}
+{"ft":"resolv","path":"resolv.conf"}
+{"ft":"reva","path":"file.frt"}
+{"ft":"rexx","path":"file.rex"}
+{"ft":"rexx","path":"file.orx"}
+{"ft":"rexx","path":"file.rxo"}
+{"ft":"rexx","path":"file.rxj"}
+{"ft":"rexx","path":"file.jrexx"}
+{"ft":"rexx","path":"file.rexxj"}
+{"ft":"rexx","path":"file.rexx"}
+{"ft":"rexx","path":"file.testGroup"}
+{"ft":"rexx","path":"file.testUnit"}
+{"ft":"rhelp","path":"file.rd"}
+{"ft":"rib","path":"file.rib"}
+{"ft":"rmd","path":"file.rmd"}
+{"ft":"rmd","path":"file.smd"}
+{"ft":"rnc","path":"file.rnc"}
+{"ft":"rng","path":"file.rng"}
+{"ft":"rnoweb","path":"file.rnw"}
+{"ft":"rnoweb","path":"file.snw"}
+{"ft":"robot","path":"file.robot"}
+{"ft":"robot","path":"file.resource"}
+{"ft":"robots","path":"robots.txt"}
+{"ft":"roc","path":"file.roc"}
+{"ft":"ron","path":"file.ron"}
+{"ft":"routeros","path":"file.rsc"}
+{"ft":"rpcgen","path":"file.x"}
+{"ft":"rpgle","path":"file.rpgle"}
+{"ft":"rpgle","path":"file.rpgleinc"}
+{"ft":"rpl","path":"file.rpl"}
+{"ft":"rrst","path":"file.rrst"}
+{"ft":"rrst","path":"file.srst"}
+{"ft":"rst","path":"file.rst"}
+{"ft":"rtf","path":"file.rtf"}
+{"ft":"ruby","path":".irbrc"}
+{"ft":"ruby","path":"irbrc"}
+{"ft":"ruby","path":".irb_history"}
+{"ft":"ruby","path":"irb_history"}
+{"ft":"ruby","path":"file.rb"}
+{"ft":"ruby","path":"file.rbi"}
+{"ft":"ruby","path":"file.rbw"}
+{"ft":"ruby","path":"file.gemspec"}
+{"ft":"ruby","path":"file.ru"}
+{"ft":"ruby","path":"Gemfile"}
+{"ft":"ruby","path":"file.builder"}
+{"ft":"ruby","path":"file.rxml"}
+{"ft":"ruby","path":"file.rjs"}
+{"ft":"ruby","path":"file.rant"}
+{"ft":"ruby","path":"file.rake"}
+{"ft":"ruby","path":"rakefile"}
+{"ft":"ruby","path":"Rakefile"}
+{"ft":"ruby","path":"rantfile"}
+{"ft":"ruby","path":"Rantfile"}
+{"ft":"ruby","path":"rakefile-file"}
+{"ft":"ruby","path":"Rakefile-file"}
+{"ft":"ruby","path":"Puppetfile"}
+{"ft":"ruby","path":"Vagrantfile"}
+{"ft":"ruby","path":"Brewfile"}
+{"ft":"rust","path":"file.rs"}
+{"ft":"sage","path":"file.sage"}
+{"ft":"salt","path":"file.sls"}
+{"ft":"samba","path":"smb.conf"}
+{"ft":"sas","path":"file.sas"}
+{"ft":"sass","path":"file.sass"}
+{"ft":"sbt","path":"file.sbt"}
+{"ft":"scala","path":"file.scala"}
+{"ft":"scala","path":"file.mill"}
+{"ft":"scheme","path":"file.scm"}
+{"ft":"scheme","path":"file.ss"}
+{"ft":"scheme","path":"file.sld"}
+{"ft":"scheme","path":"file.stsg"}
+{"ft":"scheme","path":"any/local/share/supertux2/config"}
+{"ft":"scheme","path":".lips_repl_history"}
+{"ft":"scheme","path":".guile"}
+{"ft":"scilab","path":"file.sci"}
+{"ft":"scilab","path":"file.sce"}
+{"ft":"screen","path":".screenrc"}
+{"ft":"screen","path":"screenrc"}
+{"ft":"scss","path":"file.scss"}
+{"ft":"sd","path":"file.sd"}
+{"ft":"sdc","path":"file.sdc"}
+{"ft":"sdl","path":"file.sdl"}
+{"ft":"sdl","path":"file.pr"}
+{"ft":"sed","path":"file.sed"}
+{"ft":"sensors","path":"/etc/sensors.conf"}
+{"ft":"sensors","path":"/etc/sensors3.conf"}
+{"ft":"sensors","path":"/etc/sensors.d/file"}
+{"ft":"sensors","path":"any/etc/sensors.conf"}
+{"ft":"sensors","path":"any/etc/sensors3.conf"}
+{"ft":"sensors","path":"any/etc/sensors.d/file"}
+{"ft":"services","path":"/etc/services"}
+{"ft":"services","path":"any/etc/services"}
+{"ft":"setserial","path":"/etc/serial.conf"}
+{"ft":"setserial","path":"any/etc/serial.conf"}
+{"ft":"sexplib","path":"file.sexp"}
+{"ft":"sh","path":".bashrc"}
+{"ft":"sh","path":".bash_profile"}
+{"ft":"sh","path":".bash-profile"}
+{"ft":"sh","path":".bash_logout"}
+{"ft":"sh","path":".bash-logout"}
+{"ft":"sh","path":".bash_aliases"}
+{"ft":"sh","path":".bash-aliases"}
+{"ft":"sh","path":".bash_history"}
+{"ft":"sh","path":".bash-history"}
+{"ft":"sh","path":"/tmp/bash-fc-3Ozjlw"}
+{"ft":"sh","path":"/tmp/bash-fc.3Ozjlw"}
+{"ft":"sh","path":"PKGBUILD"}
+{"ft":"sh","path":"file.bash"}
+{"ft":"sh","path":"/usr/share/doc/bash-completion/filter.sh"}
+{"ft":"sh","path":"/etc/udev/cdsymlinks.conf"}
+{"ft":"sh","path":"any/etc/udev/cdsymlinks.conf"}
+{"ft":"sh","path":"file.bats"}
+{"ft":"sh","path":".ash_history"}
+{"ft":"sh","path":"any/etc/neofetch/config.conf"}
+{"ft":"sh","path":".xprofile"}
+{"ft":"sh","path":"user-dirs.defaults"}
+{"ft":"sh","path":"user-dirs.dirs"}
+{"ft":"sh","path":"makepkg.conf"}
+{"ft":"sh","path":".makepkg.conf"}
+{"ft":"sh","path":"file.mdd"}
+{"ft":"sh","path":"file.cygport"}
+{"ft":"sh","path":".envrc"}
+{"ft":"sh","path":".envrc.file"}
+{"ft":"sh","path":"file.envrc"}
+{"ft":"sh","path":"devscripts.conf"}
+{"ft":"sh","path":".devscripts"}
+{"ft":"sh","path":"file.lo"}
+{"ft":"sh","path":"file.la"}
+{"ft":"sh","path":"file.lai"}
+{"ft":"shaderslang","path":"file.slang"}
+{"ft":"sieve","path":"file.siv"}
+{"ft":"sieve","path":"file.sieve"}
+{"ft":"sil","path":"file.sil"}
+{"ft":"simula","path":"file.sim"}
+{"ft":"sinda","path":"file.sin"}
+{"ft":"sinda","path":"file.s85"}
+{"ft":"sisu","path":"file.sst"}
+{"ft":"sisu","path":"file.ssm"}
+{"ft":"sisu","path":"file.ssi"}
+{"ft":"sisu","path":"file.-sst"}
+{"ft":"sisu","path":"file._sst"}
+{"ft":"sisu","path":"file.sst.meta"}
+{"ft":"sisu","path":"file.-sst.meta"}
+{"ft":"sisu","path":"file._sst.meta"}
+{"ft":"skhd","path":".skhdrc"}
+{"ft":"skhd","path":"skhdrc"}
+{"ft":"skill","path":"file.il"}
+{"ft":"skill","path":"file.ils"}
+{"ft":"skill","path":"file.cdf"}
+{"ft":"slang","path":"file.sl"}
+{"ft":"slice","path":"file.ice"}
+{"ft":"slint","path":"file.slint"}
+{"ft":"slpconf","path":"/etc/slp.conf"}
+{"ft":"slpconf","path":"any/etc/slp.conf"}
+{"ft":"slpreg","path":"/etc/slp.reg"}
+{"ft":"slpreg","path":"any/etc/slp.reg"}
+{"ft":"slpspi","path":"/etc/slp.spi"}
+{"ft":"slpspi","path":"any/etc/slp.spi"}
+{"ft":"slrnrc","path":".slrnrc"}
+{"ft":"slrnsc","path":"file.score"}
+{"ft":"sm","path":"sendmail.cf"}
+{"ft":"smali","path":"file.smali"}
+{"ft":"smarty","path":"file.tpl"}
+{"ft":"smcl","path":"file.hlp"}
+{"ft":"smcl","path":"file.ihlp"}
+{"ft":"smcl","path":"file.smcl"}
+{"ft":"smith","path":"file.smt"}
+{"ft":"smith","path":"file.smith"}
+{"ft":"smithy","path":"file.smithy"}
+{"ft":"sml","path":"file.sml"}
+{"ft":"snakemake","path":"file.smk"}
+{"ft":"snakemake","path":"Snakefile"}
+{"ft":"snobol4","path":"file.sno"}
+{"ft":"snobol4","path":"file.spt"}
+{"ft":"solidity","path":"file.sol"}
+{"ft":"solution","path":"file.sln"}
+{"ft":"soy","path":"file.soy"}
+{"ft":"spajson","path":"any/pipewire/file.conf"}
+{"ft":"spajson","path":"any/pipewire/file.conf.d/other.conf"}
+{"ft":"spajson","path":"any/wireplumber/file.conf"}
+{"ft":"spajson","path":"any/wireplumber/file.conf.d/other.conf"}
+{"ft":"sparql","path":"file.rq"}
+{"ft":"sparql","path":"file.sparql"}
+{"ft":"spec","path":"file.spec"}
+{"ft":"spice","path":"file.sp"}
+{"ft":"spice","path":"file.spice"}
+{"ft":"spup","path":"file.speedup"}
+{"ft":"spup","path":"file.spdata"}
+{"ft":"spup","path":"file.spd"}
+{"ft":"spyce","path":"file.spy"}
+{"ft":"spyce","path":"file.spi"}
+{"ft":"sql","path":"file.tyb"}
+{"ft":"sql","path":"file.tyc"}
+{"ft":"sql","path":"file.pkb"}
+{"ft":"sql","path":"file.pks"}
+{"ft":"sql","path":".sqlite_history"}
+{"ft":"sqlj","path":"file.sqlj"}
+{"ft":"sqr","path":"file.sqr"}
+{"ft":"sqr","path":"file.sqi"}
+{"ft":"squid","path":"squid.conf"}
+{"ft":"squirrel","path":"file.nut"}
+{"ft":"srec","path":"file.s19"}
+{"ft":"srec","path":"file.s28"}
+{"ft":"srec","path":"file.s37"}
+{"ft":"srec","path":"file.mot"}
+{"ft":"srec","path":"file.srec"}
+{"ft":"srt","path":"file.srt"}
+{"ft":"ssa","path":"file.ass"}
+{"ft":"ssa","path":"file.ssa"}
+{"ft":"sshconfig","path":"ssh_config"}
+{"ft":"sshconfig","path":"/.ssh/config"}
+{"ft":"sshconfig","path":"/etc/ssh/ssh_config.d/file.conf"}
+{"ft":"sshconfig","path":"any/etc/ssh/ssh_config.d/file.conf"}
+{"ft":"sshconfig","path":"any/.ssh/config"}
+{"ft":"sshconfig","path":"any/.ssh/file.conf"}
+{"ft":"sshdconfig","path":"sshd_config"}
+{"ft":"sshdconfig","path":"/etc/ssh/sshd_config.d/file.conf"}
+{"ft":"sshdconfig","path":"any/etc/ssh/sshd_config.d/file.conf"}
+{"ft":"st","path":"file.st"}
+{"ft":"starlark","path":"file.ipd"}
+{"ft":"starlark","path":"file.sky"}
+{"ft":"starlark","path":"file.star"}
+{"ft":"starlark","path":"file.starlark"}
+{"ft":"stata","path":"file.ado"}
+{"ft":"stata","path":"file.do"}
+{"ft":"stata","path":"file.imata"}
+{"ft":"stata","path":"file.mata"}
+{"ft":"stp","path":"file.stp"}
+{"ft":"stylus","path":"a.styl"}
+{"ft":"stylus","path":"file.stylus"}
+{"ft":"sudoers","path":"any/etc/sudoers"}
+{"ft":"sudoers","path":"sudoers.tmp"}
+{"ft":"sudoers","path":"/etc/sudoers"}
+{"ft":"sudoers","path":"any/etc/sudoers.d/file"}
+{"ft":"supercollider","path":"file.quark"}
+{"ft":"surface","path":"file.sface"}
+{"ft":"svelte","path":"file.svelte"}
+{"ft":"svg","path":"file.svg"}
+{"ft":"svn","path":"svn-commitfile.tmp"}
+{"ft":"svn","path":"svn-commit-file.tmp"}
+{"ft":"svn","path":"svn-commit.tmp"}
+{"ft":"sway","path":"file.sw"}
+{"ft":"swayconfig","path":"/home/user/.sway/config"}
+{"ft":"swayconfig","path":"/home/user/.config/sway/config"}
+{"ft":"swayconfig","path":"/etc/sway/config"}
+{"ft":"swayconfig","path":"/etc/xdg/sway/config"}
+{"ft":"swayconfig","path":"/home/user/sway/config.d/50-user.conf"}
+{"ft":"swift","path":"file.swift"}
+{"ft":"swift","path":"file.swiftinterface"}
+{"ft":"swiftgyb","path":"file.swift.gyb"}
+{"ft":"swig","path":"file.swg"}
+{"ft":"swig","path":"file.swig"}
+{"ft":"sysctl","path":"/etc/sysctl.conf"}
+{"ft":"sysctl","path":"/etc/sysctl.d/file.conf"}
+{"ft":"sysctl","path":"any/etc/sysctl.conf"}
+{"ft":"sysctl","path":"any/etc/sysctl.d/file.conf"}
+{"ft":"sysml","path":"file.sysml"}
+{"ft":"systemd","path":"any/systemd/file.automount"}
+{"ft":"systemd","path":"any/systemd/file.dnssd"}
+{"ft":"systemd","path":"any/systemd/file.link"}
+{"ft":"systemd","path":"any/systemd/file.mount"}
+{"ft":"systemd","path":"any/systemd/file.netdev"}
+{"ft":"systemd","path":"any/systemd/file.network"}
+{"ft":"systemd","path":"any/systemd/file.nspawn"}
+{"ft":"systemd","path":"any/systemd/file.path"}
+{"ft":"systemd","path":"any/systemd/file.service"}
+{"ft":"systemd","path":"any/systemd/file.slice"}
+{"ft":"systemd","path":"any/systemd/file.socket"}
+{"ft":"systemd","path":"any/systemd/file.swap"}
+{"ft":"systemd","path":"any/systemd/file.target"}
+{"ft":"systemd","path":"any/systemd/file.timer"}
+{"ft":"systemd","path":"/etc/systemd/some.conf.d/file.conf"}
+{"ft":"systemd","path":"/etc/systemd/system/some.d/file.conf"}
+{"ft":"systemd","path":"/etc/systemd/system/some.d/.#file"}
+{"ft":"systemd","path":"/etc/systemd/system/.#otherfile"}
+{"ft":"systemd","path":"/home/user/.config/systemd/user/some.d/mine.conf"}
+{"ft":"systemd","path":"/home/user/.config/systemd/user/some.d/.#file"}
+{"ft":"systemd","path":"/home/user/.config/systemd/user/.#otherfile"}
+{"ft":"systemd","path":"/.config/systemd/user/.#"}
+{"ft":"systemd","path":"/.config/systemd/user/.#-file"}
+{"ft":"systemd","path":"/.config/systemd/user/file.d/.#"}
+{"ft":"systemd","path":"/.config/systemd/user/file.d/.#-file"}
+{"ft":"systemd","path":"/.config/systemd/user/file.d/file.conf"}
+{"ft":"systemd","path":"/etc/systemd/file.conf.d/file.conf"}
+{"ft":"systemd","path":"/etc/systemd/system/.#"}
+{"ft":"systemd","path":"/etc/systemd/system/.#-file"}
+{"ft":"systemd","path":"/etc/systemd/system/file.d/.#"}
+{"ft":"systemd","path":"/etc/systemd/system/file.d/.#-file"}
+{"ft":"systemd","path":"/etc/systemd/system/file.d/file.conf"}
+{"ft":"systemd","path":"/systemd/file.automount"}
+{"ft":"systemd","path":"/systemd/file.dnssd"}
+{"ft":"systemd","path":"/systemd/file.link"}
+{"ft":"systemd","path":"/systemd/file.mount"}
+{"ft":"systemd","path":"/systemd/file.netdev"}
+{"ft":"systemd","path":"/systemd/file.network"}
+{"ft":"systemd","path":"/systemd/file.nspawn"}
+{"ft":"systemd","path":"/systemd/file.path"}
+{"ft":"systemd","path":"/systemd/file.service"}
+{"ft":"systemd","path":"/systemd/file.slice"}
+{"ft":"systemd","path":"/systemd/file.socket"}
+{"ft":"systemd","path":"/systemd/file.swap"}
+{"ft":"systemd","path":"/systemd/file.target"}
+{"ft":"systemd","path":"/systemd/file.timer"}
+{"ft":"systemd","path":"any/.config/systemd/user/.#"}
+{"ft":"systemd","path":"any/.config/systemd/user/.#-file"}
+{"ft":"systemd","path":"any/.config/systemd/user/file.d/.#"}
+{"ft":"systemd","path":"any/.config/systemd/user/file.d/.#-file"}
+{"ft":"systemd","path":"any/.config/systemd/user/file.d/file.conf"}
+{"ft":"systemd","path":"any/etc/systemd/file.conf.d/file.conf"}
+{"ft":"systemd","path":"any/etc/systemd/system/.#"}
+{"ft":"systemd","path":"any/etc/systemd/system/.#-file"}
+{"ft":"systemd","path":"any/etc/systemd/system/file.d/.#"}
+{"ft":"systemd","path":"any/etc/systemd/system/file.d/.#-file"}
+{"ft":"systemd","path":"any/etc/systemd/system/file.d/file.conf"}
+{"ft":"systemd","path":"any/containers/systemd/file.artifact"}
+{"ft":"systemd","path":"any/containers/systemd/file.build"}
+{"ft":"systemd","path":"any/containers/systemd/file.container"}
+{"ft":"systemd","path":"any/containers/systemd/file.image"}
+{"ft":"systemd","path":"any/containers/systemd/file.kube"}
+{"ft":"systemd","path":"any/containers/systemd/file.network"}
+{"ft":"systemd","path":"any/containers/systemd/file.pod"}
+{"ft":"systemd","path":"any/containers/systemd/file.volume"}
+{"ft":"systemd","path":"any/containers/systemd/users/any/file.artifact"}
+{"ft":"systemd","path":"any/containers/systemd/users/any/file.build"}
+{"ft":"systemd","path":"any/containers/systemd/users/any/file.container"}
+{"ft":"systemd","path":"any/containers/systemd/users/any/file.image"}
+{"ft":"systemd","path":"any/containers/systemd/users/any/file.kube"}
+{"ft":"systemd","path":"any/containers/systemd/users/any/file.network"}
+{"ft":"systemd","path":"any/containers/systemd/users/any/file.pod"}
+{"ft":"systemd","path":"any/containers/systemd/users/any/file.volume"}
+{"ft":"systemd","path":"any/containers/systemd/users/file.artifact"}
+{"ft":"systemd","path":"any/containers/systemd/users/file.build"}
+{"ft":"systemd","path":"any/containers/systemd/users/file.container"}
+{"ft":"systemd","path":"any/containers/systemd/users/file.image"}
+{"ft":"systemd","path":"any/containers/systemd/users/file.kube"}
+{"ft":"systemd","path":"any/containers/systemd/users/file.network"}
+{"ft":"systemd","path":"any/containers/systemd/users/file.pod"}
+{"ft":"systemd","path":"any/containers/systemd/users/file.volume"}
+{"ft":"systemd","path":"any/containers/systemd/some.d/file.conf"}
+{"ft":"systemd","path":"etc/containers/systemd/users/1111/some.d/file.conf"}
+{"ft":"systemd","path":"etc/containers/systemd/users/some.d/file.conf"}
+{"ft":"systemverilog","path":"file.sv"}
+{"ft":"systemverilog","path":"file.svh"}
+{"ft":"tablegen","path":"file.td"}
+{"ft":"tags","path":"tags"}
+{"ft":"tak","path":"file.tak"}
+{"ft":"tal","path":"file.tal"}
+{"ft":"taskdata","path":"pending.data"}
+{"ft":"taskdata","path":"completed.data"}
+{"ft":"taskdata","path":"undo.data"}
+{"ft":"taskedit","path":"file.task"}
+{"ft":"tcl","path":"file.tcl"}
+{"ft":"tcl","path":"file.tm"}
+{"ft":"tcl","path":"file.tk"}
+{"ft":"tcl","path":"file.itcl"}
+{"ft":"tcl","path":"file.itk"}
+{"ft":"tcl","path":"file.jacl"}
+{"ft":"tcl","path":".tclshrc"}
+{"ft":"tcl","path":"tclsh.rc"}
+{"ft":"tcl","path":".wishrc"}
+{"ft":"tcl","path":".tclsh-history"}
+{"ft":"tcl","path":".xsctcmdhistory"}
+{"ft":"tcl","path":".xsdbcmdhistory"}
+{"ft":"tcl","path":"vivado.jou"}
+{"ft":"tcl","path":"vivado.log"}
+{"ft":"teal","path":"file.tl"}
+{"ft":"templ","path":"file.templ"}
+{"ft":"template","path":"file.tmpl"}
+{"ft":"tera","path":"file.tera"}
+{"ft":"tera","path":"file.toml.tera"}
+{"ft":"tera","path":"file.html.tera"}
+{"ft":"tera","path":"file.css.tera"}
+{"ft":"teraterm","path":"file.ttl"}
+{"ft":"terminfo","path":"file.ti"}
+{"ft":"terraform-vars","path":"file.tfvars"}
+{"ft":"tex","path":"file.latex"}
+{"ft":"tex","path":"file.sty"}
+{"ft":"tex","path":"file.dtx"}
+{"ft":"tex","path":"file.ltx"}
+{"ft":"tex","path":"file.bbl"}
+{"ft":"tex","path":"any/.texlive/texmf-config/tex/latex/file/file.cfg"}
+{"ft":"tex","path":"file.pgf"}
+{"ft":"tex","path":"file.nlo"}
+{"ft":"tex","path":"file.nls"}
+{"ft":"tex","path":"file.thm"}
+{"ft":"tex","path":"file.eps_tex"}
+{"ft":"tex","path":"file.pygtex"}
+{"ft":"tex","path":"file.pygstyle"}
+{"ft":"tex","path":"file.clo"}
+{"ft":"tex","path":"file.aux"}
+{"ft":"tex","path":"file.brf"}
+{"ft":"tex","path":"file.ind"}
+{"ft":"tex","path":"file.lof"}
+{"ft":"tex","path":"file.loe"}
+{"ft":"tex","path":"file.nav"}
+{"ft":"tex","path":"file.vrb"}
+{"ft":"tex","path":"file.ins"}
+{"ft":"tex","path":"file.tikz"}
+{"ft":"tex","path":"file.bbx"}
+{"ft":"tex","path":"file.cbx"}
+{"ft":"tex","path":"file.beamer"}
+{"ft":"tex","path":"file.pdf_tex"}
+{"ft":"texinfo","path":"file.texinfo"}
+{"ft":"texinfo","path":"file.texi"}
+{"ft":"texinfo","path":"file.txi"}
+{"ft":"texmf","path":"texmf.cnf"}
+{"ft":"text","path":"file.text"}
+{"ft":"text","path":"file.txt"}
+{"ft":"text","path":"README"}
+{"ft":"text","path":"LICENSE"}
+{"ft":"text","path":"COPYING"}
+{"ft":"text","path":"AUTHORS"}
+{"ft":"text","path":"/usr/share/doc/bash-completion/AUTHORS"}
+{"ft":"text","path":"/etc/apt/apt.conf.d/README"}
+{"ft":"text","path":"/etc/Muttrc.d/README"}
+{"ft":"tf","path":"file.tf"}
+{"ft":"tf","path":".tfrc"}
+{"ft":"tf","path":"tfrc"}
+{"ft":"thrift","path":"file.thrift"}
+{"ft":"tidy","path":".tidyrc"}
+{"ft":"tidy","path":"tidyrc"}
+{"ft":"tidy","path":"tidy.conf"}
+{"ft":"tiger","path":"file.tig"}
+{"ft":"tilde","path":"file.t.html"}
+{"ft":"tiltfile","path":"Tiltfile"}
+{"ft":"tiltfile","path":"tiltfile"}
+{"ft":"tiltfile","path":"file.Tiltfile"}
+{"ft":"tiltfile","path":"file.tiltfile"}
+{"ft":"tiltfile","path":"Tiltfile.debian"}
+{"ft":"tla","path":"file.tla"}
+{"ft":"tli","path":"file.tli"}
+{"ft":"tmux","path":"tmuxfile.conf"}
+{"ft":"tmux","path":".tmuxfile.conf"}
+{"ft":"tmux","path":".tmux-file.conf"}
+{"ft":"tmux","path":".tmux.conf"}
+{"ft":"tmux","path":"tmux-file.conf"}
+{"ft":"tmux","path":"tmux.conf"}
+{"ft":"tmux","path":"tmux.conf.local"}
+{"ft":"toml","path":"file.toml"}
+{"ft":"toml","path":"uv.lock"}
+{"ft":"toml","path":"Gopkg.lock"}
+{"ft":"toml","path":"Pipfile"}
+{"ft":"toml","path":"/home/user/.cargo/config"}
+{"ft":"toml","path":".black"}
+{"ft":"toml","path":"any/containers/containers.conf"}
+{"ft":"toml","path":"any/containers/containers.conf.d/file.conf"}
+{"ft":"toml","path":"any/containers/containers.conf.modules/file.conf"}
+{"ft":"toml","path":"any/containers/containers.conf.modules/any/file.conf"}
+{"ft":"toml","path":"any/containers/registries.conf"}
+{"ft":"toml","path":"any/containers/registries.conf.d/file.conf"}
+{"ft":"toml","path":"any/containers/storage.conf"}
+{"ft":"tpp","path":"file.tpp"}
+{"ft":"trace32","path":"file.cmm"}
+{"ft":"trace32","path":"file.cmmt"}
+{"ft":"trace32","path":"file.t32"}
+{"ft":"treetop","path":"file.treetop"}
+{"ft":"trig","path":"file.trig"}
+{"ft":"trustees","path":"trustees.conf"}
+{"ft":"tsalt","path":"file.slt"}
+{"ft":"tsscl","path":"file.tsscl"}
+{"ft":"tssgm","path":"file.tssgm"}
+{"ft":"tssop","path":"file.tssop"}
+{"ft":"tsv","path":"file.tsv"}
+{"ft":"twig","path":"file.twig"}
+{"ft":"typescript","path":"file.mts"}
+{"ft":"typescript","path":"file.cts"}
+{"ft":"typescript","path":".ts_node_repl_history"}
+{"ft":"typescript.glimmer","path":"file.gts"}
+{"ft":"typescriptreact","path":"file.tsx"}
+{"ft":"typespec","path":"file.tsp"}
+{"ft":"uc","path":"file.uc"}
+{"ft":"udevconf","path":"/etc/udev/udev.conf"}
+{"ft":"udevconf","path":"any/etc/udev/udev.conf"}
+{"ft":"udevperm","path":"/etc/udev/permissions.d/file.permissions"}
+{"ft":"udevperm","path":"any/etc/udev/permissions.d/file.permissions"}
+{"ft":"udevrules","path":"/etc/udev/rules.d/file.rules"}
+{"ft":"udevrules","path":"/usr/lib/udev/rules.d/file.rules"}
+{"ft":"udevrules","path":"/lib/udev/rules.d/file.rules"}
+{"ft":"uil","path":"file.uit"}
+{"ft":"uil","path":"file.uil"}
+{"ft":"ungrammar","path":"file.ungram"}
+{"ft":"unison","path":"file.u"}
+{"ft":"unison","path":"file.uu"}
+{"ft":"updatedb","path":"/etc/updatedb.conf"}
+{"ft":"updatedb","path":"any/etc/updatedb.conf"}
+{"ft":"upstart","path":"/usr/share/upstart/file.conf"}
+{"ft":"upstart","path":"/usr/share/upstart/file.override"}
+{"ft":"upstart","path":"/etc/init/file.conf"}
+{"ft":"upstart","path":"/etc/init/file.override"}
+{"ft":"upstart","path":"/.init/file.conf"}
+{"ft":"upstart","path":"/.init/file.override"}
+{"ft":"upstart","path":"/.config/upstart/file.conf"}
+{"ft":"upstart","path":"/.config/upstart/file.override"}
+{"ft":"upstart","path":"any/.config/upstart/file.conf"}
+{"ft":"upstart","path":"any/.config/upstart/file.override"}
+{"ft":"upstart","path":"any/.init/file.conf"}
+{"ft":"upstart","path":"any/.init/file.override"}
+{"ft":"upstart","path":"any/etc/init/file.conf"}
+{"ft":"upstart","path":"any/etc/init/file.override"}
+{"ft":"upstart","path":"any/usr/share/upstart/file.conf"}
+{"ft":"upstart","path":"any/usr/share/upstart/file.override"}
+{"ft":"upstreamdat","path":"upstream.dat"}
+{"ft":"upstreamdat","path":"UPSTREAM.DAT"}
+{"ft":"upstreamdat","path":"upstream.file.dat"}
+{"ft":"upstreamdat","path":"UPSTREAM.FILE.DAT"}
+{"ft":"upstreamdat","path":"file.upstream.dat"}
+{"ft":"upstreamdat","path":"FILE.UPSTREAM.DAT"}
+{"ft":"upstreaminstalllog","path":"upstreaminstall.log"}
+{"ft":"upstreaminstalllog","path":"UPSTREAMINSTALL.LOG"}
+{"ft":"upstreaminstalllog","path":"upstreaminstall.file.log"}
+{"ft":"upstreaminstalllog","path":"UPSTREAMINSTALL.FILE.LOG"}
+{"ft":"upstreaminstalllog","path":"file.upstreaminstall.log"}
+{"ft":"upstreaminstalllog","path":"FILE.UPSTREAMINSTALL.LOG"}
+{"ft":"upstreamlog","path":"fdrupstream.log"}
+{"ft":"upstreamlog","path":"upstream.log"}
+{"ft":"upstreamlog","path":"UPSTREAM.LOG"}
+{"ft":"upstreamlog","path":"upstream.file.log"}
+{"ft":"upstreamlog","path":"UPSTREAM.FILE.LOG"}
+{"ft":"upstreamlog","path":"file.upstream.log"}
+{"ft":"upstreamlog","path":"FILE.UPSTREAM.LOG"}
+{"ft":"upstreamlog","path":"UPSTREAM-file.log"}
+{"ft":"upstreamlog","path":"UPSTREAM-FILE.LOG"}
+{"ft":"urlshortcut","path":"file.url"}
+{"ft":"usd","path":"file.usda"}
+{"ft":"usd","path":"file.usd"}
+{"ft":"usserverlog","path":"usserver.log"}
+{"ft":"usserverlog","path":"USSERVER.LOG"}
+{"ft":"usserverlog","path":"usserver.file.log"}
+{"ft":"usserverlog","path":"USSERVER.FILE.LOG"}
+{"ft":"usserverlog","path":"file.usserver.log"}
+{"ft":"usserverlog","path":"FILE.USSERVER.LOG"}
+{"ft":"usw2kagtlog","path":"usw2kagt.log"}
+{"ft":"usw2kagtlog","path":"USW2KAGT.LOG"}
+{"ft":"usw2kagtlog","path":"usw2kagt.file.log"}
+{"ft":"usw2kagtlog","path":"USW2KAGT.FILE.LOG"}
+{"ft":"usw2kagtlog","path":"file.usw2kagt.log"}
+{"ft":"usw2kagtlog","path":"FILE.USW2KAGT.LOG"}
+{"ft":"v","path":"file.vsh"}
+{"ft":"v","path":"file.vv"}
+{"ft":"vala","path":"file.vala"}
+{"ft":"vb","path":"file.sba"}
+{"ft":"vb","path":"file.vb"}
+{"ft":"vb","path":"file.vbs"}
+{"ft":"vb","path":"file.dsm"}
+{"ft":"vb","path":"file.ctl"}
+{"ft":"vb","path":"file.dob"}
+{"ft":"vb","path":"file.dsr"}
+{"ft":"vdf","path":"file.vdf"}
+{"ft":"vdmpp","path":"file.vpp"}
+{"ft":"vdmpp","path":"file.vdmpp"}
+{"ft":"vdmrt","path":"file.vdmrt"}
+{"ft":"vdmsl","path":"file.vdm"}
+{"ft":"vdmsl","path":"file.vdmsl"}
+{"ft":"vento","path":"file.vto"}
+{"ft":"vera","path":"file.vr"}
+{"ft":"vera","path":"file.vri"}
+{"ft":"vera","path":"file.vrh"}
+{"ft":"verilogams","path":"file.va"}
+{"ft":"verilogams","path":"file.vams"}
+{"ft":"vgrindefs","path":"vgrindefs"}
+{"ft":"vhdl","path":"file.hdl"}
+{"ft":"vhdl","path":"file.vhd"}
+{"ft":"vhdl","path":"file.vhdl"}
+{"ft":"vhdl","path":"file.vbe"}
+{"ft":"vhdl","path":"file.vst"}
+{"ft":"vhdl","path":"file.vhdl_123"}
+{"ft":"vhdl","path":"file.vho"}
+{"ft":"vhdl","path":"some.vhdl_1"}
+{"ft":"vhdl","path":"some.vhdl_1-file"}
+{"ft":"vhs","path":"file.tape"}
+{"ft":"vim","path":"file.vim"}
+{"ft":"vim","path":".exrc"}
+{"ft":"vim","path":"_exrc"}
+{"ft":"vim","path":"some-vimrc"}
+{"ft":"vim","path":"some-vimrc-file"}
+{"ft":"vim","path":"vimrc"}
+{"ft":"vim","path":"vimrc-file"}
+{"ft":"vim","path":".netrwhist"}
+{"ft":"viminfo","path":".viminfo"}
+{"ft":"viminfo","path":"_viminfo"}
+{"ft":"vmasm","path":"file.mar"}
+{"ft":"voscm","path":"file.cm"}
+{"ft":"vrml","path":"file.wrl"}
+{"ft":"vroom","path":"file.vroom"}
+{"ft":"vue","path":"file.vue"}
+{"ft":"wat","path":"file.wat"}
+{"ft":"wat","path":"file.wast"}
+{"ft":"wdl","path":"file.wdl"}
+{"ft":"webmacro","path":"file.wm"}
+{"ft":"wget","path":".wgetrc"}
+{"ft":"wget","path":"wgetrc"}
+{"ft":"wget2","path":".wget2rc"}
+{"ft":"wget2","path":"wget2rc"}
+{"ft":"wgsl","path":"file.wgsl"}
+{"ft":"winbatch","path":"file.wbt"}
+{"ft":"wit","path":"file.wit"}
+{"ft":"wks","path":"file.wks"}
+{"ft":"wks","path":"file.wks.in"}
+{"ft":"wks","path":"file.wks.inc"}
+{"ft":"wml","path":"file.wml"}
+{"ft":"wsh","path":"file.wsf"}
+{"ft":"wsh","path":"file.wsc"}
+{"ft":"wsml","path":"file.wsml"}
+{"ft":"wvdial","path":"wvdial.conf"}
+{"ft":"wvdial","path":".wvdialrc"}
+{"ft":"xcompose","path":".XCompose"}
+{"ft":"xcompose","path":"Compose"}
+{"ft":"xdefaults","path":".Xdefaults"}
+{"ft":"xdefaults","path":".Xpdefaults"}
+{"ft":"xdefaults","path":".Xresources"}
+{"ft":"xdefaults","path":"xdm-config"}
+{"ft":"xdefaults","path":"file.ad"}
+{"ft":"xdefaults","path":"/Xresources/file"}
+{"ft":"xdefaults","path":"/app-defaults/file"}
+{"ft":"xdefaults","path":"Xresources"}
+{"ft":"xdefaults","path":"Xresources-file"}
+{"ft":"xdefaults","path":"any/Xresources/file"}
+{"ft":"xdefaults","path":"any/app-defaults/file"}
+{"ft":"xf86conf","path":"xorg.conf"}
+{"ft":"xf86conf","path":"xorg.conf-4"}
+{"ft":"xhtml","path":"file.xhtml"}
+{"ft":"xhtml","path":"file.xht"}
+{"ft":"xinetd","path":"/etc/xinetd.conf"}
+{"ft":"xinetd","path":"/etc/xinetd.d/file"}
+{"ft":"xinetd","path":"any/etc/xinetd.conf"}
+{"ft":"xinetd","path":"any/etc/xinetd.d/file"}
+{"ft":"xkb","path":"any/xkb/compat/pc"}
+{"ft":"xkb","path":"any/xkb/geometry/pc"}
+{"ft":"xkb","path":"any/xkb/keycodes/evdev"}
+{"ft":"xkb","path":"any/xkb/symbols/pc"}
+{"ft":"xkb","path":"any/xkb/types/pc"}
+{"ft":"xkb","path":"any/.xkb/compat/pc"}
+{"ft":"xkb","path":"any/.xkb/geometry/pc"}
+{"ft":"xkb","path":"any/.xkb/keycodes/evdev"}
+{"ft":"xkb","path":"any/.xkb/symbols/pc"}
+{"ft":"xkb","path":"any/.xkb/types/pc"}
+{"ft":"xmath","path":"file.msc"}
+{"ft":"xmath","path":"file.msf"}
+{"ft":"xml","path":"/etc/blkid.tab"}
+{"ft":"xml","path":"/etc/blkid.tab.old"}
+{"ft":"xml","path":"file.xmi"}
+{"ft":"xml","path":"file.csproj"}
+{"ft":"xml","path":"file.csproj.user"}
+{"ft":"xml","path":"file.fsproj"}
+{"ft":"xml","path":"file.fsproj.user"}
+{"ft":"xml","path":"file.vbproj"}
+{"ft":"xml","path":"file.vbproj.user"}
+{"ft":"xml","path":"file.ui"}
+{"ft":"xml","path":"file.tpm"}
+{"ft":"xml","path":"/etc/xdg/menus/file.menu"}
+{"ft":"xml","path":"fglrxrc"}
+{"ft":"xml","path":"file.xlf"}
+{"ft":"xml","path":"file.xliff"}
+{"ft":"xml","path":"file.xul"}
+{"ft":"xml","path":"file.wsdl"}
+{"ft":"xml","path":"file.wpl"}
+{"ft":"xml","path":"any/etc/blkid.tab"}
+{"ft":"xml","path":"any/etc/blkid.tab.old"}
+{"ft":"xml","path":"any/etc/xdg/menus/file.menu"}
+{"ft":"xml","path":"file.atom"}
+{"ft":"xml","path":"file.rss"}
+{"ft":"xml","path":"file.cdxml"}
+{"ft":"xml","path":"file.psc1"}
+{"ft":"xml","path":"file.mpd"}
+{"ft":"xml","path":"fonts.conf"}
+{"ft":"xml","path":"file.xcu"}
+{"ft":"xml","path":"file.xlb"}
+{"ft":"xml","path":"file.xlc"}
+{"ft":"xml","path":"file.xba"}
+{"ft":"xml","path":"file.xpr"}
+{"ft":"xml","path":"file.xpfm"}
+{"ft":"xml","path":"file.spfm"}
+{"ft":"xml","path":"file.bxml"}
+{"ft":"xml","path":"file.mmi"}
+{"ft":"xml","path":"file.slnx"}
+{"ft":"xml","path":"Directory.Packages.props"}
+{"ft":"xml","path":"Directory.Build.targets"}
+{"ft":"xml","path":"Directory.Build.props"}
+{"ft":"xmodmap","path":"anyXmodmap"}
+{"ft":"xmodmap","path":"Xmodmap"}
+{"ft":"xmodmap","path":"some-Xmodmap"}
+{"ft":"xmodmap","path":"some-xmodmap"}
+{"ft":"xmodmap","path":"some-xmodmap-file"}
+{"ft":"xmodmap","path":"xmodmap"}
+{"ft":"xmodmap","path":"xmodmap-file"}
+{"ft":"xpm","path":"file.xpm"}
+{"ft":"xpm2","path":"file.xpm2"}
+{"ft":"xquery","path":"file.xq"}
+{"ft":"xquery","path":"file.xql"}
+{"ft":"xquery","path":"file.xqm"}
+{"ft":"xquery","path":"file.xquery"}
+{"ft":"xquery","path":"file.xqy"}
+{"ft":"xs","path":"file.xs"}
+{"ft":"xsd","path":"file.xsd"}
+{"ft":"xslt","path":"file.xsl"}
+{"ft":"xslt","path":"file.xslt"}
+{"ft":"yacc","path":"file.yy"}
+{"ft":"yacc","path":"file.yxx"}
+{"ft":"yacc","path":"file.y++"}
+{"ft":"yaml","path":"file.yaml"}
+{"ft":"yaml","path":"file.yml"}
+{"ft":"yaml","path":"file.eyaml"}
+{"ft":"yaml","path":"file.kyaml"}
+{"ft":"yaml","path":"file.kyml"}
+{"ft":"yaml","path":"any/.bundle/config"}
+{"ft":"yaml","path":".clangd"}
+{"ft":"yaml","path":".clang-format"}
+{"ft":"yaml","path":".clang-tidy"}
+{"ft":"yaml","path":"file.mplstyle"}
+{"ft":"yaml","path":"matplotlibrc"}
+{"ft":"yaml","path":"yarn.lock"}
+{"ft":"yaml","path":"/home/user/.kube/config"}
+{"ft":"yaml","path":"/home/user/.kube/kuberc"}
+{"ft":"yaml","path":".condarc"}
+{"ft":"yaml","path":"condarc"}
+{"ft":"yaml","path":".mambarc"}
+{"ft":"yaml","path":"mambarc"}
+{"ft":"yaml","path":"pixi.lock"}
+{"ft":"yang","path":"file.yang"}
+{"ft":"yara","path":"file.yara"}
+{"ft":"yara","path":"file.yar"}
+{"ft":"yuck","path":"file.yuck"}
+{"ft":"z8a","path":"file.z8a"}
+{"ft":"zathurarc","path":"zathurarc"}
+{"ft":"zig","path":"file.zig"}
+{"ft":"zig","path":"build.zig.zon"}
+{"ft":"ziggy","path":"file.ziggy"}
+{"ft":"ziggy_schema","path":"file.ziggy-schema"}
+{"ft":"zimbu","path":"file.zu"}
+{"ft":"zimbutempl","path":"file.zut"}
+{"ft":"zserio","path":"file.zs"}
+{"ft":"zsh","path":".zprofile"}
+{"ft":"zsh","path":"/etc/zprofile"}
+{"ft":"zsh","path":".zfbfmarks"}
+{"ft":"zsh","path":"file.zsh"}
+{"ft":"zsh","path":"file.zsh-theme"}
+{"ft":"zsh","path":"file.zunit"}
+{"ft":"zsh","path":".zcompdump"}
+{"ft":"zsh","path":".zlogin"}
+{"ft":"zsh","path":".zlogout"}
+{"ft":"zsh","path":".zshenv"}
+{"ft":"zsh","path":".zshrc"}
+{"ft":"zsh","path":".zsh_history"}
+{"ft":"zsh","path":".zcompdump-file"}
+{"ft":"zsh","path":".zlog"}
+{"ft":"zsh","path":".zlog-file"}
+{"ft":"zsh","path":".zsh"}
+{"ft":"zsh","path":".zsh-file"}
+{"ft":"zsh","path":"any/etc/zprofile"}
+{"ft":"zsh","path":"zlog"}
+{"ft":"zsh","path":"zlog-file"}
+{"ft":"zsh","path":"zsh"}
+{"ft":"zsh","path":"zsh-file"}
+{"ft":"bzl","path":"file.BUILD"}
+{"ft":"bzl","path":"BUILD"}
+{"ft":"bzl","path":"BUCK"}
+{"ft":"modula2","path":"file.DEF"}
+{"ft":"awk","path":"Xtest","text":"#!/path/awk"}
+{"ft":"awk","path":"Xtest","text":"#!/path/gawk"}
+{"ft":"bc","path":"Xtest","text":"#!/path/bc"}
+{"ft":"bpftrace","path":"Xtest","text":"#!/path/bpftrace"}
+{"ft":"cfengine","path":"Xtest","text":"#!/path/cfengine"}
+{"ft":"clojure","path":"Xtest","text":"#!/path/clojure"}
+{"ft":"cpp","path":"Xtest","text":"// Standard iostream objects -*- C++ -*-"}
+{"ft":"cpp","path":"Xtest","text":"// -*- C++ -*-"}
+{"ft":"crystal","path":"Xtest","text":"#!/path/crystal"}
+{"ft":"csh","path":"Xtest","text":"#!/path/csh"}
+{"ft":"dart","path":"Xtest","text":"#!/path/dart"}
+{"ft":"erlang","path":"Xtest","text":"#!/path/escript"}
+{"ft":"execline","path":"Xtest","text":"#!/sbin/execlineb -S0"}
+{"ft":"execline","path":"Xtest","text":"#!/usr/bin/execlineb"}
+{"ft":"expect","path":"Xtest","text":"#!/path/expect"}
+{"ft":"fennel","path":"Xtest","text":"#!/path/fennel"}
+{"ft":"fish","path":"Xtest","text":"#!/path/fish"}
+{"ft":"forth","path":"Xtest","text":"#!/path/gforth"}
+{"ft":"gnuplot","path":"Xtest","text":"#!/path/gnuplot"}
+{"ft":"groovy","path":"Xtest","text":"#!/path/groovy"}
+{"ft":"haskell","path":"Xtest","text":"#!/path/haskell"}
+{"ft":"icon","path":"Xtest","text":"#!/path/icon"}
+{"ft":"janet","path":"Xtest","text":"#!/path/janet"}
+{"ft":"javascript","path":"Xtest","text":"#!/path/node"}
+{"ft":"javascript","path":"Xtest","text":"#!/path/js"}
+{"ft":"javascript","path":"Xtest","text":"#!/path/nodejs"}
+{"ft":"javascript","path":"Xtest","text":"#!/path/rhino"}
+{"ft":"just","path":"Xtest","text":"#!/path/just"}
+{"ft":"lua","path":"Xtest","text":"#!/path/lua"}
+{"ft":"make","path":"Xtest","text":"#!/path/make"}
+{"ft":"nix","path":"Xtest","text":"#!/path/nix-shell"}
+{"ft":"ocaml","path":"Xtest","text":"#!/path/ocaml"}
+{"ft":"pascal","path":"Xtest","text":"#!/path/instantfpc"}
+{"ft":"perl","path":"Xtest","text":"#!/path/perl"}
+{"ft":"php","path":"Xtest","text":"#!/path/php"}
+{"ft":"pike","path":"Xtest","text":"#!/path/pike"}
+{"ft":"pike","path":"Xtest","text":"#!/path/pike0"}
+{"ft":"pike","path":"Xtest","text":"#!/path/pike9"}
+{"ft":"python","path":"Xtest","text":"#!/path/python"}
+{"ft":"python","path":"Xtest","text":"#!/path/python2"}
+{"ft":"python","path":"Xtest","text":"#!/path/python3"}
+{"ft":"raku","path":"Xtest","text":"#!/path/raku"}
+{"ft":"rexx","path":"Xtest","text":"#!/path/rexx"}
+{"ft":"rexx","path":"Xtest","text":"#!/path/regina"}
+{"ft":"routeros","path":"Xtest","text":"#!/path/rsc"}
+{"ft":"ruby","path":"Xtest","text":"#!/path/ruby"}
+{"ft":"scala","path":"Xtest","text":"#!/path/scala"}
+{"ft":"scheme","path":"Xtest","text":"#!/path/scheme"}
+{"ft":"scheme","path":"Xtest","text":"#!/path/guile"}
+{"ft":"sed","path":"Xtest","text":"#!/path/sed"}
+{"ft":"sed","path":"Xtest","text":"#n"}
+{"ft":"sed","path":"Xtest","text":"#n comment"}
+{"ft":"sh","path":"Xtest","text":"#!/path/sh"}
+{"ft":"sh","path":"Xtest","text":"#!/path/bash"}
+{"ft":"sh","path":"Xtest","text":"#!/path/bash2"}
+{"ft":"sh","path":"Xtest","text":"#!/path/dash"}
+{"ft":"sh","path":"Xtest","text":"#!/path/ksh"}
+{"ft":"sh","path":"Xtest","text":"#!/path/ksh93"}
+{"ft":"strace","path":"Xtest","text":"execve(\"/usr/bin/pstree\", [\"pstree\"], 0x7ff0 /* 63 vars */) = 0"}
+{"ft":"strace","path":"Xtest","text":"15:17:47 execve(\"/usr/bin/pstree\", [\"pstree\"], ... \"_=/usr/bin/strace\"]) = 0"}
+{"ft":"strace","path":"Xtest","text":"__libc_start_main and something"}
+{"ft":"tcl","path":"Xtest","text":"#!/path/tclsh"}
+{"ft":"tcl","path":"Xtest","text":"#!/path/wish"}
+{"ft":"tcl","path":"Xtest","text":"#!/path/expectk"}
+{"ft":"tcl","path":"Xtest","text":"#!/path/itclsh"}
+{"ft":"tcl","path":"Xtest","text":"#!/path/itkwish"}
+{"ft":"tcsh","path":"Xtest","text":"#!/path/tcsh"}
+{"ft":"vim","path":"Xtest","text":"#!/path/vim"}
+{"ft":"virata","path":"Xtest","text":"% Virata"}
+{"ft":"virata","path":"Xtest","text":"\n% Virata"}
+{"ft":"virata","path":"Xtest","text":"\n\n% Virata"}
+{"ft":"virata","path":"Xtest","text":"\n\n\n% Virata"}
+{"ft":"virata","path":"Xtest","text":"\n\n\n\n% Virata"}
+{"ft":"wml","path":"Xtest","text":"#!/path/wml"}
+{"ft":"yaml","path":"Xtest","text":"%YAML 1.2"}
+{"ft":"zsh","path":"Xtest","text":"#!/path/zsh"}
+{"ft":"awk","path":"Xtest","text":"#!/usr/bin/env --split-string=VAR= awk -vFS=\",\" -f"}
+{"ft":"csh","path":"Xtest","text":"#!/usr/bin/env -S VAR= csh -f"}
+{"ft":"execline","path":"Xtest","text":"#!/usr/bin/env execlineb"}
+{"ft":"nix","path":"Xtest","text":"#!/usr/bin/env nix-shell"}
+{"ft":"perl","path":"Xtest","text":"#!/usr/bin/env VAR=val perl"}
+{"ft":"python","path":"Xtest","text":"#!/usr/bin/env -S -i VAR=val python -B -u"}
+{"ft":"ruby","path":"Xtest","text":"#!/usr/bin/env --split-string=ruby --debug"}
+{"ft":"scala","path":"Xtest","text":"#!/usr/bin/env VAR=val VVAR=vval scala"}
+{"ft":"scheme","path":"Xtest","text":"#!/usr/bin/env VAR=val --ignore-environment scheme"}
+{"ft":"sed","path":"Xtest","text":"#!/usr/bin/env -iS sed -f"}
+{"ft":"sh","path":"Xtest","text":"#!/usr/bin/env -S --ignore-environment VAR= sh -u"}
+{"ft":"wml","path":"Xtest","text":"#!/usr/bin/env VAR=val --split-string wml"}
+{"ft":"zsh","path":"Xtest","text":"#!/usr/bin/env -iS VAR=val zsh -l"}
+{"ft":"","path":"Xtest","text":"test execve(\"/usr/bin/pstree\", [\"pstree\"], 0x7ff0 /* 63 vars */) = 0"}
+{"ft":"javascript","path":"Xdetect.js~~~~~~~~~~~","test":"Test_backup_strip","text":"one\ntwo\nthree"}
+{"ft":"vim","path":"something.vim","test":"Test_detection","text":""}
+{"ft":"conf","path":"Xconffile","test":"Test_conf_type","text":"# some comment\nmust be conf"}
+{"ft":"testfile","path":"Xotherfile","test":"Test_other_type","text":"# some comment\nmust be conf"}
+{"ft":"config","path":"Xproj_autoconf/a/b/foo.m4","test":"Test_autoconf_file","text":"AC_CHECK_HEADERS([stdio.h])"}
+{"ft":"config","path":"Xproj_autoconf/a/b/bar.m4","test":"Test_autoconf_file","text":"AS_IF([true], [:])"}
+{"autoconf":true,"ft":"config","path":"Xproj_autoconf/a/b/m4/empty.m4","test":"Test_autoconf_file","text":""}
+{"ft":"basic","path":"Xfile.bas","test":"Test_bas_file","text":"looks like BASIC"}
+{"ft":"freebasic","globals":{"filetype_bas":"freebasic"},"path":"Xfile.bas","test":"Test_bas_file","text":"looks like BASIC"}
+{"ft":"freebasic","path":"Xfile.bas","test":"Test_bas_file","text":"/' FreeBASIC multiline comment '/"}
+{"ft":"freebasic","path":"Xfile.bas","test":"Test_bas_file","text":"#define TESTING"}
+{"ft":"freebasic","path":"Xfile.bas","test":"Test_bas_file","text":"option byval"}
+{"ft":"freebasic","path":"Xfile.bas","test":"Test_bas_file","text":"extern \"C\""}
+{"ft":"qb64","path":"Xfile.bas","test":"Test_bas_file","text":"$LET TESTING = 1"}
+{"ft":"qb64","path":"Xfile.bas","test":"Test_bas_file","text":"OPTION _EXPLICIT"}
+{"ft":"vb","path":"Xfile.bas","test":"Test_bas_file","text":"Attribute VB_NAME = \"Testing\"\nEnum Foo\nEnd Enum"}
+{"ft":"cfg","path":"cfgfile.cfg","test":"Test_cfg_file","text":"looks like cfg"}
+{"ft":"other","globals":{"filetype_cfg":"other"},"path":"cfgfile.cfg","test":"Test_cfg_file","text":"looks like cfg"}
+{"ft":"rapid","path":"cfgfile.cfg","test":"Test_cfg_file","text":"EIO:CFG"}
+{"ft":"rapid","path":"cfgfile.Cfg","test":"Test_cfg_file","text":"EIO:CFG"}
+{"ft":"rapid","path":"cfgfile.CFG","test":"Test_cfg_file","text":"EIO:CFG"}
+{"ft":"rapid","path":"cfgfile.cfg","test":"Test_cfg_file","text":"MMC:CFG"}
+{"ft":"rapid","path":"cfgfile.Cfg","test":"Test_cfg_file","text":"MMC:CFG"}
+{"ft":"rapid","path":"cfgfile.CFG","test":"Test_cfg_file","text":"MMC:CFG"}
+{"ft":"rapid","path":"cfgfile.cfg","test":"Test_cfg_file","text":"MOC:CFG"}
+{"ft":"rapid","path":"cfgfile.Cfg","test":"Test_cfg_file","text":"MOC:CFG"}
+{"ft":"rapid","path":"cfgfile.CFG","test":"Test_cfg_file","text":"MOC:CFG"}
+{"ft":"rapid","path":"cfgfile.cfg","test":"Test_cfg_file","text":"PROC:CFG"}
+{"ft":"rapid","path":"cfgfile.Cfg","test":"Test_cfg_file","text":"PROC:CFG"}
+{"ft":"rapid","path":"cfgfile.CFG","test":"Test_cfg_file","text":"PROC:CFG"}
+{"ft":"rapid","path":"cfgfile.cfg","test":"Test_cfg_file","text":"SIO:CFG"}
+{"ft":"rapid","path":"cfgfile.Cfg","test":"Test_cfg_file","text":"SIO:CFG"}
+{"ft":"rapid","path":"cfgfile.CFG","test":"Test_cfg_file","text":"SIO:CFG"}
+{"ft":"rapid","path":"cfgfile.cfg","test":"Test_cfg_file","text":"SYS:CFG"}
+{"ft":"rapid","path":"cfgfile.Cfg","test":"Test_cfg_file","text":"SYS:CFG"}
+{"ft":"rapid","path":"cfgfile.CFG","test":"Test_cfg_file","text":"SYS:CFG"}
+{"ft":"opencl","path":"Xfile.cl","test":"Test_cl_file","text":"/*\n * Xfile.cl\n */\nint f() {}"}
+{"ft":"lisp","path":"Xfile.cl","test":"Test_cl_file","text":"()"}
+{"ft":"d","path":"Xfile.d","test":"Test_d_file","text":"looks like D"}
+{"ft":"dtrace","path":"Xfile.d","test":"Test_d_file","text":"#!/some/bin/dtrace"}
+{"ft":"dtrace","path":"Xfile.d","test":"Test_d_file","text":"#pragma  D  option"}
+{"ft":"dtrace","path":"Xfile.d","test":"Test_d_file","text":":some:thing:"}
+{"ft":"d","path":"Xfile.d","test":"Test_d_file","text":"module this\n#pragma  D  option"}
+{"ft":"d","path":"Xfile.d","test":"Test_d_file","text":"import that\n#pragma  D  option"}
+{"ft":"krl","path":"datfile.dat","test":"Test_dat_file","text":"&ACCESS"}
+{"ft":"krl","path":"datfile.Dat","test":"Test_dat_file","text":"  DEFDAT datfile"}
+{"ft":"krl","path":"datfile.DAT","test":"Test_dat_file","text":"\ndefdat  datfile  public"}
+{"ft":"dat","globals":{"filetype_dat":"dat"},"path":"datfile.DAT","test":"Test_dat_file","text":"\ndefdat  datfile  public"}
+{"ft":"","path":"debian/patches/series","test":"Test_dep3patch_file","text":"Description: some awesome patch"}
+{"ft":"diff","path":"debian/patches/foo.diff","test":"Test_dep3patch_file","text":""}
+{"ft":"dep3patch","path":"debian/patches/bar","test":"Test_dep3patch_file","text":"Subject: dep3patches"}
+{"ft":"dep3patch","path":"debian/patches/s390x/bar","test":"Test_dep3patch_file","text":"Subject: dep3patches"}
+{"ft":"","path":"debian/patches/baz","test":"Test_dep3patch_file","text":"---\nOrigin: the cloud"}
+{"ft":"dsl","path":"dslfile.dsl","test":"Test_dsl_file","text":"  <!doctype dsssl-spec ["}
+{"ft":"structurizr","path":"dslfile.dsl","test":"Test_dsl_file","text":"workspace {"}
+{"ft":"elixir","path":"Xfile.ex","test":"Test_ex_file","text":"arbitrary content"}
+{"ft":"euphoria4","globals":{"filetype_euphoria":"euphoria4"},"path":"Xfile.ex","test":"Test_ex_file","text":"arbitrary content"}
+{"ft":"euphoria3","path":"Xfile.ex","test":"Test_ex_file","text":"-- filetype euphoria comment"}
+{"ft":"euphoria3","path":"Xfile.ex","test":"Test_ex_file","text":"--filetype euphoria comment"}
+{"ft":"euphoria3","path":"Xfile.ex","test":"Test_ex_file","text":"ifdef "}
+{"ft":"euphoria3","path":"Xfile.ex","test":"Test_ex_file","text":"include "}
+{"ft":"fortran","path":"Xfile.f","test":"Test_f_file","text":"looks like Fortran"}
+{"ft":"forth","globals":{"filetype_f":"forth"},"path":"Xfile.f","test":"Test_f_file","text":"looks like Fortran"}
+{"ft":"forth","path":"Xfile.f","test":"Test_f_file","text":"( Forth inline comment )"}
+{"ft":"forth","path":"Xfile.f","test":"Test_f_file","text":"\\ Forth line comment"}
+{"ft":"forth","path":"Xfile.f","test":"Test_f_file","text":": squared ( n -- n^2 )\ndup * ;"}
+{"ft":"forth","path":"Xfile.f","test":"Test_f_file","text":"{ ================\nHeader comment\n================ }"}
+{"ft":"forth","path":"Xfile.f","test":"Test_f_file","text":"OPTIONAL Maybe Descriptive text"}
+{"ft":"foam","path":"Xfile1Dict","test":"Test_foam_file","text":"FoamFile {\n    object something;"}
+{"ft":"foam","path":"Xfile1Dict.something","test":"Test_foam_file","text":"FoamFile {\n    object something;"}
+{"ft":"foam","path":"XfileProperties","test":"Test_foam_file","text":"FoamFile {\n    object something;"}
+{"ft":"foam","path":"XfileProperties.something","test":"Test_foam_file","text":"FoamFile {\n    object something;"}
+{"ft":"foam","path":"XfileProperties","test":"Test_foam_file","text":"FoamFile {\n    object something;"}
+{"ft":"foam","path":"XfileProperties.something","test":"Test_foam_file","text":"FoamFile {\n    object something;"}
+{"ft":"foam","path":"0/Xfile","test":"Test_foam_file","text":"FoamFile {\n    object something;"}
+{"ft":"foam","path":"0.orig/Xfile","test":"Test_foam_file","text":"FoamFile {\n    object something;"}
+{"ft":"form","path":"Xfile.frm","test":"Test_frm_file","text":"looks like FORM"}
+{"ft":"form","globals":{"filetype_frm":"form"},"path":"Xfile.frm","test":"Test_frm_file","text":"looks like FORM"}
+{"ft":"vb","path":"Xfile.frm","test":"Test_frm_file","text":"VERSION 5.00\nBegin VB.Form Form1"}
+{"ft":"fsharp","path":"Xfile.fs","test":"Test_fs_file","text":"looks like F#"}
+{"ft":"forth","globals":{"filetype_fs":"forth"},"path":"Xfile.fs","test":"Test_fs_file","text":"looks like F#"}
+{"ft":"forth","path":"Xfile.fs","test":"Test_fs_file","text":"( Forth inline comment )"}
+{"ft":"forth","path":"Xfile.fs","test":"Test_fs_file","text":"\\ Forth line comment"}
+{"ft":"forth","path":"Xfile.fs","test":"Test_fs_file","text":": squared ( n -- n^2 )\ndup * ;"}
+{"ft":"forth","path":"Xfile.fs","test":"Test_fs_file","text":"{ ================\nHeader comment\n================ }"}
+{"ft":"forth","path":"Xfile.fs","test":"Test_fs_file","text":"OPTIONAL Maybe Descriptive text"}
+{"ft":"","path":"Xrepo.git/HEAD","test":"Test_git_file","text":""}
+{"ft":"git","path":"Xrepo.git/HEAD","test":"Test_git_file","text":"0000000000000000000000000000000000000000"}
+{"ft":"git","path":"Xrepo.git/HEAD","test":"Test_git_file","text":"0000000000000000000000000000000000000000000000000000000000000000"}
+{"ft":"git","path":"Xrepo.git/HEAD","test":"Test_git_file","text":"ref: refs/heads/master"}
+{"ft":"xml","path":"Xfile.grc","test":"Test_grc_file","text":"<?xml version=\"1.0\"?>\n<block>\n</block>"}
+{"ft":"yaml","path":"Xfile.grc","test":"Test_grc_file","text":"metadata:\n  file_format: 1"}
+{"ft":"text","path":"README","test":"Test_haredoc_file","text":""}
+{"ft":"text","globals":{"filetype_haredoc":1},"path":"README","test":"Test_haredoc_file","text":""}
+{"ft":"haredoc","globals":{"filetype_haredoc":1},"hare_depth":1,"path":"README","test":"Test_haredoc_file","text":""}
+{"ft":"text","globals":{"filetype_haredoc":1},"hare_depth":2,"path":"README","test":"Test_haredoc_file","text":""}
+{"ft":"haredoc","globals":{"filetype_haredoc":1,"haredoc_search_depth":2},"hare_depth":2,"path":"README","test":"Test_haredoc_file","text":""}
+{"ft":"help","path":"doc/help.txt","test":"Test_help_file","text":"some text\nvim:ft=help:"}
+{"ft":"help","path":"doc/help.txt","test":"Test_help_file","text":"some text\nvim:ft=help:"}
+{"ft":"help","path":"doc/help1.txt","test":"Test_help_file","text":"some text\nCopyright: |manual-copyright| vim:ft=help:"}
+{"ft":"help","path":"doc/help1.txt","test":"Test_help_file","text":"some text\nCopyright: |manual-copyright| vim:ft=help:"}
+{"ft":"help","path":"doc/help2.txt","test":"Test_help_file","text":"some text\nvim:noet:ft=help:"}
+{"ft":"help","path":"doc/help2.txt","test":"Test_help_file","text":"some text\nvim:noet:ft=help:"}
+{"ft":"help","path":"doc/help3.txt","test":"Test_help_file","text":"some text\nvim: noet ft=help"}
+{"ft":"help","path":"doc/help3.txt","test":"Test_help_file","text":"some text\nvim: noet ft=help"}
+{"ft":"help","path":"doc/help4.txt","test":"Test_help_file","text":"some text\nvim: ft=help noet"}
+{"ft":"help","path":"doc/help4.txt","test":"Test_help_file","text":"some text\nvim: ft=help noet"}
+{"ft":"text","path":"doc/nothelp.txt","test":"Test_help_file","text":"some text"}
+{"ft":"","path":"doc/nothelp1.txt","test":"Test_help_file","text":"some text\n`vim:ft=help`"}
+{"ft":"confini","path":"Xfile.hook","test":"Test_hook_file","text":"[Trigger]\nthis is pacman config"}
+{"ft":"","path":"Xfile.hook","test":"Test_hook_file","text":"not pacman"}
+{"ft":"htmlangular","path":"Xfile.html","test":"Test_html_file","text":"@for (item of items; track item.name) {\n  <li> {{ item.name }}</li>\n} @empty {\n  <li> There are no items.</li>\n}"}
+{"ft":"htmlangular","path":"Xfile.html","test":"Test_html_file","text":"<ng-template let-foo>{{ foo }}</ng-template>"}
+{"ft":"htmlangular","path":"Xfile.html","test":"Test_html_file","text":"<div><ng-content select=\"[item]\"></ng-content></div>"}
+{"ft":"html","path":"Xfile.html","test":"Test_html_file","text":"<div class=\"song-template\">\n  <h1>Not Angular</h1>\n</div>"}
+{"ft":"htmldjango","path":"Xfile.html","test":"Test_html_file","text":"{% if foobar %}\n    <ul>\n    {% for question in list %}\n        <li><a href=\"/polls/{{ question.id }}/\">{{ question.question_text }}</a></li>\n    {% endfor %}\n    </ul>\n{% else %}\n    <p>No polls are available.</p>\n{% endif %}"}
+{"ft":"superhtml","path":"Xfile.shtml","test":"Test_html_file","text":"<extend template=\"base.shtml\">\n<title id=\"title\" var=\"$page.title\"></title>\n<head id=\"head\"></head>\n<div id=\"content\">\n</div>"}
+{"ft":"superhtml","path":"Xfile.shtml","test":"Test_html_file","text":"<!DOCTYPE html>\n<html>\n  <head id=\"head\">\n    <title id=\"title\">\n      <super>\n      suffix\n    </title>\n    <super>\n  </head>\n  <body>\n    <div id=\"content\">\n      <super>\n    </div>\n  </body>\n</html>"}
+{"ft":"html","path":"Xfile.html","test":"Test_html_file","text":"<!DOCTYPE html>\n<html>\n    <head>Foobar</head>\n    <body>Content\n    </body>\n</html>"}
+{"ft":"matlab","path":"Xfile.m","test":"Test_m_file","text":"looks like Matlab"}
+{"ft":"octave","globals":{"filetype_m":"octave"},"path":"Xfile.m","test":"Test_m_file","text":"looks like Matlab"}
+{"ft":"objc","path":"Xfile.m","test":"Test_m_file","text":"// Objective-C line comment"}
+{"ft":"objc","path":"Xfile.m","test":"Test_m_file","text":"/* Objective-C block comment */"}
+{"ft":"objc","path":"Xfile.m","test":"Test_m_file","text":"#import \"test.m\""}
+{"ft":"objc","path":"Xfile.m","test":"Test_m_file","text":"#include <header.h>"}
+{"ft":"objc","path":"Xfile.m","test":"Test_m_file","text":"#define FORTY_TWO"}
+{"ft":"octave","path":"Xfile.m","test":"Test_m_file","text":"# Octave line comment"}
+{"ft":"octave","path":"Xfile.m","test":"Test_m_file","text":"%!test \"Octave test\""}
+{"ft":"octave","path":"Xfile.m","test":"Test_m_file","text":"unwind_protect"}
+{"ft":"octave","path":"Xfile.m","test":"Test_m_file","text":"try; 42; end_try_catch"}
+{"ft":"mma","path":"Xfile.m","test":"Test_m_file","text":"(* Mathematica comment"}
+{"ft":"matlab","path":"Xfile.m","test":"Test_m_file","text":"% MATLAB line comment"}
+{"ft":"murphi","path":"Xfile.m","test":"Test_m_file","text":"-- Murphi comment"}
+{"ft":"murphi","path":"Xfile.m","test":"Test_m_file","text":"/* Murphi block comment */\nType"}
+{"ft":"murphi","path":"Xfile.m","test":"Test_m_file","text":"Type"}
+{"ft":"m4","path":"Xsandbox/level1/level2/plain.m4","test":"Test_m4_file","text":"define(`FOO', `bar')\nFOO"}
+{"ft":"modsim3","path":"Xfile.mod","test":"Test_mod_file","text":"locks like Modsim III"}
+{"ft":"lprolog","globals":{"filetype_mod":"lprolog"},"path":"Xfile.mod","test":"Test_mod_file","text":"locks like Modsim III"}
+{"ft":"lprolog","path":"Xfile.mod","test":"Test_mod_file","text":"module lpromod."}
+{"ft":"lprolog","path":"Xfile.mod","test":"Test_mod_file","text":"\n% with\n% comment\n\nmodule lpromod."}
+{"ft":"rapid","path":"Xfile.mod","test":"Test_mod_file","text":"%%%"}
+{"ft":"rapid","path":"Xfile.mod","test":"Test_mod_file","text":"  module \u00dcmlautModule"}
+{"ft":"rapid","path":"Xfile.mod","test":"Test_mod_file","text":"\nMODULE  rapidm\u00f6d\u00fcle  (SYSMODULE,NOSTEPIN)"}
+{"ft":"modula2","metadata":{"modula2":{"dialect":"pim","extension":""}},"path":"Xfile.mod","test":"Test_mod_file","text":"IMPLEMENTATION MODULE Module2Mod;"}
+{"ft":"modula2","metadata":{"modula2":{"dialect":"pim","extension":""}},"path":"Xfile.mod","test":"Test_mod_file","text":"\n(* with\n comment *)\n\nMODULE Module2Mod;"}
+{"ft":"modula2","metadata":{"modula2":{"dialect":"pim","extension":""}},"path":"Xfile.mod","test":"Test_mod_file","text":"MODULE Module2Mod [42];"}
+{"ft":"modula2","metadata":{"modula2":{"dialect":"pim","extension":""}},"path":"Xfile.mod","test":"Test_mod_file","text":"IMPLEMENTATION MODULE Module2Mod [42];"}
+{"ft":"gomod","path":"go.mod","test":"Test_mod_file","text":"module example.com/M"}
+{"ft":"gomod","path":"go.mod","test":"Test_mod_file","text":"module M"}
+{"ft":"diff","path":"Xfile.patch","test":"Test_patch_file","text":""}
+{"ft":"gitsendemail","path":"Xfile.patch","test":"Test_patch_file","text":"From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001"}
+{"ft":"gitsendemail","path":"Xfile.patch","test":"Test_patch_file","text":"From 0000000000000000000000000000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001"}
+{"ft":"perl","path":"Xfile.t","test":"Test_perl_file","text":"\nuse a"}
+{"ft":"puppet","path":"Xfile.pp","test":"Test_pp_file","text":"looks like puppet"}
+{"ft":"pascal","globals":{"filetype_pp":"pascal"},"path":"Xfile.pp","test":"Test_pp_file","text":"looks like puppet"}
+{"ft":"pascal","path":"Xfile.pp","test":"Test_pp_file","text":"{ pascal comment"}
+{"ft":"pascal","path":"Xfile.pp","test":"Test_pp_file","text":"procedure pascal"}
+{"ft":"clipper","path":"prgfile.prg","test":"Test_prg_file","text":"looks like clipper"}
+{"ft":"eviews","globals":{"filetype_prg":"eviews"},"path":"prgfile.prg","test":"Test_prg_file","text":"looks like clipper"}
+{"ft":"rapid","path":"prgfile.prg","test":"Test_prg_file","text":"%%%"}
+{"ft":"rapid","path":"prgfile.Prg","test":"Test_prg_file","text":"  module \u00dcmlautModule"}
+{"ft":"rapid","path":"prgfile.PRG","test":"Test_prg_file","text":"\nMODULE  rapidm\u00f6d\u00fcle  (SYSMODULE,NOSTEPIN)"}
+{"ft":"supercollider","path":"srcfile.sc","test":"Test_sc_file","text":"+ SCNvim {\n*methodArgs {|method|"}
+{"ft":"supercollider","path":"srcfile.sc","test":"Test_sc_file","text":"// Query\n//Method\n^this {"}
+{"ft":"supercollider","path":"srcfile.sc","test":"Test_sc_file","text":"PingPong {\n//comment\n*ar { arg"}
+{"ft":"scdoc","path":"srcfile.scd","test":"Test_scd_file","text":"ijq(1)"}
+{"ft":"krl","path":"srcfile.src","test":"Test_src_file","text":"&ACCESS"}
+{"ft":"krl","path":"srcfile.Src","test":"Test_src_file","text":"  DEF srcfile()"}
+{"ft":"krl","path":"srcfile.SRC","test":"Test_src_file","text":"\nglobal  def  srcfile()"}
+{"ft":"krl","path":"srcfile.SRC","test":"Test_src_file","text":"\nglobal  deffct  srcfile()"}
+{"ft":"src","globals":{"filetype_src":"src"},"path":"srcfile.SRC","test":"Test_src_file","text":"\nglobal  deffct  srcfile()"}
+{"ft":"bat","path":"sysfile.sys","test":"Test_sys_file","text":"looks like dos batch"}
+{"ft":"sys","globals":{"filetype_sys":"sys"},"path":"sysfile.sys","test":"Test_sys_file","text":"looks like dos batch"}
+{"ft":"rapid","path":"sysfile.sys","test":"Test_sys_file","text":"%%%"}
+{"ft":"rapid","path":"sysfile.Sys","test":"Test_sys_file","text":"  module \u00dcmlautModule"}
+{"ft":"rapid","path":"sysfile.SYS","test":"Test_sys_file","text":"\nMODULE  rapidm\u00f6d\u00fcle  (SYSMODULE,NOSTEPIN)"}
+{"ft":"tex","path":"Xfile.tex","test":"Test_tex_file","text":"%& pdflatex"}
+{"ft":"tex","path":"Xfile.tex","test":"Test_tex_file","text":"\\newcommand{\\test}{some text}"}
+{"ft":"plaintex","path":"Xfile.tex","test":"Test_tex_file","text":"%& plain"}
+{"ft":"plaintex","globals":{"tex_flavor":"plain"},"path":"Xfile.tex","test":"Test_tex_file","text":"just some text"}
+{"ft":"context","globals":{"tex_flavor":"plain"},"path":"Xfile.tex","test":"Test_tex_file","text":"% This is a comment.\n\n\\usemodule[translate]"}
+{"ft":"context","globals":{"tex_flavor":"context"},"path":"Xfile.tex","test":"Test_tex_file","text":"just some text"}
+{"ft":"tf","path":"Xfile.tf","test":"Test_tf_file","text":";;; TF MUD client is super duper cool"}
+{"ft":"terraform","path":"Xfile.tf","test":"Test_tf_file","text":"provider \"azurerm\" {"}
+{"ft":"tf","path":"Xfile.tf","test":"Test_tf_file_v2","text":";# Connect to a MUD server\n/server mud.example.com 4000\n;set verbose on\n/def greet = /echo Hello, $[name()]\n/def hp = /send score\n;alias n = north\n;alias s = south\n;set autolog on\n/def prompt = /echo -p Prompt: %{*}"}
+{"ft":"terraform","path":"Xfile.tf","test":"Test_tf_file_v2","text":"# This is a comment at the top of the file\n\nterraform {\n\trequired_version = \">= 1.0\"\n}\n\nprovider \"aws\" {\n\tregion = \"us-east-1\"\n}\n\nresource \"aws_s3_bucket\" \"demo\" {\n\tbucket = \"example-bucket\"\n}"}
+{"ft":"xml","path":"Xfile.ts","test":"Test_ts_file","text":"<?xml version=\"1.0\" encoding=\"utf-8\"?>"}
+{"ft":"typescript","path":"Xfile.ts","test":"Test_ts_file","text":"// looks like Typescript"}
+{"ft":"turtle","path":"Xfile.ttl","test":"Test_ttl_file","text":"@base <http://example.org/> ."}
+{"ft":"teraterm","path":"Xfile.ttl","test":"Test_ttl_file","text":"looks like Tera Term Language"}
+{"ft":"verilog","path":"Xfile.v","test":"Test_v_file","text":"module tb; // Looks like a Verilog"}
+{"ft":"v","path":"Xfile.v","test":"Test_v_file","text":"module main"}
+{"ft":"coq","path":"Xfile.v","test":"Test_v_file","text":"Definition x := 10.  (*"}
+{"ft":"xpm2","path":"file.xpm","test":"Test_xpm_file","text":"this is XPM2"}
+{"ft":"st","path":"Xfile.cls","test":"Test_cls_file","text":"looks like Smalltalk"}
+{"ft":"vb","globals":{"filetype_cls":"vb"},"path":"Xfile.cls","test":"Test_cls_file","text":"looks like Smalltalk"}
+{"ft":"objectscript","globals":{"filetype_cls":"objectscript"},"path":"Xfile.cls","test":"Test_cls_file","text":"looks like Smalltalk"}
+{"ft":"objectscript","path":"Xfile.cls","test":"Test_cls_file","text":"Class User.Person Extends (%Persistent, %Populate)"}
+{"ft":"objectscript","path":"Xfile.cls","test":"Test_cls_file","text":"Import MyApp.Utils\nClass User.Person Extends %Persistent"}
+{"ft":"objectscript","path":"Xfile.cls","test":"Test_cls_file","text":"Include MyMacros\nClass User.Person Extends %Persistent"}
+{"ft":"objectscript","path":"Xfile.cls","test":"Test_cls_file","text":"IncludeGenerator MyGen\nClass User.Person Extends %Persistent"}
+{"ft":"objectscript","path":"Xfile.cls","test":"Test_cls_file","text":"Import MyApp.Utils\nInclude MyMacros\nIncludeGenerator MyGen\nClass User.Person Extends %Persistent"}
+{"ft":"tex","path":"Xfile.cls","test":"Test_cls_file","text":"%"}
+{"ft":"tex","path":"Xfile.cls","test":"Test_cls_file","text":"\\NeedsTeXFormat{LaTeX2e}"}
+{"ft":"rexx","path":"Xfile.cls","test":"Test_cls_file","text":"#!/usr/bin/rexx"}
+{"ft":"rexx","path":"Xfile.cls","test":"Test_cls_file","text":"#!/usr/bin/regina"}
+{"ft":"rexx","path":"Xfile.cls","test":"Test_cls_file","text":"/* Comment */"}
+{"ft":"rexx","path":"Xfile.cls","test":"Test_cls_file","text":"::class Foo subclass Bar public"}
+{"ft":"vb","path":"Xfile.cls","test":"Test_cls_file","text":"VERSION 1.0 CLASS"}
+{"ft":"lnk","path":"Xfile.cmd","test":"Test_cmd_file","text":"--rom_model"}
+{"ft":"rexx","path":"Xfile.cmd","test":"Test_cmd_file","text":"/* comment */"}
+{"ft":"dosbatch","path":"Xfile.cmd","test":"Test_cmd_file","text":"REM comment"}
+{"ft":"tiasm","path":"Xfile.sa","test":"Test_sa_file","text":";* XXX-a.sa: XXX for TI C6000 DSP *;\n.no_mdep"}
+{"ft":"sather","path":"Xfile.sa","test":"Test_sa_file","text":"-- comment"}
+{"ft":"","path":"Xfile.sig","test":"Test_sig_file","text":"this is neither Lambda Prolog nor SML"}
+{"ft":"sml","globals":{"filetype_sig":"sml"},"path":"Xfile.sig","test":"Test_sig_file","text":"this is neither Lambda Prolog nor SML"}
+{"ft":"lprolog","path":"Xfile.sig","test":"Test_sig_file","text":"sig foo."}
+{"ft":"lprolog","path":"Xfile.sig","test":"Test_sig_file","text":"/* ... */"}
+{"ft":"lprolog","path":"Xfile.sig","test":"Test_sig_file","text":"% ..."}
+{"ft":"sml","path":"Xfile.sig","test":"Test_sig_file","text":"signature FOO ="}
+{"ft":"sml","path":"Xfile.sig","test":"Test_sig_file","text":"structure FOO ="}
+{"ft":"sml","path":"Xfile.sig","test":"Test_sig_file","text":"(* ... *)"}
+{"ft":"sil","path":"Xfile.sil","test":"Test_sil_file","text":""}
+{"ft":"sil","path":"Xfile.sil","test":"Test_sil_file","text":"// valid\nlet protoErasedPathA = \\ABCProtocol.a\n\n// also valid\nlet protoErasedPathA =\n        \\ABCProtocol.a"}
+{"ft":"sile","path":"Xfile.sil","test":"Test_sil_file","text":"% some comment"}
+{"ft":"sile","path":"Xfile.sil","test":"Test_sil_file","text":"\\begin[papersize=a6]{document}foo\\end{document}"}
+{"ft":"pov","path":"Xfile.inc","test":"Test_inc_file","text":"this is the fallback"}
+{"ft":"objectscript_routine","path":"Xfile.inc","test":"Test_inc_file","text":"ROUTINE Sample [Type=INC]"}
+{"ft":"foo","globals":{"filetype_inc":"foo"},"path":"Xfile.inc","test":"Test_inc_file","text":"ROUTINE Sample [Type=INC]"}
+{"ft":"aspperl","path":"Xfile.inc","test":"Test_inc_file","text":"perlscript"}
+{"ft":"aspvbs","path":"Xfile.inc","test":"Test_inc_file","text":"<% something"}
+{"ft":"php","path":"Xfile.inc","test":"Test_inc_file","text":"<?php"}
+{"ft":"pascal","path":"Xfile.inc","test":"Test_inc_file","text":"program"}
+{"ft":"bitbake","path":"Xfile.inc","test":"Test_inc_file","text":"require foo"}
+{"ft":"bitbake","path":"Xfile.inc","test":"Test_inc_file","text":"S = \"${WORKDIR}\""}
+{"ft":"bitbake","path":"Xfile.inc","test":"Test_inc_file","text":"DEPENDS:append = \" somedep\""}
+{"ft":"bitbake","path":"Xfile.inc","test":"Test_inc_file","text":"MACHINE ??= \"qemu\""}
+{"ft":"bitbake","path":"Xfile.inc","test":"Test_inc_file","text":"PROVIDES := \"test\""}
+{"ft":"bitbake","path":"Xfile.inc","test":"Test_inc_file","text":"RDEPENDS_${PN} += \"bar\""}
+{"ft":"bitbake","path":"Xfile.inc","test":"Test_inc_file","text":"PREFERRED_PROVIDER_virtual/kernel = \"linux-yocto\""}
+{"ft":"bitbake","path":"Xfile.inc","test":"Test_inc_file","text":"MACHINEOVERRIDES =. \"qemuall:\""}
+{"ft":"bitbake","path":"Xfile.inc","test":"Test_inc_file","text":"BBPATH .= \":${LAYERDIR}\""}
+{"ft":"foo","metadata":{"asmsyntax":"foo"},"path":"Xfile.inc","test":"Test_inc_file","text":"asmsyntax=foo"}
+{"ft":"hex","path":"Xfile.int","test":"Test_int_file","text":":10010000214601360121470136007EFE09D2190140"}
+{"ft":"objectscript_routine","path":"Xfile.int","test":"Test_int_file","text":"ROUTINE Sample [Type=INT]"}
+{"ft":"foo","globals":{"filetype_int":"foo"},"path":"Xfile.int","test":"Test_int_file","text":"ROUTINE Sample [Type=INT]"}
+{"ft":"asm","metadata":{"asmsyntax":"asm"},"path":"Xfile.mac","test":"Test_mac_file","text":"looks like asm"}
+{"ft":"objectscript_routine","path":"Xfile.mac","test":"Test_mac_file","text":"ROUTINE Sample [Type=MAC]"}
+{"ft":"foo","globals":{"filetype_mac":"foo"},"path":"Xfile.mac","test":"Test_mac_file","text":"ROUTINE Sample [Type=MAC]"}
+{"ft":"llvm","path":"Xfile.ll","test":"Test_ll_file","text":"target triple = \"nvptx64-nvidia-cuda\""}
+{"ft":"lex","path":"Xfile.ll","test":"Test_ll_file","text":"%{\n#include <iostream>\n%}"}
+{"ft":"lifelines","path":"Xfile.ll","test":"Test_ll_file","text":"proc main() {}"}
+{"ft":"lsl","path":"Xfile.lsl","test":"Test_lsl_file","text":"looks like Linden Scripting Language"}
+{"ft":"larch","globals":{"filetype_lsl":"larch"},"path":"Xfile.lsl","test":"Test_lsl_file","text":"looks like Linden Scripting Language"}
+{"ft":"larch","path":"Xfile.lsl","test":"Test_lsl_file","text":"% larch comment"}
+{"ft":"larch","path":"Xfile.lsl","test":"Test_lsl_file","text":"foo: trait"}
+{"ft":"sql","path":"Xfile.typ","test":"Test_typ_file","text":"CASE = LOWER"}
+{"ft":"sql","path":"Xfile.typ","test":"Test_typ_file","text":"TYPE foo"}
+{"ft":"typst","path":"Xfile.typ","test":"Test_typ_file","text":"this is a fallback"}
+{"ft":"typst","globals":{"filetype_typ":"typst"},"path":"test.typ","test":"Test_typ_file","text":""}
+{"ft":"make","path":"Xfile.dsp","test":"Test_dsp_file","text":"# Microsoft Developer Studio Project File"}
+{"ft":"make","globals":{"filetype_dsp":"make"},"path":"test.dsp","test":"Test_dsp_file","text":""}
+{"ft":"faust","path":"Xfile.dsp","test":"Test_dsp_file","text":"this is a fallback"}
+{"ft":"vb","path":"Xfile.vba","test":"Test_vba_file","text":"looks like Visual Basic"}
+{"ft":"vim","path":"Xfile.vba","test":"Test_vba_file","text":"\" Vimball Archiver by Charles E. Campbell, Ph.D.\nUseVimball\nfinish"}
+{"ft":"swig","path":"Xfile.i","test":"Test_i_file","text":"%module mymodule\n/* a comment */"}
+{"ft":"swig","path":"Xfile.i","test":"Test_i_file","text":"%{\n#include <header.hpp>\n%}"}
+{"ft":"asm","metadata":{"asmsyntax":"asm"},"path":"Xfile.i","test":"Test_i_file","text":"; comment\n;"}
+{"ft":"progress","path":"Xfile.i","test":"Test_i_file","text":"looks like progress"}
+{"ft":"def","path":"Xfile.def","test":"Test_def_file","text":"this is the fallback"}
+{"ft":"modula2","globals":{"filetype_def":"modula2"},"metadata":{"modula2":{"dialect":"pim","extension":""}},"path":"Xfile.def","test":"Test_def_file","text":"this is the fallback"}
+{"ft":"modula2","metadata":{"modula2":{"dialect":"pim","extension":""}},"path":"Xfile.def","test":"Test_def_file","text":"(* a Modula-2 comment *)"}
+{"ft":"modula2","metadata":{"modula2":{"dialect":"pim","extension":""}},"path":"Xfile.def","test":"Test_def_file","text":"IMPLEMENTATION MODULE Module2Mod;"}
+{"ft":"uci","path":"any/etc/config/firewall","test":"Test_uci_file","text":"config firewall"}
+{"ft":"conf","path":"any/etc/config/firewall","test":"Test_uci_file","text":"# config for nginx here"}
+{"ft":"uci","path":"any/etc/config/firewall","test":"Test_uci_file","text":"# Copyright Cool Cats 1997\nconfig firewall"}
+{"ft":"prolog","path":"Xfile.pro","test":"Test_pro_file","text":":-module(test/1,"}
+{"ft":"prolog","path":"Xfile.pro","test":"Test_pro_file","text":"% comment"}
+{"ft":"prolog","path":"Xfile.pro","test":"Test_pro_file","text":"/* multiline comment"}
+{"ft":"prolog","path":"Xfile.pro","test":"Test_pro_file","text":"rule(test, 1.7)."}
+{"ft":"idlang","path":"Xfile.pro","test":"Test_pro_file","text":"x = findgen(100)/10"}
+{"ft":"prolog","path":"Xfile.pl","test":"Test_pl_file","text":":-module(test/1,"}
+{"ft":"prolog","path":"Xfile.pl","test":"Test_pl_file","text":"% comment"}
+{"ft":"prolog","path":"Xfile.pl","test":"Test_pl_file","text":"/* multiline comment"}
+{"ft":"prolog","path":"Xfile.pl","test":"Test_pl_file","text":"rule(test, 1.7)."}
+{"ft":"perl","path":"Xfile.pl","test":"Test_pl_file","text":"%data = (1, 2, 3);"}
+{"ft":"make","metadata":{"make_flavor":"bsd"},"path":"BSDmakefile","test":"Test_make_file","text":""}
+{"ft":"make","metadata":{"make_flavor":"bsd"},"path":"XMakefile.mak","test":"Test_make_file","text":".ifmake all\n.endif"}
+{"ft":"make","metadata":{"make_flavor":"gnu"},"path":"GNUmakefile","test":"Test_make_file","text":""}
+{"ft":"make","metadata":{"make_flavor":"gnu"},"path":"XMakefile.mak","test":"Test_make_file","text":"ifeq ($(foo),foo)\nendif"}
+{"ft":"make","metadata":{"make_flavor":"gnu"},"path":"XMakefile.mak","test":"Test_make_file","text":"define foo\nendef"}
+{"ft":"make","metadata":{"make_flavor":"gnu"},"path":"XMakefile.mak","test":"Test_make_file","text":"vim := $(wildcard *.vim)"}
+{"ft":"make","metadata":{"make_flavor":"microsoft"},"path":"XMakefile.mak","test":"Test_make_file","text":"# Makefile for Windows\n!if \"$(VIMDLL)\" == \"yes\""}
+{"ft":"make","path":"XMakefile.mak","test":"Test_make_file","text":"# get the list of tests\ninclude testdir/Make_all.mak"}
+{"ft":"lnkmap","path":"Xfile.map","test":"Test_map_file","text":"******************************************************************************\n               TMS320C6x Linker Unix v7.4.24                   \n******************************************************************************"}
+{"ft":"map","path":"Xfile.map","test":"Test_map_file","text":"MAP\nNAME \"local-demo\"\nEND"}
+{"ft":"nroff","path":"Xfile.1","test":"Test_nroff_file","text":".TH VIM 1 \"YYYY Mth DD\""}
+{"ft":"nroff","path":"Xfile.7","test":"Test_nroff_file","text":".Dd $Mdocdate$\n.Dt \"DETECTION TEST\" \"7\"\n.Os"}
+{"ft":"nroff","path":"Xfile.3p","test":"Test_nroff_file","text":"'\\\" t"}
+{"ft":"","path":"Xfile.1","test":"Test_nroff_file","text":". /etc/profile"}
+{"ft":"org","path":"Xfile.org","test":"Test_org_file","text":"* org Headline\n*some bold text*\n/some italic text/"}
+{"ft":"info","path":"Xfile","test":"Test_info_file","text":"File: coreutils.info,  Node: Top,  Next: Introduction,  Up: (dir)"}
+{"ft":"mail","path":"Xfile","test":"Test_mail_file","text":"Return-path: <lgc@debian.home.arpa>"}
+{"ft":"terminfo","path":"Xfile","test":"Test_terminfo_file","text":"#\tReconstructed via infocmp from file: /etc/terminfo/x/xterm"}
+{"ft":"pacmanlog","path":"pacman.log","test":"Test_pacmanlog","text":"[2025-01-23T01:23:45+0000] [PACMAN] Running 'pacman -S -y --config /etc/pacman.conf --'"}
+{"ft":"pacmanlog","path":"pacman.log.1","test":"Test_pacmanlog","text":"[2025-01-23T01:23:45+0000] [PACMAN] Running 'pacman -S -y --config /etc/pacman.conf --'"}
+{"ft":"pacmanlog","path":"pacman.log-20250123","test":"Test_pacmanlog","text":"[2025-01-23T01:23:45+0000] [PACMAN] Running 'pacman -S -y --config /etc/pacman.conf --'"}
+{"ft":"","path":"Xdiff","test":"Test_diff_format","text":"0d555557  1 (John John   2025-01-01 00:00:00 +0000  1) foo"}
+{"ft":"m4","path":"Xm4/alocal.m4","test":"Test_m4_format","text":""}
+{"autoconf":true,"ft":"config","path":"Xm4/alocal.m4","test":"Test_m4_format","text":""}
+{"ft":"erlang","path":"xfile1.app","test":"Test_app_file","text":"% line comment\n{application, xfile1,"}
+{"ft":"erlang","path":"Xfile2.app","test":"Test_app_file","text":"% line comment\n{application, 'Xfile2',"}
+{"ft":"erlang","path":"xfile3.app","test":"Test_app_file","text":" % line comment\n \n % line comment\n { \n % line comment \n application , \n % line comment \n xfile3 , "}

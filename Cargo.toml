@@ -23,6 +23,7 @@ members = [
     "crates/felix-core",
     "crates/husk",
     "crates/red-workspace-search",
+    "crates/red-filetype",
     "tools/fff-parity",
     "crates/husk-analysis",
     "crates/husk-ast",
@@ -80,6 +81,7 @@ helix = ["dep:felix-core"]
 [dependencies]
 cap-std = "3"
 mlua = { version = "0.12.3", default-features = false, features = ["lua55", "vendored", "serde", "send"] }
+red-filetype = { path = "crates/red-filetype" }
 red-workspace-search = { path = "crates/red-workspace-search" }
 felix-core = { path = "crates/felix-core", optional = true }
 anyhow = "1.0.79"
