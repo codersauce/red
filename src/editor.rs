@@ -18897,6 +18897,10 @@ impl Editor {
                 }
                 self.render(buffer)?;
             }
+            Action::AdjustNumber { delta, progressive } => {
+                self.adjust_number(*delta, *progressive, buffer, runtime)
+                    .await?;
+            }
             Action::ToggleCharCase(count) => {
                 let line = self.buffer_line();
                 let end_x = self
@@ -25729,6 +25733,12 @@ impl Editor {
                     }
                     KeyAction::Single(Action::ChangeCharsAtCursor(_)) => {
                         KeyAction::Single(Action::ChangeCharsAtCursor(count))
+                    }
+                    KeyAction::Single(Action::AdjustNumber { delta, progressive }) => {
+                        KeyAction::Single(Action::AdjustNumber {
+                            delta: delta.signum() * i32::from(count),
+                            progressive: *progressive,
+                        })
                     }
                     KeyAction::Single(Action::ToggleCharCase(_)) => {
                         KeyAction::Single(Action::ToggleCharCase(count))

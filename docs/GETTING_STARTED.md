@@ -104,6 +104,11 @@ and intentional differences precisely.
 - `x`/`X` delete a character; `dd` deletes a line; `dw` deletes a word.
 - `D`, `C`, and `Y` operate from the cursor to the end of the line.
 - `s` and `S` substitute characters or the current line.
+- `Ctrl-a` adds one to the number under or after the cursor on this line.
+  `Ctrl-x` subtracts one. Use a count like `10 Ctrl-a` to add ten.
+- In Visual, Visual Line, or Visual Block mode, these keys change the first
+  selected number on each line. Prefix either key with `g` to increase the
+  step on each match. For example, `2g Ctrl-a` adds 2, 4, then 6.
 - `J` and `gJ` join lines with normalized or preserved whitespace.
 - `~`, `gu{motion}`, `gU{motion}`, and `g~{motion}` change case.
 - `u` undoes; `Ctrl-r` or `U` redoes.

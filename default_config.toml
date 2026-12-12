@@ -418,6 +418,8 @@ Tab = "InsertTab"
 Esc = { EnterMode = "Normal" }
 
 [keys.normal]
+"Ctrl-a" = { AdjustNumber = { delta = 1, progressive = false } }
+"Ctrl-x" = { AdjustNumber = { delta = -1, progressive = false } }
 "w" = [ "MoveToNextWord" ]
 "W" = "MoveToNextBigWord"
 "b" = [ "MoveToPreviousWord" ]
@@ -629,6 +631,8 @@ Esc = { EnterMode = "Normal" }
 Esc = { EnterMode = "Normal" }
 
 [keys.visual]
+"Ctrl-a" = { AdjustNumber = { delta = 1, progressive = false } }
+"Ctrl-x" = { AdjustNumber = { delta = -1, progressive = false } }
 Esc = { EnterMode = "Normal" }
 ":" = { EnterMode = "Command" }
 "y" = [ "Yank", { EnterMode = "Normal" } ]
@@ -641,7 +645,7 @@ Esc = { EnterMode = "Normal" }
 ">" = { IndentSelection = 1 }
 "<" = { UnindentSelection = 1 }
 "J" = [ { JoinLines = 2 }, { EnterMode = "Normal" } ]
-"g" = { "c" = [ "ToggleCommentSelection", { EnterMode = "Normal" } ], "q" = [ "FormatSelection", { EnterMode = "Normal" } ], "J" = [ { JoinLinesKeepSpaces = 2 }, { EnterMode = "Normal" } ], "v" = "RestoreLastVisualSelection" }
+"g" = { "Ctrl-a" = { AdjustNumber = { delta = 1, progressive = true } }, "Ctrl-x" = { AdjustNumber = { delta = -1, progressive = true } }, "c" = [ "ToggleCommentSelection", { EnterMode = "Normal" } ], "q" = [ "FormatSelection", { EnterMode = "Normal" } ], "J" = [ { JoinLinesKeepSpaces = 2 }, { EnterMode = "Normal" } ], "v" = "RestoreLastVisualSelection" }
 "u" = [ { TransformSelection = "Lower" }, { EnterMode = "Normal" } ]
 "U" = [ { TransformSelection = "Upper" }, { EnterMode = "Normal" } ]
 "~" = [ { TransformSelection = "Toggle" }, { EnterMode = "Normal" } ]

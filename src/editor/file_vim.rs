@@ -2,6 +2,7 @@
 
 mod apply;
 mod bindings;
+mod number;
 mod targets;
 
 pub(super) use targets::syntax_target;
@@ -23,6 +24,7 @@ pub(super) struct FileVim {
     pub(super) search: Option<HostOperation>,
     last_search: Option<String>,
     register_revision: u64,
+    number_change: Option<number::NumberChange>,
 }
 
 impl FileVim {
@@ -325,7 +327,17 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
-        while let Step::HostOperation(op) = step {
+        while let Step::HostOperation(mut op) = step {
+            // Vimlet retains the host command for dot. Resolve its targets against
+            // each new revision, then use the ordinary file edit transaction.
+            if let OperationKind::Host { command, count } = op.kind {
+                if command.id == number::ADJUST_NUMBER {
+                    let rope = self.current_buffer().contents_snapshot();
+                    let geometry = FileGeometry(self.active_tab_stops().clone());
+                    let view = self.file_view(&rope, &geometry);
+                    op.kind = vim.number_change.expect("number command").edit(view, count);
+                }
+            }
             let outcome = if let OperationKind::Resolve {
                 request: vimlet::TargetRequest::Search { backward, repeat },
                 count,

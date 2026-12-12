@@ -240,7 +240,8 @@ impl Editor {
             });
         }
         let paste = matches!(semantic, Some(vimlet::Action::Paste { .. }));
-        if self.is_visual() {
+        let visual = self.is_visual();
+        if visual {
             self.execute(&Action::EnterMode(Mode::Normal), buffer, runtime)
                 .await?;
         }
@@ -253,6 +254,15 @@ impl Editor {
         else {
             return Ok(HostOutcome::Rejected);
         };
+        // Visual number edits undo to the start of the selection, even when
+        // the active endpoint was on the bottom row.
+        if visual
+            && matches!(semantic, Some(vimlet::Action::Host(host)) if host.id == super::number::ADJUST_NUMBER)
+        {
+            if let Some(pos) = self.current_buffer().byte_idx_to_position(cursor.0) {
+                self.move_to_text_position(pos);
+            }
+        }
         if *transaction == Transaction::BreakInsert {
             self.commit_transaction(self.cursor_snapshot());
             if let Some(action) = native {

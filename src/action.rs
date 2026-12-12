@@ -451,6 +451,10 @@ pub enum Action {
         keep_spaces: bool,
     },
     ToggleCharCase(u16),
+    AdjustNumber {
+        delta: i32,
+        progressive: bool,
+    },
     SwapNextParameter,
     SwapPreviousParameter,
     SwapNextFunction,

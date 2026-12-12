@@ -8011,6 +8011,96 @@ async fn test_join_lines() {
 }
 
 #[tokio::test]
+async fn vim_number_normal_counts_cursor_repeat_and_undo() {
+    let mut h = EditorHarness::with_config(
+        Buffer::new(None, "é -009 99\nempty\n0x0F 5".into()),
+        default_key_config(),
+    );
+    type_normal_keys(&mut h, "10").await;
+    ctrl(&mut h, 'a').await;
+    h.assert_buffer_contents("é 001 99\nempty\n0x0F 5");
+    h.assert_cursor_at(4, 0);
+    type_normal_keys(&mut h, "j0").await;
+    ctrl(&mut h, 'x').await;
+    h.assert_cursor_at(0, 1);
+    type_normal_keys(&mut h, "j$.").await;
+    h.assert_buffer_contents("é 001 99\nempty\n0x0F 15");
+    type_normal_keys(&mut h, "u03l").await;
+    ctrl(&mut h, 'x').await;
+    h.assert_buffer_contents("é 001 99\nempty\n0x0E 5");
+    h.assert_cursor_at(3, 2);
+    type_normal_keys(&mut h, "3.").await;
+    h.assert_buffer_contents("é 001 99\nempty\n0x0B 5");
+}
+
+#[tokio::test]
+async fn vim_number_visual_progression_skips_empty_rows_and_repeats_extent() {
+    let mut h = EditorHarness::with_config(
+        Buffer::new(None, "x 009 3\nsome\n0b001\n7\n8\n9".into()),
+        default_key_config(),
+    );
+    type_normal_keys(&mut h, "Vjj2g").await;
+    ctrl(&mut h, 'a').await;
+    h.assert_mode(Mode::Normal);
+    h.assert_buffer_contents("x 011 3\nsome\n0b101\n7\n8\n9");
+    h.assert_cursor_at(0, 0);
+    type_normal_keys(&mut h, "4G3.").await;
+    h.assert_buffer_contents("x 011 3\nsome\n0b101\n9\n12\n15");
+    type_normal_keys(&mut h, "uu").await;
+    h.assert_buffer_contents("x 009 3\nsome\n0b001\n7\n8\n9");
+    h.assert_cursor_at(0, 0);
+    ctrl(&mut h, 'r').await;
+    h.assert_buffer_contents("x 011 3\nsome\n0b101\n7\n8\n9");
+}
+
+#[tokio::test]
+async fn vim_number_character_and_block_respect_selection_edges() {
+    let mut h = EditorHarness::with_config(
+        Buffer::new(None, "x-1234\nx-1234\nx-1234".into()),
+        default_key_config(),
+    );
+    type_normal_keys(&mut h, "llvl").await;
+    ctrl(&mut h, 'a').await;
+    h.assert_buffer_contents("x-1334\nx-1234\nx-1234");
+    h.assert_cursor_at(2, 0);
+    ctrl(&mut h, 'v').await;
+    type_normal_keys(&mut h, "ljjg").await;
+    ctrl(&mut h, 'x').await;
+    h.assert_buffer_contents("x-1234\nx-1034\nx-934");
+    h.assert_cursor_at(2, 0);
+    h.assert_mode(Mode::Normal);
+    type_normal_keys(&mut h, "u").await;
+    h.assert_buffer_contents("x-1334\nx-1234\nx-1234");
+}
+
+#[tokio::test]
+async fn vim_number_reverse_visual_keeps_radix_width_and_case() {
+    let mut h = EditorHarness::with_config(
+        Buffer::new(None, "0x10\n0X10\n0b100\n-009\n100\n0x0".into()),
+        default_key_config(),
+    );
+    type_normal_keys(&mut h, "GVgg").await;
+    ctrl(&mut h, 'x').await;
+    h.assert_buffer_contents("0x0f\n0X0F\n0b011\n-010\n99\n0xffffffffffffffff");
+    h.assert_cursor_at(0, 0);
+    type_normal_keys(&mut h, "u").await;
+    h.assert_buffer_contents("0x10\n0X10\n0b100\n-009\n100\n0x0");
+}
+
+#[tokio::test]
+async fn vim_number_custom_mapping_wins() {
+    let mut config = default_key_config();
+    config
+        .keys
+        .normal
+        .insert("Ctrl-a".into(), KeyAction::Single(Action::MoveRight));
+    let mut h = EditorHarness::with_config(Buffer::new(None, "12".into()), config);
+    ctrl(&mut h, 'a').await;
+    h.assert_cursor_at(1, 0);
+    h.assert_buffer_contents("12");
+}
+
+#[tokio::test]
 async fn join_lines_is_one_undoable_repeatable_change() {
     let mut harness = EditorHarness::with_config(
         Buffer::new(None, "one\n  two\nthree\n  four".to_string()),
