@@ -294,6 +294,10 @@ pub struct Config {
     /// Cursor shape by editor mode.
     #[serde(default)]
     pub cursor: CursorConfig,
+    /// Native window settings. Revide validates this table without linking
+    /// graphics dependencies into the terminal binary.
+    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
+    pub revide: toml::Table,
     /// User plugin name-to-path overrides.
     #[serde(default)]
     pub plugins: HashMap<String, String>,
@@ -1265,6 +1269,13 @@ pub struct LanguageLspConfig {
 }
 
 impl Config {
+    /// Shared config and CLI overrides win over optional desktop-only defaults.
+    pub fn revide_settings(&self, defaults: toml::Table) -> toml::Value {
+        let mut value = toml::Value::Table(defaults);
+        Merge::Settings.apply(&mut value, toml::Value::Table(self.revide.clone()));
+        value
+    }
+
     /// Materializes language-local comment templates and LSP document selectors.
     pub fn apply_language_definitions(
         &mut self,
@@ -1757,6 +1768,7 @@ fn known_top_level_field(field: &str) -> bool {
             | "theme"
             | "appearance"
             | "cursor"
+            | "revide"
             | "plugins"
             | "disabled_plugins"
             | "plugin_permissions"
@@ -1930,7 +1942,7 @@ fn known_schema_path(path: &[String]) -> bool {
     let parts = path.iter().map(String::as_str).collect::<Vec<_>>();
     match parts.as_slice() {
         [field] => known_top_level_field(field),
-        ["keys", ..] | ["plugin_config", ..] => true,
+        ["keys", ..] | ["plugin_config", ..] | ["revide", ..] => true,
         ["plugins", _] => true,
         ["plugin_permissions", _] | ["plugin_permissions", _, "process" | "inherit_env"] => true,
         ["agent", field] => matches!(

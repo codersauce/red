@@ -1,0 +1,137 @@
+# Revide
+
+Revide opens a local Red session in a native GPU-rendered window. Red owns the document, editing modes, undo history, splits, themes, Lua plugins, language servers, agents and recovery. Revide owns the window, fonts, desktop input, drawing and animation. No separate Red or Neovim installation is required.
+
+## Run it
+
+From the workspace root in fish, build and launch the release binary.
+
+```fish
+cargo build --locked --release -p revide
+./target/release/revide src/main.rs
+```
+
+Use `-r PATH` for a project root and `--` before filenames beginning with a dash. Drop files onto the window or open the project picker. Try **Ctrl+E** for the Lua file tree, **Alt+A** for Agent, and **:vsplit** for a second view. Press **i** to edit, **Escape** to return to Normal mode, and **:wq** to save and quit.
+
+On macOS, **⌘O** opens Red's project picker, **⌘S** saves, **⌘⇧P** opens the command palette, and **⌘W** requests a safe quit. Both Option keys act as Alt by default. On Windows and Linux use Ctrl+Shift for desktop clipboard shortcuts and plain Ctrl for Red key bindings.
+
+Closing the window ends the session only after Red accepts the quit request. Launch with `--resume` for crash recovery. Live attachment to a different process is outside the preview.
+
+## Configure the window and cursor
+
+Red uses TOML. Add these sections to `~/.config/red/config.toml` (or `$XDG_CONFIG_HOME/red/config.toml`). Leave existing Red cursor shapes in `[cursor]`. Revide reads visual effects from `[revide.cursor]`.
+
+```toml
+[revide]
+font = "Maple Mono"
+font_weight = 400
+font_size = 24
+padding = 6
+box_drawing = true
+option_as_alt = true
+motion = true
+
+[revide.cursor]
+trail_size = 1.0
+animation_length = 0.17
+short_animation_length = 0.04
+animate_in_insert_mode = false
+animate_command_line = false
+vfx_mode = "railgun"
+vfx_opacity = 145
+vfx_particle_lifetime = 0.38
+vfx_particle_density = 0.7
+```
+
+**Still using an older terminal Red?** Its config checker may reject the new section. Put desktop settings in `revide.toml` beside `config.toml`. Omit the `[revide]` heading and use `[cursor]` for effects in that file.
+
+```toml
+font_size = 18
+option_as_alt = false
+
+[cursor]
+trail_size = 1.0
+vfx_mode = ["railgun", "ripple"]
+```
+
+- Revide merges built-in defaults, `revide.toml`, `[revide]` in Red's config, `-c` overrides and dedicated launch flags, in that order. Later values win. Lists replace earlier lists.
+- Save either file to apply desktop changes within about 400 ms. A bad edit shows an error and retains the last working settings. Fix the file and save again. Unrelated Red settings follow Red's usual startup rules.
+- Set `option_as_alt = false` to enter native macOS Option characters and accents. This also disables Option-letter shortcuts such as ⌥A.
+- Set `motion = false` or pass `--no-motion` to suppress cursor animation, blinking, particles and animated scrolling. The system reduced-motion preference also takes precedence.
+- The font falls back to installed system families. Font size defaults to 16 points (8–64) and padding to 6 points (0–48). Install a Nerd Font for the full icon set.
+
+### Font styles
+
+Revide uses the selected family's installed italic, bold and bold italic faces. If a style is missing, Revide simulates the missing slant or weight. The regular face sets the grid spacing, so changing styles keeps text and the cursor aligned.
+
+Set `font_weight` to a number from 1 to 1000. Revide picks the closest installed weight. The default is 400 (Regular). To try Medium at 21.5 points for one launch, run `./target/release/revide --font-weight 500 --font-size 21.5 src/main.rs`.
+
+### Borders and blocks
+
+Revide draws box lines, corners, block elements, shading and the four standard Powerline arrows on the physical pixel grid. This keeps Agent cards and split borders continuous even when a font leaves space around each character. The setting affects drawing only. Text, selections, clipboard contents and column positions stay the same.
+
+To use your font's glyphs, set `box_drawing = false` under `[revide]` in `config.toml`, or at the top of `revide.toml` before `[cursor]`. Save to switch immediately. For a single launch use `./target/release/revide -c revide.box_drawing=false`.
+
+### Try the effects
+
+The stretch and particle effects are independent. Set `trail_size = 1.0` and `vfx_mode = []` for the classic stretch alone. Try **G**, **gg**, **10j** and **10k** in Normal mode. The first **g** shows the waiting cursor. The second **g** starts the trail back to the top. A single effect name or an array works.
+
+| Mode | What you see |
+| --- | --- |
+| `railgun` | Particles spiral away from the path |
+| `torpedo` | Particles drift backward along the path |
+| `pixiedust` | Small squares scatter and fall |
+| `sonicboom` | A filled circle expands at the destination |
+| `ripple` | An expanding ring marks the destination |
+| `wireframe` | A square outline grows and fades |
+
+These controls follow [Neovide's cursor settings](https://neovide.dev/configuration.html), dropping the `neovide_cursor_` prefix. All durations use seconds.
+
+| Cursor setting | Default | Behavior |
+| --- | --- | --- |
+| `animation_length` | 0.15 | Travel duration, 0–5 |
+| `short_animation_length` | 0.04 | Upper limit for short horizontal moves, 0–5 |
+| `trail_size` | 1.0 | 0 moves a rigid cursor. At 1 the front lands immediately. |
+| `animate_in_insert_mode`, `animate_command_line` | true | Allow animation in the corresponding mode |
+| `antialiasing` | true | Smooth the stretched cursor's edges |
+| `unfocused_outline_width` | 0.125 | Block outline as a fraction of line height, 0–1 |
+| `smooth_blink` | false | Fade blinking shapes instead of switching them on and off |
+| `cell_color_fallback` | false | Reverse the cell colors when the theme lacks a cursor color |
+| `vfx_mode` | [] | One name, a list of effects or an empty list |
+| `vfx_opacity` | 200 | Effect opacity, 0–255 |
+| `vfx_particle_lifetime` | 0.5 | Particle lifetime, 0–10 |
+| `vfx_particle_highlight_lifetime` | 0.2 | Highlight lifetime, 0–10. Zero uses the particle lifetime. |
+| `vfx_particle_density` | 0.7 | Particles per line height traveled, 0–100 |
+| `vfx_particle_speed` | 10 | Base particle speed in points per second, 0–1000 |
+| `vfx_particle_phase` | 1.5 | Spacing of the railgun spiral, −100 to 100 |
+| `vfx_particle_curl` | 1.0 | Rotation rate and direction, −100 to 100 |
+
+Try temporary changes or print the resolved desktop settings. Printed values use the standalone `revide.toml` layout.
+
+```fish
+./target/release/revide --print-config
+./target/release/revide --cursor-effect pixiedust,ripple src/main.rs
+./target/release/revide -c revide.cursor.trail_size=0.6 --cursor-effect none src/main.rs
+./target/release/revide --no-motion --font-size 18 docs/REVIDE_PLAN.md
+```
+
+## Verification and packaging
+
+```fish
+cargo test --locked -p revide
+cargo test --locked --release -p revide benchmark::editor_to_gpu -- --ignored --nocapture
+```
+
+The second command requires a GPU adapter. It times the editor, paint and GPU stages on 10,000 synthetic lines and reads back the status line and an Agent card to check for symbol clipping and gaps. Set `REVIDE_GLYPH_PROBE` to a PNG path to save the comparison. These offscreen samples exclude input delivery, window scheduling and physical display refresh.
+
+Build with `cargo build --release --locked -p revide` on the target OS.
+
+| OS | Packaging command | Output |
+| --- | --- | --- |
+| macOS | `sh packaging/revide/macos.sh` | `target/release/Revide.app` |
+| Windows x64 | `ISCC packaging\revide\windows.iss` with Inno Setup 6 | `target\Revide-Setup.exe` |
+| Linux | `sh packaging/revide/linux.sh` | Desktop entry, binary and icons under `target/revide-linux/usr` |
+
+macOS uses an ad hoc signature by default. Use the Developer ID identity in `REVIDE_SIGN_IDENTITY` and a notarytool keychain profile in `REVIDE_NOTARY_PROFILE` with `sh packaging/revide/notarize-macos.sh` for distribution. After editing the SVG, run `swift packaging/revide/macos-icon.swift` before building to regenerate both the Finder and Dock images. The [manual workflow](../../.github/workflows/revide.yml) builds previews. The Red CLI updater is disabled inside Revide.
+
+The [implementation and qualification record](../../docs/REVIDE_PLAN.md) tracks remaining release work.

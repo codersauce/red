@@ -1,0 +1,445 @@
+//! Repeatable editor-to-GPU timings without a desktop or a user profile.
+//! This includes the actual editor, changed rows, egui and GPU completion.
+//! It excludes OS input, event-loop scheduling, swapchain and scanout.
+use crate::{
+    cursor::Cursor,
+    effects::{CursorSettings, Effect},
+    grid::{self, Grid},
+    scene::Scene,
+};
+use eframe::{egui, egui_wgpu};
+use red::{
+    buffer::Buffer,
+    config::Config,
+    editor::{DetachedEditorCore, Editor},
+    headless::{InputEvent, KeyCode, KeyKind},
+    lsp::LspManager,
+};
+use std::time::{Duration, Instant};
+
+fn press(code: KeyCode) -> InputEvent {
+    InputEvent::Key {
+        code,
+        modifiers: vec![],
+        key_kind: KeyKind::Press,
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU adapter and an optimized build"]
+fn editor_to_gpu() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(tokio::task::LocalSet::new().run_until(measure()))
+                .unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn measure() -> anyhow::Result<()> {
+    let start = Instant::now();
+    let instance = wgpu::Instance::default();
+    let adapter = instance.request_adapter(&Default::default()).await?;
+    let (device, queue) = adapter.request_device(&Default::default()).await?;
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
+    let screen = egui_wgpu::ScreenDescriptor {
+        size_in_pixels: [2240, 1480],
+        pixels_per_point: 2.,
+    };
+    let surface = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("benchmark"),
+        size: wgpu::Extent3d {
+            width: screen.size_in_pixels[0],
+            height: screen.size_in_pixels[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = surface.create_view(&Default::default());
+    let ctx = egui::Context::default();
+    grid::fonts(&ctx, None, 400);
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1120., 740.));
+    let begin = || {
+        let mut input = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(screen.pixels_per_point);
+        ctx.begin_pass(input);
+        Grid::new(&ctx, rect.shrink(6.), 16.)
+    };
+    let grid = begin();
+    let config = Config::from_user_toml_with_overrides(
+        "disable_ai=true\n[lsp]\nenabled=false\n[clipboard]\nenabled=false",
+        &[],
+    )?;
+    let root = tempfile::tempdir()?;
+    let theme = red::theme::load(&config.theme, root.path())?;
+    let source =
+        "fn demo() { let greeting = \"Olá 東京\"; println!(\"{greeting}\"); }\n".repeat(10_000);
+    let editor = Editor::test_with_size(
+        Box::new(LspManager::new(config.lsp.clone())),
+        grid.size.0.into(),
+        grid.size.1.into(),
+        config,
+        theme,
+        vec![Buffer::new(Some("bench.rs".into()), source)],
+    )?;
+    let mut core = DetachedEditorCore::embedded(editor).await?;
+    let mut scene = Scene::default();
+    let mut cursor = Cursor::new(CursorSettings {
+        vfx_mode: vec![Effect::Railgun],
+        animate_in_insert_mode: false,
+        ..Default::default()
+    });
+    let mut lines: Vec<_> = core.snapshot(None).lines.into_iter().map(Some).collect();
+    let paint = |scene: &mut Scene, cursor: &mut Cursor, grid: &Grid, lines: &[_]| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        scene.paint(&painter, grid, lines);
+        cursor.paint(&painter, grid, scene.caret(), "", true);
+        let output = ctx.end_pass();
+        let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
+        (output.textures_delta, shapes)
+    };
+    let mut submit =
+        |delta: egui::TexturesDelta, shapes: &[egui::ClippedPrimitive]| -> anyhow::Result<()> {
+            for (id, image) in delta.set {
+                renderer.update_texture(&device, &queue, id, &image);
+            }
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let buffers = renderer.update_buffers(&device, &queue, &mut encoder, shapes, &screen);
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            renderer.render(&mut pass, shapes, &screen);
+            drop(pass);
+            queue.submit(buffers.into_iter().chain([encoder.finish()]));
+            device.poll(wgpu::PollType::Wait)?;
+            for id in delta.free {
+                renderer.free_texture(&id);
+            }
+            Ok(())
+        };
+    scene.update(&ctx, core.presentation(), &lines, false);
+    let (delta, shapes) = paint(&mut scene, &mut cursor, &grid, &lines);
+    submit(delta, &shapes)?;
+    eprintln!(
+        "GPU {:?}, grid {:?}, first offscreen frame {:.1} ms",
+        adapter.get_info().name,
+        grid.size,
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    for name in ["navigation", "typing"] {
+        let mut samples = Vec::new();
+        for n in 0..110 {
+            let event = if name == "navigation" {
+                KeyCode::Character('j')
+            } else if n == 0 {
+                KeyCode::Character('i')
+            } else {
+                KeyCode::Character('a')
+            };
+            let start = Instant::now();
+            let delta = core.input(press(event)).await?;
+            let presentation = core.presentation();
+            let editor = start.elapsed();
+            let grid = begin();
+            scene.update(&ctx, presentation, &lines, true);
+            for line in delta.lines {
+                let row = line.row;
+                lines[row] = Some(line);
+            }
+            let (textures, shapes) = paint(&mut scene, &mut cursor, &grid, &lines);
+            let painted = start.elapsed();
+            submit(textures, &shapes)?;
+            let total = start.elapsed();
+            if n >= 10 {
+                samples.push([editor, painted - editor, total - painted, total]);
+            }
+        }
+        for (i, part) in ["editor", "paint", "submit + GPU", "total"]
+            .iter()
+            .enumerate()
+        {
+            let mut times: Vec<Duration> = samples.iter().map(|sample| sample[i]).collect();
+            times.sort_unstable();
+            eprintln!(
+                "{name} {part}: p50 {:.2} ms p95 {:.2} ms",
+                times[49].as_secs_f64() * 1000.,
+                times[94].as_secs_f64() * 1000.
+            );
+        }
+        if name == "typing" {
+            assert!(lines
+                .iter()
+                .flatten()
+                .any(|line| line.text.contains("aaaaaaaaaa")));
+        }
+    }
+    core.shutdown().await;
+
+    // A color boundary in a blank spacer must not change the preceding icon.
+    // Exercise the real GPU painter at the reported font and Retina scale.
+    grid::fonts(&ctx, Some("Maple Mono"), 400);
+    let _ = begin();
+    let grid = Grid::new(&ctx, rect.shrink(6.), 24.);
+    let (first, second) = status_rows();
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let mut rows = vec![Some(first), Some(second)];
+    rows.extend(prompt_rows(2).into_iter().map(Some));
+    Scene::default().paint(&painter, &grid, &rows);
+    let output = ctx.end_pass();
+    let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
+    submit(output.textures_delta, &shapes)?;
+    let cell = (grid.cell * screen.pixels_per_point).round();
+    let origin = wgpu::Origin3d {
+        x: (grid.rect.left() * screen.pixels_per_point).round() as u32,
+        y: (grid.rect.top() * screen.pixels_per_point).round() as u32,
+        z: 0,
+    };
+    compare_rows(
+        &device,
+        &queue,
+        &surface,
+        origin,
+        cell.x as u32,
+        cell.y as u32,
+    )
+}
+fn status_rows() -> (red::headless::LinePatch, red::headless::LinePatch) {
+    use red::{
+        color::Color,
+        headless::{LinePatch, StyledSpan},
+        theme::Style,
+    };
+    let span = |text: &str, (r, g, b)| StyledSpan {
+        text: text.into(),
+        style: Style {
+            fg: Some(Color::Rgb { r, g, b }),
+            bg: Some(Color::Rgb {
+                r: 235,
+                g: 219,
+                b: 219,
+            }),
+            ..Default::default()
+        },
+    };
+    let row = |row, left, right| LinePatch {
+        row,
+        text: "  rust ".into(),
+        spans: vec![span(left, (219, 150, 106)), span(right, (176, 98, 111))],
+    };
+    (row(0, " ", " rust "), row(1, "  ", "rust "))
+}
+
+/// A small prompt card with two separate top spans and a blank middle
+/// row. Any incorrect pixel inside the card is a seam, not text.
+pub(crate) fn prompt_rows(start: usize) -> Vec<red::headless::LinePatch> {
+    use red::{
+        color::Color,
+        headless::{LinePatch, StyledSpan},
+        theme::Style,
+    };
+    let fill = Color::Rgb {
+        r: 222,
+        g: 223,
+        b: 227,
+    };
+    let edge = Color::Rgb {
+        r: 48,
+        g: 95,
+        b: 152,
+    };
+    let bg = Color::Rgb {
+        r: 250,
+        g: 248,
+        b: 247,
+    };
+    let span = |text: &str, fg, bg| StyledSpan {
+        text: text.into(),
+        style: Style {
+            fg: Some(fg),
+            bg: Some(bg),
+            ..Default::default()
+        },
+    };
+    [("╷", "▄▄", bg), ("│", "  ", fill), ("╵", "▀▀", bg)]
+        .into_iter()
+        .enumerate()
+        .map(|(n, (rail, body, background))| {
+            let spans = vec![
+                span(rail, edge, bg),
+                span(body, fill, background),
+                span(body, fill, background),
+                span(rail, edge, bg),
+            ];
+            LinePatch {
+                row: start + n,
+                text: format!("{rail}{body}{body}{rail}"),
+                spans,
+            }
+        })
+        .collect()
+}
+
+fn compare_rows(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    surface: &wgpu::Texture,
+    origin: wgpu::Origin3d,
+    cell_width: u32,
+    row_height: u32,
+) -> anyhow::Result<()> {
+    use eframe::icon_data::IconDataExt;
+    let width = (cell_width * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4);
+    let height = row_height * 5;
+    let bytes_per_row = width * 4;
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("grid readback"),
+        size: u64::from(height * bytes_per_row),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: surface,
+            mip_level: 0,
+            origin,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: None,
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+    device.poll(wgpu::PollType::Wait)?;
+    rx.recv()??;
+    let mut rgba = readback.slice(..).get_mapped_range().to_vec();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let row_bytes = (bytes_per_row * row_height) as usize;
+    let (actual, reference) = rgba[..2 * row_bytes].split_at(row_bytes);
+    let different = actual
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(reference.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    eprintln!("Rust status icon, differing pixels: {different}");
+    let top = 2 * row_height + row_height.div_ceil(2);
+    let bottom = 4 * row_height + row_height.div_ceil(2);
+    let mut seams = 0;
+    for y in top..bottom {
+        for x in cell_width..5 * cell_width {
+            let i = ((y * width + x) * 4) as usize;
+            if rgba[i..i + 4] != [222, 223, 227, 255] {
+                seams += 1;
+            }
+        }
+    }
+    eprintln!("Prompt card, differing interior pixels: {seams}");
+    if let Some(path) = std::env::var_os("REVIDE_GLYPH_PROBE") {
+        let image = egui::IconData {
+            width,
+            height,
+            rgba,
+        };
+        std::fs::write(path, image.to_png_bytes().map_err(anyhow::Error::msg)?)?;
+    }
+    assert_eq!(
+        seams, 0,
+        "a block or adjacent cell did not completely cover its bounds"
+    );
+    assert_eq!(
+        different, 0,
+        "status icon changed when the styled span ended before the space"
+    );
+    Ok(())
+}
+
+/// This order check runs even on builders with no GPU or installed icon fonts.
+#[test]
+fn all_cell_backgrounds_precede_ink_at_every_scale() {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        ctx.begin_pass(input);
+        let grid = Grid::new(
+            &ctx,
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 480.)),
+            24.,
+        );
+        let (first, second) = status_rows();
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        grid.paint_lines(&painter, [(&first, -1.5), (&second, -1.5)].into_iter());
+        let output = ctx.end_pass();
+        let fills: Vec<_> = output
+            .shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(n, shape)| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == egui::Color32::from_rgb(235, 219, 219) => Some(n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills, [0, 1, 2, 3], "paint order at {scale}×");
+        assert!(output.shapes.len() > 4);
+        for col in 0..8 {
+            assert_eq!(
+                grid.coords(grid.pos(col, 1) + grid.cell * 0.5),
+                (col as u16, 1)
+            );
+        }
+    }
+}

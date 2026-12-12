@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Revide</title>
+  <g transform="translate(32 32) scale(.9375)">
+    <rect width="1024" height="1024" rx="225" fill="#D7182A"/>
+    <path fill="#0C0B0B" transform="translate(139 809) scale(1.1 -1.1)" d="M60 0V528H242L257 442H266Q285 477 312 499Q339 521 370 531Q401 541 432 541Q454 541 472.5 538Q491 535 509 528V362H406Q375 362 352 352.5Q329 343 314 326.5Q299 310 291.5 287.5Q284 265 284 238V0Z"/>
+    <rect x="775" y="133" width="64" height="735" rx="32" fill="#FFF3EE"/>
+  </g>
+</svg>

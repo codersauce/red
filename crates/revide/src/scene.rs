@@ -1,0 +1,178 @@
+//! Paint transient desktop layers over the authoritative retained frame.
+use crate::grid::Grid;
+use eframe::egui::*;
+use red::{
+    editor::native::{Presentation, Viewport},
+    headless::LinePatch,
+};
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub struct Scene {
+    current: Option<Presentation>,
+    images: HashMap<u64, TextureHandle>,
+    scroll: Option<Scroll>,
+}
+
+struct Scroll {
+    remaining: f32,
+    distance: f32,
+    leaving: Vec<LinePatch>,
+}
+
+fn displacement(old: &[(usize, usize)], new: &[(usize, usize)]) -> Option<isize> {
+    let (&a, &b) = (old.first()?, new.first()?);
+    let (early, late, sign) = if a <= b {
+        (old, new, 1)
+    } else {
+        (new, old, -1)
+    };
+    let start = early.iter().position(|k| *k == late[0])?;
+    let overlap = (early.len() - start).min(late.len());
+    (overlap >= 2 && early[start..start + overlap] == late[..overlap])
+        .then_some(sign * start as isize)
+}
+fn movement(old: &Viewport, new: &Viewport) -> Option<isize> {
+    if old.window != new.window
+        || old.buffer != new.buffer
+        || old.revision != new.revision
+        || old.origin != new.origin
+        || old.size != new.size
+    {
+        return None;
+    }
+    displacement(&old.anchors, &new.anchors)
+}
+impl Scene {
+    pub fn update(
+        &mut self,
+        ctx: &Context,
+        next: Presentation,
+        lines: &[Option<LinePatch>],
+        animate: bool,
+    ) {
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|old| old.title != next.title)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Title(next.title.clone()));
+        }
+        let pair = self
+            .current
+            .as_ref()
+            .and_then(|p| p.viewport.as_ref())
+            .zip(next.viewport.as_ref());
+        let delta = pair.and_then(|(a, b)| movement(a, b));
+        match (delta, &next.viewport) {
+            (Some(0), _) if animate => {}
+            (Some(d), Some(v)) if animate && d.unsigned_abs() <= v.size.1 / 2 => {
+                let top = v.origin.1;
+                let end = top + v.size.1;
+                let exiting = if d > 0 {
+                    top..top + d.unsigned_abs()
+                } else {
+                    end - d.unsigned_abs()..end
+                };
+                let leaving = exiting.filter_map(|i| lines.get(i)?.clone()).collect();
+                self.scroll = Some(Scroll {
+                    remaining: d as f32,
+                    distance: d as f32,
+                    leaving,
+                });
+            }
+            _ => self.scroll = None,
+        }
+        self.images
+            .retain(|key, _| next.images.iter().any(|i| i.signature == *key));
+        for image in &next.images {
+            let (size, pixels) = image.rgba();
+            if size.iter().all(|s| *s <= ctx.input(|i| i.max_texture_side)) {
+                self.images.entry(image.signature).or_insert_with(|| {
+                    ctx.load_texture(
+                        "markdown",
+                        ColorImage::from_rgba_unmultiplied(size, pixels),
+                        TextureOptions::LINEAR,
+                    )
+                });
+            }
+        }
+        self.current = Some(next);
+    }
+
+    pub fn caret(&self) -> Option<&red::editor::native::Caret> {
+        self.current.as_ref()?.caret.as_ref()
+    }
+    pub fn settle(&mut self) {
+        self.scroll = None;
+    }
+    pub fn paint(&mut self, p: &Painter, g: &Grid, lines: &[Option<LinePatch>]) {
+        let bg = crate::grid::rgb(
+            self.current.as_ref().and_then(|s| s.background),
+            Color32::from_rgb(24, 24, 24),
+        );
+        p.rect_filled(p.clip_rect(), 0., bg);
+        g.paint_lines(p, lines.iter().flatten().map(|line| (line, 0.)));
+        let Some(scene) = &self.current else { return };
+        for image in &scene.images {
+            let pos = g.pos(image.origin.0.into(), image.origin.1.into());
+            let size = g.cell * vec2(image.size.0.into(), image.size.1.into());
+            let destination = Rect::from_min_size(pos, size);
+            let Some(texture) = self.images.get(&image.signature) else {
+                p.with_clip_rect(destination).text(
+                    pos,
+                    Align2::LEFT_TOP,
+                    "[image too large for device]",
+                    FontId::monospace(g.cell.y * 0.7),
+                    if bg.intensity() < 0.5 {
+                        Color32::LIGHT_GRAY
+                    } else {
+                        Color32::DARK_GRAY
+                    },
+                );
+                continue;
+            };
+            let [x, y, u, v] = image.uv;
+            p.image(
+                texture.id(),
+                destination,
+                Rect::from_min_max(pos2(x, y), pos2(u, v)),
+                Color32::WHITE,
+            );
+        }
+        if let (Some(scroll), Some(v)) = (&mut self.scroll, &scene.viewport) {
+            let top = v.origin.1;
+            let r = Rect::from_min_size(
+                g.pos(v.origin.0, top),
+                g.cell * vec2(v.size.0 as f32, v.size.1 as f32),
+            );
+            let layer = p.with_clip_rect(r);
+            layer.rect_filled(r, 0., bg);
+            scroll.remaining *= (-p.ctx().input(|i| i.stable_dt).min(0.033) * 32.).exp();
+            let leaving = scroll
+                .leaving
+                .iter()
+                .map(|line| (line, (scroll.remaining - scroll.distance) * g.cell.y));
+            let entering = lines
+                .iter()
+                .skip(top)
+                .take(v.size.1)
+                .flatten()
+                .map(|line| (line, scroll.remaining * g.cell.y));
+            g.paint_lines(&layer, leaving.chain(entering));
+            if scroll.remaining.abs() * g.cell.y < 0.5 {
+                self.scroll = None;
+            }
+            p.ctx().request_repaint();
+        }
+        crate::accessibility::update(p.ctx(), g, lines, scene);
+    }
+}
+#[test]
+fn only_animate_contiguous_source_rows() {
+    let rows = [(4, 0), (4, 70), (5, 0), (6, 0)];
+    assert_eq!(displacement(&rows[..3], &rows[1..]), Some(1));
+    assert_eq!(displacement(&rows[1..], &rows[..3]), Some(-1));
+    assert_eq!(displacement(&rows, &[(4, 70), (5, 15)]), None);
+    assert_eq!(displacement(&rows, &[(8, 0)]), None);
+}

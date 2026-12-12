@@ -275,6 +275,7 @@ color = true
 enabled = true
 delay_ms = 250
 
+# Desktop motion and trails use [revide.cursor]. See crates/revide/README.md.
 # Cursor shape per editor state. Supported values are "default",
 # "blinking_block", "steady_block", "blinking_underscore",
 # "steady_underscore", "blinking_bar", and "steady_bar".

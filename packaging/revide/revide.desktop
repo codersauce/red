@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Revide
+GenericName=Text Editor
+Exec=revide -- %F
+Terminal=false
+Icon=revide
+Categories=Development;TextEditor;
+MimeType=text/plain;text/markdown;text/x-rust;application/json;inode/directory;

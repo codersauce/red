@@ -102,6 +102,8 @@ impl Cell {
 #[derive(Debug, Clone)]
 pub struct RenderBuffer {
     pub cells: Vec<Cell>,
+    /// Visible endpoints of the editor's inclusive selection, after layout.
+    pub(crate) visual_selection: Option<(Point, Point)>,
     pub(crate) shortcut_help_regions: Vec<crate::ui::ShortcutHelpRegion>,
     /// Screen rectangles painted by popups, menus, and other floating surfaces.
     pub(crate) overlay_rects: Vec<crate::ui::ScreenRect>,
@@ -117,6 +119,7 @@ impl RenderBuffer {
         RenderBuffer {
             shortcut_help_regions: Vec::new(),
             overlay_rects: Vec::new(),
+            visual_selection: None,
             cells,
             width,
             height,
@@ -150,6 +153,7 @@ impl RenderBuffer {
         RenderBuffer {
             shortcut_help_regions: Vec::new(),
             overlay_rects: Vec::new(),
+            visual_selection: None,
             cells,
             width,
             height,
@@ -172,6 +176,7 @@ impl RenderBuffer {
     pub(crate) fn reset(&mut self, width: usize, height: usize, style: &Style) {
         self.shortcut_help_regions.clear();
         self.overlay_rects.clear();
+        self.visual_selection = None;
         self.cells
             .resize_with(width * height, || Cell::new(' ', style.clone()));
         self.width = width;

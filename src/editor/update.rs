@@ -72,6 +72,12 @@ impl Editor {
     }
 
     pub(super) fn start_red_update(&mut self) {
+        if self.native_window {
+            self.set_legacy_message(Some(
+                "Update Revide through its desktop distribution".into(),
+            ));
+            return;
+        }
         if self.update.pending.is_some() {
             self.set_legacy_message(Some("A Red update is already running".to_string()));
             return;
