@@ -1,5 +1,11 @@
-name: Revide desktop previews
-on: workflow_dispatch
+name: Revide desktop packages
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -7,32 +13,112 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
+    env:
+      ASSET: revide-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libssl-dev libxcb1-dev pkg-config
-      - run: cargo test --locked -p revide
+      - name: Check native target
+        shell: bash
+        run: |
+          rustc -vV | grep -Fx "host: ${{ matrix.target }}"
+      - run: cargo test --release --locked -p revide
       - run: cargo build --release --locked -p revide
-      - if: runner.os == 'macOS'
+      - name: Package Mac preview
+        if: runner.os == 'macOS' && !inputs.tag
         run: |
           sh packaging/revide/macos.sh
-          ditto -c -k --keepParent target/release/Revide.app target/Revide-macOS.zip
+          ditto -c -k --keepParent target/release/Revide.app "target/$ASSET-adhoc.zip"
+      - name: Check packaged Mac app
+        if: runner.os == 'macOS' && !inputs.tag
+        run: |
+          ditto -x -k target/"$ASSET"*.zip "$RUNNER_TEMP/check"
+          codesign --verify --strict "$RUNNER_TEMP/check/Revide.app"
+          "$RUNNER_TEMP/check/Revide.app/Contents/MacOS/revide" --version
       - if: runner.os == 'Linux'
         run: |
           sh packaging/revide/linux.sh
-          tar -C target/revide-linux -czf target/Revide-linux.tar.gz usr
+          tar -C target/revide-linux -czf "target/$ASSET.tar.gz" usr
+          tar -xzf "target/$ASSET.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/usr/bin/revide" --version
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\revide\windows.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/F$env:ASSET-setup" packaging\revide\windows.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $install = Start-Process "target/$env:ASSET-setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($install.ExitCode) { exit $install.ExitCode }
+          $app = Start-Process "$env:LOCALAPPDATA\Programs\Revide\revide.exe" -ArgumentList '--version' -Wait -PassThru
+          exit $app.ExitCode
+      - name: Check native Mac binary
+        if: runner.os == 'macOS' && inputs.tag != ''
+        run: target/release/revide --version
+      - name: Stage Mac binary for signing
+        if: runner.os == 'macOS' && inputs.tag != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: target/release/revide
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: runner.os != 'macOS' || !inputs.tag
+        with:
+          name: ${{ env.ASSET }}
+          if-no-files-found: error
+          path: target/${{ env.ASSET }}*
+
+  sign:
+    if: inputs.tag != ''
+    needs: desktop
+    environment: revide-signing
+    runs-on: macos-15
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    env:
+      ASSET: revide-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: target/release
+      - name: Package Mac release
+        env:
+          REVIDE_P12_BASE64: ${{ secrets.REVIDE_P12_BASE64 }}
+          REVIDE_P12_PASSWORD: ${{ secrets.REVIDE_P12_PASSWORD }}
+          REVIDE_APPLE_ID: ${{ secrets.REVIDE_APPLE_ID }}
+          REVIDE_APP_PASSWORD: ${{ secrets.REVIDE_APP_PASSWORD }}
+          REVIDE_TEAM_ID: ${{ secrets.REVIDE_TEAM_ID }}
+        run: bash packaging/revide/release-macos.sh
+      - name: Verify final download
+        run: |
+          ditto -x -k "target/$ASSET.zip" "$RUNNER_TEMP/check"
+          app="$RUNNER_TEMP/check/Revide.app"
+          codesign --verify --strict "$app"
+          xcrun stapler validate "$app"
+          spctl --assess --type execute "$app"
       - uses: actions/upload-artifact@v4
         with:
-          name: Revide-${{ runner.os }}
+          name: ${{ env.ASSET }}
           if-no-files-found: error
-          path: |
-            target/Revide-macOS.zip
-            target/Revide-linux.tar.gz
-            target/Revide-Setup.exe
+          path: target/${{ env.ASSET }}.zip

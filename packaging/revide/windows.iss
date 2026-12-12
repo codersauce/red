@@ -15,6 +15,8 @@ ChangesAssociations=yes
 Compression=lzma2
 
 [Files]
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\licenses\*.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\revide.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Tasks]

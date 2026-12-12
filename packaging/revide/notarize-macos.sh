@@ -8,8 +8,13 @@ app="${REVIDE_APP_PATH:-$out/Revide.app}"
 sh packaging/revide/macos.sh release
 archive="$out/Revide-macOS.zip"
 ditto -c -k --keepParent "$app" "$archive"
-xcrun notarytool submit "$archive" --keychain-profile "$REVIDE_NOTARY_PROFILE" --wait
+set -- --keychain-profile "$REVIDE_NOTARY_PROFILE"
+if [ -n "${REVIDE_KEYCHAIN:-}" ]; then
+    set -- "$@" --keychain "$REVIDE_KEYCHAIN"
+fi
+xcrun notarytool submit "$archive" "$@" --wait
 xcrun stapler staple "$app"
 xcrun stapler validate "$app"
 spctl --assess --type execute "$app"
+rm -f "$archive"
 ditto -c -k --keepParent "$app" "$archive"
