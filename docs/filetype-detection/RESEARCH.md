@@ -2,7 +2,8 @@
 
 **Neovim chose generic `conf` for the Ghostty file.** The first line,
 `# Look and feel`, triggered its last-resort rule. Neovide displayed that
-result. Red found no language and returned no highlight spans.
+result. Before this change, Red found no language and returned no highlight
+spans. See the [current behavior](../LANGUAGES.md#check-a-filetype).
 
 - [Implementation plan](../FILETYPE_DETECTION_PLAN.md)
 - [Inventory of all 2,560 table entries](rules.tsv)
@@ -165,16 +166,16 @@ removed or replaced. File detection autocommands additionally covered
 already recognizes `.kdl`. There was no user `scripts.vim` on the active
 runtime path. Lazy plugins can add more rules later.
 
-## Red today
+## Red before this change
 
-The [bundled detector](../../src/highlighter.rs#L1019-L1049) tries an exact
+The [original bundled detector](https://github.com/codersauce/red/blob/0741f195/src/highlighter.rs#L1019-L1049) tried an exact
 basename, a lowercase extension and a registered interpreter. The
-[editor](../../src/editor.rs#L6003-L6035) supplies only a bounded first-line
-prefix. A missing language yields no highlight spans. A known language
-[can already have no grammar](../../src/highlighter.rs#L1340-L1358).
+[editor](https://github.com/codersauce/red/blob/0741f195/src/editor.rs#L5968-L6000) supplied only a bounded first-line
+prefix. A missing language yielded no highlight spans. Even then,
+[a language could have no grammar](https://github.com/codersauce/red/blob/0741f195/src/highlighter.rs#L1340-L1358).
 
-The bundled registry has 17 definitions, including internal Markdown inline
-syntax. It recognizes 26 extensions, four Git message basenames and 13
+The baseline registry had 17 definitions, including internal Markdown inline
+syntax. It recognized 26 extensions, four Git message basenames and 13
 interpreter names. [User configuration and language packs](../LANGUAGES.md)
 can add selectors, grammar-free languages, native grammars and editing
 settings. The comparison below excludes those additions.
@@ -233,7 +234,8 @@ failing status and identifies the probe. For example, probes 4 and 5
 put the same comment on lines 5 and 6. Only probe 4 should yield `conf`.
 
 The `red` field records the bundled Red result at the investigation baseline.
-The runner checks only the Neovim side. Neovim-specific `globals` and
+The Lua runner checks the Neovim side. Run `cargo test -p red-filetype` to
+check the current Rust detector against the recorded expectations. Neovim-specific `globals` and
 `env` overrides apply to a single probe. They have no effect on Red.
 
 ### Reading the evidence

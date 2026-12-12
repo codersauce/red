@@ -32,7 +32,7 @@ Run `red language detect PATH` for your installed providers.
 | markdown | markdown | — |
 | php | — | php-language |
 | ps1 | powershell | powershell-language |
-| python | — | python-language |
+| python | python | — |
 | rust | rust | — |
 | sh, zsh | bash | — |
 | sql | — | sql-language |

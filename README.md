@@ -383,7 +383,7 @@ platform details.
 | [Markdown](docs/MARKDOWN.md) | Rendered tables, hidden markup, inline images, links, and tasks |
 | [Code explore](docs/EXPLORE.md) | Reading mode: symbol follow, sidebar, skeleton dimming, review trail |
 | [Husk language server](docs/HUSK_LSP.md) | Husk editor features, external crates, configuration, and safety boundaries |
-| [Language extensions](docs/LANGUAGES.md) | Custom syntax, trusted Tree-sitter grammars, language packs, LSP settings, and live reload |
+| [Language extensions](docs/LANGUAGES.md) | Automatic filetype detection, syntax, trusted grammars, language packs, LSP settings and live reload |
 | [Vim compatibility](docs/VIM_COMPATIBILITY.md) | Supported behavior and intentional differences |
 | [Agent workflow](docs/AGENT_WORKFLOW.md) | Codex and Claude Code setup, commands, and edit safety |
 | [Plugin system](docs/PLUGIN_SYSTEM.md) | Lua authoring, fixtures, runtime and agent skills |

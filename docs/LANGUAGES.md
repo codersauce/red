@@ -1,9 +1,110 @@
 # Language extensions
 
-Red uses one language definition for syntax highlighting, exact filename and
-extension and shebang detection, comment templates, indentation, and language-server
-routing. Definitions can live in your configuration or in an installable
-external plugin package.
+Red and Revide share one filetype detector. It recognizes a document even
+when its syntax highlighter is unavailable. Language definitions in your
+configuration and installed packages supply additional associations, grammars,
+comment templates, indentation rules, formatters and language servers.
+
+## Check a filetype
+
+Open `:syntax` to see the automatic choice, how Red made it and the available
+highlighter. Use `:syntax conf` to force configuration highlighting for the
+current buffer, `:syntax off` to disable highlighting or `:syntax auto` to
+check again. None of these commands edits the text.
+
+From fish, use the same detector without opening an editor window.
+
+```fish
+red language detect ~/.config/ghostty/config
+printf '# Look and feel\nfont-family = "Maple Mono"\n' | red language detect --json --name ghostty/config -
+```
+
+The second command reports `"filetype":"conf"`, `"fallback":true` and
+`"highlighter":"conf"`. A `null` highlighter means Red has no renderer for
+that type. See the [provider inventory](filetype-detection/PROVIDERS.md)
+and [language pack manager](#browse-and-install-language-packs).
+
+## How automatic detection works
+
+1. **Match names and paths.** Red checks the full path, basename and
+   higher-priority patterns, then the extension and lower-priority patterns.
+   A rule can inspect contents or decline. For example, an XML declaration
+   on the first line of a `.ts` file selects XML. Backup names like
+   `example.rs.bak` retry the original name.
+2. **Check the contents.** Red looks for an interpreter in a shebang or
+   signatures such as a unified diff. The generic configuration fallback
+   recognizes `.conf` or a `#` in column one of any of the first five lines.
+   A name like `config` alone gives no hint. Git, Cargo, SSH and Kubernetes
+   paths have more specific rules.
+3. **Apply literal modelines.** By default Red checks the first and last
+   five lines. A hint like `vim: set ft=toml:` selects a filetype.
+   `vim: set syntax=toml:` changes just the renderer. Red never executes
+   commands or expressions from a modeline. Put `modelines = 0` under
+   `[filetypes]` to disable these hints. Explicit syntax choices take precedence.
+
+Red reevaluates automatic decisions when the text, path or language
+configuration changes. Long scans and local filesystem checks finish in the
+background. Reading an unknown file never installs a parser or opts the file
+into a new language server or external formatter.
+
+## Customize detection
+
+Use `[languages.<id>]` for exact paths, filenames, extensions and
+interpreters. Use `[[filetypes.rules]]` for exceptions. Here a Ghostty
+configuration without comments still gets `conf` colors, and an unknown
+file with a particular header can replace a weak guess.
+
+```toml
+[filetypes]
+modelines = 5
+
+[filetypes.preferences]
+c_syntax_for_h = true
+filetype_m = "objc"
+
+[[filetypes.rules]]
+pattern = '.*/ghostty/config'
+filetype = "conf"
+
+[[filetypes.rules]]
+pattern = '.*'
+contents = '^# project settings'
+filetype = "toml"
+fallback_only = true
+```
+
+- `pattern` is a Rust regular expression anchored to the whole basename.
+  Include a slash to match the path. Red normalizes separators to `/`.
+- `contents` is an optional Rust regular expression matched against up to
+  100 lines and 16 KiB from the beginning. Use `(?m)` for line anchors.
+- Higher `priority` wins within a group. Nonnegative values run before
+  built-in path patterns. Negative values run after the extension. Equal
+  values preserve declaration order. `fallback_only` waits until all
+  stronger matches have declined.
+- Preferences use [Neovim's detector names](filetype-detection/handlers.tsv)
+  without a `g:` prefix. Two inline rules also accept `filetype_asa` and
+  `dosbatch_syntax_for_btm`. Use a Rust regex for `ft_ignore_pat`.
+
+For a conditional decision, add a Lua callback in your own Red configuration.
+
+```toml
+[[filetypes.rules]]
+pattern = '(.+)[.]settings'
+filetype = "conf"
+callback = '''
+if captures[1] == "build" then return "toml" end
+return contents:find("^#") ~= nil
+'''
+```
+
+The callback receives the absolute `path`, bounded `contents` and up to 16
+numbered `captures`. Return `true` to choose the rule's type, a literal
+filetype name for a different choice, or `false` or `nil` to decline.
+The editor runs callbacks off the render path in a fresh Lua state with
+a 1 MiB heap limit and a 50,000-instruction budget. It exposes no editor,
+module loader, process or filesystem API. A runtime error declines the
+rule. Invalid configuration leaves the previous rules active on
+`:languages reload`.
 
 ## Python
 
@@ -116,34 +217,37 @@ root_markers = ["Buildfile", ".git"]
 validate = true
 ```
 
-Extensions are case-insensitive and may start with a dot. Exact filenames are
-case-sensitive and take precedence over extensions. When no filename or extension matches, Red reads up to 512 characters from the
-first line and checks its shebang. Bundled interpreters include `sh`, `bash`,
-`dash`, `ash`, `zsh` (using Bash syntax), `fish`, `pwsh`, `powershell`, `node`,
-`nodejs`, `python`, `python3`, `pypy`, `pypy3`, `lua`, `luajit`, and `husk`.
-No executable permission is required.
+Configured extensions are case-insensitive and may start with a dot.
+Built-in rules distinguish cases such as `.c` and `.C`. Exact names are
+case-sensitive and take precedence over extensions. A nonempty list of
+user selectors replaces the previous list for that language. Package
+defaults fill gaps in built-in detection.
 
-Add interpreter basenames to any language definition or language-pack manifest:
+Red recognizes interpreter names in a first-line shebang without requiring
+executable permission. Bundled interpreters include `sh`, `bash`, `dash`,
+`ash`, `zsh` (using Bash syntax), `fish`, `pwsh`, `powershell`, `node`,
+`nodejs`, `python`, `python3`, `pypy`, `pypy3`, `lua`, `luajit`, and `husk`.
+
+Add interpreter basenames to a language definition or pack manifest.
 
 ```toml
 [languages.buildspec]
-shebangs = ["buildspec"]
+shebangs = ["buildspec", "buildspec3"]
 ```
 
-Direct paths and common `env` forms are supported, including `env -S bash -eu`,
-`-i`, `-u NAME`, `-C DIR`, `--`, and environment assignments. Numeric interpreter
-versions such as `python3.12` fall back to the registered base name. Quoted
-commands, shell expansion, and arbitrary wrapper commands are not interpreted.
-An unknown or overlong shebang leaves the language undetected.
+Red recognizes direct paths and common `env` forms, including `env -S`,
+`-i`, `-u NAME`, `-C DIR`, `--` and assignments. Numeric versions such as
+`python3.12` fall back to the registered base name. Red never evaluates
+shell text. An unrecognized shebang can still yield the generic `conf`
+fallback.
 
-Detection uses the current buffer, so editing the first line updates syntax even
-when it is offscreen. `:syntax <language>` overrides detection and `:syntax off`
-disables highlighting and structural operations. Shebang detection also applies
-to full-source previews. LSP routing still requires a filename or extension
-selector; this feature does not attach language servers to extensionless files.
+Syntax recognition can be broader than interpreter registration. For
+example, `#!/usr/bin/env python3-config` selects Python highlighting but
+does not select a Python formatter through its shebang.
 
-Aliases are accepted by
-`:syntax build-script`, syntax completion, and Markdown code fences.
+Aliases are accepted by `:syntax build-script`, syntax completion and
+Markdown code fences. Automatic language-server attachment still requires
+an explicit filename or extension selector.
 
 Every field is optional. A grammar-free language can still provide syntax
 selection, comments, indentation, or an LSP. Use `lsp.server = "typescript"`
