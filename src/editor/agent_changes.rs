@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{Editor, Runtime};
-use crate::{agent_tools::presentation, editing::LineHunk};
+use crate::{agent_tools::presentation, buffer::Buffer, editing::LineHunk};
 
 /// Line counts describe one applied edit. Locations refer to the resulting
 /// revision, including the nearest surviving line for a deletion at EOF.
@@ -15,11 +15,11 @@ use crate::{agent_tools::presentation, editing::LineHunk};
 pub(super) struct FileChange {
     path: String,
     label: String,
-    added: usize,
-    removed: usize,
-    lines: Vec<usize>,
-    created: bool,
-    saved: bool,
+    pub(super) added: usize,
+    pub(super) removed: usize,
+    pub(super) lines: Vec<usize>,
+    pub(super) created: bool,
+    pub(super) saved: bool,
 }
 
 impl FileChange {
@@ -29,13 +29,14 @@ impl FileChange {
         created: bool,
         saved: bool,
         hunks: &[LineHunk],
-        line_count: usize,
+        buffer: &Buffer,
     ) -> Self {
         let path = path.to_string_lossy().into_owned();
+        let last = buffer.last_navigable_line();
         let mut lines: Vec<_> = hunks
             .iter()
             .take(64)
-            .map(|h| h.new_lines.start.min(line_count.saturating_sub(1)))
+            .map(|h| h.new_lines.start.min(last))
             .collect();
         // Creating an empty file has no text hunk.
         if lines.is_empty() {
@@ -87,10 +88,27 @@ mod tests {
             false,
             false,
             &hunks,
-            2,
+            &Buffer::new(None, "new\nkeep\n".into()),
         );
         assert_eq!(change.label, "src/main.rs");
         assert_eq!((change.added, change.removed), (1, 2));
         assert_eq!(change.lines, [0, 1]);
+    }
+
+    #[test]
+    fn review_opens_the_last_edited_line_with_or_without_a_final_newline() {
+        for ending in ["", "\n", "\r\n"] {
+            let after = format!("first\nlast{ending}");
+            let buffer = Buffer::new(None, after.clone());
+            let change = FileChange::new(
+                Path::new("/project"),
+                Path::new("/project/file"),
+                false,
+                true,
+                &line_hunks("first\nold", &after),
+                &buffer,
+            );
+            assert_eq!(change.lines, [1], "ending {ending:?}");
+        }
     }
 }

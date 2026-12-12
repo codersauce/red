@@ -995,7 +995,7 @@ impl Editor {
                 false,
                 false,
                 &hunks,
-                self.current_buffer().len(),
+                self.current_buffer(),
             ));
             if let Some(transaction) = self.current_buffer().undo_history.latest_transaction() {
                 let transaction_id = transaction.id.clone();

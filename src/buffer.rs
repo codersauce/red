@@ -846,8 +846,17 @@ impl Buffer {
         }
         self.file = Some(file.clone());
         self.mark_saved();
-        let message = format!("{:?} {}L, {}B written", file, self.len(), contents.len());
-        Ok(message)
+        Ok(self.file_message(&file, "written"))
+    }
+
+    pub(crate) fn file_message(&self, file: &str, action: &str) -> String {
+        // An empty file still has a cursor position, but no lines on disk.
+        let lines = if self.is_empty() {
+            0
+        } else {
+            self.navigable_line_count()
+        };
+        format!("{file:?} {lines}L, {}B {action}", self.byte_len())
     }
 
     fn write_buffer_contents(
@@ -955,7 +964,8 @@ impl Buffer {
         self.replace_char_range_raw(start_char, end_char, &content);
     }
 
-    /// Gets the number of lines in the buffer
+    /// Number of line breaks, also the last zero-based rope index.
+    /// Use `last_navigable_line` for cursor destinations.
     pub fn len(&self) -> usize {
         self.content.len_lines() - 1
     }
@@ -2066,8 +2076,8 @@ mod test {
             .await
             .unwrap();
 
-        replace_all(&mut buffer, "second\n");
-        buffer.save().unwrap();
+        replace_all(&mut buffer, "second\nlast");
+        assert!(buffer.save().unwrap().ends_with(" 2L, 11B written"));
         replace_all(&mut buffer, "third\n");
         buffer.save().unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "third\n");
@@ -2308,7 +2318,7 @@ mod test {
 
         assert_eq!(buffer.contents(), "");
 
-        buffer.save().unwrap();
+        assert!(buffer.save().unwrap().ends_with(" 0L, 0B written"));
 
         assert_eq!(fs::read(&file).unwrap(), b"");
 

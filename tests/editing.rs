@@ -8548,6 +8548,8 @@ async fn dot_repeats_visual_indent_span_from_the_current_line_and_preserves_coun
     type_normal_keys(&mut harness, "Vj2>.").await;
 
     harness.assert_buffer_contents("                one\n                two\nthree");
+    type_normal_keys(&mut harness, "G.").await;
+    harness.assert_buffer_contents("                one\n                two\n        three");
 }
 
 #[tokio::test]

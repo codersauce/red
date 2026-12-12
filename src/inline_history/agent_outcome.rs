@@ -50,6 +50,20 @@ impl InlineAgentEdit {
         &self.changed_lines
     }
 
+    /// A series of edits can cancel out. Keep the file reviewable in that case.
+    pub(crate) fn review_offsets(&self) -> &[usize] {
+        match self.changed_lines.as_slice() {
+            [] => &[0],
+            lines => lines,
+        }
+    }
+
+    /// A trailing deletion starts past EOF. Keep raw diff offsets on disk
+    /// and resolve only the destination being opened against its snapshot.
+    pub(crate) fn review_line(&self, offset: usize) -> usize {
+        offset.min(crate::inline_assist::target_line_count(&self.after) - 1)
+    }
+
     fn diff_lines(before: &str, after: &str) -> Vec<usize> {
         similar::TextDiff::from_lines(before, after)
             .ops()

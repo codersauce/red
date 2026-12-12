@@ -332,3 +332,22 @@ async fn inline_agent_outcome_reports_unsaved_changes_and_restores_hidden_marker
     ));
     assert!(blocks.iter().any(|block| matches!(block, HistoryBlock::Diff { before, after, .. } if before == "old\n" && after == "applied but unsaved\n")));
 }
+
+#[tokio::test]
+async fn history_links_to_the_surviving_line_after_a_trailing_deletion() {
+    let root = tempfile::tempdir().unwrap();
+    let mut editor = fixture(root.path());
+    fs::write(root.path().join("second.rs"), "keep\ndrop\n").unwrap();
+    start(&mut editor, "agent", "turn-1");
+    assert_eq!(
+        write(&mut editor, "agent", "second.rs", "keep\n").await["saved"],
+        true
+    );
+    let turn = editor.inline_history.turn("inline-request").unwrap();
+    let blocks = editor.inline_agent_history_blocks(turn, HistoryView::Changes, root.path());
+    let link = blocks.iter().find_map(|block| match block {
+        HistoryBlock::FileLink { line, .. } => Some(*line),
+        _ => None,
+    });
+    assert_eq!(link, Some(1));
+}

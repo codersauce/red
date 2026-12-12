@@ -1,35 +1,21 @@
-# Pull Requests
+# Working on Red
 
-Before creating, editing, or marking a PR ready, read and follow
-`.agents/skills/good-pr/SKILL.md`.
+Red is a keyboard-first editor. Keep the user's place and unsaved work intact
+when an agent edits a file. See [Agent workflow](docs/AGENT_WORKFLOW.md).
 
-The `good-pr` instructions override generic GitHub/PR publishing defaults.
-Do not open draft PRs unless the user explicitly asks for a draft, and do not
-add title prefixes such as `[codex]` unless requested.
+- Create a new worktree with `wt` for new features unless the user asks otherwise.
+- Before pushing Rust changes, run
+  `cargo clippy --all-targets --all-features -- -D warnings` and fix all findings.
+- Before creating, editing, or marking a PR ready, follow
+  [good-pr](.agents/skills/good-pr/SKILL.md) over generic defaults.
+  Use drafts or title prefixes such as `[codex]` only when requested.
 
-# New Features
+## Plugin compatibility
 
-Unless strictly asked, create new features on new worktrees using the worktrunk
-tool with the wt command.
+Before changing `RED_HOST_API_VERSION`, check the latest Red release and its
+host API. Preserve shipped contracts. Use one pending version and one change
+manifest entry for all additions in a release train. Open another version only
+for the next train or a separately shipped compatibility boundary.
 
-# Validation
-
-Run `cargo clippy --all-targets --all-features -- -D warnings` before pushing
-Rust changes, and fix every warning or error it reports.
-
-# Plugin Host API Versions
-
-Treat host API versions as released compatibility boundaries, not as a counter
-for implementation phases. Before changing `RED_HOST_API_VERSION`, inspect the
-latest released Red version and its host API. Keep one pending host API version
-for the entire unreleased release train, and fold additive calls and fields into
-that pending version and its existing change-manifest entry. Do not create a new
-host API version for each feature, phase, commit, or pull request in the same
-unreleased train.
-
-After a host API version ships, preserve its contract. Open the next pending
-version only when work begins for a later release train or when an independently
-shipped compatibility boundary requires it. Keep plugin manifests, protocol
-docs, the canonical host API schema, compatibility tests, and examples aligned
-to the earliest released or pending version that contains their required
-surface.
+Keep plugin manifests, protocol docs, the canonical schema, compatibility tests
+and examples aligned with the earliest API version that supports what they use.

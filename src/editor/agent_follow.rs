@@ -81,14 +81,10 @@ impl Editor {
     pub(super) fn agent_edit_effect(
         &mut self,
         path: &Path,
-        created: bool,
-        saved: bool,
+        change: &agent_changes::FileChange,
         hunks: &[LineHunk],
     ) {
-        let Some(index) = self.file_buffer_index(path) else {
-            return;
-        };
-        let buffer = &self.buffer_manager[index];
+        let buffer = self.current_buffer();
         let name = path
             .strip_prefix(self.agent_manager.root().unwrap_or(Path::new("")))
             .unwrap_or(path);
@@ -96,20 +92,16 @@ impl Editor {
             id: buffer.id(),
             revision: buffer.revision(),
             name: crate::agent_tools::presentation::label(&name.to_string_lossy(), 512),
-            created,
-            saved,
-            anchor: hunks.first().map_or(0, |h| {
-                h.new_lines
-                    .start
-                    .min(buffer.navigable_line_count().saturating_sub(1))
-            }),
+            created: change.created,
+            saved: change.saved,
+            anchor: change.lines[0],
             lines: hunks
                 .iter()
                 .take(256)
                 .map(|h| h.new_lines.clone())
                 .collect(),
-            added: hunks.iter().map(|h| h.new_lines.len()).sum(),
-            removed: hunks.iter().map(|h| h.old_lines.len()).sum(),
+            added: change.added,
+            removed: change.removed,
         };
         self.agent_follow
             .record(target, Instant::now(), self.config.agent.reduced_motion);
@@ -188,9 +180,7 @@ impl Editor {
                 }
             }
             KeyCode::Char('j' | 'k') => {
-                let limit = self.buffer_manager[preview.buffer_index]
-                    .navigable_line_count()
-                    .saturating_sub(1);
+                let limit = self.buffer_manager[preview.buffer_index].last_navigable_line();
                 let Some(item) = self.agent_follow.current.as_mut() else {
                     return false;
                 };

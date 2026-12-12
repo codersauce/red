@@ -1,6 +1,5 @@
 # Getting started with Red
 
-This guide covers the day-to-day editor workflow in Red v0.8.2.
 For installation, see the [README](../README.md#install).
 
 ## First launch
@@ -52,13 +51,8 @@ red --print-config          # effective config, then the resolved theme
 
 ## Updating Red
 
-Red checks for a newer stable release once per day and notifies you. To update an
-official standalone installation, run `:update` or choose **Update Red** in the
-command palette. Restart your editing sessions to use the new binary.
-
-Older standalone installations need a one-time installer migration. Homebrew
-and source builds use their existing update process. See [Updating Red](UPDATING.md)
-for commands and the setting that disables automatic checks.
+See [Updating Red](UPDATING.md) for automatic updates, manual checks,
+package manager commands and migration from older installations.
 
 ## Editor model
 

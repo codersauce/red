@@ -58,7 +58,7 @@ impl Editor {
             change += file
                 .edits
                 .iter()
-                .map(|edit| edit.changed_lines().len().max(1))
+                .map(|edit| edit.review_offsets().len())
                 .sum::<usize>();
         }
         None
@@ -98,11 +98,7 @@ impl Editor {
                     let previous = existing.get(&(&turn.request_id, &file.path));
                     let unchanged = buffer.contents_snapshot() == edit.after.as_str();
                     let line = if unchanged {
-                        edit.changed_lines()
-                            .first()
-                            .copied()
-                            .unwrap_or(0)
-                            .min(buffer.last_navigable_line())
+                        edit.review_offsets()[0].min(buffer.last_navigable_line())
                     } else if let Some(existing) = previous.filter(|comment| {
                         comment.anchor.buffer_id == buffer.id() && !comment.detached
                     }) {
@@ -423,7 +419,7 @@ impl Editor {
                 let line = file
                     .edits
                     .last()
-                    .and_then(|edit| edit.changed_lines().first().copied())
+                    .map(|edit| edit.review_line(edit.review_offsets()[0]))
                     .unwrap_or(0)
                     + 1;
                 let label = Path::new(&file.path)
@@ -506,16 +502,9 @@ impl Editor {
                     .iter()
                     .enumerate()
                     .flat_map(move |(edit_index, edit)| {
-                        let lines = edit.changed_lines();
-                        if lines.is_empty() {
-                            vec![(file_index, edit_index, 0)]
-                        } else {
-                            lines
-                                .iter()
-                                .copied()
-                                .map(|line| (file_index, edit_index, line))
-                                .collect()
-                        }
+                        edit.review_offsets()
+                            .iter()
+                            .map(move |&line| (file_index, edit_index, line))
                     })
             })
             .collect::<Vec<_>>();
@@ -539,6 +528,7 @@ impl Editor {
         if let Some(&(file_index, edit_index, line)) = locations.get(selected) {
             let file = &outcome.files[file_index];
             let edit = &file.edits[edit_index];
+            let line = edit.review_line(line);
             let (status, _) = self.inline_agent_file_status(file);
             let exact = self
                 .file_buffer_index(Path::new(&file.path))

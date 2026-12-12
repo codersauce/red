@@ -8654,12 +8654,8 @@ impl Editor {
                 })
                 .map(|()| {
                     self.current_buffer_mut().mark_saved();
-                    format!(
-                        "{:?} {}L, {}B written",
-                        path.to_string_lossy(),
-                        self.current_buffer().len(),
-                        contents.len()
-                    )
+                    self.current_buffer()
+                        .file_message(&path.to_string_lossy(), "written")
                 })
         };
         #[cfg(not(unix))]
@@ -8859,15 +8855,15 @@ impl Editor {
             } else {
                 hunks
             };
-            self.agent_edit_effect(path, created, saved, &hunks);
             let change = agent_changes::FileChange::new(
                 &root,
                 path,
                 created,
                 saved,
                 &hunks,
-                self.current_buffer().len(),
+                self.current_buffer(),
             );
+            self.agent_edit_effect(path, &change, &hunks);
             self.report_agent_changes(runtime, session_id, &[change])
                 .await;
         }
@@ -12581,7 +12577,7 @@ impl Editor {
             let first_line = self.buffer_line();
             let last_line = first_line
                 .saturating_add(line_count.saturating_sub(1))
-                .min(self.current_buffer().len().saturating_sub(1));
+                .min(self.current_buffer().last_navigable_line());
             let changed = match direction {
                 VisualLineShiftDirection::Right => {
                     self.indent_line_range(first_line, last_line, count)
@@ -20442,7 +20438,7 @@ impl Editor {
 
                     let target_line = location
                         .line
-                        .min(self.current_buffer().len().saturating_sub(1));
+                        .min(self.current_buffer().last_navigable_line());
                     let target_column = self
                         .current_buffer()
                         .get(target_line)
@@ -21059,7 +21055,6 @@ impl Editor {
 
                     match self.current_buffer().read_backing_file() {
                         Ok((file, contents)) => {
-                            let byte_count = contents.len();
                             self.begin_transaction("reload file");
                             self.replace_reloaded_contents(&contents);
                             self.current_buffer_mut().file = Some(file.clone());
@@ -21069,11 +21064,9 @@ impl Editor {
                             let id = self.current_buffer().id();
                             self.resolve_external_file_notification(id);
                             self.resolve_buffer_issues(id);
-                            self.set_legacy_message(Some(format!(
-                                "{file:?} {}L, {}B read",
-                                self.current_buffer().len(),
-                                byte_count
-                            )));
+                            self.set_legacy_message(Some(
+                                self.current_buffer().file_message(&file, "read"),
+                            ));
                             self.render(buffer)?;
                         }
                         Err(e) => {
@@ -48697,7 +48690,7 @@ while True:
     async fn open_location_converts_utf8_bytes_and_reuses_buffers_for_splits() {
         let file =
             std::env::temp_dir().join(format!("red-open-location-{}.txt", uuid::Uuid::new_v4()));
-        std::fs::write(&file, "zero\né needle\n😀 target\n").unwrap();
+        std::fs::write(&file, "zero\né needle\n😀 target").unwrap();
 
         let mut editor = test_editor(/*width*/ 40, /*height*/ 10);
         let mut render_buffer =

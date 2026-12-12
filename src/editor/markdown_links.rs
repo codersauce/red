@@ -259,7 +259,7 @@ impl Editor {
         match position {
             Position::Start => Ok((0, 0)),
             Position::Source { line, column } => {
-                let line = (line - 1).min(buffer.len().saturating_sub(1));
+                let line = (line - 1).min(buffer.last_navigable_line());
                 let column = buffer.get(line).map_or(0, |text| {
                     let text = text.trim_end_matches(['\r', '\n']);
                     if *column > text.len() {
@@ -1134,7 +1134,7 @@ mod tests {
     #[tokio::test]
     async fn source_locations_clamp_to_unicode_grapheme_boundaries() {
         let directory = tempfile::tempdir().unwrap();
-        std::fs::write(directory.path().join("code.rs"), "first\n😀e\u{301} end\n").unwrap();
+        std::fs::write(directory.path().join("code.rs"), "first\n😀e\u{301} end").unwrap();
         let mut editor = editor(vec![document(
             &directory.path().join("index.md"),
             "[emoji](code.rs:2:3) [combining](code.rs#L2C7) [end](code.rs:999:999)\n",
