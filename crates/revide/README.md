@@ -17,9 +17,36 @@ On macOS, **⌘O** opens Red's project picker, **⌘S** saves, **⌘⇧P** opens
 
 Closing the window ends the session only after Red accepts the quit request. Launch with `--resume` for crash recovery. Live attachment to a different process is outside the preview.
 
-## Configure the window and cursor
+## Open Settings
 
-Red uses TOML. Add these sections to `~/.config/red/config.toml` (or `$XDG_CONFIG_HOME/red/config.toml`). Leave existing Red cursor shapes in `[cursor]`. Revide reads visual effects from `[revide.cursor]`.
+Press **⌘,** on macOS or **Ctrl+,** on Windows and Linux. On macOS you can also choose **Revide → Settings…**. Use `--settings` to open the window at launch. Settings opens in its own resizable window. Keep editing while it is open, or use the same shortcut to bring it back to the front. Save and Close act on the focused window.
+
+**Using a screen reader?** Open **Revide → Settings in Editor…** with **⌘⇧,** on macOS, or press **Ctrl+Shift+,** in the editor on Windows and Linux. This view uses the editor window’s accessibility support and keeps the same draft. The separate window currently lacks screen-reader access to its controls.
+
+```fish
+./target/release/revide --settings src/main.rs
+```
+
+- **Cursor & Motion** opens first. Choose any combination of effects and try **G**, **gg** or **Replay** in the sample. Expand **Advanced** for cursor behavior and particle controls.
+- **Appearance** previews your font, weight and size. You can also adjust window padding and continuous borders.
+- **Keyboard** lets you switch between Option shortcuts and native Option characters on macOS. On Windows and Linux it lists the settings shortcuts.
+- **Configuration** shows the save location. **Copy TOML** copies all resolved desktop values, including defaults, launch overrides and unsaved edits.
+
+Use **Search Settings** (⌘F on macOS or Ctrl+F elsewhere) to jump to a control by name or TOML key. The sun and moon buttons change the dialog and its samples only. Red still controls the editor theme.
+
+### Save or discard edits
+
+The preview updates as you edit. **Save** (⌘S on macOS or Ctrl+S elsewhere) writes only the changed fields to `~/.config/red/revide.toml` or `$XDG_CONFIG_HOME/red/revide.toml`. Revide then reloads the settings in the editor.
+
+**Revert** discards pending edits and reloads the current values from disk. If you close Settings with unsaved edits, choose **Save**, **Discard** or **Cancel**. Cancel keeps your draft open.
+
+If another editor changes the file, Save keeps unrelated changes. If you both changed the same field to different values, Revide keeps your draft and reports the conflict. Use **Revert** to load the latest values, then reapply the edits you want.
+
+## Configure the window and cursor in TOML
+
+Revide reads built-in defaults, `revide.toml`, `[revide]` in Red’s `config.toml`, `-c` overrides and dedicated launch flags, in that order. Later values win. Lists replace earlier lists. The dialog labels and disables controls set by `config.toml` or launch flags. Remove a shared override or relaunch without the flag to edit that control in Settings.
+
+To manage these values in Red’s shared file, add the following sections to `~/.config/red/config.toml` (or `$XDG_CONFIG_HOME/red/config.toml`). Leave Red cursor shapes in `[cursor]`. Revide reads visual effects from `[revide.cursor]`.
 
 ```toml
 [revide]
@@ -54,13 +81,14 @@ trail_size = 1.0
 vfx_mode = ["railgun", "ripple"]
 ```
 
-- Revide merges built-in defaults, `revide.toml`, `[revide]` in Red's config, `-c` overrides and dedicated launch flags, in that order. Later values win. Lists replace earlier lists.
 - Save either file to apply desktop changes within about 400 ms. A bad edit shows an error and retains the last working settings. Fix the file and save again. Unrelated Red settings follow Red's usual startup rules.
 - Set `option_as_alt = false` to enter native macOS Option characters and accents. This also disables Option-letter shortcuts such as ⌥A.
 - Set `motion = false` or pass `--no-motion` to suppress cursor animation, blinking, particles and animated scrolling. The system reduced-motion preference also takes precedence.
 - The font falls back to installed system families. Font size defaults to 16 points (8–64) and padding to 6 points (0–48). Install a Nerd Font for the full icon set.
 
 ### Font styles
+
+On macOS, Settings uses the system’s Regular and Semibold text faces when available. Revide loads them from macOS at runtime and falls back to installed UI fonts. The font controls in Appearance affect the editor and code samples only.
 
 Revide uses the selected family's installed italic, bold and bold italic faces. If a style is missing, Revide simulates the missing slant or weight. The regular face sets the grid spacing, so changing styles keeps text and the cursor aligned.
 
@@ -85,7 +113,7 @@ The stretch and particle effects are independent. Set `trail_size = 1.0` and `vf
 | `ripple` | An expanding ring marks the destination |
 | `wireframe` | A square outline grows and fades |
 
-These controls follow [Neovide's cursor settings](https://neovide.dev/configuration.html), dropping the `neovide_cursor_` prefix. All durations use seconds.
+These controls follow [Neovide's cursor settings](https://neovide.dev/configuration.html), dropping the `neovide_cursor_` prefix. TOML durations use seconds. The dialog displays milliseconds.
 
 | Cursor setting | Default | Behavior |
 | --- | --- | --- |

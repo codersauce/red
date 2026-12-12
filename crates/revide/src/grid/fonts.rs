@@ -6,10 +6,86 @@ const ITALIC: &str = "revide.italic";
 const BOLD: &str = "revide.bold";
 const BOLD_ITALIC: &str = "revide.bold-italic";
 
+const PREVIEW: &str = "revide.preview";
+pub const STRONG: &str = "revide.ui.strong";
+
+fn system_fonts() -> &'static Database {
+    static DB: std::sync::OnceLock<Database> = std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = Database::new();
+        db.load_system_fonts();
+        db
+    })
+}
+
+pub fn installed_fonts() -> Vec<String> {
+    let mut names: Vec<_> = system_fonts()
+        .faces()
+        .filter(|f| f.monospaced || f.families[0].0.contains("Mono"))
+        .map(|face| face.families[0].0.clone())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 pub fn install(ctx: &Context, preferred: Option<&str>, weight: u16) {
-    let mut db = Database::new();
-    db.load_system_fonts();
-    ctx.set_fonts(definitions(&db, preferred, Weight(weight)));
+    let db = system_fonts();
+    let mut defs = definitions(db, preferred, Weight(weight));
+    let families = ["Helvetica Neue", "Segoe UI", "Noto Sans", "DejaVu Sans"].map(Family::Name);
+    let stack = defs.families[&FontFamily::Proportional].clone();
+    for (name, family, weight) in [
+        ("revide.ui", FontFamily::Proportional, Weight::NORMAL),
+        (STRONG, FontFamily::Name(STRONG.into()), Weight::BOLD),
+    ] {
+        let mut names = stack.clone();
+        #[cfg(target_os = "macos")]
+        let native = super::macos_fonts::face(weight == Weight::BOLD);
+        #[cfg(not(target_os = "macos"))]
+        let native = None;
+        if let Some(font) = native.or_else(|| {
+            db.query(&Query {
+                families: &families,
+                weight,
+                ..Default::default()
+            })
+            .and_then(|id| load(db, id))
+            .map(std::sync::Arc::new)
+        }) {
+            defs.font_data.insert(name.into(), font);
+            names.insert(0, name.into());
+        }
+        defs.families.insert(family, names);
+    }
+    ctx.set_fonts(defs);
+}
+
+/// Draft faces share the editor's fallback stack but cannot change its grid.
+pub fn preview_fonts(ctx: &Context, choice: Option<(Option<&str>, u16)>) {
+    let mut defs = ctx.fonts(|f| f.lock().fonts.definitions().clone());
+    defs.font_data.retain(|k, _| !k.starts_with(PREVIEW));
+    defs.families
+        .retain(|k, _| !matches!(k, FontFamily::Name(n) if n.starts_with(PREVIEW)));
+    if let Some((preferred, weight)) = choice {
+        let draft = build_stack(system_fonts(), preferred, Weight(weight), true);
+        for (family, names) in &draft.families {
+            let key = match family {
+                FontFamily::Proportional => continue,
+                FontFamily::Monospace => PREVIEW.to_owned(),
+                FontFamily::Name(n) => format!("{PREVIEW}.{n}"),
+            };
+            defs.font_data
+                .insert(key.clone(), draft.font_data[&names[0]].clone());
+            let mut stack = defs.families[&FontFamily::Monospace].clone();
+            if key != PREVIEW {
+                stack.insert(0, PREVIEW.to_owned());
+            }
+            stack.insert(0, key.clone());
+            defs.families.insert(FontFamily::Name(key.into()), stack);
+        }
+    }
+    ctx.set_fonts(defs);
+    ctx.request_repaint();
 }
 
 fn load(db: &Database, id: fontdb::ID) -> Option<FontData> {
@@ -21,6 +97,15 @@ fn load(db: &Database, id: fontdb::ID) -> Option<FontData> {
 }
 
 fn definitions(db: &Database, preferred: Option<&str>, weight: Weight) -> FontDefinitions {
+    build_stack(db, preferred, weight, false)
+}
+
+fn build_stack(
+    db: &Database,
+    preferred: Option<&str>,
+    weight: Weight,
+    primary_only: bool,
+) -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     let mut names = Vec::new();
     let mut primary = None;
@@ -61,6 +146,9 @@ fn definitions(db: &Database, preferred: Option<&str>, weight: Weight) -> FontDe
             primary.get_or_insert((family, id));
             names.push(family.to_owned());
             defs.font_data.insert(family.into(), font.into());
+            if primary_only {
+                break;
+            }
         }
     }
     let stack = defs.families.get_mut(&FontFamily::Monospace).unwrap();
@@ -131,6 +219,24 @@ impl Faces {
             italic: variant(ITALIC),
             bold: variant(BOLD),
             bold_italic: variant(BOLD_ITALIC),
+        }
+    }
+
+    pub fn preview(ctx: &Context, size: f32) -> Self {
+        let available = ctx.fonts(|f| f.families());
+        let regular = FontFamily::Name(PREVIEW.into());
+        if !available.contains(&regular) {
+            return Self::new(ctx, size);
+        }
+        let face = |name| {
+            let f = FontFamily::Name(format!("{PREVIEW}.{name}").into());
+            available.contains(&f).then(|| FontId::new(size, f))
+        };
+        Self {
+            regular: FontId::new(size, regular),
+            italic: face(ITALIC),
+            bold: face(BOLD),
+            bold_italic: face(BOLD_ITALIC),
         }
     }
 

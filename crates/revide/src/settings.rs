@@ -1,5 +1,7 @@
 //! Red reads config.toml and -c once. Only this frontend interprets its
 //! [revide] table. The optional sidecar also works alongside older Red builds.
+mod edit;
+
 use crate::effects::{CursorSettings, Effect};
 use anyhow::{ensure, Context};
 use red::config::{Config, ConfigRecovery, LoadedConfig};
@@ -40,7 +42,7 @@ impl Default for Settings {
     }
 }
 
-#[derive(Default, clap::Args)]
+#[derive(Clone, Default, clap::Args)]
 pub struct Overrides {
     #[arg(long)]
     pub font: Option<String>,
@@ -67,6 +69,7 @@ fn stamp(path: &Path) -> Stamp {
     Some((meta.modified().ok()?, meta.len()))
 }
 
+#[derive(Clone)]
 pub struct Source {
     args: Overrides,
     paths: [PathBuf; 2],
@@ -83,13 +86,23 @@ impl Source {
         Config::load_user_file(&self.paths[0], &self.args.config)
     }
     pub fn settings(&self, loaded: &LoadedConfig) -> anyhow::Result<Settings> {
-        let path = &self.paths[1];
-        let defaults = match fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text)
-                .with_context(|| format!("Invalid TOML in {}", path.display()))?,
-            Err(e) if e.kind() == ErrorKind::NotFound => toml::Table::new(),
-            Err(e) => return Err(e).with_context(|| format!("Cannot read {}", path.display())),
+        let text = match fs::read_to_string(self.path()) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(e).with_context(|| format!("Cannot read {}", self.path().display()))
+            }
         };
+        self.resolve(loaded, &text)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.paths[1]
+    }
+
+    fn resolve(&self, loaded: &LoadedConfig, text: &str) -> anyhow::Result<Settings> {
+        let defaults = toml::from_str(text)
+            .with_context(|| format!("Invalid TOML in {}", self.path().display()))?;
         let mut s: Settings = loaded
             .config
             .revide_settings(defaults)
@@ -132,18 +145,24 @@ impl Source {
             return None;
         }
         self.seen = seen;
-        Some(self.load().and_then(|loaded| {
-            ensure!(
-                loaded.recovery != ConfigRecovery::WholeFileFallback
-                    && !loaded
-                        .diagnostics
-                        .iter()
-                        .any(|d| d.path == "revide" || d.path.starts_with("revide.")),
-                "Invalid Revide settings in {}",
-                self.paths[0].display()
-            );
-            self.settings(&loaded)
-        }))
+        Some(
+            self.checked_load()
+                .and_then(|loaded| self.settings(&loaded)),
+        )
+    }
+
+    fn checked_load(&self) -> anyhow::Result<LoadedConfig> {
+        let loaded = self.load()?;
+        ensure!(
+            loaded.recovery != ConfigRecovery::WholeFileFallback
+                && !loaded
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.path == "revide" || d.path.starts_with("revide.")),
+            "Invalid Revide settings in {}",
+            self.paths[0].display()
+        );
+        Ok(loaded)
     }
 }
 
@@ -181,11 +200,11 @@ pub fn reduced_motion() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
 
-    fn source(root: &Path, args: Overrides) -> Source {
+    pub(crate) fn source(root: &Path, args: Overrides) -> Source {
         Source {
             args,
             paths: [root.join("config.toml"), root.join("revide.toml")],

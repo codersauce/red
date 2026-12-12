@@ -2,7 +2,7 @@
 
 [Build and run the desktop preview](../crates/revide/README.md)
 
-**Current milestone** — The desktop preview runs a local Red session in one window. It uses eframe, winit and wgpu. The editor renders native Markdown images, publishes its actual cursor and sends row updates. Revide supports a stretching cursor, six composable effects and live desktop settings. Desktop packaging is local and pre-release.
+**Current milestone** — The desktop preview runs a local Red session in one editor window. It uses eframe, winit and wgpu. The editor renders native Markdown images, publishes its actual cursor and sends row updates. Revide supports a stretching cursor, six composable effects and a modeless [settings window](../crates/revide/README.md#open-settings) with live previews. Desktop packaging is local and pre-release.
 
 **Proposed first release** — Run one local Red session in one native window on macOS, Windows and Linux. Open a project from the desktop or with `revide [files…]`. Keep Red's splits, editing modes, plugins, agent, configuration and recovery. Add crisp text, responsive pointer input, smooth scrolling and a mode-aware animated cursor. Red must still build and run without a display or GUI dependencies.
 
@@ -49,7 +49,7 @@ flowchart LR
 | Input | [Input](../crates/revide/src/input.rs) separates physical shortcuts, text and IME composition. [Option handling](../crates/revide/src/input/option.rs) keeps Option shortcuts available before AppKit dead-key handling. Disable it to type native accents. |
 | Frames and effects | [Grid](../crates/revide/src/grid.rs) uses fixed advances for proportional fallback glyphs. [Scene](../crates/revide/src/scene.rs) checks for overlapping source anchors and clips an animated region to the active split. Nontranslatable rows snap. |
 | Cursor | [Cursor](../crates/revide/src/cursor.rs) animates the primary caret independently of the grid, keeping the IME anchor at the logical destination. A pending key changes the shape but keeps the pane identity so multi-key jumps such as `gg` can animate. [Effects](../crates/revide/src/effects.rs) limits particles to 1,024 and uses elapsed time for trajectories. |
-| Configuration | [Settings](../crates/revide/src/settings.rs) follows symlinked and atomically replaced files. Red reads the shared TOML table. Revide applies only its desktop options on reload. The standalone file supports older terminal versions. |
+| Configuration | A [secondary window](../crates/revide/src/dialog/window.rs) repaints independently. An in-editor fallback exposes controls to screen readers. Both views share [one draft](../crates/revide/src/dialog.rs) that previews edits and [saves changed fields](../crates/revide/src/settings/edit.rs) to `revide.toml` through Red’s atomic writer. Shared settings and launch flags take precedence. [Live reload](../crates/revide/src/settings.rs) follows symlinks and applies desktop options only. |
 | Native surfaces | [Accessibility](../crates/revide/src/accessibility.rs) publishes visible text runs, cell positions and linear visual selections. Markdown textures reuse the editor's decoded pixels and occlusion decisions. Editor overlays keep their existing keyboard routing. |
 | Distribution | [Packaging](../packaging/revide/) contains the macOS bundle, signing and notarization scripts, Windows installer recipe and Linux desktop integration. [The build workflow](../.github/workflows/revide.yml) is manual. The macOS runtime image and ICNS share a padded master. |
 

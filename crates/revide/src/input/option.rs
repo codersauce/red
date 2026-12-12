@@ -2,7 +2,7 @@
 //! layout's unmodified character to Option chords locally, as winit's
 //! OptionAsAlt setting would. eframe does not expose that window attribute.
 use block2::RcBlock;
-use objc2::{rc::Retained, runtime::AnyObject};
+use objc2::{rc::Retained, runtime::AnyObject, MainThreadMarker};
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags as Flags};
 use std::ptr::NonNull;
 
@@ -33,6 +33,15 @@ impl OptionFilter {
         let handler = RcBlock::new(|event: NonNull<NSEvent>| {
             // SAFETY: AppKit passes a live key event for this callback only.
             let key = unsafe { event.as_ref() };
+            // Settings text fields need native accents even when the editor
+            // maps Option to Alt. Never rewrite windowless events.
+            if key.modifierFlags().contains(Flags::Option)
+                && MainThreadMarker::new()
+                    .and_then(|mtm| key.window(mtm))
+                    .is_none_or(|window| window.title().to_string() == crate::dialog::TITLE)
+            {
+                return event.as_ptr();
+            }
             shortcut(key).map_or(event.as_ptr(), Retained::autorelease_ptr)
         });
         // SAFETY: the local handler returns the same event or an autoreleased

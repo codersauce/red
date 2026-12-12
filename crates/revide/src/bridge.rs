@@ -102,7 +102,7 @@ impl Bridge {
                     }
                 }
                 drop(end);
-                ctx.request_repaint();
+                ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
             })?;
         Ok(Self { tx, frame })
     }
@@ -144,7 +144,7 @@ async fn run(
         pending.merge(frame, base);
         pending.scene = Some(scene);
         drop(pending);
-        ctx.request_repaint();
+        ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
     };
     let result = async {
         core.prepare_startup_welcome()?;
@@ -155,7 +155,7 @@ async fn run(
                 _ = reload.tick() => {
                     if let Some(settings)=source.reload(){
                         output.lock().unwrap().settings=Some(settings);
-                        ctx.request_repaint();
+                        ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
                     }
                     continue;
                 }

@@ -165,7 +165,11 @@ impl Scene {
             }
             p.ctx().request_repaint();
         }
-        crate::accessibility::update(p.ctx(), g, lines, scene);
+    }
+    pub fn accessibility(&self, ctx: &Context, grid: &Grid, lines: &[Option<LinePatch>]) {
+        if let Some(scene) = &self.current {
+            crate::accessibility::update(ctx, grid, lines, scene);
+        }
     }
 }
 #[test]

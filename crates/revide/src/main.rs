@@ -4,6 +4,7 @@ mod accessibility;
 mod benchmark;
 mod bridge;
 mod cursor;
+mod dialog;
 #[cfg(target_os = "macos")]
 mod documents;
 mod effects;
@@ -15,6 +16,7 @@ mod scene;
 mod settings;
 use bridge::{Bridge, Request};
 use clap::Parser;
+use dialog::Command as SettingsCommand;
 use eframe::egui::*;
 use grid::Grid;
 use red::{
@@ -29,6 +31,9 @@ use std::collections::VecDeque;
 struct Options {
     #[command(flatten)]
     desktop: settings::Overrides,
+    /// Open the desktop settings dialog at startup.
+    #[arg(long)]
+    settings: bool,
     /// Print the effective Revide settings and exit without a window.
     #[arg(long)]
     print_config: bool,
@@ -153,18 +158,17 @@ fn main() -> eframe::Result {
                 documents: Some(documents),
                 config_error: if loaded.is_ok() { error } else { None },
                 error: loaded.as_ref().err().map(|e| format!("{e:#}")),
+                source: Some(source.clone()),
+                show_settings: opts.settings,
                 launch: loaded.ok().map(|config| bridge::Launch {
                     args,
                     config,
                     source,
                 }),
-                font: settings.font,
-                font_weight: settings.font_weight,
-                padding: settings.padding,
-                size: settings.font_size,
-                box_drawing: settings.box_drawing,
+
                 motion: settings.motion && !settings::reduced_motion(),
-                cursor: cursor::Cursor::new(settings.cursor),
+                cursor: cursor::Cursor::new(settings.cursor.clone()),
+                settings,
 
                 ..Default::default()
             }))
@@ -177,11 +181,12 @@ struct App {
     menu: Option<menu::MenuBar>,
     #[cfg(target_os = "macos")]
     documents: Option<objc2::rc::Retained<documents::Documents>>,
-    padding: f32,
+    settings: settings::Settings,
+    source: Option<settings::Source>,
+    dialog: Option<dialog::SettingsWindow>,
+    show_settings: bool,
     scene: scene::Scene,
     launch: Option<bridge::Launch>,
-    font: Option<String>,
-    font_weight: u16,
     config_error: Option<String>,
     bridge: Option<Bridge>,
     input: input::Input,
@@ -190,19 +195,43 @@ struct App {
     cursor: cursor::Cursor,
 
     dims: (u16, u16),
-    size: f32,
     motion: bool,
-    box_drawing: bool,
     error: Option<String>,
     presented: Option<u64>,
     retained: Option<u64>,
     theme: Option<Theme>,
     done: bool,
 }
+impl App {
+    fn embedded(&self) -> bool {
+        self.dialog.as_ref().is_some_and(|w| w.embedded())
+    }
+    fn resume_editor(&mut self, ctx: &Context) {
+        self.input.set_option_as_alt(self.settings.option_as_alt);
+        self.pending
+            .push_back(Request::Focus(ctx.input(|i| i.focused)));
+        ctx.request_repaint();
+    }
+    fn collect_closed(&mut self, ctx: &Context) {
+        if self.dialog.as_ref().is_some_and(|d| d.closed()) {
+            let window = self.dialog.take().unwrap();
+            if window.embedded() {
+                self.resume_editor(ctx);
+            }
+            if window.quit_after_close() {
+                self.pending.push_back(Action::Quit(false).into());
+            }
+        }
+    }
+}
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let screen = ctx.screen_rect();
-        let mut grid = Grid::new(ctx, screen.shrink(self.padding), self.size);
+        let mut grid = Grid::new(
+            ctx,
+            screen.shrink(self.settings.padding),
+            self.settings.font_size,
+        );
         if let Some(launch) = self.launch.take() {
             self.dims = grid.size;
             match Bridge::start(launch, ctx.clone(), grid.size) {
@@ -210,31 +239,42 @@ impl eframe::App for App {
                 Err(e) => self.error = Some(e.to_string()),
             }
         }
+        let mut fonts_changed = false;
         if let Some(b) = &self.bridge {
             let frame = b.take();
             if let Some(settings) = frame.settings {
                 match settings {
                     Ok(s) => {
-                        if self.font != s.font || self.font_weight != s.font_weight {
+                        fonts_changed = self.settings.font != s.font
+                            || self.settings.font_weight != s.font_weight;
+                        if fonts_changed {
                             grid::fonts(ctx, s.font.as_deref(), s.font_weight);
-                            self.font_weight = s.font_weight;
-                            self.font = s.font;
                         }
-                        self.input.set_option_as_alt(s.option_as_alt);
-                        self.padding = s.padding;
-                        self.size = s.font_size;
-                        self.box_drawing = s.box_drawing;
+                        if !self.embedded() {
+                            self.input.set_option_as_alt(s.option_as_alt);
+                        }
                         self.motion = s.motion && !settings::reduced_motion();
-                        self.cursor = cursor::Cursor::new(s.cursor);
+                        self.cursor = cursor::Cursor::new(s.cursor.clone());
+                        self.settings = s;
                         self.scene.settle();
                         self.config_error = None;
                         ctx.request_repaint();
                     }
                     Err(e) => self.config_error = Some(format!("{e:#}")),
                 }
+                if let Some(dialog) = &self.dialog {
+                    dialog.external_change(ctx, &self.settings, fonts_changed);
+                }
             }
             if frame.done {
                 self.done = true;
+                if self
+                    .dialog
+                    .as_ref()
+                    .is_some_and(|window| !window.intercept_quit(ctx))
+                {
+                    self.dialog = None;
+                }
             }
             if frame.error.is_some() {
                 self.error = frame.error;
@@ -275,13 +315,34 @@ impl eframe::App for App {
                 self.pending.push_back(Request::Presented(rev));
             }
         }
-        if self.done {
+        self.collect_closed(ctx);
+        // A Red command such as :wq can end the session directly. Keep
+        // Settings alive long enough to resolve any outstanding edits.
+        if self.done && self.dialog.is_none() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
+        let embedded = self.embedded();
+        let mut cmd = if ctx
+            .input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Comma))
+        {
+            SettingsCommand::Embedded
+        } else if std::mem::take(&mut self.show_settings)
+            || ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma))
+        {
+            SettingsCommand::Open
+        } else {
+            SettingsCommand::None
+        };
         #[cfg(target_os = "macos")]
         if let Some(menu) = &self.menu {
-            menu.drain(ctx, &mut self.pending, self.error.is_none());
+            menu.drain(
+                ctx,
+                &mut self.pending,
+                self.error.is_none(),
+                embedded,
+                &mut cmd,
+            );
         }
         if let Some(error) = &self.error {
             CentralPanel::default().show(ctx, |ui| {
@@ -293,9 +354,37 @@ impl eframe::App for App {
             });
             return;
         }
+        let opening = matches!(cmd, SettingsCommand::Open | SettingsCommand::Embedded);
+        if opening {
+            if self.dialog.is_none() {
+                if let Some(source) = &self.source {
+                    let dark =
+                        ctx.input(|i| i.raw.system_theme.or(self.theme) == Some(Theme::Dark));
+                    match dialog::SettingsWindow::new(ctx, source, &self.settings, dark) {
+                        Ok(d) => self.dialog = Some(d),
+                        Err(e) => self.config_error = Some(format!("{e:#}")),
+                    }
+                }
+            }
+            if let Some(window) = &self.dialog {
+                window.present(ctx, cmd == SettingsCommand::Embedded);
+                if window.embedded() && !embedded {
+                    self.scene.settle();
+                    self.cursor.reset();
+                    self.input = input::Input::default();
+                    self.pending.push_back(Request::Focus(false));
+                } else if !window.embedded() && embedded {
+                    self.resume_editor(ctx);
+                }
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.pending.push_back(Action::Quit(false).into());
+            if self.embedded() || self.done {
+                cmd = SettingsCommand::Close;
+            } else {
+                self.pending.push_back(Action::Quit(false).into());
+            }
         }
         if self.dims != grid.size {
             self.dims = grid.size;
@@ -317,31 +406,36 @@ impl eframe::App for App {
                 );
             }
         }
-        let (events, mods, dropped) =
-            ctx.input(|i| (i.events.clone(), i.modifiers, i.raw.dropped_files.clone()));
-        #[cfg(target_os = "macos")]
-        if let Some(documents) = &self.documents {
-            for path in documents.take(ctx) {
-                self.pending.push_back(Action::OpenFile(path).into());
+        if !self.embedded() && !opening && !self.done {
+            let (events, mods, dropped) =
+                ctx.input(|i| (i.events.clone(), i.modifiers, i.raw.dropped_files.clone()));
+            #[cfg(target_os = "macos")]
+            if let Some(documents) = &self.documents {
+                for path in documents.take(ctx) {
+                    self.pending.push_back(Action::OpenFile(path).into());
+                }
             }
-        }
-        for file in dropped {
-            if let Some(file) = file
-                .path
-                .and_then(|p| p.into_os_string().into_string().ok())
+            for file in dropped {
+                if let Some(file) = file
+                    .path
+                    .and_then(|p| p.into_os_string().into_string().ok())
+                {
+                    self.pending.push_back(Action::OpenFile(file).into());
+                }
+            }
+            if events
+                .iter()
+                .any(|e| matches!(e, Event::PointerButton { .. } | Event::WindowFocused(false)))
             {
-                self.pending.push_back(Action::OpenFile(file).into());
+                self.scene.settle();
+                self.cursor.reset();
             }
+            self.input
+                .events(events, mods, &grid, &mut |r| self.pending.push_back(r));
         }
-        if events
-            .iter()
-            .any(|e| matches!(e, Event::PointerButton { .. } | Event::WindowFocused(false)))
-        {
-            self.scene.settle();
-            self.cursor.reset();
+        if let Some(d) = &self.dialog {
+            self.pending.retain(|r| !matches!(r,Request::Action(a) if matches!(**a,Action::Quit(false)) && d.intercept_quit(ctx)));
         }
-        self.input
-            .events(events, mods, &grid, &mut |r| self.pending.push_back(r));
         if let Some(b) = &self.bridge {
             while let Some(message) = self.pending.pop_front() {
                 if let Err(e) = b.tx.try_send(message) {
@@ -351,7 +445,7 @@ impl eframe::App for App {
                 }
             }
         }
-        grid.box_drawing = self.box_drawing;
+        grid.box_drawing = self.settings.box_drawing;
         let painter = ctx.layer_painter(LayerId::background());
         self.scene.paint(&painter, &grid, &self.lines);
         if self.lines.is_empty() {
@@ -364,6 +458,15 @@ impl eframe::App for App {
             );
         }
 
+        if let Some(dialog) = &self.dialog {
+            let block = dialog.embedded();
+            dialog.show(ctx, cmd, fonts_changed);
+            self.collect_closed(ctx);
+            if block {
+                return;
+            }
+        }
+        self.scene.accessibility(ctx, &grid, &self.lines);
         if let Some(error) = &self.config_error {
             Area::new("revide-config-error".into())
                 .order(Order::Foreground)

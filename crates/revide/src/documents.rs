@@ -38,7 +38,7 @@ define_class!(
         fn open(&self, event:&NSAppleEventDescriptor, _reply:Option<&NSAppleEventDescriptor>){
             let Some(items)=event.paramDescriptorForKeyword(keyDirectObject) else{return};
             self.ivars().paths.borrow_mut().extend(file_paths(&items));
-            if let Some(ctx)=self.ivars().ctx.get(){ctx.request_repaint();}
+            if let Some(ctx)=self.ivars().ctx.get(){ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);}
         }
     }
 );

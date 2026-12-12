@@ -1,6 +1,8 @@
 mod box_drawing;
 mod fonts;
-pub use fonts::install as fonts;
+#[cfg(target_os = "macos")]
+mod macos_fonts;
+pub use fonts::{install as fonts, installed_fonts, preview_fonts, STRONG};
 #[cfg(test)]
 mod tests;
 
@@ -25,7 +27,14 @@ pub struct Grid {
 }
 impl Grid {
     pub fn new(ctx: &Context, rect: Rect, size: f32) -> Self {
-        let faces = fonts::Faces::new(ctx, size);
+        Self::from_faces(ctx, rect, fonts::Faces::new(ctx, size))
+    }
+
+    pub fn preview(ctx: &Context, rect: Rect, size: f32) -> Self {
+        Self::from_faces(ctx, rect, fonts::Faces::preview(ctx, size))
+    }
+
+    fn from_faces(ctx: &Context, rect: Rect, faces: fonts::Faces) -> Self {
         let font = &faces.regular;
         let scale = ctx.pixels_per_point();
         let cell = ctx.fonts(|f| {

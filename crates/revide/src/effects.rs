@@ -215,7 +215,15 @@ impl Effects {
         }
     }
 
-    pub fn paint(&mut self, p: &Painter, s: &CursorSettings, cell: Vec2, color: Color32, now: f64) {
+    /// Return whether a later frame can still show particles or an arrival effect.
+    pub fn paint(
+        &mut self,
+        p: &Painter,
+        s: &CursorSettings,
+        cell: Vec2,
+        color: Color32,
+        now: f64,
+    ) -> bool {
         let alpha = s.vfx_opacity as f32 / 255.;
         if let Some((center, born)) = self.highlight {
             let life = if s.vfx_particle_highlight_lifetime == 0. {
@@ -279,9 +287,7 @@ impl Effects {
             }
             true
         });
-        if self.highlight.is_some() || !self.particles.is_empty() {
-            p.ctx().request_repaint();
-        }
+        self.highlight.is_some() || !self.particles.is_empty()
     }
 }
 

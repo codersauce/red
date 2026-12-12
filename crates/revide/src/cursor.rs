@@ -41,6 +41,37 @@ fn trail(cell: Rect, head: Vec2, tail: Vec2) -> [Pos2; 4] {
     })
 }
 
+/// Paint a jump at a given time and return the position of its leading edge.
+/// The settings preview can freeze this frame without requesting another one.
+pub(crate) fn paint_trail(
+    painter: &Painter,
+    settings: &CursorSettings,
+    rect: Rect,
+    offset: Vec2,
+    color: Color32,
+    elapsed: f64,
+    duration: f64,
+) -> Rect {
+    let tail = offset * (1. - eased(elapsed, duration));
+    let head = offset * (1. - eased(elapsed, duration * (1. - settings.trail_size)));
+    if head != tail {
+        let vertices = trail(rect, head, tail);
+        let tint = color.gamma_multiply(0.64);
+        if settings.antialiasing {
+            painter.add(Shape::convex_polygon(vertices.to_vec(), tint, Stroke::NONE));
+        } else {
+            let mut mesh = Mesh::default();
+            for point in vertices {
+                mesh.colored_vertex(point, tint);
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(mesh);
+        }
+    }
+    rect.translate(head)
+}
+
 const BLINK: f64 = 0.55;
 
 #[derive(Default)]
@@ -195,8 +226,12 @@ impl Cursor {
                 );
             }
         }
-        self.effects
-            .paint(painter, &self.settings, grid.cell, color, now);
+        if self
+            .effects
+            .paint(painter, &self.settings, grid.cell, color, now)
+        {
+            ctx.request_repaint();
+        }
         let elapsed = (now - self.changed_at).max(0.);
         use CursorShape::*;
         let mut rect = match caret.shape {
@@ -208,25 +243,15 @@ impl Cursor {
         };
         if let Some(from) = self.from {
             if elapsed < self.duration {
-                let tail = self.position(at, now) - at;
-                let head = (from - at)
-                    * (1. - eased(elapsed, self.duration * (1. - self.settings.trail_size)));
-                if head != tail {
-                    let vertices = trail(rect, head, tail);
-                    let tint = color.gamma_multiply(0.64);
-                    if self.settings.antialiasing {
-                        painter.add(Shape::convex_polygon(vertices.to_vec(), tint, Stroke::NONE));
-                    } else {
-                        let mut mesh = Mesh::default();
-                        for point in vertices {
-                            mesh.colored_vertex(point, tint);
-                        }
-                        mesh.add_triangle(0, 1, 2);
-                        mesh.add_triangle(0, 2, 3);
-                        painter.add(mesh);
-                    }
-                }
-                rect = rect.translate(head);
+                rect = paint_trail(
+                    painter,
+                    &self.settings,
+                    rect,
+                    from - at,
+                    color,
+                    elapsed,
+                    self.duration,
+                );
                 ctx.request_repaint();
             } else {
                 self.from = None;
