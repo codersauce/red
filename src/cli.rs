@@ -208,12 +208,27 @@ pub struct LanguageArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum LanguageCommand {
+    /// Explain the detected filetype and available highlighter without opening the editor.
+    Detect(LanguageDetectArgs),
     /// Approve the exact current bytes of a native grammar path or language id.
     Trust(LanguageTrustArgs),
     /// Revoke the current approval associated with a native grammar path or id.
     Untrust(LanguageTrustArgs),
     /// Check portable indentation fixtures using the effective language configuration.
     CheckIndent(LanguageIndentArgs),
+}
+
+#[derive(Debug, ClapArgs)]
+pub struct LanguageDetectArgs {
+    /// Paths to inspect, or '-' for standard input.
+    #[arg(required = true)]
+    pub files: Vec<PathBuf>,
+    /// Give standard input a filename, for example ghostty/config.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Print one JSON object per document.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, ClapArgs)]

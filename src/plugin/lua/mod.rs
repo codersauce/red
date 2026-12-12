@@ -107,6 +107,72 @@ fn callbacks(declarations: &Table, group: &str) -> Result<Vec<(String, Function)
         .collect()
 }
 
+fn limited_state(heap_limit: usize, turn_limit: usize) -> Result<(Lua, Arc<AtomicUsize>)> {
+    let lua = Lua::new_with(
+        StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE,
+        LuaOptions::default(),
+    )?;
+    lua.set_memory_limit(heap_limit)?;
+    let instructions = Arc::new(AtomicUsize::new(0));
+    let counter = instructions.clone();
+    lua.set_global_hook(
+        HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
+        move |_, _| {
+            if counter.fetch_add(HOOK_INTERVAL as usize, Ordering::Relaxed) >= turn_limit {
+                Err(mlua::Error::runtime("Lua instruction budget exhausted"))
+            } else {
+                Ok(VmState::Continue)
+            }
+        },
+    )?;
+    Ok((lua, instructions))
+}
+
+fn base_environment(lua: &Lua) -> Result<Table> {
+    let env = lua.create_table()?;
+    for key in [
+        "assert", "error", "ipairs", "pairs", "next", "select", "tonumber", "tostring", "type",
+        "rawequal", "rawget", "math", "table", "string", "utf8", "_VERSION",
+    ] {
+        env.set(key, lua.globals().get::<Value>(key)?)?;
+    }
+    Ok(env)
+}
+
+/// Filetype rules have no editor handle, module loader or host calls.
+/// Compile on load to reject invalid rules before replacing the registry.
+/// Each invocation runs in a fresh bounded state off the editor thread.
+pub(crate) fn compile_filetype_callback(source: &str) -> Result<red_filetype::Callback, String> {
+    fn compile(source: &str) -> Result<(Lua, Table, Function)> {
+        let (lua, _) = limited_state(1024 * 1024, 50_000)?;
+        let env = base_environment(&lua)?;
+        let function = lua
+            .load(source)
+            .set_name("filetypes.rules.callback")
+            .set_mode(ChunkMode::Text)
+            .set_environment(env.clone())
+            .into_function()?;
+        Ok((lua, env, function))
+    }
+    if source.len() > 16 * 1024 {
+        return Err("filetype callback exceeds 16 KiB".to_owned());
+    }
+    compile(source).map_err(|e| e.to_string())?;
+    let source = source.to_owned();
+    Ok(Arc::new(move |input| {
+        let (lua, env, function) = compile(&source).ok()?;
+        env.set("path", input.path).ok()?;
+        env.set("contents", input.prefix).ok()?;
+        env.set("captures", lua.create_sequence_from(input.captures).ok()?)
+            .ok()?;
+        match function.call::<Value>(()).ok()? {
+            Value::Boolean(true) => Some(input.filetype.to_owned()),
+            Value::String(id) => Some(id.to_str().ok()?.to_string()),
+            _ => None,
+        }
+    }))
+}
+
 impl Plugin {
     fn discard_sources(&self) {
         self.sources.sources.lock().unwrap().clear();
@@ -126,23 +192,7 @@ impl Plugin {
     fn prepare_with(name: &str, path: &str, file: &str, src: &str, inputs: Inputs) -> Result<Self> {
         inputs.record(file, src)?;
         ensure!(src.len() <= source::MAX_SOURCE, "Lua source exceeds 4 MiB");
-        let lua = Lua::new_with(
-            StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE,
-            LuaOptions::default(),
-        )?;
-        lua.set_memory_limit(HEAP_LIMIT)?;
-        let instructions = Arc::new(AtomicUsize::new(0));
-        let counter = instructions.clone();
-        lua.set_global_hook(
-            HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
-            move |_, _| {
-                if counter.fetch_add(HOOK_INTERVAL as usize, Ordering::Relaxed) >= TURN_LIMIT {
-                    Err(mlua::Error::runtime("Lua instruction budget exhausted"))
-                } else {
-                    Ok(VmState::Continue)
-                }
-            },
-        )?;
+        let (lua, instructions) = limited_state(HEAP_LIMIT, TURN_LIMIT)?;
         let (red, declarations, bind, finish, seal): (Table, Table, Function, Function, Function) =
             lua.load(include_str!("sdk.lua"))
                 .set_name("@red/sdk.lua")
@@ -193,13 +243,7 @@ impl Plugin {
             .call(red.clone())?;
         red.set("util", util)?;
         finish.call::<()>(())?;
-        let env = lua.create_table()?;
-        for key in [
-            "assert", "error", "ipairs", "pairs", "next", "select", "tonumber", "tostring", "type",
-            "rawequal", "rawget", "math", "table", "string", "utf8", "_VERSION",
-        ] {
-            env.set(key, lua.globals().get::<Value>(key)?)?;
-        }
+        let env = base_environment(&lua)?;
         let gate = source::install_require(&lua, &env, &red, path, inputs.clone())?;
         lua.load(src)
             .set_name(format!("@{file}"))

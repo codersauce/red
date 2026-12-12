@@ -421,6 +421,12 @@ pub struct Config {
     /// User-defined syntax, grammar, formatting, and language-server definitions.
     #[serde(default)]
     pub languages: HashMap<String, LanguageConfig>,
+    /// Associations and content rules are independent of syntax providers.
+    #[serde(default)]
+    pub filetypes: red_filetype::Options,
+    /// Package defaults fill gaps. Only a user selector replaces a stock rule.
+    #[serde(skip)]
+    pub package_language_ids: HashSet<String>,
     /// Language-specific templates used by Vim-style line commenting.
     #[serde(default)]
     pub commenting: CommentingConfig,
@@ -698,6 +704,10 @@ fn default_comment_templates() -> HashMap<String, String> {
         ("bash", "# %s"),
         ("c", "// %s"),
         ("cc", "// %s"),
+        ("conf", "# %s"),
+        ("confini", "# %s"),
+        ("dosini", "; %s"),
+        ("gitconfig", "# %s"),
         ("cpp", "// %s"),
         ("css", "/* %s */"),
         ("cxx", "// %s"),
@@ -1824,6 +1834,7 @@ fn known_top_level_field(field: &str) -> bool {
             | "clipboard"
             | "lsp"
             | "formatting"
+            | "filetypes"
             | "languages"
             | "commenting"
             | "matchit"
@@ -2045,6 +2056,9 @@ fn known_schema_path(path: &[String]) -> bool {
         ["lsp", "servers", _, "env", _]
         | ["lsp", "servers", _, "initialization_options", ..]
         | ["lsp", "servers", _, "settings", ..] => true,
+        ["filetypes", "modelines" | "rules" | "preferences"] | ["filetypes", "preferences", _] => {
+            true
+        }
         ["languages", _] => true,
         ["languages", _, field] => matches!(
             *field,

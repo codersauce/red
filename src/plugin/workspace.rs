@@ -2144,18 +2144,33 @@ fn highlight_document_projection(
         })
         .collect::<Vec<_>>();
     let source = source_lines.join("\n");
-    let first_line = document.lines.iter().find(|line| {
-        if new_side {
-            line.new_line == Some(1)
+    // A diff can skip lines. Inspect just the contiguous prefix on this
+    // side, excluding headers and lines from the other projection.
+    let mut prefix = String::new();
+    let mut expected = 1;
+    for line in &document.lines {
+        let Some(number) = (if new_side {
+            line.new_line
         } else {
-            line.old_line == Some(1)
+            line.old_line
+        }) else {
+            continue;
+        };
+        if number != expected || number > 100 || prefix.len() >= 16 * 1024 {
+            break;
         }
-    });
+        let end = line.text.floor_char_boundary(16 * 1024 - prefix.len());
+        prefix.push_str(&line.text[..end]);
+        prefix.push('\n');
+        expected += 1;
+    }
+    let input = if prefix.is_empty() {
+        red_filetype::Input::Name
+    } else {
+        red_filetype::Input::Prefix
+    };
     let language = highlighter
-        .language_id_for_source(
-            Some(&document.path),
-            first_line.map_or("", |line| line.text.as_str()),
-        )
+        .language_id_for_input(Some(&document.path), &prefix, input)
         .map(str::to_owned);
     let spans = language
         .and_then(|language| highlighter.highlight(&language, &source).ok())
@@ -3976,6 +3991,28 @@ mod tests {
             hunk_id: Some("h1".to_string()),
             ..WorkspaceDocumentLine::default()
         }
+    }
+
+    #[test]
+    fn extensionless_diff_uses_contiguous_line_numbers_on_each_side() {
+        let theme = crate::theme::parse_vscode_theme("themes/red-light.json").unwrap();
+        let registry = Arc::new(LanguageRegistry::bundled());
+        let doc = WorkspaceDocument {
+            path: "ghostty/config".into(),
+            lines: vec![
+                diff_line("context", "x = 1", Some(1), Some(1)),
+                diff_line("removed", "plain", Some(2), None),
+                diff_line("added", "# Look and feel", None, Some(2)),
+                diff_line("hunk", "@@ -30 +30 @@", None, None),
+                diff_line("removed", "# late", Some(30), None),
+                diff_line("added", "font = \"Maple Mono\"", None, Some(30)),
+            ],
+            ..Default::default()
+        };
+        let spans = highlight_document(Some(&doc), &theme, &registry);
+        assert!(spans[4].is_empty(), "the old side has no early comment");
+        assert_eq!(spans[2][0].style, theme.get_style("comment").unwrap());
+        assert_eq!(spans[5][0].style, theme.get_style("string").unwrap());
     }
 
     fn paired_diff_model() -> WorkspaceModel {

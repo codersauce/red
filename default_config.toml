@@ -344,6 +344,18 @@ waiting = "steady_underscore"
 # language_id = "javascript"
 # file_extensions = ["js", "mjs", "cjs"]
 
+# A leading # in the first five lines can select generic config syntax.
+# Use :syntax to inspect the rule, or :languages reload to pick up changes.
+# [filetypes]
+# modelines = 5
+#
+# [[filetypes.rules]]
+# pattern = '.*/ghostty/config'
+# filetype = "conf"
+#
+# [filetypes.preferences]
+# c_syntax_for_h = true
+
 # Unified language definitions can configure syntax, exact filenames, comments,
 # indentation, trusted Tree-sitter grammars, and LSP from one table. Exact
 # filenames are case-sensitive; file extensions are case-insensitive.
@@ -388,6 +400,10 @@ continue_on_open_line = true
 # here without installing or starting a language server.
 [commenting.languages]
 bash = "# %s"
+conf = "# %s"
+confini = "# %s"
+dosini = "; %s"
+gitconfig = "# %s"
 c = "// %s"
 cc = "// %s"
 cpp = "// %s"

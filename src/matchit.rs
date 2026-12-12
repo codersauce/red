@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use regex::Regex;
 
 use crate::{
-    buffer::{Buffer, BufferId, SyntaxSelection},
+    buffer::{Buffer, BufferId},
     config::{MatchitConfig, MatchitLanguageConfig},
     undo::{TextPosition, TextRange},
 };
@@ -23,6 +23,7 @@ pub(crate) struct BracketMatchCache {
     buffer_id: BufferId,
     revision: u64,
     configured_pairs: Vec<[String; 2]>,
+    is_rust: bool,
     matches: HashMap<usize, usize>,
 }
 
@@ -57,7 +58,9 @@ impl BracketMatchCache {
         buffer: &Buffer,
         cursor: TextPosition,
         config: &MatchitConfig,
+        language: Option<&str>,
     ) -> Option<TextPosition> {
+        let is_rust = language == Some("rust");
         let rope = buffer.contents_snapshot();
         let cursor_index = buffer.position_to_char_idx(cursor);
         let character = rope.get_char(cursor_index)?;
@@ -68,10 +71,11 @@ impl BracketMatchCache {
         let cache_is_current = cache.as_ref().is_some_and(|entry| {
             entry.buffer_id == buffer.id()
                 && entry.revision == buffer.revision()
+                && entry.is_rust == is_rust
                 && entry.configured_pairs == config.pairs
         });
         if !cache_is_current {
-            *cache = Some(Self::build(buffer, &rope, config));
+            *cache = Some(Self::build(buffer, &rope, config, is_rust));
         }
 
         cache
@@ -82,7 +86,7 @@ impl BracketMatchCache {
             .map(|index| buffer.char_idx_to_position(index))
     }
 
-    fn build(buffer: &Buffer, rope: &ropey::Rope, config: &MatchitConfig) -> Self {
+    fn build(buffer: &Buffer, rope: &ropey::Rope, config: &MatchitConfig, is_rust: bool) -> Self {
         let pairs = config
             .pairs
             .iter()
@@ -93,14 +97,6 @@ impl BracketMatchCache {
         let mut characters = rope.chars().enumerate().peekable();
         let mut state = BracketScanState::Code;
         let mut escaped = false;
-        let is_rust = match buffer.syntax_selection() {
-            SyntaxSelection::Language(language) => language == "rust",
-            SyntaxSelection::Auto | SyntaxSelection::Off => buffer
-                .file
-                .as_deref()
-                .is_some_and(|file| file.ends_with(".rs")),
-        };
-
         while let Some((index, character)) = characters.next() {
             match state {
                 BracketScanState::LineComment => {
@@ -179,6 +175,7 @@ impl BracketMatchCache {
             buffer_id: buffer.id(),
             revision: buffer.revision(),
             configured_pairs: config.pairs.clone(),
+            is_rust,
             matches,
         }
     }
@@ -869,11 +866,11 @@ mod bracket_match_tests {
             let opener = position(contents, open, open_occurrence);
             let closer = position(contents, close, close_occurrence);
             assert_eq!(
-                BracketMatchCache::matching_position(&mut cache, &buffer, opener, &config),
+                BracketMatchCache::matching_position(&mut cache, &buffer, opener, &config, None),
                 Some(closer)
             );
             assert_eq!(
-                BracketMatchCache::matching_position(&mut cache, &buffer, closer, &config),
+                BracketMatchCache::matching_position(&mut cache, &buffer, closer, &config, None),
                 Some(opener)
             );
         }
@@ -889,7 +886,7 @@ mod bracket_match_tests {
         let closer = position(contents, "}", 3);
 
         assert_eq!(
-            BracketMatchCache::matching_position(&mut cache, &buffer, opener, &config),
+            BracketMatchCache::matching_position(&mut cache, &buffer, opener, &config, None),
             Some(closer)
         );
         for ignored in 0..3 {
@@ -899,6 +896,7 @@ mod bracket_match_tests {
                     &buffer,
                     position(contents, "}", ignored),
                     &config,
+                    None,
                 ),
                 None
             );
@@ -918,6 +916,7 @@ mod bracket_match_tests {
                 &buffer,
                 TextPosition::new(0, 0),
                 &config,
+                None,
             ),
             None
         );
@@ -942,6 +941,7 @@ mod bracket_match_tests {
                 &buffer,
                 TextPosition::new(0, 0),
                 &config,
+                None,
             ),
             Some(TextPosition::new(0, 1))
         );
@@ -959,6 +959,7 @@ mod bracket_match_tests {
                 &buffer,
                 TextPosition::new(0, 0),
                 &config,
+                None,
             ),
             Some(TextPosition::new(0, 1))
         );
@@ -969,6 +970,7 @@ mod bracket_match_tests {
                 &buffer,
                 TextPosition::new(0, 0),
                 &config,
+                None,
             ),
             Some(TextPosition::new(0, 3))
         );
@@ -987,25 +989,30 @@ mod bracket_match_tests {
                 &buffer,
                 position(contents, "{", 0),
                 &config,
+                Some("rust"),
             ),
             Some(position(contents, "}", 0))
         );
     }
 
     #[test]
-    fn forced_rust_syntax_keeps_lifetimes_from_hiding_matching_brackets() {
+    fn changing_language_rebuilds_the_bracket_cache_without_an_edit() {
         let contents = "fn borrow<'value>(text: &str) { text.len() }";
-        let mut buffer = Buffer::new(Some("borrow.txt".to_string()), contents.to_string());
-        buffer.set_syntax_selection(SyntaxSelection::Language("rust".to_string()));
+        let buffer = Buffer::new(Some("borrow.txt".to_string()), contents.to_string());
         let config = MatchitConfig::default();
         let mut cache = None;
-
+        let opener = position(contents, "{", 0);
+        assert_eq!(
+            BracketMatchCache::matching_position(&mut cache, &buffer, opener, &config, None),
+            None
+        );
         assert_eq!(
             BracketMatchCache::matching_position(
                 &mut cache,
                 &buffer,
-                position(contents, "{", 0),
+                opener,
                 &config,
+                Some("rust")
             ),
             Some(position(contents, "}", 0))
         );

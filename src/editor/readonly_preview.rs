@@ -54,7 +54,7 @@ impl Editor {
 
         let source = self.window_manager.active_stable_window_id();
         let mut buffer = Buffer::readonly_text(preview.name.clone(), preview.text.clone());
-        self.apply_preview_syntax(&mut buffer, preview.syntax.as_deref());
+        self.apply_preview_syntax(&mut buffer, preview.syntax.as_deref(), &preview.text);
         let buffer_id = buffer.id();
         self.buffer_manager.push_buffer(buffer);
         let buffer_index = self.buffer_manager.len() - 1;
@@ -112,7 +112,7 @@ impl Editor {
             return Ok(());
         };
         self.set_active_window(index);
-        let language = self.preview_language(preview.syntax.as_deref());
+        let language = self.preview_language(preview.syntax.as_deref(), &preview.text);
         {
             let buffer = self.current_buffer_mut();
             buffer.replace_generated_text(&preview.text);
@@ -304,15 +304,17 @@ impl Editor {
         }
     }
 
-    fn apply_preview_syntax(&self, buffer: &mut Buffer, syntax: Option<&str>) {
-        if let Some(language) = self.preview_language(syntax) {
+    fn apply_preview_syntax(&self, buffer: &mut Buffer, syntax: Option<&str>, text: &str) {
+        if let Some(language) = self.preview_language(syntax, text) {
             buffer.set_syntax_selection(SyntaxSelection::Language(language));
         }
     }
 
-    fn preview_language(&self, syntax: Option<&str>) -> Option<String> {
+    fn preview_language(&self, syntax: Option<&str>, text: &str) -> Option<String> {
+        let hint = syntax?;
         self.highlighter
-            .language_id_for_file(syntax)
+            .language_id_for_name(hint)
+            .or_else(|| self.highlighter.language_id_for_source(Some(hint), text))
             .map(str::to_string)
     }
 

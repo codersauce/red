@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context as _;
 use clap::Parser as _;
 use crossterm::{cursor, event, terminal, ExecutableCommand};
 #[cfg(any(unix, test))]
@@ -573,14 +574,14 @@ fn style_target(cell: &str) -> Option<&'static str> {
 }
 
 fn run_language_command(command: &LanguageCommand, overrides: &[String]) -> anyhow::Result<()> {
+    if let LanguageCommand::Detect(arguments) = command {
+        return detect_filetypes(arguments, overrides);
+    }
     if let LanguageCommand::CheckIndent(arguments) = command {
         let config_dir = Config::config_dir();
         let mut loaded = Config::load_user_file(&Config::path("config.toml"), overrides)?;
         red::language::finalize_language_configuration(&mut loaded, &config_dir)?;
-        let registry = std::sync::Arc::new(red::highlighter::LanguageRegistry::from_config(
-            &loaded.config.languages,
-            &config_dir,
-        )?);
+        let registry = std::sync::Arc::new(red::language::registry(&loaded.config, &config_dir)?);
         let count = red::syntax_indent::check_fixtures(&arguments.fixtures, registry)?;
         let color = cli_style::stdout_color_enabled();
         cli_style::print_line(&cli_style::success(
@@ -593,7 +594,7 @@ fn run_language_command(command: &LanguageCommand, overrides: &[String]) -> anyh
         LanguageCommand::Trust(arguments) | LanguageCommand::Untrust(arguments) => {
             arguments.language_or_path.as_str()
         }
-        LanguageCommand::CheckIndent(_) => unreachable!(),
+        LanguageCommand::Detect(_) | LanguageCommand::CheckIndent(_) => unreachable!(),
     };
     let config_dir = Config::config_dir();
     let loaded = Config::load_user_file(&Config::path("config.toml"), overrides)?;
@@ -653,7 +654,66 @@ fn run_language_command(command: &LanguageCommand, overrides: &[String]) -> anyh
                 color,
             ));
         }
-        LanguageCommand::CheckIndent(_) => unreachable!(),
+        LanguageCommand::Detect(_) | LanguageCommand::CheckIndent(_) => unreachable!(),
+    }
+    Ok(())
+}
+
+fn detect_filetypes(
+    args: &red::cli::LanguageDetectArgs,
+    overrides: &[String],
+) -> anyhow::Result<()> {
+    let stdin_count = args
+        .files
+        .iter()
+        .filter(|file| file.as_os_str() == "-")
+        .count();
+    anyhow::ensure!(stdin_count <= 1, "standard input can only be read once");
+    anyhow::ensure!(
+        args.name.is_none() || stdin_count == 1,
+        "--name requires '-' for standard input"
+    );
+    let dir = Config::config_dir();
+    let mut loaded = Config::load_user_file(&dir.join("config.toml"), overrides)?;
+    red::language::finalize_language_configuration(&mut loaded, &dir)?;
+    if let Some(problem) = loaded
+        .diagnostics
+        .iter()
+        .find(|d| d.path.starts_with("filetypes"))
+    {
+        anyhow::bail!("{}", problem.format());
+    }
+    let registry = red::language::registry(&loaded.config, &dir)?;
+    for path in &args.files {
+        let (name, text) = if path.as_os_str() == "-" {
+            (
+                args.name.as_deref(),
+                std::io::read_to_string(std::io::stdin().lock())?,
+            )
+        } else {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("could not read {}", path.display()))?;
+            (path.to_str(), text)
+        };
+        let detected = registry.detect_filetype(name, &text);
+        let highlighter = detected
+            .syntax_name()
+            .and_then(|id| registry.provider_for(id))
+            .filter(|id| registry.has_highlighter(id));
+        if args.json {
+            let mut result = serde_json::to_value(&detected)?;
+            result["path"] = serde_json::json!(name);
+            result["highlighter"] = serde_json::json!(highlighter);
+            cli_style::print_line(&result.to_string());
+        } else {
+            cli_style::print_line(&format!(
+                "{}  {} ({})  highlighter {}",
+                name.unwrap_or("-").escape_debug(),
+                detected.filetype.as_deref().unwrap_or("unknown"),
+                format!("{:?}", detected.origin).to_ascii_lowercase(),
+                highlighter.unwrap_or("none")
+            ));
+        }
     }
     Ok(())
 }

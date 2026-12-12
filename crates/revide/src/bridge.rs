@@ -359,6 +359,99 @@ mod tests {
     }
 
     #[test]
+    fn extensionless_config_uses_the_detected_colors_in_native_frames() {
+        use red::color::Color;
+        if std::env::var_os("REVIDE_TEST_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("ghostty")).unwrap();
+            let file = dir.path().join("ghostty/config");
+            let text =
+                "# Look and feel\nfont-family = \"Maple Mono\"\nwindow-padding-color = extend\n";
+            std::fs::write(&file, text).unwrap();
+            drive(
+                dir.path(),
+                "bridge::tests::extensionless_config_uses_the_detected_colors_in_native_frames",
+                "conf",
+            );
+            assert_eq!(std::fs::read_to_string(file).unwrap(), text);
+            return;
+        }
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tokio::task::LocalSet::new().run_until(async {
+                let args = Args::parse_from([
+                    "revide",
+                    "-c",
+                    "theme=red-light.json",
+                    "-c",
+                    "clipboard.enabled=false",
+                    "-c",
+                    "lsp.enabled=false",
+                    "-c",
+                    "disable_ai=true",
+                    "ghostty/config",
+                ]);
+                let editor = red::startup::prepare_editor(&args, Some((112, 24)))
+                    .await
+                    .unwrap();
+                let mut core = DetachedEditorCore::embedded(editor).await.unwrap();
+                for mode in [None, Some("off"), Some("auto")] {
+                    if let Some(choice) = mode {
+                        core.window_action(Action::SetSyntax(choice.into()))
+                            .await
+                            .unwrap();
+                    }
+                    let mut frame = Frame::default();
+                    frame.merge(core.snapshot(None), None);
+                    let color = |token: &str| {
+                        frame
+                            .lines
+                            .values()
+                            .flat_map(|line| &line.spans)
+                            .find(|span| span.text.contains(token))
+                            .unwrap_or_else(|| panic!("missing {token}"))
+                            .style
+                            .fg
+                    };
+                    let plain = color("extend");
+                    if mode == Some("off") {
+                        assert_eq!(color("Look and feel"), plain);
+                        assert_eq!(color("Maple Mono"), plain);
+                    } else {
+                        assert!(frame.lines.values().any(
+                            |line| line.text.contains("NORMAL") && line.text.contains(" conf ")
+                        ));
+                        assert_eq!(
+                            color("Look and feel"),
+                            Some(Color::Rgb {
+                                r: 133,
+                                g: 130,
+                                b: 140
+                            })
+                        );
+                        assert_eq!(
+                            color("Maple Mono"),
+                            Some(Color::Rgb {
+                                r: 134,
+                                g: 96,
+                                b: 60
+                            })
+                        );
+                        assert_eq!(
+                            plain,
+                            Some(Color::Rgb {
+                                r: 43,
+                                g: 42,
+                                b: 48
+                            })
+                        );
+                    }
+                }
+                core.shutdown().await;
+            }));
+    }
+
+    #[test]
     fn editor_without_terminal() {
         // A subprocess isolates config, workspace and the process-wide logger.
         if std::env::var_os("REVIDE_TEST_CHILD").is_none() {

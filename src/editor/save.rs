@@ -526,14 +526,20 @@ impl Editor {
         &self,
         file: &str,
     ) -> Option<&LanguageFormatterConfig> {
-        let language = self
-            .highlighter
-            .language_id_for_file(Some(file))
-            .map(str::to_string)
-            .or_else(|| self.current_language_id())?;
+        let language = self.highlighter.tool_language_for_file(file).or_else(|| {
+            match self.current_buffer().syntax_selection() {
+                SyntaxSelection::Language(id) => Some(id.as_str()),
+                _ => {
+                    let line = self.current_buffer().line_prefix_contents(0, 513);
+                    (line.chars().count() <= 512)
+                        .then(|| self.highlighter.tool_language_for_shebang(&line))
+                        .flatten()
+                }
+            }
+        })?;
         self.config
             .languages
-            .get(&language)
+            .get(language)
             .and_then(|definition| definition.formatter.as_ref())
     }
 

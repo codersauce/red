@@ -7,6 +7,8 @@ use std::ops::{Deref, DerefMut};
 #[derive(Debug)]
 pub struct BufferManager {
     buffers: Vec<Buffer>,
+    /// Filetype cache entries have exactly the lifetime of their document.
+    pub(super) filetypes: crate::language::detection::Filetypes,
     current_index: usize,
     /// Visited buffers, oldest first. IDs survive buffer-list compaction.
     recent_buffers: Vec<BufferId>,
@@ -29,6 +31,7 @@ impl BufferManager {
         let recent_buffers = buffers.first().map(Buffer::id).into_iter().collect();
         Self {
             buffers,
+            filetypes: Default::default(),
             current_index: 0,
             recent_buffers,
         }
@@ -114,6 +117,7 @@ impl BufferManager {
     /// Removes a buffer by index while keeping selection in bounds.
     pub fn remove_buffer(&mut self, index: usize) -> Buffer {
         let removed = self.buffers.remove(index);
+        self.filetypes.forget(removed.id());
         self.recent_buffers.retain(|id| *id != removed.id());
         if index < self.current_index {
             self.current_index -= 1;
