@@ -16,6 +16,9 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    /// Starting folder for native file dialogs and relative launcher paths.
+    pub default_directory: String,
+    pub remember_workspaces: bool,
     pub font: Option<String>,
     pub font_weight: u16,
     pub font_size: f32,
@@ -30,6 +33,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            default_directory: "~".into(),
+            remember_workspaces: true,
             font: None,
             font_weight: fontdb::Weight::NORMAL.0,
             font_size: 16.,

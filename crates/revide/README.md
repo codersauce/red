@@ -17,6 +17,28 @@ On macOS, **⌘O** opens Red's project picker, **⌘S** saves, **⌘⇧P** opens
 
 Closing the window ends the session only after Red accepts the quit request. Launch with `--resume` for crash recovery. Live attachment to a different process is outside the preview.
 
+## Choose a workspace
+
+Launch Revide.app from Finder, the Windows shortcut or the Linux desktop entry without a document to see the chooser. Revide waits for a selection before starting Red. From a terminal, `revide` normally opens the current directory. Use `--chooser` to see the same window from your shell.
+
+```fish
+./target/release/revide --chooser
+./target/release/revide --chooser --settings
+```
+
+- **Return** reopens the selected workspace. The most recent available folder starts selected. Use **↑** and **↓** to move, type to filter by path or Git branch, and press **Escape** to reset the search. Linked worktrees have separate entries.
+- **Open Folder…** and **Open File…** start in the folder set under **Settings → General → Starting folder**. Use **⌘⇧O** and **⌘O** on macOS or **Ctrl+Shift+O** and **Ctrl+O** elsewhere. You can also drop a folder or files onto the chooser.
+- **Paths** can be absolute or relative to the starting folder. For example, with `~/code` as the starting folder, type `./red` to open `~/code/red` directly. A leading `./` disambiguates a path from a search. The starting folder defaults to home (`~`). If a configured folder becomes unavailable, Revide shows a warning and uses home until you change it or reconnect the volume.
+- **Recent workspaces** keeps up to 12 paths in `revide-recent.toml` alongside `revide.toml`. On first use, Revide reads folder names from existing Red workspace sessions. Use **×** to forget a folder or **Clear Recents… → Clear List** to reset the list. Your files and saved sessions stay intact. Turning off **Remember recent workspaces** hides the list and pauses updates. Re-enabling it shows the stored list again.
+
+Opening a file, passing `-r PATH`, or using `--resume` skips the chooser. Desktop shortcuts pass `--desktop`, an alias for `--chooser`. A file opened from the desktop uses its containing directory as the workspace. A folder opens that workspace with Red's usual session restore.
+
+### Recover from an error
+
+If a workspace is missing, restore the folder or reconnect the volume and choose **Try Again** (⌘R on macOS or Ctrl+R elsewhere). Revide retries the original request. Open **Show Details** to inspect the full error or **Copy Details** to copy it.
+
+A settings error leaves the editor available. Correct the setting and save to reload, or use **Dismiss** to hide the warning.
+
 ## Open Settings
 
 Press **⌘,** on macOS or **Ctrl+,** on Windows and Linux. On macOS you can also choose **Revide → Settings…**. Use `--settings` to open the window at launch. Settings opens in its own resizable window. Keep editing while it is open, or use the same shortcut to bring it back to the front. Save and Close act on the focused window.
@@ -27,12 +49,23 @@ Press **⌘,** on macOS or **Ctrl+,** on Windows and Linux. On macOS you can als
 ./target/release/revide --settings src/main.rs
 ```
 
-- **Cursor & Motion** opens first. Choose any combination of effects and try **G**, **gg** or **Replay** in the sample. Expand **Advanced** for cursor behavior and particle controls.
+- **General** opens first from the chooser. Set the starting folder, manage recent workspace history or change the default text editor.
+- **Cursor & Motion** opens first from the editor. Choose any combination of effects and try **G**, **gg** or **Replay** in the sample. Expand **Advanced** for cursor behavior and particle controls.
 - **Appearance** previews your font, weight and size. You can also adjust window padding and continuous borders.
 - **Keyboard** lets you switch between Option shortcuts and native Option characters on macOS. On Windows and Linux it lists the settings shortcuts.
 - **Configuration** shows the save location. **Copy TOML** copies all resolved desktop values, including defaults, launch overrides and unsaved edits.
 
 Use **Search Settings** (⌘F on macOS or Ctrl+F elsewhere) to jump to a control by name or TOML key. The sun and moon buttons change the dialog and its samples only. Red still controls the editor theme.
+
+### Set the default text editor
+
+In **General → Default text editor**, check the current app for each file type. These controls change your system preferences separately from the **Save** button. Installing Revide and editing TOML leave your existing defaults alone.
+
+- **macOS 12 and later** — Launch the packaged `Revide.app` from the location you intend to keep. Choose **Make Default… → Use Revide** for **Plain text (.txt)** or **Text fallback**. The fallback applies when a text format has no more specific default. macOS may ask for confirmation.
+- **Windows** — Choose **Default Apps…** and select Revide for `.txt`. The installer registers Revide for this page. With a portable build, you may need to select `revide.exe` through **Open with**.
+- **Linux** — Install the packaged `revide.desktop` and put the matching executable on your desktop's `PATH`. Choose **Make Default… → Use Revide** to set `text/plain` through `xdg-mime` from xdg-utils.
+
+Use **Refresh defaults** to check changes made outside Revide.
 
 ### Save or discard edits
 
@@ -50,6 +83,8 @@ To manage these values in Red’s shared file, add the following sections to `~/
 
 ```toml
 [revide]
+default_directory = "~"
+remember_workspaces = true
 font = "Maple Mono"
 font_weight = 400
 font_size = 24

@@ -1,9 +1,14 @@
 //! One settings draft shared by the native window and the in-editor fallback.
+mod chooser;
 mod chrome;
 mod controls;
+mod general;
 mod labels;
 mod preview;
+mod problem;
 mod window;
+pub use chooser::Chooser;
+pub use problem::{Problem, Recovery};
 pub use window::SettingsWindow;
 #[cfg(target_os = "macos")]
 pub use window::{viewport_id, TITLE};
@@ -16,14 +21,16 @@ use eframe::egui::*;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Page {
+pub(super) enum Page {
+    General,
     Appearance,
     Motion,
     Keyboard,
     Configuration,
 }
 impl Page {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
+        Self::General,
         Self::Appearance,
         Self::Motion,
         Self::Keyboard,
@@ -31,6 +38,7 @@ impl Page {
     ];
     fn name(self) -> &'static str {
         match self {
+            Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Motion => "Cursor & Motion",
             Self::Keyboard => "Keyboard",
@@ -132,6 +140,17 @@ pub enum Command {
     Revert,
 }
 
+fn icon(ctx: &Context) -> TextureHandle {
+    let img =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../images/revide/revide-64.png"))
+            .expect("bundled Revide icon");
+    ctx.load_texture(
+        "revide-mark",
+        ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.rgba),
+        TextureOptions::LINEAR,
+    )
+}
+
 pub struct Dialog {
     page: Page,
     history: Vec<Page>,
@@ -145,6 +164,7 @@ pub struct Dialog {
     fonts: Vec<String>,
     advanced: bool,
     preview: preview::Preview,
+    general: general::General,
     reduced: bool,
     icon: TextureHandle,
     embedded: bool,
@@ -154,22 +174,12 @@ pub struct Dialog {
     preview_font: Option<(Option<String>, u16)>,
 }
 impl Dialog {
-    pub fn open(ctx: &Context, source: &Source, dark: bool) -> anyhow::Result<Self> {
+    fn open(ctx: &Context, source: &Source, dark: bool, page: Page) -> anyhow::Result<Self> {
         let (base, locks) = source.editable()?;
-        let img = eframe::icon_data::from_png_bytes(include_bytes!(
-            "../../../images/revide/revide-64.png"
-        ))?;
-        let icon = ctx.load_texture(
-            "revide-mark",
-            ColorImage::from_rgba_unmultiplied(
-                [img.width as usize, img.height as usize],
-                &img.rgba,
-            ),
-            TextureOptions::LINEAR,
-        );
+        let icon = icon(ctx);
         Ok(Self {
-            page: Page::Motion,
-            history: vec![Page::Motion],
+            page,
+            history: vec![page],
             index: 0,
             palette: Palette::new(dark),
             draft: base.clone(),
@@ -180,6 +190,7 @@ impl Dialog {
             fonts: grid::installed_fonts(),
             advanced: false,
             preview: Default::default(),
+            general: Default::default(),
             reduced: crate::settings::reduced_motion(),
             icon,
             embedded: false,
@@ -307,6 +318,7 @@ impl Dialog {
     }
 
     fn contents(&mut self, ui: &mut Ui, rect: Rect, source: &Source, cmd: &mut Command) {
+        self.general.accept_folder(&mut self.draft, &self.locks);
         self.palette.apply(ui);
         let mut body = self.chrome(ui, rect);
         // Allocate this child even when clean. Otherwise revealing Save

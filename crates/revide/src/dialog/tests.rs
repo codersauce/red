@@ -70,7 +70,7 @@ fn dirty_reload_distinguishes_own_save_and_retains_conflicting_draft() {
     let dir = tempfile::tempdir().unwrap();
     let source = source(dir.path(), Default::default());
     let ctx = Context::default();
-    let mut d = Dialog::open(&ctx, &source, false).unwrap();
+    let mut d = Dialog::open(&ctx, &source, false, Page::Motion).unwrap();
     d.draft.padding = 16.;
     d.external_change(&source, false);
     assert!(!d.stale);
@@ -122,4 +122,77 @@ fn native_settings_keep_editor_live_and_close_only_the_child() {
     frame(&mut app, &ctx, vec![]);
     assert!(app.dialog.is_none());
     assert!(!app.pending.iter().any(|r| matches!(r, Request::Action(_))));
+}
+
+#[test]
+fn chooser_reloads_the_base_without_starting_an_editor_or_consuming_an_invalid_path() {
+    use clap::Parser;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("new project");
+    std::fs::create_dir(&project).unwrap();
+    let src = source(dir.path(), Default::default());
+    std::fs::write(src.path(), "remember_workspaces = false").unwrap();
+    let settings = src.editable().unwrap().0;
+    let ctx = Context::default();
+    let mut app = App {
+        chooser: Some(Chooser::new(&ctx, &settings)),
+        source: Some(src.clone()),
+        launch: Some(crate::bridge::Launch {
+            args: red::cli::Args::parse_from(["revide"]),
+            config: Box::new(src.load().unwrap()),
+            source: src.clone(),
+            remember_workspace: false,
+        }),
+        settings,
+        ..Default::default()
+    };
+    frame(&mut app, &ctx, vec![]);
+    let mut draft = app.settings.clone();
+    draft.default_directory = dir.path().display().to_string();
+    src.save(&app.settings, &draft).unwrap();
+    frame(&mut app, &ctx, vec![Event::Text("missing folder".into())]);
+    frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(app.settings.default_directory, draft.default_directory);
+    assert!(app.chooser.is_some() && app.bridge.is_none());
+    frame(&mut app, &ctx, vec![key(Key::Escape, Modifiers::NONE)]);
+    frame(&mut app, &ctx, vec![Event::Text("new project".into())]);
+    frame(&mut app, &ctx, vec![key(Key::Enter, Modifiers::NONE)]);
+    let launch = app
+        .launch
+        .as_ref()
+        .expect("editor launch deferred until the next frame");
+    assert_eq!(launch.args.root.as_deref(), project.to_str());
+    assert!(!launch.remember_workspace);
+    assert!(app.pending.is_empty());
+    assert!(app.chooser.is_none() && app.bridge.is_none());
+}
+
+#[test]
+fn retry_preserves_the_requested_files_and_does_not_restart_a_running_editor() {
+    use clap::Parser;
+    let ctx = Context::default();
+    let dir = tempfile::tempdir().unwrap();
+    let source = source(dir.path(), Default::default());
+    let args = red::cli::Args::parse_from([
+        "revide",
+        "--root",
+        dir.path().to_str().unwrap(),
+        "config",
+        "file with spaces",
+    ]);
+    let mut app = App {
+        source: Some(source),
+        ..Default::default()
+    };
+    app.prepare_launch(&ctx, args, Err(anyhow::anyhow!("bad config")));
+    assert!(app.failed_open.is_some() && app.error.is_some() && app.launch.is_none());
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![key(Key::R, Modifiers::COMMAND)]);
+    assert!(app.failed_open.is_none() && app.error.is_none());
+    let launch = app.launch.take().unwrap();
+    assert_eq!(launch.args.root.as_deref(), dir.path().to_str());
+    assert_eq!(launch.args.files, ["config", "file with spaces"]);
+    app.error = Some(Problem::editor(&ctx, "editor stopped".into(), None));
+    frame(&mut app, &ctx, vec![key(Key::R, Modifiers::COMMAND)]);
+    assert!(app.launch.is_none() && app.error.is_some());
 }

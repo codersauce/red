@@ -14,6 +14,7 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.27"
 eframe = { version = "0.32", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland", "accesskit", "persistence"] }
 fontdb = "0.23"
+rfd = "0.17"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 toml_edit = "0.22.27"
@@ -32,13 +33,14 @@ winresource = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 allsorts = { version = "0.17", default-features = false, features = ["flate2_rust"] }
+objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = ["std", "UTType", "UTCoreTypes"] }
 objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFontDescriptor"] }
 muda = { version = "0.17", default-features = false }
 block2 = "0.6.2"
 objc2 = "0.6.4"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSWorkspace", "NSWindow", "NSResponder", "NSEvent", "NSGraphicsContext", "NSGraphics", "NSBitmapImageRep", "NSImageRep", "NSAttributedString", "NSStringDrawing", "NSColor", "NSFont", "NSFontDescriptor", "block2", "objc2-core-foundation"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSString", "NSURL", "NSDictionary", "NSValue", "objc2-core-services"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSWorkspace", "objc2-uniform-type-identifiers", "NSWindow", "NSResponder", "NSEvent", "NSGraphicsContext", "NSGraphics", "NSBitmapImageRep", "NSImageRep", "NSAttributedString", "NSStringDrawing", "NSColor", "NSFont", "NSFontDescriptor", "block2", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSString", "NSBundle", "NSError", "NSURL", "NSDictionary", "NSValue", "objc2-core-services"] }
 objc2-core-services = { version = "0.3.2", default-features = false, features = ["AE", "AEDataModel", "AppleEvents"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Registry", "Win32_System_Com"] }

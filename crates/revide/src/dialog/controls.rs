@@ -147,11 +147,20 @@ pub(super) fn rows() -> impl Iterator<Item = (&'static str, &'static str, Page)>
     ]
     .into_iter()
     .flat_map(|(fields, page)| fields.iter().map(move |f| (f.key, f.name, page)))
-    .chain([("cursor.vfx_mode", "Effects", Page::Motion)])
+    .chain([
+        ("cursor.vfx_mode", "Effects", Page::Motion),
+        ("default_directory", "Starting folder", Page::General),
+        (
+            "remember_workspaces",
+            "Remember recent workspaces",
+            Page::General,
+        ),
+    ])
 }
 
 pub(super) fn show(ui: &mut Ui, d: &mut Dialog) {
     match d.page {
+        Page::General => super::general::show(ui, d),
         Page::Appearance => {
             preview::appearance(ui, d);
             group(ui, d, "Text", TEXT);
@@ -208,7 +217,54 @@ pub(super) fn show(ui: &mut Ui, d: &mut Dialog) {
     }
 }
 
-fn section(ui: &mut Ui, p: Palette, title: &str, gap: f32, contents: impl FnOnce(&mut Ui)) {
+/// Request a second, deliberately separate click for actions that take
+/// effect immediately, outside the editable settings draft.
+pub(super) fn confirm_action(
+    ui: &Ui,
+    p: Palette,
+    action: &Response,
+    title: &str,
+    detail: &str,
+    accept: &str,
+) -> bool {
+    let frame = Frame::popup(ui.style())
+        .fill(p.rail)
+        .stroke((1., p.line))
+        .corner_radius(12)
+        .inner_margin(16);
+    let response = Popup::from_toggle_button_response(action)
+        .align(emath::RectAlign::BOTTOM_END)
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .frame(frame)
+        .gap(4.)
+        .show(|ui| {
+            p.apply(ui);
+            ui.set_width(268.);
+            caption(ui, title, strong(ui, 14.), p.title);
+            ui.add_space(6.);
+            caption(ui, detail, FontId::proportional(13.), p.sub);
+            ui.add_space(16.);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let fg = if p.dark { p.page } else { Color32::WHITE };
+                let confirm = Button::new(RichText::new(accept).color(fg)).fill(p.accent);
+                let accepted = ui.add_sized([94., 28.], confirm).clicked();
+                if ui.add_sized([77., 28.], Button::new("Cancel")).clicked() || accepted {
+                    ui.close();
+                }
+                accepted
+            })
+            .inner
+        });
+    response.is_some_and(|r| r.inner)
+}
+
+pub(super) fn section(
+    ui: &mut Ui,
+    p: Palette,
+    title: &str,
+    gap: f32,
+    contents: impl FnOnce(&mut Ui),
+) {
     ui.add_space(gap);
     let (_, r) = ui.allocate_space(vec2(ui.available_width(), 16.));
     ui.painter().label_text(
@@ -225,7 +281,7 @@ fn section(ui: &mut Ui, p: Palette, title: &str, gap: f32, contents: impl FnOnce
         .inner_margin(Margin::symmetric(11, 0))
         .show(ui, contents);
 }
-fn divider(ui: &Ui, rect: Rect, p: Palette) {
+pub(super) fn divider(ui: &Ui, rect: Rect, p: Palette) {
     ui.painter()
         .hline(rect.x_range(), rect.top(), Stroke::new(1_f32, p.line));
 }
@@ -332,7 +388,7 @@ pub(super) fn search_glow(ui: &Ui, p: Palette, id: Id, rect: Rect, found: bool) 
     }
 }
 
-fn toggle(ui: &Ui, p: Palette, rect: Rect, value: &mut bool, name: &str) -> Response {
+pub(super) fn toggle(ui: &Ui, p: Palette, rect: Rect, value: &mut bool, name: &str) -> Response {
     let mut res = ui.interact(rect, ui.id().with("toggle"), Sense::click());
     if res.clicked() {
         *value = !*value;
@@ -363,7 +419,7 @@ fn toggle(ui: &Ui, p: Palette, rect: Rect, value: &mut bool, name: &str) -> Resp
     res
 }
 
-fn chevron(ui: &Ui, at: Pos2, dir: Vec2, length: f32, color: Color32) {
+pub(super) fn chevron(ui: &Ui, at: Pos2, dir: Vec2, length: f32, color: Color32) {
     let side = dir.rot90() * length;
     let tip = dir * length * 0.5;
     ui.painter().add(Shape::line(

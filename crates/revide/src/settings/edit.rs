@@ -51,6 +51,12 @@ impl Source {
         if base == draft {
             return Ok(self.editable()?.0);
         }
+        if draft.default_directory != base.default_directory {
+            ensure!(
+                crate::launcher::start_dir(&draft.default_directory).is_some(),
+                "Choose an existing folder. Use an absolute path or ~/…"
+            );
+        }
         let base = fields(toml::Table::try_from(base)?);
         let draft = fields(toml::Table::try_from(draft)?);
         let mut result = None;
@@ -140,6 +146,34 @@ mod tests {
         settings::{tests::source, Overrides},
     };
     use std::fs;
+
+    #[test]
+    fn starting_folder_and_recents_round_trip_without_changing_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = source(dir.path(), Overrides::default());
+        let cwd = std::env::current_dir().unwrap();
+        let (base, _) = src.editable().unwrap();
+        assert_eq!(base.default_directory, "~");
+        assert!(base.remember_workspaces);
+        let mut draft = base.clone();
+        draft.default_directory = "relative".into();
+        assert!(src.save(&base, &draft).is_err());
+        assert!(!src.path().exists());
+        draft.default_directory = dir.path().display().to_string();
+        draft.remember_workspaces = false;
+        assert_eq!(src.save(&base, &draft).unwrap(), draft);
+        assert_eq!(src.editable().unwrap().0, draft);
+        assert_eq!(std::env::current_dir().unwrap(), cwd);
+        fs::write(
+            dir.path().join("config.toml"),
+            "[revide]\ndefault_directory='~'",
+        )
+        .unwrap();
+        let (overridden, locks) = src.editable().unwrap();
+        assert_eq!(overridden.default_directory, "~");
+        assert_eq!(locks["default_directory"], "config.toml");
+        assert!(src.save(&overridden, &draft).is_err());
+    }
 
     #[test]
     fn save_only_edits_changed_fields_and_merges_concurrent_edits() {

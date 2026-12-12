@@ -9,14 +9,21 @@
   <key>CFBundleIconFile</key><string>Revide.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>
       <key>CFBundleTypeName</key><string>Text Document</string>
       <key>CFBundleTypeRole</key><string>Editor</string>
       <key>LSHandlerRank</key><string>Alternate</string>
-      <key>LSItemContentTypes</key><array><string>public.text</string><string>public.source-code</string><string>public.json</string><string>public.yaml</string></array>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.plain-text</string>
+        <string>public.text</string>
+        <string>public.source-code</string>
+        <string>public.json</string>
+        <string>public.yaml</string>
+      </array>
     </dict>
     <dict>
       <key>CFBundleTypeName</key><string>Project Folder</string>

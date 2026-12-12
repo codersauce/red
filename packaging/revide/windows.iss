@@ -17,9 +17,23 @@ Compression=lzma2
 [Files]
 Source: "..\..\target\release\revide.exe"; DestDir: "{app}"; Flags: ignoreversion
 
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
+
 [Icons]
-Name: "{userprograms}\Revide"; Filename: "{app}\revide.exe"; WorkingDir: "{userdocs}"
+Name: "{userprograms}\Revide"; Filename: "{app}\revide.exe"; Parameters: "--desktop"; WorkingDir: "{userdocs}"
+Name: "{userdesktop}\Revide"; Filename: "{app}\revide.exe"; Parameters: "--desktop"; WorkingDir: "{userdocs}"; Tasks: desktopicon
 
 [Registry]
+; Advertise Revide in Open With and Default Apps. Windows owns the user's choice.
 Root: HKCU; Subkey: "Software\Classes\Applications\revide.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Revide"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\Applications\revide.exe\shell\open\command"; ValueType: string; ValueData: """{app}\revide.exe"" -- ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Applications\revide.exe\shell\open\command"; ValueType: string; ValueData: """{app}\revide.exe"" --desktop -- ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Revide.Text"; ValueType: string; ValueData: "Text Document"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Revide.Text\DefaultIcon"; ValueType: string; ValueData: """{app}\revide.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\Revide.Text\shell\open\command"; ValueType: string; ValueData: """{app}\revide.exe"" --desktop -- ""%1"""
+Root: HKCU; Subkey: "Software\Classes\.txt\OpenWithProgids"; ValueType: string; ValueName: "Revide.Text"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Revide\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Revide"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Revide\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Open and edit text files with Revide."
+Root: HKCU; Subkey: "Software\Revide\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\revide.exe"",0"
+Root: HKCU; Subkey: "Software\Revide\Capabilities\FileAssociations"; ValueType: string; ValueName: ".txt"; ValueData: "Revide.Text"
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Revide"; ValueData: "Software\Revide\Capabilities"; Flags: uninsdeletevalue

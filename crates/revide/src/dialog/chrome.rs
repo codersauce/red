@@ -366,6 +366,7 @@ impl Dialog {
         }
         let c = rect.left_center() + vec2(20., 0.);
         let color = rgb(match page {
+            Page::General => 0x8c939c,
             Page::Appearance => 0x5882ee,
             Page::Motion => 0xe83c53,
             Page::Keyboard => 0x88919e,
@@ -376,6 +377,15 @@ impl Dialog {
         painter.rect_filled(b, 6, color);
         let white = Color32::WHITE;
         match page {
+            Page::General => {
+                let stroke = Stroke::new(1.3_f32, white);
+                painter.circle_stroke(c, 5.2, stroke);
+                painter.circle_stroke(c, 2., stroke);
+                for i in 0..8 {
+                    let ray = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+                    painter.line_segment([c + 4.8 * ray, c + 7. * ray], stroke);
+                }
+            }
             Page::Appearance => {
                 painter.label_text(c, Align2::CENTER_CENTER, "Aa", strong(ui, 11.), white);
             }
@@ -447,14 +457,20 @@ fn results(query: &str) -> Vec<(Page, &'static str, Option<&'static str>)> {
         .map(|page| (page, page.name(), None));
     let rows = controls::rows()
         .filter(|(key, title, _)| {
-            matches(key) || matches(title) || (*key == "option_as_alt" && matches("agent shortcut"))
+            matches(key)
+                || matches(title)
+                || (*key == "default_directory" && matches("launcher base directory chooser"))
+                || (*key == "option_as_alt" && matches("agent shortcut"))
         })
         .map(|(key, title, page)| (page, title, Some(key)));
     let effects = preview::EFFECTS
         .iter()
         .filter(|(_, label, _)| matches(label))
         .map(|(_, label, _)| (Page::Motion, *label, Some("cursor.vfx_mode")));
-    pages.chain(rows).chain(effects).collect()
+    let defaults =
+        matches("default editor plain text .txt text fallback file associations open with")
+            .then_some((Page::General, "Default text editor", Some("associations")));
+    pages.chain(rows).chain(effects).chain(defaults).collect()
 }
 
 #[cfg(test)]
@@ -467,7 +483,7 @@ mod tests {
         let source = crate::settings::tests::source(tmp.path(), Default::default());
         let ctx = Context::default();
         ctx.enable_accesskit();
-        let mut d = Dialog::open(&ctx, &source, false).unwrap();
+        let mut d = Dialog::open(&ctx, &source, false, Page::Motion).unwrap();
         let frame = |d: &mut Dialog, events| {
             let output = ctx.run(
                 RawInput {

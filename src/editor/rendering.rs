@@ -781,14 +781,15 @@ fn git_head_path(search_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn git_branch_from_head(search_dir: &Path) -> Option<String> {
+/// Read the full branch name or short detached commit from a checkout or worktree.
+pub fn git_branch_from_head(search_dir: &Path) -> Option<String> {
     let head = fs::read_to_string(git_head_path(search_dir)?).ok()?;
     let head = head.trim();
     let branch = head
         .strip_prefix("ref: refs/heads/")
         .or_else(|| head.strip_prefix("ref: "))
         .unwrap_or_else(|| head.get(..head.len().min(8)).unwrap_or(head));
-    (!branch.is_empty()).then(|| compact_git_branch(branch))
+    (!branch.is_empty()).then(|| branch.to_owned())
 }
 
 fn compact_git_branch(branch: &str) -> String {
@@ -4440,7 +4441,10 @@ impl Editor {
         }
 
         let repository_root = git_repository_root(&search_dir);
-        let branch = repository_root.as_deref().and_then(git_branch_from_head);
+        let branch = repository_root
+            .as_deref()
+            .and_then(git_branch_from_head)
+            .map(|branch| compact_git_branch(&branch));
         let changes = load_changes
             .then(|| repository_root.as_deref().and_then(git_changes_from_status))
             .flatten();

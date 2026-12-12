@@ -25,9 +25,10 @@ impl SettingsWindow {
         source: &Source,
         active: &Settings,
         dark: bool,
+        page: Page,
     ) -> anyhow::Result<Self> {
         Ok(Self(Arc::new(Mutex::new(State {
-            dialog: Dialog::open(ctx, source, dark)?,
+            dialog: Dialog::open(ctx, source, dark, page)?,
             source: source.clone(),
             active: active.clone(),
             command: Command::None,
@@ -40,6 +41,7 @@ impl SettingsWindow {
     pub(super) fn inspect<T>(&self, f: impl FnOnce(&Dialog) -> T) -> T {
         f(&self.0.lock().unwrap().dialog)
     }
+
     pub fn embedded(&self) -> bool {
         self.0.lock().unwrap().dialog.embedded
     }

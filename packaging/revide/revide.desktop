@@ -2,7 +2,8 @@
 Type=Application
 Name=Revide
 GenericName=Text Editor
-Exec=revide -- %F
+TryExec=revide
+Exec=revide --desktop -- %F
 Terminal=false
 Icon=revide
 Categories=Development;TextEditor;

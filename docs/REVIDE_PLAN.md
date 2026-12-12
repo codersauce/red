@@ -2,7 +2,7 @@
 
 [Build and run the desktop preview](../crates/revide/README.md)
 
-**Current milestone** — The desktop preview runs a local Red session in one editor window. It uses eframe, winit and wgpu. The editor renders native Markdown images, publishes its actual cursor and sends row updates. Revide supports a stretching cursor, six composable effects and a modeless [settings window](../crates/revide/README.md#open-settings) with live previews. Desktop packaging is local and pre-release.
+**Current milestone** — The desktop preview runs a local Red session in one editor window. It uses eframe, winit and wgpu. The editor renders native Markdown images, publishes its actual cursor and sends row updates. Revide supports a stretching cursor, six composable effects and a modeless [settings window](../crates/revide/README.md#open-settings) with live previews. A [workspace chooser](../crates/revide/README.md#choose-a-workspace) handles pathless desktop launches. General settings include the starting folder, local history and opt-in file associations. Desktop packaging is local and pre-release.
 
 **Proposed first release** — Run one local Red session in one native window on macOS, Windows and Linux. Open a project from the desktop or with `revide [files…]`. Keep Red's splits, editing modes, plugins, agent, configuration and recovery. Add crisp text, responsive pointer input, smooth scrolling and a mode-aware animated cursor. Red must still build and run without a display or GUI dependencies.
 
@@ -45,6 +45,9 @@ flowchart LR
 
 | Area | Implementation and contract |
 | --- | --- |
+| Desktop launch | [Launch handling](../crates/revide/src/launcher.rs) gives explicit files, project roots and recovery priority. The [chooser](../crates/revide/src/dialog/chooser.rs) delays editor creation until selection. Initial history reads saved workspace headers without taking session locks. Revide records a folder after the first editor snapshot. |
+| Error handling | The [recovery screen](../crates/revide/src/dialog/problem.rs) keeps actions visible while diagnostics scroll. The bridge returns the original open request if startup fails before an editor exists. A settings error leaves the live editor available, with a dismissible notice and automatic reload on save. |
+| Default text editor | [General](../crates/revide/src/dialog/general.rs) keeps system changes separate from the draft. [Platform handlers](../crates/revide/src/associations.rs) query the current default, request a change with confirmation on macOS and Linux or open Windows Default Apps, then refresh from the OS. |
 | Editor and startup | [Shared startup](../src/startup.rs) loads Red configuration, plugins, themes, files and recovery. The terminal keeps the ordinary TTY path. [Native presentation](../src/editor/native.rs) exposes layout and cursor information to the GUI. |
 | Input | [Input](../crates/revide/src/input.rs) separates physical shortcuts, text and IME composition. [Option handling](../crates/revide/src/input/option.rs) keeps Option shortcuts available before AppKit dead-key handling. Disable it to type native accents. |
 | Frames and effects | [Grid](../crates/revide/src/grid.rs) uses fixed advances for proportional fallback glyphs. [Scene](../crates/revide/src/scene.rs) checks for overlapping source anchors and clips an animated region to the active split. Nontranslatable rows snap. |
@@ -59,7 +62,9 @@ Evidence below comes from local development builds and disposable desktop sessio
 
 | Environment | Verified behavior | Limits |
 | --- | --- | --- |
-| macOS arm64 | Opened and edited Rust files, saved with ⌘S and :wq, rejected a dirty quit, navigated splits, toggled Lua Neo-tree, opened the file picker over an image and streamed a reply from a local Agent fixture. Option+A toggled Agent. Hot reload restored native å and é. | AppKit descriptor tests cover file paths with spaces and Unicode. Finder cold launch, actual screen-reader use and complete IME coverage still require hands-on testing. |
+| macOS arm64 | Opened and edited Rust files, saved with ⌘S and :wq, rejected a dirty quit, navigated splits, toggled Lua Neo-tree, opened the file picker over an image and streamed a reply from a local Agent fixture. Option+A toggled Agent. Hot reload restored native å and é. | AppKit descriptor tests cover file paths with spaces and Unicode. Full screen-reader and IME coverage still require hands-on testing. |
+| Desktop chooser on macOS | Used Launch Services to start a fresh bundle with no path and to open a text file with spaces. Verified keyboard navigation, worktree filtering, saved starting-folder changes, native folder selection and cancellation, removing and clearing entries, and missing paths. Checked the current text handlers and canceled the confirmation. | The test kept the existing system defaults. Verify actual reassignment on a disposable desktop before release. |
+| Installed macOS app | Reproduced the extensionless `config` alert with a development build. Verified build 2 from Applications by name, through an open chooser and as the plain-text handler. Tested missing-folder recovery, settings reload and the action buttons in a 354 × 312 window. | Generic data files keep their existing system handler. Use `open -a Revide ./config` to explicitly open an untyped file. |
 | Windows 11 x64 | The GNU LLVM cross-build opened a path with spaces, edited text, resisted closing with unsaved edits, resized, opened the Lua file tree and saved the expected CRLF file before exiting. | Portable build. The MSVC installer has not been run. The test machine had no Git executable. The first combined shortcut sequence did not save. Entering :wq explicitly succeeded. |
 | Ubuntu 24.04 x64 | Opened, edited, protected unsaved text and saved in X11. Reopened the same file in nested GNOME Wayland without DISPLAY, edited and saved again. Verified both writes independently. | The nested session tests a Wayland client without testing every compositor. |
 | Regression tests | Verified edits, undo, redo, hot reload, IME commit, a 240 × 80 grid, queued row updates, accessible text runs, six visual effects, motion opt-out and reconstruction of unsaved text after a checkpoint and abrupt exit with an external disk edit. | Synthetic input complements native UI tests. The cross-desktop walkthroughs preceded the final font fallback, status symbol and accessibility refinements. |
@@ -80,7 +85,7 @@ The [offscreen benchmark](../crates/revide/src/benchmark.rs) exercises a 10,000-
 
 - Measure visible response, missed frames and idle power on real 60 Hz and 120 Hz displays, including agent streaming. The target is p95 within two refresh intervals. Frame acknowledgments occur on the following UI pass and provide no physical presentation timestamp.
 - Qualify VoiceOver, Narrator and Orca, AltGr, primary selection on Linux, mixed-DPI transitions, complex scripts, color emoji and device loss. Exercise genuine agent approvals and an external language server in an installed build.
-- Run the Windows MSVC installer and uninstall checks. Sign and notarize macOS with a Developer ID and notarytool credentials. Keep the ad hoc build for local testing.
+- Exercise the chooser, native folder pickers and file association changes on installed Windows and Linux desktops. Run the Windows MSVC installer and uninstall checks. Sign and notarize macOS with a Developer ID and notarytool credentials. Keep the ad hoc build for local testing.
 
 ## Later decisions
 

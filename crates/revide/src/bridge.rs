@@ -16,6 +16,7 @@ pub struct Launch {
     pub args: Args,
     pub config: Box<red::config::LoadedConfig>,
     pub source: crate::settings::Source,
+    pub remember_workspace: bool,
 }
 
 pub enum Request {
@@ -45,6 +46,8 @@ pub struct Frame {
     pub revision: Option<u64>,
     pub base_revision: Option<u64>,
     pub error: Option<String>,
+    // Return the original request only if Red failed before an editor existed.
+    pub failed_open: Option<Box<Args>>,
     pub done: bool,
 }
 impl Frame {
@@ -81,19 +84,25 @@ impl Bridge {
             .name("red-editor".into())
             .stack_size(32 * 1024 * 1024)
             .spawn(move || {
+                let mut failed_open = None;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || -> anyhow::Result<()> {
                         let rt = tokio::runtime::Builder::new_multi_thread()
                             .enable_all()
                             .thread_stack_size(8 * 1024 * 1024)
                             .build()?;
-                        rt.block_on(
-                            tokio::task::LocalSet::new()
-                                .run_until(run(launch, size, rx, &output, &ctx)),
-                        )
+                        rt.block_on(tokio::task::LocalSet::new().run_until(run(
+                            launch,
+                            size,
+                            rx,
+                            &output,
+                            &ctx,
+                            &mut failed_open,
+                        )))
                     },
                 ));
                 let mut end = output.lock().unwrap();
+                end.failed_open = failed_open;
                 match result {
                     Ok(Ok(())) => end.done = true,
                     Ok(Err(error)) => end.error = Some(format!("{error:#}")),
@@ -113,18 +122,21 @@ async fn run(
     mut rx: mpsc::Receiver<Request>,
     output: &Mutex<Frame>,
     ctx: &egui::Context,
+    failed_open: &mut Option<Box<Args>>,
 ) -> anyhow::Result<()> {
     let Launch {
         args,
         config,
         mut source,
+        remember_workspace,
     } = launch;
     let editor = red::startup::prepare_configured_editor(
         &args,
         Some((size.0.into(), size.1.into())),
         *config,
     )
-    .await?;
+    .await
+    .inspect_err(|_| *failed_open = Some(Box::new(args)))?;
     let mut reload = tokio::time::interval(Duration::from_millis(400));
     reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut core = DetachedEditorCore::embedded(editor).await?;
@@ -150,6 +162,9 @@ async fn run(
         core.prepare_startup_welcome()?;
         let mut release = core.prepare_startup_whats_new()?;
         publish(&core, None);
+        if remember_workspace {
+            crate::launcher::Recents::record();
+        }
         while !core.stopped() {
             let request = tokio::select! {
                 _ = reload.tick() => {
