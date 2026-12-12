@@ -11,11 +11,15 @@ keychain="$dir/signing.keychain-db"
 trap 'security delete-keychain "$keychain" || true; rm -rf "$dir"' EXIT
 password=$(openssl rand -hex 32)
 security create-keychain -p "$password" "$keychain"
+security set-keychain-settings -lut 7200 "$keychain"
 security unlock-keychain -p "$password" "$keychain"
 printf '%s' "$REVIDE_P12_BASE64" | base64 -D > "$dir/identity.p12"
 security import "$dir/identity.p12" -k "$keychain" -P "$REVIDE_P12_PASSWORD" -T /usr/bin/codesign
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
 
+# Hosted runners also resolve the signing key through the user search list.
+security list-keychains -d user -s "$keychain" /Library/Keychains/System.keychain
+security default-keychain -d user -s "$keychain"
 identity=$(security find-identity -v -p codesigning "$keychain" |
     awk '/"Developer ID Application:/ {print $2}')
 [[ "$identity" =~ ^[A-F0-9]{40}$ ]] || { echo "Expected one Developer ID Application identity" >&2; exit 1; }

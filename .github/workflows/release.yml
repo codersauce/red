@@ -168,10 +168,51 @@ jobs:
     with:
       tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
 
+  sign-revide:
+    if: github.event_name != 'release'
+    needs: revide
+    environment: revide-signing
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    env:
+      ASSET: revide-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: target/release
+      - name: Package Mac release
+        env:
+          REVIDE_P12_BASE64: ${{ secrets.REVIDE_P12_BASE64 }}
+          REVIDE_P12_PASSWORD: ${{ secrets.REVIDE_P12_PASSWORD }}
+          REVIDE_APPLE_ID: ${{ secrets.REVIDE_APPLE_ID }}
+          REVIDE_APP_PASSWORD: ${{ secrets.REVIDE_APP_PASSWORD }}
+          REVIDE_TEAM_ID: ${{ secrets.REVIDE_TEAM_ID }}
+        run: bash packaging/revide/release-macos.sh
+      - name: Verify final download
+        run: |
+          ditto -x -k "target/$ASSET.zip" "$RUNNER_TEMP/check"
+          app="$RUNNER_TEMP/check/Revide.app"
+          codesign --verify --strict "$app"
+          xcrun stapler validate "$app"
+          spctl --assess --type execute "$app"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          if-no-files-found: error
+          path: target/${{ env.ASSET }}.zip
+
   publish:
     name: Publish draft release
     if: github.event_name != 'release'
-    needs: [build, smoke, revide]
+    needs: [build, smoke, revide, sign-revide]
     runs-on: ubuntu-latest
     permissions:
       contents: write
