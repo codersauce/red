@@ -1,0 +1,518 @@
+//! The editor never touches the window. Coalesce presentation by row, never by input.
+use eframe::egui;
+use red::{
+    cli::Args,
+    editor::{Action, DetachedEditorCore},
+    headless::{InputEvent, LinePatch, RenderDelta},
+};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::mpsc;
+
+pub struct Launch {
+    pub args: Args,
+    pub config: Box<red::config::LoadedConfig>,
+    pub source: crate::settings::Source,
+    pub remember_workspace: bool,
+}
+
+pub enum Request {
+    Input(InputEvent),
+    Resize(u16, u16),
+    Focus(bool),
+    Action(Box<Action>),
+    Presented(u64),
+    Snapshot,
+}
+impl From<Action> for Request {
+    fn from(action: Action) -> Self {
+        Self::Action(Box::new(action))
+    }
+}
+impl From<InputEvent> for Request {
+    fn from(event: InputEvent) -> Self {
+        Self::Input(event)
+    }
+}
+
+#[derive(Default)]
+pub struct Frame {
+    pub scene: Option<red::editor::native::Presentation>,
+    pub settings: Option<anyhow::Result<crate::settings::Settings>>,
+    pub lines: BTreeMap<usize, LinePatch>,
+    pub revision: Option<u64>,
+    pub base_revision: Option<u64>,
+    pub error: Option<String>,
+    // Return the original request only if Red failed before an editor existed.
+    pub failed_open: Option<Box<Args>>,
+    pub done: bool,
+}
+impl Frame {
+    fn merge(&mut self, delta: RenderDelta, base: Option<u64>) {
+        // Unconsumed patches still depend on the revision visible when the
+        // first row was published. A full frame supersedes every older patch.
+        if self.revision.is_none() {
+            self.base_revision = base;
+        }
+        if base.is_none() {
+            self.base_revision = None;
+            self.lines.clear();
+        }
+        for line in delta.lines {
+            self.lines.insert(line.row, line);
+        }
+        self.revision = Some(delta.revision);
+    }
+}
+
+pub struct Bridge {
+    pub tx: mpsc::Sender<Request>,
+    frame: Arc<Mutex<Frame>>,
+}
+impl Bridge {
+    pub fn take(&self) -> Frame {
+        std::mem::take(&mut *self.frame.lock().unwrap())
+    }
+    pub fn start(launch: Launch, ctx: egui::Context, size: (u16, u16)) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel(512);
+        let frame = Arc::new(Mutex::new(Frame::default()));
+        let output = frame.clone();
+        std::thread::Builder::new()
+            .name("red-editor".into())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                let mut failed_open = None;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> anyhow::Result<()> {
+                        let rt = tokio::runtime::Builder::new_multi_thread()
+                            .enable_all()
+                            .thread_stack_size(8 * 1024 * 1024)
+                            .build()?;
+                        rt.block_on(tokio::task::LocalSet::new().run_until(run(
+                            launch,
+                            size,
+                            rx,
+                            &output,
+                            &ctx,
+                            &mut failed_open,
+                        )))
+                    },
+                ));
+                let mut end = output.lock().unwrap();
+                end.failed_open = failed_open;
+                match result {
+                    Ok(Ok(())) => end.done = true,
+                    Ok(Err(error)) => end.error = Some(format!("{error:#}")),
+                    Err(_) => {
+                        end.error = Some("Editor thread panicked. Check the Revide log.".into())
+                    }
+                }
+                drop(end);
+                ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+            })?;
+        Ok(Self { tx, frame })
+    }
+}
+async fn run(
+    launch: Launch,
+    size: (u16, u16),
+    mut rx: mpsc::Receiver<Request>,
+    output: &Mutex<Frame>,
+    ctx: &egui::Context,
+    failed_open: &mut Option<Box<Args>>,
+) -> anyhow::Result<()> {
+    let Launch {
+        args,
+        config,
+        mut source,
+        remember_workspace,
+    } = launch;
+    let editor = red::startup::prepare_configured_editor(
+        &args,
+        Some((size.0.into(), size.1.into())),
+        *config,
+    )
+    .await
+    .inspect_err(|_| *failed_open = Some(Box::new(args)))?;
+    let mut reload = tokio::time::interval(Duration::from_millis(400));
+    reload.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut core = DetachedEditorCore::embedded(editor).await?;
+    let mut interval = tokio::time::interval(Duration::from_millis(10));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_revision: Option<u64> = None;
+    let mut publish = |core: &DetachedEditorCore, delta: Option<RenderDelta>| {
+        let (frame, base) = match (delta, last_revision) {
+            (Some(d), Some(rev)) if (rev..=rev.saturating_add(1)).contains(&d.revision) => {
+                (d, Some(rev))
+            }
+            _ => (core.snapshot(None), None),
+        };
+        last_revision = Some(frame.revision);
+        let scene = core.presentation();
+        let mut pending = output.lock().unwrap();
+        pending.merge(frame, base);
+        pending.scene = Some(scene);
+        drop(pending);
+        ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+    };
+    let result = async {
+        core.prepare_startup_welcome()?;
+        let mut release = core.prepare_startup_whats_new()?;
+        publish(&core, None);
+        if remember_workspace {
+            crate::launcher::Recents::record();
+        }
+        while !core.stopped() {
+            let request = tokio::select! {
+                _ = reload.tick() => {
+                    if let Some(settings)=source.reload(){
+                        output.lock().unwrap().settings=Some(settings);
+                        ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+                    }
+                    continue;
+                }
+                _ = interval.tick() => {
+                    if let Some(delta) = core.tick().await? {
+                        publish(&core,Some(delta));
+                    }
+                    continue;
+                }
+                request = rx.recv() => request,
+            };
+            let delta = match request {
+                None => {
+                    core.persist();
+                    break;
+                }
+                Some(Request::Input(event)) => core.input(event).await?,
+                Some(Request::Focus(focused)) => core.focus(focused).await?,
+                Some(Request::Resize(w, h)) => {
+                    core.resize(w, h).await?;
+                    publish(&core, None);
+                    continue;
+                }
+                Some(Request::Snapshot) => {
+                    publish(&core, None);
+                    continue;
+                }
+                Some(Request::Action(action)) => core.window_action(*action).await?,
+                Some(Request::Presented(rev)) => {
+                    core.mark_frame_presented(rev);
+                    if release {
+                        core.mark_whats_new_presented();
+                        release = false;
+                    }
+                    continue;
+                }
+            };
+            if !core.stopped() {
+                publish(&core, Some(delta));
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        core.persist();
+    }
+    core.shutdown().await;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use red::headless::{KeyCode, KeyKind};
+    fn press(code: KeyCode) -> InputEvent {
+        InputEvent::Key {
+            code,
+            modifiers: vec![],
+            key_kind: KeyKind::Press,
+        }
+    }
+    fn drive(dir: &std::path::Path, test: &str, stage: &str) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(dir)
+            .env("XDG_CONFIG_HOME", dir)
+            .env("REVIDE_TEST_CHILD", stage)
+            .env("RUST_MIN_STACK", "33554432")
+            .args(["--exact", test, "--nocapture"])
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed at {stage}");
+    }
+
+    #[test]
+    fn recovery_after_exit_keeps_edits_and_external_changes_separate() {
+        let Ok(stage) = std::env::var("REVIDE_TEST_CHILD") else {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("work file.txt");
+            std::fs::write(&path, "hello world\n").unwrap();
+            let test =
+                "bridge::tests::recovery_after_exit_keeps_edits_and_external_changes_separate";
+            drive(dir.path(), test, "before");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello world\n");
+            std::fs::write(&path, "external change\n").unwrap();
+            drive(dir.path(), test, "after");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "external change\n");
+            return;
+        };
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tokio::task::LocalSet::new().run_until(async {
+                let file = if stage == "before" {
+                    "work file.txt"
+                } else {
+                    "--resume"
+                };
+                let args = Args::parse_from([
+                    "revide",
+                    "-c",
+                    "disable_ai=true",
+                    "-c",
+                    "clipboard.enabled=false",
+                    "-c",
+                    "lsp.enabled=false",
+                    file,
+                ]);
+                let editor = red::startup::prepare_editor(&args, Some((100, 30)))
+                    .await
+                    .unwrap();
+                let mut core = DetachedEditorCore::embedded(editor).await.unwrap();
+                if stage == "before" {
+                    let initial = core.presentation().caret.unwrap();
+                    assert_eq!(initial.text, "h");
+                    assert!(initial.navigation.is_some());
+                    let moved = core.input(press(KeyCode::Character('l'))).await.unwrap();
+                    // The breadcrumb plugin may install its row during this event.
+                    let next = core.presentation().caret.unwrap();
+                    assert_eq!(next.text, "e");
+                    assert_eq!(next.position.0, initial.position.0 + 1);
+                    assert_eq!(moved.cursor_state.unwrap().position, Some(next.position));
+                    let full = core.snapshot(None);
+                    let row = &full.lines[next.position.1];
+                    assert!(row.text.contains("hello world"));
+                    assert!(row
+                        .spans
+                        .iter()
+                        .any(|s| s.text.contains("hello world") && s.style.bg != next.style.bg));
+                    core.input(press(KeyCode::Character('0'))).await.unwrap();
+                    core.input(press(KeyCode::Character('i'))).await.unwrap();
+                    core.input(InputEvent::Paste {
+                        text: "é東京 ".into(),
+                    })
+                    .await
+                    .unwrap();
+                    core.input(press(KeyCode::Escape)).await.unwrap();
+                    core.persist();
+                    // Simulate losing the process after a completed checkpoint.
+                    std::process::exit(0);
+                }
+                let frame = core.snapshot(None);
+                assert!(
+                    frame
+                        .lines
+                        .iter()
+                        .any(|line| line.text.contains("é東京 hello world")),
+                    "{:?}",
+                    frame
+                        .lines
+                        .iter()
+                        .map(|l| l.text.trim_end())
+                        .collect::<Vec<_>>()
+                );
+                assert!(core.presentation().title.contains('●'));
+                core.window_action(Action::Quit(false)).await.unwrap();
+                assert!(!core.stopped());
+                core.shutdown().await;
+            }));
+    }
+
+    #[test]
+    fn pending_rows_keep_the_oldest_base_and_newest_contents() {
+        let delta = |row, revision| RenderDelta {
+            revision,
+            lines: vec![LinePatch {
+                row,
+                text: revision.to_string(),
+                spans: vec![],
+            }],
+            cursor: (0, 0),
+            cursor_state: None,
+        };
+        let mut frame = Frame::default();
+        frame.merge(delta(0, 12), Some(11));
+        frame.merge(delta(1, 13), Some(12));
+        frame.merge(delta(0, 14), Some(13));
+        assert_eq!(frame.base_revision, Some(11));
+        assert_eq!(frame.lines[&0].text, "14");
+        assert_eq!(frame.lines[&1].text, "13");
+        frame.merge(delta(2, 20), None);
+        assert_eq!(frame.base_revision, None);
+        assert_eq!(frame.lines.len(), 1);
+        assert_eq!(frame.revision, Some(20));
+    }
+
+    #[test]
+    fn editor_without_terminal() {
+        // A subprocess isolates config, workspace and the process-wide logger.
+        if std::env::var_os("REVIDE_TEST_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            drive(dir.path(), "bridge::tests::editor_without_terminal", "edit");
+            return;
+        }
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tokio::task::LocalSet::new().run_until(async {
+                let args = Args::parse_from([
+                    "revide",
+                    "example.txt",
+                    "-c",
+                    "clipboard.enabled=false",
+                    "-c",
+                    "lsp.enabled=false",
+                    "-c",
+                    "disable_ai=true",
+                ]);
+                let editor = red::startup::prepare_editor(&args, Some((80, 24)))
+                    .await
+                    .unwrap();
+                let mut core = DetachedEditorCore::embedded(editor).await.unwrap();
+                let mut frame = Frame::default();
+                frame.merge(core.snapshot(None), None);
+                for c in "ihello".chars() {
+                    frame.merge(
+                        core.input(press(KeyCode::Character(c))).await.unwrap(),
+                        frame.revision,
+                    );
+                }
+                frame.merge(
+                    core.input(press(KeyCode::Escape)).await.unwrap(),
+                    frame.revision,
+                );
+                assert!(frame.lines.values().any(|l| l.text.contains("hello")));
+                core.window_action(Action::Quit(false)).await.unwrap();
+                assert!(!core.stopped());
+                core.window_action(Action::Undo).await.unwrap();
+                assert!(!core
+                    .snapshot(None)
+                    .lines
+                    .iter()
+                    .any(|l| l.text.contains("hello")));
+                core.window_action(Action::Redo).await.unwrap();
+                core.resize(240, 80).await.unwrap();
+                assert_eq!(core.snapshot(None).lines.len(), 80);
+                for c in ":wq".chars() {
+                    core.input(press(KeyCode::Character(c))).await.unwrap();
+                }
+                core.input(press(KeyCode::Enter)).await.unwrap();
+                assert!(core.stopped());
+                core.shutdown().await;
+                assert_eq!(
+                    std::fs::read_to_string("example.txt").unwrap().trim_end(),
+                    "hello"
+                );
+            }));
+    }
+
+    #[test]
+    fn file_jumps_paint_the_trail_in_both_directions() {
+        if std::env::var_os("REVIDE_TEST_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("jump.rs"), "#[cfg(unix)]\n".repeat(150)).unwrap();
+            drive(
+                dir.path(),
+                "bridge::tests::file_jumps_paint_the_trail_in_both_directions",
+                "jump",
+            );
+            return;
+        }
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tokio::task::LocalSet::new().run_until(check_jump_trails()));
+    }
+
+    async fn check_jump_trails() {
+        use crate::{
+            cursor::Cursor,
+            effects::{CursorSettings, Effect},
+            grid::Grid,
+        };
+        use egui::{vec2, Context, LayerId, Pos2, RawInput, Rect, Shape};
+        use red::headless::KeyCode::{Character, Escape};
+        let args = Args::parse_from([
+            "revide",
+            "-c",
+            "disable_ai=true",
+            "-c",
+            "clipboard.enabled=false",
+            "-c",
+            "lsp.enabled=false",
+            "jump.rs",
+        ]);
+        let editor = red::startup::prepare_editor(&args, Some((100, 30)))
+            .await
+            .unwrap();
+        let mut core = DetachedEditorCore::embedded(editor).await.unwrap();
+        let mut cursor = Cursor::new(CursorSettings {
+            vfx_mode: vec![Effect::Railgun],
+            ..Default::default()
+        });
+        let ctx = Context::default();
+        let mut last_row = 0;
+        // Draw a settled frame for every key. Coalescing the two g presses
+        // would hide the intermediate waiting cursor and miss the regression.
+        for (time, (key, direction)) in [
+            (None, 0),
+            (Some(Character('G')), 1),
+            (Some(Character('g')), 0),
+            (Some(Character('g')), -1),
+            (Some(Character('g')), 0),
+            (Some(Escape), 0),
+            (Some(Character('1')), 0),
+            (Some(Character('0')), 0),
+            (Some(Character('G')), 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(code) = key {
+                core.input(press(code)).await.unwrap();
+            }
+            let caret = core.presentation().caret.unwrap();
+            let row = caret.position.1 as isize;
+            if time > 0 {
+                assert_eq!((row - last_row).signum(), direction, "key {time}");
+            }
+            last_row = row;
+            ctx.begin_pass(RawInput {
+                time: Some(time as f64),
+                focused: true,
+                ..Default::default()
+            });
+            let grid = Grid::new(
+                &ctx,
+                Rect::from_min_size(Pos2::ZERO, vec2(1200., 900.)),
+                16.,
+            );
+            cursor.paint(
+                &ctx.layer_painter(LayerId::background()),
+                &grid,
+                Some(&caret),
+                "",
+                true,
+            );
+            let shapes = ctx.end_pass().shapes;
+            let particles = shapes.iter().any(|s| matches!(s.shape, Shape::Circle(_)));
+            let trail = shapes.iter().any(|s| matches!(s.shape, Shape::Path(_)));
+            assert_eq!(particles, direction != 0, "railgun after key {time}");
+            assert_eq!(trail, direction != 0, "stretch after key {time}");
+        }
+        core.shutdown().await;
+    }
+}

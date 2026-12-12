@@ -77,6 +77,7 @@ mod markdown_outline;
 mod markdown_tables;
 mod mouse;
 mod multi_cursor;
+pub mod native;
 #[cfg(test)]
 mod navigation_perf_tests;
 mod notifications;
@@ -1826,6 +1827,9 @@ pub struct Editor {
     /// Whether render operations should write terminal escape sequences
     terminal_output_enabled: bool,
 
+    /// The desktop frontend paints the primary cursor and owns its application bundle.
+    native_window: bool,
+
     input_trace: Option<perf::InputTrace>,
 
     /// Final terminal cursor command queued since the last flush.
@@ -2190,10 +2194,25 @@ impl DetachedEditorCore {
     ///
     /// The constructor initializes a fresh plugin runtime and render model
     /// while retaining all editor, LSP, recovery, and Codex state.
-    pub async fn new(mut editor: Editor) -> anyhow::Result<Self> {
+    #[inline(never)]
+    pub fn new(editor: Editor) -> impl std::future::Future<Output = anyhow::Result<Self>> {
+        // Keep the plugin initialization future out of the session owner's stack frame.
+        Box::pin(Self::initialize(editor))
+    }
+
+    /// Keep the local editor's native clipboard provider instead of installing an IPC bridge.
+    pub fn embedded(mut editor: Editor) -> impl std::future::Future<Output = anyhow::Result<Self>> {
+        editor.native_window = true;
+        editor.markdown_images.borrow_mut().native = true;
+        Box::pin(Self::initialize(editor))
+    }
+
+    async fn initialize(mut editor: Editor) -> anyhow::Result<Self> {
         editor.terminal_output_enabled = false;
         let client_clipboard = crate::clipboard::ClientClipboard::default();
-        editor.clipboard = Box::new(client_clipboard.clone());
+        if !editor.native_window {
+            editor.clipboard = Box::new(client_clipboard.clone());
+        }
         editor.notification_exposure = None;
         let mut runtime = editor.create_plugin_runtime()?;
         editor.initialize_plugins(&mut runtime).await?;
@@ -2365,6 +2384,21 @@ impl DetachedEditorCore {
             }
             self.finish_render()
         })
+    }
+
+    /// Run a native window action through the same save and quit checks as an editor command.
+    pub async fn window_action(
+        &mut self,
+        action: Action,
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
+        self.stopped |= self
+            .editor
+            .execute(&action, &mut self.render_buffer, &mut self.runtime)
+            .await?;
+        if !self.stopped {
+            self.editor.render(&mut self.render_buffer)?;
+        }
+        self.finish_render()
     }
 
     pub async fn resize(
@@ -3816,6 +3850,7 @@ impl Editor {
             keyboard_protocol: crate::keyboard::KeyboardProtocol::default(),
             terminal_active: false,
             terminal_output_enabled: true,
+            native_window: false,
             input_trace: perf::InputTrace::start(),
             #[cfg(test)]
             pending_terminal_cursor: None,
@@ -21700,6 +21735,12 @@ impl Editor {
                         Ok(()) => self.notify_theme_change(runtime, name, persisted).await?,
                         Err(err) => self.set_legacy_message(Some(err.to_string())),
                     }
+                    self.render(buffer)?;
+                }
+                Action::Suspend if !self.terminal_output_enabled => {
+                    self.set_legacy_message(Some(
+                        "Suspend requires an interactive terminal".into(),
+                    ));
                     self.render(buffer)?;
                 }
                 Action::Suspend => {

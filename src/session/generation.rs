@@ -76,13 +76,15 @@ fn ensure_supported(version: u64, access: Access) -> io::Result<()> {
     Ok(())
 }
 
-// Version is the first field written by Red. Stop as soon as it is found,
-// so rotation need not allocate or decode the previous generation's buffers.
-// Skip other fields using Serde so reordered keys and future shapes work too.
-#[derive(Default)]
-struct VersionProbe(Option<u64>);
+// Red writes version and cwd before buffers. Stop as soon as the requested
+// field is found so rotation and history can skip decoding buffer contents.
+// Use Serde to skip reordered keys and future fields.
+struct PrefixField<T> {
+    name: &'static str,
+    value: Option<T>,
+}
 
-impl<'de> Visitor<'de> for &mut VersionProbe {
+impl<'de, T: serde::Deserialize<'de>> Visitor<'de> for &mut PrefixField<T> {
     type Value = ();
 
     fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -91,14 +93,28 @@ impl<'de> Visitor<'de> for &mut VersionProbe {
 
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
         while let Some(field) = map.next_key::<String>()? {
-            if field == "version" {
-                self.0 = Some(map.next_value()?);
+            if field == self.name {
+                self.value = Some(map.next_value()?);
                 break;
             }
             map.next_value::<IgnoredAny>()?;
         }
         Ok(())
     }
+}
+
+/// Read only the header of a saved session. The early return leaves the
+/// rest of the JSON object unread, just like the rotation check below.
+pub(super) fn workspace_path(file: File) -> Option<std::path::PathBuf> {
+    use serde::Deserializer;
+    regular_len(&file).ok()?;
+    let mut probe = PrefixField {
+        name: "cwd",
+        value: None,
+    };
+    let mut json = serde_json::Deserializer::from_reader(BufReader::new(file.take(64 * 1024)));
+    let _ = json.deserialize_map(&mut probe);
+    probe.value
 }
 
 fn regular_len(file: &File) -> io::Result<u64> {
@@ -119,7 +135,10 @@ fn inspect_before_rotation(file: File) -> io::Result<()> {
 
 fn check_prefix(reader: impl Read, length: u64, limit: u64) -> io::Result<()> {
     use serde::Deserializer;
-    let mut probe = VersionProbe::default();
+    let mut probe = PrefixField {
+        name: "version",
+        value: None,
+    };
     let mut prefix = reader.take(limit);
     let mut json = serde_json::Deserializer::from_reader(&mut prefix);
     // Ending the visitor early can leave a comma in the input. A malformed
@@ -135,7 +154,7 @@ fn check_prefix(reader: impl Read, length: u64, limit: u64) -> io::Result<()> {
             "cannot determine session snapshot version within recovery limit",
         ));
     }
-    if let Some(version) = probe.0 {
+    if let Some(version) = probe.value {
         ensure_supported(version, Access::Rotate)?;
     }
     Ok(())

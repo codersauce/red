@@ -204,12 +204,18 @@ impl LoadedConfig {
         if let Ok(value) = self.source_text.parse::<toml::Value>() {
             consider(&value);
         }
-        for raw in &self.override_fragments {
-            if let Ok(value) = config_override::parse_config_override(raw) {
-                consider(&value);
-            }
+        for value in self.cli_overrides() {
+            consider(&value);
         }
         names
+    }
+
+    /// Parsed launch overrides in precedence order. Frontends can distinguish
+    /// settings supplied on the command line from values in the shared file.
+    pub fn cli_overrides(&self) -> impl Iterator<Item = toml::Value> + '_ {
+        self.override_fragments
+            .iter()
+            .filter_map(|raw| config_override::parse_config_override(raw).ok())
     }
 
     /// Adds a post-load validation problem using the original user source.
@@ -294,6 +300,10 @@ pub struct Config {
     /// Cursor shape by editor mode.
     #[serde(default)]
     pub cursor: CursorConfig,
+    /// Native window settings. Revide validates this table without linking
+    /// graphics dependencies into the terminal binary.
+    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
+    pub revide: toml::Table,
     /// User plugin name-to-path overrides.
     #[serde(default)]
     pub plugins: HashMap<String, String>,
@@ -1265,6 +1275,13 @@ pub struct LanguageLspConfig {
 }
 
 impl Config {
+    /// Shared config and CLI overrides win over optional desktop-only defaults.
+    pub fn revide_settings(&self, defaults: toml::Table) -> toml::Value {
+        let mut value = toml::Value::Table(defaults);
+        Merge::Settings.apply(&mut value, toml::Value::Table(self.revide.clone()));
+        value
+    }
+
     /// Materializes language-local comment templates and LSP document selectors.
     pub fn apply_language_definitions(
         &mut self,
@@ -1757,6 +1774,7 @@ fn known_top_level_field(field: &str) -> bool {
             | "theme"
             | "appearance"
             | "cursor"
+            | "revide"
             | "plugins"
             | "disabled_plugins"
             | "plugin_permissions"
@@ -1930,7 +1948,7 @@ fn known_schema_path(path: &[String]) -> bool {
     let parts = path.iter().map(String::as_str).collect::<Vec<_>>();
     match parts.as_slice() {
         [field] => known_top_level_field(field),
-        ["keys", ..] | ["plugin_config", ..] => true,
+        ["keys", ..] | ["plugin_config", ..] | ["revide", ..] => true,
         ["plugins", _] => true,
         ["plugin_permissions", _] | ["plugin_permissions", _, "process" | "inherit_env"] => true,
         ["agent", field] => matches!(
@@ -2612,7 +2630,8 @@ fn update_statusline_config_contents(
     Ok(document.to_string())
 }
 
-fn write_config_atomically(
+/// Update a user settings file while holding Red's lock on the resolved target.
+pub fn write_config_atomically(
     path: &Path,
     update: impl FnOnce(&str) -> anyhow::Result<String>,
 ) -> anyhow::Result<()> {
@@ -2639,7 +2658,7 @@ fn write_config_atomically(
     );
     lock_name.push(".red-lock");
     let _lock = crate::private_storage::WorkspaceLock::try_acquire(&parent.join(lock_name))?
-        .ok_or_else(|| anyhow::anyhow!("config.toml is being updated, try again"))?;
+        .ok_or_else(|| anyhow::anyhow!("{} is being updated, try again", path.display()))?;
     let (contents, permissions) = match fs::File::open(&target) {
         Ok(file) => {
             let permissions = file.metadata()?.permissions();
@@ -2665,6 +2684,13 @@ fn write_config_atomically(
         // Honor write access to the file itself as well as its directory.
         fs::OpenOptions::new().write(true).open(&target)?;
         temporary.as_file().set_permissions(permissions)?;
+        // External editors don't share Red's lock. Check again before
+        // publishing so we don't overwrite edits made during the callback.
+        anyhow::ensure!(
+            fs::canonicalize(path)? == target && fs::read_to_string(&target)? == contents,
+            "{} changed during the update, try again",
+            path.display()
+        );
         temporary.persist(&target)?;
     } else {
         temporary.persist_noclobber(&target)?;
@@ -2672,7 +2698,8 @@ fn write_config_atomically(
     Ok(())
 }
 
-fn set_config_value(
+/// Set a TOML field while preserving the existing key and value decoration.
+pub fn set_config_value(
     table: &mut dyn toml_edit::TableLike,
     key: &str,
     new_value: impl Into<toml_edit::Value>,
@@ -3344,6 +3371,13 @@ color = false
             "theme = \"latte.json\"\r\n# keep\r\n"
         );
         Config::persist_copilot_enabled(&path, true).unwrap();
+
+        let competing_write = write_config_atomically(&path, |_| {
+            fs::write(&path, initial)?;
+            Ok("stale".into())
+        });
+        assert!(competing_write.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), initial);
     }
 
     #[test]

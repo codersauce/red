@@ -1,6 +1,9 @@
 //! Ordinary quit and startup use the snapshot codec in a separate workspace store.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Context as _;
 use sha2::{Digest as _, Sha256};
@@ -18,12 +21,16 @@ pub struct WorkspaceSession {
 }
 
 impl WorkspaceSession {
-    /// Creates a handle for a canonical working directory without reading its saved session.
-    pub fn new(config_dir: &Path, workspace: PathBuf) -> Self {
-        let owner = format!(
+    fn owner_for(workspace: &Path) -> String {
+        format!(
             "{:x}",
             Sha256::digest(workspace.as_os_str().as_encoded_bytes())
-        );
+        )
+    }
+
+    /// Creates a handle for a canonical working directory without reading its saved session.
+    pub fn new(config_dir: &Path, workspace: PathBuf) -> Self {
+        let owner = Self::owner_for(&workspace);
         let root = config_dir
             .canonicalize()
             .unwrap_or_else(|_| config_dir.to_path_buf())
@@ -34,6 +41,44 @@ impl WorkspaceSession {
             owner,
             lock: None,
         }
+    }
+
+    /// Seed a launcher's history from completed workspaces, newest first.
+    /// Read only the path, without claiming a workspace or restoring buffers.
+    pub fn recent(config_dir: &Path, limit: usize) -> Vec<PathBuf> {
+        let Ok(config_dir) = config_dir.canonicalize() else {
+            return vec![];
+        };
+        let root = config_dir.join("workspace-sessions");
+        let Ok(entries) = fs::read_dir(&root) else {
+            return vec![];
+        };
+        let mut records: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                if !entry.file_type().ok()?.is_dir() {
+                    return None;
+                }
+                let owner = entry.file_name().into_string().ok()?;
+                let store = SessionStore::for_owner(&root, &owner).ok()?;
+                let path = store.latest_path();
+                let metadata = path.symlink_metadata().ok()?;
+                if !metadata.is_file() {
+                    return None;
+                }
+                Some((metadata.modified().ok()?, owner, path))
+            })
+            .collect();
+        records.sort_unstable_by_key(|(time, ..)| std::cmp::Reverse(*time));
+        records
+            .into_iter()
+            .filter_map(|(_, owner, file)| {
+                let path = super::generation::workspace_path(super::open_snapshot(&file).ok()?)?;
+                (path.is_absolute() && Self::owner_for(&path) == owner && path.is_dir())
+                    .then_some(path)
+            })
+            .take(limit)
+            .collect()
     }
 
     /// Claims the workspace for an argument-free launch and loads its last completed session.
@@ -180,5 +225,42 @@ mod tests {
         drop(primary);
         assert!(secondary.claim().unwrap());
         drop(duplicate);
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+
+    #[test]
+    fn seeds_only_known_workspaces_without_claiming_or_reading_buffers() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let mut session = WorkspaceSession::new(&folder, folder.clone());
+        let snapshot = session.store().unwrap().latest_path();
+        fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        // Only the prefix is needed. A partial buffer payload is never restored here.
+        fs::write(
+            &snapshot,
+            format!(
+                r#"{{"version":2,"generation":3,"cwd":{},"buffers":["#,
+                serde_json::to_string(&folder).unwrap()
+            ),
+        )
+        .unwrap();
+        assert!(WorkspaceSession::recent(&folder, 0).is_empty());
+        assert_eq!(
+            WorkspaceSession::recent(&folder, 5),
+            std::slice::from_ref(&folder)
+        );
+        assert!(session.claim().unwrap());
+        let other = folder.join("unrelated");
+        fs::create_dir(&other).unwrap();
+        fs::write(
+            &snapshot,
+            serde_json::json!({"version":2,"cwd":other}).to_string(),
+        )
+        .unwrap();
+        assert!(WorkspaceSession::recent(&folder, 5).is_empty());
     }
 }

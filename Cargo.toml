@@ -18,6 +18,7 @@ harness = false
 
 [workspace]
 members = [
+    "crates/revide",
     ".",
     "crates/felix-core",
     "crates/husk",

@@ -1,0 +1,38 @@
+name: Revide desktop previews
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libssl-dev libxcb1-dev pkg-config
+      - run: cargo test --locked -p revide
+      - run: cargo build --release --locked -p revide
+      - if: runner.os == 'macOS'
+        run: |
+          sh packaging/revide/macos.sh
+          ditto -c -k --keepParent target/release/Revide.app target/Revide-macOS.zip
+      - if: runner.os == 'Linux'
+        run: |
+          sh packaging/revide/linux.sh
+          tar -C target/revide-linux -czf target/Revide-linux.tar.gz usr
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\revide\windows.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Revide-${{ runner.os }}
+          if-no-files-found: error
+          path: |
+            target/Revide-macOS.zip
+            target/Revide-linux.tar.gz
+            target/Revide-Setup.exe

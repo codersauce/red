@@ -24,6 +24,8 @@ The current documented release is
 
 ![Red editing its Rust rendering pipeline with the project tree open](docs/images/editor-overview.jpg)
 
+**Desktop preview** — [Build Revide and configure its window, Option shortcuts and cursor effects](crates/revide/README.md).
+
 ## Install
 
 [Download a release](https://github.com/codersauce/red/releases/latest) or

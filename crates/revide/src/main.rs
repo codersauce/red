@@ -1,0 +1,690 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod accessibility;
+mod associations;
+#[cfg(test)]
+mod benchmark;
+mod bridge;
+mod cursor;
+mod dialog;
+#[cfg(target_os = "macos")]
+mod documents;
+mod effects;
+mod grid;
+mod input;
+mod launcher;
+#[cfg(target_os = "macos")]
+mod menu;
+mod scene;
+mod settings;
+use bridge::{Bridge, Request};
+use clap::Parser;
+use dialog::Command as SettingsCommand;
+use eframe::egui::*;
+use grid::Grid;
+use red::{
+    cli::Args,
+    editor::Action,
+    headless::{InputEvent, LinePatch},
+};
+use std::collections::VecDeque;
+
+#[derive(Parser)]
+#[command(version, about = "Revide — Red in a native window")]
+struct Options {
+    #[command(flatten)]
+    desktop: settings::Overrides,
+    /// Show the workspace chooser even from a shell, unless a path or --resume was given.
+    #[arg(long, visible_alias = "desktop")]
+    chooser: bool,
+    /// Open the desktop settings dialog at startup.
+    #[arg(long)]
+    settings: bool,
+    /// Print the effective Revide settings and exit without a window.
+    #[arg(long)]
+    print_config: bool,
+    #[arg(long, conflicts_with_all = ["root", "files"])]
+    resume: bool,
+    #[arg(short, long)]
+    root: Option<String>,
+    files: Vec<String>,
+}
+fn window_icon() -> IconData {
+    // eframe also replaces the running Dock icon. Keep its margins identical
+    // to the ICNS that Finder uses before the app has launched.
+    #[cfg(target_os = "macos")]
+    let png = include_bytes!("../../../images/revide/revide-macos.png");
+    #[cfg(not(target_os = "macos"))]
+    let png = include_bytes!("../../../images/revide/revide-256.png");
+    eframe::icon_data::from_png_bytes(png).expect("bundled icon")
+}
+
+fn main() -> eframe::Result {
+    // Red invokes the current executable for these helpers, including on GUI launches.
+    let mut args = std::env::args_os().skip(1);
+    match (
+        args.next().as_deref().and_then(|s| s.to_str()),
+        args.next().as_deref().and_then(|s| s.to_str()),
+    ) {
+        (Some("husk"), Some("lsp")) => {
+            let status = husk_cli::run_from_with_host(
+                std::env::args_os().skip(1),
+                Some(red::plugin::language_host()),
+            );
+            std::process::exit(if status == std::process::ExitCode::SUCCESS {
+                0
+            } else {
+                1
+            });
+        }
+        (Some("plugin"), Some("__worker")) => {
+            let Some(path) = args.next() else {
+                std::process::exit(2)
+            };
+            let rt = tokio::runtime::Runtime::new().expect("plugin worker runtime");
+            if let Err(e) = rt.block_on(red::run_plugin_worker(std::path::Path::new(&path))) {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let opts = Options::parse();
+
+    let mut args = Args::parse_from(["revide"]);
+    args.files = opts.files;
+    args.config_overrides = opts.desktop.config.clone();
+    let source = settings::Source::new(opts.desktop);
+    let loaded = source.load().map(Box::new);
+    let settings = loaded
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e:#}"))
+        .and_then(|config| source.settings(config));
+    if opts.print_config {
+        match settings.and_then(|s| Ok(toml::to_string_pretty(&s)?)) {
+            Ok(contents) => print!("{contents}"),
+            Err(e) => {
+                eprintln!("{e:#}");
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
+    // A failed startup may already have entered this folder. Keep retries
+    // relative to the original shell, even if Red changed its working directory.
+    args.root = opts.root.map(|root| {
+        std::path::absolute(&root)
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .unwrap_or(root)
+    });
+    #[cfg(target_os = "macos")]
+    let documents = documents::Documents::register();
+    args.resume = opts.resume;
+    let title = args
+        .files
+        .first()
+        .map_or_else(|| "Revide".to_owned(), |p| format!("{p} — Revide"));
+    let options = eframe::NativeOptions {
+        centered: cfg!(windows) && !eframe::storage_dir("Revide").is_some_and(|p| p.exists()),
+        viewport: ViewportBuilder::default()
+            .with_inner_size([1100., 740.])
+            .with_min_inner_size([320., 200.])
+            .with_icon(window_icon())
+            .with_title(title),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Revide",
+        options,
+        Box::new(move |cc| {
+            let (settings, error) = match settings {
+                Ok(s) => (s, None),
+                Err(e) => (settings::Settings::default(), Some(e)),
+            };
+            let desktop = launcher::desktop_launch(opts.chooser);
+            #[cfg(target_os = "macos")]
+            args.files.extend(documents.take(&cc.egui_ctx));
+            let chooser = launcher::needs_chooser(desktop, &args)
+                .then(|| dialog::Chooser::new(&cc.egui_ctx, &settings));
+            if desktop && !args.resume && args.root.is_none() && !args.files.is_empty() {
+                let files: Vec<_> = args.files.iter().map(std::path::PathBuf::from).collect();
+                if files.iter().all(|p| p.is_absolute()) {
+                    if let Ok(target) = launcher::Target::open(files) {
+                        target.apply(&mut args);
+                    }
+                }
+            }
+            grid::fonts(&cc.egui_ctx, settings.font.as_deref(), settings.font_weight);
+            let mut input = input::Input::default();
+            if chooser.is_none() {
+                input.set_option_as_alt(settings.option_as_alt);
+            }
+            let config_error = if loaded.is_ok() {
+                error.map(|err| dialog::Problem::settings(&cc.egui_ctx, &err))
+            } else {
+                None
+            };
+            let mut app = App {
+                input,
+                #[cfg(target_os = "macos")]
+                menu: Some(menu::MenuBar::install(cc.egui_ctx.clone())?),
+                #[cfg(target_os = "macos")]
+                documents: Some(documents),
+                config_error,
+                source: Some(source),
+                chooser,
+                show_settings: opts.settings,
+                motion: settings.motion && !settings::reduced_motion(),
+                cursor: cursor::Cursor::new(settings.cursor.clone()),
+                settings,
+
+                ..Default::default()
+            };
+            app.prepare_launch(&cc.egui_ctx, args, loaded);
+            Ok(Box::new(app))
+        }),
+    )
+}
+#[derive(Default)]
+struct App {
+    #[cfg(target_os = "macos")]
+    menu: Option<menu::MenuBar>,
+    #[cfg(target_os = "macos")]
+    documents: Option<objc2::rc::Retained<documents::Documents>>,
+    settings: settings::Settings,
+    source: Option<settings::Source>,
+    dialog: Option<dialog::SettingsWindow>,
+    show_settings: bool,
+    chooser: Option<dialog::Chooser>,
+    scene: scene::Scene,
+    launch: Option<bridge::Launch>,
+    config_error: Option<dialog::Problem>,
+    bridge: Option<Bridge>,
+    input: input::Input,
+    pending: VecDeque<Request>,
+    lines: Vec<Option<LinePatch>>,
+    cursor: cursor::Cursor,
+
+    dims: (u16, u16),
+    motion: bool,
+    error: Option<dialog::Problem>,
+    failed_open: Option<Box<Args>>,
+    presented: Option<u64>,
+    retained: Option<u64>,
+    theme: Option<Theme>,
+    done: bool,
+}
+impl App {
+    fn prepare_launch(
+        &mut self,
+        ctx: &Context,
+        args: Args,
+        loaded: anyhow::Result<Box<red::config::LoadedConfig>>,
+    ) {
+        match loaded {
+            Ok(config) => {
+                self.launch = Some(bridge::Launch {
+                    remember_workspace: self.settings.remember_workspaces,
+                    args,
+                    config,
+                    source: self.source.clone().expect("settings source before launch"),
+                });
+                self.error = None;
+            }
+            Err(error) => {
+                self.failed_open = Some(Box::new(args));
+                self.error = Some(dialog::Problem::configuration(ctx, &error));
+            }
+        }
+    }
+
+    fn retry(&mut self, ctx: &Context) {
+        let (Some(args), Some(source)) = (self.failed_open.take(), self.source.as_ref()) else {
+            return;
+        };
+        let loaded = source.load().map(Box::new);
+        if let Ok(config) = &loaded {
+            self.apply_settings(ctx, source.settings(config));
+        }
+        self.bridge = None;
+        self.pending.clear();
+        self.prepare_launch(ctx, *args, loaded);
+        ctx.request_repaint();
+    }
+
+    fn apply_settings(
+        &mut self,
+        ctx: &Context,
+        update: anyhow::Result<settings::Settings>,
+    ) -> bool {
+        let mut fonts_changed = false;
+        match update {
+            Ok(s) => {
+                fonts_changed =
+                    self.settings.font != s.font || self.settings.font_weight != s.font_weight;
+                if fonts_changed {
+                    grid::fonts(ctx, s.font.as_deref(), s.font_weight);
+                }
+                if let Some(chooser) = &mut self.chooser {
+                    if self.settings.default_directory != s.default_directory
+                        || self.settings.remember_workspaces != s.remember_workspaces
+                    {
+                        chooser.reload(ctx, &s);
+                    }
+                } else if !self.embedded() {
+                    self.input.set_option_as_alt(s.option_as_alt);
+                }
+                self.motion = s.motion && !settings::reduced_motion();
+                self.cursor = cursor::Cursor::new(s.cursor.clone());
+                self.settings = s;
+                self.scene.settle();
+                self.config_error = None;
+                ctx.request_repaint();
+            }
+            Err(e) => self.config_error = Some(dialog::Problem::settings(ctx, &e)),
+        }
+        if let Some(dialog) = &self.dialog {
+            dialog.external_change(ctx, &self.settings, fonts_changed);
+        }
+        fonts_changed
+    }
+
+    fn notice(&mut self, ctx: &Context) -> Option<Rect> {
+        if self.embedded() {
+            return None;
+        }
+        let (rect, close) = self.config_error.as_mut()?.notice(ctx);
+        if close {
+            self.config_error = None;
+        }
+        Some(rect)
+    }
+
+    fn choose_workspace(&mut self, ctx: &Context, cmd: SettingsCommand, fonts_changed: bool) {
+        let blocked = self.embedded();
+        let chooser = self.chooser.as_mut().unwrap();
+        // Route native menu actions before an editor exists. Never replay
+        // launcher keystrokes or menu events into the first editor frame.
+        while let Some(request) = self.pending.pop_front() {
+            if let Request::Action(action) = request {
+                match *action {
+                    Action::Quit(_) => {
+                        if !self.dialog.as_ref().is_some_and(|d| d.intercept_quit(ctx)) {
+                            self.done = true;
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                    }
+                    Action::FilePicker if !blocked => chooser.browse(ctx, false),
+                    Action::Yank if !blocked => ctx.send_viewport_cmd(ViewportCommand::RequestCopy),
+                    Action::Delete if !blocked => {
+                        ctx.send_viewport_cmd(ViewportCommand::RequestCut)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut target = None;
+        #[cfg(target_os = "macos")]
+        if !blocked {
+            if let Some(documents) = &self.documents {
+                let paths = documents.take(ctx);
+                if !paths.is_empty() {
+                    target = chooser.documents(paths);
+                }
+            }
+        }
+        if target.is_none() {
+            target = chooser.show(ctx, &self.settings, &mut self.show_settings, blocked);
+        }
+        if let Some(dialog) = &self.dialog {
+            dialog.show(ctx, cmd, fonts_changed);
+            self.collect_closed(ctx);
+        }
+        if self.show_settings {
+            ctx.request_repaint();
+        }
+        if let Some(target) = target {
+            if let Some(launch) = &mut self.launch {
+                target.apply(&mut launch.args);
+                // Pick up edits saved while choosing, including a just-saved
+                // desktop preference before the next watcher tick.
+                if let Ok(loaded) = launch.source.load() {
+                    *launch.config = loaded;
+                }
+                launch.remember_workspace = launch
+                    .source
+                    .settings(&launch.config)
+                    .map_or(self.settings.remember_workspaces, |s| s.remember_workspaces);
+            }
+            self.chooser = None;
+            self.input.set_option_as_alt(self.settings.option_as_alt);
+            ctx.memory_mut(|m| m.stop_text_input());
+            ctx.request_repaint();
+        }
+    }
+
+    fn embedded(&self) -> bool {
+        self.dialog.as_ref().is_some_and(|w| w.embedded())
+    }
+    fn resume_editor(&mut self, ctx: &Context) {
+        if self.chooser.is_some() {
+            ctx.request_repaint();
+            return;
+        }
+        self.input.set_option_as_alt(self.settings.option_as_alt);
+        self.pending
+            .push_back(Request::Focus(ctx.input(|i| i.focused)));
+        ctx.request_repaint();
+    }
+    fn collect_closed(&mut self, ctx: &Context) {
+        if self.dialog.as_ref().is_some_and(|d| d.closed()) {
+            let window = self.dialog.take().unwrap();
+            if let Some(chooser) = &mut self.chooser {
+                chooser.focus_search();
+                ctx.request_repaint();
+            } else if window.embedded() {
+                self.resume_editor(ctx);
+            }
+            if window.quit_after_close() {
+                self.pending.push_back(Action::Quit(false).into());
+            }
+        }
+    }
+}
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        let screen = ctx.screen_rect();
+        let mut grid = Grid::new(
+            ctx,
+            screen.shrink(self.settings.padding),
+            self.settings.font_size,
+        );
+        if let Some(launch) = self.launch.take_if(|_| self.chooser.is_none()) {
+            self.dims = grid.size;
+            match Bridge::start(launch, ctx.clone(), grid.size) {
+                Ok(b) => self.bridge = Some(b),
+                Err(e) => self.error = Some(dialog::Problem::editor(ctx, e.to_string(), None)),
+            }
+        }
+        let mut frame = self.bridge.as_ref().map(Bridge::take).unwrap_or_default();
+        if self.chooser.is_some() {
+            // Until a workspace opens there is no editor thread watching settings.
+            frame.settings = self.launch.as_mut().and_then(|l| l.source.reload());
+            ctx.request_repaint_after(std::time::Duration::from_millis(400));
+        }
+        let fonts_changed = frame
+            .settings
+            .take()
+            .is_some_and(|update| self.apply_settings(ctx, update));
+        if self.bridge.is_some() {
+            if frame.done {
+                self.done = true;
+                if self
+                    .dialog
+                    .as_ref()
+                    .is_some_and(|window| !window.intercept_quit(ctx))
+                {
+                    self.dialog = None;
+                }
+            }
+            if let Some(error) = frame.error {
+                self.failed_open = frame.failed_open;
+                self.error = Some(dialog::Problem::editor(
+                    ctx,
+                    error,
+                    self.failed_open.as_deref(),
+                ));
+            }
+            if let Some(rev) = frame.revision {
+                if frame.base_revision.is_some() && frame.base_revision != self.retained {
+                    self.pending.push_back(Request::Snapshot);
+                } else {
+                    self.retained = Some(rev);
+                    if frame.base_revision.is_none() {
+                        self.lines.clear();
+                        self.cursor.reset();
+                    }
+                    if let Some(scene) = frame.scene {
+                        self.input.wheel_lines = scene.wheel_lines;
+                        self.lines.resize_with(scene.grid_size.1, || None);
+                        self.scene.update(
+                            ctx,
+                            scene,
+                            &self.lines,
+                            self.motion && frame.base_revision.is_some(),
+                        );
+                    }
+                    for (n, line) in frame.lines {
+                        if let Some(row) = self.lines.get_mut(n) {
+                            *row = Some(line);
+                        } else {
+                            self.pending.push_back(Request::Snapshot);
+                            break;
+                        }
+                    }
+                    if let Some(last) = self.presented.replace(rev) {
+                        self.pending.push_back(Request::Presented(last));
+                    }
+                    ctx.request_repaint();
+                }
+            } else if let Some(rev) = self.presented.take() {
+                self.pending.push_back(Request::Presented(rev));
+            }
+        }
+        self.collect_closed(ctx);
+        // A Red command such as :wq can end the session directly. Keep
+        // Settings alive long enough to resolve any outstanding edits.
+        if self.done && self.dialog.is_none() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        let embedded = self.embedded();
+        let mut cmd = if ctx
+            .input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Comma))
+        {
+            SettingsCommand::Embedded
+        } else if std::mem::take(&mut self.show_settings)
+            || ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma))
+        {
+            SettingsCommand::Open
+        } else {
+            SettingsCommand::None
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &self.menu {
+            menu.drain(
+                ctx,
+                &mut self.pending,
+                self.error.is_none(),
+                embedded,
+                &mut cmd,
+            );
+        }
+        if let Some(error) = &mut self.error {
+            match error.screen(ctx, self.failed_open.is_some()) {
+                Some(dialog::Recovery::Retry) => self.retry(ctx),
+                Some(dialog::Recovery::Close) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                None => {}
+            }
+            return;
+        }
+        let opening = matches!(cmd, SettingsCommand::Open | SettingsCommand::Embedded);
+        if opening {
+            if self.dialog.is_none() {
+                if let Some(source) = &self.source {
+                    let dark =
+                        ctx.input(|i| i.raw.system_theme.or(self.theme) == Some(Theme::Dark));
+                    let page = if self.chooser.is_some() {
+                        dialog::Page::General
+                    } else {
+                        dialog::Page::Motion
+                    };
+                    match dialog::SettingsWindow::new(ctx, source, &self.settings, dark, page) {
+                        Ok(d) => self.dialog = Some(d),
+                        Err(e) => self.config_error = Some(dialog::Problem::settings(ctx, &e)),
+                    }
+                }
+            }
+            if let Some(window) = &self.dialog {
+                window.present(ctx, cmd == SettingsCommand::Embedded);
+                if window.embedded() && !embedded {
+                    self.scene.settle();
+                    self.cursor.reset();
+                    self.input = input::Input::default();
+                    self.pending.push_back(Request::Focus(false));
+                } else if !window.embedded() && embedded {
+                    self.resume_editor(ctx);
+                }
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            if self.embedded() || self.done {
+                cmd = SettingsCommand::Close;
+            } else {
+                self.pending.push_back(Action::Quit(false).into());
+            }
+        }
+        let notice = self.notice(ctx);
+        if self.chooser.is_some() {
+            self.choose_workspace(ctx, cmd, fonts_changed);
+            return;
+        }
+        if self.dims != grid.size {
+            self.dims = grid.size;
+            self.pending
+                .push_back(Request::Resize(self.dims.0, self.dims.1));
+        }
+        if let Some(theme) = ctx.input(|i| i.raw.system_theme) {
+            if self.theme != Some(theme) {
+                self.theme = Some(theme);
+                use crossterm::event::TerminalAppearance;
+                self.pending.push_back(
+                    InputEvent::TerminalAppearance {
+                        appearance: match theme {
+                            Theme::Light => TerminalAppearance::Light,
+                            Theme::Dark => TerminalAppearance::Dark,
+                        },
+                    }
+                    .into(),
+                );
+            }
+        }
+        if !self.embedded() && !opening && !self.done {
+            let (mut events, mods, dropped) =
+                ctx.input(|i| (i.events.clone(), i.modifiers, i.raw.dropped_files.clone()));
+            if let Some(rect) = notice.filter(|_| !self.input.dragging()) {
+                // Pointer actions on the notice must never reposition Red's cursor.
+                let hovering =
+                    ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
+                events.retain(|event| match event {
+                    Event::PointerMoved(p) | Event::PointerButton { pos: p, .. } => {
+                        !rect.contains(*p)
+                    }
+                    Event::MouseWheel { .. } => !hovering,
+                    _ => true,
+                });
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(documents) = &self.documents {
+                for path in documents.take(ctx) {
+                    self.pending.push_back(Action::OpenFile(path).into());
+                }
+            }
+            for file in dropped {
+                if let Some(file) = file
+                    .path
+                    .and_then(|p| p.into_os_string().into_string().ok())
+                {
+                    self.pending.push_back(Action::OpenFile(file).into());
+                }
+            }
+            if events
+                .iter()
+                .any(|e| matches!(e, Event::PointerButton { .. } | Event::WindowFocused(false)))
+            {
+                self.scene.settle();
+                self.cursor.reset();
+            }
+            self.input
+                .events(events, mods, &grid, &mut |r| self.pending.push_back(r));
+        }
+        if let Some(d) = &self.dialog {
+            self.pending.retain(|r| !matches!(r,Request::Action(a) if matches!(**a,Action::Quit(false)) && d.intercept_quit(ctx)));
+        }
+        if let Some(b) = &self.bridge {
+            while let Some(message) = self.pending.pop_front() {
+                if let Err(e) = b.tx.try_send(message) {
+                    self.pending.push_front(e.into_inner());
+                    ctx.request_repaint();
+                    break;
+                }
+            }
+        }
+        grid.box_drawing = self.settings.box_drawing;
+        let painter = ctx.layer_painter(LayerId::background());
+        self.scene.paint(&painter, &grid, &self.lines);
+        if self.lines.is_empty() {
+            painter.text(
+                screen.center(),
+                Align2::CENTER_CENTER,
+                "revide",
+                FontId::monospace(28.),
+                Color32::WHITE,
+            );
+        }
+
+        if let Some(dialog) = &self.dialog {
+            let block = dialog.embedded();
+            dialog.show(ctx, cmd, fonts_changed);
+            self.collect_closed(ctx);
+            if block {
+                return;
+            }
+        }
+        self.scene.accessibility(ctx, &grid, &self.lines);
+        self.cursor.paint(
+            &painter,
+            &grid,
+            self.scene.caret(),
+            &self.input.preedit,
+            self.motion && !self.input.dragging(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn runtime_icon_has_the_same_inset_as_the_mac_bundle() {
+        let image = window_icon();
+        assert_eq!((image.width, image.height), (1024, 1024));
+        let mut edges = (1024, 1024, 0, 0);
+        for (i, pixel) in image.rgba.as_chunks::<4>().0.iter().enumerate() {
+            if pixel[3] >= 128 {
+                let (x, y) = (i % 1024, i / 1024);
+                edges = (
+                    edges.0.min(x),
+                    edges.1.min(y),
+                    edges.2.max(x),
+                    edges.3.max(y),
+                );
+            }
+        }
+        assert_eq!(edges, (100, 100, 923, 923));
+    }
+
+    #[test]
+    fn recovery_cannot_silently_replace_requested_files_or_root() {
+        for args in [
+            vec!["revide", "--resume", "demo.txt"],
+            vec!["revide", "--resume", "-r", "/tmp"],
+        ] {
+            assert!(Options::try_parse_from(args).is_err());
+        }
+    }
+}

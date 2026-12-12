@@ -781,14 +781,15 @@ fn git_head_path(search_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn git_branch_from_head(search_dir: &Path) -> Option<String> {
+/// Read the full branch name or short detached commit from a checkout or worktree.
+pub fn git_branch_from_head(search_dir: &Path) -> Option<String> {
     let head = fs::read_to_string(git_head_path(search_dir)?).ok()?;
     let head = head.trim();
     let branch = head
         .strip_prefix("ref: refs/heads/")
         .or_else(|| head.strip_prefix("ref: "))
         .unwrap_or_else(|| head.get(..head.len().min(8)).unwrap_or(head));
-    (!branch.is_empty()).then(|| compact_git_branch(branch))
+    (!branch.is_empty()).then(|| branch.to_owned())
 }
 
 fn compact_git_branch(branch: &str) -> String {
@@ -1347,7 +1348,11 @@ fn render_source_segment(
 
 impl Editor {
     pub(crate) fn terminal_cursor_state(&self) -> crate::terminal_output::CursorState {
-        let position = (self.is_focused && !self.uses_synthetic_block_cursor())
+        // Native windows receive the real caret even in Normal mode. A modal
+        // workspace that suppresses the editor block must still hide it.
+        let block_in_grid = self.uses_synthetic_block_cursor()
+            && (!self.native_window || self.workspace_manager.is_active());
+        let position = (self.is_focused && !block_in_grid)
             .then(|| self.render_cursor_position())
             .flatten()
             .filter(|&(x, y)| x < usize::from(self.size.0) && y < usize::from(self.size.1));
@@ -1597,7 +1602,10 @@ impl Editor {
         buffer: &mut RenderBuffer,
         cursor_position: Option<(usize, usize)>,
     ) {
-        if self.workspace_manager.is_active() || !self.uses_synthetic_block_cursor() {
+        if self.native_window
+            || self.workspace_manager.is_active()
+            || !self.uses_synthetic_block_cursor()
+        {
             return;
         }
 
@@ -3400,6 +3408,11 @@ impl Editor {
 
             if let Some(selection) = self.selection {
                 let points = self.selected_cells_in_window(&Some(selection), window);
+                // Reuse the actual painted endpoints, including tabs and wraps.
+                // A rectangular selection has no single linear text range.
+                if self.native_window && self.mode != Mode::VisualBlock {
+                    buffer.visual_selection = points.first().copied().zip(points.last().copied());
+                }
                 buffer.apply_selection_for_points(
                     points,
                     &self.theme.editor_selection_style(),
@@ -4428,7 +4441,10 @@ impl Editor {
         }
 
         let repository_root = git_repository_root(&search_dir);
-        let branch = repository_root.as_deref().and_then(git_branch_from_head);
+        let branch = repository_root
+            .as_deref()
+            .and_then(git_branch_from_head)
+            .map(|branch| compact_git_branch(&branch));
         let changes = load_changes
             .then(|| repository_root.as_deref().and_then(git_changes_from_status))
             .flatten();

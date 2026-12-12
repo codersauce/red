@@ -1,0 +1,198 @@
+use super::*;
+use red::{headless::StyledSpan, theme::Style};
+
+fn symbol(ch: char, width: f32, height: f32) -> Mesh {
+    let mut mesh = Mesh::default();
+    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+    assert!(box_drawing::draw(
+        &mut mesh,
+        ch.encode_utf8(&mut [0; 4]),
+        bounds,
+        1.,
+        Color32::WHITE
+    ));
+    mesh
+}
+
+#[test]
+fn all_supported_symbols_stay_inside_their_cells() {
+    for (w, h) in [(4., 9.), (15., 34.), (19., 43.), (29., 68.)] {
+        for ch in ('─'..='▟').chain('\u{e0b0}'..='\u{e0b3}') {
+            let mesh = symbol(ch, w, h);
+            assert!(!mesh.is_empty() && mesh.is_valid(), "{ch}");
+            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(w, h)).expand(0.001);
+            assert!(
+                mesh.vertices.iter().all(|v| bounds.contains(v.pos)),
+                "{ch} at {w}×{h}"
+            );
+        }
+    }
+    for text in ["a", "東", "", "▀\u{301}", "👋"] {
+        assert!(!box_drawing::draw(
+            &mut Mesh::default(),
+            text,
+            Rect::EVERYTHING,
+            1.,
+            Color32::WHITE
+        ));
+    }
+}
+
+#[test]
+fn complementary_blocks_share_the_same_odd_pixel_edge() {
+    let bounds = |c| symbol(c, 15., 33.).calc_bounds();
+    assert_eq!(bounds('▀'), Rect::from_min_max(Pos2::ZERO, pos2(15., 17.)));
+    assert_eq!(
+        bounds('▄'),
+        Rect::from_min_max(pos2(0., 17.), pos2(15., 33.))
+    );
+    assert_eq!(bounds('▌').right(), bounds('▐').left());
+    assert_eq!(bounds('▚'), bounds('█'));
+    for (ch, coverage) in [('░', 0.25), ('▒', 0.5), ('▓', 0.75)] {
+        let mesh = symbol(ch, 15., 33.);
+        assert!(mesh
+            .vertices
+            .iter()
+            .all(|v| v.color == Color32::WHITE.gamma_multiply(coverage)));
+    }
+}
+
+fn draw(scale: f32, dy: f32, enabled: bool) -> (Grid, Vec<Shape>) {
+    let ctx = Context::default();
+    let mut input = RawInput::default();
+    input
+        .viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(scale);
+    ctx.begin_pass(input);
+    let mut grid = Grid::new(&ctx, Rect::from_min_size(Pos2::ZERO, vec2(401., 204.)), 24.);
+    grid.box_drawing = enabled;
+    let painter = ctx.layer_painter(LayerId::background());
+    grid.paint_lines(
+        &painter,
+        crate::benchmark::prompt_rows(0)
+            .iter()
+            .map(|line| (line, dy)),
+    );
+    (
+        grid,
+        ctx.end_pass().shapes.into_iter().map(|s| s.shape).collect(),
+    )
+}
+
+#[test]
+fn prompt_caps_and_rails_touch_across_spans_and_fractional_scroll() {
+    for scale in [1., 1.25, 1.5, 2.] {
+        for dy in [0., 0.25, -0.75, 3.33] {
+            let (grid, shapes) = draw(scale, dy, true);
+            let meshes: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match s {
+                    Shape::Mesh(mesh) => Some(mesh),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(meshes.len(), 1);
+            let mesh = meshes[0];
+            let edge = Color32::from_rgb(48, 95, 152);
+            let fill = Color32::from_rgb(222, 223, 227);
+            assert!(mesh
+                .vertices
+                .iter()
+                .all(|v| v.color == edge || v.color == fill));
+            let mut rects = Vec::new();
+            for vertices in mesh.vertices.as_chunks::<4>().0 {
+                let mut rect = Rect::NOTHING;
+                for v in vertices {
+                    let pt = v.pos.to_vec2() * scale;
+                    assert!((pt - pt.round()).length() < 0.001);
+                    rect.extend_with(pt.round().to_pos2());
+                }
+                rects.push(rect);
+            }
+            let x = |col| (grid.pos(col, 0).x * scale).round();
+            let y = |row| ((grid.pos(0, row).y + dy) * scale).round();
+            let half = |row| y(row) + ((y(row + 1) - y(row)) / 2.).round();
+            let filled = |x, y| rects.iter().any(|rect| rect.contains(pos2(x, y)));
+            for col in x(1) as i32..x(5) as i32 {
+                for row in half(0) as i32..half(2) as i32 {
+                    assert_eq!(
+                        filled(col as f32 + 0.5, row as f32 + 0.5),
+                        row < y(1) as i32 || row >= y(2) as i32,
+                        "{scale}× offset {dy} pixel {col},{row}"
+                    );
+                }
+            }
+            for col in [0, 5] {
+                let mid = (x(col) + x(col + 1)) * 0.5;
+                for row in half(0) as i32..half(2) as i32 {
+                    assert!(
+                        filled(mid, row as f32 + 0.5),
+                        "broken rail at {scale}× offset {dy} row {row}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn disabling_geometry_keeps_font_glyphs_and_hit_targets() {
+    let (on, enabled) = draw(1.25, 0., true);
+    let (off, disabled) = draw(1.25, 0., false);
+    assert_eq!((on.size, on.rect, on.cell), (off.size, off.rect, off.cell));
+    assert!(!enabled.iter().any(|s| matches!(s, Shape::Text(_))));
+    assert!(!disabled.iter().any(|s| matches!(s, Shape::Mesh(_))));
+    assert!(disabled
+        .iter()
+        .any(|s| matches!(s,Shape::Text(t) if t.galley.text()=="▄")));
+}
+
+#[test]
+fn half_pixel_origins_keep_the_same_line_weight_across_a_long_row() {
+    let ctx = Context::default();
+    ctx.begin_pass(Default::default());
+    let painter = ctx.layer_painter(LayerId::background());
+    let mut grid = Grid::new(
+        &ctx,
+        Rect::from_min_size(Pos2::ZERO, vec2(1024., 160.)),
+        24.,
+    );
+    grid.rect.min = pos2(10., 0.);
+    grid.cell = vec2(15.2, 34.);
+    grid.scale = 1.25;
+    let row = LinePatch {
+        row: 0,
+        text: "─".repeat(63),
+        spans: vec![StyledSpan {
+            text: "─".repeat(63),
+            style: Style::default(),
+        }],
+    };
+    grid.paint_lines(&painter, [(&row, 5.37)].into_iter());
+    let output = ctx.end_pass();
+    let mesh = output
+        .shapes
+        .iter()
+        .find_map(|s| {
+            if let Shape::Mesh(m) = &s.shape {
+                Some(m)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let mut ys: Vec<i32> = mesh
+        .vertices
+        .iter()
+        .map(|v| (v.pos.y * grid.scale).round() as i32)
+        .collect();
+    ys.sort_unstable();
+    ys.dedup();
+    assert_eq!(
+        ys.len(),
+        2,
+        "a horizontal line must have one top and one bottom, found {ys:?}"
+    );
+}

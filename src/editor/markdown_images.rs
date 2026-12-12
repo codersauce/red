@@ -361,7 +361,25 @@ struct TextGrid {
     samples: Arc<DecodedImage>,
 }
 
+/// A visible piece of a decoded image, clipped against Red's own overlays.
+pub struct NativeImage {
+    pub signature: u64,
+    pub origin: (u16, u16),
+    pub size: (u16, u16),
+    pub uv: [f32; 4],
+    image: Arc<DecodedImage>,
+}
+impl NativeImage {
+    pub fn rgba(&self) -> ([usize; 2], &[u8]) {
+        (
+            [self.image.width as usize, self.image.height as usize],
+            &self.image.rgba,
+        )
+    }
+}
+
 pub(super) struct ImageRuntime {
+    pub(super) native: bool,
     epoch: u64,
     hints: TerminalHints,
     probe: Probe,
@@ -390,6 +408,7 @@ impl ImageRuntime {
     pub(super) fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            native: false,
             epoch: 0,
             hints: TerminalHints::from_env(|key| std::env::var(key).ok()),
             probe: Probe::default(),
@@ -434,7 +453,44 @@ impl ImageRuntime {
     }
 
     pub(super) fn presentation(&self, mode: MarkdownImagesMode) -> ImagePresentation {
+        // Use the existing source-rectangle and popup clipping path. The native
+        // frontend takes decoded pixels before any terminal payload is encoded.
+        if self.native
+            && !matches!(
+                mode,
+                MarkdownImagesMode::Off | MarkdownImagesMode::Halfblocks
+            )
+        {
+            return ImagePresentation::Graphics(GraphicsProtocol::Kitty);
+        }
         choose_presentation(mode, &self.hints, self.probe)
+    }
+
+    pub(super) fn native_images(&self) -> Vec<NativeImage> {
+        self.pending
+            .iter()
+            .filter_map(|draw| {
+                let staged = self.staged.get(draw.staged_index)?;
+                let image = staged.decoded.clone()?;
+                let width = staged.pixel_w.max(1) as f32;
+                let height = staged.pixel_h.max(1) as f32;
+                let uv = draw.source.map_or([0., 0., 1., 1.], |s| {
+                    [
+                        s.x as f32 / width,
+                        s.y as f32 / height,
+                        (s.x + s.w) as f32 / width,
+                        (s.y + s.h) as f32 / height,
+                    ]
+                });
+                Some(NativeImage {
+                    signature: draw.signature,
+                    origin: (draw.x, draw.y),
+                    size: (draw.cols, draw.rows),
+                    uv,
+                    image,
+                })
+            })
+            .collect()
     }
 
     fn text_samples(
