@@ -21,9 +21,9 @@ const MAX_PREVIEW_LINES: usize = 400;
 const MAX_HISTORY_ENTRIES: usize = 500;
 
 #[derive(Debug, Clone)]
-struct EditPreview {
+pub(super) struct EditPreview {
     lines: Vec<DiffLine>,
-    stat: DiffStat,
+    pub(super) stat: DiffStat,
     /// Lines in the whole diff; `lines` holds at most MAX_PREVIEW_LINES of them.
     total: usize,
 }
@@ -35,7 +35,7 @@ pub(super) struct EditPreviews {
 }
 
 impl EditPreviews {
-    fn insert(&mut self, transaction_id: String, preview: EditPreview) {
+    pub(super) fn insert(&mut self, transaction_id: String, preview: EditPreview) {
         if self
             .previews
             .insert(transaction_id.clone(), preview)
@@ -60,16 +60,14 @@ pub(crate) enum EditHistoryScope {
     Workspace,
 }
 
-impl Editor {
-    /// Keeps a readable diff of an agent transaction while both documents exist.
-    pub(super) fn record_edit_preview(&mut self, transaction_id: &str, before: &str, after: &str) {
-        let (lines, stat, total) = unified_diff(before, after, PREVIEW_CONTEXT, MAX_PREVIEW_LINES);
-        self.edit_previews.insert(
-            transaction_id.to_string(),
-            EditPreview { lines, stat, total },
-        );
+impl EditPreview {
+    pub(super) fn new(diff: &crate::editing::LineDiff<'_>) -> Self {
+        let (lines, stat, total) = unified_diff(diff, PREVIEW_CONTEXT, MAX_PREVIEW_LINES);
+        Self { lines, stat, total }
     }
+}
 
+impl Editor {
     /// Builds the `EditHistory` response.
     pub(super) fn edit_history_payload(&self, scope: EditHistoryScope) -> Value {
         let now_ms = std::time::SystemTime::now()

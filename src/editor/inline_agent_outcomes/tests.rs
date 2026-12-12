@@ -351,3 +351,25 @@ async fn history_links_to_the_surviving_line_after_a_trailing_deletion() {
     });
     assert_eq!(link, Some(1));
 }
+
+#[tokio::test]
+async fn creation_excludes_the_placeholder_and_repeating_a_write_keeps_the_same_history() {
+    let root = tempfile::tempdir().unwrap();
+    let mut editor = fixture(root.path());
+    start(&mut editor, "agent", "turn-1");
+    for (name, text) in [("empty.txt", ""), ("new.txt", "first\nlast")] {
+        let result = write(&mut editor, "agent", name, text).await;
+        assert_eq!(result["saved"], true);
+        assert_eq!(fs::read_to_string(root.path().join(name)).unwrap(), text);
+        let file = outcome(&editor).files.last().unwrap();
+        assert!(file.created);
+        assert!(file.path.ends_with(name));
+        assert_eq!(file.edits[0].before, "");
+        assert_eq!(file.edits[0].after, text);
+        let previous = outcome(&editor).clone();
+        let repeat = write(&mut editor, "agent", name, text).await;
+        assert_eq!(repeat["changed"], false);
+        assert_eq!(outcome(&editor), &previous);
+        outcome(&editor).validate().unwrap();
+    }
+}

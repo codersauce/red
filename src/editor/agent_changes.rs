@@ -6,8 +6,36 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::json;
 
-use super::{Editor, Runtime};
+use super::{edit_history::EditPreview, Editor, Runtime};
 use crate::{agent_tools::presentation, buffer::Buffer, editing::LineHunk};
+
+/// Derive changed ranges and the history preview from the same comparison.
+/// The full texts only survive the write for an active inline handoff.
+pub(super) struct AgentEdit {
+    before: String,
+    after: String,
+    pub(super) hunks: Vec<LineHunk>,
+    preview: EditPreview,
+}
+
+impl AgentEdit {
+    pub(super) fn new(before: String, after: String) -> Self {
+        let diff = crate::editing::line_diff(&before, &after);
+        let hunks = crate::editing::hunks_from_diff(&diff);
+        let preview = EditPreview::new(&diff);
+        Self {
+            before,
+            after,
+            hunks,
+            preview,
+        }
+    }
+}
+
+pub(super) enum Source {
+    Write { created: bool, saved: bool },
+    Rename,
+}
 
 /// Line counts describe one applied edit. Locations refer to the resulting
 /// revision, including the nearest surviving line for a deletion at EOF.
@@ -23,17 +51,18 @@ pub(super) struct FileChange {
 }
 
 impl FileChange {
-    pub(super) fn new(
+    fn new(
         root: &Path,
         path: &Path,
         created: bool,
         saved: bool,
-        hunks: &[LineHunk],
+        edit: &AgentEdit,
         buffer: &Buffer,
     ) -> Self {
         let path = path.to_string_lossy().into_owned();
         let last = buffer.last_navigable_line();
-        let mut lines: Vec<_> = hunks
+        let mut lines: Vec<_> = edit
+            .hunks
             .iter()
             .take(64)
             .map(|h| h.new_lines.start.min(last))
@@ -45,8 +74,8 @@ impl FileChange {
         Self {
             label: presentation::compact_path(&presentation::label(&path, 2048), root),
             path,
-            added: hunks.iter().map(|h| h.new_lines.len()).sum(),
-            removed: hunks.iter().map(|h| h.old_lines.len()).sum(),
+            added: edit.preview.stat.added,
+            removed: edit.preview.stat.removed,
             lines,
             created,
             saved,
@@ -55,6 +84,34 @@ impl FileChange {
 }
 
 impl Editor {
+    /// Finish each file synchronously. A rename publishes its entire batch
+    /// after restoring the user's view and never takes over Follow.
+    pub(super) fn record_agent_edit(
+        &mut self,
+        root: &Path,
+        session: &str,
+        path: &Path,
+        edit: AgentEdit,
+        source: Source,
+        transaction: Option<String>,
+    ) -> FileChange {
+        let (created, saved) = match source {
+            Source::Write { created, saved } => (created, saved),
+            Source::Rename => (false, false),
+        };
+        let change = FileChange::new(root, path, created, saved, &edit, self.current_buffer());
+        if matches!(source, Source::Write { .. }) {
+            self.agent_edit_effect(path, &change, &edit.hunks);
+        }
+        if let Some(id) = transaction {
+            self.edit_previews.insert(id.clone(), edit.preview);
+            self.record_inline_agent_edit(session, path, created, || {
+                crate::inline_history::InlineAgentEdit::new(edit.before, edit.after, id, saved)
+            });
+        }
+        change
+    }
+
     pub(super) async fn report_agent_changes(
         &mut self,
         runtime: &mut Runtime,
@@ -77,17 +134,16 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editing::line_hunks;
 
     #[test]
     fn review_counts_replacements_and_links_eof_deletions_to_a_surviving_line() {
-        let hunks = line_hunks("old\nkeep\nremove", "new\nkeep\n");
+        let edit = AgentEdit::new("old\nkeep\nremove".into(), "new\nkeep\n".into());
         let change = FileChange::new(
             Path::new("/project"),
             Path::new("/project/src/main.rs"),
             false,
             false,
-            &hunks,
+            &edit,
             &Buffer::new(None, "new\nkeep\n".into()),
         );
         assert_eq!(change.label, "src/main.rs");
@@ -105,7 +161,7 @@ mod tests {
                 Path::new("/project/file"),
                 false,
                 true,
-                &line_hunks("first\nold", &after),
+                &AgentEdit::new("first\nold".into(), after),
                 &buffer,
             );
             assert_eq!(change.lines, [1], "ending {ending:?}");

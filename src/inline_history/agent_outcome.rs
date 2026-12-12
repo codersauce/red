@@ -107,7 +107,8 @@ impl InlineAgentOutcome {
     }
 
     pub fn record(&mut self, path: String, created: bool, edit: InlineAgentEdit) {
-        if edit.before == edit.after {
+        // Creating an empty file is observable even without a text difference.
+        if edit.before == edit.after && !(created && edit.saved) {
             return;
         }
         let index = self

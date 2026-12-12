@@ -8693,30 +8693,24 @@ impl Editor {
         #[cfg(feature = "helix")]
         if self.config.editing_model == crate::config::EditingModel::Helix {
             let before = self.current_buffer().contents();
-            self.replace_with_line_hunks(&before, contents);
+            self.replace_with_line_hunks(&crate::editing::line_hunks(&before, contents));
             return;
         }
         let end = self.current_buffer().char_idx_to_position(usize::MAX);
         self.replace_range(TextRange::new(TextPosition::new(0, 0), end), contents);
     }
 
-    /// Replaces the current buffer's `before` text with `after` by rewriting only the
-    /// lines that differ, inside the caller's transaction. The cursor and viewport stay
+    /// Apply only the changed lines in the caller's transaction. The cursor and viewport stay
     /// on the text they showed: lines inserted or removed above them shift them, and a
     /// cursor on a rewritten line keeps its column.
-    fn replace_with_line_hunks(
-        &mut self,
-        before: &str,
-        after: &str,
-    ) -> Vec<crate::editing::LineHunk> {
-        let hunks = crate::editing::line_hunks(before, after);
+    fn replace_with_line_hunks(&mut self, hunks: &[crate::editing::LineHunk]) {
         if hunks.is_empty() {
-            return hunks;
+            return;
         }
         #[cfg(feature = "helix")]
         if self.config.editing_model == crate::config::EditingModel::Helix {
-            self.replace_felix_hunks(&hunks);
-            return hunks;
+            self.replace_felix_hunks(hunks);
+            return;
         }
         let cursor = self.cursor_snapshot();
         for hunk in hunks.iter().rev() {
@@ -8728,10 +8722,9 @@ impl Editor {
             );
             self.replace_range(range, &hunk.new_text);
         }
-        let y = crate::editing::map_line(cursor.y, &hunks);
-        let vtop = crate::editing::map_line(cursor.vtop, &hunks).min(y);
+        let y = crate::editing::map_line(cursor.y, hunks);
+        let vtop = crate::editing::map_line(cursor.vtop, hunks).min(y);
         self.restore_cursor_snapshot(CursorSnapshot::new(cursor.x, y, vtop));
-        hunks
     }
 
     async fn apply_agent_contents(
@@ -8819,13 +8812,17 @@ impl Editor {
                 turn_id,
             },
         );
-        let hunks = self.replace_with_line_hunks(&before, &contents);
-        self.commit_transaction(self.cursor_snapshot());
-        let transaction_id = self
-            .current_buffer()
-            .undo_history
-            .latest_transaction()
-            .map(|transaction| transaction.id.clone());
+        // Undo must restore the buffer's placeholder newline. Review compares
+        // the new file to an empty file, where that newline never existed.
+        let edit = if placeholder {
+            self.replace_with_line_hunks(&crate::editing::line_hunks(&before, &contents));
+            agent_changes::AgentEdit::new(String::new(), contents)
+        } else {
+            let edit = agent_changes::AgentEdit::new(before, contents);
+            self.replace_with_line_hunks(&edit.hunks);
+            edit
+        };
+        let transaction_id = self.commit_transaction_id();
         let root = self
             .agent_manager
             .root()
@@ -8846,50 +8843,26 @@ impl Editor {
         };
         self.remember_agent_edit_answer(&write, path);
         let saved = persistence["saved"] == true;
-        let changed = !hunks.is_empty() || (created && saved);
+        let changed = transaction_id.is_some() || (created && saved);
         if changed {
-            // A new buffer starts with a placeholder newline. This is not
-            // a removed line, or an unchanged blank line in the new file.
-            let hunks = if placeholder {
-                crate::editing::line_hunks("", &contents)
-            } else {
-                hunks
-            };
-            let change = agent_changes::FileChange::new(
+            let change = self.record_agent_edit(
                 &root,
+                session_id,
                 path,
-                created,
-                saved,
-                &hunks,
-                self.current_buffer(),
+                edit,
+                agent_changes::Source::Write { created, saved },
+                transaction_id,
             );
-            self.agent_edit_effect(path, &change, &hunks);
             self.report_agent_changes(runtime, session_id, &[change])
                 .await;
-        }
-        if before != contents {
-            if let Some(transaction_id) = transaction_id {
-                self.record_edit_preview(&transaction_id, &before, &contents);
-                self.record_inline_agent_edit(
-                    session_id,
-                    path,
-                    created,
-                    crate::inline_history::InlineAgentEdit::new(
-                        before,
-                        contents,
-                        transaction_id,
-                        persistence["saved"].as_bool().unwrap_or(false),
-                    ),
-                );
-                self.sync_inline_change_summaries();
-            }
+            self.sync_inline_change_summaries();
         }
         let render_error = self.render(render_buffer).err();
         let operational_error = notification_error
             .map(|error| format!("change notification failed: {error}"))
             .or_else(|| render_error.map(|error| format!("render failed: {error}")));
         Ok(json!({
-            "ok": !expired && (keep_unsaved || persistence["saved"].as_bool().unwrap_or(false)) && operational_error.is_none(),
+            "ok": !expired && (keep_unsaved || saved) && operational_error.is_none(),
             "applied": true,
             "saved": saved,
             "changed": changed,
@@ -26818,6 +26791,17 @@ impl Editor {
         )
     }
 
+    /// A no-op must never attach a preview to the preceding transaction.
+    fn commit_transaction_id(&mut self) -> Option<String> {
+        if !self.commit_transaction(self.cursor_snapshot()) {
+            return None;
+        }
+        self.current_buffer()
+            .undo_history
+            .latest_transaction()
+            .map(|tx| tx.id.clone())
+    }
+
     fn commit_transaction(&mut self, after_cursor: CursorSnapshot) -> bool {
         let mut playback = self.macro_playback.take();
         let previous_edit = playback
@@ -29286,7 +29270,7 @@ impl Editor {
         document: &crate::lsp::PreparedWorkspaceDocument,
         label: &str,
         origin: EditOrigin,
-    ) {
+    ) -> Option<String> {
         if index != self.buffer_manager.active_index() {
             self.select_buffer_for_edit(index);
         }
@@ -29299,8 +29283,9 @@ impl Editor {
             }
         }
         debug_assert_eq!(self.current_buffer().contents(), document.contents);
-        self.commit_transaction(self.cursor_snapshot());
+        let id = self.commit_transaction_id();
         self.resume_insert_transaction(resume);
+        id
     }
 
     fn select_buffer(&mut self, index: usize) {
@@ -33975,6 +33960,12 @@ mod test {
         assert!(rows[0].contains("garden.txt"), "{rows:?}");
         assert!(rows.iter().any(|r| r.contains("plants")));
         assert!(rows[26].contains("garden.txt"), "{rows:?}");
+        let (_, preview) = editor.agent_preview().unwrap();
+        assert_eq!((preview.added, preview.removed), (2, 0));
+        let history = editor.edit_history_payload(edit_history::EditHistoryScope::Workspace);
+        let entry = &history["entries"][0];
+        assert_eq!(entry["added"], preview.added);
+        assert_eq!(entry["removed"], preview.removed);
         assert!(editor.handle_follow_key(KeyCode::Char('q')));
         assert!(editor.handle_follow_key(KeyCode::Char('f')));
         assert!(editor.agent_preview().is_none());

@@ -41,9 +41,18 @@ pub(crate) struct LineHunk {
 
 /// Returns the changed line runs from `before` to `after`, in document order.
 pub(crate) fn line_hunks(before: &str, after: &str) -> Vec<LineHunk> {
-    let diff = TextDiff::configure()
+    hunks_from_diff(&line_diff(before, after))
+}
+
+pub(crate) type LineDiff<'a> = TextDiff<'a, 'a, 'a, str>;
+
+pub(crate) fn line_diff<'a>(before: &'a str, after: &'a str) -> LineDiff<'a> {
+    TextDiff::configure()
         .timeout(DIFF_TIMEOUT)
-        .diff_lines(before, after);
+        .diff_lines(before, after)
+}
+
+pub(crate) fn hunks_from_diff(diff: &LineDiff<'_>) -> Vec<LineHunk> {
     let mut old_starts = vec![0];
     let mut chars = 0;
     for line in diff.old_slices() {
@@ -197,18 +206,12 @@ pub(crate) struct DiffStat {
     pub removed: usize,
 }
 
-/// Renders `before` → `after` as unified diff lines with `context` unchanged lines
-/// around each change. Keeps the first `max_lines` lines and also returns how many
-/// lines the whole diff has.
+/// Render a bounded preview from the same operations used to apply the edit.
 pub(crate) fn unified_diff(
-    before: &str,
-    after: &str,
+    diff: &LineDiff<'_>,
     context: usize,
     max_lines: usize,
 ) -> (Vec<DiffLine>, DiffStat, usize) {
-    let diff = TextDiff::configure()
-        .timeout(DIFF_TIMEOUT)
-        .diff_lines(before, after);
     let old = diff.old_slices();
     let new = diff.new_slices();
     let mut lines = Vec::new();
@@ -366,7 +369,7 @@ mod tests {
     fn preview_lines_are_clipped_so_minified_files_stay_small() {
         let before = format!("{}\n", "a".repeat(50_000));
         let after = format!("b{}\n", "a".repeat(50_000));
-        let (lines, stat, _) = unified_diff(&before, &after, 3, 100);
+        let (lines, stat, _) = unified_diff(&line_diff(&before, &after), 3, 100);
         assert_eq!(
             stat,
             DiffStat {
@@ -387,7 +390,7 @@ mod tests {
         let after = before
             .replace("line 5\n", "line five\n")
             .replace("line 15\n", "");
-        let (lines, stat, total) = unified_diff(&before, &after, 2, 100);
+        let (lines, stat, total) = unified_diff(&line_diff(&before, &after), 2, 100);
         assert_eq!(total, lines.len());
         assert_eq!(
             stat,
@@ -429,7 +432,7 @@ mod tests {
         assert_eq!(lines[3].old_line, Some(5));
         assert_eq!(lines[4].new_line, Some(5));
 
-        let (lines, _, total) = unified_diff(&before, &after, 2, 4);
+        let (lines, _, total) = unified_diff(&line_diff(&before, &after), 2, 4);
         assert_eq!(lines.len(), 4);
         assert_eq!(total, 13, "the full length is kept when lines are cut");
     }

@@ -987,30 +987,17 @@ impl Editor {
                 ));
                 self.buffer_manager.len() - 1
             });
-            self.apply_prepared_document(index, &document, "LSP rename", origin.clone());
-            let hunks = crate::editing::line_hunks(&document.original_contents, &document.contents);
-            changes.push(super::agent_changes::FileChange::new(
+            let transaction =
+                self.apply_prepared_document(index, &document, "LSP rename", origin.clone());
+            let edit = agent_changes::AgentEdit::new(document.original_contents, document.contents);
+            changes.push(self.record_agent_edit(
                 &context.root,
+                &context.session,
                 Path::new(&path),
-                false,
-                false,
-                &hunks,
-                self.current_buffer(),
+                edit,
+                agent_changes::Source::Rename,
+                transaction,
             ));
-            if let Some(transaction) = self.current_buffer().undo_history.latest_transaction() {
-                let transaction_id = transaction.id.clone();
-                self.record_inline_agent_edit(
-                    &context.session,
-                    Path::new(&path),
-                    false,
-                    crate::inline_history::InlineAgentEdit::new(
-                        document.original_contents,
-                        document.contents,
-                        transaction_id,
-                        false,
-                    ),
-                );
-            }
             changed.push(index);
         }
         self.restore_active_view(view);

@@ -281,7 +281,7 @@ impl Editor {
         session: &str,
         path: &Path,
         created: bool,
-        edit: InlineAgentEdit,
+        make_edit: impl FnOnce() -> InlineAgentEdit,
     ) {
         let Some((request, index)) = self.active_inline_agent_request(session) else {
             return;
@@ -291,7 +291,7 @@ impl Editor {
             .turn_mut(&request)
             .and_then(|turn| turn.agent_outcomes.get_mut(index))
         {
-            outcome.record(path.to_string_lossy().into_owned(), created, edit);
+            outcome.record(path.to_string_lossy().into_owned(), created, make_edit());
         }
         self.mark_inline_history_dirty();
     }
