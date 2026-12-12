@@ -1,5 +1,5 @@
 //! Red reads config.toml and -c once. Only this frontend interprets its
-//! [revide] table. The optional sidecar also works alongside older Red builds.
+//! `[revide]` table. The optional sidecar also works alongside older Red builds.
 mod edit;
 
 use crate::effects::{CursorSettings, Effect};
