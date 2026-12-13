@@ -22,6 +22,19 @@ The workspace integration tests build both `red` and `red-fff-parity`.
 The keyboard and search checks reuse those binaries. Keep the integration
 targets in the workspace test command when changing CI or Runner Sizing.
 
+## Fast CI for an active review
+
+Apply the `ci-fast` label to a same-repository PR to start a replacement CI
+run immediately. Later pushes keep the faster runners until the label is
+removed. Removing it changes the next run and leaves the current run alone.
+Adding the label late repeats completed CI jobs, so apply it early when possible.
+
+Planning, workflow lint, formatting, changelog and the gate use WarpBuild
+Linux 2x. Clippy, runtime self-check and documentation use Linux 8x.
+The test matrix, required checks and secondary workflows stay the same.
+Forks use standard GitHub runners. Other labels leave the active run alone
+and must never report a skipped check named `CI Gate`.
+
 ## Secondary checks and caches
 
 Felix conformance runs for editor, input, dependency, fixture and test changes.

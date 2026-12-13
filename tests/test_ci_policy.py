@@ -199,7 +199,9 @@ class CiGateTest(unittest.TestCase):
         )
 
         self.assertEqual(contexts, {"CI Gate"})
-        self.assertIn("    name: CI Gate\n", workflow)
+        # Skipped checks pass branch protection, so ignored labels need a distinct name.
+        gate = workflow.split("\n  gate:\n", 1)[1]
+        self.assertIn("needs.plan.result == 'skipped' && 'Ignored label' || 'CI Gate'", gate)
 
 
 if __name__ == "__main__":
