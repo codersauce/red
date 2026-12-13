@@ -1,36 +1,36 @@
 schema_version = 1
-version = "0.15.1"
-headline = "Reopen projects and get language tools working in Revide"
-summary = "Revide reopens your last project and lets you switch folders in the same window. On macOS, desktop launches find tools from your shell and signed builds can load approved grammar packs."
+version = "0.16.0"
+headline = "Explore types from documentation"
+summary = "In Red and Revide, press K twice to explore the types in a signature. You can also install a missing rust-analyzer from Messages and save unfinished code when formatting fails."
 website = "https://github.com/codersauce/red/releases/latest"
 
-x_post = """{launch}. Revide reopens your last project. Mac builds now load approved grammars and find tools like Cargo when launched from Finder. Red and Revide explain failed language server requests in :messages.
+x_post = """{launch}. Press K twice to focus documentation, Enter to jump to a type and Ctrl-o to come back. Red and Revide also let you install a missing rust-analyzer from Messages and save when formatting fails.
 
 {url}"""
-bluesky_post = """{launch}. Switch projects without leaving Revide. On macOS, launch from Finder with access to your shell’s development tools and approved grammar packs. Use :messages to investigate language server errors.
+bluesky_post = """{launch}. Explore types from documentation with K K, install a missing rust-analyzer from Messages and save unfinished code even when the formatter rejects it.
 
 {url}"""
 
 [[stories]]
-id = "revide-mac-languages"
-title = "Use your language tools from Finder"
-summary = "Revide checks your login shell for development tools such as Cargo. The signed macOS app can load native grammars you approved in Red. Replacing a grammar still requires fresh approval."
-status = "improved"
-pull_requests = [503, 504]
-channels = ["github", "discord", "x", "bluesky", "in_app"]
-
-[[stories]]
-id = "revide-reopen"
-title = "Reopen the last project"
-summary = "Launch Revide without a path to reopen your last project when workspace history is enabled. Press ⌘⇧W on macOS or Ctrl+Shift+W on Windows and Linux to return to the chooser. Pass a dot as the path to open the current folder."
+id = "hover-navigation"
+title = "Jump to a type from documentation"
+summary = "Press K to preview documentation and K again to focus it. Select a type with j or k, press Enter to jump and use Ctrl-o to return. If the hover has no links, Red asks the language server for type definitions when supported."
 status = "new"
-pull_requests = [502]
+pull_requests = [511, 512]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "language-diagnostics"
-title = "Find out why navigation failed"
-summary = "Check :messages for the server error and :config-diagnostics for the affected language and grammar. After fixing a missing executable, run :languages reload to retry."
+id = "rust-analyzer-install"
+title = "Install rust-analyzer for the right toolchain"
+summary = "When rustup reports a missing rust-analyzer component, select the issue in :messages. Press i to review the command and Y to install it, or y to copy the command. After installation, Red retries failed servers with your current edits."
+status = "new"
+pull_requests = [509]
+channels = ["github", "discord", "x", "bluesky", "in_app"]
+
+[[stories]]
+id = "save-unformatted"
+title = "Save unfinished code"
+summary = "If format on save fails and the buffer is still current, Red saves the unformatted text and warns you. Manual formatting never saves the file. Code action errors and empty results stay visible after the picker closes."
 status = "improved"
-pull_requests = [505, 506]
+pull_requests = [510]
 channels = ["github", "discord", "x", "bluesky", "in_app"]

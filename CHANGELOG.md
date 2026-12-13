@@ -2,6 +2,19 @@
 
 All notable changes to Red are documented in this file.
 
+## [0.16.0](https://github.com/codersauce/red/compare/v0.15.1...v0.16.0)
+
+### Features
+
+- **lsp:** Look up type definitions when focusing a hover without links ([#512](https://github.com/codersauce/red/issues/512)) ([6a99259](https://github.com/codersauce/red/commit/6a99259a5435392b18d63e9ffe48807a6ad00885))
+- **lsp:** Offer to install missing rust-analyzer from Messages ([#509](https://github.com/codersauce/red/issues/509)) ([7186cee](https://github.com/codersauce/red/commit/7186cee17ce1e089712295fbb749a595097e62c0))
+- **editor:** Focus hovers with K and jump to rust-analyzer type links ([#511](https://github.com/codersauce/red/issues/511)) ([f69ac29](https://github.com/codersauce/red/commit/f69ac291b1dec1dab5078008dad82424337cf313))
+
+### Bug Fixes
+
+- **editor:** Save on formatter errors and keep code action feedback visible ([#510](https://github.com/codersauce/red/issues/510)) ([4cad2e6](https://github.com/codersauce/red/commit/4cad2e6ffb396c49cbb3554c6e9033a3e18426eb))
+- **packaging:** Update Scoop and Arch packages to v0.15.1 ([#508](https://github.com/codersauce/red/issues/508)) ([aa398f0](https://github.com/codersauce/red/commit/aa398f037ea58b3047033949ea0aef1f75056b20))
+
 ## [0.15.1](https://github.com/codersauce/red/compare/v0.15.0...v0.15.1)
 
 ### Features
