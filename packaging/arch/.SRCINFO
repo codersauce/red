@@ -1,6 +1,6 @@
 pkgbase = red-editor-bin
 	pkgdesc = Modal terminal text editor with built-in Husk plugins
-	pkgver = 0.15.0
+	pkgver = 0.15.1
 	pkgrel = 1
 	url = https://getred.dev
 	arch = x86_64
@@ -9,11 +9,11 @@ pkgbase = red-editor-bin
 	depends = glibc
 	depends = gcc-libs
 	optdepends = git: Git integration
-	provides = red-editor=0.15.0
+	provides = red-editor=0.15.1
 	conflicts = red-editor
 	options = !strip
 	options = !debug
-	source = red-editor-bin-0.15.0.tar.gz::https://github.com/codersauce/red/releases/download/v0.15.0/red-x86_64-unknown-linux-gnu.tar.gz
-	sha256sums = a194c553ace17e5768850b6e45f25498232c78d75f8f926f649f1a8669ac1654
+	source = red-editor-bin-0.15.1.tar.gz::https://github.com/codersauce/red/releases/download/v0.15.1/red-x86_64-unknown-linux-gnu.tar.gz
+	sha256sums = 319cecb011860546722be68f356f9212c86eb64f4b9326c20dffa1a82d76364f
 
 pkgname = red-editor-bin
