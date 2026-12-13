@@ -14310,8 +14310,16 @@ impl Editor {
             }
             InboundMessage::ClientFailure { source, error } => {
                 self.remove_lsp_diagnostics_for_source(source);
-                if let crate::lsp::LspError::MissingRustAnalyzer(toolchain) = error {
-                    self.report_missing_rust_analyzer(&source.key, toolchain);
+                if let crate::lsp::LspError::MissingRustAnalyzer {
+                    toolchain,
+                    rustup_home,
+                } = error
+                {
+                    self.report_missing_rust_analyzer(
+                        &source.key,
+                        toolchain,
+                        rustup_home.as_deref(),
+                    );
                     return None;
                 }
                 self.report_issue(format!("lsp:{}", source.key), format!("Language server {} stopped: {error}. Run :languages reload, repair its configuration, or disable it.", source.key));

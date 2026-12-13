@@ -923,11 +923,49 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rust_analyzer_recovery_preserves_the_server_rustup_home() {
+        let mut editor = editor(100, 32);
+        let home = "/tmp/Red user's toolchains";
+        let error = crate::lsp::LspError::MissingRustAnalyzer {
+            toolchain: "stable-aarch64-apple-darwin".into(),
+            rustup_home: Some(home.into()),
+        };
+        editor.handle_lsp_message(
+            &InboundMessage::ClientFailure {
+                source: LspRequestSource {
+                    key: "rust:/project".into(),
+                    instance: 1,
+                },
+                error,
+            },
+            None,
+        );
+        editor.open_messages();
+        editor.handle_message_action(&MessageAction::Install);
+        let offer = editor
+            .message_browser
+            .as_ref()
+            .unwrap()
+            .confirming_install
+            .clone()
+            .unwrap();
+        assert_eq!(
+            offer.command(),
+            r"env RUSTUP_HOME='/tmp/Red user'\''s toolchains' rustup component add rust-analyzer --toolchain stable-aarch64-apple-darwin"
+        );
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", r#"test "$RUSTUP_HOME" = "$EXPECTED_HOME""#]);
+        command.env("EXPECTED_HOME", home);
+        offer.install(command).await.unwrap();
+    }
+
     #[test]
     fn rust_analyzer_recovery_binds_confirmation_to_the_displayed_issue() {
         let mut editor = editor(100, 32);
         editor.config.clipboard.enabled = false;
-        editor.report_missing_rust_analyzer("rust:/project", "1.99.1-aarch64-apple-darwin");
+        editor.report_missing_rust_analyzer("rust:/project", "1.99.1-aarch64-apple-darwin", None);
         editor.open_messages();
         editor.handle_message_action(&MessageAction::Copy);
         assert_eq!(

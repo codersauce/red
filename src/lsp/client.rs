@@ -720,7 +720,10 @@ impl RealLspClient {
             if let Some(stderr) = monitor.stderr_summary() {
                 if !self.initialized && super::workspace_settings::is_rust_analyzer(&self.config) {
                     if let Some(toolchain) = missing_rust_analyzer(&stderr) {
-                        return Some(LspError::MissingRustAnalyzer(toolchain.to_owned()));
+                        return Some(LspError::MissingRustAnalyzer {
+                            toolchain: toolchain.to_owned(),
+                            rustup_home: self.config.env.get("RUSTUP_HOME").cloned(),
+                        });
                     }
                 }
                 reason.push_str(": ");

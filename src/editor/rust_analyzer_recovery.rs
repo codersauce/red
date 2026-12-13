@@ -13,6 +13,7 @@ pub(super) struct Offer {
     id: NotificationId,
     version: u64,
     toolchain: String,
+    rustup_home: Option<String>,
 }
 
 impl Offer {
@@ -27,10 +28,23 @@ impl Offer {
     }
 
     pub(super) fn command(&self) -> String {
-        format!("rustup {}", self.args().join(" "))
+        let command = format!("rustup {}", self.args().join(" "));
+        match &self.rustup_home {
+            None => command,
+            #[cfg(not(windows))]
+            Some(home) => format!("env RUSTUP_HOME='{}' {command}", home.replace("'", "'\\''")),
+            #[cfg(windows)]
+            Some(home) => format!(
+                "$env:RUSTUP_HOME = '{}'; {command}",
+                home.replace("'", "''")
+            ),
+        }
     }
 
-    async fn install(self, mut rustup: tokio::process::Command) -> anyhow::Result<()> {
+    pub(super) async fn install(self, mut rustup: tokio::process::Command) -> anyhow::Result<()> {
+        if let Some(home) = &self.rustup_home {
+            rustup.env("RUSTUP_HOME", home);
+        }
         let output = rustup
             .args(self.args())
             .stdin(std::process::Stdio::null())
@@ -60,7 +74,12 @@ impl Recovery {
 }
 
 impl Editor {
-    pub(super) fn report_missing_rust_analyzer(&mut self, key: &str, toolchain: &str) {
+    pub(super) fn report_missing_rust_analyzer(
+        &mut self,
+        key: &str,
+        toolchain: &str,
+        rustup_home: Option<&str>,
+    ) {
         let summary = format!(
             "rust-analyzer is missing for {toolchain}. Open :messages to install and retry."
         );
@@ -78,10 +97,18 @@ impl Editor {
         match self.publish_notification(notice) {
             Ok(id) => {
                 let version = self.notifications.get(id).unwrap().content_version;
-                self.rust_analyzer_recovery.offers.insert(id, Offer { id, version, toolchain: toolchain.to_owned() });
+                let offer = Offer {
+                    id,
+                    version,
+                    toolchain: toolchain.to_owned(),
+                    rustup_home: rustup_home.map(str::to_owned),
+                };
+                self.rust_analyzer_recovery.offers.insert(id, offer);
                 self.set_routine_error(Some(summary));
             }
-            Err(_) => self.set_routine_error(Some(format!("Run rustup component add rust-analyzer --toolchain {toolchain} then :languages reload"))),
+            Err(_) => self.set_routine_error(Some(format!(
+                "Install rust-analyzer for {toolchain} in the server's rustup home, then run :languages reload"
+            ))),
         }
     }
 
