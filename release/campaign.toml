@@ -1,5 +1,5 @@
 schema_version = 1
-version = "0.15.0"
+version = "0.15.1"
 headline = "Meet Revide, Red’s desktop preview"
 summary = "Open a project from your desktop and keep your Red keybindings, plugins and workspace layout. Revide runs Red in a native window on macOS, Windows and Linux. No separate Red installation is required."
 website = "https://github.com/codersauce/red/releases/latest"
