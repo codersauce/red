@@ -1,52 +1,36 @@
 schema_version = 1
-version = "0.15.0"
-headline = "Meet Revide, Red’s desktop preview"
-summary = "Open a project from your desktop and keep your Red keybindings, plugins and workspace layout. Revide runs Red in a native window on macOS, Windows and Linux. No separate Red installation is required."
+version = "0.15.1"
+headline = "Reopen projects and get language tools working in Revide"
+summary = "Revide reopens your last project and lets you switch folders in the same window. On macOS, desktop launches find tools from your shell and signed builds can load approved grammar packs."
 website = "https://github.com/codersauce/red/releases/latest"
 
-x_post = """{launch}. Meet Revide, a desktop preview for macOS, Windows and Linux. Open a recent project in a native window with your Red keybindings and plugins. Python highlighting now comes built in.
+x_post = """{launch}. Revide reopens your last project. Mac builds now load approved grammars and find tools like Cargo when launched from Finder. Red and Revide explain failed language server requests in :messages.
 
 {url}"""
-bluesky_post = """{launch}. Try Revide on macOS, Windows or Linux. Pick a workspace and edit in a native window with your Red keybindings and plugins. Both editors now recognize more filetypes and include Python highlighting.
+bluesky_post = """{launch}. Switch projects without leaving Revide. On macOS, launch from Finder with access to your shell’s development tools and approved grammar packs. Use :messages to investigate language server errors.
 
 {url}"""
 
 [[stories]]
-id = "revide-desktop"
-title = "Choose a workspace in Revide"
-summary = "Download the Revide package for your platform. Launch it from the desktop to search recent projects by path or Git branch, or drop a folder onto the window. Both Apple Silicon and Intel Mac builds are signed and notarized."
-status = "new"
-pull_requests = [491, 492, 495]
+id = "revide-mac-languages"
+title = "Use your language tools from Finder"
+summary = "Revide checks your login shell for development tools such as Cargo. The signed macOS app can load native grammars you approved in Red. Replacing a grammar still requires fresh approval."
+status = "improved"
+pull_requests = [503, 504]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "python"
-title = "Edit Python without a language pack"
-summary = "Red and Revide include Python highlighting and indentation for scripts and type stubs. Install Pyright for completion and diagnostics. Black formatting remains opt-in."
-status = "improved"
-pull_requests = [494]
+id = "revide-reopen"
+title = "Reopen the last project"
+summary = "Launch Revide without a path to reopen your last project when workspace history is enabled. Press ⌘⇧W on macOS or Ctrl+Shift+W on Windows and Linux to return to the chooser. Pass a dot as the path to open the current folder."
+status = "new"
+pull_requests = [502]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "filetype-detection"
-title = "Recognize files without extensions"
-summary = "Red and Revide use filenames, paths and file contents to identify more filetypes. An extensionless Ghostty config with a leading comment can now get configuration highlighting."
+id = "language-diagnostics"
+title = "Find out why navigation failed"
+summary = "Check :messages for the server error and :config-diagnostics for the affected language and grammar. After fixing a missing executable, run :languages reload to retry."
 status = "improved"
-pull_requests = [493]
-channels = ["github", "discord", "bluesky", "in_app"]
-
-[[stories]]
-id = "vim-numbers"
-title = "Adjust numbers in Vim mode"
-summary = "Press Ctrl-A to increment a number or Ctrl-X to decrement it. To turn a column of zeros into a numbered list, select the lines in Visual mode and press g followed by Ctrl-A. One undo restores the whole selection."
-status = "new"
-pull_requests = [490]
-channels = ["github", "discord", "in_app"]
-
-[[stories]]
-id = "agent-review"
-title = "Review agent edits more accurately"
-summary = "Follow, Changes and Agent History agree on line counts when an agent creates a file. Review links reach the last line even when the file has no trailing newline."
-status = "improved"
-pull_requests = [489]
-channels = ["github", "in_app"]
+pull_requests = [505, 506]
+channels = ["github", "discord", "x", "bluesky", "in_app"]

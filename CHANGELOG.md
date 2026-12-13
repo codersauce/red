@@ -2,6 +2,26 @@
 
 All notable changes to Red are documented in this file.
 
+## [0.15.1](https://github.com/codersauce/red/compare/v0.15.0...v0.15.1)
+
+### Features
+
+- **revide:** Reopen the last project and add Close Project ([#502](https://github.com/codersauce/red/issues/502)) ([f4d3085](https://github.com/codersauce/red/commit/f4d308505fd8131b159e319cf771c52f0d4d90e9))
+
+### Bug Fixes
+
+- **revide:** Discover macOS development tools on desktop launch ([#503](https://github.com/codersauce/red/issues/503)) ([90c4acb](https://github.com/codersauce/red/commit/90c4acb99c32cdc0c7e871229d30312205512141))
+- **lsp:** Explain server failures and retry failed launches on reload ([#506](https://github.com/codersauce/red/issues/506)) ([df3a032](https://github.com/codersauce/red/commit/df3a032c23e98ef254d92e5efc0d6d0a8e1a745b))
+- **config:** Identify failed languages and wrap diagnostic details ([#505](https://github.com/codersauce/red/issues/505)) ([0e6b707](https://github.com/codersauce/red/commit/0e6b7071bf9af1d9354bf7bce4435175e8e0c09f))
+- **revide:** Load approved native grammars in signed macOS builds ([#504](https://github.com/codersauce/red/issues/504)) ([b283795](https://github.com/codersauce/red/commit/b2837957cd04720ded69e365e8e988b629dbd176))
+- **packaging:** Update Scoop and Arch packages to v0.15.0 ([#501](https://github.com/codersauce/red/issues/501)) ([5b1beae](https://github.com/codersauce/red/commit/5b1beae02810d14495b9d1202694bf34a795c623))
+
+### Continuous Integration
+
+- Share Windows release caches across checkout drives ([#500](https://github.com/codersauce/red/issues/500)) ([520c638](https://github.com/codersauce/red/commit/520c6381e7a6e0148a0e5b37b19483f249f1ecfc))
+- Route fast Windows release builds to WarpBuild ([#499](https://github.com/codersauce/red/issues/499)) ([1f77578](https://github.com/codersauce/red/commit/1f77578dd14c99ee4e1eef32e17c8be5f542c3c6))
+- Speed up Intel macOS builds on fast release PRs ([#498](https://github.com/codersauce/red/issues/498)) ([6142672](https://github.com/codersauce/red/commit/6142672b037b77d007f12eff8eca76403e20a0b4))
+
 ## [0.15.0](https://github.com/codersauce/red/compare/v0.14.0...v0.15.0)
 
 ### Features
