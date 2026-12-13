@@ -2,8 +2,8 @@
 use std::{
     env,
     ffi::{OsStr, OsString},
-    io::{self, Read, Seek},
-    os::unix::{ffi::OsStrExt, process::CommandExt},
+    io::{self, Read},
+    os::unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -34,13 +34,18 @@ fn resolve(
     timeout: Duration,
     inherited: Option<OsString>,
 ) -> io::Result<OsString> {
-    // A pipe could block startup if a shell hook inherits stdout or writes too much.
-    let mut output = tempfile::tempfile()?;
+    // A bounded socket avoids waiting for EOF from inherited descriptors.
+    let (output, writer) = UnixStream::pair()?;
+    output.set_nonblocking(true)?;
+    // SAFETY: only the async-signal-safe setsid runs between fork and exec.
+    // Detaching from the terminal keeps interactive shells from using job control.
+    unsafe {
+        command.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(io::Error::other));
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .stdout(output.try_clone()?)
-        .process_group(0)
+        .stdout(std::os::fd::OwnedFd::from(writer))
         .spawn()?;
     let start = Instant::now();
     loop {
@@ -51,16 +56,27 @@ fn resolve(
             break;
         }
         if start.elapsed() >= timeout {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(child.id() as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
             let _ = child.kill();
             let _ = child.wait();
             return Err(io::ErrorKind::TimedOut.into());
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    output.rewind()?;
+    drop(command);
     let mut bytes = Vec::new();
-    output.take(65537).read_to_end(&mut bytes)?;
+    if let Err(error) = output.take(65537).read_to_end(&mut bytes) {
+        if error.kind() != io::ErrorKind::WouldBlock {
+            return Err(error);
+        }
+    }
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    if bytes.len() > 65536 {
+        return Err(invalid());
+    }
     let path = bytes.split(|&b| b == 0).collect::<Vec<_>>();
     let [.., b"revide", value] = path.as_slice() else {
         return Err(invalid());
@@ -100,7 +116,12 @@ mod tests {
 
     #[test]
     fn stalled_or_noisy_shell_does_not_supply_a_path() {
-        let err = resolve(shell("exec sleep 10"), Duration::from_millis(50), None).unwrap_err();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = shell("(sleep 0.5; touch leaked) & wait");
+        cmd.current_dir(dir.path());
+        let err = resolve(cmd, Duration::from_millis(150), None).unwrap_err();
+        std::thread::sleep(Duration::from_millis(550));
+        assert!(!dir.path().join("leaked").exists());
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(resolve(shell("echo /bogus"), Duration::from_secs(2), None).is_err());
     }

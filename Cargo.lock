@@ -5221,6 +5221,7 @@ dependencies = [
  "fontdb",
  "husk-cli",
  "muda",
+ "nix 0.28.0",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-core-services",
