@@ -1,5 +1,5 @@
 schema_version = 1
-version = "0.15.1"
+version = "0.16.0"
 headline = "Reopen projects and get language tools working in Revide"
 summary = "Revide reopens your last project and lets you switch folders in the same window. On macOS, desktop launches find tools from your shell and signed builds can load approved grammar packs."
 website = "https://github.com/codersauce/red/releases/latest"
