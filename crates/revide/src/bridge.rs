@@ -171,7 +171,10 @@ async fn run(
         let recorded = remember_workspace
             .then(crate::launcher::Recents::record)
             .flatten();
+        let mut close_project = false;
         while !core.stopped() {
+            // Forget rejected closes and cancelled writes before accepting another quit.
+            close_project &= core.quit_pending();
             let request = tokio::select! {
                 _ = reload.tick() => {
                     if let Some(settings)=source.reload(){
@@ -205,20 +208,15 @@ async fn run(
                     continue;
                 }
                 Some(Request::CloseProject) => {
-                    let delta = core.window_action(Action::Quit(false)).await?;
-                    // A preview, pending save or dirty buffer can consume the
-                    // request. Never carry its intent into a later normal quit.
-                    if core.stopped() {
-                        if let Some(folder) = recorded {
-                            if let Err(e) = crate::launcher::Recents::close(&folder) {
-                                eprintln!("Could not clear last workspace: {e:#}");
-                            }
-                        }
-                        return Ok(Exit::Chooser);
-                    }
-                    delta
+                    close_project = true;
+                    core.window_action(Action::Quit(false)).await?
                 }
-                Some(Request::Action(action)) => core.window_action(*action).await?,
+                Some(Request::Action(action)) => {
+                    if matches!(*action, Action::Quit(_)) {
+                        close_project = false;
+                    }
+                    core.window_action(*action).await?
+                }
                 Some(Request::Presented(rev)) => {
                     core.mark_frame_presented(rev);
                     if release {
@@ -231,6 +229,14 @@ async fn run(
             if !core.stopped() {
                 publish(&core, Some(delta));
             }
+        }
+        if close_project && core.stopped() {
+            if let Some(folder) = recorded {
+                if let Err(e) = crate::launcher::Recents::close(&folder) {
+                    eprintln!("Could not clear last workspace: {e:#}");
+                }
+            }
+            return Ok(Exit::Chooser);
         }
         Ok(Exit::Quit)
     }

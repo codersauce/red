@@ -2466,6 +2466,12 @@ impl DetachedEditorCore {
         self.stopped
     }
 
+    /// The window must keep servicing the editor until its pending save settles.
+    #[must_use]
+    pub fn quit_pending(&self) -> bool {
+        self.editor.deferred_quit != DeferredQuit::None
+    }
+
     /// Observes command settlement without timing assumptions in subprocess tests.
     #[doc(hidden)]
     pub fn test_rpc_command_pending(&self, owner: &str) -> bool {
@@ -46917,6 +46923,35 @@ while True:
             assert_eq!(editor.current_buffer().file.as_deref(), source.to_str());
         }
         assert_eq!(std::fs::read_to_string(existing).unwrap(), "another file\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_close_waits_for_pending_format_save() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("native.rs");
+        std::fs::write(&path, "unformatted\n").unwrap();
+        let buffer = Buffer::load_or_create(Some(path.to_string_lossy().into_owned()))
+            .await
+            .unwrap();
+        let (editor, _, release, _) = delayed_formatter_editor(root.path(), buffer);
+        let mut core = DetachedEditorCore::embedded(editor).await.unwrap();
+        core.window_action(Action::Command("w".into()))
+            .await
+            .unwrap();
+        core.window_action(Action::Quit(false)).await.unwrap();
+        assert!(core.quit_pending() && !core.stopped());
+        std::fs::write(release, "release").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !core.stopped() {
+                core.tick().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "value\n");
+        core.shutdown().await;
     }
 
     #[cfg(unix)]
