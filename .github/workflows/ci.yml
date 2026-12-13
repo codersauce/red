@@ -22,6 +22,10 @@ on:
         description: Cross-compile the Intel binary on a paid WarpBuild Mac (12x)
         type: boolean
         default: false
+      fast_windows:
+        description: Build the Windows binary on a paid WarpBuild Windows runner (32x)
+        type: boolean
+        default: false
 
 concurrency:
   # Other label events must never replace the PR's active validation.
@@ -312,7 +316,12 @@ jobs:
                     contains(github.event.pull_request.labels.*.name, 'ci-fast'))) &&
                   'warp-macos-15-arm64-12x' || 'macos-15-intel' }}
             target: x86_64-apple-darwin
-          - os: windows-latest
+          - os: >-
+              ${{ (inputs.fast_windows ||
+                   (github.event_name == 'pull_request' &&
+                    github.event.pull_request.head.repo.full_name == github.repository &&
+                    contains(github.event.pull_request.labels.*.name, 'ci-fast'))) &&
+                  'warp-windows-latest-x64-32x' || 'windows-latest' }}
             target: x86_64-pc-windows-msvc
     steps:
       - name: Checkout repository
