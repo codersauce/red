@@ -1,19 +1,6 @@
 name: Performance
 
 on:
-  push:
-    branches: [main, develop]
-    paths:
-      - '.github/workflows/performance.yml'
-      - 'Cargo.lock'
-      - 'Cargo.toml'
-      - 'crates/husk*/**'
-      - 'examples/plugin_cursor_bench.rs'
-      - 'plugins/**'
-      - 'src/**'
-      - 'default_config.toml'
-      - 'vendor/crossterm/**'
-      - 'tools/navigation-bench/**'
   pull_request:
     branches: [main, develop]
     paths:
@@ -28,7 +15,7 @@ on:
       - 'vendor/crossterm/**'
       - 'tools/navigation-bench/**'
   schedule:
-    - cron: '47 6 * * 1'
+    - cron: '47 6 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -58,6 +45,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: release-x86_64-unknown-linux-gnu
 
       - name: Check bundled Lua callback budget
@@ -69,12 +57,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+            && '["ubuntu-latest"]'
+            || '["ubuntu-latest","macos-latest","windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: navigation-release
       - name: Build Red and the native terminal driver
         run: |

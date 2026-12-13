@@ -4,9 +4,46 @@ on:
   push:
     branches: [fcoury/felix-core]
   pull_request:
+    paths:
+      - '.github/workflows/felix-conformance.yml'
+      - 'Cargo.*'
+      - 'crates/felix-core/**'
+      - 'default_config.toml'
+      - 'README.md'
+      - 'docs/images/editor-overview.jpg'
+      - 'scripts/felix/**'
+      - 'scripts/*perf_trace.py'
+      - 'scripts/interaction_bench.py'
+      - 'scripts/edit_replay_bench.py'
+      - 'src/editor.rs'
+      - 'src/editor/**'
+      - 'src/command/**'
+      - 'src/command.rs'
+      - 'src/editing_model.rs'
+      - 'src/buffer*'
+      - 'src/buffer/**'
+      - 'src/config*'
+      - 'src/keyboard.rs'
+      - 'src/lsp.rs'
+      - 'src/lsp/**'
+      - 'src/terminal_input.rs'
+      - 'src/lib.rs'
+      - 'src/main.rs'
+      - 'vendor/crossterm/**'
+      - 'tests/completion.rs'
+      - 'tests/editing.rs'
+      - 'tests/mouse_selection_detached.rs'
+      - 'tests/lsp_save.rs'
+      - 'tests/lsp_lazy.rs'
+      - 'tests/detach.rs'
+      - 'tests/rpc_connection.rs'
   workflow_dispatch:
   schedule:
     - cron: '37 4 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -41,6 +78,7 @@ jobs:
           path: reference
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             .
             reference
@@ -157,6 +195,8 @@ jobs:
         with:
           bun-version: 1.3.14
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Restore Helix results
         uses: actions/cache@v4
         with:

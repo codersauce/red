@@ -133,17 +133,27 @@ class CiGateTest(unittest.TestCase):
             [],
         )
 
-    def test_push_gate_accepts_skipped_clippy_and_requires_tests_and_builds(self) -> None:
+    def test_push_gate_requires_tests_and_skips_clippy_and_builds(self) -> None:
         self.assertEqual(
             gate_errors(
                 event="push",
                 mode="smoke",
                 needs=self.successful_needs(
-                    clippy="skipped", test="success", build="success"
+                    clippy="skipped", test="success", build="skipped"
                 ),
             ),
             [],
         )
+
+    def test_nightly_and_release_pr_require_release_binaries(self) -> None:
+        self.assertEqual(select_mode("schedule", [], "smoke"), "full")
+        for event, branch in [("schedule", ""), ("pull_request", "release/v1.0.0")]:
+            with self.subTest(event=event):
+                needs = self.successful_needs(test="success", build="skipped")
+                self.assertEqual(
+                    gate_errors(event=event, head_ref=branch, mode="full", needs=needs),
+                    ["build: expected success, got skipped"],
+                )
 
     def test_manual_gate_requires_one_clippy_job(self) -> None:
         self.assertEqual(
@@ -157,7 +167,7 @@ class CiGateTest(unittest.TestCase):
 
     def test_gate_reports_every_failed_or_missing_job(self) -> None:
         needs = self.successful_needs(
-            clippy="skipped", test="failure", build="success"
+            clippy="skipped", test="failure", build="skipped"
         )
         needs["docs"] = {"result": "cancelled"}
         del needs["fmt"]

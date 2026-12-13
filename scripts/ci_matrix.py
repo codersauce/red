@@ -46,6 +46,8 @@ def is_documentation_path(path: str) -> bool:
 
 
 def select_mode(event: str, changed_paths: list[str], manual_scope: str) -> str:
+    if event == "schedule":
+        return "full"
     if event == "workflow_dispatch":
         return manual_scope
     if event == "pull_request":

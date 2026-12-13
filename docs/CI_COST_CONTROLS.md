@@ -8,13 +8,35 @@ three-platform test matrix after every merge.
 - Pull requests run Ubuntu, macOS, and Windows tests. Documentation-only pull
   requests skip the paid test matrix. Path collection includes deleted files and both
   sides of renamed files. Each selected runner tests Red and its workspace search crate.
-- Pushes to `main` or `develop` run one Ubuntu smoke suite.
+- Pushes to `main` or `develop` run one Ubuntu smoke suite and skip release
+  builds. Nightly CI runs all three test platforms. Nightly runs, manual runs
+  and `release/v*` pull requests must build all three release binaries.
 - Manual CI runs can select either the full matrix or the smoke suite.
-- Clippy runs once on Ubuntu for code pull requests and manual runs. It is
-  skipped for documentation-only pull requests and post-merge pushes.
-- Newer runs cancel older work in the same workflow and branch or pull request.
+- Clippy runs once on Ubuntu for code pull requests, nightly runs
+  and manual runs. It is skipped for documentation-only pull requests and post-merge pushes.
+- Newer CI runs cancel older runs of the same event on the same branch or PR.
 - `CI Gate` is the stable terminal check for branch rules. It fails unless all
   jobs required by the selected mode reach their expected conclusions.
+
+The workspace integration tests build both `red` and `red-fff-parity`.
+The keyboard and search checks reuse those binaries. Keep the integration
+targets in the workspace test command when changing CI or Runner Sizing.
+
+## Secondary checks and caches
+
+Felix conformance runs for editor, input, dependency, fixture and test changes.
+Nix checks Linux x64 on relevant PRs and adds ARM Linux and macOS on tags.
+Performance runs the Lua budget and Linux navigation replay on relevant PRs.
+Plugin Check keeps its full matrix on matching PRs. Performance and Plugin
+Check skip the duplicate push run. All four workflows cancel superseded PR
+runs and run their full matrices nightly and on manual dispatch.
+
+Only `main` writes Rust caches in these workflows and CI. Nightly CI seeds
+Windows and macOS test dependencies, and push smoke tests refresh Linux.
+When reviewing results, compare cache restore and upload time along with
+compile time. Track time to CI Gate separately from total runner-minutes.
+
+## Test runners
 
 The normal test runners are `warp-ubuntu-latest-x64-8x` and
 `warp-macos-latest-arm64-6x`. Windows remains on 32x until a paired benchmark
