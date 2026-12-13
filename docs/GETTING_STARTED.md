@@ -184,8 +184,8 @@ Patterns use Rust regular-expression syntax. `incsearch`, `hlsearch`,
 | `Space r` | Rename the current symbol |
 
 Ordinary completion and Copilot can be enabled independently. By default, the
-completion menu takes priority over Copilot ghost text. **Coming in the next
-release:** Try coordinated previews instead by adding:
+completion menu takes priority over Copilot ghost text. To try coordinated
+previews, add the following to your configuration.
 
 ```toml
 [completion]
