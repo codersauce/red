@@ -162,9 +162,7 @@ impl PickerIcon {
 }
 
 struct CachedPreviewHighlights {
-    detection_prefix: String,
-    key: String,
-    location: bool,
+    language: String,
     source: String,
     source_start: usize,
     spans: Arc<[HighlightSpan]>,
@@ -185,42 +183,24 @@ impl PreviewHighlighter {
         }
     }
 
-    fn highlight(
+    fn language_for_location(
         &self,
-        preview: &PickerPreview,
-        text: &str,
-        detection_prefix: &str,
-    ) -> Vec<HighlightSpan> {
+        path: &str,
+        text: RopeSlice<'_>,
+        input: red_filetype::Input<'_>,
+    ) -> Option<String> {
+        let detected = self.registry.resolve_filetype(Some(path), text, input);
+        self.registry
+            .provider_for(detected.syntax_name()?)
+            .map(str::to_owned)
+    }
+
+    fn highlight(&self, language: &str, text: &str) -> Vec<HighlightSpan> {
         let mut highlighter = self.highlighter.borrow_mut();
         let Some(highlighter) = highlighter.as_mut() else {
             return Vec::new();
         };
-
-        let style_info = match preview {
-            PickerPreview::Text {
-                language: Some(language),
-                ..
-            } => {
-                let Some(language_id) = highlighter.language_id_for_name(language) else {
-                    return Vec::new();
-                };
-                let language_id = language_id.to_string();
-                highlighter.highlight(&language_id, text)
-            }
-            PickerPreview::Text { language: None, .. } => Ok(Vec::new()),
-            PickerPreview::Location { path, .. } => {
-                let Some(language) = highlighter
-                    .language_id_for_source(Some(path), detection_prefix)
-                    .map(str::to_owned)
-                else {
-                    return Vec::new();
-                };
-                highlighter.highlight(&language, text)
-            }
-        }
-        .unwrap_or_default();
-
-        style_info_to_highlight_spans(style_info)
+        style_info_to_highlight_spans(highlighter.highlight(language, text).unwrap_or_default())
     }
 }
 
@@ -232,6 +212,7 @@ struct PreviewLine<'a> {
 
 struct CachedLocationPreview {
     path: String,
+    language: Option<String>,
     modified: Option<SystemTime>,
     len: u64,
     text: Arc<str>,
@@ -2602,26 +2583,29 @@ impl Picker {
         }
 
         let location_preview;
-        let (text, focus_line, byte_matches, cached_line_starts, window_first_line) = match preview
-        {
-            PickerPreview::Text { text, .. } => (text.as_str(), None, &[][..], None, None),
-            PickerPreview::Location {
-                path,
-                line,
-                matches,
-                ..
-            } => {
-                location_preview =
-                    self.location_preview(path, *line, self.preview_scroll, preview_height);
-                (
-                    location_preview.text.as_ref(),
-                    *line,
-                    matches.as_slice(),
-                    Some(location_preview.line_starts.as_slice()),
-                    (!location_preview.complete).then_some(location_preview.first_line),
-                )
-            }
-        };
+        let (text, focus_line, byte_matches, cached_line_starts, window_first_line, language) =
+            match preview {
+                PickerPreview::Text { text, .. } => {
+                    (text.as_str(), None, &[][..], None, None, None)
+                }
+                PickerPreview::Location {
+                    path,
+                    line,
+                    matches,
+                    ..
+                } => {
+                    location_preview =
+                        self.location_preview(path, *line, self.preview_scroll, preview_height);
+                    (
+                        location_preview.text.as_ref(),
+                        *line,
+                        matches.as_slice(),
+                        Some(location_preview.line_starts.as_slice()),
+                        (!location_preview.complete).then_some(location_preview.first_line),
+                        location_preview.language.as_deref(),
+                    )
+                }
+            };
         let line_count = cached_line_starts.map_or_else(|| text.lines().count(), <[usize]>::len);
         let centered_start = focus_line
             .unwrap_or_default()
@@ -2639,12 +2623,7 @@ impl Picker {
             || preview_lines(text, start, preview_height),
             |line_starts| preview_lines_with_starts(text, line_starts, start, preview_height),
         );
-        let highlight_spans = self.preview_highlight_spans(
-            preview,
-            text,
-            &lines,
-            window_first_line.unwrap_or_default() == 0,
-        );
+        let highlight_spans = self.preview_highlight_spans(preview, text, &lines, language);
         for (offset, line) in lines.iter().enumerate() {
             let line_index = window_first_line.unwrap_or_default() + start + offset;
             let focused = focus_line == Some(line_index);
@@ -2797,8 +2776,42 @@ impl Picker {
         );
         let text = Arc::<str>::from(text);
         let line_starts = preview_line_starts(&text);
+        // Detect once per cached document, never from the currently visible
+        // rows. Large in-memory documents already have a cheap rope snapshot.
+        let language = if let Some(previous) = cache
+            .iter()
+            .find(|c| c.path == path && c.modified == modified && c.len == len)
+        {
+            previous.language.clone()
+        } else if let Some(contents) = override_contents {
+            self.preview_highlighter.language_for_location(
+                path,
+                contents.slice(..),
+                red_filetype::Input::Foreground,
+            )
+        } else if complete {
+            self.preview_highlighter.language_for_location(
+                path,
+                text.as_ref().into(),
+                red_filetype::Input::Complete,
+            )
+        } else {
+            // The window may begin thousands of lines into a file. Only a
+            // bounded prefix, read from line one, is valid for detection.
+            let mut header = Vec::new();
+            if let Ok(file) = open_location_preview(path) {
+                let _ = file.take(16 * 1024).read_to_end(&mut header);
+            }
+            let prefix = String::from_utf8_lossy(&header);
+            self.preview_highlighter.language_for_location(
+                path,
+                prefix.as_ref().into(),
+                red_filetype::Input::Prefix,
+            )
+        };
         let preview = Arc::new(CachedLocationPreview {
             path: path.to_string(),
+            language,
             modified,
             len,
             text,
@@ -2824,7 +2837,7 @@ impl Picker {
         preview: &PickerPreview,
         text: &str,
         lines: &[PreviewLine<'_>],
-        starts_document: bool,
+        location_language: Option<&str>,
     ) -> Arc<[HighlightSpan]> {
         let Some(first) = lines.first() else {
             return Arc::from([]);
@@ -2842,26 +2855,20 @@ impl Picker {
             return Arc::from([]);
         }
 
-        let (key, location) = match preview {
-            PickerPreview::Text {
-                language: Some(language),
-                ..
-            } => (language.as_str(), false),
-            PickerPreview::Text { language: None, .. } => return Arc::from([]),
-            PickerPreview::Location { path, .. } => (path.as_str(), true),
+        let language = match preview {
+            PickerPreview::Text { language, .. } => language.as_deref().and_then(|name| {
+                self.preview_highlighter
+                    .registry
+                    .id_for_injection_name(name)
+            }),
+            PickerPreview::Location { .. } => location_language,
         };
-        let detection_prefix = if starts_document {
-            text.chars()
-                .take(crate::highlighter::MAX_SHEBANG_CHARS + 1)
-                .collect::<String>()
-        } else {
-            String::new()
+        let Some(language) = language else {
+            return Arc::from([]);
         };
         let source = &text[start..end];
         if let Some(cached) = self.preview_highlight_cache.borrow().as_ref() {
-            if cached.detection_prefix == detection_prefix
-                && cached.key == key
-                && cached.location == location
+            if cached.language == language
                 && cached.source_start == start
                 && cached.source == source
             {
@@ -2869,9 +2876,7 @@ impl Picker {
             }
         }
 
-        let mut spans = self
-            .preview_highlighter
-            .highlight(preview, source, &detection_prefix);
+        let mut spans = self.preview_highlighter.highlight(language, source);
         for span in &mut spans {
             span.start += start;
             span.end += start;
@@ -2879,9 +2884,7 @@ impl Picker {
         let spans: Arc<[HighlightSpan]> = Arc::from(spans);
         if spans.len() <= MAX_CACHED_PREVIEW_HIGHLIGHT_SPANS {
             *self.preview_highlight_cache.borrow_mut() = Some(CachedPreviewHighlights {
-                detection_prefix,
-                key: key.to_string(),
-                location,
+                language: language.to_owned(),
                 source: source.to_string(),
                 source_start: start,
                 spans: Arc::clone(&spans),
@@ -6957,12 +6960,54 @@ mod tests {
         };
         let lines = super::preview_lines(&text, /*start_line*/ 0, /*max_lines*/ 1);
 
-        let spans = picker.preview_highlight_spans(&preview, &text, &lines, true);
+        let spans = picker.preview_highlight_spans(&preview, &text, &lines, None);
 
         assert!(!spans.is_empty());
         assert!(spans
             .iter()
             .all(|span| span.end <= super::MAX_PREVIEW_HIGHLIGHT_BYTES));
+    }
+
+    #[test]
+    fn a_short_preview_still_checks_all_five_initial_lines() {
+        let editor = test_editor();
+        let picker = Picker::new(None, &editor, &[], None);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config");
+        std::fs::write(
+            &path,
+            format!("plain\n\n\n\n# header\n{}", "x = 1\n".repeat(6000)),
+        )
+        .unwrap();
+        let first = picker.location_preview(path.to_str().unwrap(), None, 0, 2);
+        assert_eq!(first.text.lines().count(), 2);
+        assert!(!first.complete);
+        assert_eq!(first.language.as_deref(), Some("conf"));
+        let scrolled = picker.location_preview(path.to_str().unwrap(), Some(3000), 0, 4);
+        assert_eq!(scrolled.language, first.language);
+    }
+
+    #[test]
+    fn scrolled_location_uses_the_original_prefix_not_the_first_visible_line() {
+        let editor = test_editor();
+        let picker = Picker::new(None, &editor, &[], None);
+        let temp = tempfile::tempdir().unwrap();
+        for (name, header, expected) in [
+            ("config", "\n\n\n\n# header\n", Some("conf")),
+            ("other", "plain\n", None),
+        ] {
+            let path = temp.path().join(name);
+            let source = format!(
+                "{header}{}{}",
+                "plain\n".repeat(200),
+                "# viewport only\n".repeat(4096)
+            );
+            std::fs::write(&path, source).unwrap();
+            let location = picker.location_preview(path.to_str().unwrap(), Some(2100), 0, 8);
+            assert!(!location.complete && location.first_line > 5);
+            assert!(location.text.starts_with("# viewport only"));
+            assert_eq!(location.language.as_deref(), expected);
+        }
     }
 
     #[test]
@@ -6985,18 +7030,25 @@ mod tests {
             matches: vec![],
         };
         let text = "#!/bin/bash\nif true; then echo hi; fi\n";
+        let language = |s: &str| {
+            picker.preview_highlighter.language_for_location(
+                "script",
+                s.into(),
+                red_filetype::Input::Complete,
+            )
+        };
         let lines = super::preview_lines(text, 1, 1);
         assert!(!picker
-            .preview_highlight_spans(&preview, text, &lines, true)
+            .preview_highlight_spans(&preview, text, &lines, language(text).as_deref())
             .is_empty());
         let changed = text.replacen("#!/bin/bash", "# plain txt", 1);
         let lines = super::preview_lines(&changed, 1, 1);
         assert!(picker
-            .preview_highlight_spans(&preview, &changed, &lines, true)
+            .preview_highlight_spans(&preview, &changed, &lines, language(&changed).as_deref())
             .is_empty());
         let lines = super::preview_lines(text, 0, 2);
         assert!(picker
-            .preview_highlight_spans(&preview, text, &lines, false)
+            .preview_highlight_spans(&preview, text, &lines, None)
             .is_empty());
     }
 
@@ -7020,7 +7072,7 @@ mod tests {
         };
         let lines = super::preview_lines(text, /*start_line*/ 1, /*max_lines*/ 1);
 
-        let spans = picker.preview_highlight_spans(&preview, text, &lines, true);
+        let spans = picker.preview_highlight_spans(&preview, text, &lines, None);
 
         let keyword_start = text.find("let").unwrap();
         assert!(spans
@@ -7048,8 +7100,8 @@ mod tests {
         };
         let lines = super::preview_lines(text, /*start_line*/ 0, /*max_lines*/ 1);
 
-        let first = picker.preview_highlight_spans(&preview, text, &lines, true);
-        let repeated = picker.preview_highlight_spans(&preview, text, &lines, true);
+        let first = picker.preview_highlight_spans(&preview, text, &lines, None);
+        let repeated = picker.preview_highlight_spans(&preview, text, &lines, None);
         assert!(!first.is_empty());
         assert!(Arc::ptr_eq(&first, &repeated));
 
@@ -7061,13 +7113,13 @@ mod tests {
         let updated_lines =
             super::preview_lines(updated, /*start_line*/ 0, /*max_lines*/ 1);
         let changed =
-            picker.preview_highlight_spans(&updated_preview, updated, &updated_lines, true);
+            picker.preview_highlight_spans(&updated_preview, updated, &updated_lines, None);
         assert!(!Arc::ptr_eq(&first, &changed));
 
         picker.apply_theme(&theme);
         assert!(picker.preview_highlight_cache.borrow().is_none());
         let rethemed =
-            picker.preview_highlight_spans(&updated_preview, updated, &updated_lines, true);
+            picker.preview_highlight_spans(&updated_preview, updated, &updated_lines, None);
         assert!(!Arc::ptr_eq(&changed, &rethemed));
     }
 

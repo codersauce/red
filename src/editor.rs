@@ -52,6 +52,8 @@ mod explore_ui;
 mod felix;
 mod file_vim;
 mod file_watch;
+#[cfg(test)]
+mod filetype_tests;
 mod indentation;
 mod inline_actions;
 mod inline_agent_outcomes;
@@ -3333,21 +3335,16 @@ impl Editor {
             .map(Path::to_path_buf)
             .unwrap_or_else(Config::config_dir);
         crate::language::finalize_language_configuration(&mut loaded, &config_dir)?;
-        if let Some(diagnostic) = loaded
-            .diagnostics
-            .iter()
-            .find(|diagnostic| diagnostic.path.starts_with("languages."))
-        {
+        if let Some(diagnostic) = loaded.diagnostics.iter().find(|diagnostic| {
+            diagnostic.path.starts_with("languages.") || diagnostic.path.starts_with("filetypes")
+        }) {
             anyhow::bail!(
                 "{}; the previous languages remain active",
                 diagnostic.message
             );
         }
 
-        let registry = Arc::new(LanguageRegistry::from_config(
-            &loaded.config.languages,
-            &config_dir,
-        )?);
+        let registry = Arc::new(crate::language::registry(&loaded.config, &config_dir)?);
         let highlighter = Highlighter::with_registry(&self.theme, Arc::clone(&registry))?;
         let indentation = IndentationRules::new(&loaded.config);
         let previous_routing = crate::lsp::LspManager::new(self.config.lsp.clone());
@@ -3449,6 +3446,9 @@ impl Editor {
 
         let count = loaded.config.languages.len();
         self.config.languages = loaded.config.languages;
+        self.config.filetypes = loaded.config.filetypes;
+        self.config.package_language_ids = loaded.config.package_language_ids;
+        self.buffer_manager.filetypes = Default::default();
         self.config.lsp = loaded.config.lsp;
         self.mark_diagnostic_cache_dirty();
         self.config.formatting = loaded.config.formatting;
@@ -3744,10 +3744,7 @@ impl Editor {
             .unwrap_or(0)
             + 2;
         let size = (width as u16, height as u16);
-        let registry = Arc::new(LanguageRegistry::from_config(
-            &config.languages,
-            &Config::config_dir(),
-        )?);
+        let registry = Arc::new(crate::language::registry(&config, &Config::config_dir())?);
         let highlighter = Highlighter::with_registry(&theme, Arc::clone(&registry))?;
         let syntax_indentation =
             crate::syntax_indent::SyntaxIndentation::new(Arc::clone(&registry));
@@ -5331,7 +5328,8 @@ impl Editor {
         let buffer = self.buffer_manager.get(buffer_index);
         let language = buffer.and_then(|buffer| self.buffer_language_id(buffer));
         let extension = buffer.and_then(Buffer::file_type);
-        self.indentation.get(language, extension.as_deref())
+        self.indentation
+            .get(language.as_deref(), extension.as_deref())
     }
 
     /// Indentation configured for the buffer's language or file type, if any.
@@ -5340,7 +5338,8 @@ impl Editor {
         let buffer = self.buffer_manager.get(buffer_index);
         let language = buffer.and_then(|buffer| self.buffer_language_id(buffer));
         let extension = buffer.and_then(Buffer::file_type);
-        self.indentation.configured(language, extension.as_deref())
+        self.indentation
+            .configured(language.as_deref(), extension.as_deref())
     }
 
     /// Uniform tab width for Helix, which has no variable tab stops.
@@ -6015,25 +6014,79 @@ impl Editor {
             .map(style_info_to_highlight_spans)
     }
 
-    fn highlight_language_id_for_buffer_index(&self, buffer_index: usize) -> Option<String> {
-        let buffer = self.buffer_manager.get(buffer_index)?;
-        if matches!(buffer.syntax_selection(), SyntaxSelection::Off) {
-            return None;
-        }
-        self.buffer_language_id(buffer).map(str::to_owned)
+    fn automatic_filetype(&self, buffer: &Buffer) -> Arc<red_filetype::Detection> {
+        self.buffer_manager
+            .filetypes
+            .get(buffer, self.highlighter.registry_ref())
     }
 
-    /// Language for editing settings, including while highlighting is disabled.
-    fn buffer_language_id(&self, buffer: &Buffer) -> Option<&str> {
-        match buffer.syntax_selection() {
-            SyntaxSelection::Auto | SyntaxSelection::Off => {
-                self.highlighter.language_id_for_source(
-                    buffer.file.as_deref(),
-                    &buffer.line_prefix_contents(0, crate::highlighter::MAX_SHEBANG_CHARS + 1),
-                )
+    fn highlight_language_id_for_buffer_index(&self, buffer_index: usize) -> Option<String> {
+        let buffer = self.buffer_manager.get(buffer_index)?;
+        let id = match buffer.syntax_selection() {
+            SyntaxSelection::Off => return None,
+            SyntaxSelection::Language(id) => self.highlighter.language_id_for_name(id),
+            SyntaxSelection::Auto => {
+                let detected = self.automatic_filetype(buffer);
+                self.highlighter
+                    .registry_ref()
+                    .provider_for(detected.syntax_name()?)
             }
-            SyntaxSelection::Language(language) => self.highlighter.language_id_for_name(language),
+        };
+        id.map(str::to_owned)
+    }
+
+    /// Editing settings survive :syntax off and syntax-only modelines. Preserve
+    /// the existing canonical Red ID when a dialect shares a provider.
+    fn buffer_language_id(&self, buffer: &Buffer) -> Option<String> {
+        if let SyntaxSelection::Language(id) = buffer.syntax_selection() {
+            return Some(id.clone());
         }
+        let detected = self.automatic_filetype(buffer);
+        let id = detected.filetype.as_deref()?;
+        if self.config.languages.contains_key(id) {
+            return Some(id.to_owned());
+        }
+        Some(
+            self.highlighter
+                .registry_ref()
+                .provider_for(id)
+                .unwrap_or(id)
+                .to_owned(),
+        )
+    }
+
+    fn filetype_label(&self, buffer_index: usize) -> Option<String> {
+        let buffer = self.buffer_manager.get(buffer_index)?;
+        match buffer.syntax_selection() {
+            SyntaxSelection::Language(id) => Some(id.clone()),
+            SyntaxSelection::Off => None,
+            SyntaxSelection::Auto => {
+                let detected = self.automatic_filetype(buffer);
+                detected
+                    .filetype
+                    .clone()
+                    .or_else(|| detected.syntax.clone())
+            }
+        }
+    }
+
+    fn syntax_picker_status(&self) -> String {
+        let auto = self.automatic_filetype(self.current_buffer());
+        let registry = self.highlighter.registry_ref();
+        let provider = auto
+            .syntax_name()
+            .and_then(|id| registry.provider_for(id))
+            .filter(|id| registry.has_highlighter(id))
+            .unwrap_or("none");
+        let origin = if auto.pending {
+            "checking".to_string()
+        } else {
+            format!("{:?}", auto.origin).to_ascii_lowercase()
+        };
+        format!(
+            "Auto {} ({origin}) · Highlighter {provider}",
+            auto.filetype.as_deref().unwrap_or("unknown")
+        )
     }
 
     /// Returns highlight spans positioned relative to the viewport text
@@ -9711,7 +9764,13 @@ impl Editor {
     ) -> anyhow::Result<()> {
         let _span = perf::PerfSpan::start("editor:background");
         let resumed_workspace = self.reconcile_readonly_previews();
-        if self.poll_markdown_images() || resumed_workspace {
+        let detected = self.buffer_manager.filetypes.take_ready();
+        if detected {
+            self.viewport_rules_changed = true;
+            self.layout_cache.borrow_mut().clear();
+            self.bracket_match_cache = None;
+        }
+        if self.poll_markdown_images() || resumed_workspace || detected {
             self.force_full_redraw = true;
             self.render(buffer)?;
         }
@@ -17509,18 +17568,7 @@ impl Editor {
     }
 
     fn current_language_id(&self) -> Option<String> {
-        if let SyntaxSelection::Language(language) = self.current_buffer().syntax_selection() {
-            return Some(language.clone());
-        }
-
-        self.highlighter
-            .language_id_for_source(
-                self.current_buffer().file.as_deref(),
-                &self
-                    .current_buffer()
-                    .line_prefix_contents(0, crate::highlighter::MAX_SHEBANG_CHARS + 1),
-            )
-            .map(str::to_string)
+        self.buffer_language_id(self.current_buffer())
             .or_else(|| self.current_buffer().file_type())
     }
 
@@ -21148,6 +21196,7 @@ impl Editor {
                         .title("Syntax")
                         .items(items)
                         .placeholder("Select a syntax or choose auto/off")
+                        .status(self.syntax_picker_status())
                         .select_action(Action::SetSyntax)
                         .build(self);
                     self.current_dialog = Some(Box::new(picker));
@@ -21173,6 +21222,11 @@ impl Editor {
                             )
                         }
                     };
+                    if selection == SyntaxSelection::Auto {
+                        self.buffer_manager
+                            .filetypes
+                            .forget(self.current_buffer().id());
+                    }
                     self.current_buffer_mut().set_syntax_selection(selection);
                     self.viewport_rules_changed = true;
                     self.highlight_cache
@@ -34269,7 +34323,8 @@ builtin = "rust"
         assert!(editor.current_buffer().is_dirty());
         std::fs::write(&path, "[languages.custom]\nshebangs = ['other']\n").unwrap();
         editor.reload_languages().await.unwrap();
-        assert_eq!(editor.current_language_id(), None);
+        assert_eq!(editor.current_language_id().as_deref(), Some("conf"));
+        assert!(editor.automatic_filetype(editor.current_buffer()).fallback);
     }
 
     #[tokio::test]

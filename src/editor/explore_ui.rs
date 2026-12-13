@@ -631,29 +631,20 @@ impl Editor {
     }
 
     fn ingest_open_buffers(&mut self) {
-        let opened = self
-            .buffer_manager
-            .iter()
-            .filter_map(|buffer| {
-                let file = buffer.file.clone()?;
-                Some((
-                    crate::explore::normalize_path(&file),
-                    buffer.byte_len(),
-                    buffer.contents(),
-                    file,
-                ))
-            })
-            .collect::<Vec<_>>();
         let registry = self.highlighter.registry();
-        for (key, bytes, source, file) in opened {
-            if bytes > crate::explore::INLINE_PARSE_BYTES {
-                continue;
-            }
-            let Some(language) = self.highlighter.language_id_for_file(Some(&file)) else {
+        for (index, buffer) in self.buffer_manager.iter().enumerate() {
+            let Some(file) = buffer.file.as_deref() else {
                 continue;
             };
+            if buffer.byte_len() > crate::explore::INLINE_PARSE_BYTES {
+                continue;
+            }
+            let Some(language) = self.highlight_language_id_for_buffer_index(index) else {
+                continue;
+            };
+            let key = crate::explore::normalize_path(file);
             self.explore
-                .ingest_source(&key, &source, language, &registry);
+                .ingest_source(&key, &buffer.contents(), &language, &registry);
         }
     }
 

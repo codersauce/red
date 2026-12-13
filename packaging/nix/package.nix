@@ -29,6 +29,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   nativeCheckInputs = [ gitMinimal ];
 
   postInstall = ''
+    install -Dm644 licenses/neovim.txt "$out/share/doc/red-editor/neovim.txt"
     mv "$out/bin/red" "$out/bin/red-editor"
     wrapProgram "$out/bin/red-editor" \
       --suffix PATH : ${lib.makeBinPath [ gitMinimal ]}

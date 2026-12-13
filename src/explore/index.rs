@@ -241,7 +241,7 @@ impl Index {
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<ScanStats, String> {
         let base = resolve_base(root, base);
-        let changed = changed_files(root, &base)?;
+        let changed = changed_files(root, &base, registry)?;
         let summary = diff_summary(root, &base);
         self.pr_base = Some(base);
         self.pr_summary = summary;
@@ -270,7 +270,7 @@ impl Index {
         let paths: Vec<PathBuf> = if let Some(only) = only {
             only.to_vec()
         } else {
-            workspace_files(root)
+            workspace_files(root, registry)
         };
         if paths.len() > MAX_SCAN_FILES {
             self.truncated = true;
@@ -291,14 +291,16 @@ impl Index {
                 skipped += 1;
                 continue;
             }
-            let Some(language) = language_id_from_path(&path) else {
-                continue;
-            };
-            if registry.grammar(language).is_none() {
+            let Ok(text) = std::fs::read_to_string(&path) else {
                 skipped += 1;
                 continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
+            };
+            let detection = registry.detect_filetype(path.to_str(), &text);
+            let Some(language) = detection
+                .syntax_name()
+                .and_then(|id| registry.provider_for(id))
+                .filter(|id| registry.grammar(id).is_some())
+            else {
                 skipped += 1;
                 continue;
             };
@@ -344,23 +346,24 @@ pub fn normalize_path(path: &str) -> String {
 
 use path_absolutize::Absolutize;
 
+/// A preliminary provider for callers that only have a path. Indexing
+/// resolves the full document before parsing ambiguous extensions.
 pub fn language_id_from_path(path: &Path) -> Option<&'static str> {
-    let extension = path.extension()?.to_str()?;
-    Some(match extension {
-        "rs" => "rust",
-        "js" | "mjs" | "cjs" => "javascript",
-        "jsx" => "jsx",
-        "ts" => "typescript",
-        "tsx" => "tsx",
-        "lua" => "lua",
-        "sh" | "bash" => "bash",
-        "fish" => "fish",
-        "ps1" => "powershell",
-        "json" => "json",
-        "toml" => "toml",
-        "yaml" | "yml" => "yaml",
-        _ => return None,
-    })
+    static BUNDLED: std::sync::LazyLock<LanguageRegistry> =
+        std::sync::LazyLock::new(LanguageRegistry::bundled);
+    path_language(&BUNDLED, path)
+}
+
+fn path_language<'a>(registry: &'a LanguageRegistry, path: &Path) -> Option<&'a str> {
+    let found = registry.resolve_filetype(path.to_str(), "".into(), red_filetype::Input::Name);
+    registry
+        .provider_for(found.syntax_name()?)
+        .filter(|id| registry.grammar(id).is_some())
+}
+
+fn index_candidate(registry: &LanguageRegistry, path: &Path) -> bool {
+    // Extensionless scripts need their shebang before the final decision.
+    path.extension().is_none() || path_language(registry, path).is_some()
 }
 
 pub fn repo_root(start: &Path) -> Option<PathBuf> {
@@ -372,7 +375,7 @@ pub fn repo_root(start: &Path) -> Option<PathBuf> {
     git(dir, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
 }
 
-fn workspace_files(root: &Path) -> Vec<PathBuf> {
+fn workspace_files(root: &Path, registry: &LanguageRegistry) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let walker = ignore::WalkBuilder::new(root)
         .standard_filters(true)
@@ -392,7 +395,7 @@ fn workspace_files(root: &Path) -> Vec<PathBuf> {
         }) {
             continue;
         }
-        if language_id_from_path(path).is_some() {
+        if index_candidate(registry, path) {
             files.push(path.to_path_buf());
         }
     }
@@ -427,7 +430,11 @@ fn resolve_base(root: &Path, requested: Option<&str>) -> String {
     "HEAD".to_string()
 }
 
-fn changed_files(root: &Path, base: &str) -> Result<Vec<PathBuf>, String> {
+fn changed_files(
+    root: &Path,
+    base: &str,
+    registry: &LanguageRegistry,
+) -> Result<Vec<PathBuf>, String> {
     let mut names = BTreeSet::new();
     let spec = format!("{base}...HEAD");
     for args in [
@@ -449,7 +456,7 @@ fn changed_files(root: &Path, base: &str) -> Result<Vec<PathBuf>, String> {
     Ok(names
         .into_iter()
         .map(|name| root.join(name))
-        .filter(|path| language_id_from_path(path).is_some())
+        .filter(|path| index_candidate(registry, path))
         .collect())
 }
 
@@ -529,6 +536,22 @@ mod tests {
         assert!(index
             .best_definition("elsewhere", "/repo/changed.rs")
             .is_some());
+    }
+
+    #[test]
+    fn index_uses_document_types_for_extensionless_and_ambiguous_sources() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("translate.ts"), "<?xml version=\"1.0\"?>").unwrap();
+        std::fs::write(
+            root.path().join("script"),
+            "#!/bin/bash\nhello() { echo hello; }\n",
+        )
+        .unwrap();
+        let registry = LanguageRegistry::bundled();
+        let mut index = Index::default();
+        let stats = index.scan_workspace(root.path(), &registry);
+        assert_eq!(stats.files, 1, "{}", stats.message);
+        assert!(index.files.keys().any(|path| path.ends_with("script")));
     }
 
     #[test]

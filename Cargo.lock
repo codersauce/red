@@ -4994,6 +4994,7 @@ dependencies = [
  "proc-macro2",
  "pulldown-cmark",
  "rayon",
+ "red-filetype",
  "red-workspace-search",
  "regex",
  "reqwest",
@@ -5050,6 +5051,17 @@ dependencies = [
  "red-workspace-search",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "red-filetype"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "ropey",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

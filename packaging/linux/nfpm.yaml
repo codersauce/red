@@ -25,6 +25,8 @@ contents:
     dst: /usr/share/doc/red-editor/mlua-MIT.txt
   - src: ./helix-MPL-2.0.txt
     dst: /usr/share/doc/red-editor/helix-MPL-2.0.txt
+  - src: ./neovim.txt
+    dst: /usr/share/doc/red-editor/neovim.txt
 overrides:
   deb:
     depends:

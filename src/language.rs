@@ -1,5 +1,7 @@
 //! Assembly and validation of configured and packaged language definitions.
 
+pub(crate) mod detection;
+
 use anyhow::Result;
 use std::path::Path;
 
@@ -10,6 +12,23 @@ use crate::{
     lsp::config::document,
     plugin::package::{ActivePackage, PluginPackageManager, PluginPackageManifest},
 };
+
+/// Use the same assembly path for initial startup, language reload and the CLI.
+pub fn registry(config: &Config, config_dir: &Path) -> Result<LanguageRegistry> {
+    let detector = detection::detector(&config.filetypes).map_err(anyhow::Error::msg)?;
+    let mut registry = LanguageRegistry::with_detector(detector);
+    let mut entries = config.languages.iter().collect::<Vec<_>>();
+    entries.sort_unstable_by_key(|(id, _)| (!config.package_language_ids.contains(*id), *id));
+    for (id, definition) in entries {
+        registry.install(
+            id,
+            definition,
+            config_dir,
+            !config.package_language_ids.contains(id),
+        )?;
+    }
+    Ok(registry)
+}
 
 /// Merges one enabled package's languages without replacing explicit user definitions.
 pub fn merge_package_languages(
@@ -49,6 +68,7 @@ pub fn merge_package_languages(
                 *path = package_root.join(&*path);
             }
         }
+        config.package_language_ids.insert(id.clone());
         config.languages.insert(id.clone(), definition);
     }
 }
@@ -67,6 +87,16 @@ pub fn finalize_language_configuration_with_packages(
 ) -> Result<()> {
     let explicit_servers = loaded.explicit_language_server_names();
     let explicit_comments = loaded.explicit_comment_language_names();
+    if let Err(message) = crate::language::detection::detector(&loaded.config.filetypes) {
+        loaded.add_runtime_diagnostic(
+            "CFG401",
+            ConfigDiagnosticSeverity::Error,
+            &["filetypes".to_string()],
+            message,
+            "kept built-in filetype detection",
+        );
+        loaded.config.filetypes = Default::default();
+    }
     for package in packages {
         merge_package_languages(&mut loaded.config, &package.manifest, &package.root);
     }

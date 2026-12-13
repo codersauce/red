@@ -3452,11 +3452,13 @@ impl Editor {
         } else {
             return None;
         };
+        let language = self.buffer_language_id(buffer);
         let matching = crate::matchit::BracketMatchCache::matching_position(
             &mut self.bracket_match_cache,
             buffer,
             bracket,
             &self.config.matchit,
+            language.as_deref(),
         )?;
 
         Some([bracket, matching])
@@ -4281,7 +4283,7 @@ impl Editor {
             .then(|| self.statusline_agent_activity())
             .flatten();
         let syntax = configured(StatuslineSection::Syntax)
-            .then(|| self.highlight_language_id_for_buffer_index(buffer_index))
+            .then(|| self.filetype_label(buffer_index))
             .flatten();
         let show_modified_separately = configured(StatuslineSection::Modified);
         let read_only = configured(StatuslineSection::ReadOnly)

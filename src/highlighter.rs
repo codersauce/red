@@ -1,4 +1,4 @@
-//! Tree-sitter language selection and byte-span syntax highlighting.
+//! Language selection and byte-span syntax highlighting.
 //!
 //! [`Highlighter`] maps file names to bundled grammars and queries, parses supplied
 //! source text, and returns [`StyleInfo`] byte ranges resolved
@@ -90,6 +90,7 @@ pub(crate) fn style_info_to_highlight_spans(style_info: Vec<StyleInfo>) -> Vec<H
 
 mod query;
 pub(crate) use query::{replacement_edit, validate_indent_query};
+mod configuration;
 mod markdown_inline;
 mod markdown_lists;
 
@@ -109,6 +110,9 @@ struct BundledLanguageDefinition {
 enum SpecializedHighlighter {
     Husk,
     GitCommit,
+    Configuration,
+    Ini,
+    Diff,
 }
 
 #[derive(Clone)]
@@ -141,6 +145,7 @@ struct RuntimeLanguageDefinition {
 /// Immutable language routing and grammar definitions shared by all render surfaces.
 #[derive(Clone)]
 pub struct LanguageRegistry {
+    detector: red_filetype::Detector,
     languages: HashMap<String, RuntimeLanguageDefinition>,
     extensions: HashMap<String, String>,
     filenames: HashMap<String, String>,
@@ -152,7 +157,13 @@ impl LanguageRegistry {
     /// Builds Red's complete set of bundled language definitions.
     #[must_use]
     pub fn bundled() -> Self {
+        Self::with_detector(red_filetype::Detector::default())
+    }
+
+    pub(crate) fn with_detector(mut detector: red_filetype::Detector) -> Self {
+        detector.extended_env = true;
         let mut registry = Self {
+            detector,
             languages: HashMap::new(),
             extensions: HashMap::new(),
             filenames: HashMap::new(),
@@ -224,6 +235,16 @@ impl LanguageRegistry {
         config: &LanguageConfig,
         config_dir: &Path,
     ) -> anyhow::Result<()> {
+        self.install(id, config, config_dir, true)
+    }
+
+    pub(crate) fn install(
+        &mut self,
+        id: &str,
+        config: &LanguageConfig,
+        config_dir: &Path,
+        explicit: bool,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !id.trim().is_empty()
                 && id.bytes().all(|byte| byte.is_ascii_lowercase()
@@ -285,7 +306,7 @@ impl LanguageRegistry {
                 definition
                     .injection_query
                     .clone_from(&bundled.injection_query);
-                definition.specialized = None;
+                definition.specialized = bundled.specialized;
             }
             if let Some(path) = grammar_path(grammar, config_dir)? {
                 let trust = GrammarTrustStore::new(config_dir);
@@ -381,6 +402,28 @@ impl LanguageRegistry {
             }
         }
 
+        if explicit {
+            if !config.extensions.is_empty() {
+                self.detector
+                    .extensions
+                    .replace(id, definition.extensions.iter().cloned());
+            }
+            if !config.filenames.is_empty() {
+                let environment = &self.detector.environment;
+                self.detector.names.replace(
+                    id,
+                    config
+                        .filenames
+                        .iter()
+                        .map(|s| environment.normalize(s).into_owned()),
+                );
+            }
+            if !config.shebangs.is_empty() {
+                self.detector
+                    .interpreters
+                    .replace(id, definition.shebangs.iter().cloned());
+            }
+        }
         self.insert(definition);
         Ok(())
     }
@@ -396,12 +439,15 @@ impl LanguageRegistry {
             self.shebangs.retain(|_, language| language != &previous.id);
         }
         for extension in &definition.extensions {
+            self.detector.extensions.add_default(extension, &id);
             self.extensions.insert(extension.clone(), id.clone());
         }
         for filename in &definition.filenames {
+            self.detector.names.add_default(filename, &id);
             self.filenames.insert(filename.clone(), id.clone());
         }
         for interpreter in &definition.shebangs {
+            self.detector.interpreters.add_default(interpreter, &id);
             self.shebangs.insert(interpreter.clone(), id.clone());
         }
         self.aliases.insert(id.clone(), id.clone());
@@ -419,6 +465,53 @@ impl LanguageRegistry {
                 grammar_language(source),
                 definition.indent_queries.join("\n"),
             )
+        })
+    }
+
+    /// Map a filetype to a registered definition, preserving the raw type
+    /// elsewhere for status, preferences and grammar-free editing.
+    pub fn provider_for(&self, id: &str) -> Option<&str> {
+        let name = match id {
+            "javascriptreact" => "jsx",
+            "typescriptreact" => "tsx",
+            "ps1" => "powershell",
+            "cs" => "c-sharp",
+            "sh" | "zsh" | "ksh" => "bash",
+            _ => id,
+        };
+        let exact = self.languages.get(id);
+        exact
+            .filter(|definition| definition.grammar.is_some() || definition.specialized.is_some())
+            .or_else(|| self.languages.get(name))
+            .or_else(|| self.aliases.get(id).and_then(|key| self.languages.get(key)))
+            .or(exact)
+            .map(|definition| definition.id.as_str())
+    }
+
+    pub(crate) fn resolve_filetype(
+        &self,
+        file: Option<&str>,
+        text: ropey::RopeSlice<'_>,
+        input: red_filetype::Input<'_>,
+    ) -> red_filetype::Detection {
+        self.detector
+            .resolve_with_aliases(file, text, input, |id| self.provider_for(id))
+    }
+
+    /// Filetype for a local document, including language rules that inspect
+    /// nearby files. Do not call this from the rendering path.
+    pub fn detect_filetype(&self, file: Option<&str>, text: &str) -> red_filetype::Detection {
+        self.resolve_filetype(
+            file,
+            text.into(),
+            red_filetype::Input::Local(&red_filetype::LocalFiles),
+        )
+    }
+
+    pub fn has_highlighter(&self, id: &str) -> bool {
+        self.languages.get(id).is_some_and(|definition| {
+            definition.specialized.is_some()
+                || (definition.grammar.is_some() && !definition.highlight_queries.is_empty())
         })
     }
 
@@ -461,7 +554,7 @@ fn bundled_indent_query(id: &str) -> Option<&'static str> {
         "javascript" | "jsx" | "typescript" | "tsx" => {
             Some(include_str!("queries/indents/ecma.scm"))
         }
-        "json" => Some(include_str!("queries/indents/json.scm")),
+        "json" | "jsonc" => Some(include_str!("queries/indents/json.scm")),
         "toml" => Some(include_str!("queries/indents/toml.scm")),
         "powershell" => Some(include_str!("queries/indents/powershell.scm")),
         "python" => Some(include_str!("queries/indents/python.scm")),
@@ -753,6 +846,7 @@ pub struct Highlighter {
     theme: Theme,
     husk_styles: HuskStyles,
     git_commit_styles: GitCommitStyles,
+    config_styles: configuration::Styles,
 }
 
 struct HuskStyles {
@@ -852,6 +946,7 @@ const LANGUAGE_NAMES: &[(&str, &str)] = &[
     ("lua", "lua"),
     ("hk", "husk"),
     ("husk", "husk"),
+    ("ini", "dosini"),
     ("gitcommit", "gitcommit"),
     ("git-commit", "gitcommit"),
     ("commit", "gitcommit"),
@@ -901,6 +996,7 @@ impl Highlighter {
             theme: theme.clone(),
             husk_styles: HuskStyles::new(theme),
             git_commit_styles: GitCommitStyles::new(theme),
+            config_styles: configuration::Styles::new(theme),
         })
     }
 
@@ -1026,36 +1122,49 @@ impl Highlighter {
         );
     }
 
+    /// Returns the installed language for a name-only preview. The full
+    /// document can have a different filetype, e.g. XML translations in .ts.
     pub fn language_id_for_file(&self, file: Option<&str>) -> Option<&str> {
-        let file = file?;
-        if let Some(filename) = Path::new(file).file_name().and_then(|name| name.to_str()) {
-            if let Some(language) = self.registry.filenames.get(filename) {
-                return Some(language.as_str());
-            }
-        }
-        let extension = normalized_extension(file)?;
-        self.language_id_for_extension(&extension)
+        self.language_id_for_input(file, "", red_filetype::Input::Name)
     }
 
-    /// Detects from a known filename first, then the document's first line.
-    /// Callers supplying a viewport or fragment must resolve using the full document instead.
+    /// Resolve the syntax of a complete source document, never a viewport.
     pub fn language_id_for_source(&self, file: Option<&str>, source: &str) -> Option<&str> {
-        self.language_id_for_file(file).or_else(|| {
-            let interpreter = shebang_interpreter(source)?;
-            self.registry
-                .shebangs
-                .get(interpreter)
-                .or_else(|| {
-                    // Accept versioned interpreters only when the entire suffix is numeric.
-                    let version = interpreter.find(|ch: char| ch.is_ascii_digit())?;
-                    interpreter[version..]
-                        .bytes()
-                        .all(|ch| ch.is_ascii_digit() || ch == b'.')
-                        .then(|| self.registry.shebangs.get(&interpreter[..version]))
-                        .flatten()
-                })
-                .map(String::as_str)
-        })
+        self.language_id_for_input(file, source, red_filetype::Input::Complete)
+    }
+
+    pub(crate) fn language_id_for_input(
+        &self,
+        file: Option<&str>,
+        source: &str,
+        input: red_filetype::Input<'_>,
+    ) -> Option<&str> {
+        let detected = self.registry.resolve_filetype(file, source.into(), input);
+        self.registry.provider_for(detected.syntax_name()?)
+    }
+
+    /// Keep external formatting behind the existing explicit selectors.
+    /// A modeline or newly recognized filetype never opts into tool execution.
+    pub(crate) fn tool_language_for_file(&self, file: &str) -> Option<&str> {
+        let name = Path::new(file).file_name()?.to_str()?;
+        self.registry
+            .filenames
+            .get(file)
+            .or_else(|| self.registry.filenames.get(name))
+            .map(String::as_str)
+            .or_else(|| self.language_id_for_extension(&normalized_extension(file)?))
+    }
+
+    pub(crate) fn tool_language_for_shebang(&self, line: &str) -> Option<&str> {
+        // Only an explicitly registered interpreter is a tool selector.
+        let name = red_filetype::interpreter(line)?;
+        self.registry
+            .shebangs
+            .get(name)
+            .or_else(|| {
+                red_filetype::versionless(name).and_then(|key| self.registry.shebangs.get(key))
+            })
+            .map(String::as_str)
     }
 
     /// Whether highlighting a language requires all text before the visible slice.
@@ -1357,6 +1466,9 @@ impl Highlighter {
         if let Some(specialized) = definition.specialized {
             return Ok(match specialized {
                 SpecializedHighlighter::Husk => highlight_husk(code, &self.husk_styles),
+                SpecializedHighlighter::Configuration => self.config_styles.highlight(code, false),
+                SpecializedHighlighter::Ini => self.config_styles.highlight(code, true),
+                SpecializedHighlighter::Diff => highlight_diff(code, &self.git_commit_styles),
                 SpecializedHighlighter::GitCommit => {
                     highlight_git_commit(code, &self.git_commit_styles)
                 }
@@ -1636,7 +1748,7 @@ fn bundled_highlight_definition(definition: &RuntimeLanguageDefinition, language
         "jsx" => JSX_HIGHLIGHT_QUERIES,
         "typescript" => TYPESCRIPT_HIGHLIGHT_QUERIES,
         "tsx" => TSX_HIGHLIGHT_QUERIES,
-        "json" => &[tree_sitter_json::HIGHLIGHTS_QUERY][..],
+        "json" | "jsonc" => &[tree_sitter_json::HIGHLIGHTS_QUERY][..],
         "toml" => &[tree_sitter_toml_ng::HIGHLIGHTS_QUERY][..],
         "yaml" => &[
             tree_sitter_yaml::HIGHLIGHTS_QUERY,
@@ -2316,9 +2428,6 @@ pub(crate) fn collect_injections_with_options(
     injections
 }
 
-// Bound detection even for a buffer whose first line is enormous.
-pub(crate) const MAX_SHEBANG_CHARS: usize = 512;
-
 fn bundled_shebangs(id: &str) -> &'static [&'static str] {
     match id {
         "bash" => &["sh", "bash", "dash", "ash", "zsh"],
@@ -2332,42 +2441,21 @@ fn bundled_shebangs(id: &str) -> &'static [&'static str] {
     }
 }
 
-fn shebang_interpreter(source: &str) -> Option<&str> {
-    let end = source
-        .char_indices()
-        .nth(MAX_SHEBANG_CHARS)
-        .map_or(source.len(), |(index, _)| index);
-    let prefix = &source[..end];
-    let line = prefix.split(['\n', '\r']).next()?;
-    // Never interpret a truncated token as a complete executable name.
-    if end < source.len() && line.len() == prefix.len() {
-        return None;
+fn line_syntax(
+    id: &'static str,
+    extensions: &'static [&'static str],
+    syntax: SpecializedHighlighter,
+) -> BundledLanguageDefinition {
+    BundledLanguageDefinition {
+        id,
+        extensions,
+        filenames: &[],
+        language: None,
+        highlight_queries: &[],
+        textobject_queries: &[],
+        injection_query: None,
+        specialized: Some(syntax),
     }
-    // ponytail: whitespace-only env parsing; add quoting if real scripts require it.
-    let mut words = line
-        .strip_prefix('\u{feff}')
-        .unwrap_or(line)
-        .strip_prefix("#!")?
-        .split_ascii_whitespace();
-    let executable = words.next()?.rsplit('/').next()?;
-    if executable != "env" {
-        return Some(executable);
-    }
-    while let Some(word) = words.next() {
-        let word = word.strip_prefix("--split-string=").unwrap_or(word);
-        match word {
-            "" | "-S" | "--split-string" | "-i" | "--ignore-environment" => continue,
-            "-u" | "--unset" | "-C" | "--chdir" => {
-                words.next()?;
-            }
-            "--" => return words.next()?.rsplit('/').next(),
-            _ if word.starts_with("--unset=") || word.starts_with("--chdir=") => continue,
-            _ if word.starts_with('-') => return None,
-            _ if word.contains('=') => continue,
-            _ => return word.rsplit('/').next(),
-        }
-    }
-    None
 }
 
 fn language_definitions() -> Vec<BundledLanguageDefinition> {
@@ -2445,6 +2533,16 @@ fn language_definitions() -> Vec<BundledLanguageDefinition> {
         BundledLanguageDefinition {
             id: "json",
             extensions: &["json"],
+            filenames: &[],
+            language: Some(|| tree_sitter_json::LANGUAGE.into()),
+            highlight_queries: &[tree_sitter_json::HIGHLIGHTS_QUERY],
+            textobject_queries: &[include_str!("queries/textobjects/json.scm")],
+            injection_query: None,
+            specialized: None,
+        },
+        BundledLanguageDefinition {
+            id: "jsonc",
+            extensions: &["jsonc"],
             filenames: &[],
             language: Some(|| tree_sitter_json::LANGUAGE.into()),
             highlight_queries: &[tree_sitter_json::HIGHLIGHTS_QUERY],
@@ -2535,16 +2633,13 @@ fn language_definitions() -> Vec<BundledLanguageDefinition> {
             injection_query: None,
             specialized: None,
         },
-        BundledLanguageDefinition {
-            id: "husk",
-            extensions: &["hk", "husk"],
-            filenames: &[],
-            language: None,
-            highlight_queries: &[],
-            textobject_queries: &[],
-            injection_query: None,
-            specialized: Some(SpecializedHighlighter::Husk),
-        },
+        line_syntax("conf", &[], SpecializedHighlighter::Configuration),
+        line_syntax("cfg", &["cfg"], SpecializedHighlighter::Ini),
+        line_syntax("dosini", &["ini"], SpecializedHighlighter::Ini),
+        line_syntax("confini", &[], SpecializedHighlighter::Ini),
+        line_syntax("gitconfig", &["gitconfig"], SpecializedHighlighter::Ini),
+        line_syntax("diff", &["diff", "patch"], SpecializedHighlighter::Diff),
+        line_syntax("husk", &["hk", "husk"], SpecializedHighlighter::Husk),
         BundledLanguageDefinition {
             id: "gitcommit",
             extensions: &["gitcommit"],
@@ -2662,7 +2757,30 @@ fn highlight_git_commit_comment(
         }
     }
 
-    let diff_style = if body.starts_with('+') && !body.starts_with("+++") {
+    push_style(
+        diff_style(body, theme),
+        body_start..body_start + body.len(),
+        styles,
+    );
+}
+
+fn highlight_diff(code: &str, theme: &GitCommitStyles) -> Vec<StyleInfo> {
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    for raw in code.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        push_style(
+            diff_style(line, theme),
+            offset..offset + line.len(),
+            &mut spans,
+        );
+        offset += raw.len();
+    }
+    spans
+}
+
+fn diff_style<'a>(body: &str, theme: &'a GitCommitStyles) -> Option<&'a Style> {
+    if body.starts_with('+') && !body.starts_with("+++") {
         theme.inserted.as_ref()
     } else if body.starts_with('-') && !body.starts_with("---") {
         theme.deleted.as_ref()
@@ -2675,8 +2793,7 @@ fn highlight_git_commit_comment(
         theme.changed.as_ref()
     } else {
         None
-    };
-    push_style(diff_style, body_start..body_start + body.len(), styles);
+    }
 }
 
 fn highlight_husk(code: &str, theme: &HuskStyles) -> Vec<StyleInfo> {
@@ -4815,6 +4932,100 @@ mod tests {
     }
 
     #[test]
+    fn conf_highlights_only_comments_and_closed_strings_on_each_line() {
+        let theme = parse_vscode_theme("themes/red-light.json").unwrap();
+        let mut highlighter = Highlighter::new(&theme).unwrap();
+        let source = "# Look and feel\r\nfont-family = \"Maple Mono\"\n\
+            foreground = abc#def\ncolor = '# cyan' # TODO fix\n\
+            font = \"Føø \\\"quoted\\\"\"  # bar\nunclosed = \"string\nplain = extend\n";
+        let spans = highlighter
+            .highlight_for_file(Some("dotfiles/ghostty/config"), source)
+            .unwrap();
+        let style = |token: &str| effective_style_at(&spans, source.find(token).unwrap()).cloned();
+        for value in ["# Look", "fix", "# bar"] {
+            assert_eq!(style(value), theme.get_style("comment"), "{value}");
+        }
+        for value in ["\"Maple Mono\"", "# cyan", "Føø", "quoted"] {
+            assert_eq!(style(value), theme.get_style("string"), "{value}");
+        }
+        for value in ["font-family", "abc#def", "#def", "\"string", "extend", "\r"] {
+            assert_eq!(style(value), None, "{value}");
+        }
+        assert!(spans.iter().all(|s| source.get(s.start..s.end).is_some()));
+        assert!(spans.iter().any(|s| &source[s.start..s.end] == "TODO"));
+    }
+
+    #[test]
+    fn unterminated_config_string_does_not_hide_a_later_comment() {
+        let mut highlighter = highlighter();
+        let source = format!("\"{} # visible\nplain", "\\\"".repeat(32_000));
+        let spans = highlighter.highlight("conf", &source).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&source[spans[0].start..spans[0].end], "# visible");
+    }
+
+    #[test]
+    fn registered_filetypes_use_their_own_providers_and_preserve_unsupported_ids() {
+        let mut highlighter = highlighter();
+        for (name, source, filetype, provider) in [
+            ("messages.ts", "<?xml version=\"1.0\"?>", "xml", None),
+            (
+                "messages.ts",
+                "export const n = 1;",
+                "typescript",
+                Some("typescript"),
+            ),
+            ("README.md", "# Title", "markdown", Some("markdown")),
+            ("app.tsx", "<App/>", "typescriptreact", Some("tsx")),
+            ("a.pl", "# perl", "perl", None),
+            ("src/demo.gts", "text", "typescript.glimmer", None),
+            ("x", "#!/usr/bin/env fish", "fish", Some("fish")),
+            ("x", "#!/usr/bin/env no_such_shell", "conf", Some("conf")),
+            ("unit", "outside#marker\n# comment", "conf", Some("conf")),
+            ("tsconfig.test.json", "{\n// hi\n}", "jsonc", Some("jsonc")),
+            (".cargo/config", "[build]", "toml", Some("toml")),
+            (
+                ".git/config",
+                "[core]\n\tbare = false",
+                "gitconfig",
+                Some("gitconfig"),
+            ),
+            (
+                "project.ini",
+                "[project]\nk = \"v\"",
+                "dosini",
+                Some("dosini"),
+            ),
+            (
+                "unknown",
+                "--- old\n+++ new\n@@ -1 +1 @@\n-old\n+new\n",
+                "diff",
+                Some("diff"),
+            ),
+        ] {
+            let answer = highlighter.registry.detect_filetype(Some(name), source);
+            assert_eq!(answer.filetype.as_deref(), Some(filetype), "{name}");
+            assert_eq!(
+                highlighter.language_id_for_source(Some(name), source),
+                provider,
+                "{name}"
+            );
+            if let Some(id) = provider {
+                assert!(highlighter.registry.has_highlighter(id), "{name}");
+            }
+        }
+        for (name, text, token) in [
+            ("conf.ini", "[docs]\npath = \"path/to/file\"", "path"),
+            (".git/config", "[core]\n\tfoo = true", "foo"),
+            ("tsconfig.json", "{\n// hi\n}", "// hi"),
+            ("unified.diff", "+added\n-removed", "added"),
+        ] {
+            let styles = highlighter.highlight_for_file(Some(name), text).unwrap();
+            assert_token_highlighted(&styles, text, token);
+        }
+    }
+
+    #[test]
     fn shebang_detection_uses_interpreters_and_preserves_path_precedence() {
         let mut highlighter = highlighter();
         for (source, expected) in [
@@ -4826,8 +5037,8 @@ mod tests {
             ("#!/usr/bin/env --split-string=/bin/fish", Some("fish")),
             ("#!/usr/bin/env --split-string=-i bash", Some("bash")),
             ("#!/usr/bin/env --split-string= bash", Some("bash")),
-            ("#!/usr/bin/env --split-string=missing bash", None),
-            ("#!/usr/bin/env --split-string=", None),
+            ("#!/usr/bin/env --split-string=missing bash", Some("conf")),
+            ("#!/usr/bin/env --split-string=", Some("conf")),
             (
                 "#!/usr/bin/env --split-string pwsh -NoProfile",
                 Some("powershell"),
@@ -4842,16 +5053,16 @@ mod tests {
             ("#!/usr/bin/env python3.12", Some("python")),
             ("#!/usr/bin/env -S pypy3 -u", Some("python")),
             ("#!/opt/venv/bin/pypy", Some("python")),
-            ("#!/usr/bin/env python3-config", None),
-            ("#!/usr/bin/env missing bash", None),
-            ("#!/usr/bin/env --unknown bash", None),
-            ("#!/usr/bin/env -u", None),
-            ("#!/usr/bin/env", None),
-            ("#!", None),
-            ("\n#!/bin/bash", None),
+            ("#!/usr/bin/env python3-config", Some("python")),
+            ("#!/usr/bin/env missing bash", Some("conf")),
+            ("#!/usr/bin/env --unknown bash", Some("conf")),
+            ("#!/usr/bin/env -u", Some("conf")),
+            ("#!/usr/bin/env", Some("conf")),
+            ("#!", Some("conf")),
+            ("\n#!/bin/bash", Some("conf")),
             (" #!/bin/bash", None),
-            ("#!/bin/bashful", None),
-            ("#!/bin/lua5bad", None),
+            ("#!/bin/bashful", Some("conf")),
+            ("#!/bin/lua5bad", Some("lua")),
             ("#!/bin/csh", None),
         ] {
             assert_eq!(
@@ -4860,6 +5071,16 @@ mod tests {
                 "{source:?}"
             );
         }
+        // Neovim's syntax heuristic also matches python3-config. Only an
+        // actual registered interpreter may select an external formatter.
+        assert_eq!(
+            highlighter.tool_language_for_shebang("#!/usr/bin/env python3-config"),
+            None
+        );
+        assert_eq!(
+            highlighter.tool_language_for_shebang("#!/usr/bin/env python3.12"),
+            Some("python")
+        );
         assert_eq!(
             highlighter.language_id_for_source(Some("script.rs"), "#!/bin/bash"),
             Some("rust")
@@ -4872,8 +5093,11 @@ mod tests {
             highlighter.language_id_for_source(None, "#!/bin/fish"),
             Some("fish")
         );
-        let long = format!("#!{}bash", " ".repeat(MAX_SHEBANG_CHARS));
-        assert_eq!(highlighter.language_id_for_source(None, &long), None);
+        let long = format!("#!{}bash", " ".repeat(512));
+        assert_eq!(
+            highlighter.language_id_for_source(None, &long),
+            Some("bash")
+        );
         assert!(!highlighter
             .highlight_for_file(
                 Some("script"),
@@ -4881,6 +5105,90 @@ mod tests {
             )
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn replacing_extensions_suppresses_mapped_filetypes_but_keeps_the_provider() {
+        let directory = tempfile::tempdir().unwrap();
+        let languages = toml::from_str(
+            r#"
+            [jsx]
+            extensions = ["myjsx"]
+            [tsx]
+            extensions = ["mytsx"]
+            [powershell]
+            extensions = ["myps1"]
+            [c-sharp]
+            extensions = ["mycs"]
+            "#,
+        )
+        .unwrap();
+        let registry = LanguageRegistry::from_config(&languages, directory.path()).unwrap();
+        for (ext, filetype, provider) in [
+            ("jsx", "javascriptreact", "jsx"),
+            ("tsx", "typescriptreact", "tsx"),
+            ("ps1", "ps1", "powershell"),
+            ("cs", "cs", "c-sharp"),
+        ] {
+            let old = registry.detect_filetype(Some(&format!("demo.{ext}")), "");
+            assert_eq!(old.filetype, None, "{ext}");
+            let new = registry.detect_filetype(Some(&format!("demo.my{ext}")), "");
+            assert_eq!(new.filetype.as_deref(), Some(provider), "{ext}");
+            assert_eq!(registry.provider_for(filetype), Some(provider));
+        }
+        let script = registry.detect_filetype(Some("demo.jsx"), "#!/usr/bin/env pwsh");
+        assert_eq!(script.filetype.as_deref(), Some("powershell"));
+    }
+
+    #[test]
+    fn replacing_shell_names_and_shebangs_keeps_extension_detection() {
+        let directory = tempfile::tempdir().unwrap();
+        let languages = toml::from_str(
+            r#"
+            [bash]
+            filenames = ["MyProfile"]
+            shebangs = ["mybash"]
+            "#,
+        )
+        .unwrap();
+        let registry = LanguageRegistry::from_config(&languages, directory.path()).unwrap();
+        for (name, text, expected) in [
+            (".zshrc", "", None),
+            ("MyProfile", "", Some("bash")),
+            ("script", "#!/bin/bash", Some("conf")),
+            ("script", "#!/bin/mybash", Some("bash")),
+            ("script.sh", "", Some("sh")),
+            ("script.zsh", "", Some("zsh")),
+        ] {
+            let result = registry.detect_filetype(Some(name), text);
+            assert_eq!(result.filetype.as_deref(), expected, "{name} {text}");
+        }
+    }
+
+    #[test]
+    fn replacing_bash_extensions_respects_a_separate_zsh_provider() {
+        let directory = tempfile::tempdir().unwrap();
+        let languages = toml::from_str(
+            r#"
+            [bash]
+            extensions = ["mysh"]
+            [zsh.grammar]
+            builtin = "bash"
+            "#,
+        )
+        .unwrap();
+        let registry = LanguageRegistry::from_config(&languages, directory.path()).unwrap();
+        let highlighter =
+            Highlighter::with_registry(&Theme::default(), Arc::new(registry)).unwrap();
+        assert_eq!(highlighter.language_id_for_file(Some("script.sh")), None);
+        assert_eq!(
+            highlighter.language_id_for_file(Some("script.mysh")),
+            Some("bash")
+        );
+        assert_eq!(
+            highlighter.language_id_for_file(Some("script.zsh")),
+            Some("zsh")
+        );
     }
 
     #[test]
@@ -4913,7 +5221,7 @@ mod tests {
             Highlighter::with_registry(&theme_with_scopes(&[]), Arc::new(registry)).unwrap();
         assert_eq!(
             configured.language_id_for_source(None, "#!/bin/python3"),
-            None
+            Some("conf")
         );
         assert_eq!(
             configured.language_id_for_source(None, "#!/bin/pypy"),
@@ -5514,12 +5822,19 @@ mod tests {
             highlighter.language_ids(),
             vec![
                 "bash",
+                "cfg",
+                "conf",
+                "confini",
+                "diff",
+                "dosini",
                 "fish",
                 "gitcommit",
+                "gitconfig",
                 "html",
                 "husk",
                 "javascript",
                 "json",
+                "jsonc",
                 "jsx",
                 "lua",
                 "markdown",
