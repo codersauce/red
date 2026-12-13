@@ -154,12 +154,34 @@ pub fn finalize_language_configuration_with_packages(
         }
 
         if let Err(error) = registry.insert_configured(&id, &definition, config_dir) {
+            let details = format!("{error:#}");
+            let mut message = if details.contains("different Team IDs")
+                || details.contains("library load disallowed by system policy")
+            {
+                "macOS rejected the grammar signature. Check the app and grammar signing identities.".to_string()
+            } else {
+                error.to_string()
+            };
+            if loaded.config.package_language_ids.contains(&id) {
+                if let Some(package) = packages
+                    .iter()
+                    .find(|p| p.manifest.languages.contains_key(&id))
+                {
+                    message.push_str(&format!("\nPlugin: {}", package.manifest.plugin.id));
+                }
+            }
+            if let Some(path) = definition.grammar.as_ref().and_then(|g| g.path.as_ref()) {
+                message.push_str(&format!("\nGrammar: {}", path.display()));
+            }
+            if !message.starts_with(&details) {
+                message.push_str(&format!("\n\nDetails: {details}"));
+            }
             loaded.add_runtime_diagnostic(
                 "CFG401",
                 ConfigDiagnosticSeverity::Error,
                 &["languages".to_string(), id.clone()],
-                format!("language definition could not be loaded: {error:#}"),
-                "quarantined only the affected language",
+                message,
+                format!("skipped the {id} language definition"),
             );
             continue;
         }
