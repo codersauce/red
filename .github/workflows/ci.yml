@@ -4,7 +4,10 @@ on:
   push:
     branches: [main, develop]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
     branches: [main, develop]
+  schedule:
+    - cron: '13 3 * * *'
   workflow_dispatch:
     inputs:
       validation_scope:
@@ -17,7 +20,12 @@ on:
           - smoke
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Other label events must never replace the PR's active validation.
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name }}-${{
+      github.event.action == 'labeled' && (github.event.label.name != 'ci-fast' ||
+      github.event.pull_request.head.repo.full_name != github.repository)
+      && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -32,7 +40,14 @@ env:
 jobs:
   plan:
     name: Plan validation
-    runs-on: ubuntu-latest
+    if: &validate >-
+      github.event.action != 'labeled' ||
+      (github.event.label.name == 'ci-fast' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: &light >-
+      ${{ github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(github.event.pull_request.labels.*.name, 'ci-fast') &&
+          'warp-ubuntu-latest-x64-2x' || 'ubuntu-latest' }}
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       mode: ${{ steps.plan.outputs.mode }}
@@ -61,7 +76,8 @@ jobs:
 
   workflow-lint:
     name: Workflow lint
-    runs-on: ubuntu-latest
+    if: *validate
+    runs-on: *light
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -113,30 +129,32 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: validation-${{ runner.os }}
 
       - name: Run tests
         run: cargo test --locked --workspace --exclude 'husk*' --all-targets --all-features --verbose
 
       - name: Verify bundled content search fixtures
-        run: |
-          cargo build --locked -p red-fff-parity
-          python tools/fff-parity/compare.py target/debug/red-fff-parity
+        # Cargo builds both drivers for integration tests in the workspace step.
+        run: python tools/fff-parity/compare.py target/debug/red-fff-parity
 
       - name: Test platform keyboard decoder
         run: cargo test --locked --manifest-path vendor/crossterm/Cargo.toml --lib red_
 
       - name: Test terminal keyboard protocol
         if: runner.os != 'Windows'
-        run: |
-          cargo build --locked --bin red
-          python3 scripts/test_keyboard_protocol.py
+        run: python3 scripts/test_keyboard_protocol.py
 
   clippy:
     name: Clippy
     needs: plan
     if: github.event_name != 'push' && needs.plan.outputs.mode != 'docs'
-    runs-on: ubuntu-latest
+    runs-on: &heavy >-
+      ${{ github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(github.event.pull_request.labels.*.name, 'ci-fast') &&
+          'warp-ubuntu-latest-x64-8x' || 'ubuntu-latest' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -149,6 +167,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: validation-${{ runner.os }}
 
       - name: Deny every Clippy warning
@@ -156,7 +175,8 @@ jobs:
 
   fmt:
     name: Rustfmt
-    runs-on: ubuntu-latest
+    if: *validate
+    runs-on: *light
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -171,7 +191,8 @@ jobs:
 
   self-check:
     name: Bundled Runtime Self-Check
-    runs-on: ubuntu-latest
+    if: *validate
+    runs-on: *heavy
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -182,6 +203,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: validation-${{ runner.os }}
 
       - name: Initialize bundled runtime
@@ -189,7 +211,8 @@ jobs:
 
   changelog:
     name: Changelog
-    runs-on: ubuntu-latest
+    if: *validate
+    runs-on: *light
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -269,7 +292,8 @@ jobs:
 
   build:
     name: Build
-    if: github.event_name != 'pull_request'
+    needs: plan
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release/v')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -295,6 +319,7 @@ jobs:
       - name: Cache Rust release build artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: release-${{ matrix.target }}
 
       - name: Build release binary
@@ -310,7 +335,8 @@ jobs:
 
   docs:
     name: Documentation
-    runs-on: ubuntu-latest
+    if: *validate
+    runs-on: *heavy
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -321,6 +347,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: validation-${{ runner.os }}
 
       - name: Build documentation and deny rustdoc warnings
@@ -337,8 +364,9 @@ jobs:
           python3 scripts/check_markdown_links.py
 
   gate:
-    name: CI Gate
-    if: always()
+    # A skipped check named CI Gate would satisfy branch protection.
+    name: ${{ needs.plan.result == 'skipped' && 'Ignored label' || 'CI Gate' }}
+    if: always() && needs.plan.result != 'skipped'
     needs:
       - plan
       - workflow-lint
@@ -349,7 +377,7 @@ jobs:
       - changelog
       - build
       - docs
-    runs-on: ubuntu-latest
+    runs-on: *light
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -361,5 +389,5 @@ jobs:
         run: >-
           python3 scripts/ci_gate.py
           --event "$GITHUB_EVENT_NAME"
-          --mode "$VALIDATION_MODE"
+          --mode "$VALIDATION_MODE" --head-ref="$GITHUB_HEAD_REF"
           --needs-json "$NEEDS_JSON"

@@ -1,41 +1,6 @@
 name: Plugin Check
 
 on:
-  push:
-    branches: [main, develop]
-    paths:
-      - '.github/workflows/plugin-check.yml'
-      - 'Cargo.lock'
-      - 'Cargo.toml'
-      - 'crates/husk*/**'
-      - 'scripts/check-husk-independence.sh'
-      - 'tools/husk-standalone/**'
-      - 'default_config.toml'
-      - 'examples/**'
-      - 'plugins/**'
-      - 'src/action.rs'
-      - 'src/action/**'
-      - 'src/assets.rs'
-      - 'src/assets/**'
-      - 'scripts/check_lua_sdk.py'
-      - 'src/lsp/workspace_settings.rs'
-      - 'src/editor/plugin_fixture.rs'
-      - 'src/editor/agent_plugins.rs'
-      - '.agents/skills/red-plugin-*/**'
-      - 'tests/lua_plugins.rs'
-      - 'src/theme/layout.rs'
-      - 'src/clipboard.rs'
-      - 'src/config.rs'
-      - 'src/lsp/config.rs'
-      - 'src/language.rs'
-      - 'src/grammar.rs'
-      - 'src/plugin/**'
-      - 'src/plugin_contract.rs'
-      - 'src/plugin_contract/**'
-      - 'src/ui/markdown.rs'
-      - 'src/ui/text_link.rs'
-      - 'src/self_check.rs'
-      - 'tests/test_json_workbench.py'
   pull_request:
     paths:
       - '.github/workflows/plugin-check.yml'
@@ -70,6 +35,9 @@ on:
       - 'src/ui/text_link.rs'
       - 'src/self_check.rs'
       - 'tests/test_json_workbench.py'
+  schedule:
+    - cron: '37 7 * * *'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -117,6 +85,7 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: validation-${{ runner.os }}
 
       - name: Test the plugin hosts and legacy compatibility
@@ -146,6 +115,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --locked --test lua_plugins --test self_check
 
       - name: Check LuaLS completion and diagnostics

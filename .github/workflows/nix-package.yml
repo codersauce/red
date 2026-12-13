@@ -11,7 +11,13 @@ on:
       - "flake.lock"
       - "packaging/nix/**"
       - ".github/workflows/nix-package.yml"
+  schedule:
+    - cron: '23 5 * * *'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -21,7 +27,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        runner: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+            && '["ubuntu-24.04"]'
+            || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]') }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4

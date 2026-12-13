@@ -18,13 +18,17 @@ ALWAYS_REQUIRED = (
 )
 
 
-def gate_errors(*, event: str, mode: str, needs: dict[str, dict[str, object]]) -> list[str]:
+def gate_errors(
+    *, event: str, mode: str, needs: dict[str, dict[str, object]], head_ref: str = ""
+) -> list[str]:
     expected = {job: "success" for job in ALWAYS_REQUIRED}
     expected["clippy"] = (
         "skipped" if event == "push" or mode == "docs" else "success"
     )
     expected["test"] = "skipped" if mode == "docs" else "success"
-    expected["build"] = "skipped" if event == "pull_request" else "success"
+    release_pr = event == "pull_request" and head_ref.lower().startswith("release/v")
+    build = event in ("workflow_dispatch", "schedule") or release_pr
+    expected["build"] = "success" if build else "skipped"
 
     errors = []
     for job, expected_result in expected.items():
@@ -38,12 +42,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--event", required=True)
     parser.add_argument("--mode", choices=("docs", "full", "smoke"), required=True)
+    parser.add_argument("--head-ref", default="")
     parser.add_argument("--needs-json", required=True)
     args = parser.parse_args()
 
     errors = gate_errors(
         event=args.event,
         mode=args.mode,
+        head_ref=args.head_ref,
         needs=json.loads(args.needs_json),
     )
     if errors:

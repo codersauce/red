@@ -65,14 +65,15 @@ jobs:
       - name: Run tests
         run: cargo test --locked --workspace --exclude 'husk*' --all-targets --all-features --verbose
 
+      - name: Verify bundled content search fixtures
+        run: python tools/fff-parity/compare.py target/debug/red-fff-parity
+
       - name: Test platform keyboard decoder
         run: cargo test --locked --manifest-path vendor/crossterm/Cargo.toml --lib red_
 
       - name: Test terminal keyboard protocol
         if: runner.os != 'Windows'
-        run: |
-          cargo build --locked --bin red
-          python3 scripts/test_keyboard_protocol.py
+        run: python3 scripts/test_keyboard_protocol.py
 
       - name: Record comparison metadata
         if: always()
