@@ -44,6 +44,12 @@ pub enum MessageAction {
     ClearSearch,
     CycleFilter,
     Acknowledge,
+    #[serde(skip)]
+    Install,
+    #[serde(skip)]
+    ConfirmInstall,
+    #[serde(skip)]
+    CancelInstall,
     ClearInactive,
     Copy,
     ScrollDown,

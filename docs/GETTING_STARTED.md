@@ -449,6 +449,14 @@ active, needs-attention, and warning/error filters,
 scroll long details; `D` clears inactive history. Messages are retained for
 the current Red session, subject to the history limit.
 
+### Missing rust-analyzer
+
+If rustup reports that the project's toolchain lacks rust-analyzer, open
+`:messages` and select the issue. Press `i` to review the rustup command,
+then `Y` to install the component and retry failed servers. `Esc` cancels
+the prompt. To install manually, press `y` on the issue to copy the command,
+run it in your terminal, then use `:languages reload` in Red.
+
 ## Files changed outside Red
 
 Red watches open files and protects your work when another editor, formatter,

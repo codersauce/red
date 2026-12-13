@@ -85,6 +85,7 @@ pub mod native;
 mod navigation_perf_tests;
 mod notifications;
 mod package_actions;
+mod rust_analyzer_recovery;
 use crate::perf;
 use crate::workspace_access::{
     agent_context_path_is_ignored, agent_context_path_is_sensitive, ensure_agent_writable_path,
@@ -2069,6 +2070,7 @@ pub struct Editor {
     shell_commands: shell_command::ShellCommandState,
     update: update::UpdateState,
     message_browser: Option<notifications::MessageBrowser>,
+    rust_analyzer_recovery: rust_analyzer_recovery::Recovery,
     notification_presentation: notifications::NotificationPresentation,
     notification_frame_candidate: Option<notifications::NotificationExposureKey>,
     notification_exposure: Option<notifications::NotificationExposure>,
@@ -3963,6 +3965,7 @@ impl Editor {
             shell_commands: shell_command::ShellCommandState::default(),
             update: update::UpdateState::default(),
             message_browser: None,
+            rust_analyzer_recovery: Default::default(),
             notification_presentation: notifications::NotificationPresentation::default(),
             notification_frame_candidate: None,
             notification_exposure: None,
@@ -9795,6 +9798,9 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         let _span = perf::PerfSpan::start("editor:background");
+        if self.poll_rust_analyzer_install().await {
+            self.render(buffer)?;
+        }
         let resumed_workspace = self.reconcile_readonly_previews();
         let detected = self.buffer_manager.filetypes.take_ready();
         if detected {
@@ -14294,6 +14300,18 @@ impl Editor {
             }
             InboundMessage::ClientFailure { source, error } => {
                 self.remove_lsp_diagnostics_for_source(source);
+                if let crate::lsp::LspError::MissingRustAnalyzer {
+                    toolchain,
+                    rustup_home,
+                } = error
+                {
+                    self.report_missing_rust_analyzer(
+                        &source.key,
+                        toolchain,
+                        rustup_home.as_deref(),
+                    );
+                    return None;
+                }
                 self.report_issue(format!("lsp:{}", source.key), format!("Language server {} stopped: {error}. Run :languages reload, repair its configuration, or disable it.", source.key));
                 None
             }

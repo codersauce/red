@@ -52,6 +52,7 @@ pub(super) struct TransientMessage {
 
 pub(super) struct MessageBrowser {
     return_dialog: Option<Box<dyn Component>>,
+    confirming_install: Option<rust_analyzer_recovery::Offer>,
     selected: Option<NotificationId>,
     // Keep the viewed item in the attention filter until the user moves away.
     viewed_attention: Option<NotificationId>,
@@ -584,6 +585,7 @@ impl Editor {
         if self.message_browser.is_none() {
             self.message_browser = Some(MessageBrowser {
                 return_dialog: self.current_dialog.take(),
+                confirming_install: None,
                 selected: None,
                 viewed_attention: None,
                 query: String::new(),
@@ -693,7 +695,27 @@ impl Editor {
             counts.active += 1;
             detail = format!("Latest message could not be retained:\n{fallback}\n\n{detail}");
         }
+        let offer = browser
+            .selected
+            .and_then(|id| self.notifications.get(id))
+            .and_then(|record| self.rust_analyzer_recovery.offer(record));
+        let can_install = offer.is_some() && !self.rust_analyzer_recovery.busy();
+        if !can_install || browser.confirming_install.as_ref() != offer {
+            browser.confirming_install = None;
+        }
+        if let Some(offer) = offer {
+            if browser.confirming_install.is_some() {
+                detail = format!(
+                    "Install rust-analyzer and retry?\n\n{}\n\nY to confirm, Esc to cancel",
+                    offer.command()
+                );
+            } else {
+                detail.push_str(&format!("\n\n{}\n\ny copies the command. After a manual install, run :languages reload.", offer.command()));
+            }
+        }
         let view = MessagesView {
+            can_install,
+            confirming_install: browser.confirming_install.is_some(),
             tasks: browser.tasks,
             rows,
             selected,
@@ -731,6 +753,11 @@ impl Editor {
             return;
         };
         browser.feedback = None;
+        let offer = browser
+            .selected
+            .and_then(|id| self.notifications.get(id))
+            .and_then(|record| self.rust_analyzer_recovery.offer(record));
+        let confirmation = browser.confirming_install.take();
         let selected = browser
             .selected
             .and_then(|id| ids.iter().position(|candidate| *candidate == id))
@@ -781,6 +808,17 @@ impl Editor {
                 browser.selected = None;
                 browser.scroll = 0;
             }
+            MessageAction::Install => {
+                browser.confirming_install = offer.cloned();
+                browser.scroll = 0;
+            }
+            MessageAction::CancelInstall => {}
+            MessageAction::ConfirmInstall => {
+                if let Some(confirmed) = confirmation.filter(|confirmed| Some(confirmed) == offer) {
+                    self.install_rust_analyzer(confirmed);
+                    return;
+                }
+            }
             MessageAction::Acknowledge => {
                 self.notification_fallback = None;
                 browser.viewed_attention = None;
@@ -812,7 +850,13 @@ impl Editor {
                 browser.feedback = Some(format!("Cleared {removed} completed jobs"));
             }
             MessageAction::Copy => {
-                if let Some(record) = browser.selected.and_then(|id| self.notifications.get(id)) {
+                if let Some(offer) = offer {
+                    let command = offer.command();
+                    browser.feedback = Some("Copied install command".into());
+                    self.set_default_register(Content::charwise(command));
+                } else if let Some(record) =
+                    browser.selected.and_then(|id| self.notifications.get(id))
+                {
                     let text = record
                         .content
                         .details
@@ -877,6 +921,81 @@ mod tests {
             assert!(browser.searching);
             assert_eq!(browser.scroll, 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rust_analyzer_recovery_preserves_the_server_rustup_home() {
+        let mut editor = editor(100, 32);
+        let home = "/tmp/Red user's toolchains";
+        let error = crate::lsp::LspError::MissingRustAnalyzer {
+            toolchain: "stable-aarch64-apple-darwin".into(),
+            rustup_home: Some(home.into()),
+        };
+        editor.handle_lsp_message(
+            &InboundMessage::ClientFailure {
+                source: LspRequestSource {
+                    key: "rust:/project".into(),
+                    instance: 1,
+                },
+                error,
+            },
+            None,
+        );
+        editor.open_messages();
+        editor.handle_message_action(&MessageAction::Install);
+        let offer = editor
+            .message_browser
+            .as_ref()
+            .unwrap()
+            .confirming_install
+            .clone()
+            .unwrap();
+        assert_eq!(
+            offer.command(),
+            r"env RUSTUP_HOME='/tmp/Red user'\''s toolchains' rustup component add rust-analyzer --toolchain stable-aarch64-apple-darwin"
+        );
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", r#"test "$RUSTUP_HOME" = "$EXPECTED_HOME""#]);
+        command.env("EXPECTED_HOME", home);
+        offer.install(command).await.unwrap();
+    }
+
+    #[test]
+    fn rust_analyzer_recovery_binds_confirmation_to_the_displayed_issue() {
+        let mut editor = editor(100, 32);
+        editor.config.clipboard.enabled = false;
+        editor.report_missing_rust_analyzer("rust:/project", "1.99.1-aarch64-apple-darwin", None);
+        editor.open_messages();
+        editor.handle_message_action(&MessageAction::Copy);
+        assert_eq!(
+            editor.registers[&DEFAULT_REGISTER].text,
+            "rustup component add rust-analyzer --toolchain 1.99.1-aarch64-apple-darwin"
+        );
+        editor.handle_message_action(&MessageAction::Install);
+        assert!(editor
+            .message_browser
+            .as_ref()
+            .unwrap()
+            .confirming_install
+            .is_some());
+        editor.handle_message_action(&MessageAction::CancelInstall);
+        assert!(editor
+            .message_browser
+            .as_ref()
+            .unwrap()
+            .confirming_install
+            .is_none());
+        editor.handle_message_action(&MessageAction::Install);
+        editor.report_issue("lsp:rust:/project".into(), "different failure".into());
+        editor.handle_message_action(&MessageAction::ConfirmInstall);
+        assert!(!editor.rust_analyzer_recovery.busy());
+        assert!(editor
+            .message_browser
+            .as_ref()
+            .unwrap()
+            .confirming_install
+            .is_none());
     }
 
     fn editor(width: usize, height: usize) -> Editor {

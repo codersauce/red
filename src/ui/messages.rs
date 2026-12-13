@@ -35,6 +35,8 @@ pub(crate) struct MessagesView {
     pub filter: &'static str,
     pub counts: NotificationCounts,
     pub can_cancel: bool,
+    pub can_install: bool,
+    pub confirming_install: bool,
     pub feedback: Option<String>,
 }
 
@@ -191,6 +193,12 @@ impl Component for MessagesPanel {
                 essential("clear", "Esc", "clear"),
             ];
         }
+        if self.view.confirming_install {
+            return vec![
+                essential("confirm", "Y", "install and retry"),
+                essential("cancel", "Esc", "cancel"),
+            ];
+        }
         let mut actions = vec![
             UiAction::new("browse", "j/k", "browse"),
             UiAction::new("search", "/", "search"),
@@ -205,6 +213,9 @@ impl Component for MessagesPanel {
                 UiAction::new("clear", "D", "clear completed")
                     .with_priority(ActionPriority::Secondary),
             );
+        }
+        if self.view.can_install {
+            actions.insert(0, essential("install", "i", "install and retry"));
         }
         if self.view.can_cancel {
             actions.insert(0, essential("cancel", "Ctrl-c", "cancel command"));
@@ -352,6 +363,16 @@ impl Component for MessagesPanel {
     }
 
     fn handle_event(&mut self, event: &Event) -> Option<KeyAction> {
+        if self.view.confirming_install {
+            return match event {
+                Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                    KeyCode::Char('Y') => Self::action(MessageAction::ConfirmInstall),
+                    KeyCode::Esc | KeyCode::Char('n') => Self::action(MessageAction::CancelInstall),
+                    _ => None,
+                },
+                _ => None,
+            };
+        }
         if let Event::Mouse(mouse) = event {
             return self.handle_mouse(mouse);
         }
@@ -396,6 +417,7 @@ impl Component for MessagesPanel {
             KeyCode::Char('f') => MessageAction::CycleFilter,
             KeyCode::Enter | KeyCode::Char('d') => MessageAction::Acknowledge,
             KeyCode::Char('D') if self.view.tasks => MessageAction::ClearInactive,
+            KeyCode::Char('i') if self.view.can_install => MessageAction::Install,
             KeyCode::Char('y') => MessageAction::Copy,
             KeyCode::PageDown => MessageAction::ScrollDown,
             KeyCode::PageUp => MessageAction::ScrollUp,
@@ -469,6 +491,8 @@ mod tests {
                 filter: "all",
                 counts: NotificationCounts::default(),
                 can_cancel: false,
+                can_install: false,
+                confirming_install: false,
                 feedback: None,
             },
             120,
@@ -575,6 +599,8 @@ mod tests {
                 filter: "all",
                 counts: NotificationCounts::default(),
                 can_cancel: false,
+                can_install: false,
+                confirming_install: false,
                 feedback: None,
             },
             80,
@@ -621,6 +647,8 @@ mod tests {
                 filter: "all",
                 counts: NotificationCounts::default(),
                 can_cancel: false,
+                can_install: false,
+                confirming_install: false,
                 feedback: None,
             },
             80,
@@ -671,6 +699,8 @@ mod tests {
                     filter: "all",
                     counts: NotificationCounts::default(),
                     can_cancel: false,
+                    can_install: false,
+                    confirming_install: false,
                     feedback: None,
                 },
                 viewport_width,
