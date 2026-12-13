@@ -13289,6 +13289,10 @@ impl Editor {
         if !self.pending_code_action_requests.is_empty() {
             return false;
         }
+        self.code_action_picker_is_open()
+    }
+
+    fn code_action_picker_is_open(&self) -> bool {
         self.current_dialog
             .as_ref()
             .is_some_and(|dialog| dialog.picker_id() == Some(CODE_ACTION_PICKER_ID))
@@ -14203,11 +14207,7 @@ impl Editor {
                         .or(Some(Action::CloseDialog));
                 }
                 if method.as_deref() == Some("textDocument/formatting") {
-                    return self.failed_format_request(
-                        pending?,
-                        &error_msg.message,
-                        error_msg.code == -32601,
-                    );
+                    return self.failed_format_request(pending?, &error_msg.message);
                 }
                 None
             }
@@ -14284,12 +14284,7 @@ impl Editor {
                             .or(Some(Action::CloseDialog));
                     }
                     if method.as_deref() == Some("textDocument/formatting") {
-                        let unavailable = matches!(
-                            error,
-                            crate::lsp::LspError::RequestTimeout(_)
-                                | crate::lsp::LspError::ProtocolError(_)
-                        );
-                        return self.failed_format_request(pending?, error, unavailable);
+                        return self.failed_format_request(pending?, error);
                     }
                     None
                 }
@@ -19981,7 +19976,10 @@ impl Editor {
     ) -> anyhow::Result<bool> {
         // log!("Action: {action:?}");
         self.half_page_keeps_screen_row = false;
-        self.set_legacy_message(None);
+        // The LSP response sets the result message before closing the loading picker.
+        if !matches!(action, Action::CloseDialog) || !self.code_action_picker_is_open() {
+            self.set_legacy_message(None);
+        }
         if self.intercept_learn_action(action, buffer, runtime).await? {
             return Ok(false);
         }
@@ -21536,11 +21534,7 @@ impl Editor {
                         .await?;
                         return Ok(false);
                     }
-                    if self
-                        .current_dialog
-                        .as_ref()
-                        .is_some_and(|dialog| dialog.picker_id() == Some(CODE_ACTION_PICKER_ID))
-                    {
+                    if self.code_action_picker_is_open() {
                         self.clear_pending_code_action_requests();
                     }
                     self.release_current_dialog_callbacks(runtime).await;
@@ -45324,8 +45318,8 @@ while True:
         ));
     }
 
-    #[test]
-    fn empty_code_action_response_closes_the_loading_picker() {
+    #[tokio::test]
+    async fn empty_code_action_response_closes_the_loading_picker() {
         let path = std::env::temp_dir().join("red-empty-code-action.rs");
         let mut editor = lsp_test_editor(vec![Buffer::new(
             Some(path.to_string_lossy().into_owned()),
@@ -45355,6 +45349,11 @@ while True:
             editor.handle_lsp_message(&message, Some("textDocument/codeAction".to_string()));
 
         assert!(matches!(action, Some(Action::CloseDialog)));
+        editor
+            .test_execute_production_action(action.unwrap())
+            .await
+            .unwrap();
+        assert!(editor.current_dialog.is_none());
         assert_eq!(editor.pending_code_action_request, None);
         assert!(editor.pending_lsp_edit_requests.is_empty());
         assert_eq!(
@@ -45608,8 +45607,8 @@ while True:
         assert!(editor.pending_lsp_edit_requests.is_empty());
     }
 
-    #[test]
-    fn failed_code_action_requests_close_the_loading_picker() {
+    #[tokio::test]
+    async fn failed_code_action_requests_close_the_loading_picker() {
         let failures = [
             InboundMessage::RequestError {
                 id: 43,
@@ -45646,6 +45645,11 @@ while True:
                 editor.handle_lsp_message(&failure, Some("textDocument/codeAction".to_string()));
 
             assert!(matches!(action, Some(Action::CloseDialog)));
+            editor
+                .test_execute_production_action(action.unwrap())
+                .await
+                .unwrap();
+            assert!(editor.current_dialog.is_none());
             assert_eq!(editor.pending_code_action_request, None);
             assert!(editor.pending_lsp_edit_requests.is_empty());
             assert!(editor.last_error.is_some());
@@ -47634,12 +47638,14 @@ while True:
 
     #[tokio::test]
     async fn async_format_fallback_saves_the_original_buffer_and_preserves_its_warning() {
-        for failure in [
-            "method-not-found",
-            "timeout",
-            "protocol",
-            "response",
-            "request",
+        for (failure, save_as) in [
+            ("method-not-found", false),
+            ("timeout", false),
+            ("protocol", false),
+            ("response", false),
+            ("request", false),
+            ("response", true),
+            ("request", true),
         ] {
             let root = tempfile::tempdir().unwrap();
             let target = root.path().join("target.py");
@@ -47665,8 +47671,7 @@ while True:
                     target_uri.clone(),
                 )
                 .with_save(PendingLspFormatSave {
-                    save_as: (failure == "response" || failure == "request")
-                        .then(|| target_file.clone()),
+                    save_as: save_as.then(|| target_file.clone()),
                     previous_file: Some(root.path().join("source.rs").to_string_lossy().into()),
                     retry_invalid_edits: true,
                 }),
@@ -48058,7 +48063,7 @@ while True:
     }
 
     #[test]
-    fn failed_format_on_save_response_cancels_the_save_without_writing() {
+    fn failed_manual_format_does_not_write_the_buffer() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("failed-format.rs");
         std::fs::write(&path, "disk value\n").unwrap();
@@ -48073,12 +48078,7 @@ while True:
                 editor.buffer_manager[0].id(),
                 editor.buffer_manager[0].revision(),
                 uri,
-            )
-            .with_save(PendingLspFormatSave {
-                save_as: None,
-                previous_file: None,
-                retry_invalid_edits: true,
-            }),
+            ),
         );
         let message = InboundMessage::Error(crate::lsp::ResponseError {
             id: Some(63),
