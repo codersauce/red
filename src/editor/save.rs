@@ -155,12 +155,8 @@ impl Editor {
         &mut self,
         pending: PendingLspEdit,
         error: impl std::fmt::Display,
-        unavailable: bool,
     ) -> Option<Action> {
         pending.save.as_ref()?;
-        if !unavailable && !pending.is_save_as() {
-            return None;
-        }
         if self.pending_lsp_edit_is_current(&pending) {
             return pending.complete(Some(format_fallback("response", error)));
         }
