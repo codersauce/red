@@ -1,5 +1,5 @@
 schema_version = 1
-version = "0.14.0"
+version = "0.15.0"
 headline = "Run tests with Claude Code and Codex inside Red"
 summary = "Ask Claude Code or Codex to run a failing test, fix the bug and run it again. Expand Activity to see the command output, or turn on Follow to watch edits as they happen in Red."
 website = "https://github.com/codersauce/red/releases/latest"

@@ -2,6 +2,24 @@
 
 All notable changes to Red are documented in this file.
 
+## [0.15.0](https://github.com/codersauce/red/compare/v0.14.0...v0.15.0)
+
+### Features
+
+- **languages:** Detect filetypes automatically in Red and Revide ([#493](https://github.com/codersauce/red/issues/493)) ([dcabf7a](https://github.com/codersauce/red/commit/dcabf7a80f6ced1d55d18ae3b8c39fd46f40b4f0))
+- **languages:** Bundle Python support in Red ([#494](https://github.com/codersauce/red/issues/494)) ([e509331](https://github.com/codersauce/red/commit/e50933173c4c1fb5af319578fc5fe15f2b59da07))
+- **revide:** Add a native desktop frontend for Red ([#491](https://github.com/codersauce/red/issues/491)) ([0621bc7](https://github.com/codersauce/red/commit/0621bc700ef2c65f754078d60186404f114f8dbc))
+- **vim:** Increment and decrement numbers with Ctrl-A and Ctrl-X ([#490](https://github.com/codersauce/red/issues/490)) ([b19548b](https://github.com/codersauce/red/commit/b19548b653ed22aa0a4a02fbd87286ce33a7a99e))
+
+### Bug Fixes
+
+- **release:** Access Revide signing credentials in the release job ([#495](https://github.com/codersauce/red/issues/495)) ([e7cbb4e](https://github.com/codersauce/red/commit/e7cbb4e0745c46d29aae74752ed7578e12a426c4))
+- **agent:** Keep edit counts and review jumps consistent ([#489](https://github.com/codersauce/red/issues/489)) ([8e47da8](https://github.com/codersauce/red/commit/8e47da8e6c5880f7f217ca2cd378d37d3840a446))
+
+### Continuous Integration
+
+- **release:** Ship Revide desktop packages and notarize both Mac builds ([#492](https://github.com/codersauce/red/issues/492)) ([4a1452d](https://github.com/codersauce/red/commit/4a1452d3cedbb01bfcd3688f66df81c2e733ca64))
+
 ## [0.14.0](https://github.com/codersauce/red/compare/v0.13.1...v0.14.0)
 
 ### Features
