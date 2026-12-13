@@ -16,6 +16,7 @@ mod dialog;
 mod file_picker;
 mod geometry;
 mod hover_info;
+pub(crate) use hover_info::{HoverAction, HoverFocus};
 mod icons;
 mod info;
 mod inline_assist;
@@ -250,6 +251,11 @@ pub trait Component: Send {
             }
             _ => None,
         }
+    }
+
+    /// Only language-server hovers participate in preview and focus handling.
+    fn lsp_hover(&mut self) -> Option<&mut HoverInfo> {
+        None
     }
 
     fn allows_event_passthrough(&self) -> bool {

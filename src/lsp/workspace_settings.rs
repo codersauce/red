@@ -150,7 +150,7 @@ fn apply_lua_library(settings: &mut Value, path: std::path::PathBuf) {
     }
 }
 
-fn is_rust_analyzer(config: &LanguageServerConfig) -> bool {
+pub(super) fn is_rust_analyzer(config: &LanguageServerConfig) -> bool {
     fn executable_name(command: &str) -> Option<&str> {
         Path::new(command).file_name()?.to_str()
     }
@@ -897,6 +897,10 @@ mod tests {
             panic!("expected initialize request");
         };
         assert_eq!(request.method, "initialize");
+        assert_eq!(
+            request.params["capabilities"]["experimental"]["commands"]["commands"],
+            json!(["rust-analyzer.gotoLocation"])
+        );
         assert_eq!(
             request.params["initializationOptions"]["rustfmt"]["extraArgs"],
             json!(["--config", "imports_granularity=Item"])

@@ -124,7 +124,7 @@ async fn switching_to_lsp_buffer_opens_it_without_reopening_on_later_switches() 
 }
 
 #[tokio::test]
-async fn hover_opens_active_lsp_buffer_before_request() {
+async fn hover_opens_active_lsp_buffer_and_reuses_the_pending_request() {
     let (mut editor, events) = recording_editor(vec![Buffer::new(
         Some("src/main.rs".to_string()),
         "fn main() {}".to_string(),
@@ -137,7 +137,6 @@ async fn hover_opens_active_lsp_buffer_before_request() {
         recorded(&events),
         vec![
             LspEvent::DidOpen("src/main.rs".to_string()),
-            LspEvent::Hover("src/main.rs".to_string()),
             LspEvent::Hover("src/main.rs".to_string()),
         ]
     );

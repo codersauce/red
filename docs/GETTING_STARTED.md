@@ -172,7 +172,7 @@ Patterns use Rust regular-expression syntax. `incsearch`, `hlsearch`,
 
 | Key | Action |
 | --- | --- |
-| `K` | Hover documentation |
+| `K` | Preview documentation. Press `K` again to focus the hover. |
 | `gd` | Go to definition |
 | `Ctrl-Space` | Trigger completion in Insert mode |
 | `Ctrl-k` | Show signature help in Insert mode; cycle available overloads |
@@ -203,6 +203,13 @@ For Copilot only, set `enabled = false` under `[completion]`. This also disables
 Ctrl-Space and language-server trigger characters. To stop only identifier-prefix
 popups, use `auto_trigger = false` instead; Ctrl-Space and language-server trigger
 characters remain available. Neither setting enables or disables Copilot.
+
+With rust-analyzer, a hover can include links to the types in a signature.
+Press `K` twice, select a target with `j`/`k` or `Tab`/`Shift-Tab`, and press
+`Enter` to jump. `Ctrl-o` returns to the original position. Number keys
+`1`–`9` open a target directly. Use `Ctrl-d`/`Ctrl-u` to scroll the focused
+documentation and `Esc` or `q` to close it. Moving in the source dismisses
+an unfocused preview.
 
 Supported documents are formatted on save by default, and pasted ranges are
 formatted when the active language server supports range formatting. Red

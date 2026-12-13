@@ -54,6 +54,7 @@ mod file_vim;
 mod file_watch;
 #[cfg(test)]
 mod filetype_tests;
+mod hover;
 mod indentation;
 mod inline_actions;
 mod inline_agent_outcomes;
@@ -2160,6 +2161,7 @@ pub struct Editor {
     deferred_quit: DeferredQuit,
     pending_lsp_revision_snapshots: HashMap<i64, Vec<(String, u64)>>,
     pending_completions: HashMap<i64, PendingCompletion>,
+    pending_hover: Option<hover::Pending>,
     /// Definition requests whose eventual destination must precede queued CTRL-O/CTRL-I actions.
     pending_definition_requests: HashSet<i64>,
     /// Jumplist traversal typed while a definition request is still in flight.
@@ -4013,6 +4015,7 @@ impl Editor {
             deferred_quit: DeferredQuit::None,
             pending_lsp_revision_snapshots: HashMap::new(),
             pending_completions: HashMap::new(),
+            pending_hover: None,
             pending_definition_requests: HashSet::new(),
             deferred_jump_navigation: VecDeque::new(),
             pending_completion_resolutions: HashMap::new(),
@@ -13482,23 +13485,6 @@ impl Editor {
         Some(Action::ShowDialog)
     }
 
-    fn hover_action(&mut self, value: &Value) -> Option<Action> {
-        let value = match value {
-            Value::Array(values) => values.first()?,
-            value => value,
-        };
-        let hover = match serde_json::from_value::<LspHover>(value.clone()) {
-            Ok(hover) => hover,
-            Err(error) => {
-                log!("invalid hover response: {error}");
-                return None;
-            }
-        };
-        let (text, format, actions) = hover_document(hover)?;
-        self.current_dialog = Some(Box::new(HoverInfo::new(self, text, format, actions)));
-        Some(Action::ShowDialog)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn workspace_edit_action(
         &self,
@@ -13876,6 +13862,15 @@ impl Editor {
         if self.handle_agent_lsp_message(msg) {
             return None;
         }
+        if method.as_deref() == Some("textDocument/hover") {
+            let failed = match msg {
+                InboundMessage::Error(error) => error.id,
+                InboundMessage::RequestError { id, .. } => Some(*id),
+                _ => None,
+            };
+            self.pending_hover
+                .take_if(|pending| Some(pending.id) == failed);
+        }
         fn parse_diagnostics(
             msg: &ResponseMessage,
         ) -> Option<(String, Option<LspRequestSource>, Vec<Diagnostic>)> {
@@ -14094,7 +14089,7 @@ impl Editor {
 
                     if method == "textDocument/hover" {
                         log!("hover response: {msg:?}");
-                        return self.hover_action(&msg.result);
+                        return self.hover_action(msg);
                     }
                 }
                 None
@@ -14340,6 +14335,15 @@ impl Editor {
             self.mouse_selection.gesture = None;
             self.mouse_selection.last_click = None;
             self.note_user_input();
+            if !matches!(
+                ev,
+                Event::Key(KeyEvent {
+                    code: KeyCode::Char('K'),
+                    ..
+                })
+            ) {
+                self.pending_hover = None;
+            }
         }
         #[cfg(feature = "helix")]
         {
@@ -14451,8 +14455,15 @@ impl Editor {
 
         if let Some(current_dialog) = &mut self.current_dialog {
             let action = current_dialog.handle_event(ev);
-            let allows_passthrough = current_dialog.allows_event_passthrough();
-            if action.is_some() || !allows_passthrough {
+            if action.is_none()
+                && matches!(ev, Event::Key(_) | Event::Paste(_))
+                && current_dialog
+                    .lsp_hover()
+                    .is_some_and(|hover| hover.is_preview())
+            {
+                // Let the original key reach the editor after dismissing the preview.
+                self.current_dialog = None;
+            } else if action.is_some() || !current_dialog.allows_event_passthrough() {
                 return Ok(action);
             }
         }
@@ -20193,13 +20204,8 @@ impl Editor {
                     }
                 }
                 Action::Hover => {
-                    if let Some(file) = self.current_buffer().file.clone() {
-                        let position = self.cursor_lsp_position();
-                        self.ensure_current_buffer_lsp_opened().await?;
-                        self.lsp
-                            .hover(&file, position.character, position.line)
-                            .await?;
-                    }
+                    self.request_hover().await?;
+                    self.render(buffer)?;
                 }
                 Action::ShowLineDiagnostics => {
                     if let Some(diagnostics) = self.diagnostics_for_current_line() {
@@ -36312,6 +36318,7 @@ builtin = "rust"
             .await
             .unwrap();
 
+        editor.track_hover(request_id);
         for index in 0..12 {
             responses
                 .try_send(lsp_progress_notification(json!(7), index))
@@ -43928,9 +43935,70 @@ builtin = "rust"
         assert_eq!(editor.notifications.records().count(), 0);
     }
 
+    #[tokio::test]
+    async fn hover_focus_navigates_to_unsaved_utf16_target_and_jumps_back() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.rs");
+        let target = root.path().join("target.rs");
+        std::fs::write(&source, "value").unwrap();
+        std::fs::write(&target, "old").unwrap();
+        let mut destination =
+            Buffer::new(Some(target.to_string_lossy().into_owned()), "old".into());
+        destination.replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "😀 Type ");
+        let mut editor = lsp_test_editor(vec![
+            Buffer::new(Some(source.to_string_lossy().into_owned()), "value".into()),
+            destination,
+        ]);
+        let reply = ResponseMessage {
+            id: 42,
+            request: None,
+            result: json!({"contents":"A type", "actions":[{"title":"Go to ", "commands":[
+                {"command":"rust-analyzer.gotoLocation","title":"bad","arguments":[{"uri":"https://invalid"}]},
+                {"command":"rust-analyzer.gotoLocation","title":"Type","arguments":[
+                    {"uri":crate::lsp::file_uri(&target).unwrap(),"range":{
+                    "start":{"line":0,"character":3},"end":{"line":0,"character":7}}}]}
+            ]}]}),
+        };
+        editor.track_hover(42);
+        editor.window_mut().cx = 1;
+        assert!(editor.hover_action(&reply).is_none());
+        editor.track_hover(42);
+        assert!(matches!(
+            editor.hover_action(&reply),
+            Some(Action::ShowDialog)
+        ));
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(matches!(
+            editor.handle_event(&key(KeyCode::Char('K'))).unwrap(),
+            Some(KeyAction::Single(Action::Hover))
+        ));
+        editor
+            .test_execute_production_action(Action::Hover)
+            .await
+            .unwrap();
+        let Some(KeyAction::Multiple(actions)) = editor.handle_event(&key(KeyCode::Enter)).unwrap()
+        else {
+            panic!("expected hover jump")
+        };
+        for action in actions {
+            editor.test_execute_production_action(action).await.unwrap();
+        }
+        assert_eq!(editor.buffer_manager.active_index(), 1);
+        assert_eq!(editor.window().cx, 2);
+        assert!(editor.current_buffer().is_dirty());
+        editor
+            .test_execute_production_action(Action::JumpBack)
+            .await
+            .unwrap();
+        assert_eq!(editor.buffer_manager.active_index(), 0);
+        assert_eq!(editor.window().cx, 1);
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "old");
+    }
+
     #[test]
     fn empty_hover_array_is_ignored() {
         let mut editor = test_editor(40, 10);
+        editor.track_hover(42);
         let message = InboundMessage::Message(ResponseMessage {
             id: 42,
             result: serde_json::json!([]),
@@ -43948,6 +44016,7 @@ builtin = "rust"
     #[test]
     fn markdown_hover_response_opens_a_rendered_dialog() {
         let mut editor = test_editor(48, 12);
+        editor.track_hover(42);
         let message = InboundMessage::Message(ResponseMessage {
             id: 42,
             result: serde_json::json!({
@@ -43981,6 +44050,7 @@ builtin = "rust"
     fn hover_opens_below_the_rendered_cursor_row_with_a_window_bar() {
         let mut editor = test_editor(40, 10);
         install_test_window_bar(&mut editor);
+        editor.track_hover(42);
         let message = InboundMessage::Message(ResponseMessage {
             id: 42,
             result: serde_json::json!({
