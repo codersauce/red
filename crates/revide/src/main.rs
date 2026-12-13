@@ -13,6 +13,8 @@ mod grid;
 mod input;
 mod launcher;
 #[cfg(target_os = "macos")]
+mod login_path;
+#[cfg(target_os = "macos")]
 mod menu;
 mod scene;
 mod settings;
@@ -93,6 +95,12 @@ fn main() -> eframe::Result {
         _ => {}
     }
     let opts = Options::parse();
+
+    // Resolve PATH before starting any worker threads or the native event loop.
+    #[cfg(target_os = "macos")]
+    if !opts.print_config && launcher::desktop_launch(false) {
+        login_path::restore();
+    }
 
     let mut args = Args::parse_from(["revide"]);
     args.files = opts.files;
