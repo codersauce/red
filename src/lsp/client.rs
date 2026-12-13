@@ -225,6 +225,24 @@ impl LspProcessMonitor {
     }
 }
 
+// Only offer a component install for an official rustup toolchain. Never
+// interpret arbitrary server output as a command or a rustup option.
+fn missing_rust_analyzer(stderr: &str) -> Option<&str> {
+    let toolchain = stderr
+        .strip_prefix("error: Unknown binary 'rust-analyzer' in official toolchain '")?
+        .strip_suffix("'.")?;
+    let (channel, host) = toolchain.split_once('-')?;
+    let official =
+        matches!(channel, "stable" | "beta" | "nightly") || semver::Version::parse(channel).is_ok();
+    (official
+        && !host.is_empty()
+        && toolchain.len() <= 128
+        && toolchain
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
+    .then_some(toolchain)
+}
+
 fn lsp_command_display(config: &LanguageServerConfig) -> String {
     std::iter::once(config.command.as_str())
         .chain(config.args.iter().map(String::as_str))
@@ -700,6 +718,11 @@ impl RealLspClient {
             monitor.failure_reported = true;
             let mut reason = format!("{command} exited unexpectedly with {status}");
             if let Some(stderr) = monitor.stderr_summary() {
+                if !self.initialized && super::workspace_settings::is_rust_analyzer(&self.config) {
+                    if let Some(toolchain) = missing_rust_analyzer(&stderr) {
+                        return Some(LspError::MissingRustAnalyzer(toolchain.to_owned()));
+                    }
+                }
                 reason.push_str(": ");
                 reason.push_str(&stderr);
             }
@@ -1880,6 +1903,29 @@ mod test {
     use crate::lsp::{get_client_capabilities, ParsedNotification};
 
     use super::*;
+
+    #[test]
+    fn rust_analyzer_recovery_accepts_only_official_rustup_errors() {
+        let error = "error: Unknown binary 'rust-analyzer' in official toolchain '1.99.1-aarch64-apple-darwin'.";
+        assert_eq!(
+            missing_rust_analyzer(error),
+            Some("1.99.1-aarch64-apple-darwin")
+        );
+        for invalid in [
+            "--help",
+            "custom-x86_64",
+            "stable-x;echo",
+            "nightly-../../foo",
+            "stable-x --help",
+            "stable-",
+        ] {
+            assert!(
+                missing_rust_analyzer(&error.replace("1.99.1-aarch64-apple-darwin", invalid))
+                    .is_none()
+            );
+        }
+        assert!(missing_rust_analyzer(&error.replace("rust-analyzer", "rustfmt")).is_none());
+    }
 
     #[tokio::test]
     async fn unicode_frame_header_counts_body_bytes() {

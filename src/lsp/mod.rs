@@ -61,6 +61,8 @@ pub enum LspError {
     RequestTimeout(Duration),
     /// The server returned a JSON-RPC error response.
     ServerError(String),
+    /// Rustup selected an official toolchain without the language server.
+    MissingRustAnalyzer(String),
     /// A message violated Red's expected protocol shape or lifecycle.
     ProtocolError(String),
     /// Process or pipe I/O failed.
@@ -93,6 +95,9 @@ impl Display for LspError {
                 write!(f, "LSP request timed out after {:?}", duration)
             }
             LspError::ServerError(msg) => write!(f, "LSP server error: {}", msg),
+            LspError::MissingRustAnalyzer(toolchain) => {
+                write!(f, "rust-analyzer is missing for {toolchain}")
+            }
             LspError::ProtocolError(msg) => write!(f, "LSP protocol error: {}", msg),
             LspError::IoError(err) => write!(f, "IO error: {}", err),
             LspError::JsonError(err) => write!(f, "JSON error: {}", err),
