@@ -145,7 +145,7 @@ struct RuntimeLanguageDefinition {
 /// Immutable language routing and grammar definitions shared by all render surfaces.
 #[derive(Clone)]
 pub struct LanguageRegistry {
-    pub(crate) detector: red_filetype::Detector,
+    detector: red_filetype::Detector,
     languages: HashMap<String, RuntimeLanguageDefinition>,
     extensions: HashMap<String, String>,
     filenames: HashMap<String, String>,
@@ -488,10 +488,20 @@ impl LanguageRegistry {
             .map(|definition| definition.id.as_str())
     }
 
+    pub(crate) fn resolve_filetype(
+        &self,
+        file: Option<&str>,
+        text: ropey::RopeSlice<'_>,
+        input: red_filetype::Input<'_>,
+    ) -> red_filetype::Detection {
+        self.detector
+            .resolve_with_aliases(file, text, input, |id| self.provider_for(id))
+    }
+
     /// Filetype for a local document, including language rules that inspect
     /// nearby files. Do not call this from the rendering path.
     pub fn detect_filetype(&self, file: Option<&str>, text: &str) -> red_filetype::Detection {
-        self.detector.resolve(
+        self.resolve_filetype(
             file,
             text.into(),
             red_filetype::Input::Local(&red_filetype::LocalFiles),
@@ -1129,7 +1139,7 @@ impl Highlighter {
         source: &str,
         input: red_filetype::Input<'_>,
     ) -> Option<&str> {
-        let detected = self.registry.detector.resolve(file, source.into(), input);
+        let detected = self.registry.resolve_filetype(file, source.into(), input);
         self.registry.provider_for(detected.syntax_name()?)
     }
 
@@ -5095,6 +5105,90 @@ mod tests {
             )
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn replacing_extensions_suppresses_mapped_filetypes_but_keeps_the_provider() {
+        let directory = tempfile::tempdir().unwrap();
+        let languages = toml::from_str(
+            r#"
+            [jsx]
+            extensions = ["myjsx"]
+            [tsx]
+            extensions = ["mytsx"]
+            [powershell]
+            extensions = ["myps1"]
+            [c-sharp]
+            extensions = ["mycs"]
+            "#,
+        )
+        .unwrap();
+        let registry = LanguageRegistry::from_config(&languages, directory.path()).unwrap();
+        for (ext, filetype, provider) in [
+            ("jsx", "javascriptreact", "jsx"),
+            ("tsx", "typescriptreact", "tsx"),
+            ("ps1", "ps1", "powershell"),
+            ("cs", "cs", "c-sharp"),
+        ] {
+            let old = registry.detect_filetype(Some(&format!("demo.{ext}")), "");
+            assert_eq!(old.filetype, None, "{ext}");
+            let new = registry.detect_filetype(Some(&format!("demo.my{ext}")), "");
+            assert_eq!(new.filetype.as_deref(), Some(provider), "{ext}");
+            assert_eq!(registry.provider_for(filetype), Some(provider));
+        }
+        let script = registry.detect_filetype(Some("demo.jsx"), "#!/usr/bin/env pwsh");
+        assert_eq!(script.filetype.as_deref(), Some("powershell"));
+    }
+
+    #[test]
+    fn replacing_shell_names_and_shebangs_keeps_extension_detection() {
+        let directory = tempfile::tempdir().unwrap();
+        let languages = toml::from_str(
+            r#"
+            [bash]
+            filenames = ["MyProfile"]
+            shebangs = ["mybash"]
+            "#,
+        )
+        .unwrap();
+        let registry = LanguageRegistry::from_config(&languages, directory.path()).unwrap();
+        for (name, text, expected) in [
+            (".zshrc", "", None),
+            ("MyProfile", "", Some("bash")),
+            ("script", "#!/bin/bash", Some("conf")),
+            ("script", "#!/bin/mybash", Some("bash")),
+            ("script.sh", "", Some("sh")),
+            ("script.zsh", "", Some("zsh")),
+        ] {
+            let result = registry.detect_filetype(Some(name), text);
+            assert_eq!(result.filetype.as_deref(), expected, "{name} {text}");
+        }
+    }
+
+    #[test]
+    fn replacing_bash_extensions_respects_a_separate_zsh_provider() {
+        let directory = tempfile::tempdir().unwrap();
+        let languages = toml::from_str(
+            r#"
+            [bash]
+            extensions = ["mysh"]
+            [zsh.grammar]
+            builtin = "bash"
+            "#,
+        )
+        .unwrap();
+        let registry = LanguageRegistry::from_config(&languages, directory.path()).unwrap();
+        let highlighter =
+            Highlighter::with_registry(&Theme::default(), Arc::new(registry)).unwrap();
+        assert_eq!(highlighter.language_id_for_file(Some("script.sh")), None);
+        assert_eq!(
+            highlighter.language_id_for_file(Some("script.mysh")),
+            Some("bash")
+        );
+        assert_eq!(
+            highlighter.language_id_for_file(Some("script.zsh")),
+            Some("zsh")
+        );
     }
 
     #[test]

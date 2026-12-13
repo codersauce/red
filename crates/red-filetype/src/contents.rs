@@ -53,22 +53,22 @@ impl Context<'_> {
             *id
         } else {
             // An interpreter can also be a registered file extension.
-            if let Some(id) = selectors
-                .default_for(program)
-                .or_else(|| versionless.and_then(|p| selectors.default_for(p)))
+            if let Some(id) = self
+                .default_for(selectors, program)
+                .or_else(|| versionless.and_then(|p| self.default_for(selectors, p)))
             {
                 return Some(Detection::new(id, Origin::Shebang));
             }
             let Selection::Done(mut result) = self.extension(program)? else {
                 return None;
             };
-            if !selectors.allows(result.filetype.as_deref()?) {
+            if !self.allows(selectors, result.filetype.as_deref()?) {
                 return None;
             }
             result.origin = Origin::Shebang;
             return Some(result);
         };
-        selectors.allows(ft).then(|| Detection {
+        self.allows(selectors, ft).then(|| Detection {
             dialect,
             ..Detection::new(ft, Origin::Shebang)
         })

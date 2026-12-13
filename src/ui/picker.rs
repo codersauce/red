@@ -189,7 +189,7 @@ impl PreviewHighlighter {
         text: RopeSlice<'_>,
         input: red_filetype::Input<'_>,
     ) -> Option<String> {
-        let detected = self.registry.detector.resolve(Some(path), text, input);
+        let detected = self.registry.resolve_filetype(Some(path), text, input);
         self.registry
             .provider_for(detected.syntax_name()?)
             .map(str::to_owned)

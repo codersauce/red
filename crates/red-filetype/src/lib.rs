@@ -145,13 +145,6 @@ impl Associations {
         self.defaults.insert(key.to_owned(), language.to_owned());
     }
 
-    fn default_for(&self, key: &str) -> Option<&str> {
-        self.defaults
-            .get(key)
-            .map(String::as_str)
-            .filter(|id| self.allows(id))
-    }
-
     pub fn replace(&mut self, language: &str, keys: impl IntoIterator<Item = String>) {
         self.replaced.insert(language.to_owned());
         self.values.retain(|_, value| value != language);
@@ -162,10 +155,6 @@ impl Associations {
 
     fn get(&self, key: &str) -> Option<&str> {
         self.values.get(key).map(String::as_str)
-    }
-
-    fn allows(&self, id: &str) -> bool {
-        !self.replaced.contains(id)
     }
 }
 
@@ -193,6 +182,19 @@ impl Detector {
     /// Resolve from the beginning of a document, preserving the spelling of
     /// symlinks. No need to flatten an editor rope or read a file again.
     pub fn resolve(&self, name: Option<&str>, text: RopeSlice<'_>, input: Input<'_>) -> Detection {
+        self.resolve_with_aliases(name, text, input, |_| None)
+    }
+
+    /// A built-in rule can return a different ID from the language whose
+    /// selectors were replaced. Consult the host only for that check and
+    /// preserve the original filetype on successful matches.
+    pub fn resolve_with_aliases<'a>(
+        &self,
+        name: Option<&str>,
+        text: RopeSlice<'_>,
+        input: Input<'_>,
+        language_for: impl Fn(&str) -> Option<&'a str>,
+    ) -> Detection {
         let doc = Document::new(text, input);
         let mut name = self.environment.normalize(name.unwrap_or_default());
         let mut retried = false;
@@ -205,6 +207,7 @@ impl Detector {
             };
             let ctx = Context {
                 detector: self,
+                language_for: &|id| language_for(id),
                 path,
                 doc: &doc,
             };
@@ -240,6 +243,7 @@ struct FileName<'a> {
 
 struct Context<'a> {
     detector: &'a Detector,
+    language_for: &'a dyn Fn(&str) -> Option<&'a str>,
     path: FileName<'a>,
     doc: &'a Document<'a>,
 }
@@ -293,6 +297,21 @@ impl Pattern {
 type PathGroup = (Pattern, &'static [(Target, Pattern, Action)]);
 
 impl Context<'_> {
+    fn allows(&self, selectors: &Associations, id: &str) -> bool {
+        let replaced = &selectors.replaced;
+        replaced.is_empty()
+            || (!replaced.contains(id)
+                && (self.language_for)(id).is_none_or(|language| !replaced.contains(language)))
+    }
+
+    fn default_for<'a>(&self, selectors: &'a Associations, key: &str) -> Option<&'a str> {
+        selectors
+            .defaults
+            .get(key)
+            .map(String::as_str)
+            .filter(|id| self.allows(selectors, id))
+    }
+
     fn select(&self) -> Selection {
         let config = &self.detector.config;
         let name = &self.path;
@@ -307,7 +326,7 @@ impl Context<'_> {
             {
                 return result;
             }
-            if let Some(id) = names.default_for(key) {
+            if let Some(id) = self.default_for(names, key) {
                 return Selection::Done(Detection::new(id, origin));
             }
         }
@@ -354,7 +373,7 @@ impl Context<'_> {
         if let Some(action) = generated::extension(key) {
             return self.run(action, Origin::Extension, exts);
         }
-        exts.default_for(&lower)
+        self.default_for(exts, &lower)
             .map(|id| Selection::Done(Detection::new(id, Origin::Extension)))
     }
 
@@ -428,7 +447,7 @@ impl Context<'_> {
                 return (end > 0).then_some(Selection::Retry(end));
             }
         };
-        if !selectors.allows(&id) {
+        if !self.allows(selectors, &id) {
             return None;
         }
         let mut result = Detection::new(&id, origin);

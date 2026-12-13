@@ -48,11 +48,7 @@ impl Filetypes {
             }
         }
         let text = buffer.contents_snapshot();
-        let result = Arc::new(
-            registry
-                .detector
-                .resolve(name, text.slice(..), Input::Foreground),
-        );
+        let result = Arc::new(registry.resolve_filetype(name, text.slice(..), Input::Foreground));
         let entry = Arc::new(Entry {
             revision: buffer.revision(),
             name: name.map(str::to_owned),
@@ -76,9 +72,7 @@ impl Filetypes {
                 } else {
                     Input::Background
                 };
-                let finished = registry
-                    .detector
-                    .resolve(name.as_deref(), text.slice(..), input);
+                let finished = registry.resolve_filetype(name.as_deref(), text.slice(..), input);
                 if let Some(entry) = slot.upgrade() {
                     let _ = entry.completed.set(Arc::new(finished));
                     ready.store(true, Ordering::Release);

@@ -355,9 +355,7 @@ pub fn language_id_from_path(path: &Path) -> Option<&'static str> {
 }
 
 fn path_language<'a>(registry: &'a LanguageRegistry, path: &Path) -> Option<&'a str> {
-    let found = registry
-        .detector
-        .resolve(path.to_str(), "".into(), red_filetype::Input::Name);
+    let found = registry.resolve_filetype(path.to_str(), "".into(), red_filetype::Input::Name);
     registry
         .provider_for(found.syntax_name()?)
         .filter(|id| registry.grammar(id).is_some())
