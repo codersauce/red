@@ -58,6 +58,11 @@ runs and run their full matrices nightly and on manual dispatch.
 
 Only `main` writes Rust caches in these workflows and CI. Nightly CI seeds
 Windows and macOS test dependencies, and push smoke tests refresh Linux.
+Windows release builds use a relative `target` cache path because GitHub
+and WarpBuild use different checkout drives. When investigating a miss,
+compare the logged cache paths as well as the key. GitHub uses the paths
+and compression method to determine the cache version.
+
 When reviewing results, compare cache restore and upload time along with
 compile time. Track time to CI Gate separately from total runner-minutes.
 
