@@ -42,6 +42,11 @@ manually, select `fast_intel` when dispatching CI. Nightly CI, ordinary
 release PRs, default manual runs and the publishing workflow still build
 the Intel binary on native Intel hardware.
 
+The same label on a release PR builds `red-x86_64-pc-windows-msvc` on
+a 32-core WarpBuild Windows runner. Select `fast_windows` on manual CI
+runs to opt in independently of `fast_intel`. Other Windows release builds,
+including publishing, continue to use `windows-latest`.
+
 ## Secondary checks and caches
 
 Felix conformance runs for editor, input, dependency, fixture and test changes.
