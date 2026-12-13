@@ -419,18 +419,18 @@ impl LspManager {
                 &document.language_id,
             );
 
-            let mut client =
-                match RealLspClient::start(config, document.workspace_root.clone()).await {
-                    Ok(client) => client,
-                    Err(err) => {
-                        log!("[lsp] failed to start client {}: {}", key, err);
-                        self.failed_clients.insert(key);
-                        return Ok(None);
-                    }
-                };
+            let command = config.command.clone();
+            let mut client = match RealLspClient::start(config, document.workspace_root.clone())
+                .await
+            {
+                Ok(client) => client,
+                Err(err) => {
+                    self.startup_failure(key, format!("{} failed to start `{command}`: {err}. Workspace: {}. Check the command and run :languages reload.", document.server_name, document.workspace_root.display()));
+                    return Ok(None);
+                }
+            };
             if let Err(err) = client.initialize().await {
-                log!("[lsp] failed to initialize client {}: {}", key, err);
-                self.failed_clients.insert(key);
+                self.startup_failure(key, format!("{} failed to initialize `{command}`: {err}. Workspace: {}. Check the command and run :languages reload.", document.server_name, document.workspace_root.display()));
                 return Ok(None);
             }
             self.clients.insert(key.clone(), client);
@@ -442,6 +442,13 @@ impl LspManager {
         }
 
         Ok(self.clients.get_mut(&key))
+    }
+
+    fn startup_failure(&mut self, key: String, message: String) {
+        log!("[lsp] {message}");
+        self.failed_clients.insert(key.clone());
+        self.pending_outcomes
+            .push_back((InboundMessage::StartupFailure { key, message }, None));
     }
 
     fn remember_document_client(&mut self, file: &str, key: String) {
@@ -946,10 +953,18 @@ impl LspClient for LspManager {
         let replaced_keys = self
             .clients
             .keys()
-            .filter(|key| disabled || changed.contains(client_source_from_key(key, &self.config).0))
+            .filter(|key| {
+                disabled
+                    || self.failed_clients.contains(*key)
+                    || changed.contains(client_source_from_key(key, &self.config).0)
+            })
             .cloned()
             .collect::<Vec<_>>();
-        let replaced_clients = replaced_keys.iter().cloned().collect::<HashSet<_>>();
+        let replaced_clients = replaced_keys
+            .iter()
+            .chain(&self.failed_clients)
+            .cloned()
+            .collect::<HashSet<_>>();
         let mut affected = Vec::new();
         let mut retained_documents = HashMap::new();
         let mut removed_documents = HashSet::new();
@@ -1019,9 +1034,10 @@ impl LspClient for LspManager {
                 }
             }
         }
-        self.failed_clients.retain(|key| {
-            !disabled && !changed.contains(client_source_from_key(key, &self.config).0)
-        });
+        // Explicit language reload retries failed launches even after an in-place install.
+        self.failed_clients.clear();
+        self.pending_outcomes
+            .retain(|(msg, _)| !matches!(msg, InboundMessage::StartupFailure { .. }));
         self.opened_documents.retain(|document| {
             !disabled
                 && !removed_documents.contains(document)
@@ -2029,6 +2045,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["alpha", "beta"]
         );
+    }
+
+    #[tokio::test]
+    async fn missing_executable_reports_once_then_retries_after_reload() {
+        let mut missing = server("test", &["test"]);
+        missing.command = "/missing/red-test-lsp".into();
+        let config = LspConfig {
+            enabled: true,
+            format_on_save: false,
+            servers: HashMap::from([("custom".to_string(), missing)]),
+        };
+        let mut manager = LspManager::new(config.clone());
+        for _ in 0..2 {
+            manager.did_open("a.test", "").await.unwrap();
+            manager.did_open("a.test", "").await.unwrap();
+            let Some((InboundMessage::StartupFailure { message, .. }, _)) =
+                manager.recv_response().await.unwrap()
+            else {
+                panic!("missing startup error")
+            };
+            assert!(message.contains("custom") && message.contains("/missing/red-test-lsp"));
+            assert!(manager.recv_response().await.unwrap().is_none());
+            manager.reconfigure(config.clone()).await.unwrap();
+        }
     }
 
     #[tokio::test]
