@@ -519,7 +519,9 @@ fn plugin_manager_items(
             kind: Some(package.modality_label()),
             annotation: Some(format!(
                 "{} · v{} · {}",
-                if catalog_source {
+                if package.is_legacy_python_pack() {
+                    "Python is built in"
+                } else if catalog_source {
                     "Installed"
                 } else {
                     "Custom"
@@ -6083,12 +6085,12 @@ impl Editor {
             } else {
                 8
             };
-            // A Fish slice starting inside a multiline quote can color the rest of
-            // the script as a string. Keep the prefix when it fits the parse budget.
+            // Starting inside a multiline string can turn its closing quote into an
+            // opening quote. Keep the prefix when it fits the parse budget.
             let use_document_prefix = self
                 .highlighter
                 .requires_document_prefix(language_id.as_deref())
-                || (language_id.as_deref() == Some("fish")
+                || (matches!(language_id.as_deref(), Some("fish" | "python"))
                     && buffer.line_range_byte_len(0, viewport_end) <= MAX_HIGHLIGHT_SLICE_BYTES);
             let mut parse_start = if use_document_prefix {
                 0
@@ -22982,7 +22984,7 @@ impl Editor {
                 .is_some_and(|dialog| dialog.allows_event_passthrough())
             || matches!(
                 self.current_language_id().as_deref(),
-                Some("python" | "py" | "pyw")
+                Some("python" | "py" | "pyw" | "pyi")
             )
             || self
                 .current_buffer()
@@ -39681,6 +39683,22 @@ builtin = "rust"
                 "{token} should use the {scope} color"
             );
         }
+    }
+
+    #[test]
+    fn python_viewport_after_a_multiline_docstring_highlights_the_next_definition() {
+        let mut editor = rust_test_editor(1, 100, 10);
+        let source = format!(
+            "\"\"\"Docs\n{}\"\"\"\ndef greet():\n    pass\n",
+            "text\n".repeat(12)
+        );
+        editor.buffer_manager[0] = Buffer::new(Some("script.py".into()), source);
+
+        let spans = editor.viewport_highlight_spans(0, 14, 4).unwrap();
+        let keyword = editor.theme.get_style("keyword").unwrap().fg;
+        assert!(spans
+            .iter()
+            .any(|span| span.start == 0 && span.end == 3 && span.style.fg == keyword));
     }
 
     #[test]

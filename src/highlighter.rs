@@ -23,7 +23,7 @@ use tree_sitter_language::LanguageFn;
 pub use crate::utils::normalized_extension;
 
 use crate::{
-    config::{LanguageConfig, LanguageGrammarConfig},
+    config::{LanguageConfig, LanguageGrammarConfig, PYTHON_EXTENSIONS},
     grammar::GrammarTrustStore,
     theme::{Style, Theme},
     utils::expand_user_path,
@@ -464,6 +464,7 @@ fn bundled_indent_query(id: &str) -> Option<&'static str> {
         "json" => Some(include_str!("queries/indents/json.scm")),
         "toml" => Some(include_str!("queries/indents/toml.scm")),
         "powershell" => Some(include_str!("queries/indents/powershell.scm")),
+        "python" => Some(include_str!("queries/indents/python.scm")),
         "bash" => Some(include_str!("queries/indents/bash.scm")),
         "fish" => Some(include_str!("queries/indents/fish.scm")),
         "lua" => Some(include_str!("queries/indents/lua.scm")),
@@ -812,6 +813,11 @@ pub(crate) const MAX_INJECTION_DEPTH: usize = 3;
 const MAX_CACHED_HIGHLIGHT_BYTES: usize = 64 * 1024;
 const MAX_CACHED_HIGHLIGHT_SPANS: usize = 4_096;
 
+const PYTHON_HIGHLIGHT_QUERIES: &[&str] = &[
+    tree_sitter_python::HIGHLIGHTS_QUERY,
+    include_str!("queries/highlights/python.scm"),
+];
+
 const LANGUAGE_NAMES: &[(&str, &str)] = &[
     ("rs", "rust"),
     ("rust", "rust"),
@@ -839,6 +845,10 @@ const LANGUAGE_NAMES: &[(&str, &str)] = &[
     ("powershell", "powershell"),
     ("pwsh", "powershell"),
     ("ps1", "powershell"),
+    ("python", "python"),
+    ("py", "python"),
+    ("py3", "python"),
+    ("python3", "python"),
     ("lua", "lua"),
     ("hk", "husk"),
     ("husk", "husk"),
@@ -1635,6 +1645,7 @@ fn bundled_highlight_definition(definition: &RuntimeLanguageDefinition, language
         "bash" => &[tree_sitter_bash::HIGHLIGHT_QUERY][..],
         "fish" => &[tree_sitter_fish::HIGHLIGHTS_QUERY][..],
         "powershell" => &[tree_sitter_powershell::HIGHLIGHTS_QUERY][..],
+        "python" => PYTHON_HIGHLIGHT_QUERIES,
         "lua" => &[tree_sitter_lua::HIGHLIGHTS_QUERY][..],
         "html" => &[tree_sitter_html::HIGHLIGHTS_QUERY][..],
         _ => return false,
@@ -1670,7 +1681,7 @@ fn stable_bundled_token(
             let supported = match token.kind() {
                 "integer_literal" => language_id == "rust",
                 "decimal_integer_literal" => language_id == "powershell",
-                "integer" => language_id == "toml",
+                "integer" => matches!(language_id, "toml" | "python"),
                 "integer_scalar" => language_id == "yaml",
                 "number" => matches!(
                     language_id,
@@ -1839,7 +1850,7 @@ fn stable_bundled_token(
             let previous = previous_source.get(token.byte_range())?;
             let marker = match language_id {
                 "javascript" | "jsx" | "typescript" | "tsx" => "//",
-                "toml" | "yaml" | "bash" | "fish" | "powershell" => "#",
+                "toml" | "yaml" | "bash" | "fish" | "powershell" | "python" => "#",
                 _ => return None,
             };
             if !previous.starts_with(marker)
@@ -2313,6 +2324,7 @@ fn bundled_shebangs(id: &str) -> &'static [&'static str] {
         "bash" => &["sh", "bash", "dash", "ash", "zsh"],
         "fish" => &["fish"],
         "powershell" => &["pwsh", "powershell"],
+        "python" => &["python", "python3", "pypy", "pypy3"],
         "javascript" => &["node", "nodejs"],
         "lua" => &["lua", "luajit"],
         "husk" => &["husk"],
@@ -2490,6 +2502,16 @@ fn language_definitions() -> Vec<BundledLanguageDefinition> {
             language: Some(|| tree_sitter_powershell::LANGUAGE.into()),
             highlight_queries: &[tree_sitter_powershell::HIGHLIGHTS_QUERY],
             textobject_queries: &[include_str!("queries/textobjects/powershell.scm")],
+            injection_query: None,
+            specialized: None,
+        },
+        BundledLanguageDefinition {
+            id: "python",
+            extensions: PYTHON_EXTENSIONS,
+            filenames: &[],
+            language: Some(|| tree_sitter_python::LANGUAGE.into()),
+            highlight_queries: PYTHON_HIGHLIGHT_QUERIES,
+            textobject_queries: &[include_str!("queries/textobjects/python.scm")],
             injection_query: None,
             specialized: None,
         },
@@ -3567,6 +3589,7 @@ mod tests {
             ("tsx", "const value: number = 123456789;\n"),
             ("json", "{\"value\": 123456789}\n"),
             ("toml", "value = 123456789\n"),
+            ("python", "value = 123456789\n"),
             ("yaml", "value: 123456789\n"),
             ("lua", "local value = 123456789\n"),
             ("powershell", "$value = 123456789; \"retained\"\n"),
@@ -4815,7 +4838,11 @@ mod tests {
             ),
             ("#!/usr/bin/env -- /bin/dash", Some("bash")),
             ("\u{feff}#! /usr/bin/lua5.4\r\nprint(1)", Some("lua")),
-            ("#!/usr/bin/env python3.12", None),
+            ("#!/usr/bin/python", Some("python")),
+            ("#!/usr/bin/env python3.12", Some("python")),
+            ("#!/usr/bin/env -S pypy3 -u", Some("python")),
+            ("#!/opt/venv/bin/pypy", Some("python")),
+            ("#!/usr/bin/env python3-config", None),
             ("#!/usr/bin/env missing bash", None),
             ("#!/usr/bin/env --unknown bash", None),
             ("#!/usr/bin/env -u", None),
@@ -4954,7 +4981,9 @@ mod tests {
             highlighter.language_id_for_name("commit"),
             Some("gitcommit")
         );
-        assert_eq!(highlighter.language_id_for_file(Some("main.py")), None);
+        for file in ["main.py", "gui.pyw", "types.pyi", "SCRIPT.PY"] {
+            assert_eq!(highlighter.language_id_for_file(Some(file)), Some("python"));
+        }
         assert_eq!(highlighter.language_id_for_file(Some("LICENSE")), None);
     }
 
@@ -5321,6 +5350,7 @@ mod tests {
             ("html", "<div class=\"value\">true</div>\n"),
             ("json", r#"{"value": true}"#),
             ("toml", "value = true\n"),
+            ("python", "def main():\n    return True\n"),
             ("yaml", "value: true\n"),
             ("bash", "if [ -f Cargo.toml ]; then\n  echo yes\nfi\n"),
             (
@@ -5356,7 +5386,9 @@ mod tests {
         let highlighter = highlighter();
 
         assert_eq!(highlighter.language_id_for_name("rs"), Some("rust"));
-        assert_eq!(highlighter.language_id_for_name("py"), None);
+        for name in ["python", "py", "py3", "python3"] {
+            assert_eq!(highlighter.language_id_for_name(name), Some("python"));
+        }
         assert_eq!(highlighter.language_id_for_name("yml"), Some("yaml"));
         assert_eq!(highlighter.language_id_for_name("ts"), Some("typescript"));
         assert_eq!(highlighter.language_id_for_name("jsx"), Some("jsx"));
@@ -5492,6 +5524,7 @@ mod tests {
                 "lua",
                 "markdown",
                 "powershell",
+                "python",
                 "rust",
                 "toml",
                 "tsx",
@@ -5506,6 +5539,7 @@ mod tests {
         let highlighter = highlighter();
 
         assert_eq!(highlighter.matching_language_ids("fi"), vec!["fish"]);
+        assert_eq!(highlighter.matching_language_ids("py3"), vec!["python"]);
         assert_eq!(highlighter.matching_language_ids("ru"), vec!["rust"]);
         assert_eq!(highlighter.matching_language_ids("ym"), vec!["yaml"]);
         assert_eq!(highlighter.matching_language_ids(".rs"), vec!["rust"]);
@@ -5515,6 +5549,35 @@ mod tests {
             vec!["tsx", "typescript"]
         );
         assert!(highlighter.matching_language_ids("unknown").is_empty());
+    }
+
+    #[test]
+    fn python_highlights_pack_scopes_in_stubs_and_markdown_fences() {
+        let theme = theme_with_scopes(&[
+            "keyword.function",
+            "keyword.coroutine",
+            "type.builtin",
+            "punctuation.bracket",
+            "variable.parameter",
+            "function.method.call",
+            "string.escape",
+        ]);
+        let mut highlighter = Highlighter::new(&theme).unwrap();
+        let stub = "async def greet(name) -> str: ...\n";
+        let styles = highlighter
+            .highlight_for_file(Some("api.pyi"), stub)
+            .unwrap();
+        for token in ["async", "def", "(", "name", "str"] {
+            assert_token_highlighted(&styles, stub, token);
+        }
+        let markdown = "## Example\n\n~~~py3\nclient.greet('hi\\n')  # retained comment\n~~~\n";
+        let styles = highlighter.highlight("markdown", markdown).unwrap();
+        for token in ["greet", "\\n"] {
+            let start = markdown.find(token).unwrap();
+            assert!(styles
+                .iter()
+                .any(|s| s.start == start && s.end == start + token.len()));
+        }
     }
 
     #[test]

@@ -466,17 +466,9 @@ async fn run_plugin_command(command: &PluginCommand) -> anyhow::Result<()> {
             }
         }
         PluginCommand::Update(arguments) if arguments.all => {
-            let results = if arguments.trust_native_grammars {
-                let mut results = Vec::new();
-                for plugin in manager.list()?.into_iter().filter(|plugin| plugin.enabled) {
-                    let id = plugin.id;
-                    let result = manager.update_with_trust(&id, true).await;
-                    results.push((id, result));
-                }
-                results
-            } else {
-                manager.update_all().await
-            };
+            let results = manager
+                .update_all_with_trust(arguments.trust_native_grammars)
+                .await;
             let error_color = cli_style::stderr_color_enabled();
             for (id, result) in results {
                 match result {

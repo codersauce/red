@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 
+pub(crate) const PYTHON_EXTENSIONS: &[&str] = &["py", "pyw", "pyi"];
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 /// Language-server subsystem configuration.
@@ -193,6 +195,24 @@ pub fn default_language_servers() -> HashMap<String, LanguageServerConfig> {
                 &["start"],
                 &[document("fish", &["fish"])],
                 &["config.fish", ".git"],
+            ),
+        ),
+        (
+            "python".to_string(),
+            server(
+                "pyright-langserver",
+                &["--stdio"],
+                &[document("python", PYTHON_EXTENSIONS)],
+                &[
+                    "pyrightconfig.json",
+                    "pyproject.toml",
+                    "setup.cfg",
+                    "setup.py",
+                    "requirements.txt",
+                    "Pipfile",
+                    "uv.lock",
+                    ".git",
+                ],
             ),
         ),
         (

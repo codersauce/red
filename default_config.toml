@@ -290,7 +290,8 @@ visual_block = "default"
 waiting = "steady_underscore"
 
 # Language servers are selected by file extension. The built-in defaults cover
-# Rust, Fish, Markdown, JavaScript/TypeScript, JSON, TOML, YAML, and Lua.
+# Rust, Python, Fish, Markdown, JavaScript/TypeScript, JSON, TOML, YAML, and Lua.
+# Red uses pyright-langserver --stdio for .py, .pyw, and .pyi when found on PATH.
 # Fish LSP features require fish-lsp to be installed; Red runs fish-lsp start.
 # You can override or add servers here. Existing single-language configs still work:
 #
@@ -301,7 +302,7 @@ waiting = "steady_underscore"
 # default. Set on_paste or on_save to false to disable that behavior. The modern
 # save setting wins over the legacy alias in the same config layer; command-line
 # overrides still take precedence over the user file.
-# Select an external language-pack formatter, LSP formatting, or automatic fallback:
+# Select an external formatter, LSP formatting, or automatic fallback:
 #
 # [formatting]
 # on_paste = true # Reindents locally; also uses LSP range formatting when supported.
@@ -309,6 +310,13 @@ waiting = "steady_underscore"
 # trim_trailing_whitespace = true
 # trim_trailing_whitespace_exclude = ["gitcommit", "markdown"]
 # provider = "auto" # "auto", "external", or "lsp"
+#
+# To use Black for Python, including on save, uncomment this table.
+# [languages.python.formatter]
+# name = "Black"
+# command = "black"
+# args = ["--quiet", "--stdin-filename", "{file}", "-"]
+# root_markers = ["pyproject.toml", "setup.cfg", ".git"]
 #
 # [lsp.servers.rust]
 # command = "rust-analyzer"
@@ -398,6 +406,7 @@ jsx = "// %s"
 lua = "-- %s"
 markdown = "<!-- %s -->"
 powershell = "# %s"
+python = "# %s"
 rust = "// %s"
 scss = "/* %s */"
 sql = "-- %s"

@@ -5,6 +5,40 @@ extension and shebang detection, comment templates, indentation, and language-se
 routing. Definitions can live in your configuration or in an installable
 external plugin package.
 
+## Python
+
+Red includes Python highlighting, `#` comments, four-space indentation, and
+syntax-aware selections for `.py`, `.pyw`, and `.pyi` files. Use `python`, `py`,
+`py3`, or `python3` in Markdown fences or with `:syntax`. No language pack or
+native grammar approval is required.
+
+For completion, navigation, and diagnostics, install Pyright. Red detects
+`pyright-langserver` on `PATH` at startup and on `:languages reload`. To use
+a different server, set `[languages.python.lsp]` or configure a named server
+with Python document selectors.
+
+Black is optional. To enable it, install `black` and add this table to
+`~/.config/red/config.toml`.
+
+```toml
+[languages.python.formatter]
+name = "Black"
+command = "black"
+args = ["--quiet", "--stdin-filename", "{file}", "-"]
+root_markers = ["pyproject.toml", "setup.cfg", ".git"]
+```
+
+Red checks project-local executables, including `.venv/bin/black`, before
+`PATH`. Use `Space f` to format explicitly. Formatting on save is on by default.
+Set `on_save = false` under `[formatting]` to disable it.
+
+**Upgrading from the official pack.** Red uses the built-in grammar even if
+`python-language` is installed. An enabled pack with an approved grammar keeps
+its Black settings. To keep Black after removing the pack, add the table above
+first. You can then run `red plugin remove python-language` and `:languages reload`.
+Keep the pack installed if older Red versions share your configuration.
+Custom language packs and explicit settings still take precedence.
+
 ## Configure tabs and indentation
 
 Set options in `~/.config/red/config.toml`. Place global settings before any
@@ -86,16 +120,16 @@ Extensions are case-insensitive and may start with a dot. Exact filenames are
 case-sensitive and take precedence over extensions. When no filename or extension matches, Red reads up to 512 characters from the
 first line and checks its shebang. Bundled interpreters include `sh`, `bash`,
 `dash`, `ash`, `zsh` (using Bash syntax), `fish`, `pwsh`, `powershell`, `node`,
-`nodejs`, `lua`, `luajit`, and `husk`. No executable permission is required.
+`nodejs`, `python`, `python3`, `pypy`, `pypy3`, `lua`, `luajit`, and `husk`.
+No executable permission is required.
 
 Add interpreter basenames to any language definition or language-pack manifest:
 
 ```toml
-[languages.python]
-shebangs = ["python", "python3", "pypy", "pypy3"]
+[languages.buildspec]
+shebangs = ["buildspec"]
 ```
 
-This registers detection; Python highlighting still requires its language pack.
 Direct paths and common `env` forms are supported, including `env -S bash -eu`,
 `-i`, `-u NAME`, `-C DIR`, `--`, and environment assignments. Numeric interpreter
 versions such as `python3.12` fall back to the registered base name. Quoted
@@ -220,11 +254,11 @@ startup.
 ## Navigate syntax-aware text objects
 
 Red bundles structural Tree-sitter queries for Rust, Markdown, JavaScript, JSX,
-TypeScript, TSX, JSON, TOML, YAML, Bash, Fish, PowerShell, Lua, and HTML. Available
+TypeScript, TSX, JSON, TOML, YAML, Bash, Fish, PowerShell, Python, Lua, and HTML. Available
 objects depend on the language's query: not every language defines calls,
 functions, classes, comments, and parameters.
 
-First-party C, C#, C++, CSS, Go, HTML, Java, Kotlin, PHP, Python, Svelte,
+First-party C, C#, C++, CSS, Go, HTML, Java, Kotlin, PHP, Svelte,
 Swift, and Vue packs also receive compatible structural queries. Older installed
 packs use Red's bundled fallbacks immediately; newer releases declare and ship
 their own query files. Explicit package or user queries take precedence. These
@@ -282,7 +316,6 @@ The same catalog is available from the CLI:
 ```shell
 red plugin catalog
 red plugin install --catalog go-language
-red plugin install --catalog python-language --trust-native-grammars
 ```
 
 Catalog entries resolve to immutable, target-specific release archives. Red
@@ -426,7 +459,8 @@ properties, or custom predicates are rejected. Multiple openers on one source
 line contribute one level. New lines inherit nearby actual indentation plus
 the structural difference; leading closers align with their matching opener.
 Unfinished syntax is supported, and size/time limits fall back to ordinary
-auto-indent. Python retains its established provider during migration.
+auto-indent. Python uses its own indentation rules for suites, continuations,
+and dedents alongside the query for comments and strings.
 
 Use `red language check-indent fixtures.json` to test the effective, installed
 language configuration. Native grammars still require explicit trust. Fixtures

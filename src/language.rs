@@ -5,8 +5,9 @@ use std::path::Path;
 
 pub use crate::grammar::{host_target, GrammarTrustStore};
 use crate::{
-    config::{Config, ConfigDiagnosticSeverity, LoadedConfig},
+    config::{Config, ConfigDiagnosticSeverity, LoadedConfig, PYTHON_EXTENSIONS},
     highlighter::LanguageRegistry,
+    lsp::config::document,
     plugin::package::{ActivePackage, PluginPackageManager, PluginPackageManifest},
 };
 
@@ -75,9 +76,17 @@ pub fn finalize_language_configuration_with_packages(
     let mut language_ids = loaded.config.languages.keys().cloned().collect::<Vec<_>>();
     language_ids.sort_unstable();
     for id in language_ids {
-        let Some(definition) = loaded.config.languages.get(&id).cloned() else {
+        let Some(mut definition) = loaded.config.languages.get(&id).cloned() else {
             continue;
         };
+        // A language-local server override inherits the bundled file selectors.
+        if id == "python"
+            && definition.lsp.is_some()
+            && definition.extensions.is_empty()
+            && definition.filenames.is_empty()
+        {
+            definition.extensions = PYTHON_EXTENSIONS.iter().map(ToString::to_string).collect();
+        }
         let semantic_error = definition
             .comment
             .as_ref()
@@ -129,12 +138,110 @@ pub fn finalize_language_configuration_with_packages(
     loaded.config.languages = accepted;
     loaded
         .config
-        .apply_language_definitions(&explicit_servers, &explicit_comments)
+        .apply_language_definitions(&explicit_servers, &explicit_comments)?;
+    if explicit_servers.contains("python") {
+        // A command-only override previously received its selectors from the pack.
+        if let Some(server) = loaded
+            .config
+            .lsp
+            .servers
+            .get_mut("python")
+            .filter(|server| server.documents().is_empty())
+        {
+            server.documents.push(document("python", PYTHON_EXTENSIONS));
+        }
+    } else {
+        resolve_optional_pyright(&mut loaded.config);
+    }
+    Ok(())
+}
+
+/// Only the bundled Pyright route is optional. Keep explicit commands intact so
+/// users can diagnose a missing custom server, and don't double-attach Pyright.
+fn resolve_optional_pyright(config: &mut Config) {
+    if config.languages.iter().any(|(id, language)| {
+        language.lsp.as_ref().is_some_and(|lsp| {
+            lsp.command.is_some() && lsp.server.as_deref().unwrap_or(id) == "python"
+        })
+    }) {
+        return;
+    }
+    let servers = &mut config.lsp.servers;
+    let Some(mut pyright) = servers.remove("python") else {
+        return;
+    };
+    if servers.values().any(|server| {
+        server
+            .documents()
+            .iter()
+            .any(|doc| doc.language_id == "python")
+    }) {
+        return;
+    }
+    if let Some(path) = crate::utils::find_executable(&pyright.command) {
+        pyright.command = path.to_string_lossy().into_owned();
+        servers.insert("python".into(), pyright);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsp::LspManager;
+
+    #[test]
+    fn only_an_available_pyright_is_attached_to_bundled_python_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let executable = std::env::current_exe().unwrap();
+        for (command, available) in [
+            (directory.path().join("missing-pyright"), false),
+            (executable, true),
+        ] {
+            let mut loaded = Config::load_user_toml("", &path, &[]).unwrap();
+            // Exercise lookup without depending on or changing the test runner's PATH.
+            loaded.config.lsp.servers.get_mut("python").unwrap().command =
+                command.to_str().unwrap().into();
+            finalize_language_configuration(&mut loaded, directory.path()).unwrap();
+            assert!(loaded.is_clean());
+            assert!(!loaded.config.languages.contains_key("python"));
+            let manager = LspManager::new(loaded.config.lsp);
+            for file in ["main.py", "gui.pyw", "types.pyi"] {
+                let route = manager.resolve_document(file);
+                assert_eq!(route.is_some(), available);
+                if let Some(route) = route {
+                    assert_eq!(route.server_name, "python");
+                    assert_eq!(route.language_id, "python");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_python_servers_take_precedence_over_pyright() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        for (source, expected) in [
+            ("[lsp.servers.python]\ncommand = 'custom'", "python"),
+            ("[lsp.servers.python]\ncommand = 'custom'\nlanguage_id = 'python'\nfile_extensions = ['pyi']", "python"),
+            ("[languages.python.lsp]\ncommand = 'custom'", "python"),
+            ("[lsp.servers.alt]\ncommand = 'custom'\n[languages.python.lsp]\nserver = 'alt'", "alt"),
+            ("[lsp.servers.alt]\ncommand = 'custom'\nlanguage_id = 'python'\nfile_extensions = ['pyi']", "alt"),
+        ] {
+            let mut loaded = Config::load_user_toml(source, &path, &[]).unwrap();
+            if expected == "alt" {
+                loaded.config.lsp.servers.get_mut("python").unwrap().command =
+                    std::env::current_exe().unwrap().to_str().unwrap().into();
+            }
+            finalize_language_configuration(&mut loaded, directory.path()).unwrap();
+            assert!(loaded.is_clean(), "{source}");
+            assert_eq!(loaded.config.lsp.servers[expected].command, "custom");
+            let manager = LspManager::new(loaded.config.lsp);
+            let routes = manager.resolve_documents("types.pyi");
+            assert_eq!(routes.len(), 1, "{source}");
+            assert_eq!(routes[0].server_name, expected);
+        }
+    }
 
     #[test]
     fn tab_options_override_package_indentation_without_replacing_the_language() {

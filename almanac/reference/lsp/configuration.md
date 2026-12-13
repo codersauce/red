@@ -9,6 +9,9 @@ sources:
   - id: editor-config
     type: file
     path: src/config.rs
+  - id: language
+    type: file
+    path: src/language.rs
   - id: editor
     type: file
     path: src/editor.rs
@@ -64,6 +67,7 @@ Red embeds default definitions for these server keys:
 | `rust` | `rust-analyzer -v` | `rust` for `rs` | `Cargo.toml`, `.git` [@config] |
 | `husk` | current Red executable with `husk lsp --stdio` | `husk` for `hk`, `husk` | `Husk.toml`, `.git` [@config] |
 | `fish` | `fish-lsp start` | `fish` for `fish` | `config.fish`, `.git` [@config] |
+| `python` | `pyright-langserver --stdio` | `python` for `py`, `pyw`, `pyi` | `pyrightconfig.json`, `pyproject.toml`, `setup.cfg`, `setup.py`, `requirements.txt`, `Pipfile`, `uv.lock`, `.git` [@config] |
 | `typescript` | `typescript-language-server --stdio` | TypeScript, TSX, JavaScript, and JSX selectors | `package.json`, `tsconfig.json`, `jsconfig.json`, `.git` [@config] |
 | `markdown` | `marksman server` | `markdown` for `md`, `markdown` | `.marksman.toml`, `.git` [@config] |
 | `json` | `vscode-json-language-server --stdio` | `json` for `json` | `package.json`, `.git` [@config] |
@@ -71,7 +75,7 @@ Red embeds default definitions for these server keys:
 | `yaml` | `yaml-language-server --stdio` | `yaml` for `yaml`, `yml` | `.git` [@config] |
 | `lua` | `lua-language-server` | `lua` for `lua` | Lua config markers and `.git` [@config] |
 
-The default TOML comments describe the same public set as covering Rust, Fish, Markdown, JavaScript/TypeScript, JSON, TOML, YAML, and Lua [@defaults]. Husk is also embedded by code and covered by the dedicated Husk language-server documentation [@config] [@husk-doc].
+Red checks for Pyright on `PATH` at startup and on `:languages reload`. If it is missing or another server already handles Python, Red omits the default Pyright route. Explicit server commands keep their configured values [@language] [@defaults].
 
 Fish syntax highlighting works without a language server. For completions, diagnostics, formatting, and navigation, install `fish-lsp`; Red automatically launches `fish-lsp start` for `.fish` files and discovers the workspace using `config.fish` or `.git` [@config] [@defaults].
 

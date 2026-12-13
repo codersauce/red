@@ -24,6 +24,7 @@ pub use crate::action::{KeyAction, Keys};
 use crate::assets;
 pub use crate::clipboard::ClipboardConfig;
 pub use crate::editing_model::EditingModel;
+pub(crate) use crate::lsp::config::PYTHON_EXTENSIONS;
 pub use crate::lsp::config::{
     default_language_servers, rust_analyzer_initialization_options, LanguageDocumentConfig,
     LanguageServerConfig, LspConfig,
@@ -713,6 +714,7 @@ fn default_comment_templates() -> HashMap<String, String> {
         ("lua", "-- %s"),
         ("markdown", "<!-- %s -->"),
         ("powershell", "# %s"),
+        ("python", "# %s"),
         ("rust", "// %s"),
         ("scss", "/* %s */"),
         ("sql", "-- %s"),
@@ -3538,7 +3540,13 @@ theme = "theme/nightfox.json"
                     .is_some_and(|source| source.contains("mod global red")))
             ));
         assert!(config.lsp.servers.contains_key("markdown"));
-        assert!(!config.lsp.servers.contains_key("python"));
+        let python = &config.lsp.servers["python"];
+        assert_eq!(python.command, "pyright-langserver");
+        assert_eq!(python.args, ["--stdio"]);
+        assert_eq!(
+            python.documents(),
+            [document("python", &["py", "pyw", "pyi"])]
+        );
         assert!(config.lsp.servers.contains_key("json"));
         assert!(config.lsp.servers.contains_key("toml"));
         assert!(config.lsp.servers.contains_key("yaml"));
@@ -4225,7 +4233,7 @@ input_position = "left"
         assert!(config.commenting.continue_on_open_line);
         assert_eq!(config.commenting.languages["fish"], "# %s");
         assert_eq!(config.commenting.languages["rust"], "// %s");
-        assert!(!config.commenting.languages.contains_key("python"));
+        assert_eq!(config.commenting.languages["python"], "# %s");
         assert_eq!(config.commenting.languages["lua"], "-- %s");
         assert_eq!(config.commenting.languages["html"], "<!-- %s -->");
         assert_eq!(config.commenting.languages["css"], "/* %s */");
@@ -4275,7 +4283,7 @@ input_position = "left"
 
         assert_eq!(loaded.config.commenting.languages["rust"], "/* %s */");
         assert_eq!(loaded.config.commenting.languages["custom"], "; %s");
-        assert!(!loaded.config.commenting.languages.contains_key("python"));
+        assert_eq!(loaded.config.commenting.languages["python"], "# %s");
     }
 
     #[test]

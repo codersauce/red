@@ -206,7 +206,7 @@ characters remain available. Neither setting enables or disables Copilot.
 
 Supported documents are formatted on save by default, and pasted ranges are
 formatted when the active language server supports range formatting. Red
-prefers an installed language-pack formatter for whole-document formatting and
+prefers a configured external formatter for whole-document formatting and
 otherwise uses LSP. Disable either behavior
 in `~/.config/red/config.toml`:
 
@@ -232,18 +232,16 @@ Use `[signature_help]` in `config.toml` to set `auto_trigger = false`, adjust
 help is disabled.
 
 Husk's first-party server is included and starts for `.hk` and `.husk` files.
-Built-in defaults also cover Rust, TypeScript/JavaScript, Markdown, JSON, TOML,
-YAML, and Lua; those external servers must be installed separately and
+Built-in defaults also cover Rust, Fish, Python, TypeScript/JavaScript, Markdown,
+JSON, TOML, YAML, and Lua. Install those external servers separately and make them
 available on `PATH`. Servers start only after a matching file is opened.
 See the [Husk language-server guide](HUSK_LSP.md) for its complete feature and
 external-crate contract.
 
-Python highlighting, commenting, and Pyright configuration are available from
-the official language-pack catalog:
-
-```shell
-red plugin install --catalog python-language --trust-native-grammars
-```
+Open a `.py`, `.pyw`, or `.pyi` file to use Python highlighting, indentation,
+comments, and syntax-aware motions. Red also recognizes Python shebangs.
+See [Python support](LANGUAGES.md#python) to configure Black or retire an
+existing language pack.
 
 Completion combines two sources. Matching words from all open buffers provide
 fast text completion even when no language server is installed. When a server
@@ -266,10 +264,9 @@ buffer_words = true
 max_buffer_words = 100
 ```
 
-For example, after installing the Python pack, its type-aware names,
-attributes, signatures, and import suggestions require the configured
-`pyright-langserver` executable to be on `PATH`. Buffer-word completion remains
-available if that executable is absent.
+For type-aware Python completion, signatures, and import suggestions, install
+Pyright and make `pyright-langserver` available on `PATH`. Run `:languages reload`
+to detect it in an open session. Buffer-word completion works without Pyright.
 
 Add or override a server in `config.toml`:
 
