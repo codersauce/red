@@ -35,8 +35,11 @@ use std::collections::VecDeque;
 struct Options {
     #[command(flatten)]
     desktop: settings::Overrides,
+    /// Handle paths as a desktop launch.
+    #[arg(long = "desktop")]
+    desktop_launch: bool,
     /// Show the workspace chooser even from a shell, unless a path or --resume was given.
-    #[arg(long, visible_alias = "desktop")]
+    #[arg(long)]
     chooser: bool,
     /// Open the desktop settings dialog at startup.
     #[arg(long)]
@@ -172,11 +175,25 @@ fn main() -> eframe::Result {
                 Ok(s) => (s, None),
                 Err(e) => (settings::Settings::default(), Some(e)),
             };
-            let desktop = launcher::desktop_launch(opts.chooser);
+            let desktop = launcher::desktop_launch(opts.desktop_launch || opts.chooser);
             #[cfg(target_os = "macos")]
             args.files.extend(documents.take(&cc.egui_ctx));
-            let chooser = launcher::needs_chooser(desktop, &args)
-                .then(|| dialog::Chooser::new(&cc.egui_ctx, &settings));
+            if args.root.is_none() && args.files.len() == 1 {
+                let path = std::path::Path::new(&args.files[0]);
+                if path.is_dir() {
+                    launcher::Target::open(vec![std::path::absolute(path)?])?.apply(&mut args);
+                }
+            }
+            let startup = launcher::startup(&args, opts.chooser, settings.remember_workspaces);
+            let restoring = matches!(startup, launcher::Startup::Restore(_));
+            let chooser = match startup {
+                launcher::Startup::Choose => Some(dialog::Chooser::new(&cc.egui_ctx, &settings)),
+                launcher::Startup::Restore(root) => {
+                    args.root = Some(root);
+                    None
+                }
+                launcher::Startup::Explicit => None,
+            };
             if desktop && !args.resume && args.root.is_none() && !args.files.is_empty() {
                 let files: Vec<_> = args.files.iter().map(std::path::PathBuf::from).collect();
                 if files.iter().all(|p| p.is_absolute()) {
@@ -203,6 +220,9 @@ fn main() -> eframe::Result {
                 documents: Some(documents),
                 config_error,
                 source: Some(source),
+                original_dir: std::env::current_dir().ok(),
+                restoring,
+                config_overrides: args.config_overrides.clone(),
                 chooser,
                 show_settings: opts.settings,
                 motion: settings.motion && !settings::reduced_motion(),
@@ -224,6 +244,9 @@ struct App {
     documents: Option<objc2::rc::Retained<documents::Documents>>,
     settings: settings::Settings,
     source: Option<settings::Source>,
+    original_dir: Option<std::path::PathBuf>,
+    restoring: bool,
+    config_overrides: Vec<String>,
     dialog: Option<dialog::SettingsWindow>,
     show_settings: bool,
     chooser: Option<dialog::Chooser>,
@@ -267,6 +290,40 @@ impl App {
                 self.error = Some(dialog::Problem::configuration(ctx, &error));
             }
         }
+    }
+
+    fn return_to_chooser(&mut self, ctx: &Context, warning: Option<String>) {
+        self.bridge = None;
+        self.restoring = false;
+        self.pending.clear();
+        self.lines.clear();
+        self.scene = scene::Scene::default();
+        self.cursor = cursor::Cursor::new(self.settings.cursor.clone());
+        self.input = input::Input::default();
+        self.retained = None;
+        self.presented = None;
+        self.theme = None;
+        self.failed_open = None;
+        if let Some(dir) = &self.original_dir {
+            if let Err(e) = std::env::set_current_dir(dir) {
+                eprintln!("Could not restore launch directory: {e}");
+            }
+        }
+        let mut args = Args::parse_from(["revide"]);
+        args.config_overrides = self.config_overrides.clone();
+        let source = self.source.as_ref().expect("settings source before launch");
+        let loaded = source.load().map(Box::new);
+        if let Ok(config) = &loaded {
+            self.apply_settings(ctx, source.settings(config));
+        }
+        self.prepare_launch(ctx, args, loaded);
+        let mut chooser = dialog::Chooser::new(ctx, &self.settings);
+        if let Some(message) = warning {
+            chooser.warn(message);
+        }
+        self.chooser = Some(chooser);
+        ctx.send_viewport_cmd(ViewportCommand::Title("Revide".into()));
+        ctx.request_repaint();
     }
 
     fn retry(&mut self, ctx: &Context) {
@@ -448,7 +505,11 @@ impl eframe::App for App {
             .take()
             .is_some_and(|update| self.apply_settings(ctx, update));
         if self.bridge.is_some() {
-            if frame.done {
+            if matches!(frame.exit, Some(bridge::Exit::Chooser)) {
+                self.return_to_chooser(ctx, None);
+                return;
+            }
+            if frame.exit.is_some() {
                 self.done = true;
                 if self
                     .dialog
@@ -459,6 +520,13 @@ impl eframe::App for App {
                 }
             }
             if let Some(error) = frame.error {
+                if self.restoring && frame.failed_open.is_some() {
+                    self.return_to_chooser(
+                        ctx,
+                        Some(format!("Could not reopen the previous project. {error}")),
+                    );
+                    return;
+                }
                 self.failed_open = frame.failed_open;
                 self.error = Some(dialog::Problem::editor(
                     ctx,
@@ -523,6 +591,9 @@ impl eframe::App for App {
         };
         #[cfg(target_os = "macos")]
         if let Some(menu) = &self.menu {
+            menu.enable_close_project(
+                self.bridge.is_some() && self.error.is_none() && !embedded && !self.done,
+            );
             menu.drain(
                 ctx,
                 &mut self.pending,
@@ -602,6 +673,10 @@ impl eframe::App for App {
             }
         }
         if !self.embedded() && !opening && !self.done {
+            #[cfg(not(target_os = "macos"))]
+            if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::W)) {
+                self.pending.push_back(Request::CloseProject);
+            }
             let (mut events, mods, dropped) =
                 ctx.input(|i| (i.events.clone(), i.modifiers, i.raw.dropped_files.clone()));
             if let Some(rect) = notice.filter(|_| !self.input.dragging()) {

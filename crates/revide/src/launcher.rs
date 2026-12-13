@@ -48,9 +48,27 @@ pub fn desktop_launch(requested: bool) -> bool {
     false
 }
 
-/// Explicit files, --root and --resume win over the chooser.
-pub fn needs_chooser(desktop: bool, args: &Args) -> bool {
-    desktop && args.root.is_none() && !args.resume && args.files.is_empty()
+pub enum Startup {
+    Explicit,
+    Choose,
+    Restore(String),
+}
+
+pub fn startup(args: &Args, chooser: bool, remember: bool) -> Startup {
+    if args.root.is_some() || args.resume || !args.files.is_empty() {
+        return Startup::Explicit;
+    }
+    if chooser || !remember {
+        return Startup::Choose;
+    }
+    // Imported Red session history is never an automatic launch request.
+    Recents::read(&Recents::path())
+        .ok()
+        .flatten()
+        .and_then(|history| history.last_workspace)
+        .filter(|path| path.is_absolute())
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .map_or(Startup::Choose, Startup::Restore)
 }
 
 fn expand(value: &str) -> Result<PathBuf> {
@@ -149,6 +167,7 @@ const LIMIT: usize = 12;
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct Recents {
     pub folders: Vec<PathBuf>,
+    last_workspace: Option<PathBuf>,
 }
 impl Recents {
     fn path() -> PathBuf {
@@ -156,58 +175,81 @@ impl Recents {
     }
     fn from_saved(path: &Path) -> Self {
         Self {
+            last_workspace: None,
             folders: WorkspaceSession::recent(path.parent().unwrap_or(Path::new(".")), LIMIT),
+        }
+    }
+
+    fn read(path: &Path) -> Result<Option<Self>> {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                let mut history: Self = toml::from_str(&text)?;
+                history.folders.truncate(LIMIT);
+                Ok(Some(history))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
         }
     }
 
     pub fn load() -> Result<Self> {
         let path = Self::path();
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                let mut history: Self = toml::from_str(&text)?;
-                history.folders.truncate(LIMIT);
-                Ok(history)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::from_saved(&path)),
-            Err(e) => Err(e.into()),
-        }
+        Ok(Self::read(&path)?.unwrap_or_else(|| Self::from_saved(&path)))
     }
 
     // Read again under the preference lock to avoid overwriting the
     // history saved by a different window since the chooser was drawn.
-    fn update(path: &Path, edit: impl FnOnce(&mut Vec<PathBuf>)) -> Result<()> {
+    fn update(path: &Path, edit: impl FnOnce(&mut Self)) -> Result<()> {
         write_config_atomically(path, |text| {
             let mut items: Self = if text.is_empty() {
                 Self::from_saved(path)
             } else {
                 toml::from_str(text)?
             };
-            edit(&mut items.folders);
+            edit(&mut items);
             items.folders.truncate(LIMIT);
             Ok(toml::to_string_pretty(&items)?)
         })
     }
 
     fn record_at(path: &Path, folder: PathBuf) -> Result<()> {
-        Self::update(path, |folders| {
+        Self::update(path, |history| {
+            history.last_workspace = Some(folder.clone());
+            let folders = &mut history.folders;
             folders.retain(|old| old != &folder);
             folders.insert(0, folder);
         })
     }
 
-    pub fn record() {
+    pub fn record() -> Option<PathBuf> {
         // Do this only after the editor has successfully initialized.
         if let Ok(root) = std::env::current_dir().and_then(fs::canonicalize) {
             if root.parent().is_some() {
-                if let Err(e) = Self::record_at(&Self::path(), root) {
+                if let Err(e) = Self::record_at(&Self::path(), root.clone()) {
                     eprintln!("Could not remember this workspace: {e:#}");
+                } else {
+                    return Some(root);
                 }
             }
         }
+        None
+    }
+
+    fn forget_target(&mut self, folder: &Path) {
+        if self.last_workspace.as_deref() == Some(folder) {
+            self.last_workspace = None;
+        }
+    }
+
+    pub fn close(folder: &Path) -> Result<()> {
+        Self::update(&Self::path(), |history| history.forget_target(folder))
     }
 
     pub fn remove(folder: &Path) -> Result<()> {
-        Self::update(&Self::path(), |folders| folders.retain(|p| p != folder))
+        Self::update(&Self::path(), |history| {
+            history.forget_target(folder);
+            history.folders.retain(|p| p != folder);
+        })
     }
 
     pub fn clear() -> Result<()> {
@@ -270,16 +312,15 @@ mod tests {
     use clap::Parser;
 
     #[test]
-    fn only_pathless_desktop_launch_waits_for_a_choice() {
-        let blank = Args::parse_from(["revide"]);
-        assert!(needs_chooser(true, &blank));
-        assert!(!needs_chooser(false, &blank));
+    fn explicit_targets_override_chooser_and_restore() {
         for argv in [
             vec!["revide", "--resume"],
             vec!["revide", "-r", "."],
             vec!["revide", "example.txt"],
         ] {
-            assert!(!needs_chooser(true, &Args::parse_from(argv)));
+            let args = Args::parse_from(argv);
+            assert!(matches!(startup(&args, true, true), Startup::Explicit));
+            assert!(matches!(startup(&args, false, true), Startup::Explicit));
         }
     }
     #[test]
@@ -303,6 +344,12 @@ mod tests {
     fn mru_deduplicates_worktrees_and_never_reimports_explicitly_cleared_history() {
         let parent = tempfile::tempdir().unwrap();
         let path = parent.path().join("recent.toml");
+        fs::write(&path, r#"folders = ["legacy"]"#).unwrap();
+        assert!(Recents::read(&path)
+            .unwrap()
+            .unwrap()
+            .last_workspace
+            .is_none());
         for n in 0..(LIMIT + 1) {
             Recents::record_at(&path, parent.path().join(n.to_string())).unwrap();
         }
@@ -319,5 +366,10 @@ mod tests {
         assert!(!read().contains(&parent.path().join("0")));
         Recents::clear_at(&path).unwrap();
         assert!(read().is_empty());
+        assert!(Recents::read(&path)
+            .unwrap()
+            .unwrap()
+            .last_workspace
+            .is_none());
     }
 }
