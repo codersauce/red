@@ -14203,11 +14203,7 @@ impl Editor {
                         .or(Some(Action::CloseDialog));
                 }
                 if method.as_deref() == Some("textDocument/formatting") {
-                    return self.failed_format_request(
-                        pending?,
-                        &error_msg.message,
-                        error_msg.code == -32601,
-                    );
+                    return self.failed_format_request(pending?, &error_msg.message);
                 }
                 None
             }
@@ -14284,12 +14280,7 @@ impl Editor {
                             .or(Some(Action::CloseDialog));
                     }
                     if method.as_deref() == Some("textDocument/formatting") {
-                        let unavailable = matches!(
-                            error,
-                            crate::lsp::LspError::RequestTimeout(_)
-                                | crate::lsp::LspError::ProtocolError(_)
-                        );
-                        return self.failed_format_request(pending?, error, unavailable);
+                        return self.failed_format_request(pending?, error);
                     }
                     None
                 }
@@ -47634,12 +47625,14 @@ while True:
 
     #[tokio::test]
     async fn async_format_fallback_saves_the_original_buffer_and_preserves_its_warning() {
-        for failure in [
-            "method-not-found",
-            "timeout",
-            "protocol",
-            "response",
-            "request",
+        for (failure, save_as) in [
+            ("method-not-found", false),
+            ("timeout", false),
+            ("protocol", false),
+            ("response", false),
+            ("request", false),
+            ("response", true),
+            ("request", true),
         ] {
             let root = tempfile::tempdir().unwrap();
             let target = root.path().join("target.py");
@@ -47665,8 +47658,7 @@ while True:
                     target_uri.clone(),
                 )
                 .with_save(PendingLspFormatSave {
-                    save_as: (failure == "response" || failure == "request")
-                        .then(|| target_file.clone()),
+                    save_as: save_as.then(|| target_file.clone()),
                     previous_file: Some(root.path().join("source.rs").to_string_lossy().into()),
                     retry_invalid_edits: true,
                 }),
@@ -48058,7 +48050,7 @@ while True:
     }
 
     #[test]
-    fn failed_format_on_save_response_cancels_the_save_without_writing() {
+    fn failed_manual_format_does_not_write_the_buffer() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("failed-format.rs");
         std::fs::write(&path, "disk value\n").unwrap();
@@ -48073,12 +48065,7 @@ while True:
                 editor.buffer_manager[0].id(),
                 editor.buffer_manager[0].revision(),
                 uri,
-            )
-            .with_save(PendingLspFormatSave {
-                save_as: None,
-                previous_file: None,
-                retry_invalid_edits: true,
-            }),
+            ),
         );
         let message = InboundMessage::Error(crate::lsp::ResponseError {
             id: Some(63),
