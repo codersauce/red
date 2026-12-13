@@ -42,6 +42,9 @@ struct Options {
     /// Print the effective Revide settings and exit without a window.
     #[arg(long)]
     print_config: bool,
+    /// Validate settings and language packs in this executable without opening a window.
+    #[arg(long)]
+    check_config: bool,
     #[arg(long, conflicts_with_all = ["root", "files"])]
     resume: bool,
     #[arg(short, long)]
@@ -100,6 +103,25 @@ fn main() -> eframe::Result {
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e:#}"))
         .and_then(|config| source.settings(config));
+    if opts.check_config {
+        let check = settings.and_then(|_| {
+            let (loaded, _, _) = red::startup::finalize_runtime_config(*loaded?)?;
+            for diagnostic in &loaded.diagnostics {
+                eprintln!("{}", diagnostic.format());
+            }
+            anyhow::ensure!(
+                loaded.diagnostics.is_empty(),
+                "configuration validation failed"
+            );
+            Ok(())
+        });
+        if let Err(error) = check {
+            eprintln!("{error:#}");
+            std::process::exit(2);
+        }
+        println!("config ok");
+        return Ok(());
+    }
     if opts.print_config {
         match settings.and_then(|s| Ok(toml::to_string_pretty(&s)?)) {
             Ok(contents) => print!("{contents}"),

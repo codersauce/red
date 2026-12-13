@@ -12,7 +12,7 @@ cp LICENSE licenses/*.txt "$app/Contents/Resources/"
 cp packaging/revide/Info.plist "$app/Contents/"
 plutil -lint "$app/Contents/Info.plist"
 if [ -n "${REVIDE_SIGN_IDENTITY:-}" ]; then
-    set -- --force --options runtime --timestamp -s "$REVIDE_SIGN_IDENTITY"
+    set -- --force --options runtime --entitlements packaging/revide/Revide.entitlements --timestamp -s "$REVIDE_SIGN_IDENTITY"
     if [ -n "${REVIDE_KEYCHAIN:-}" ]; then
         set -- "$@" --keychain "$REVIDE_KEYCHAIN"
     fi
