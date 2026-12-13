@@ -35,6 +35,13 @@ The test matrix, required checks and secondary workflows stay the same.
 Forks use standard GitHub runners. Other labels leave the active run alone
 and must never report a skipped check named `CI Gate`.
 
+On a `release/v*` PR, `ci-fast` also cross-compiles the Intel macOS binary
+on a 12-core Apple Silicon WarpBuild runner. CI verifies the x86_64
+architecture before uploading `red-x86_64-apple-darwin`. To test this route
+manually, select `fast_intel` when dispatching CI. Nightly CI, ordinary
+release PRs, default manual runs and the publishing workflow still build
+the Intel binary on native Intel hardware.
+
 ## Secondary checks and caches
 
 Felix conformance runs for editor, input, dependency, fixture and test changes.

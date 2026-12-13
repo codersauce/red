@@ -18,6 +18,10 @@ on:
         options:
           - full
           - smoke
+      fast_intel:
+        description: Cross-compile the Intel binary on a paid WarpBuild Mac (12x)
+        type: boolean
+        default: false
 
 concurrency:
   # Other label events must never replace the PR's active validation.
@@ -298,12 +302,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          # Match the Intel release target and avoid the ARM64 runner pool.
-          - os: macos-15-intel
+          - os: >-
+              ${{ (inputs.fast_intel ||
+                   (github.event_name == 'pull_request' &&
+                    github.event.pull_request.head.repo.full_name == github.repository &&
+                    contains(github.event.pull_request.labels.*.name, 'ci-fast'))) &&
+                  'warp-macos-15-arm64-12x' || 'macos-15-intel' }}
             target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -324,6 +331,10 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Verify Intel macOS binary
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: lipo target/x86_64-apple-darwin/release/red -verify_arch x86_64
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
