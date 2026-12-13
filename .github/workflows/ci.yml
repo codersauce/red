@@ -334,7 +334,7 @@ jobs:
 
       - name: Verify Intel macOS binary
         if: matrix.target == 'x86_64-apple-darwin'
-        run: lipo -verify_arch x86_64 target/x86_64-apple-darwin/release/red
+        run: lipo target/x86_64-apple-darwin/release/red -verify_arch x86_64
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
