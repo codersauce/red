@@ -37,6 +37,7 @@ pub enum HoverInfoFormat {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HoverFocus {
     Preview,
+    Loading(i64),
     Focused,
 }
 
@@ -120,6 +121,31 @@ impl HoverInfo {
 
     pub(crate) fn is_preview(&self) -> bool {
         self.focus == Some(HoverFocus::Preview)
+    }
+
+    pub(crate) fn needs_type_definition(&self) -> bool {
+        self.is_preview()
+            && !self
+                .actions
+                .iter()
+                .any(|item| matches!(item.action, Action::OpenLocation(..)))
+    }
+
+    pub(crate) fn loading_types(&mut self, id: i64) {
+        self.focus = Some(HoverFocus::Loading(id));
+        self.reflow();
+    }
+
+    pub(crate) fn finish_types(&mut self, id: i64, targets: Vec<HoverAction>) -> bool {
+        if self.focus != Some(HoverFocus::Loading(id)) {
+            return false;
+        }
+        self.actions.extend(targets);
+        if !self.actions.is_empty() {
+            self.selected_action.get_or_insert(0);
+        }
+        self.focus();
+        true
     }
 
     pub(crate) fn focus(&mut self) {
@@ -213,6 +239,10 @@ impl HoverInfo {
             )
         };
         self.dialog.set_title(Some(title));
+        self.dialog.set_header_status(
+            matches!(self.focus, Some(HoverFocus::Loading(_)))
+                .then(|| "Finding types…".to_string()),
+        );
         let mut actions = vec![UiAction::new(
             "close",
             "Esc",
@@ -439,7 +469,7 @@ impl Component for HoverInfo {
                     _ => None,
                 };
             }
-            if self.focus == Some(HoverFocus::Focused) && !self.actions.is_empty() {
+            if self.focus.is_some() && !self.actions.is_empty() {
                 match key.code {
                     KeyCode::Char('j') | KeyCode::Down => {
                         self.select_action_by(1);

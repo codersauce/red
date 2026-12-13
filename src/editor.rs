@@ -2162,6 +2162,7 @@ pub struct Editor {
     pending_lsp_revision_snapshots: HashMap<i64, Vec<(String, u64)>>,
     pending_completions: HashMap<i64, PendingCompletion>,
     pending_hover: Option<hover::Pending>,
+    pending_hover_type: Option<(i64, hover::Origin)>,
     /// Definition requests whose eventual destination must precede queued CTRL-O/CTRL-I actions.
     pending_definition_requests: HashSet<i64>,
     /// Jumplist traversal typed while a definition request is still in flight.
@@ -4016,6 +4017,7 @@ impl Editor {
             pending_lsp_revision_snapshots: HashMap::new(),
             pending_completions: HashMap::new(),
             pending_hover: None,
+            pending_hover_type: None,
             pending_definition_requests: HashSet::new(),
             deferred_jump_navigation: VecDeque::new(),
             pending_completion_resolutions: HashMap::new(),
@@ -13861,6 +13863,9 @@ impl Editor {
         }
         if self.handle_agent_lsp_message(msg) {
             return None;
+        }
+        if method.as_deref() == Some("textDocument/typeDefinition") {
+            return self.hover_type_response(msg);
         }
         if method.as_deref() == Some("textDocument/hover") {
             let failed = match msg {

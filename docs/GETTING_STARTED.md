@@ -211,6 +211,10 @@ Press `K` twice, select a target with `j`/`k` or `Tab`/`Shift-Tab`, and press
 documentation and `Esc` or `q` to close it. Moving in the source dismisses
 an unfocused preview.
 
+If the hover has no navigation links, focusing it asks the language server
+for type definitions when supported. Each distinct destination appears once.
+You can still read and scroll the documentation if no definitions are available.
+
 Supported documents are formatted on save by default, and pasted ranges are
 formatted when the active language server supports range formatting. Red
 prefers a configured external formatter for whole-document formatting and

@@ -403,6 +403,33 @@ pub trait LspClient: std::any::Any + Send {
         )
         .await
     }
+    /// Requests type definitions only when the selected server supports them.
+    async fn type_definition(
+        &mut self,
+        file: &str,
+        position: Position,
+    ) -> Result<Option<i64>, LspError> {
+        const METHOD: &str = "textDocument/typeDefinition";
+        if !matches!(
+            self.server_capabilities_for_method(file, METHOD)
+                .and_then(|caps| caps.type_definition_provider.as_ref()),
+            Some(
+                TypeDefinitionProviderCapability::Simple(true)
+                    | TypeDefinitionProviderCapability::Options(_)
+            )
+        ) {
+            return Ok(None);
+        }
+        self.send_request_for_file(
+            file,
+            METHOD,
+            document_position_params(file, position.character, position.line)?,
+            false,
+        )
+        .await
+        .map(Some)
+    }
+
     /// Requests definition locations at an editor position.
     async fn goto_definition(&mut self, file: &str, x: usize, y: usize) -> Result<i64, LspError> {
         self.send_request_for_file(
