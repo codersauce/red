@@ -981,7 +981,12 @@ impl LspClient for LspManager {
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            if disabled || previous != next || retained.len() != current_keys.len() {
+            // A failed secondary launch has no remembered client, even when
+            // another server for this document stayed healthy.
+            let retry = next_keys
+                .iter()
+                .any(|key| self.failed_clients.contains(key));
+            if disabled || previous != next || retained.len() != current_keys.len() || retry {
                 affected.push(file.clone());
             }
             for document in previous {
@@ -2069,6 +2074,40 @@ mod tests {
             assert!(manager.recv_response().await.unwrap().is_none());
             manager.reconfigure(config.clone()).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn reconfigure_retries_failed_secondary_without_reopening_healthy_client() {
+        let root = std::env::current_dir().unwrap();
+        let file = root.join("overlap.rs").to_string_lossy().into_owned();
+        let healthy = server("rust", &["rs"]);
+        let mut missing = healthy.clone();
+        missing.command = "/missing/secondary-red-test-lsp".into();
+        let config = LspConfig {
+            enabled: true,
+            format_on_save: false,
+            servers: HashMap::from([("alpha".into(), healthy.clone()), ("beta".into(), missing)]),
+        };
+        let mut manager = LspManager::new(config.clone());
+        let key = client_key(&manager.resolve_document(&file).unwrap());
+        let (tx, mut requests) = tokio::sync::mpsc::channel(8);
+        let (_responses, rx) = tokio::sync::mpsc::channel(1);
+        manager.clients.insert(
+            key,
+            RealLspClient::with_test_channels(tx, rx, healthy, root),
+        );
+        manager.did_open(&file, "content").await.unwrap();
+        assert!(requests.try_recv().is_ok());
+        assert_eq!(
+            manager.reconfigure(config).await.unwrap(),
+            std::slice::from_ref(&file)
+        );
+        manager.did_open(&file, "content").await.unwrap();
+        assert!(requests.try_recv().is_err());
+        assert!(matches!(
+            manager.recv_response().await.unwrap(),
+            Some((InboundMessage::StartupFailure { .. }, _))
+        ));
     }
 
     #[tokio::test]
