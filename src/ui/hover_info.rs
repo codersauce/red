@@ -995,6 +995,7 @@ mod tests {
     #[test]
     fn hover_navigation_opens_a_utf16_location_locally() {
         let editor = test_editor(Theme::default(), 100, 24);
+        let uri = crate::lsp::file_uri(std::env::temp_dir().join("lib.rs")).unwrap();
         let mut info = HoverInfo::new(
             &editor,
             "Documentation".to_string(),
@@ -1004,9 +1005,13 @@ mod tests {
                 commands: vec![crate::lsp::CommandLink {
                     title: "Error".to_string(),
                     command: "rust-analyzer.gotoLocation".to_string(),
-                    arguments: Some(vec![
-                        serde_json::json!({"uri": "file:///tmp/lib.rs","range":{"start":{"line":10,"character":11},"end":{"line":10,"character":16}}}),
-                    ]),
+                    arguments: Some(vec![serde_json::json!({
+                        "uri": uri,
+                        "range": {
+                            "start": {"line": 10, "character": 11},
+                            "end": {"line": 10, "character": 16},
+                        },
+                    })]),
                     tooltip: Some("anyhow::Error".to_string()),
                 }],
             }],
