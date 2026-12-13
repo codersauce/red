@@ -185,6 +185,7 @@ async fn run() -> anyhow::Result<()> {
             &config_file,
             &args.config_overrides,
         )?)?;
+        loaded.check_server_commands();
         loaded.diagnostics.sort_by(|left, right| {
             left.source
                 .to_string()

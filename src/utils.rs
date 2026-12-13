@@ -224,13 +224,20 @@ pub fn get_workspace_uri() -> String {
 
 #[must_use]
 pub fn find_executable(command: &str) -> Option<PathBuf> {
+    find_executable_with_path(command, None)
+}
+
+pub(crate) fn find_executable_with_path(command: &str, path: Option<&str>) -> Option<PathBuf> {
     let command = Path::new(command);
     if command.components().count() > 1 {
         return is_executable(command).then(|| command.to_path_buf());
     }
-    std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path).find_map(|directory| find_in_directory(&directory, command))
-    })
+    path.map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .find_map(|directory| find_in_directory(&directory, command))
+        })
 }
 
 #[cfg(not(windows))]

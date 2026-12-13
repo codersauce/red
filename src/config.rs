@@ -185,6 +185,81 @@ impl LoadedConfig {
             .collect()
     }
 
+    /// Check only explicitly selected executables. Built-in servers are optional.
+    pub fn check_server_commands(&mut self) {
+        if !self.config.lsp.enabled {
+            return;
+        }
+        let mut paths = HashMap::new();
+        for value in self
+            .source_text
+            .parse::<toml::Value>()
+            .into_iter()
+            .chain(self.cli_overrides())
+        {
+            if let Some(servers) = value
+                .get("lsp")
+                .and_then(|l| l.get("servers"))
+                .and_then(toml::Value::as_table)
+            {
+                for (name, server) in servers {
+                    if server.get("command").is_some() {
+                        paths.insert(
+                            name.clone(),
+                            vec![
+                                "lsp".into(),
+                                "servers".into(),
+                                name.clone(),
+                                "command".into(),
+                            ],
+                        );
+                    }
+                }
+            }
+        }
+        for (id, language) in &self.config.languages {
+            if self.config.package_language_ids.contains(id) {
+                continue;
+            }
+            if let Some(lsp) = &language.lsp {
+                if lsp.command.is_some() {
+                    paths
+                        .entry(lsp.server.as_ref().unwrap_or(id).clone())
+                        .or_insert_with(|| {
+                            vec![
+                                "languages".into(),
+                                id.clone(),
+                                "lsp".into(),
+                                "command".into(),
+                            ]
+                        });
+                }
+            }
+        }
+        for (name, path) in paths {
+            let Some(server) = self.config.lsp.servers.get(&name) else {
+                continue;
+            };
+            if crate::utils::find_executable_with_path(
+                &server.command,
+                server.env.get("PATH").map(String::as_str),
+            )
+            .is_none()
+            {
+                self.add_runtime_diagnostic(
+                    "CFG402",
+                    ConfigDiagnosticSeverity::Warning,
+                    &path,
+                    format!(
+                        "cannot find executable `{}` for {name}. Check the command and server PATH",
+                        server.command
+                    ),
+                    "the server cannot start until the executable is available",
+                );
+            }
+        }
+    }
+
     /// Returns legacy comment templates explicitly supplied by the user or CLI.
     #[must_use]
     pub fn explicit_comment_language_names(&self) -> HashSet<String> {
@@ -3500,6 +3575,25 @@ color = false
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o640
         );
+    }
+
+    #[test]
+    fn check_server_commands_only_reports_configured_executables() {
+        let mut loaded = Config::load_user_toml(
+            "[lsp.servers.rust]\ncommand = '/missing/red-test-executable'",
+            Path::new("config.toml"),
+            &[],
+        )
+        .unwrap();
+        loaded.check_server_commands();
+        assert_eq!(loaded.diagnostics.len(), 1);
+        assert_eq!(
+            loaded.diagnostics[0].path,
+            r#"lsp.servers["rust"]["command"]"#
+        );
+        assert!(loaded.diagnostics[0]
+            .message
+            .contains("/missing/red-test-executable"));
     }
 
     #[test]

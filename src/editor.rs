@@ -3360,6 +3360,14 @@ impl Editor {
             })
             .cloned()
             .collect::<HashSet<_>>();
+        // A server which never started has no open document in the manager yet.
+        let retry = self
+            .buffer_manager
+            .iter()
+            .filter_map(|buffer| buffer.file.as_ref())
+            .filter(|file| self.lsp.server_status_for_file(file) == "failed")
+            .cloned()
+            .collect::<HashSet<_>>();
         let affected = self.lsp.reconfigure(loaded.config.lsp.clone()).await?;
         let affected = affected.into_iter().collect::<HashSet<_>>();
 
@@ -3376,7 +3384,7 @@ impl Editor {
         for (file, uri, contents) in &documents {
             let gained_route = previous_routing.resolve_document(file).is_none()
                 && updated_routing.resolve_document(file).is_some();
-            let route_changed = affected.contains(file) || gained_route;
+            let route_changed = affected.contains(file) || gained_route || retry.contains(file);
             if route_changed || !self.lsp_coordinator.is_document_opened(uri) {
                 if let Err(error) = self.lsp.did_open(file, contents).await {
                     self.lsp
@@ -13758,16 +13766,20 @@ impl Editor {
                 .map(str::to_string)
         });
         let operation = match request.method.as_str() {
+            "textDocument/definition" => "Go to definition".to_string(),
+            "textDocument/typeDefinition" => "Go to type definition".to_string(),
+            "textDocument/implementation" => "Go to implementation".to_string(),
+            "textDocument/references" => "Find references".to_string(),
+            "textDocument/documentSymbol" => "Document symbols".to_string(),
+            "textDocument/hover" => "Hover".to_string(),
+            "textDocument/rename" => "Rename".to_string(),
+            "textDocument/codeAction" => "Code actions".to_string(),
             "textDocument/diagnostic" => "diagnostics".to_string(),
             "textDocument/inlayHint" => "inlay hints".to_string(),
             "textDocument/completion" => "completion".to_string(),
             "textDocument/formatting" => "formatting".to_string(),
             method => method.to_string(),
         };
-        let summary = filename.as_ref().map_or_else(
-            || format!("{operation} failed"),
-            |filename| format!("{operation} failed for {filename}"),
-        );
         let server_name = file
             .as_deref()
             .and_then(|file| self.lsp.server_name_for_file(file))
@@ -13787,12 +13799,47 @@ impl Editor {
         details.push_str("\n\n");
         details.push_str(&error.message);
         log!("{details}");
-        if !matches!(
+        if matches!(
             request.method.as_str(),
             "textDocument/completion" | "textDocument/diagnostic" | "textDocument/inlayHint"
-        ) {
-            self.set_notification_message(Severity::Error, Some(summary));
+        ) || matches!(error.code, -32800 | -32802)
+        {
+            return true;
         }
+        if error.code == -32801 && error.message.contains("still being resolved") {
+            self.set_notification_message(
+                Severity::Info,
+                Some(format!(
+                    "{server_name} is loading the workspace. Retry shortly."
+                )),
+            );
+            return true;
+        }
+        let cause = if error.message.contains("locate Cargo workspace")
+            && error.message.contains("No such file or directory")
+        {
+            "Check Cargo on the server PATH and the workspace Cargo.toml"
+        } else {
+            error.message.lines().next().unwrap_or("see :messages")
+        };
+        let summary = format!("{server_name}: {operation} failed: {cause}");
+        let key = format!(
+            "lsp:{}:{}:{}",
+            request
+                .source
+                .as_ref()
+                .map_or(server_name.as_str(), |s| &s.key),
+            request.method,
+            filename.as_deref().unwrap_or_default()
+        );
+        let notice = Notice::new(NotificationSource::Editor, Severity::Error, &summary)
+            .with_details(details)
+            .with_key(key)
+            .with_attention(crate::notification::AttentionPolicy::IfMissed);
+        if let Err(e) = self.publish_notification(notice) {
+            log!("Could not retain LSP request details: {e}");
+        }
+        self.set_notification_message(Severity::Error, Some(summary));
         true
     }
 
@@ -14243,6 +14290,10 @@ impl Editor {
             }
             InboundMessage::ProcessingError(error_msg) => {
                 log!("LSP processing error: {error_msg}");
+                None
+            }
+            InboundMessage::StartupFailure { key, message } => {
+                self.report_issue(format!("lsp:{key}"), message.clone());
                 None
             }
             InboundMessage::ClientFailure { source, error } => {
@@ -43797,6 +43848,27 @@ builtin = "rust"
             .last_error
             .as_deref()
             .is_some_and(|error| error.contains("timed out")));
+    }
+
+    #[test]
+    fn definition_failure_keeps_cause_and_coalesces_repeated_requests() {
+        let mut editor = test_editor(80, 10);
+        let error = crate::lsp::ResponseError {
+            id: Some(42),
+            code: -32801,
+            message: "could not locate Cargo workspace: No such file or directory".into(),
+            data: None,
+            request: Some(crate::lsp::Request::new(
+                "textDocument/definition",
+                json!({}),
+            )),
+        };
+        for _ in 0..2 {
+            assert!(editor.publish_lsp_response_error(&error));
+        }
+        let summary = editor.last_error.as_deref().unwrap();
+        assert!(summary.contains("Go to definition") && summary.contains("Cargo"));
+        assert_eq!(editor.notifications.records().count(), 1);
     }
 
     #[test]

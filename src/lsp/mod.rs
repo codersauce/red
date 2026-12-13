@@ -296,6 +296,8 @@ pub enum InboundMessage {
     ServerStderr(String),
     /// Transport or parsing failure not tied to one request.
     ProcessingError(LspError),
+    /// Startup failed before a server instance could own diagnostics.
+    StartupFailure { key: String, message: String },
     /// Managed server failure with the producer identity needed for owned cleanup.
     ClientFailure {
         source: LspRequestSource,
