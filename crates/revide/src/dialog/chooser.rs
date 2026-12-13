@@ -112,6 +112,9 @@ impl Chooser {
             ctx.request_repaint_of(ViewportId::ROOT);
         });
     }
+    pub fn warn(&mut self, message: String) {
+        self.error = Some(message);
+    }
     pub fn focus_search(&mut self) {
         self.focus = true;
     }

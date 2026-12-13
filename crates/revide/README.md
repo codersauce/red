@@ -19,7 +19,9 @@ Closing the window ends the session only after Red accepts the quit request. Lau
 
 ## Choose a workspace
 
-Launch Revide.app from Finder, the Windows shortcut or the Linux desktop entry without a document to see the chooser. Revide waits for a selection before starting Red. From a terminal, `revide` normally opens the current directory. Use `--chooser` to see the same window from your shell.
+Launch Revide without a path from the desktop or a terminal to reopen your last project. Use `revide .` for the current directory or `revide --chooser` to pick a different workspace. The chooser also appears on first use, when the previous folder is unavailable, or when **Remember recent workspaces** is off.
+
+Choose **File → Close Project** (⌘⇧W on macOS, Ctrl+Shift+W on Windows and Linux) to return to the chooser in the same window. If Red reports unsaved files, save them and try again. Closing a project keeps it in Recents and clears the automatic reopening target. Quit from there to start at the chooser next time. Closing the editor window or quitting normally keeps the project ready to reopen.
 
 ```fish
 ./target/release/revide --chooser
@@ -31,7 +33,7 @@ Launch Revide.app from Finder, the Windows shortcut or the Linux desktop entry w
 - **Paths** can be absolute or relative to the starting folder. For example, with `~/code` as the starting folder, type `./red` to open `~/code/red` directly. A leading `./` disambiguates a path from a search. The starting folder defaults to home (`~`). If a configured folder becomes unavailable, Revide shows a warning and uses home until you change it or reconnect the volume.
 - **Recent workspaces** keeps up to 12 paths in `revide-recent.toml` alongside `revide.toml`. On first use, Revide reads folder names from existing Red workspace sessions. Use **×** to forget a folder or **Clear Recents… → Clear List** to reset the list. Your files and saved sessions stay intact. Turning off **Remember recent workspaces** hides the list and pauses updates. Re-enabling it shows the stored list again.
 
-Opening a file, passing `-r PATH`, or using `--resume` skips the chooser. Desktop shortcuts pass `--desktop`, an alias for `--chooser`. A file opened from the desktop uses its containing directory as the workspace. A folder opens that workspace with Red's usual session restore.
+An explicit file, folder, `-r PATH` or `--resume` takes precedence over both automatic reopening and `--chooser`. Desktop shortcuts pass `--desktop`. A file opened from the desktop uses its containing directory as the workspace. A folder opens that workspace with Red's usual session restore.
 
 ### Recover from an error
 

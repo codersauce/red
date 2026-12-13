@@ -15,6 +15,7 @@ use std::{collections::VecDeque, sync::mpsc};
 
 pub struct MenuBar {
     _menu: Menu,
+    close_project: MenuItem,
     events: mpsc::Receiver<(MenuEvent, bool)>,
 }
 
@@ -55,6 +56,7 @@ impl MenuBar {
                 &command("quit", "Quit Revide", Code::KeyQ),
             ],
         )?;
+        let close_project = shifted("close-project", "Close Project", Code::KeyW);
         let file = Submenu::with_items(
             "File",
             true,
@@ -63,6 +65,7 @@ impl MenuBar {
                 &command("save", "Save", Code::KeyS),
                 &MenuItem::with_id("save-all", "Save All", true, None),
                 &System::separator(),
+                &close_project,
                 &command("close", "Close Window", Code::KeyW),
             ],
         )?;
@@ -100,8 +103,15 @@ impl MenuBar {
         }));
         Ok(Self {
             _menu: menu,
+            close_project,
             events,
         })
+    }
+
+    pub fn enable_close_project(&self, enabled: bool) {
+        if self.close_project.is_enabled() != enabled {
+            self.close_project.set_enabled(enabled);
+        }
     }
 
     pub fn drain(
@@ -144,6 +154,7 @@ fn dispatch(
             "paste" => ctx.send_viewport_cmd_to(target, ViewportCommand::RequestPaste),
             _ => {}
         },
+        "close-project" if editor_open => pending.push_back(Request::CloseProject),
         "close" if !editor_open => {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close)
         }

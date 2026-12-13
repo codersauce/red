@@ -19,7 +19,13 @@ pub struct Launch {
     pub remember_workspace: bool,
 }
 
+pub enum Exit {
+    Quit,
+    Chooser,
+}
+
 pub enum Request {
+    CloseProject,
     Input(InputEvent),
     Resize(u16, u16),
     Focus(bool),
@@ -48,7 +54,7 @@ pub struct Frame {
     pub error: Option<String>,
     // Return the original request only if Red failed before an editor existed.
     pub failed_open: Option<Box<Args>>,
-    pub done: bool,
+    pub exit: Option<Exit>,
 }
 impl Frame {
     fn merge(&mut self, delta: RenderDelta, base: Option<u64>) {
@@ -86,7 +92,7 @@ impl Bridge {
             .spawn(move || {
                 let mut failed_open = None;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || -> anyhow::Result<()> {
+                    || -> anyhow::Result<Exit> {
                         let rt = tokio::runtime::Builder::new_multi_thread()
                             .enable_all()
                             .thread_stack_size(8 * 1024 * 1024)
@@ -104,7 +110,7 @@ impl Bridge {
                 let mut end = output.lock().unwrap();
                 end.failed_open = failed_open;
                 match result {
-                    Ok(Ok(())) => end.done = true,
+                    Ok(Ok(exit)) => end.exit = Some(exit),
                     Ok(Err(error)) => end.error = Some(format!("{error:#}")),
                     Err(_) => {
                         end.error = Some("Editor thread panicked. Check the Revide log.".into())
@@ -123,7 +129,7 @@ async fn run(
     output: &Mutex<Frame>,
     ctx: &egui::Context,
     failed_open: &mut Option<Box<Args>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Exit> {
     let Launch {
         args,
         config,
@@ -162,9 +168,9 @@ async fn run(
         core.prepare_startup_welcome()?;
         let mut release = core.prepare_startup_whats_new()?;
         publish(&core, None);
-        if remember_workspace {
-            crate::launcher::Recents::record();
-        }
+        let recorded = remember_workspace
+            .then(crate::launcher::Recents::record)
+            .flatten();
         while !core.stopped() {
             let request = tokio::select! {
                 _ = reload.tick() => {
@@ -198,6 +204,20 @@ async fn run(
                     publish(&core, None);
                     continue;
                 }
+                Some(Request::CloseProject) => {
+                    let delta = core.window_action(Action::Quit(false)).await?;
+                    // A preview, pending save or dirty buffer can consume the
+                    // request. Never carry its intent into a later normal quit.
+                    if core.stopped() {
+                        if let Some(folder) = recorded {
+                            if let Err(e) = crate::launcher::Recents::close(&folder) {
+                                eprintln!("Could not clear last workspace: {e:#}");
+                            }
+                        }
+                        return Ok(Exit::Chooser);
+                    }
+                    delta
+                }
                 Some(Request::Action(action)) => core.window_action(*action).await?,
                 Some(Request::Presented(rev)) => {
                     core.mark_frame_presented(rev);
@@ -212,7 +232,7 @@ async fn run(
                 publish(&core, Some(delta));
             }
         }
-        Ok(())
+        Ok(Exit::Quit)
     }
     .await;
     if result.is_err() {
@@ -245,6 +265,84 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "failed at {stage}");
+    }
+
+    #[test]
+    fn close_project_only_returns_to_chooser_after_safe_shutdown() {
+        use crate::launcher::{startup, Recents, Startup};
+        use crate::settings::Source;
+        let test = "bridge::tests::close_project_only_returns_to_chooser_after_safe_shutdown";
+        if std::env::var_os("REVIDE_TEST_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            drive(dir.path(), test, "switch");
+            return;
+        }
+        let base = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let first = base.join("first");
+        let second = base.join("second");
+        for folder in [&first, &second] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("file.txt"), "hello").unwrap();
+        }
+        let blank = Args::parse_from(["revide"]);
+        let session = |folder: &std::path::Path, requests: Vec<Request>| {
+            let source = Source::new(Default::default());
+            let launch = Launch {
+                args: Args::parse_from(["revide", "-r", folder.to_str().unwrap(), "file.txt"]),
+                config: Box::new(source.load().unwrap()),
+                source,
+                remember_workspace: true,
+            };
+            let (tx, rx) = mpsc::channel(16);
+            for request in requests {
+                tx.try_send(request).unwrap();
+            }
+            drop(tx);
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(tokio::task::LocalSet::new().run_until(run(
+                    launch,
+                    (80, 24),
+                    rx,
+                    &Mutex::default(),
+                    &egui::Context::default(),
+                    &mut None,
+                )))
+                .unwrap()
+        };
+        assert!(matches!(startup(&blank, false, true), Startup::Choose));
+        let rejected = session(
+            &first,
+            vec![
+                press(KeyCode::Character('i')).into(),
+                press(KeyCode::Character('x')).into(),
+                press(KeyCode::Escape).into(),
+                Request::CloseProject,
+                Action::Undo.into(),
+                Action::Quit(false).into(),
+            ],
+        );
+        assert!(matches!(rejected, Exit::Quit));
+        assert!(
+            matches!(startup(&blank, false, true), Startup::Restore(root) if root == first.to_str().unwrap())
+        );
+        assert!(matches!(startup(&blank, true, true), Startup::Choose));
+        assert!(matches!(startup(&blank, false, false), Startup::Choose));
+        assert!(matches!(
+            session(&first, vec![Request::CloseProject]),
+            Exit::Chooser
+        ));
+        assert!(matches!(startup(&blank, false, true), Startup::Choose));
+        assert_eq!(Recents::load().unwrap().folders[0], first);
+        assert!(matches!(
+            session(&second, vec![Action::Quit(false).into()]),
+            Exit::Quit
+        ));
+        assert!(
+            matches!(startup(&blank, false, true), Startup::Restore(root) if root == second.to_str().unwrap())
+        );
+        Recents::remove(&second).unwrap();
+        assert!(matches!(startup(&blank, false, true), Startup::Choose));
     }
 
     #[test]
