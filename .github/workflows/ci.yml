@@ -337,6 +337,10 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: release-${{ matrix.target }}
+          # GitHub hashes cache paths. Use relative "target" on Windows so
+          # GitHub's D: checkout and WarpBuild's C: checkout share a version.
+          cache-targets: ${{ runner.os != 'Windows' }}
+          cache-directories: ${{ runner.os == 'Windows' && 'target' || '' }}
 
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
