@@ -33,7 +33,7 @@ impl Editor {
         }
     }
 
-    fn anchored_view(&self) -> AnchoredView<'_> {
+    pub(super) fn anchored_view(&self) -> AnchoredView<'_> {
         let local = self.cursor_position();
         let anchor = self.render_cursor_position().unwrap_or(local);
         let offset = self
@@ -98,7 +98,8 @@ impl HoverInfo {
             editor.language_registry(),
             source,
             format,
-            action_groups,
+            super::hover::actions(action_groups),
+            None,
         )
     }
 }

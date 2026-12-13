@@ -7,7 +7,6 @@ use std::sync::Arc;
 use crate::{
     action::{Action, KeyAction},
     highlighter::{Highlighter, LanguageRegistry},
-    lsp::{Command as LspCommand, CommandLinkGroup},
     theme::{SelectionForegroundPriority, Style, Theme},
     ui::{
         markdown::{
@@ -35,7 +34,14 @@ pub enum HoverInfoFormat {
     Plaintext,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HoverFocus {
+    Preview,
+    Focused,
+}
+
 pub struct HoverInfo {
+    focus: Option<HoverFocus>,
     label: String,
     close_action: Action,
     inline_navigation: Option<uuid::Uuid>,
@@ -64,9 +70,9 @@ struct HoverDiff {
 }
 
 #[derive(Clone)]
-struct HoverAction {
-    label: String,
-    command: LspCommand,
+pub(crate) struct HoverAction {
+    pub label: String,
+    pub action: Action,
 }
 
 impl HoverInfo {
@@ -75,11 +81,12 @@ impl HoverInfo {
         registry: Arc<LanguageRegistry>,
         source: String,
         format: HoverInfoFormat,
-        action_groups: Vec<CommandLinkGroup>,
+        actions: Vec<HoverAction>,
+        focus: Option<HoverFocus>,
     ) -> Self {
         let theme = anchored.surface.theme.clone();
-        let actions = hover_actions(action_groups);
         let mut info = Self {
+            focus,
             label: "Hover".to_string(),
             close_action: Action::CloseDialog,
             inline_navigation: None,
@@ -109,6 +116,15 @@ impl HoverInfo {
         };
         info.reflow();
         info
+    }
+
+    pub(crate) fn is_preview(&self) -> bool {
+        self.focus == Some(HoverFocus::Preview)
+    }
+
+    pub(crate) fn focus(&mut self) {
+        self.focus = Some(HoverFocus::Focused);
+        self.reflow();
     }
 
     pub(crate) fn with_label(mut self, label: impl Into<String>) -> Self {
@@ -223,14 +239,35 @@ impl HoverInfo {
                     .with_priority(ActionPriority::Essential),
             );
         }
-        if !self.actions.is_empty() {
+        if self.is_preview() {
+            let label = if self.actions.is_empty() {
+                "focus".to_string()
+            } else {
+                format!("navigate ({})", self.actions.len())
+            };
+            actions.insert(
+                0,
+                UiAction::new("focus", "K", label).with_priority(ActionPriority::Essential),
+            );
+        } else if !self.actions.is_empty() {
+            if self.focus.is_some() {
+                actions.push(UiAction::new("select", "j/k", "select"));
+            }
             actions.push(
                 UiAction::new("open", "Enter", "open").with_priority(ActionPriority::Essential),
             );
             actions.push(UiAction::new("actions", "Tab", "actions"));
         }
-        if self.max_scroll() > 0 {
-            actions.push(UiAction::new("scroll", "↑↓", "scroll"));
+        if !self.is_preview() && self.max_scroll() > 0 {
+            actions.push(UiAction::new(
+                "scroll",
+                if self.focus.is_some() {
+                    "Ctrl-d/u"
+                } else {
+                    "↑↓"
+                },
+                "scroll",
+            ));
         }
         self.dialog.set_actions(actions);
     }
@@ -248,8 +285,17 @@ impl HoverInfo {
             },
             &self.theme,
             &self.registry,
-            &self.actions,
+            if self.is_preview() {
+                &[]
+            } else {
+                &self.actions
+            },
         );
+        let width = if self.focus.is_some() {
+            width.max(36.min(viewport_width.saturating_sub(2)))
+        } else {
+            width
+        };
         let desired_height = lines.len().saturating_add(1);
         let (x, y, height) = self.viewport.geometry(width, desired_height);
         self.dialog.place(x, y, width, height);
@@ -292,15 +338,20 @@ impl HoverInfo {
     }
 
     fn activate_action(&self, index: usize) -> Option<KeyAction> {
-        let command = self.actions.get(index)?.command.clone();
-        Some(KeyAction::Multiple(vec![
-            self.close_action.clone(),
-            Action::ExecuteLspCommand(Box::new(command)),
-        ]))
+        let action = self.actions.get(index)?.action.clone();
+        Some(KeyAction::Multiple(vec![self.close_action.clone(), action]))
     }
 }
 
 impl Component for HoverInfo {
+    fn allows_event_passthrough(&self) -> bool {
+        self.is_preview()
+    }
+
+    fn lsp_hover(&mut self) -> Option<&mut HoverInfo> {
+        self.focus.map(|_| self)
+    }
+
     fn inline_comment_id(&self) -> Option<uuid::Uuid> {
         self.source_inline_comment
     }
@@ -373,6 +424,35 @@ impl Component for HoverInfo {
             }
         }
         let redraw = || Some(KeyAction::Single(Action::Refresh));
+        if let Event::Key(key) = event {
+            if self.is_preview() {
+                return match key.code {
+                    KeyCode::Char('K') | KeyCode::Tab | KeyCode::BackTab => {
+                        Some(KeyAction::Single(Action::Hover))
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        Some(KeyAction::Single(Action::CloseDialog))
+                    }
+                    KeyCode::Char(n @ '1'..='9') if key.modifiers.is_empty() => {
+                        self.activate_action(n as usize - '1' as usize)
+                    }
+                    _ => None,
+                };
+            }
+            if self.focus == Some(HoverFocus::Focused) && !self.actions.is_empty() {
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.select_action_by(1);
+                        return redraw();
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.select_action_by(-1);
+                        return redraw();
+                    }
+                    _ => {}
+                }
+            }
+        }
         match event {
             Event::Key(key) => match (key.code, key.modifiers) {
                 (KeyCode::Esc | KeyCode::Char('q'), _) => {
@@ -565,25 +645,6 @@ fn render_lines(
         line_actions.push(None);
     }
     (lines, line_actions, width)
-}
-
-fn hover_actions(groups: Vec<CommandLinkGroup>) -> Vec<HoverAction> {
-    groups
-        .into_iter()
-        .flat_map(|group| {
-            let group_title = group.title.filter(|title| !title.trim().is_empty());
-            group.commands.into_iter().map(move |command| {
-                let label = group_title.as_ref().map_or_else(
-                    || command.title.clone(),
-                    |title| format!("{title}: {}", command.title),
-                );
-                HoverAction {
-                    label,
-                    command: command.into(),
-                }
-            })
-        })
-        .collect()
 }
 
 fn hover_width_limit(source: &str, format: HoverInfoFormat, viewport_width: usize) -> usize {
@@ -932,23 +993,40 @@ mod tests {
     }
 
     #[test]
-    fn hover_actions_render_as_selected_rows_and_execute_the_server_command() {
+    fn hover_navigation_opens_a_utf16_location_locally() {
         let editor = test_editor(Theme::default(), 100, 24);
+        let uri = crate::lsp::file_uri(std::env::temp_dir().join("lib.rs")).unwrap();
         let mut info = HoverInfo::new(
             &editor,
             "Documentation".to_string(),
             HoverInfoFormat::Markdown,
-            vec![CommandLinkGroup {
+            vec![crate::lsp::CommandLinkGroup {
                 title: None,
                 commands: vec![crate::lsp::CommandLink {
-                    title: "Go to Error (anyhow::Error)".to_string(),
+                    title: "Error".to_string(),
                     command: "rust-analyzer.gotoLocation".to_string(),
-                    arguments: Some(vec![serde_json::json!({"uri": "file:///tmp/lib.rs"})]),
-                    tooltip: Some("Open the type definition".to_string()),
+                    arguments: Some(vec![serde_json::json!({
+                        "uri": uri,
+                        "range": {
+                            "start": {"line": 10, "character": 11},
+                            "end": {"line": 10, "character": 16},
+                        },
+                    })]),
+                    tooltip: Some("anyhow::Error".to_string()),
                 }],
             }],
         );
 
+        info.focus = Some(HoverFocus::Preview);
+        info.reflow();
+        assert!(info.line_actions.iter().all(Option::is_none));
+        let key = |code| Event::Key(crossterm::event::KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(info.handle_event(&key(KeyCode::Char('j'))).is_none());
+        assert!(matches!(
+            info.handle_event(&key(KeyCode::Char('1'))),
+            Some(KeyAction::Multiple(_))
+        ));
+        info.focus();
         assert_eq!(info.selected_action, Some(0));
         assert_eq!(info.line_actions.first(), Some(&Some(0)));
         assert!(info.lines[0]
@@ -966,8 +1044,8 @@ mod tests {
             Some(KeyAction::Multiple(actions))
                 if matches!(actions.as_slice(), [
                     Action::CloseDialog,
-                    Action::ExecuteLspCommand(command)
-                ] if command.command == "rust-analyzer.gotoLocation")
+                    Action::OpenLocation(location, crate::plugin::OpenLocationTarget::Current)
+                ] if location.line == 10 && location.column == 11 && matches!(location.column_encoding, crate::plugin::LocationColumnEncoding::Utf16))
         ));
     }
 

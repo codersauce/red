@@ -1401,7 +1401,7 @@ impl LspClient for RealLspClient {
                     .map(|name| name.to_string_lossy().to_string())
             })
             .unwrap_or_else(|| "workspace".to_string());
-        let initialize_params = get_client_capabilities_with_options(
+        let mut initialize_params = get_client_capabilities_with_options(
             file_uri(&self.workspace_root)?,
             workspace_name,
             self.config
@@ -1410,7 +1410,14 @@ impl LspClient for RealLspClient {
                 .unwrap_or(serde_json::Value::Null),
         );
 
-        // log!("initialize_params: {:#?}", initialize_params);
+        if super::workspace_settings::is_rust_analyzer(&self.config) {
+            let experimental = initialize_params
+                .capabilities
+                .experimental
+                .get_or_insert_with(|| json!({}));
+            experimental["commands"] = json!({"commands": ["rust-analyzer.gotoLocation"]});
+        }
+
         let initialize_params = match serde_json::to_value(initialize_params) {
             Ok(params) => params,
             Err(err) => {
