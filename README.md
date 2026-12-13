@@ -24,7 +24,10 @@ The current documented release is
 
 ![Red editing its Rust rendering pipeline with the project tree open](docs/images/editor-overview.jpg)
 
-**Desktop preview** — [Build Revide and configure its window, Option shortcuts and cursor effects](crates/revide/README.md).
+**Desktop preview** — [Download Revide](https://github.com/codersauce/red/releases/latest)
+for macOS (Apple Silicon or Intel), Windows x64 or Linux x86_64. Revide opens Red
+in a native window and runs without a separate Red installation.
+[Choose a workspace and configure Revide](crates/revide/README.md#choose-a-workspace).
 
 ## Install
 

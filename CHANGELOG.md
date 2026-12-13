@@ -18,6 +18,7 @@ All notable changes to Red are documented in this file.
 
 ### Continuous Integration
 
+- Reduce duplicate builds and add opt-in fast runners for PRs ([#496](https://github.com/codersauce/red/issues/496)) ([b7e7999](https://github.com/codersauce/red/commit/b7e799965f97872d1a3358eb76e7cd630310f1ba))
 - **release:** Ship Revide desktop packages and notarize both Mac builds ([#492](https://github.com/codersauce/red/issues/492)) ([4a1452d](https://github.com/codersauce/red/commit/4a1452d3cedbb01bfcd3688f66df81c2e733ca64))
 
 ## [0.14.0](https://github.com/codersauce/red/compare/v0.13.1...v0.14.0)

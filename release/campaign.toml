@@ -1,44 +1,52 @@
 schema_version = 1
 version = "0.15.0"
-headline = "Run tests with Claude Code and Codex inside Red"
-summary = "Ask Claude Code or Codex to run a failing test, fix the bug and run it again. Expand Activity to see the command output, or turn on Follow to watch edits as they happen in Red."
+headline = "Meet Revide, Red’s desktop preview"
+summary = "Open a project from your desktop and keep your Red keybindings, plugins and workspace layout. Revide runs Red in a native window on macOS, Windows and Linux. No separate Red installation is required."
 website = "https://github.com/codersauce/red/releases/latest"
 
-x_post = """{launch}. Ask Claude Code or Codex to run your tests, fix a failure and rerun them inside Red. Follow the edits and review the results without leaving the editor.
+x_post = """{launch}. Meet Revide, a desktop preview for macOS, Windows and Linux. Open a recent project in a native window with your Red keybindings and plugins. Python highlighting now comes built in.
 
 {url}"""
-bluesky_post = """{launch}. Claude Code and Codex can run tests inside Red. Watch edits with Follow and expand Activity to see the results.
+bluesky_post = """{launch}. Try Revide on macOS, Windows or Linux. Pick a workspace and edit in a native window with your Red keybindings and plugins. Both editors now recognize more filetypes and include Python highlighting.
 
 {url}"""
 
 [[stories]]
-id = "claude-code-commands"
-title = "Run commands with Claude Code"
-summary = "Start Red with red -c agent.backend=claude and press Space A to ask Claude Code to run your tests. Red uses your installed Claude Code CLI, including its tools, hooks and permission settings. Expand Activity to inspect command output."
+id = "revide-desktop"
+title = "Choose a workspace in Revide"
+summary = "Download the Revide package for your platform. Launch it from the desktop to search recent projects by path or Git branch, or drop a folder onto the window. Both Apple Silicon and Intel Mac builds are signed and notarized."
 status = "new"
-pull_requests = [487]
+pull_requests = [491, 492, 495]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "native-codex"
-title = "Run Codex commands in trusted workspaces"
-summary = "Native Codex is now the default. Red asks for workspace trust before the first native session. Commands follow your Codex policy and can change files outside editor undo. For editor-only sessions, set native_codex = false under [agent]."
-status = "new"
-pull_requests = [486]
-channels = ["github", "discord", "x", "bluesky", "in_app"]
-
-[[stories]]
-id = "follow-edits"
-title = "Follow edits without losing your place"
-summary = "Press Alt-f to follow edits made through Red without moving your cursor. Jump to edited lines from Changes or use :AgentHistory to review and revert editor edits. Native tools work on saved files outside that history."
+id = "python"
+title = "Edit Python without a language pack"
+summary = "Red and Revide include Python highlighting and indentation for scripts and type stubs. Install Pyright for completion and diagnostics. Black formatting remains opt-in."
 status = "improved"
-pull_requests = [486]
+pull_requests = [494]
+channels = ["github", "discord", "x", "bluesky", "in_app"]
+
+[[stories]]
+id = "filetype-detection"
+title = "Recognize files without extensions"
+summary = "Red and Revide use filenames, paths and file contents to identify more filetypes. An extensionless Ghostty config with a leading comment can now get configuration highlighting."
+status = "improved"
+pull_requests = [493]
+channels = ["github", "discord", "bluesky", "in_app"]
+
+[[stories]]
+id = "vim-numbers"
+title = "Adjust numbers in Vim mode"
+summary = "Press Ctrl-A to increment a number or Ctrl-X to decrement it. To turn a column of zeros into a numbered list, select the lines in Visual mode and press g followed by Ctrl-A. One undo restores the whole selection."
+status = "new"
+pull_requests = [490]
 channels = ["github", "discord", "in_app"]
 
 [[stories]]
-id = "neotree-file-workspace"
-title = "Open the file tree for another project"
-summary = "When the current file belongs to another project, use :NeoTreeFileWorkspace to reveal it in that project’s tree. Ctrl-e still opens the session tree."
-status = "new"
-pull_requests = [485]
-channels = ["github", "discord", "in_app"]
+id = "agent-review"
+title = "Review agent edits more accurately"
+summary = "Follow, Changes and Agent History agree on line counts when an agent creates a file. Review links reach the last line even when the file has no trailing newline."
+status = "improved"
+pull_requests = [489]
+channels = ["github", "in_app"]
