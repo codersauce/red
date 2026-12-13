@@ -275,6 +275,7 @@ pub struct Picker {
     preview_highlight_cache: RefCell<Option<CachedPreviewHighlights>>,
     preview_text_cache: RefCell<VecDeque<Arc<CachedLocationPreview>>>,
     location_preview_overrides: HashMap<String, Rope>,
+    wrap_preview: bool,
     history_key: Option<String>,
     history: Vec<String>,
     history_navigation: Option<PickerHistoryNavigation>,
@@ -488,6 +489,7 @@ impl Picker {
             preview_highlight_cache: RefCell::new(None),
             preview_text_cache: RefCell::new(VecDeque::new()),
             location_preview_overrides: HashMap::new(),
+            wrap_preview: false,
             history_key: None,
             history: Vec::new(),
             history_navigation: None,
@@ -2582,9 +2584,17 @@ impl Picker {
             );
         }
 
+        let wrapped;
         let location_preview;
         let (text, focus_line, byte_matches, cached_line_starts, window_first_line, language) =
             match preview {
+                PickerPreview::Text {
+                    text,
+                    language: None,
+                } if self.wrap_preview => {
+                    wrapped = super::wrap_text(text, preview_width).rows.join("\n");
+                    (wrapped.as_str(), None, &[][..], None, None, None)
+                }
                 PickerPreview::Text { text, .. } => {
                     (text.as_str(), None, &[][..], None, None, None)
                 }
@@ -4124,6 +4134,7 @@ pub struct PickerBuilder {
     placeholder: Option<String>,
     status: Option<String>,
     busy: bool,
+    wrap_preview: bool,
     history_key: Option<String>,
     location_preview_contents: HashMap<String, Rope>,
     content_sizing: Option<PickerContentSizing>,
@@ -4153,6 +4164,7 @@ impl PickerBuilder {
             placeholder: None,
             status: None,
             busy: false,
+            wrap_preview: false,
             history_key: None,
             location_preview_contents: HashMap::new(),
             content_sizing: None,
@@ -4254,6 +4266,12 @@ impl PickerBuilder {
         self
     }
 
+    /// Wrap explanatory text at the current preview width while preserving file locations.
+    pub(crate) fn wrap_preview(mut self) -> Self {
+        self.wrap_preview = true;
+        self
+    }
+
     pub fn history_key(mut self, key: impl Into<String>) -> Self {
         self.history_key = Some(key.into());
         self
@@ -4329,6 +4347,7 @@ impl PickerBuilder {
         picker.filter_tie_breaker = filter_tie_breaker;
         picker.filter_highlight_action = filter_highlight_action;
         picker.install_path_filter_highlights();
+        picker.wrap_preview = self.wrap_preview;
         picker.placeholder = placeholder;
         picker.status = status;
         picker.set_busy(busy);

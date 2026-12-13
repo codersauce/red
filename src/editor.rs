@@ -3528,7 +3528,9 @@ impl Editor {
                     .map(|line| format!("{}:{line}", diagnostic.source))
                     .unwrap_or_else(|| diagnostic.source.to_string());
                 let preview = match (&diagnostic.source, diagnostic.line) {
-                    (ConfigDiagnosticSource::UserFile(path), Some(line)) => {
+                    (ConfigDiagnosticSource::UserFile(path), Some(line))
+                        if diagnostic.code != "CFG401" =>
+                    {
                         Some(PickerPreview::Location {
                             path: path.to_string_lossy().into_owned(),
                             line: Some(line.saturating_sub(1)),
@@ -3538,8 +3540,12 @@ impl Editor {
                     }
                     _ => Some(PickerPreview::Text {
                         text: format!(
-                            "{}\n\nFallback: {}",
-                            diagnostic.message, diagnostic.fallback
+                            "{}  {}\n\n{}\n\nFallback: {}\n\n{}",
+                            diagnostic.code,
+                            diagnostic.path,
+                            diagnostic.message,
+                            diagnostic.fallback,
+                            location
                         ),
                         language: None,
                     }),
@@ -3547,7 +3553,15 @@ impl Editor {
                 PickerItem {
                     id: index.to_string(),
                     icon: None,
-                    label: diagnostic.message.clone(),
+                    label: if diagnostic.code == "CFG401" || diagnostic.line.is_none() {
+                        format!(
+                            "{}  {}",
+                            diagnostic.path,
+                            diagnostic.message.lines().next().unwrap_or_default()
+                        )
+                    } else {
+                        diagnostic.message.clone()
+                    },
                     kind: Some(format!("{:?}", diagnostic.severity)),
                     annotation: Some(format!("{}  {}", diagnostic.code, diagnostic.path)),
                     detail: Some(location.clone()),
@@ -3604,6 +3618,7 @@ impl Editor {
             .item_layout(PickerItemLayout::LabelFirst)
             .filter_action(diagnostics_picker::diagnostic_filter_score)
             .placeholder(placeholder)
+            .wrap_preview()
             .history_key("config-diagnostics")
             .select_action(move |item| {
                 actions.get(&item).cloned().unwrap_or_else(|| {
@@ -38972,6 +38987,38 @@ builtin = "rust"
             message: "unknown configuration field".to_string(),
             fallback: "no setting was applied".to_string(),
         }
+    }
+
+    #[test]
+    fn config_diagnostic_wraps_long_paths_and_scrolls_to_the_cause() {
+        let mut editor = test_editor(110, 24);
+        let diagnostic = ConfigDiagnostic {
+            code: "CFG401".into(),
+            path: "languages.c".into(),
+            message: format!(
+                "Signature rejected\n{}\nTeam mismatch",
+                "/long/path".repeat(55)
+            ),
+            ..test_config_diagnostic()
+        };
+        editor.set_config_diagnostics(vec![diagnostic], ConfigRecovery::Partial);
+        editor.open_config_diagnostics();
+        let first = rendered_dump(&mut editor, 110, 24);
+        assert!(
+            first.contains("languages.c") && first.contains("CFG401"),
+            "{first}"
+        );
+        assert!(!first.contains("Team mismatch"));
+        editor
+            .current_dialog
+            .as_mut()
+            .unwrap()
+            .handle_event(&Event::Key(KeyEvent::new(
+                KeyCode::Char('f'),
+                KeyModifiers::CONTROL,
+            )));
+        let second = rendered_dump(&mut editor, 110, 24);
+        assert!(second.contains("Team mismatch"), "{second}");
     }
 
     #[test]
