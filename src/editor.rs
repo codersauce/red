@@ -26910,6 +26910,8 @@ impl Editor {
         let char_x = position.character.min(self.line_character_len(y));
         self.window_mut().cx = self.char_to_grapheme_on_line(char_x, y);
         self.reveal_cursor_destination(y);
+        // Insert actions can render before the post-action cursor goal refresh.
+        self.refresh_cursor_goal();
     }
 
     fn move_to_forward_character(
@@ -29088,7 +29090,7 @@ impl Editor {
         }
 
         let cursor_position = cursor_position.unwrap_or_else(|| self.cursor_text_position());
-        self.move_to_text_position(cursor_position);
+        self.move_to_insert_text_position(cursor_position);
 
         if let Some(c) = commit_character {
             if let Some(final_position) = self
@@ -29103,7 +29105,7 @@ impl Editor {
                 TextRange::insertion(TextPosition::new(line, character)),
                 &c.to_string(),
             );
-            self.move_to_text_position(TextPosition::new(line, character + 1));
+            self.move_to_insert_text_position(TextPosition::new(line, character + 1));
             if let Some(range) = self.selected_snippet_range() {
                 self.move_to_insert_text_position(range.start);
             }
@@ -42414,6 +42416,11 @@ builtin = "rust"
             .unwrap();
 
         assert_eq!(editor.current_buffer().contents(), "torch.manual_seed");
+        assert_eq!(editor.window().cx, "torch.manual_seed".len());
+        assert_eq!(
+            editor.last_rendered_cursor_position,
+            editor.render_cursor_position()
+        );
         assert!(editor.current_dialog.is_none());
     }
 

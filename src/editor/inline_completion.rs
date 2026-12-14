@@ -2124,6 +2124,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(editor.current_buffer().contents(), "foobar");
+        assert_eq!(
+            editor.last_rendered_cursor_position,
+            editor.render_cursor_position()
+        );
     }
 
     #[tokio::test]
