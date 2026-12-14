@@ -1,36 +1,36 @@
 schema_version = 1
-version = "0.16.0"
-headline = "Explore types from documentation"
-summary = "In Red and Revide, press K twice to explore the types in a signature. You can also install a missing rust-analyzer from Messages and save unfinished code when formatting fails."
+version = "0.16.1"
+headline = "More reliable code actions and cursor positioning"
+summary = "Red and Revide now keep your cursor on the same text when an import shifts the code. Completions show the new cursor position immediately, and Rust Glancer can suggest imports when you request code actions."
 website = "https://github.com/codersauce/red/releases/latest"
 
-x_post = """{launch}. Press K twice to focus documentation, Enter to jump to a type and Ctrl-o to come back. Red and Revide also let you install a missing rust-analyzer from Messages and save when formatting fails.
+x_post = """{launch}. Add an import without losing your place. Red and Revide keep the cursor on your code, show it immediately after a completion and let Rust Glancer find missing imports when you request code actions.
 
 {url}"""
-bluesky_post = """{launch}. Explore types from documentation with K K, install a missing rust-analyzer from Messages and save unfinished code even when the formatter rejects it.
+bluesky_post = """{launch}. Red and Revide keep your cursor on the same text after adding an import, update it immediately after completions and let Rust Glancer suggest imports when you open code actions.
 
 {url}"""
 
 [[stories]]
-id = "hover-navigation"
-title = "Jump to a type from documentation"
-summary = "Press K to preview documentation and K again to focus it. Select a type with j or k, press Enter to jump and use Ctrl-o to return. If the hover has no links, Red asks the language server for type definitions when supported."
-status = "new"
-pull_requests = [511, 512]
-channels = ["github", "discord", "x", "bluesky", "in_app"]
-
-[[stories]]
-id = "rust-analyzer-install"
-title = "Install rust-analyzer for the right toolchain"
-summary = "When rustup reports a missing rust-analyzer component, select the issue in :messages. Press i to review the command and Y to install it, or y to copy the command. After installation, Red retries failed servers with your current edits."
-status = "new"
-pull_requests = [509]
-channels = ["github", "discord", "x", "bluesky", "in_app"]
-
-[[stories]]
-id = "save-unformatted"
-title = "Save unfinished code"
-summary = "If format on save fails and the buffer is still current, Red saves the unformatted text and warns you. Manual formatting never saves the file. Code action errors and empty results stay visible after the picker closes."
+id = "rust-import-actions"
+title = "Find missing imports with Rust Glancer"
+summary = "Open code actions on an unresolved name. Red now tells the language server you requested actions explicitly, so Rust Glancer can look for imports instead of returning an empty list."
 status = "improved"
-pull_requests = [510]
+pull_requests = [517]
+channels = ["github", "discord", "x", "bluesky", "in_app"]
+
+[[stories]]
+id = "workspace-edit-cursor"
+title = "Keep your place when applying code actions"
+summary = "When an edit adds lines above the cursor, the cursor and view follow the original text. Adding an import no longer leaves you on the previous line."
+status = "improved"
+pull_requests = [515]
+channels = ["github", "discord", "x", "bluesky", "in_app"]
+
+[[stories]]
+id = "completion-cursor"
+title = "See the cursor move as soon as you accept a completion"
+summary = "Accept a suggestion and the cursor appears at the new insertion point immediately. You no longer need another keystroke to see where typing will continue."
+status = "improved"
+pull_requests = [516]
 channels = ["github", "discord", "x", "bluesky", "in_app"]

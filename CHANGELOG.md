@@ -2,6 +2,15 @@
 
 All notable changes to Red are documented in this file.
 
+## [0.16.1](https://github.com/codersauce/red/compare/v0.16.0...v0.16.1)
+
+### Bug Fixes
+
+- **lsp:** Mark code action requests as explicitly invoked ([#517](https://github.com/codersauce/red/issues/517)) ([2fbb8c2](https://github.com/codersauce/red/commit/2fbb8c2662f40c192b08332b4f700cf3a151549f))
+- **editor:** Update the visible cursor when accepting completions ([#516](https://github.com/codersauce/red/issues/516)) ([7c9db59](https://github.com/codersauce/red/commit/7c9db599bb3330e0af1ae1e72f4bad1bb6996229))
+- **lsp:** Keep the cursor on its text across workspace edits ([#515](https://github.com/codersauce/red/issues/515)) ([1dff900](https://github.com/codersauce/red/commit/1dff9000e7a1d6d3351643b45ffc565084c24bd0))
+- **packaging:** Update Scoop and Arch packages to v0.16.0 ([#514](https://github.com/codersauce/red/issues/514)) ([b49b5a6](https://github.com/codersauce/red/commit/b49b5a6638dc382459862be432db2ace60479b37))
+
 ## [0.16.0](https://github.com/codersauce/red/compare/v0.15.1...v0.16.0)
 
 ### Features

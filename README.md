@@ -18,9 +18,9 @@ without moving your cursor.
 [Documentation](#documentation) ·
 [Community](https://discord.gg/5PWvAUNRHU)
 
-<!-- current-release: 0.16.0 -->
+<!-- current-release: 0.16.1 -->
 The current documented release is
-[v0.16.0](https://github.com/codersauce/red/releases/tag/v0.16.0).
+[v0.16.1](https://github.com/codersauce/red/releases/tag/v0.16.1).
 
 ![Red editing its Rust rendering pipeline with the project tree open](docs/images/editor-overview.jpg)
 
@@ -92,7 +92,7 @@ Both packages provide the `red-editor` command.
 To pin a release or choose another directory:
 
 ```shell
-RED_VERSION=0.16.0 RED_INSTALL_DIR="$HOME/bin" \
+RED_VERSION=0.16.1 RED_INSTALL_DIR="$HOME/bin" \
   sh -c "$(curl --proto '=https' --tlsv1.2 -fsSL https://getred.dev/install.sh)"
 ```
 
