@@ -248,7 +248,10 @@ use crate::{
         same_file_path, FileIdentities,
     },
     whats_new::ReleaseNotes,
-    window::{JumpEntry, JumpList, WindowDivider, WindowId, WindowManager, WindowPresentation},
+    window::{
+        FollowEdits, JumpEntry, JumpList, TrackedViews, WindowDivider, WindowId, WindowManager,
+        WindowPresentation,
+    },
 };
 
 use self::display_layout::{
@@ -26148,18 +26151,19 @@ impl Editor {
         true
     }
 
-    fn sibling_views(&self) -> Option<crate::window::SiblingViews> {
-        self.window_manager.track_siblings(
+    fn track_views(&self, scope: FollowEdits) -> Option<TrackedViews> {
+        self.window_manager.track_views(
             self.current_buffer(),
+            scope,
             || self.active_tab_stops().clone(),
             |w| self.window_content_height(w),
         )
     }
 
-    fn adjust_sibling_views(&mut self, views: Option<crate::window::SiblingViews>) {
+    fn adjust_views(&mut self, views: Option<TrackedViews>) {
         if let Some(views) = views {
             let buffer = self.buffer_manager.active_buffer().unwrap();
-            self.window_manager.adjust_siblings(buffer, views);
+            self.window_manager.adjust_views(buffer, views);
         }
     }
 
@@ -26306,6 +26310,17 @@ impl Editor {
     }
 
     fn replace_range(&mut self, range: TextRange, new_text: &str) {
+        let mut siblings = self.track_views(FollowEdits::Siblings);
+        self.replace_range_tracking(range, new_text, siblings.as_mut());
+        self.adjust_views(siblings);
+    }
+
+    fn replace_range_tracking(
+        &mut self,
+        range: TextRange,
+        new_text: &str,
+        mut views: Option<&mut TrackedViews>,
+    ) {
         if self.note_readonly_text_edit() {
             return;
         }
@@ -26346,18 +26361,16 @@ impl Editor {
         } else {
             None
         };
-        let mut siblings = self.sibling_views();
         let Some(edit) =
             self.current_buffer_mut()
                 .replace_observing(range, new_text, |edit, before, after| {
-                    if let Some(views) = &mut siblings {
+                    if let Some(views) = &mut views {
                         views.observe(edit, before, after);
                     }
                 })
         else {
             return;
         };
-        self.adjust_sibling_views(siblings);
         if let Some((id, revision, before, lsp_range)) = pending {
             self.lsp_coordinator.record_edit(
                 id,
@@ -27043,7 +27056,7 @@ impl Editor {
         render_buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
-        let mut siblings = self.sibling_views();
+        let mut siblings = self.track_views(FollowEdits::Siblings);
         let Some(replayed) =
             self.current_buffer_mut()
                 .replay_observing(direction, |edit, before, after| {
@@ -27065,7 +27078,7 @@ impl Editor {
             &replayed.transaction_id,
             direction == HistoryDirection::Redo,
         );
-        self.adjust_sibling_views(siblings);
+        self.adjust_views(siblings);
         #[cfg(feature = "helix")]
         if self.config.editing_model == crate::config::EditingModel::Helix {
             self.rebase_felix_views(&replayed.edits);
@@ -29328,7 +29341,7 @@ impl Editor {
             self.invalidate_workspace_paths(Path::new("."));
         }
 
-        let original_view = self.active_buffer_view();
+        let mut original_view = self.active_buffer_view();
         let mut changed = Vec::new();
         let mut renamed = Vec::new();
         let mut newly_opened = 0usize;
@@ -29353,6 +29366,7 @@ impl Editor {
             }
 
             self.apply_prepared_document(
+                &mut original_view,
                 index,
                 &document,
                 label,
@@ -29468,6 +29482,7 @@ impl Editor {
     /// The caller restores the originating view before any notification.
     fn apply_prepared_document(
         &mut self,
+        original_view: &mut ActiveBufferView,
         index: usize,
         document: &crate::lsp::PreparedWorkspaceDocument,
         label: &str,
@@ -29476,15 +29491,35 @@ impl Editor {
         if index != self.buffer_manager.active_index() {
             self.select_buffer_for_edit(index);
         }
+        let focused = self.current_buffer().id() == original_view.id;
+        let scope = if focused {
+            // Visiting another document first may have reset wrap and scroll state.
+            original_view.view.restore(self.window_mut());
+            FollowEdits::All {
+                inserting: self.is_insert(),
+            }
+        } else {
+            FollowEdits::Siblings
+        };
         let resume = self.pause_edit_transaction();
+        let mut views = self.track_views(scope);
         self.begin_transaction_with_origin(label, origin);
         for batch in &document.edit_batches {
             // Ranges in a protocol batch refer to the same pre-edit snapshot.
             for edit in batch.iter().rev() {
-                self.replace_scalars(edit.start, edit.end, &edit.new_text);
+                let (range, text) =
+                    self.current_buffer()
+                        .scalar_replacement(edit.start, edit.end, &edit.new_text);
+                self.replace_range_tracking(range, &text, views.as_mut());
             }
         }
         debug_assert_eq!(self.current_buffer().contents(), document.contents);
+        self.adjust_views(views);
+        if focused {
+            // Redo and the final focus restore must use the same mapped position.
+            self.check_bounds();
+            original_view.view = self.window().view();
+        }
         let id = self.commit_transaction_id();
         self.resume_insert_transaction(resume);
         id
@@ -45775,6 +45810,49 @@ while True:
     }
 
     #[tokio::test]
+    async fn workspace_edit_follows_import_through_undo_and_redo() {
+        let path = std::env::temp_dir().join("red-import.rs");
+        let mut editor = lsp_test_editor(vec![Buffer::new(
+            Some(path.to_string_lossy().into_owned()),
+            format!("{}    Style::default();\n", "\n".repeat(213)),
+        )]);
+        editor
+            .test_execute_production_action(Action::SetCursor(4, 213))
+            .await
+            .unwrap();
+        let before = editor.cursor_snapshot();
+        assert_eq!((before.x, before.y), (4, 213));
+        let after = CursorSnapshot::new(4, 214, before.vtop + 1);
+        let uri = editor.current_buffer().uri().unwrap().unwrap();
+        let revision = editor.current_buffer().revision();
+        editor
+            .test_execute_production_action(Action::ApplyLspWorkspaceEdit {
+                documents: vec![LspDocumentEdit {
+                    uri: uri.clone(),
+                    version: None,
+                    edits: vec![lsp_edit((0, 0), (0, 0), "use ratatui::style::Style;\n")],
+                }],
+                expected_revisions: vec![(uri, revision)],
+                command: None,
+                label: "import Style".into(),
+                source: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(editor.cursor_snapshot(), after);
+        editor
+            .test_execute_production_action(Action::Undo)
+            .await
+            .unwrap();
+        assert_eq!(editor.cursor_snapshot(), before);
+        editor
+            .test_execute_production_action(Action::Redo)
+            .await
+            .unwrap();
+        assert_eq!(editor.cursor_snapshot(), after);
+    }
+
+    #[tokio::test]
     async fn workspace_edit_applies_atomically_to_dirty_unicode_buffers() {
         let first_path = std::env::temp_dir().join("red workspace café #1.rs");
         let second_path = std::env::temp_dir().join("red workspace second.rs");
@@ -45788,6 +45866,11 @@ while True:
             "second value".to_string(),
         );
         let mut editor = lsp_test_editor(vec![first, second]);
+        editor.select_buffer(1);
+        editor
+            .test_execute_production_action(Action::SetCursor(2, 0))
+            .await
+            .unwrap();
         let first_uri = editor.buffer_manager[0].uri().unwrap().unwrap();
         let second_uri = editor.buffer_manager[1].uri().unwrap().unwrap();
         let revisions = vec![
@@ -45803,7 +45886,10 @@ while True:
             LspDocumentEdit {
                 uri: second_uri,
                 version: None,
-                edits: vec![lsp_edit((0, 7), (0, 12), "updated")],
+                edits: vec![
+                    lsp_edit((0, 0), (0, 0), "👋e\u{301}"),
+                    lsp_edit((0, 7), (0, 12), "updated"),
+                ],
             },
         ];
 
@@ -45819,7 +45905,12 @@ while True:
             .unwrap();
 
         assert_eq!(editor.buffer_manager[0].contents(), "dirty 👋 first\r\n");
-        assert_eq!(editor.buffer_manager[1].contents(), "second updated");
+        assert_eq!(
+            editor.buffer_manager[1].contents(),
+            "👋e\u{301}second updated"
+        );
+        assert_eq!(editor.buffer_manager.active_index(), 1);
+        assert_eq!(editor.test_cursor_x(), 4);
         assert!(editor.buffer_manager[0].is_dirty());
         assert!(editor.buffer_manager[1].is_dirty());
         assert!(matches!(
