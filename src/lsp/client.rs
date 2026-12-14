@@ -2598,6 +2598,7 @@ mod test {
         assert_eq!(code_action.method, "textDocument/codeAction");
         assert_eq!(code_action.params["textDocument"]["uri"], uri);
         assert_eq!(code_action.params["range"], json!(range));
+        assert_eq!(code_action.params["context"]["triggerKind"], 1);
         assert_eq!(
             code_action.params["context"]["diagnostics"][0]["message"],
             "example diagnostic"

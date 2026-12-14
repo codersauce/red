@@ -353,6 +353,16 @@ fn document_position_params(file: &str, x: usize, y: usize) -> Result<Value, Lsp
     }))
 }
 
+fn code_action_params(uri: &str, range: &Range, diagnostics: &[Diagnostic]) -> Value {
+    // Some servers only search for imports when the user explicitly requests code actions.
+    const INVOKED: u8 = 1;
+    json!({
+        "textDocument": { "uri": uri },
+        "range": range,
+        "context": { "diagnostics": diagnostics, "triggerKind": INVOKED },
+    })
+}
+
 #[async_trait::async_trait]
 /// Editor-facing abstraction over one or more language-server processes.
 ///
@@ -529,11 +539,7 @@ pub trait LspClient: std::any::Any + Send {
         self.send_request_for_file(
             file,
             "textDocument/codeAction",
-            json!({
-                "textDocument": { "uri": file_uri(file)? },
-                "range": range,
-                "context": { "diagnostics": diagnostics },
-            }),
+            code_action_params(&file_uri(file)?, &range, &diagnostics),
             false,
         )
         .await

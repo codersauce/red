@@ -1279,18 +1279,14 @@ impl LspClient for LspManager {
         let mut ids = Vec::new();
         let mut first_error = None;
         for key in self.request_sources_for_file(file, "textDocument/codeAction") {
-            let context = diagnostics
+            let source_diagnostics = diagnostics
                 .iter()
                 .find(|(source, _)| source == &key)
-                .map(|(_, diagnostics)| diagnostics.clone())
+                .map(|(_, diagnostics)| diagnostics.as_slice())
                 .unwrap_or_default();
             let request = Request::new(
                 "textDocument/codeAction",
-                serde_json::json!({
-                    "textDocument": { "uri": uri },
-                    "range": range,
-                    "context": { "diagnostics": context },
-                }),
+                super::code_action_params(&uri, &range, source_diagnostics),
             );
             let id = request.id;
             let status = self
@@ -2744,6 +2740,7 @@ mod tests {
             };
             assert_eq!(request.id, ids[index]);
             assert_eq!(request.method, "textDocument/codeAction");
+            assert_eq!(request.params["context"]["triggerKind"], 1);
             assert_eq!(
                 request.params["context"]["diagnostics"][0]["message"],
                 format!("diagnostic-{index}")
