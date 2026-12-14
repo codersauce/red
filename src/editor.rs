@@ -2882,6 +2882,7 @@ struct PendingDocumentSymbols {
 
 #[derive(Debug, Clone)]
 struct PendingLspEdit {
+    started_at: Instant,
     save: Option<PendingLspFormatSave>,
     buffer_id: BufferId,
     revision: u64,
@@ -2894,6 +2895,7 @@ impl PendingLspEdit {
             buffer_id,
             revision,
             uri,
+            started_at: Instant::now(),
             save: None,
         }
     }
@@ -10059,6 +10061,13 @@ impl Editor {
                     break;
                 }
             }
+        }
+        // Give responses already in the queue a chance before falling back.
+        for id in self.expired_format_saves() {
+            if let Some(action) = self.expire_format_save(id).await {
+                self.execute(&action, buffer, runtime).await?;
+            }
+            needs_render = true;
         }
         for progress in pending_progress {
             self.dispatch_lsp_progress(progress, buffer, runtime)
@@ -47067,6 +47076,91 @@ while True:
         })
         .await
         .expect("formatted save should complete");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn format_on_save_times_out_during_initialize_and_ignores_late_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("slow.rs");
+        let buffer = Buffer::new(
+            Some(path.to_string_lossy().into_owned()),
+            "original\n".into(),
+        );
+        let (mut editor, _, release, _) = delayed_formatter_editor(root.path(), buffer);
+        editor.buffer_manager[0]
+            .replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "new ");
+        editor
+            .test_execute_production_action(Action::Save)
+            .await
+            .unwrap();
+        let id = *editor.pending_lsp_edit_requests.keys().next().unwrap();
+        assert!(!path.exists());
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while editor.pending_lsp_edit_requests.contains_key(&id) {
+                editor.test_service_background().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("save must not wait for the general LSP timeout");
+        std::fs::write(release, "release").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new original\n");
+        assert!(!editor.buffer_manager[0].is_dirty());
+        assert!(editor
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("saved unformatted"));
+
+        let response = ResponseMessage {
+            id,
+            result: serde_json::json!([{
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+                "newText": "late"
+            }]),
+            request: None,
+        };
+        assert!(editor.formatting_action(&response).is_none());
+        assert_eq!(editor.buffer_manager[0].contents(), "new original\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn format_on_save_respects_edits_and_a_second_write_while_pending() {
+        for save_again in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("edited.rs");
+            let buffer = Buffer::new(Some(path.to_string_lossy().into_owned()), "first\n".into());
+            let (mut editor, _, release, _) = delayed_formatter_editor(root.path(), buffer);
+            editor
+                .test_execute_production_action(Action::Save)
+                .await
+                .unwrap();
+            editor.buffer_manager[0]
+                .replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "second ");
+            if save_again {
+                editor
+                    .test_execute_production_action(Action::Save)
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "second first\n");
+            } else {
+                let edit = editor
+                    .pending_lsp_edit_requests
+                    .values_mut()
+                    .next()
+                    .unwrap();
+                edit.started_at -= Duration::from_secs(2);
+                editor.test_service_background().await.unwrap();
+                assert!(!path.exists());
+                assert!(editor.buffer_manager[0].is_dirty());
+            }
+            std::fs::write(release, "release").unwrap();
+            assert!(!editor.has_pending_format_save(editor.buffer_manager[0].id()));
+            assert_eq!(editor.buffer_manager[0].contents(), "second first\n");
+        }
     }
 
     #[cfg(unix)]

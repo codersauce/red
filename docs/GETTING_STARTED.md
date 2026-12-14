@@ -425,6 +425,11 @@ search, as in Vim; it can be remapped explicitly in your configuration.
 | `:commands` | Open the command palette |
 | `:messages` | Browse active notifications and recent messages |
 
+Red waits up to one second per automatic LSP formatting request. If the server
+takes longer, Red saves without formatting and shows a warning. If you edit
+during that wait, press `:w` again to save the newer text without formatting.
+Manual formatting with `Space f` still uses the normal language server timeout.
+
 When format-on-save is pending, `:wq` waits for the save to finish before
 exiting. If the save fails or the buffer changes during formatting, Red stays
 open so you can resolve it.

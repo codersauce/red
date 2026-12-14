@@ -6,6 +6,9 @@
 
 use super::*;
 
+// Bound the wait even when the server is still initializing.
+const FORMAT_ON_SAVE_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 struct SavePlan {
     warning: Option<String>,
@@ -151,6 +154,31 @@ impl Editor {
         )
     }
 
+    pub(super) fn expired_format_saves(&self) -> Vec<i64> {
+        let now = Instant::now();
+        self.pending_lsp_edit_requests
+            .iter()
+            .filter(|(_, edit)| {
+                edit.save.is_some() && now.duration_since(edit.started_at) >= FORMAT_ON_SAVE_TIMEOUT
+            })
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    pub(super) async fn expire_format_save(&mut self, id: i64) -> Option<Action> {
+        // Retire the continuation first. Servers may still reply after cancellation.
+        let pending = self.pending_lsp_edit_requests.remove(&id)?;
+        if let Some(index) = self.lsp_document_index(pending.buffer_id, &pending.uri) {
+            if let Some(file) = self.buffer_manager[index].file.as_deref() {
+                let _ = self.lsp.cancel_request_for_file(file, id).await;
+            }
+        }
+        self.failed_format_request(
+            pending,
+            crate::lsp::LspError::RequestTimeout(FORMAT_ON_SAVE_TIMEOUT),
+        )
+    }
+
     pub(super) fn failed_format_request(
         &mut self,
         pending: PendingLspEdit,
@@ -165,6 +193,10 @@ impl Editor {
             self.set_legacy_message(Some(warning.clone()));
             return pending.rollback(warning);
         }
+        self.set_legacy_message(Some(
+            "save cancelled: buffer changed during formatting".into(),
+        ));
+        self.finish_deferred_quit(pending.buffer_id, false);
         None
     }
 
@@ -675,7 +707,20 @@ impl Editor {
         save_as: Option<String>,
     ) -> anyhow::Result<FormatOnSaveRequest> {
         let buffer_id = self.current_buffer().id();
-        if self.has_pending_format_save(buffer_id) {
+        if let Some(edit) = self
+            .pending_lsp_edit_requests
+            .values()
+            .find(|edit| edit.buffer_id == buffer_id && edit.save.is_some())
+        {
+            // A new write can supersede a stale request, but never redirect Save As.
+            if save_as.is_none()
+                && !edit.is_save_as()
+                && edit.revision != self.current_buffer().revision()
+            {
+                return Ok(FormatOnSaveRequest::Save {
+                    warning: Some("saved unformatted: buffer changed during formatting".into()),
+                });
+            }
             self.set_legacy_message(Some(
                 "format-on-save is already pending for this buffer".to_string(),
             ));
