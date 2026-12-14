@@ -1,5 +1,5 @@
 schema_version = 1
-version = "0.16.0"
+version = "0.16.1"
 headline = "Explore types from documentation"
 summary = "In Red and Revide, press K twice to explore the types in a signature. You can also install a missing rust-analyzer from Messages and save unfinished code when formatting fails."
 website = "https://github.com/codersauce/red/releases/latest"
