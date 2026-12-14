@@ -1404,16 +1404,31 @@ pub struct WindowManager {
     presentation: WindowPresentation,
 }
 
-/// Track a document's ordered replacements against the view each sibling
+/// Commands place their own cursor. Workspace edits move the focused view
+/// with the text just like other windows showing the same buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowEdits {
+    Siblings,
+    All { inserting: bool },
+}
+
+impl FollowEdits {
+    fn includes(self, window: &Window, index: usize) -> bool {
+        window.buffer_index == index && (!window.active || self != Self::Siblings)
+    }
+}
+
+/// Track a document's ordered replacements against the view each window
 /// still displays. The rope snapshot shares its storage until text is changed.
-pub(crate) struct SiblingViews {
+pub(crate) struct TrackedViews {
+    scope: FollowEdits,
     before: ropey::Rope,
     edits: Vec<AppliedTextEdit>,
     tabs: crate::tab_stops::TabStops,
     heights: Vec<usize>,
 }
 
-impl SiblingViews {
+impl TrackedViews {
     pub(crate) fn observe(&mut self, edit: AppliedTextEdit, before: &str, after: &str) {
         if before.is_empty()
             || after.is_empty()
@@ -1467,9 +1482,14 @@ impl Window {
         }
     }
 
-    fn follow_edits(&mut self, views: &SiblingViews, buffer: &Buffer, height: usize) {
+    fn follow_edits(&mut self, views: &TrackedViews, buffer: &Buffer, height: usize) {
         let original = self.cursor_line();
-        let last_row = buffer.navigable_line_count().saturating_sub(1);
+        let inserting = self.active && matches!(views.scope, FollowEdits::All { inserting: true });
+        let last_row = if inserting {
+            buffer.len()
+        } else {
+            buffer.last_navigable_line()
+        };
         let row = if let Some(row) = views
             .shifted_line(original, buffer)
             .filter(|row| *row <= last_row)
@@ -1480,7 +1500,12 @@ impl Window {
             let row = pos.line.min(last_row);
             let text = buffer.get(row).unwrap_or_default();
             let line = trim_line_ending(&text);
-            let last = crate::unicode_utils::grapheme_len(line).saturating_sub(1);
+            let len = crate::unicode_utils::grapheme_len(line);
+            let last = if inserting {
+                len
+            } else {
+                len.saturating_sub(1)
+            };
             self.cx = char_to_grapheme(line, pos.character).min(last);
             if self.cursor_goal == CursorGoal::LineEnd {
                 self.cx = last;
@@ -1526,23 +1551,25 @@ impl Window {
 }
 
 impl WindowManager {
-    pub(crate) fn track_siblings(
+    pub(crate) fn track_views(
         &self,
         buffer: &Buffer,
+        scope: FollowEdits,
         tab_stops: impl FnOnce() -> crate::tab_stops::TabStops,
         height: impl Fn(&Window) -> usize,
-    ) -> Option<SiblingViews> {
-        if matches!(self.root, Split::Window(_)) {
+    ) -> Option<TrackedViews> {
+        if scope == FollowEdits::Siblings && matches!(self.root, Split::Window(_)) {
             return None;
         }
         let index = self.active_window()?.buffer_index;
         let heights = self
             .windows()
             .into_iter()
-            .filter(|w| !w.active && w.buffer_index == index)
+            .filter(|w| scope.includes(w, index))
             .map(height)
             .collect::<Vec<_>>();
-        (!heights.is_empty()).then(|| SiblingViews {
+        (!heights.is_empty()).then(|| TrackedViews {
+            scope,
             before: buffer.contents_snapshot(),
             edits: Vec::new(),
             tabs: tab_stops(),
@@ -1550,12 +1577,12 @@ impl WindowManager {
         })
     }
 
-    pub(crate) fn adjust_siblings(&mut self, buffer: &Buffer, views: SiblingViews) {
+    pub(crate) fn adjust_views(&mut self, buffer: &Buffer, views: TrackedViews) {
         let index = self.active_window().expect("focused window").buffer_index;
         for (window, &height) in self
             .windows_mut()
             .into_iter()
-            .filter(|w| !w.active && w.buffer_index == index)
+            .filter(|w| views.scope.includes(w, index))
             .zip(&views.heights)
         {
             window.follow_edits(&views, buffer, height);

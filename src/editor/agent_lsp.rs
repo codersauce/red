@@ -964,7 +964,7 @@ impl Editor {
             }
             targets.push((path, index));
         }
-        let view = self.active_buffer_view();
+        let mut view = self.active_buffer_view();
         let origin = EditOrigin::Agent {
             session_id: context.session.clone(),
             turn_id: self
@@ -987,8 +987,13 @@ impl Editor {
                 ));
                 self.buffer_manager.len() - 1
             });
-            let transaction =
-                self.apply_prepared_document(index, &document, "LSP rename", origin.clone());
+            let transaction = self.apply_prepared_document(
+                &mut view,
+                index,
+                &document,
+                "LSP rename",
+                origin.clone(),
+            );
             let edit = agent_changes::AgentEdit::new(document.original_contents, document.contents);
             changes.push(self.record_agent_edit(
                 &context.root,
