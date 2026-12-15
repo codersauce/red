@@ -1,5 +1,5 @@
 schema_version = 1
-version = "0.16.1"
+version = "0.16.2"
 headline = "More reliable code actions and cursor positioning"
 summary = "Red and Revide now keep your cursor on the same text when an import shifts the code. Completions show the new cursor position immediately, and Rust Glancer can suggest imports when you request code actions."
 website = "https://github.com/codersauce/red/releases/latest"

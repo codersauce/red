@@ -2,6 +2,18 @@
 
 All notable changes to Red are documented in this file.
 
+## [0.16.2](https://github.com/codersauce/red/compare/v0.16.1...v0.16.2)
+
+### Features
+
+- **lsp:** Advertise hover navigation to Rust Glancer ([#522](https://github.com/codersauce/red/issues/522)) ([466e29a](https://github.com/codersauce/red/commit/466e29ad2003a2ae019f6b2dc1bd18a5f5490f7f))
+
+### Bug Fixes
+
+- **neotree:** Restore the full tree after search navigation ([#521](https://github.com/codersauce/red/issues/521)) ([6254aa8](https://github.com/codersauce/red/commit/6254aa88cd9d97e4a274905e16318c0ec0507629))
+- **editor:** Keep wrapped context visible when jumping to the last line ([#520](https://github.com/codersauce/red/issues/520)) ([fa867c2](https://github.com/codersauce/red/commit/fa867c29df5d1f92c699852ae0b5f0766e7ca36b))
+- **packaging:** Update Scoop and Arch packages to v0.16.1 ([#519](https://github.com/codersauce/red/issues/519)) ([3a5fa51](https://github.com/codersauce/red/commit/3a5fa51a722074346bfbc7cee114310ac002e946))
+
 ## [0.16.1](https://github.com/codersauce/red/compare/v0.16.0...v0.16.1)
 
 ### Bug Fixes
