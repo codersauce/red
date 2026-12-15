@@ -219,7 +219,7 @@ function M.directory_changed(event)
     red.workspace.invalidate_paths(util.text(red.state.cwd, "."))
     M.request_directory(path)
     M.schedule_git_refresh()
-    if red.state.search_query ~= "" then
+    if red.text.trim(red.state.search_query) ~= "" then
         M.run_tree_search()
     end
 end
@@ -303,19 +303,20 @@ function M.tree_path_for_file(file, cwd)
     return util.text(paths.tree_path(file, cwd), "")
 end
 
-function M.start_reveal(tree_path)
-    if not M.prepare_reveal(tree_path) then
+function M.start_reveal(tree_path, target_kind)
+    if not M.prepare_reveal(tree_path, target_kind) then
         return
     end
     M.add_expanded(".")
     M.continue_reveal()
 end
 
-function M.prepare_reveal(tree_path)
+function M.prepare_reveal(tree_path, target_kind)
     local parts = paths.reveal_parts(tree_path)
     if util.length(parts) == 0 then
         return false
     end
+    red.state.reveal_kind = target_kind or "file"
     red.state.reveal_target = tree_path
     red.state.reveal_parts = parts
     red.state.reveal_index = 0
@@ -332,16 +333,18 @@ function M.continue_reveal()
         return
     end
     local kind = "directory"
-    if index == #parts - 1 then
-        kind = "file"
+    local final = index == #parts - 1
+    if final then
+        kind = red.state.reveal_kind
     end
     local child = M.find_child(M.children_for(parent), parts[index + 1], kind)
     if not util.present(child) then
+        red.ui.warn("Neo-tree could not reveal " .. red.state.reveal_target)
         M.clear_reveal()
         M.render()
         return
     end
-    if kind == "file" then
+    if final then
         local row_id = child.path
         M.clear_reveal()
         M.render()
@@ -448,7 +451,7 @@ function M.render()
     if not red.state.created then
         return
     end
-    if red.state.search_query ~= "" then
+    if red.text.trim(red.state.search_query) ~= "" then
         red.tree.update_directory(
             "neotree",
             util.text(red.state.cwd, "."),

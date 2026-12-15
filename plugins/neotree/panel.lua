@@ -191,15 +191,12 @@ function M.close()
     if not red.state.created then
         return
     end
-    M.cancel_pending_tree_search()
+    M.reset_tree_search()
+    M.clear_reveal()
     for _, watch in ipairs(red.state.watches) do
         red.workspace.unwatch(watch.id)
     end
     red.state.watches = red.array()
-    red.state.search_mode = ""
-    red.state.search_query = ""
-    red.state.search_children = red.array()
-    red.state.search_matches = red.array()
     red.ui.close_panel("neotree")
     red.ui.focus_editor()
     red.state.created = false
@@ -241,7 +238,7 @@ function M.panel_event(_, event)
         return
     end
     if event.action == "/" or event.action == "D" or event.action == "f" then
-        M.begin_tree_search(event.action)
+        M.begin_tree_search(event.action, event.row)
         return
     end
     if event.action == "Ctrl-x" then
@@ -256,20 +253,8 @@ function M.panel_event(_, event)
         M.clear_tree_search()
         return
     end
-    if event.action == "search_keep" then
-        red.state.search_persistent = true
-        red.ui.keep_panel_search("neotree")
-        return
-    end
-    if event.action == "search_submit" or event.action == "search_reveal" then
-        if event.action == "search_submit" and red.state.search_persistent then
-            red.ui.keep_panel_search("neotree")
-            return
-        end
-        if util.present(event.row) then
-            local row = event.row
-            M.finish_tree_search(row, event.action == "search_reveal")
-        end
+    if event.action == "search_keep" or event.action == "search_submit" or event.action == "search_reveal" then
+        M.finish_tree_search(event)
         return
     end
     if event.action == "search_move" then
