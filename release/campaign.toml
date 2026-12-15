@@ -1,36 +1,36 @@
 schema_version = 1
 version = "0.16.2"
-headline = "More reliable code actions and cursor positioning"
-summary = "Red and Revide now keep your cursor on the same text when an import shifts the code. Completions show the new cursor position immediately, and Rust Glancer can suggest imports when you request code actions."
+headline = "Find a folder without losing your place"
+summary = "In Red and Revide, Neo-tree brings back the surrounding files when you finish a search. Jumps to the last line keep wrapped text in view, and compatible Rust Glancer builds can show named type links in hover documentation."
 website = "https://github.com/codersauce/red/releases/latest"
 
-x_post = """{launch}. Add an import without losing your place. Red and Revide keep the cursor on your code, show it immediately after a completion and let Rust Glancer find missing imports when you request code actions.
+x_post = """{launch}. Press D in Neo-tree to find a folder, then Enter to see it alongside its neighbors. Esc returns you to where you started. This patch also improves jumps in wrapped files and Rust Glancer hover navigation.
 
 {url}"""
-bluesky_post = """{launch}. Red and Revide keep your cursor on the same text after adding an import, update it immediately after completions and let Rust Glancer suggest imports when you open code actions.
+bluesky_post = """{launch}. Find a folder with D in Neo-tree and press Enter to see its neighbors. Esc restores the previous selection. This patch also improves jumps in wrapped files and Rust Glancer hover navigation.
 
 {url}"""
 
 [[stories]]
-id = "rust-import-actions"
-title = "Find missing imports with Rust Glancer"
-summary = "Open code actions on an unresolved name. Red now tells the language server you requested actions explicitly, so Rust Glancer can look for imports instead of returning an empty list."
+id = "neotree-search"
+title = "Jump to a folder in Neo-tree"
+summary = "Press D to find a folder or / to search files and folders. Enter on a folder reveals it in the full tree. Esc restores the previous selection and expanded folders. Use f to keep a filter and Ctrl-x to clear it."
 status = "improved"
-pull_requests = [517]
+pull_requests = [521]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "workspace-edit-cursor"
-title = "Keep your place when applying code actions"
-summary = "When an edit adds lines above the cursor, the cursor and view follow the original text. Adding an import no longer leaves you on the previous line."
+id = "wrapped-last-line"
+title = "Keep wrapped lines in view at the end of a file"
+summary = "With wrapping enabled, press G or use :$ to jump to the last line. Short final lines now appear with the preceding text above them instead of leaving most of the window blank."
 status = "improved"
-pull_requests = [515]
+pull_requests = [520]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "completion-cursor"
-title = "See the cursor move as soon as you accept a completion"
-summary = "Accept a suggestion and the cursor appears at the new insertion point immediately. You no longer need another keystroke to see where typing will continue."
+id = "glancer-hover-navigation"
+title = "Follow named types with Rust Glancer"
+summary = "With a Rust Glancer build that supports hover actions, press K twice to focus documentation. Select a type and press Enter to jump to its definition. Ctrl-o takes you back."
 status = "improved"
-pull_requests = [516]
+pull_requests = [522]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
