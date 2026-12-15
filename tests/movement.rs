@@ -2086,6 +2086,26 @@ async fn test_scrolling_clamps_to_last_real_line() {
 }
 
 #[tokio::test]
+async fn last_line_jumps_keep_wrapped_context_above_the_cursor() {
+    for keys in ["G", "86G"] {
+        // Three wrapped lines fill the nine rows above the destination.
+        let paragraph = format!("{}\n", "x".repeat(105));
+        let contents = format!("{}end\n", paragraph.repeat(85));
+        let mut harness = EditorHarness::with_config_and_size(
+            Buffer::new(None, contents),
+            default_key_config(),
+            48,
+            12,
+        );
+
+        type_normal_keys(&mut harness, keys).await;
+
+        assert_eq!(harness.buffer_line(), 85);
+        assert_eq!(harness.render_cursor_position().unwrap().1, 9, "{keys}");
+    }
+}
+
+#[tokio::test]
 async fn test_wrapped_move_to_bottom_reaches_visible_last_line() {
     let mut harness = wrapped_long_line_harness(86);
 
