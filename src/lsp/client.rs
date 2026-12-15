@@ -1436,7 +1436,9 @@ impl LspClient for RealLspClient {
                 .unwrap_or(serde_json::Value::Null),
         );
 
-        if super::workspace_settings::is_rust_analyzer(&self.config) {
+        if super::workspace_settings::is_rust_analyzer(&self.config)
+            || super::workspace_settings::is_rust_glancer(&self.config)
+        {
             let experimental = initialize_params
                 .capabilities
                 .experimental
@@ -2311,6 +2313,50 @@ mod test {
         ];
         for body in invalid {
             assert!(process_lsp_message(&body, &response_tx).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_advertises_hover_navigation_only_to_compatible_rust_servers() {
+        let root = std::env::current_dir().unwrap();
+        let absolute = root.join("rust-glancer.exe");
+        let commands = json!({"commands": ["rust-analyzer.gotoLocation"]});
+        for (command, args, advertise) in [
+            ("rust-analyzer", vec![], true),
+            ("rust-glancer", vec!["lsp"], true),
+            (absolute.to_str().unwrap(), vec!["lsp"], true),
+            ("Rust-Glancer.EXE", vec!["lsp"], cfg!(windows)),
+            (
+                "rustup",
+                vec!["run", "stable", "--", "rust-glancer", "lsp"],
+                true,
+            ),
+            (
+                "rustup",
+                vec!["run", "stable", "other", "rust-glancer"],
+                false,
+            ),
+            ("custom-rust-lsp", vec!["rust-glancer"], false),
+        ] {
+            let mut config = default_language_servers().remove("rust").unwrap();
+            config.command = command.to_owned();
+            config.args = args.into_iter().map(str::to_owned).collect();
+            let (request_tx, mut requests) = mpsc::channel(1);
+            let (_responses, response_rx) = mpsc::channel(1);
+            let mut client =
+                RealLspClient::with_test_channels(request_tx, response_rx, config, root.clone());
+            client.initialize().await.unwrap();
+            let Some(OutboundMessage::Request(initialize)) = requests.recv().await else {
+                panic!("expected an LSP initialize request");
+            };
+            let experimental = &initialize.params["capabilities"]["experimental"];
+            assert_eq!(experimental["hoverActions"], true);
+            assert_eq!(
+                experimental.get("commands"),
+                advertise.then_some(&commands),
+                "{command} {:?}",
+                client.config.args,
+            );
         }
     }
 

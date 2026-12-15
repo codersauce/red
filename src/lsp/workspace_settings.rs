@@ -121,7 +121,6 @@ pub(super) fn apply_fast_startup_defaults(config: &mut LanguageServerConfig, lan
     );
 }
 
-/// Recognize direct and rustup launches without guessing what arbitrary wrappers run.
 fn apply_lua_library(settings: &mut Value, path: std::path::PathBuf) {
     let Some(root) = settings.as_object_mut() else {
         return;
@@ -151,6 +150,15 @@ fn apply_lua_library(settings: &mut Value, path: std::path::PathBuf) {
 }
 
 pub(super) fn is_rust_analyzer(config: &LanguageServerConfig) -> bool {
+    launches(config, &["rust-analyzer", "rust-analyzer.exe"])
+}
+
+pub(super) fn is_rust_glancer(config: &LanguageServerConfig) -> bool {
+    launches(config, &["rust-glancer", "rust-glancer.exe"])
+}
+
+/// Recognize direct and rustup launches without guessing what arbitrary wrappers run.
+fn launches(config: &LanguageServerConfig, names: &[&str]) -> bool {
     fn executable_name(command: &str) -> Option<&str> {
         Path::new(command).file_name()?.to_str()
     }
@@ -176,7 +184,7 @@ pub(super) fn is_rust_analyzer(config: &LanguageServerConfig) -> bool {
         }
         executable => executable,
     };
-    executable.is_some_and(|name| matches_name(name, &["rust-analyzer", "rust-analyzer.exe"]))
+    executable.is_some_and(|name| matches_name(name, names))
 }
 
 fn find_settings_file(workspace_root: &Path) -> Option<PathBuf> {
