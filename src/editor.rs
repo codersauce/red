@@ -1866,7 +1866,7 @@ pub struct Editor {
     /// Incremented after full renders so event handling can avoid duplicate frames.
     render_generation: u64,
 
-    /// Picker callbacks may enqueue navigation that must commit before the next input event.
+    /// Plugin callbacks may change the input target before the next queued key.
     service_background_before_next_input: bool,
 
     /// Paused action tails belonging to asynchronous RPC commands.
@@ -22241,6 +22241,23 @@ impl Editor {
                     timer_stats::log_timer_stats();
                 }
                 Action::NotifyPlugins(method, params) => {
+                    // Apply the prompt transition before a queued query character
+                    // can run as a tree command (for example, "r" for rename).
+                    if method == "panel:event:neotree"
+                        && matches!(
+                            params["action"].as_str(),
+                            Some(
+                                "/" | "D"
+                                    | "f"
+                                    | "search_submit"
+                                    | "search_cancel"
+                                    | "search_keep"
+                                    | "search_reveal"
+                            )
+                        )
+                    {
+                        self.service_background_before_next_input = true;
+                    }
                     if method == "panel:event:agent-conversation" {
                         match params["action"].as_str() {
                             Some("agent_follow") => self.toggle_agent_follow(),
@@ -50488,6 +50505,42 @@ while True:
         }
 
         assert_eq!(editor.current_buffer().contents(), "xxhello");
+    }
+
+    #[tokio::test]
+    async fn neotree_search_captures_the_next_queued_key() {
+        drain_plugin_requests();
+        let mut editor = test_editor(80, 24);
+        let mut buffer = RenderBuffer::new(80, 24, &Style::default());
+        let mut runtime = Runtime::new();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
+        editor
+            .panel_manager
+            .create_panel("neotree".into(), plugin::PanelConfig::default());
+        editor.panel_manager.focus_panel("neotree");
+        editor
+            .process_editor_event(
+                Event::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)),
+                &mut buffer,
+                &mut runtime,
+                EventRenderMode::CoalescedNavigation,
+            )
+            .await
+            .unwrap();
+        if std::mem::take(&mut editor.service_background_before_next_input) {
+            editor
+                .service_background(&mut buffer, &mut runtime)
+                .await
+                .unwrap();
+        }
+        let key = Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        let Some(KeyAction::Multiple(actions)) = editor.handle_event(&key).unwrap() else {
+            panic!("expected search input");
+        };
+        assert!(
+            matches!(actions.first(), Some(Action::NotifyPlugins(_, payload))
+            if payload["action"] == "search_query" && payload["text"] == "r")
+        );
     }
 
     #[test]

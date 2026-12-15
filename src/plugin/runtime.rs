@@ -19294,6 +19294,10 @@ mod tests {
             }
             _ => panic!("expected inline Neo-tree search"),
         }
+        assert!(matches!(
+            ACTION_DISPATCHER.recv_request(),
+            PluginRequest::UpdatePanelSearch { status, .. } if status.contains("Esc")
+        ));
 
         runtime
             .notify(
@@ -19450,7 +19454,7 @@ mod tests {
         runtime
             .notify(
                 "panel:event:neotree",
-                serde_json::json!({"action":"/", "row":null}),
+                serde_json::json!({"action":"/", "row":{"id":"."}}),
             )
             .await
             .unwrap();
@@ -19509,16 +19513,138 @@ mod tests {
             matches!(ACTION_DISPATCHER.recv_request(), PluginRequest::SelectPanelRow { row_id, .. } if row_id == first_file.id)
         );
         runtime
-            .notify(
-                "panel:event:neotree",
-                serde_json::json!({"action":"search_cancel", "row":null}),
-            )
+            .notify("panel:event:neotree", json!({"action":"search_keep"}))
             .await
             .unwrap();
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
-            PluginRequest::ClosePanelSearch { .. }
+            PluginRequest::KeepPanelSearch { .. }
         ));
+        runtime
+            .notify("panel:event:neotree", json!({"action":"Ctrl-x"}))
+            .await
+            .unwrap();
+        let events = drain_collect();
+        assert!(matches!(
+            events.first(),
+            Some(PluginRequest::ClosePanelSearch { .. })
+        ));
+        assert!(
+            matches!(events.last(), Some(PluginRequest::SelectPanelRow { row_id, .. }) if row_id == ".")
+        );
+    }
+
+    #[tokio::test]
+    async fn neotree_search_reveals_real_siblings_and_restores_the_original_row() {
+        drain_requests();
+        let mut runtime = Runtime::new();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
+        runtime.execute_command("NeoTree").await.unwrap();
+        let listing = |expected: &str| {
+            drain_collect()
+                .into_iter()
+                .find_map(|r| match r {
+                    PluginRequest::ListDirectory { path, request_id } if path == expected => {
+                        Some(request_id)
+                    }
+                    _ => None,
+                })
+                .expect("expected an ordinary directory listing")
+        };
+        let src = json!({"name":"src","path":"./src","kind":"directory"});
+        let readme = json!({"name":"README","path":"./README","kind":"file","id":"./README"});
+        runtime
+            .resolve_request(listing("."), json!({"path":".","entries":[src,readme]}))
+            .await
+            .unwrap();
+        drain_requests();
+        let folder = json!({"name":"widgets","path":"./src/widgets","kind":"directory","id":"./src/widgets"});
+        let file = json!({"name":"widget.rs","path":"./src/widget.rs","kind":"file","id":"./src/widget.rs"});
+        let topic = "panel:event:neotree";
+        for (action, target) in [
+            ("search_submit", &folder),
+            ("search_reveal", &file),
+            ("search_submit", &file),
+        ] {
+            runtime
+                .notify(topic, json!({"action":"/","row":readme}))
+                .await
+                .unwrap();
+            runtime
+                .notify(topic, json!({"action":"search_query","text":"widget"}))
+                .await
+                .unwrap();
+            drain_requests();
+            runtime
+                .notify(topic, json!({"action":action,"row":readme}))
+                .await
+                .unwrap();
+            assert!(drain_collect().is_empty(), "ignore Enter during debounce");
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            notify_due_timers(&mut runtime).await;
+            let PluginRequest::SearchWorkspacePaths { request_id, .. } =
+                ACTION_DISPATCHER.recv_request()
+            else {
+                panic!("expected path search");
+            };
+            runtime.resolve_request(request_id, json!({
+                "query":"widget","directories_only":false,"total":2,"truncated":false,
+                "children":[{"path":".","entries":[src]},{"path":"./src","entries":[folder,file]}],
+                "expanded":[".","./src"],"matches":[{"path":folder["path"],"ranges":[]},{"path":file["path"],"ranges":[]}]
+            })).await.unwrap();
+            drain_requests();
+            runtime
+                .notify(topic, json!({"action":action,"row":target}))
+                .await
+                .unwrap();
+            if action == "search_submit" && target["kind"] == "file" {
+                let events = drain_collect();
+                assert!(events.iter().any(|r| matches!(r, PluginRequest::OpenLocation {location,..} if location.path == "./src/widget.rs")));
+                assert!(events
+                    .iter()
+                    .any(|r| matches!(r, PluginRequest::ClosePanel { .. })));
+                break;
+            }
+            assert!(matches!(
+                ACTION_DISPATCHER.recv_request(),
+                PluginRequest::ClosePanelSearch { .. }
+            ));
+            if target["kind"] == "directory" {
+                runtime
+                    .resolve_request(
+                        listing("./src"),
+                        json!({"path":"./src","entries":[folder,file,
+                            {"name":"other.rs","path":"./src/other.rs","kind":"file"}
+                        ]}),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let events = drain_collect();
+            assert!(events.iter().any(|r| matches!(r, PluginRequest::UpdatePanel { rows, .. }
+                if rows.iter().any(|row| row.id == "./README") && rows.iter().any(|row| row.id == "./src/other.rs"))));
+            assert!(
+                matches!(events.last(), Some(PluginRequest::SelectPanelRow { row_id, .. }) if row_id == target["path"].as_str().unwrap())
+            );
+
+            runtime
+                .notify(topic, json!({"action":"/","row":target}))
+                .await
+                .unwrap();
+            runtime
+                .notify(topic, json!({"action":"search_query","text":"other"}))
+                .await
+                .unwrap();
+            drain_requests();
+            runtime
+                .notify(topic, json!({"action":"search_cancel","row":readme}))
+                .await
+                .unwrap();
+            let events = drain_collect();
+            assert!(
+                matches!(events.last(), Some(PluginRequest::SelectPanelRow { row_id, .. }) if row_id == target["id"].as_str().unwrap())
+            );
+        }
     }
 
     #[tokio::test]
@@ -19539,6 +19665,10 @@ mod tests {
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
             PluginRequest::OpenPanelSearch { prefix, .. } if prefix == "D"
+        ));
+        assert!(matches!(
+            ACTION_DISPATCHER.recv_request(),
+            PluginRequest::UpdatePanelSearch { status, .. } if status.contains("Esc")
         ));
         runtime
             .notify(
@@ -19567,6 +19697,14 @@ mod tests {
             ACTION_DISPATCHER.recv_request(),
             PluginRequest::OpenPanelSearch { prefix, .. } if prefix == "f"
         ));
+        runtime
+            .notify(
+                "panel:event:neotree",
+                json!({"action":"search_query","text":"src"}),
+            )
+            .await
+            .unwrap();
+        drain_requests();
         runtime
             .notify(
                 "panel:event:neotree",

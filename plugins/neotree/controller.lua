@@ -41,6 +41,7 @@ function M.initial_state()
         pending_parent = ".",
         select_created_file = false,
         reveal_target = "",
+        reveal_kind = "file",
         reveal_parts = red.array(),
         reveal_index = 0,
         reveal_parent = ".",
@@ -51,6 +52,7 @@ function M.initial_state()
         search_children = red.array(),
         search_expanded = { "." },
         search_matches = red.array(),
+        search_saved_row = "",
         search_saved_expanded = red.array(),
         search_persistent = false,
     }

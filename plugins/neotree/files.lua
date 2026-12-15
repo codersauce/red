@@ -328,9 +328,12 @@ function M.show_help()
     red.ui.open_picker("Neo-tree keys", {
         {
             id = "search",
-            label = "/ / D / f / Ctrl-x  search / directories / filter / clear",
+            label = "/  find files and folders · D  find folders",
             kind = "Search",
         },
+        { id = "jump", label = "Enter  open file or focus folder · Esc  restore tree", kind = "Search" },
+        { id = "reveal", label = "Ctrl-Enter  reveal without opening", kind = "Search" },
+        { id = "filter", label = "f / Shift-Enter  keep filter · Ctrl-x  clear", kind = "Search" },
         { id = "select", label = "Tab  toggle selection", kind = "Selection" },
         { id = "create", label = "a / A  create file / directory", kind = "Create" },
         { id = "rename", label = "r / b  rename / rename basename", kind = "Rename" },
