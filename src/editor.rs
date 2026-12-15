@@ -19767,17 +19767,8 @@ impl Editor {
                 self.render(buffer)?;
             }
             Action::MoveToBottom => {
-                let last_line = self.last_navigable_line();
-                let line_count = last_line + 1;
-                let viewport_height = self.vheight().max(1);
-                if line_count > viewport_height {
-                    let focused = self.window_mut();
-                    focused.cy = viewport_height - 1;
-                    focused.vtop = line_count - viewport_height;
-                    self.render(buffer)?;
-                } else {
-                    self.window_mut().cy = last_line;
-                }
+                self.reveal_cursor_destination(self.last_navigable_line());
+                self.render(buffer)?;
             }
             Action::DeleteLineAt(y) => {
                 let end = if *y < self.current_buffer().len() {
@@ -20203,7 +20194,13 @@ impl Editor {
                     }
                 }
                 Action::GoToLine(line) => {
-                    self.position_at_line(*line, GoToLinePosition::Center);
+                    let last_line = self.last_navigable_line();
+                    // GoToLine takes a one-based line number, including counted G.
+                    if *line > last_line {
+                        self.reveal_cursor_destination(last_line);
+                    } else {
+                        self.position_at_line(*line, GoToLinePosition::Center);
+                    }
                     #[cfg(feature = "helix")]
                     self.sync_felix_host_jump();
                     self.render(buffer)?;
