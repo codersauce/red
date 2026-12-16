@@ -37,6 +37,9 @@ use std::collections::VecDeque;
 struct Options {
     #[command(flatten)]
     desktop: settings::Overrides,
+    /// Request lower-latency presentation for this launch. May cause screen tearing.
+    #[arg(long)]
+    no_vsync: bool,
     /// Handle paths as a desktop launch.
     #[arg(long = "desktop")]
     desktop_launch: bool,
@@ -58,6 +61,17 @@ struct Options {
     root: Option<String>,
     files: Vec<String>,
 }
+fn gpu_options(no_vsync: bool) -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut config = eframe::egui_wgpu::WgpuConfiguration {
+        desired_maximum_frame_latency: Some(1),
+        ..Default::default()
+    };
+    if no_vsync {
+        config.present_mode = wgpu::PresentMode::AutoNoVsync;
+    }
+    config
+}
+
 fn window_icon() -> IconData {
     // eframe also replaces the running Dock icon. Keep its margins identical
     // to the ICNS that Finder uses before the app has launched.
@@ -161,10 +175,7 @@ fn main() -> eframe::Result {
         .first()
         .map_or_else(|| "Revide".to_owned(), |p| format!("{p} — Revide"));
     let options = eframe::NativeOptions {
-        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-            desired_maximum_frame_latency: Some(1),
-            ..Default::default()
-        },
+        wgpu_options: gpu_options(opts.no_vsync),
         centered: cfg!(windows) && !eframe::storage_dir("Revide").is_some_and(|p| p.exists()),
         viewport: ViewportBuilder::default()
             .with_inner_size([1100., 740.])
@@ -828,6 +839,18 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsynchronized_presentation_is_opt_in_and_keeps_the_queue_limit() {
+        for (args, mode) in [
+            (vec!["revide"], wgpu::PresentMode::AutoVsync),
+            (vec!["revide", "--no-vsync"], wgpu::PresentMode::AutoNoVsync),
+        ] {
+            let options = gpu_options(Options::parse_from(args).no_vsync);
+            assert_eq!(options.present_mode, mode);
+            assert_eq!(options.desired_maximum_frame_latency, Some(1));
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

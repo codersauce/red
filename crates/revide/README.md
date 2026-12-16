@@ -150,6 +150,10 @@ vfx_mode = ["railgun", "ripple"]
 
 - Save either file to apply desktop changes within about 400 ms. A bad edit shows an error and retains the last working settings. Fix the file and save again. Unrelated Red settings follow Red's usual startup rules.
 - Set `option_as_alt = false` to enter native macOS Option characters and accents. This also disables Option-letter shortcuts such as ⌥A.
+- Vertical sync is on by default. To try lower presentation latency for one
+  launch, run `./target/release/revide --no-vsync src/main.rs`. The backend
+  may fall back to synchronized presentation. Watch for tearing during
+  fast scrolling. Launch again without the flag to restore the default.
 - Set `motion = false` or pass `--no-motion` to suppress cursor animation, blinking, particles and animated scrolling. The system reduced-motion preference also takes precedence.
 - The font falls back to installed system families. Font size defaults to 16 points (8–64) and padding to 6 points (0–48). Install a Nerd Font for the full icon set.
 
