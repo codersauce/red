@@ -45,6 +45,27 @@ its HTML report apply at commit `99cb7aae`. Use the sources and README from
 that commit to repeat it. The current harness accepts only `product-*` names.
 Keep these results separate from the original control and direct experiment.
 
+### Compare presentation timing
+
+Use a separate directory for each run with the same input script. These
+commands each reserve the foreground once. The second run requests
+unsynchronized presentation for that launch. The actual Metal layer flag
+is in the `L` record and the `display_sync` column.
+
+```fish
+python3 $lab/product.py --foreground --out "$results/sync" product-motion
+python3 $lab/product.py --foreground --no-vsync --out "$results/unsynced" product-motion
+python3 $lab/compare.py --out "$results/compare.csv" "$results/sync/product-motion.log" "$results/unsynced/product-motion.log"
+```
+
+The comparison checks the sequence, routes and presentation callbacks, then
+matches each displayed revision to its drawable acquisition. A `YIELD` marks
+an animation redraw that waited for editor output. A stale group had at least
+one older scene submitted after its result was available. Check the actual
+dispatch gap too. The script sends keys synchronously on the main thread,
+so presentation stalls can delay the next input. Acquisition and display
+waits measure different portions of the total. Stage percentiles do not add.
+
 ## Reproduce the minimal client comparison
 
 Run from the root of the performance worktree on Apple Silicon with a working

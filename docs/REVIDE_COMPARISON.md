@@ -191,3 +191,49 @@ runs with multiple changes and variable machine load. It does not isolate
 the contribution of each change. Typing p95 remains above the 16.7 ms
 target. A useful next comparison would vary animation pacing alone and
 measure rapid scroll latency and distinct frames presented together.
+
+## Rapid scroll and Metal presentation
+
+The earlier motion-enabled run submitted a stale frame on 60 of 60 rapid
+scroll steps. In 58 cases the old scene had already been built by the time
+Red finished the key. The host now gives a dispatched key up to 4 ms from
+the first press before drawing an unchanged animation frame. It only defers
+a root redraw while animation is active, the UI has no older queued events
+and the bridge has no output ready. Red can wake the UI sooner. Eframe owns
+the fallback deadline so the UI keeps processing events and a slow command
+cannot extend the deadline. Only actual draw passes acknowledge revisions.
+
+The next two focused runs used the same script and 1120 × 740 Metal
+drawable. Both processed all 509 keys in order through early dispatch. The
+baseline is the previous cycle's trace. Times are median / p95 milliseconds
+from AppKit dispatch until the first Metal presentation with the update.
+
+| Input | Previous | Updated, VSync on | Updated, VSync off |
+| --- | ---: | ---: | ---: |
+| Rapid scrolling | 40.14 / 40.42 | 27.68 / 33.29 | 14.64 / 26.70 |
+| Steady scrolling | 27.35 / 40.19 | 29.12 / 39.91 | 23.37 / 30.37 |
+| Horizontal movement | 23.80 / 35.59 | 28.28 / 40.18 | 17.49 / 26.65 |
+| Typing | 17.28 / 23.45 | 23.48 / 33.27 | 20.12 / 27.98 |
+| Paced typing | 19.12 / 25.49 | 24.01 / 32.17 | 25.43 / 31.79 |
+| Eight-key burst | 34.30 / 37.33 | 39.90 / 45.70 | 36.16 / 44.20 |
+
+- **Rapid scrolling improved.** With VSync on, 45 of 60 timed steps yielded
+  an animation redraw. None submitted a stale scene after publication.
+  Median time waiting to acquire the updated frame's drawable fell from
+  6.21 to 0.03 ms. The median interval between dispatched inputs fell from
+  16.65 to 10.19 ms despite the same requested 8 ms delay.
+- **The presentation queue still matters.** The median time between Metal
+  submission and display during rapid scrolling was 21.83 ms with sync and
+  11.28 ms without it. Five of 60 steps in the unsynchronized run submitted
+  a stale frame. The experiment requested `AutoNoVsync` in the instrumented
+  build. The same mode is available for manual testing with `--no-vsync`.
+  Keep sync on by default until checking tearing and animation quality.
+- **Typing was slower in both new runs.** No measured typing event yielded
+  an animation redraw. Metal submission to display took 13.75 ms median
+  previously, 18.95 ms with sync and 16.18 ms without it. This accounts
+  for much of the difference. One run per condition cannot establish
+  causation or show a general speedup. None met the 16.7 ms typing p95
+  target. Repeat in alternating order with a fixed input schedule before
+  drawing conclusions about typing.
+
+See the [comparison commands](../tools/revide-lab/README.md#compare-presentation-timing).

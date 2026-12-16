@@ -154,6 +154,12 @@ def prepare():
         "                    self.retained = Some(rev);",
         "                    self.retained = Some(rev);\n                    self.probe_seq = frame.probe_seq;",
     )
+    patch(
+        src / "host.rs",
+        "self.native.user_event(el, retry);",
+        """std::io::Write::write_all(&mut std::io::stderr(), format!("YIELD {:.9}\\n",crate::probe::now()).as_bytes()).unwrap();
+                    self.native.user_event(el, retry);""",
+    )
     # Capture the order of window events without writing pointer coordinates,
     # composition contents or raw keyboard data. A blocker lasts until redraw.
     patch(
@@ -343,7 +349,7 @@ def build(app):
     )
 
 
-def run(name, out, smoke):
+def run(name, out, smoke, no_vsync):
     if not name.startswith("product-"):
         raise ValueError("Use a product-... run name")
     path = out / (name + ".log")
@@ -384,9 +390,11 @@ def run(name, out, smoke):
             print(
                 f"BIN {EXE.stat().st_size} {time.monotonic():.9f}", file=f, flush=True
             )
-            motion_flags = [] if "motion" in name else ["--no-motion"]
+            flags = [] if "motion" in name else ["--no-motion"]
+            if no_vsync:
+                flags.append("--no-vsync")
             result = subprocess.run(
-                [EXE, *motion_flags, "--root", tmp, "bench.rs"],
+                [EXE, *flags, "--root", tmp, "bench.rs"],
                 cwd=home,
                 env=env,
                 stdout=f,
@@ -428,6 +436,11 @@ if __name__ == "__main__":
         action="store_true",
         help="Allow the scripted test to use the foreground window",
     )
+    parser.add_argument(
+        "--no-vsync",
+        action="store_true",
+        help="Request unsynchronized presentation in the disposable app only (may cause tearing)",
+    )
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--out", type=Path, default=TARGET / "lab/logs")
     parser.add_argument("names", nargs="*")
@@ -443,5 +456,7 @@ if __name__ == "__main__":
     if opts.names:
         opts.out.mkdir(exist_ok=True, parents=True)
         countdown(EXE, len(opts.names))
-        results = (run(name, opts.out, opts.smoke) for name in opts.names)
+        results = (
+            run(name, opts.out, opts.smoke, opts.no_vsync) for name in opts.names
+        )
         raise SystemExit(0 if all(results) else 1)

@@ -1,0 +1,155 @@
+"""Compare identical Revide product scripts, preserving each run's own timing."""
+
+import argparse
+import csv
+import os
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from analyze import analyze, pct, write
+
+
+def compare(path, label):
+    records = defaultdict(list)
+    for line in path.read_text(errors="replace").splitlines():
+        if fields := line.split():
+            records[fields[0]].append(fields[1:])
+    if not records["ROUTE"] or any(e[1] == "animation" for e in records["E"]):
+        raise ValueError("expected a scripted product log with ROUTE markers")
+    events, stats = analyze(path)
+    routes = records["ROUTE"]
+    if len(routes) != stats["keys"] or any(
+        int(seq) != i or route not in ("early", "fallback")
+        for i, (seq, route) in enumerate(routes, 1)
+    ):
+        raise ValueError("incomplete or unordered ROUTE markers")
+    script = [tuple(e[:5]) for e in records["E"]]
+    groups = {int(e[0]): (float(e[5]), int(e[4])) for e in records["E"]}
+
+    # Product draws are serial. P callbacks can arrive out of order. Match by
+    # draw number and check each submit falls between consecutive acquisitions.
+    # Keep skipped drawable slots and allow the trailing acquisitions validated
+    # by analyze(). Several commands can share their first visible frame.
+    acquisitions = [tuple(map(float, a)) for a in records["A"]]
+    yields = [float(t) for (t,) in records["YIELD"]]
+    sync = int(records["L"][0][3])
+    frames = sorted(
+        (float(d), int(seq), float(q), int(draw))
+        for draw, seq, q, d in records["P"]
+        if float(d) > 0 and int(seq) < 2**63
+    )
+    cases = defaultdict(list)
+    for row in events:
+        seq = row["seq"]
+        displayed, _, queued, draw = next(f for f in frames if f[1] >= seq)
+        start, end = acquisitions[draw]
+        if (
+            displayed != row["presented"]
+            or not start <= end <= queued
+            or (draw + 1 < len(acquisitions) and acquisitions[draw + 1][0] < queued)
+        ):
+            raise ValueError(f"ambiguous drawable for group {seq}")
+        t, size = groups[seq]
+        early = sum(route == "early" for _, route in routes[seq - size : seq])
+        row.update(
+            t=t,
+            size=size,
+            early=early,
+            acquire=(end - start) * 1000,
+            yielded=any(t <= when < queued for when in yields),
+        )
+        cases[row["case"]].append(row)
+
+    summaries = []
+    for case, rows in cases.items():
+        gaps = [(b["t"] - a["t"]) * 1000 for a, b in zip(rows, rows[1:])]
+        out = dict(
+            run=label,
+            case=case,
+            groups=len(rows),
+            display_sync=sync,
+            yielded_groups=sum(r["yielded"] for r in rows),
+            focused=sum(r["focus"] for r in rows),
+            early=sum(r["early"] for r in rows),
+            keys=sum(r["size"] for r in rows),
+            stale_groups=sum(r["stale"] > 0 for r in rows),
+            stale_frames=sum(r["stale"] for r in rows),
+            coalesced=sum(r["newer"] for r in rows),
+        )
+        for col in ("gap", "ready", "render_wait", "acquire", "metal", "visible"):
+            values = gaps if col == "gap" else [r[col] for r in rows]
+            for p in (50, 95):
+                out[f"{col}_p{p}"] = round(pct(values, p), 3)
+        summaries.append(out)
+    return script, summaries
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("logs", type=Path, nargs="+")
+    parser.add_argument(
+        "--out", "--csv", type=Path, help="CSV filename or - for stdout"
+    )
+    args = parser.parse_args()
+    logs = [p.resolve() for p in args.logs]
+    if len(set(logs)) < 2 or len(set(logs)) != len(logs):
+        parser.error("supply at least two distinct product logs")
+    if args.out and args.out.resolve() in logs:
+        parser.error("CSV output must not replace a log")
+    labels = [p.parent.name for p in logs]
+    if len(set(labels)) < len(labels):
+        common = os.path.commonpath(logs)
+        labels = [str(p.relative_to(common)) for p in logs]
+    data = []
+    previous = None
+    for path, label in zip(logs, labels):
+        try:
+            script, rows = compare(path, label)
+        except (
+            AssertionError,
+            OSError,
+            ValueError,
+            IndexError,
+            KeyError,
+            StopIteration,
+        ) as err:
+            parser.error(f"cannot validate {path}: {err}")
+        if previous is not None and script != previous:
+            parser.error(f"{path}: input sequence or workload differs")
+        previous = script
+        data.extend(rows)
+
+    if args.out == Path("-"):
+        writer = csv.DictWriter(sys.stdout, fieldnames=list(data[0]))
+        writer.writeheader()
+        writer.writerows(data)
+        return
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        write(args.out, data)
+
+    width = max(3, *map(len, labels))
+    print(
+        "Milliseconds p50/p95. Gap measures actual dispatch intervals. Stale counts groups."
+    )
+    print(
+        f"{'run':<{width}}  case      n  sync  focused   early   stale  merged         gap       ready     acquire       Metal     visible"
+    )
+    for case in dict.fromkeys(r["case"] for r in data):
+        for r in data:
+            if r["case"] != case:
+                continue
+            print(
+                f"{r['run']:<{width}}  {case:<7} {r['groups']:3}  {r['display_sync']:4} {r['focused']:7} "
+                f"{r['early']:3}/{r['keys']:<3}  {r['stale_groups']:5}  {r['coalesced']:6}",
+                end="",
+            )
+            for c in ("gap", "ready", "acquire", "metal", "visible"):
+                print(f"  {r[c+'_p50']:5.1f}/{r[c+'_p95']:4.1f}", end="")
+            print()
+
+
+if __name__ == "__main__":
+    main()
