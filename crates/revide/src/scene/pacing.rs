@@ -3,7 +3,7 @@ use eframe::egui::{Context, Id};
 use std::time::{Duration, Instant};
 
 // Aim for one sample per 120 Hz refresh. Slower displays keep their vsync.
-// The timer runs from the start of the paint pass, including time spent
+// The timer runs from the start of the root update, including time spent
 // preparing the grid and cursor, so they share one deadline.
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 120);
 
@@ -11,6 +11,7 @@ const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 120);
 struct Paint {
     start: Instant,
     scheduled: Duration,
+    animated: bool,
 }
 
 fn paint_id() -> Id {
@@ -21,29 +22,35 @@ pub(crate) fn begin(ctx: &Context) {
     let paint = Paint {
         start: Instant::now(),
         scheduled: Duration::MAX,
+        animated: false,
     };
     ctx.data_mut(|data| *data.get_temp_mut_or_default::<Option<Paint>>(paint_id()) = Some(paint));
 }
 
-/// Was the last editor paint animating? A long blink timer by itself
+/// Was the last editor paint animating? A blink deadline by itself
 /// must not turn an ordinary redraw into an animation opportunity.
 pub(crate) fn animating(ctx: &Context) -> bool {
     ctx.data(|data| {
         data.get_temp::<Option<Paint>>(paint_id())
             .flatten()
-            .is_some_and(|paint| paint.scheduled <= FRAME)
+            .is_some_and(|paint| paint.animated)
     })
 }
 
 pub(crate) fn animate(ctx: &Context) {
-    after(ctx, FRAME);
+    schedule(ctx, FRAME, true);
 }
 
 pub(crate) fn after(ctx: &Context, interval: Duration) {
+    schedule(ctx, interval, false);
+}
+
+fn schedule(ctx: &Context, interval: Duration, animated: bool) {
     let elapsed = ctx.data_mut(|data| {
         let Some(paint) = data.get_temp_mut_or_default::<Option<Paint>>(paint_id()) else {
             return Some(Duration::ZERO);
         };
+        paint.animated |= animated;
         // A scroll, a cursor trail and its particles can all draw on one pass.
         if interval >= paint.scheduled {
             return None;
@@ -67,6 +74,21 @@ fn delay(interval: Duration, elapsed: Duration, predicted: Duration) -> Duration
 mod tests {
     use super::*;
     use eframe::egui::{RawInput, ViewportId};
+
+    #[test]
+    fn a_near_blink_deadline_is_not_motion() {
+        let ctx = Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            begin(ctx);
+            after(ctx, Duration::from_millis(1));
+            assert!(!animating(ctx));
+            // Even when the earlier blink already scheduled the next frame.
+            animate(ctx);
+            assert!(animating(ctx));
+        });
+        let _ = ctx.run(Default::default(), begin);
+        assert!(!animating(&ctx));
+    }
 
     #[test]
     fn scroll_and_cursor_share_one_wake() {

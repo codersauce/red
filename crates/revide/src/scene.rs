@@ -111,7 +111,6 @@ impl Scene {
         self.scroll = None;
     }
     pub fn paint(&mut self, p: &Painter, g: &Grid, lines: &[Option<LinePatch>]) {
-        pacing::begin(p.ctx());
         let offset = self.scroll.as_ref().map_or(0., |scroll| {
             let elapsed = p.ctx().input(|i| (i.time - scroll.started).max(0.) as f32);
             scroll.distance * g.cell.y * (-elapsed * 32.).exp()

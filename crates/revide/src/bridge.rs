@@ -56,6 +56,7 @@ pub struct Frame {
     pub settings: Option<anyhow::Result<crate::settings::Settings>>,
     pub lines: BTreeMap<usize, LinePatch>,
     pub revision: Option<u64>,
+    published: Option<Instant>,
     pub base_revision: Option<u64>,
     pub error: Option<String>,
     // Return the original request only if Red failed before an editor existed.
@@ -80,6 +81,7 @@ impl Frame {
             self.lines.insert(line.row, line);
         }
         self.revision = Some(delta.revision);
+        self.published = Some(Instant::now());
         wake
     }
 }
@@ -101,11 +103,12 @@ impl Bridge {
         )
     }
 
-    /// Only an empty handoff can safely yield an animation pass. A writer
-    /// holding the lock may already be publishing the frame we want.
-    pub fn is_idle(&self) -> bool {
+    /// A frame published before dispatch cannot contain this key. Give Red
+    /// a chance to merge its result, even if an earlier frame is unread.
+    /// A busy writer or any non-frame notification takes priority.
+    pub fn can_yield_animation(&self, sent: Instant) -> bool {
         self.frame.try_lock().is_ok_and(|frame| {
-            frame.revision.is_none()
+            frame.published.is_none_or(|at| at < sent)
                 && frame.settings.is_none()
                 && frame.error.is_none()
                 && frame.exit.is_none()
@@ -626,19 +629,36 @@ mod tests {
     }
 
     #[test]
-    fn only_empty_handoffs_can_yield_an_animation() {
+    fn animation_can_wait_for_a_key_newer_than_the_pending_frame() {
+        let sent = Instant::now();
         let (bridge, _rx) = Bridge::test_channel(1);
-        assert!(bridge.is_idle());
+        assert!(bridge.can_yield_animation(sent));
         let mut writing = bridge.frame.lock().unwrap();
-        assert!(!bridge.is_idle());
-        writing.revision = Some(5);
+        assert!(!bridge.can_yield_animation(sent));
+        let delta = |revision| RenderDelta {
+            revision,
+            lines: vec![],
+            cursor: (0, 0),
+            cursor_state: None,
+        };
+        assert!(writing.merge(delta(5), Some(4)));
+        let published = writing.published.unwrap();
         drop(writing);
-        assert!(!bridge.is_idle());
-        assert_eq!(bridge.take().revision, Some(5));
+        assert!(!bridge.can_yield_animation(sent));
+        assert!(!bridge.can_yield_animation(published));
+        assert!(bridge.can_yield_animation(published + Duration::from_millis(1)));
+        // No second notification is necessary. The retry still sees the
+        // newest result and the original base for the unconsumed rows.
+        let next = Instant::now();
+        assert!(!bridge.frame.lock().unwrap().merge(delta(6), Some(5)));
+        assert!(!bridge.can_yield_animation(next));
+        let frame = bridge.take();
+        assert_eq!(frame.revision, Some(6));
+        assert_eq!(frame.base_revision, Some(4));
         bridge.frame.lock().unwrap().check_updates = true;
-        assert!(!bridge.is_idle());
+        assert!(!bridge.can_yield_animation(sent));
         assert!(bridge.take().check_updates);
-        assert!(bridge.is_idle());
+        assert!(bridge.can_yield_animation(sent));
     }
 
     #[test]

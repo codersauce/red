@@ -94,6 +94,7 @@ async fn measure() -> anyhow::Result<()> {
             .unwrap()
             .native_pixels_per_point = Some(screen.pixels_per_point);
         ctx.begin_pass(input);
+        crate::scene::pacing::begin(&ctx);
         Grid::new(&ctx, rect.shrink(6.), 16.)
     };
     let grid = begin();

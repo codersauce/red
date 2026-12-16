@@ -1,6 +1,6 @@
 //! Deliver simple text to Red without first submitting the previous scene.
 //! Eframe still owns window creation, every other event, and all rendering.
-use crate::{accessibility, input, App, Request};
+use crate::{accessibility, input, scene::pacing, App, Request};
 use eframe::{egui, UserEvent};
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -27,6 +27,8 @@ struct View(Rc<Root>);
 impl eframe::App for View {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.0.updated.set(true);
+        // Reset animation demand even when a chooser or error replaces the grid.
+        pacing::begin(ctx);
         self.0.app.borrow_mut().update(ctx, frame);
     }
 
@@ -87,14 +89,15 @@ impl Keys {
     /// extend the deadline for another key.
     fn animation_retry(&self, id: WindowId, root: &Root, now: Instant) -> Option<UserEvent> {
         // About half one 120 Hz interval. A slow command must not stall motion.
-        let when = self.first_sent? + Duration::from_millis(4);
+        let sent = self.first_sent?;
+        let when = sent + Duration::from_millis(4);
         if self.editor != Some(id) || self.queued || now >= when {
             return None;
         }
         let app = root.app.borrow();
-        if !crate::scene::pacing::animating(&root.ctx)
+        if !pacing::animating(&root.ctx)
             || !app.accepts_text()
-            || !app.bridge.as_ref()?.is_idle()
+            || !app.bridge.as_ref()?.can_yield_animation(sent)
         {
             return None;
         }
@@ -162,8 +165,9 @@ impl Keys {
         if self.queued || self.composing || (repeat && !held) {
             return false;
         }
+        let sent = Instant::now();
         if text.is_some_and(|ch| root.send(ch, repeat)) {
-            self.first_sent.get_or_insert_with(Instant::now);
+            self.first_sent.get_or_insert(sent);
             self.pressed.insert(physical);
             return true;
         }
@@ -235,7 +239,7 @@ impl ApplicationHandler<UserEvent> for Host<'_> {
             }
             if matches!(event, WindowEvent::RedrawRequested) {
                 if let Some(retry) = self.keys.animation_retry(id, root, Instant::now()) {
-                    // egui can coalesce a new wake with the very pass we skipped.
+                    // Merging into an unread frame need not send a new wake.
                     // Arm eframe's deadline directly, without acknowledging a draw.
                     self.native.user_event(el, retry);
                     return;
@@ -442,8 +446,8 @@ mod tests {
             ..Default::default()
         };
         let _ = root.ctx.run(Default::default(), |ctx| {
-            crate::scene::pacing::begin(ctx);
-            crate::scene::pacing::animate(ctx);
+            pacing::begin(ctx);
+            pacing::animate(ctx);
         });
         assert!(keys.animation_retry(id, &root, Instant::now()).is_none());
         assert!(keys.key(&root, A, Pressed, false, Some('a')));
@@ -467,7 +471,7 @@ mod tests {
         root.app.borrow_mut().pending.push_back(Request::Snapshot);
         assert!(keys.animation_retry(id, &root, now).is_none());
         root.app.borrow_mut().pending.clear();
-        crate::scene::pacing::begin(&root.ctx);
+        pacing::begin(&root.ctx);
         assert!(keys.animation_retry(id, &root, now).is_none());
     }
 
