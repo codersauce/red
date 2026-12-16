@@ -42,6 +42,30 @@ pub struct Presentation {
 }
 
 impl DetachedEditorCore {
+    pub fn take_update_check(&mut self) -> bool {
+        std::mem::take(&mut self.editor.update.desktop_check)
+    }
+
+    pub fn update_position(&self) -> Option<(usize, usize)> {
+        self.editor
+            .update
+            .hint_position
+            .filter(|_| self.editor.current_dialog.is_none())
+    }
+
+    pub fn can_restart_for_update(&self) -> bool {
+        self.editor.agent_manager.turn_phase().is_none()
+    }
+
+    pub fn reserve_update_hint(
+        &mut self,
+        show: bool,
+    ) -> anyhow::Result<crate::headless::RenderDelta> {
+        self.editor.update.reserve_hint = show;
+        self.editor.render(&mut self.render_buffer)?;
+        self.finish_render()
+    }
+
     pub fn presentation(&self) -> Presentation {
         let e = &self.editor;
         let buffer = e.current_buffer();

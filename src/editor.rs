@@ -21256,11 +21256,20 @@ impl Editor {
                     } else {
                         keys
                     };
-                    let entries = command_palette::entries_for_model(
+                    let mut entries = command_palette::entries_for_model(
                         keys,
                         &commands,
                         self.config.editing_model,
                     );
+                    if self.native_window {
+                        if let Some(update) =
+                            entries.iter_mut().find(|entry| entry.id == "editor.update")
+                        {
+                            update.title = "Check for Revide Updates".into();
+                            update.description =
+                                "Check for the latest stable desktop release".into();
+                        }
+                    }
                     let actions = entries
                         .iter()
                         .map(|entry| (entry.id.clone(), entry.action.clone()))

@@ -53,9 +53,13 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sh packaging/revide/linux.sh
-          tar -C target/revide-linux -czf "target/$ASSET.tar.gz" usr
+          cp packaging/revide/install-linux.sh target/revide-linux/
+          tar -C target/revide-linux -czf "target/$ASSET.tar.gz" usr install-linux.sh
           tar -xzf "target/$ASSET.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/usr/bin/revide" --version
+          HOME="$RUNNER_TEMP/test-home" sh "$RUNNER_TEMP/install-linux.sh"
+          version=$(target/release/revide --version | cut -d' ' -f2)
+          "$RUNNER_TEMP/test-home/.local/bin/revide" --version | grep -Fx "revide $version"
+          REVIDE_ARCHIVE="$PWD/target/$ASSET.tar.gz" REVIDE_VERSION="$version" cargo test --locked --release -p revide packaged_upgrade -- --ignored
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -63,6 +67,11 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $install = Start-Process "target/$env:ASSET-setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
           if ($install.ExitCode) { exit $install.ExitCode }
+          $version = (Get-Item target/release/revide.exe).VersionInfo.ProductVersion
+          $installed = "$env:LOCALAPPDATA\Programs\Revide\revide.exe"
+          if ((Get-Item $installed).VersionInfo.ProductVersion -ne $version) { throw "Wrong desktop version" }
+          $upgrade = Start-Process "target/$env:ASSET-setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCLOSEAPPLICATIONS','/REVIDEPID=99999999' -Wait -PassThru
+          if ($upgrade.ExitCode) { exit $upgrade.ExitCode }
           $app = Start-Process "$env:LOCALAPPDATA\Programs\Revide\revide.exe" -ArgumentList '--version' -Wait -PassThru
           exit $app.ExitCode
       - name: Check native Mac binary

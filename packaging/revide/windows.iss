@@ -2,7 +2,7 @@
 [Setup]
 AppId=dev.getred.revide
 AppName=Revide
-#define RevideVersion GetStringFileInfo("..\..\target\release\revide.exe", "ProductVersion")
+#define RevideVersion GetStringFileInfo(AddBackslash(SourcePath) + "..\..\target\release\revide.exe", "ProductVersion")
 AppVersion={#RevideVersion}
 VersionInfoVersion={#RevideVersion}.0
 DefaultDirName={localappdata}\Programs\Revide
@@ -41,3 +41,34 @@ Root: HKCU; Subkey: "Software\Revide\Capabilities"; ValueType: string; ValueName
 Root: HKCU; Subkey: "Software\Revide\Capabilities"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\revide.exe"",0"
 Root: HKCU; Subkey: "Software\Revide\Capabilities\FileAssociations"; ValueType: string; ValueName: ".txt"; ValueData: "Revide.Text"
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Revide"; ValueData: "Software\Revide\Capabilities"; Flags: uninsdeletevalue
+
+[Run]
+Filename: "{app}\revide.exe"; Parameters: "--desktop"; WorkingDir: "{userdocs}"; Flags: nowait; Check: RestartRevide
+
+[Code]
+function OpenProcess(Access: Cardinal; Inherit: Boolean; ProcessID: Cardinal): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Timeout: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function RestartRevide: Boolean;
+begin
+  Result := ExpandConstant('{param:REVIDERESTART|0}') = '1';
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  PID: Integer;
+  Parent: THandle;
+begin
+  Result := '';
+  PID := StrToIntDef(ExpandConstant('{param:REVIDEPID|0}'), 0);
+  if PID <= 0 then Exit;
+  Parent := OpenProcess($00100000, False, PID);
+  if Parent = 0 then Exit;
+  if WaitForSingleObject(Parent, 30000) <> 0 then
+    Result := 'Revide is still running.';
+  CloseHandle(Parent);
+end;

@@ -18,6 +18,7 @@ mod login_path;
 mod menu;
 mod scene;
 mod settings;
+mod updates;
 use bridge::{Bridge, Request};
 use clap::Parser;
 use dialog::Command as SettingsCommand;
@@ -213,6 +214,7 @@ fn main() -> eframe::Result {
                 None
             };
             let mut app = App {
+                updates: updates::Updates::start(),
                 input,
                 #[cfg(target_os = "macos")]
                 menu: Some(menu::MenuBar::install(cc.egui_ctx.clone())?),
@@ -238,6 +240,7 @@ fn main() -> eframe::Result {
 }
 #[derive(Default)]
 struct App {
+    updates: updates::Updates,
     #[cfg(target_os = "macos")]
     menu: Option<menu::MenuBar>,
     #[cfg(target_os = "macos")]
@@ -294,6 +297,8 @@ impl App {
 
     fn return_to_chooser(&mut self, ctx: &Context, warning: Option<String>) {
         self.bridge = None;
+        self.updates.reserved = false;
+        self.updates.position = None;
         self.restoring = false;
         self.pending.clear();
         self.lines.clear();
@@ -394,6 +399,11 @@ impl App {
         // Route native menu actions before an editor exists. Never replay
         // launcher keystrokes or menu events into the first editor frame.
         while let Some(request) = self.pending.pop_front() {
+            if matches!(request, Request::Restart) {
+                self.updates.restart = true;
+                self.done = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
             if let Request::Action(action) = request {
                 match *action {
                     Action::Quit(_) => {
@@ -480,6 +490,12 @@ impl App {
     }
 }
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        if self.done && self.dialog.is_none() {
+            self.updates.finish(self.settings.updates);
+        }
+    }
+
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         let screen = ctx.screen_rect();
         let mut grid = Grid::new(
@@ -510,6 +526,7 @@ impl eframe::App for App {
                 return;
             }
             if frame.exit.is_some() {
+                self.updates.restart = matches!(frame.exit, Some(bridge::Exit::Restart));
                 self.done = true;
                 if self
                     .dialog
@@ -538,6 +555,7 @@ impl eframe::App for App {
                 if frame.base_revision.is_some() && frame.base_revision != self.retained {
                     self.pending.push_back(Request::Snapshot);
                 } else {
+                    self.updates.position = frame.update_position;
                     self.retained = Some(rev);
                     if frame.base_revision.is_none() {
                         self.lines.clear();
@@ -578,6 +596,7 @@ impl eframe::App for App {
             return;
         }
         let embedded = self.embedded();
+        let update_settings = std::mem::take(&mut self.updates.general);
         let mut cmd = if ctx
             .input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Comma))
         {
@@ -616,7 +635,7 @@ impl eframe::App for App {
                 if let Some(source) = &self.source {
                     let dark =
                         ctx.input(|i| i.raw.system_theme.or(self.theme) == Some(Theme::Dark));
-                    let page = if self.chooser.is_some() {
+                    let page = if self.chooser.is_some() || update_settings {
                         dialog::Page::General
                     } else {
                         dialog::Page::Motion
@@ -647,7 +666,36 @@ impl eframe::App for App {
                 self.pending.push_back(Action::Quit(false).into());
             }
         }
-        let notice = self.notice(ctx);
+        self.updates
+            .poll(ctx, self.settings.updates, frame.check_updates);
+        if frame.restart_blocked {
+            self.updates.blocked = true;
+            updates::request_check(ctx);
+        }
+        if self.updates.take_close_settings()
+            && self.dialog.is_some()
+            && cmd == SettingsCommand::None
+        {
+            cmd = SettingsCommand::Close;
+        }
+        let reserve = self.updates.hint().is_some();
+        if self.bridge.is_some() && reserve != self.updates.reserved {
+            self.updates.reserved = reserve;
+            self.pending.push_back(Request::UpdateHint(reserve));
+        }
+        let mut notices = if self.dialog.is_none() && !self.done {
+            self.updates.show(
+                ctx,
+                &grid,
+                self.chooser.is_some(),
+                self.settings.updates,
+                &mut self.pending,
+                &mut self.show_settings,
+            )
+        } else {
+            Vec::new()
+        };
+        notices.extend(self.notice(ctx));
         if self.chooser.is_some() {
             self.choose_workspace(ctx, cmd, fonts_changed);
             return;
@@ -679,7 +727,7 @@ impl eframe::App for App {
             }
             let (mut events, mods, dropped) =
                 ctx.input(|i| (i.events.clone(), i.modifiers, i.raw.dropped_files.clone()));
-            if let Some(rect) = notice.filter(|_| !self.input.dragging()) {
+            for rect in notices.into_iter().filter(|_| !self.input.dragging()) {
                 // Pointer actions on the notice must never reposition Red's cursor.
                 let hovering =
                     ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
