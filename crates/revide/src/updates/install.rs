@@ -327,8 +327,24 @@ mod tests {
     #[ignore = "requires a verified official archive for this host"]
     fn packaged_upgrade() -> Result<()> {
         let parent = tempfile::tempdir()?;
+        #[cfg(target_os = "macos")]
+        let root = {
+            ensure!(
+                Command::new("/usr/bin/ditto")
+                    .args(["-x", "-k"])
+                    .arg(std::env::var("REVIDE_PREVIOUS")?)
+                    .arg(parent.path())
+                    .status()?
+                    .success(),
+                "Baseline extraction failed"
+            );
+            let app = parent.path().join("Revide.app");
+            verify_version(&app.join("Contents/MacOS/revide"), "0.1.0")?;
+            app
+        };
+        #[cfg(not(target_os = "macos"))]
         let root = parent.path().join("previous");
-        fs::create_dir(&root)?;
+        fs::create_dir_all(&root)?;
         #[cfg(target_os = "linux")]
         if let Some(previous) = std::env::var_os("REVIDE_PREVIOUS") {
             tar::Archive::new(flate2::read::GzDecoder::new(File::open(previous)?)).unpack(&root)?;

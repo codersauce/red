@@ -1,110 +1,95 @@
-name: Revide desktop packages
+name: Rehearse Revide 0.16.3 from verified release artifacts
 on:
   workflow_dispatch:
-  workflow_call:
     inputs:
-      tag:
+      build:
+        required: true
+        type: string
+      mac:
+        required: true
+        type: string
+      linux:
+        required: true
+        type: string
+      windows:
         required: true
         type: string
 permissions:
+  actions: read
   contents: read
 jobs:
-  desktop:
+  upgrade:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            target: aarch64-apple-darwin
           - os: macos-15-intel
             target: x86_64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+            suffix: .zip
+            key: mac
+            baseline: 1e5427fd02bd531ccd2bbd5e81cba718f260659ae357048f3db40724f9733a3c
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            suffix: .tar.gz
+            key: linux
+            baseline: 46591b15365095bd6083c8579c8398008456ad4ad47e58b10a65c7669b711ddb
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            suffix: -setup.exe
+            key: windows
+            baseline: 0440a4b50657eaf340792d96314b35bd4d5f9aa9a59dde6ed1d09a95a0f4bf8a
     runs-on: ${{ matrix.os }}
     env:
-      ASSET: revide-${{ matrix.target }}
+      ARCHIVE: revide-${{ matrix.target }}${{ matrix.suffix }}
+      DIGEST: ${{ inputs[matrix.key] }}
+      PREVIOUS: previous${{ matrix.suffix }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libssl-dev libxcb1-dev pkg-config
-      - name: Check native target
+      - uses: actions/download-artifact@v4
+        with:
+          name: revide-${{ matrix.target }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build }}
+      - name: Check both downloads before executing either
         shell: bash
         run: |
-          rustc -vV | grep -Fx "host: ${{ matrix.target }}"
-      - run: cargo test --release --locked -p revide
-      - run: cargo build --release --locked -p revide
-      - name: Package Mac preview
-        if: runner.os == 'macOS' && !inputs.tag
-        run: |
-          sh packaging/revide/macos.sh
-          ditto -c -k --keepParent target/release/Revide.app "target/$ASSET-adhoc.zip"
-      - name: Check packaged Mac app
-        if: runner.os == 'macOS' && !inputs.tag
-        run: |
-          ditto -x -k target/"$ASSET"*.zip "$RUNNER_TEMP/check"
-          codesign --verify --strict "$RUNNER_TEMP/check/Revide.app"
-          "$RUNNER_TEMP/check/Revide.app/Contents/MacOS/revide" --version
-      - if: runner.os == 'Linux'
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          sh packaging/revide/linux.sh
-          cp packaging/revide/install-linux.sh target/revide-linux/
-          tar -C target/revide-linux -czf "target/$ASSET.tar.gz" usr install-linux.sh
-          tar -xzf "target/$ASSET.tar.gz" -C "$RUNNER_TEMP"
-          HOME="$RUNNER_TEMP/test-home" sh "$RUNNER_TEMP/install-linux.sh"
-          version=$(target/release/revide --version | cut -d' ' -f2)
-          "$RUNNER_TEMP/test-home/.local/bin/revide" --version | grep -Fx "revide $version"
-          if [[ -z "$RELEASE_TAG" ]]; then
-            curl --fail --location --retry 3 -o previous.tar.gz "https://github.com/codersauce/red/releases/download/v0.16.2/$ASSET.tar.gz"
-            echo '46591b15365095bd6083c8579c8398008456ad4ad47e58b10a65c7669b711ddb  previous.tar.gz' | sha256sum -c -
-            export REVIDE_PREVIOUS="$PWD/previous.tar.gz"
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$PREVIOUS" "https://github.com/codersauce/red/releases/download/v0.16.2/$ARCHIVE"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            echo "${{ matrix.baseline }}  $PREVIOUS" | shasum -a 256 -c -
+            echo "$DIGEST  $ARCHIVE" | shasum -a 256 -c -
+          else
+            echo "${{ matrix.baseline }}  $PREVIOUS" | sha256sum -c -
+            echo "$DIGEST  $ARCHIVE" | sha256sum -c -
           fi
-          REVIDE_ARCHIVE="$PWD/target/$ASSET.tar.gz" REVIDE_VERSION="$version" cargo test --locked --release -p revide packaged_upgrade -- --ignored
-      - name: Install the last pre-updater Windows build for the upgrade rehearsal
-        if: runner.os == 'Windows' && !inputs.tag
-        shell: pwsh
-        run: |
-          $previous = "$env:RUNNER_TEMP\previous.exe"
-          Invoke-WebRequest "https://github.com/codersauce/red/releases/download/v0.16.2/$env:ASSET-setup.exe" -OutFile $previous
-          if ((Get-FileHash $previous).Hash -ne '0440a4b50657eaf340792d96314b35bd4d5f9aa9a59dde6ed1d09a95a0f4bf8a') { throw "Unexpected v0.16.2 installer" }
-          $install = Start-Process $previous -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
-          if ($install.ExitCode) { exit $install.ExitCode }
-          if ((Get-Item "$env:LOCALAPPDATA\Programs\Revide\revide.exe").VersionInfo.ProductVersion -ne '0.1.0') { throw "Unexpected baseline" }
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/F$env:ASSET-setup" packaging\revide\windows.iss
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $install = Start-Process "target/$env:ASSET-setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCLOSEAPPLICATIONS' -Wait -PassThru
-          if ($install.ExitCode) { exit $install.ExitCode }
-          $version = (Get-Item target/release/revide.exe).VersionInfo.ProductVersion
-          $installed = "$env:LOCALAPPDATA\Programs\Revide\revide.exe"
-          if ((Get-Item $installed).VersionInfo.ProductVersion -ne $version) { throw "Wrong desktop version" }
-          $upgrade = Start-Process "target/$env:ASSET-setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCLOSEAPPLICATIONS','/REVIDEPID=99999999' -Wait -PassThru
-          if ($upgrade.ExitCode) { exit $upgrade.ExitCode }
-          $app = Start-Process "$env:LOCALAPPDATA\Programs\Revide\revide.exe" -ArgumentList '--version' -Wait -PassThru
-          exit $app.ExitCode
-      - name: Check native Mac binary
-        if: runner.os == 'macOS' && inputs.tag != ''
-        run: target/release/revide --version
-      - name: Stage Mac binary for signing
-        if: runner.os == 'macOS' && inputs.tag != ''
-        uses: actions/upload-artifact@v4
+          $exe = "$env:LOCALAPPDATA\Programs\Revide\revide.exe"
+          foreach ($asset in @($env:PREVIOUS, $env:ARCHIVE)) {
+            $install = Start-Process ".\$asset" -ArgumentList '/VERYSILENT','/NORESTART','/SUPPRESSMSGBOXES','/NOCLOSEAPPLICATIONS' -Wait -PassThru
+            if ($install.ExitCode) { exit $install.ExitCode }
+            $expected = if ($asset -eq $env:PREVIOUS) { '0.1.0' } else { '0.16.3' }
+            $actual = (Get-Item $exe).VersionInfo.ProductVersion
+            Write-Output "Installed $actual"
+            if ($actual -ne $expected) { throw 'Wrong version' }
+          }
+          $check = Start-Process $exe -ArgumentList '--check-config' -Wait -PassThru
+          exit $check.ExitCode
+      - if: runner.os != 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+      - if: runner.os != 'Windows'
+        uses: Swatinem/rust-cache@v2
         with:
-          name: unsigned-${{ matrix.target }}
-          path: target/release/revide
-          if-no-files-found: error
-          retention-days: 1
-      - uses: actions/upload-artifact@v4
-        if: runner.os != 'macOS' || !inputs.tag
-        with:
-          name: ${{ env.ASSET }}
-          if-no-files-found: error
-          path: target/${{ env.ASSET }}*
+          save-if: false
+          shared-key: validation-${{ runner.os }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libssl-dev libxcb1-dev pkg-config
+      - name: Replace complete application and run installed version
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          rustc -vV | grep -Fx "host: ${{ matrix.target }}"
+          REVIDE_PREVIOUS="$PWD/$PREVIOUS" REVIDE_ARCHIVE="$PWD/$ARCHIVE" REVIDE_VERSION=0.16.3 cargo test --locked -p revide packaged_upgrade -- --ignored --nocapture
