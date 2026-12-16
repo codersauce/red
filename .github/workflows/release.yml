@@ -201,7 +201,7 @@ jobs:
           ditto -x -k "target/$ASSET.zip" "$RUNNER_TEMP/check"
           app="$RUNNER_TEMP/check/Revide.app"
           version=$(awk '/^version =/ {gsub(/"/,"",$3); print $3; exit}' crates/revide/Cargo.toml)
-          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "${version%%[-+]*}"
           codesign --verify --strict "$app"
           xcrun stapler validate "$app"
           spctl --assess --type execute "$app"

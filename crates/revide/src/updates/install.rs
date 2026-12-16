@@ -329,6 +329,11 @@ mod tests {
         let parent = tempfile::tempdir()?;
         let root = parent.path().join("previous");
         fs::create_dir(&root)?;
+        #[cfg(target_os = "linux")]
+        if let Some(previous) = std::env::var_os("REVIDE_PREVIOUS") {
+            tar::Archive::new(flate2::read::GzDecoder::new(File::open(previous)?)).unpack(&root)?;
+            verify_version(&root.join("usr/bin/revide"), "0.1.0")?;
+        }
         let mut archive = tempfile::NamedTempFile::new()?;
         std::io::copy(
             &mut File::open(std::env::var("REVIDE_ARCHIVE")?)?,

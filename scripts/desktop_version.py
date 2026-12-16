@@ -9,8 +9,8 @@ parser.add_argument("--set", dest="version")
 args = parser.parse_args()
 root = Path("Cargo.toml")
 version = args.version or tomllib.loads(root.read_text())["package"]["version"]
-if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-    raise SystemExit("Desktop releases require a stable numeric version")
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[+-][0-9A-Za-z.-]+)?", version):
+    raise SystemExit("Invalid desktop release version")
 
 for path, names in [(root, ["red"]), (Path("crates/revide/Cargo.toml"), ["revide"]),
                     (Path("Cargo.lock"), ["red", "revide"])]:

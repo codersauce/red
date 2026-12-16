@@ -10,6 +10,7 @@ install -m 755 "$out/revide" "$app/Contents/MacOS/revide"
 cp images/revide/Revide.icns "$app/Contents/Resources/"
 cp LICENSE licenses/*.txt "$app/Contents/Resources/"
 version=$(awk '/^version =/ {gsub(/"/,"",$3); print $3; exit}' crates/revide/Cargo.toml)
+version=${version%%[-+]*}
 # Builds 1 and 2 predate version parity.
 build=$(echo "$version" | awk -F. '{print ($1+3) "." $2 "." $3}')
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" packaging/revide/Info.plist > "$app/Contents/Info.plist"
