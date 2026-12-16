@@ -168,8 +168,8 @@ impl Grid {
         background: Option<Color32>,
         cache: Option<&mut RetainedInk>,
     ) {
-        // Only the scene's opaque base has already painted these pixels.
-        // Previews and moving layers must supply their own backgrounds.
+        // The scene fills the base and the clipped scrolling layer first.
+        // Translucent painters and previews still need every background.
         let background = background.filter(|_| p.opacity() == 1.);
         // Keep the fringe where the opaque overlay and the ink can round
         // to different physical pixels or blend across a split boundary.

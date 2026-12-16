@@ -247,7 +247,7 @@ async fn measure() -> anyhow::Result<()> {
 
     for scale in [1., 1.25, 1.5, 2.] {
         let mut ink = grid::RetainedInk::default();
-        let mut capture = |skip_base: bool| -> anyhow::Result<Vec<u8>> {
+        let mut capture = |skip_base: bool, dy: f32| -> anyhow::Result<Vec<u8>> {
             let mut input = egui::RawInput::default();
             input
                 .viewports
@@ -257,17 +257,26 @@ async fn measure() -> anyhow::Result<()> {
             ctx.begin_pass(input);
             let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(512., 160.));
             let grid = Grid::new(&ctx, area, 16.);
-            let p = ctx.layer_painter(egui::LayerId::background());
+            let mut p = ctx.layer_painter(egui::LayerId::background());
             let bg = egui::Color32::from_rgb(24, 24, 24);
-            p.rect_filled(area, 0., bg);
+            let moving = dy != 0.;
+            if moving {
+                // Keep contrasting pixels under the clip edges, as in a split.
+                p.rect_filled(area, 0., egui::Color32::WHITE);
+                let viewport = egui::Rect::from_min_max(grid.pos(1, 0), grid.pos(12, 3));
+                p = p.with_clip_rect(viewport);
+                p.rect_filled(viewport, 0., bg);
+            } else {
+                p.rect_filled(area, 0., bg);
+            }
             let rows = mixed_rows();
             let n = rows.len();
             grid.paint_lines_behind(
                 &p,
-                rows.iter().map(|line| (line, 0.)),
+                rows.iter().map(|line| (line, dy)),
                 egui::Rect::NOTHING,
                 skip_base.then_some(bg),
-                skip_base.then_some(&mut ink),
+                (skip_base && !moving).then_some(&mut ink),
             );
             let output = ctx.end_pass();
             let fills = output
@@ -275,14 +284,17 @@ async fn measure() -> anyhow::Result<()> {
                 .iter()
                 .filter(|s| matches!(s.shape, egui::Shape::Rect(_)))
                 .count();
-            assert_eq!(fills, 1 + if skip_base { n } else { 3 * n });
+            assert_eq!(
+                fills,
+                1 + usize::from(moving) + if skip_base { n } else { 3 * n }
+            );
             let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
             submit(output.textures_delta, &shapes)?;
             read_pixels(&device, &queue, &surface, wgpu::Origin3d::ZERO, 1024, 320)
         };
-        let reference = capture(false)?;
-        let fresh = capture(true)?;
-        let skipped = capture(true)?;
+        let reference = capture(false, 0.)?;
+        let fresh = capture(true, 0.)?;
+        let skipped = capture(true, 0.)?;
         assert!(
             fresh == skipped,
             "retaining a line changed pixels at {scale}×"
@@ -296,6 +308,14 @@ async fn measure() -> anyhow::Result<()> {
             .count();
         eprintln!("Background fill at {scale}×, differing pixels: {changed}");
         assert_eq!(changed, 0, "background changed adjacent ink at {scale}×");
+        for dy in [-5.37, -0.5, 0.5, 4.25] {
+            let reference = capture(false, dy)?;
+            let skipped = capture(true, dy)?;
+            assert!(
+                reference == skipped,
+                "scrolling changed pixels at {scale}×, offset {dy}"
+            );
+        }
     }
 
     // A color boundary in a blank spacer must not change the preceding icon.
@@ -359,15 +379,16 @@ fn mixed_rows() -> Vec<red::headless::LinePatch> {
     };
     (0..4)
         .map(|row| {
-            let end = if row % 2 == 0 { "█┃  " } else { "abc " };
+            // Move the highlight between rows to expose vertical edge blending.
+            let (end, left, middle) = if row % 2 == 0 {
+                ("█┃  ", base, highlight)
+            } else {
+                ("abc ", highlight, base)
+            };
             LinePatch {
                 row,
                 text: format!(" xé   東京 {end}"),
-                spans: vec![
-                    span(" xé  ", base),
-                    span(" 東京 ", highlight),
-                    span(end, base),
-                ],
+                spans: vec![span(" xé  ", left), span(" 東京 ", middle), span(end, base)],
             }
         })
         .collect()

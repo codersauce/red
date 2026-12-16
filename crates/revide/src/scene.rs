@@ -189,7 +189,13 @@ impl Scene {
                 .take(v.size.1)
                 .flatten()
                 .map(|line| (line, offset));
-            g.paint_lines(&layer, leaving.chain(entering));
+            g.paint_lines_behind(
+                &layer,
+                leaving.chain(entering),
+                Rect::NOTHING,
+                Some(bg),
+                None,
+            );
             pacing::animate(p.ctx());
         }
     }
@@ -210,9 +216,10 @@ fn only_animate_contiguous_source_rows() {
 
 #[test]
 fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
-    use red::{buffer::Buffer, headless::StyledSpan, window::WindowId};
+    use red::{buffer::Buffer, color::Color, headless::StyledSpan, theme::Style, window::WindowId};
 
     let buffer = Buffer::new(None, String::new()).id();
+    let bg = Color::Rgb { r: 8, g: 10, b: 12 };
     let presentation = |first: usize| Presentation {
         viewport: Some(Viewport {
             window: WindowId(1),
@@ -228,7 +235,7 @@ fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
         focus_label: String::new(),
         title: String::new(),
         wheel_lines: 3,
-        background: None,
+        background: Some(bg),
         images: vec![],
     };
     let lines = ["H", "", "", "L    M    R", "", "", "S"]
@@ -240,7 +247,10 @@ fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
                 text: text.into(),
                 spans: vec![StyledSpan {
                     text: text.into(),
-                    style: Default::default(),
+                    style: Style {
+                        bg: Some(bg),
+                        ..Default::default()
+                    },
                 }],
             })
         })
@@ -259,7 +269,11 @@ fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
         scene.paint(&painter, &grid, &lines);
         let mut base = String::new();
         let mut moving = 0;
+        let mut fills = 0;
         for shape in ctx.end_pass().shapes {
+            if matches!(shape.shape, Shape::Rect(_)) {
+                fills += 1;
+            }
             if let Shape::Text(text) = shape.shape {
                 if shape.clip_rect == painter.clip_rect() {
                     base.push_str(text.galley.text());
@@ -274,6 +288,7 @@ fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
         }
         assert_eq!(base, if from == to { "HLMRS" } else { "HLRS" });
         assert_eq!(moving, usize::from(from != to));
+        assert_eq!(fills, 1 + moving, "one background per opaque layer");
         // A late scheduled wake should immediately show the static editor,
         // even when predicted_dt still says only 1/60 s has passed.
         ctx.begin_pass(RawInput {

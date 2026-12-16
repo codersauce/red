@@ -601,3 +601,29 @@ On Windows the last pixel read alone took 30.11 ms median. It found the
 marker on the first attempt for 28 of 40 keys. The data establishes command
 and draw timing but cannot resolve when the desktop actually changed.
 Use presentation timestamps on a hardware-backed desktop for that question.
+
+### Reducing overdraw while scrolling
+
+The [scrolling layer](../crates/revide/src/scene.rs) clears its own
+viewport before drawing the moving rows. It can skip cell backgrounds that
+match that opaque fill. It still paints highlights, keeps the clip and
+draws every moving glyph. This removes 653 shapes per animated frame at
+the benchmark size. Translucent layers and previews keep their fills.
+
+We repeated the offscreen test on fresh desktops, comparing `65e28a8c`
+and this single change in A–B–B–A order. The Mac also ran B–A–A–B.
+All three passed exact pixel comparisons with alternating highlights,
+a contrasting surround, four fractional offsets and four scales.
+
+| Animated scroll | Samples per build | Median ms | p95 ms | Median with motion off, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Metal | 400 | 2.37 → 2.39 | 3.18 → 2.85 | 2.17 → 2.21 |
+| Vulkan llvmpipe | 200 | 22.70 → 14.97 | 25.37 → 17.32 | 10.49 → 10.43 |
+| DX12 Basic Render Driver | 200 | 33.01 → 24.52 | 50.99 → 35.75 | 17.05 → 16.99 |
+
+On both virtual desktops each updated median beat both control medians.
+Windows varied considerably. The controls took 31.04 and 41.53 ms and
+the updated passes took 22.29 and 29.22 ms. On Metal, tessellation fell
+from 0.099 to 0.062 ms median with little change in total frame time.
+The change only affects moving rows. The typing workload stayed on the
+static path, with noise in both Mac and Windows timings.
