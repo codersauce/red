@@ -2857,6 +2857,13 @@ struct WindowLayoutEventSnapshot {
     size: (usize, usize),
 }
 
+/// Valid only across adjacent notifications in the same publication.
+#[derive(Clone, Copy)]
+enum PluginSnapshots {
+    CheckForChanges,
+    AlreadyPublished,
+}
+
 #[derive(Debug, Clone)]
 struct EditorEventSnapshot {
     mode: Mode,
@@ -5630,12 +5637,20 @@ impl Editor {
     }
 
     fn plugin_viewport_layout_payload(&self) -> Value {
+        let (mut metadata, rows) = self.plugin_viewport();
+        metadata["rows"] = json!(rows);
+        metadata
+    }
+
+    fn plugin_viewport(&self) -> (Value, Vec<plugin::host::ViewportRow>) {
         let Some(window) = self.window_manager.active_window() else {
-            return json!({
-                "buffer_index": self.buffer_manager.active_index(),
-                "window_id": self.window_manager.active_stable_window_id().map(|id| id.0),
-                "rows": [],
-            });
+            return (
+                json!({
+                    "buffer_index": self.buffer_manager.active_index(),
+                    "window_id": self.window_manager.active_stable_window_id().map(|id| id.0),
+                }),
+                Vec::new(),
+            );
         };
         let layout = self.layout_for_window(window);
         let buffer = &self.buffer_manager[window.buffer_index];
@@ -5656,7 +5671,7 @@ impl Editor {
             .iter()
             .map(|segment| {
                 let block_text = segment.block.as_ref().map(|block| block.text());
-                let text = if let Some(text) = block_text {
+                let mut text = if let Some(text) = block_text {
                     text
                 } else if !segment.first_segment {
                     String::new()
@@ -5667,36 +5682,36 @@ impl Editor {
                 } else {
                     buffer.get(segment.line).unwrap_or_default()
                 };
-                let text = text.trim_end_matches(['\r', '\n']);
+                text.truncate(text.trim_end_matches(['\r', '\n']).len());
                 let indent_width = if segment.block.is_some() {
                     0
                 } else {
-                    leading_whitespace_display_width(text, &indentation.tab_stops)
+                    leading_whitespace_display_width(&text, &indentation.tab_stops)
                 };
                 if segment.first_segment && segment.block.is_none() {
                     append_viewport_indentation_key(
                         &mut indentation_key,
                         segment.line,
                         indent_width,
-                        text,
+                        &text,
                     );
                 }
-                json!({
-                    "screen_row": segment.row,
-                    "line": segment.line,
-                    "start_col": segment.start_col,
-                    "end_col": segment.end_col,
-                    "start_grapheme": segment.start_grapheme,
-                    "end_grapheme": segment.end_grapheme,
-                    "first_segment": segment.first_segment,
-                    "indent_width": indent_width,
-                    "visual_offset": segment.visual_offset,
-                    "text": text,
-                })
+                plugin::host::ViewportRow {
+                    screen_row: segment.row,
+                    line: segment.line,
+                    start_col: segment.start_col,
+                    end_col: segment.end_col,
+                    start_grapheme: segment.start_grapheme,
+                    end_grapheme: segment.end_grapheme,
+                    first_segment: segment.first_segment,
+                    indent_width,
+                    visual_offset: segment.visual_offset,
+                    text,
+                }
             })
             .collect::<Vec<_>>();
 
-        json!({
+        let metadata = json!({
             "buffer_index": window.buffer_index,
             "window_id": window.id.0,
             "width": window.inner_width(),
@@ -5714,8 +5729,8 @@ impl Editor {
             "line_count": buffer.navigable_line_count(),
             "revision": buffer.revision(),
             "file": buffer.file,
-            "rows": rows,
-        })
+        });
+        (metadata, rows)
     }
 
     pub(crate) fn refresh_plugin_snapshots(
@@ -5726,13 +5741,21 @@ impl Editor {
         editor_info: bool,
     ) -> anyhow::Result<()> {
         if viewport {
-            runtime.set_snapshot("viewport_layout", self.plugin_viewport_layout_payload());
+            let (metadata, rows) = self.plugin_viewport();
+            runtime.set_viewport_snapshot(metadata, rows);
         }
-        if windows {
-            runtime.set_snapshot("windows", self.plugin_windows_payload());
-        }
-        if editor_info {
-            runtime.set_snapshot("editor_info", serde_json::to_value(self.info())?);
+        if windows || editor_info {
+            let cwd = std::env::current_dir().ok();
+            if windows {
+                runtime.set_snapshot(
+                    "windows",
+                    self.plugin_windows_in(cwd.as_deref().unwrap_or(Path::new("."))),
+                );
+            }
+            if editor_info {
+                let info = EditorInfo::in_directory(self, cwd.as_deref());
+                runtime.set_snapshot("editor_info", serde_json::to_value(info)?);
+            }
         }
         Ok(())
     }
@@ -5747,8 +5770,12 @@ impl Editor {
     }
 
     fn plugin_windows_payload(&self) -> Value {
-        let active_id = self.window_manager.active_stable_window_id();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.plugin_windows_in(&cwd)
+    }
+
+    fn plugin_windows_in(&self, cwd: &Path) -> Value {
+        let active_id = self.window_manager.active_stable_window_id();
         let home = std::env::home_dir();
         let windows = self
             .window_manager
@@ -5768,7 +5795,7 @@ impl Editor {
                     "document_id": buffer.id(),
                     "buffer_path": buffer.file,
                     "breadcrumb_components": buffer.path().map(|file| {
-                        let parts = crate::utils::breadcrumb_path_components(Path::new(file), &cwd, home.as_deref());
+                        let parts = crate::utils::breadcrumb_path_components(Path::new(file), cwd, home.as_deref());
                         if parts.is_empty() && buffer.directory.is_some() {
                             vec![".".to_string()]
                         } else {
@@ -7657,6 +7684,7 @@ impl Editor {
         before: EditorEventSnapshot,
         runtime: &mut Runtime,
         cause: &str,
+        snapshots: PluginSnapshots,
     ) -> anyhow::Result<()> {
         let after = self.event_snapshot();
         perf::gauge_max("plugin_window_count", after.windows.len() as u64);
@@ -7679,15 +7707,17 @@ impl Editor {
             || before.width != after.width
             || before.height != after.height;
         let windows_changed = layout_changed || buffer_changed;
-        if windows_changed || before.buffer_revision != after.buffer_revision {
-            self.refresh_plugin_snapshots(runtime, true, true, true)?;
-        } else if cursor_changed || viewport_changed {
-            let window = self.window();
-            let cursor = self.plugin_cursor(window);
-            let byte_column = self.current_buffer().byte_column(cursor.y, cursor.x);
-            let patched = runtime.patch_focused_view(window, &cursor, byte_column);
-            if viewport_changed || !patched {
-                self.refresh_plugin_snapshots(runtime, true, !patched, !patched)?;
+        if matches!(snapshots, PluginSnapshots::CheckForChanges) {
+            if windows_changed || before.buffer_revision != after.buffer_revision {
+                self.refresh_plugin_snapshots(runtime, true, true, true)?;
+            } else if cursor_changed || viewport_changed {
+                let window = self.window();
+                let cursor = self.plugin_cursor(window);
+                let byte_column = self.current_buffer().byte_column(cursor.y, cursor.x);
+                let patched = runtime.patch_focused_view(window, &cursor, byte_column);
+                if viewport_changed || !patched {
+                    self.refresh_plugin_snapshots(runtime, true, !patched, !patched)?;
+                }
             }
         }
 
@@ -7814,7 +7844,11 @@ impl Editor {
         Ok(())
     }
 
-    async fn flush_deferred_plugin_event(&mut self, runtime: &mut Runtime) -> anyhow::Result<()> {
+    async fn flush_deferred_plugin_event(
+        &mut self,
+        runtime: &mut Runtime,
+        snapshots: PluginSnapshots,
+    ) -> anyhow::Result<()> {
         if self.edit_batch.is_active() || self.block_replay_depth > 0 {
             return Ok(());
         }
@@ -7822,7 +7856,7 @@ impl Editor {
             return Ok(());
         };
         perf::increment("plugin_event_batches", 1);
-        self.notify_editor_event_changes(before, runtime, &cause)
+        self.notify_editor_event_changes(before, runtime, &cause, snapshots)
             .await
     }
 
@@ -10915,8 +10949,13 @@ impl Editor {
                     let result = self.restore_editor_state(snapshot, buffer).await;
                     let restored = result.as_ref().is_ok_and(|result| result.restored);
                     if restored {
-                        self.notify_editor_event_changes(before, runtime, "RestoreEditorState")
-                            .await?;
+                        self.notify_editor_event_changes(
+                            before,
+                            runtime,
+                            "RestoreEditorState",
+                            PluginSnapshots::CheckForChanges,
+                        )
+                        .await?;
                         let mut restored_payload = self.plugin_windows_payload();
                         if let Some(object) = restored_payload.as_object_mut() {
                             object.insert("cause".to_string(), json!("RestoreEditorState"));
@@ -12174,7 +12213,8 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         let _span = perf::PerfSpan::start("navigation:publish");
-        self.flush_deferred_plugin_event(runtime).await?;
+        self.flush_deferred_plugin_event(runtime, PluginSnapshots::CheckForChanges)
+            .await?;
         let generation = self.render_generation;
         self.service_background(buffer, runtime).await?;
         if self.render_generation == generation {
@@ -12292,7 +12332,8 @@ impl Editor {
 
         let quit = result?;
         if !was_deferring_motion {
-            self.flush_deferred_plugin_event(runtime).await?;
+            self.flush_deferred_plugin_event(runtime, PluginSnapshots::CheckForChanges)
+                .await?;
             self.flush_deferred_motion_render(buffer)?;
         }
         Ok(quit)
@@ -22615,10 +22656,10 @@ impl Editor {
             }
         }
 
-        if self.edit_batch.is_active() && event_snapshot_before_action.mode != self.mode {
-            self.notify_editor_event_changes(event_snapshot_before_action, runtime, &action_cause)
-                .await?;
-        } else if self.render_is_deferred() {
+        // A mode transition is visible even inside an edit batch.
+        let mode_changed_in_batch =
+            self.edit_batch.is_active() && event_snapshot_before_action.mode != self.mode;
+        if self.render_is_deferred() && !mode_changed_in_batch {
             if let Some((_, cause)) = &mut self.deferred_plugin_event {
                 *cause = action_cause;
             } else {
@@ -22626,8 +22667,13 @@ impl Editor {
             }
             perf::increment("plugin_events_coalesced", 1);
         } else {
-            self.notify_editor_event_changes(event_snapshot_before_action, runtime, &action_cause)
-                .await?;
+            self.notify_editor_event_changes(
+                event_snapshot_before_action,
+                runtime,
+                &action_cause,
+                PluginSnapshots::CheckForChanges,
+            )
+            .await?;
         }
 
         self.observe_learn_action(action, buffer)?;
@@ -30048,6 +30094,12 @@ pub struct BufferInfo {
 
 impl From<&Editor> for EditorInfo {
     fn from(editor: &Editor) -> Self {
+        Self::in_directory(editor, std::env::current_dir().ok().as_deref())
+    }
+}
+
+impl EditorInfo {
+    fn in_directory(editor: &Editor, cwd: Option<&Path>) -> Self {
         let active_id = editor.buffer_manager.active_buffer().map(Buffer::id);
         let alternate_id = editor
             .buffer_manager
@@ -30061,7 +30113,6 @@ impl From<&Editor> for EditorInfo {
             .enumerate()
             .map(|(rank, id)| (id, rank))
             .collect::<HashMap<_, _>>();
-        let cwd = std::env::current_dir().ok();
         let positions = editor.visible_buffer_positions();
         let mut buffers = editor
             .buffer_manager
@@ -30074,7 +30125,6 @@ impl From<&Editor> for EditorInfo {
                 let display_path = buffer.path().map(|path| {
                     let path = Path::new(path);
                     let relative = cwd
-                        .as_deref()
                         .and_then(|root| path.strip_prefix(root).ok())
                         .unwrap_or(path);
                     if relative.as_os_str().is_empty() {
@@ -48506,7 +48556,7 @@ while True:
             .unwrap();
         editor.defer_motion_render = false;
         editor
-            .flush_deferred_plugin_event(&mut runtime)
+            .flush_deferred_plugin_event(&mut runtime, PluginSnapshots::CheckForChanges)
             .await
             .unwrap();
 

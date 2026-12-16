@@ -7,30 +7,32 @@ use anyhow::{bail, ensure, Context, Result};
 use mlua::{Lua, LuaSerdeExt, Table, Value};
 
 pub(super) fn to_lua(lua: &Lua, value: &HostValue) -> Result<Value> {
-    Ok(match value {
-        HostValue::Unit | HostValue::Missing(_) => Value::Nil,
-        HostValue::Null => lua.null(),
-        HostValue::Bool(v) => Value::Boolean(*v),
-        HostValue::Int(v) => Value::Integer(*v),
-        HostValue::Float(v) => Value::Number(*v),
-        HostValue::String(v) => Value::String(lua.create_string(v)?),
-        HostValue::Array(items) | HostValue::Tuple(items) => {
-            let t = lua.create_table_with_capacity(items.len(), 0)?;
-            t.set_metatable(Some(lua.array_metatable()))?;
-            for (i, v) in items.iter().enumerate() {
-                t.raw_set(i + 1, to_lua(lua, v)?)?;
+    Ok(mlua::IntoLua::into_lua(Borrowed(value), lua)?)
+}
+
+// Let mlua fill each table in one pass over borrowed fields. This avoids
+// separately looking up the table and locking the VM for every raw_set.
+struct Borrowed<'a>(&'a HostValue);
+impl mlua::IntoLua for Borrowed<'_> {
+    fn into_lua(self, lua: &Lua) -> mlua::Result<Value> {
+        Ok(match self.0 {
+            HostValue::Unit | HostValue::Missing(_) => Value::Nil,
+            HostValue::Null => lua.null(),
+            HostValue::Bool(v) => Value::Boolean(*v),
+            HostValue::Int(v) => Value::Integer(*v),
+            HostValue::Float(v) => Value::Number(*v),
+            HostValue::String(v) => Value::String(lua.create_string(v)?),
+            HostValue::Array(items) | HostValue::Tuple(items) => {
+                let t = lua.create_sequence_from(items.iter().map(Borrowed))?;
+                t.set_metatable(Some(lua.array_metatable()))?;
+                Value::Table(t)
             }
-            Value::Table(t)
-        }
-        HostValue::Object(fields) | HostValue::Struct { fields, .. } => {
-            let t = lua.create_table_with_capacity(0, fields.len())?;
-            for (key, v) in fields.iter() {
-                t.raw_set(key.as_str(), to_lua(lua, v)?)?;
-            }
-            Value::Table(t)
-        }
-        _ => lua.to_value(&HostValue::to_host_json(value))?,
-    })
+            HostValue::Object(fields) | HostValue::Struct { fields, .. } => Value::Table(
+                lua.create_table_from(fields.iter().map(|(k, v)| (k.as_str(), Borrowed(v))))?,
+            ),
+            _ => lua.to_value(&HostValue::to_host_json(self.0))?,
+        })
+    }
 }
 
 pub(super) fn from_lua(lua: &Lua, value: Value) -> Result<HostValue> {

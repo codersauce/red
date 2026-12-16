@@ -720,6 +720,22 @@ impl ActionDispatcher {
     }
 }
 
+/// Keep equality and serialization on the same fields. A viewport row may
+/// be shared with the preceding snapshot only when all of these match.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ViewportRow {
+    pub screen_row: usize,
+    pub line: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+    pub start_grapheme: usize,
+    pub end_grapheme: usize,
+    pub first_segment: bool,
+    pub indent_width: usize,
+    pub visual_offset: usize,
+    pub text: String,
+}
+
 /// Cursor coordinates published by the editor in window and viewport snapshots.
 #[derive(serde::Serialize)]
 pub(crate) struct PluginCursor {
