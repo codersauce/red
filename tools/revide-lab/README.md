@@ -45,6 +45,34 @@ its HTML report apply at commit `99cb7aae`. Use the sources and README from
 that commit to repeat it. The current harness accepts only `product-*` names.
 Keep these results separate from the original control and direct experiment.
 
+### Distinguish GPU work from display waiting
+
+When comparing latency across builds, use the same source fixture, monitor,
+motion policy and timing flags for both runs. For a fixed schedule with Metal
+timing enabled, run this command in each build with a different output path.
+
+```fish
+python3 $lab/product.py --foreground --fixed-cadence --metal-timing --out "$results/before" product-motion
+```
+
+- `--fixed-cadence` sets absolute deadlines within each phase. If AppKit
+  stalls, later events can arrive close together. `DUE` records the intended
+  time. The difference from `E` measures scheduling slip. Compare both
+  dispatch-to-display and deadline-to-display. Keep older relative-delay
+  runs separate.
+- `--metal-timing` observes wgpu 25's separate render and present command
+  buffers in the benchmark process. A `G` record contains the draw number,
+  stage, commit time, GPU start and end timestamps, and completion callback
+  time. The hook relies on the current backend's command labels. Recheck
+  coverage when upgrading wgpu.
+- `compare.py` joins by draw number and reports the valid group count for
+  every diagnostic. `render_complete` spans commit to the host completion
+  callback. `render_to_display` spans GPU end to the displayed timestamp.
+  These intervals can overlap. Equal GPU start and end timestamps cannot
+  resolve execution time and are left out of the queue and duration
+  breakdown. Missing, reversed or ambiguous timestamps produce no sample.
+  A merged frame can be the first presentation for several inputs.
+
 ### Compare presentation timing
 
 Use a separate directory for each run with the same input script. These

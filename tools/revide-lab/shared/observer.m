@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <mach/mach.h>
+#import <mach/mach_time.h>
 #import <objc/runtime.h>
 #import <stdatomic.h>
 #import <unistd.h>
@@ -70,10 +71,47 @@ static void watch(id<MTLDrawable> drawable) {
   }];
 }
 
+// wgpu 25 submits the render pass and presents in separate command buffers.
+// Associate the final render submit between acquisition and present with the
+// next drawable ID. Completion callbacks may arrive out of order.
+static _Thread_local BOOL acquired;
+static _Thread_local BOOL presenting;
+static void traceMetalWork(Class cls) {
+  SEL sel = @selector(commit);
+  Method m = class_getInstanceMethod(cls, sel);
+  void (*original)(id, SEL) = (void *)method_getImplementation(m);
+  method_setImplementation(
+      m, imp_implementationWithBlock(^(id<MTLCommandBuffer> buffer) {
+        uint64_t draw = atomic_load(&draws);
+        const char *stage = NULL;
+        if (acquired &&
+            [buffer.label isEqualToString:@"(wgpu internal) Signal"]) {
+          stage = "render";
+        } else if (presenting && draw > 0 &&
+                   [buffer.label isEqualToString:@"(wgpu internal) Present"]) {
+          stage = "present";
+          draw--;
+          presenting = NO;
+        }
+        if (stage) {
+          double commit = observe_now();
+          [buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            double callback = observe_now();
+            fprintf(stderr, "G %llu %s %.9f %.9f %.9f %.9f\n", draw, stage,
+                    commit, completed.GPUStartTime, completed.GPUEndTime,
+                    callback);
+          }];
+        }
+        original(buffer, sel);
+      }));
+}
+
 static void watchMetal(void) {
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
   id<MTLCommandQueue> queue = [device newCommandQueue];
   id<MTLCommandBuffer> cmd = [queue commandBuffer];
+  if (getenv("LAB_METAL_TIMING"))
+    traceMetalWork(object_getClass(cmd));
   SEL sel = @selector(presentDrawable:);
   Method m = class_getInstanceMethod(object_getClass(cmd), sel);
   void (*orig)(id, SEL, id) = (void *)method_getImplementation(m);
@@ -81,6 +119,8 @@ static void watchMetal(void) {
       m, imp_implementationWithBlock(^(id obj, id<MTLDrawable> d) {
         if (snapshotPath)
           snapshot(obj, (id<CAMetalDrawable>)d);
+        acquired = NO;
+        presenting = YES;
         watch(d);
         orig(obj, sel, d);
       }));
@@ -93,6 +133,7 @@ static void watchMetal(void) {
           layer.framebufferOnly = NO;
         double a = observe_now();
         id<CAMetalDrawable> drawable = acquire(layer, next);
+        acquired = drawable != nil;
         double b = observe_now();
         if (!drawable)
           return nil;
@@ -148,7 +189,14 @@ static unsigned short code(char ch) {
     abort();
   }
 }
+// Absolute deadlines keep time spent sending one key from delaying the next.
+// Schedule only within each phase; explicit pauses between phases still apply.
+static double due;
+static BOOL fixedCadence;
+
 static void issue(const char *name, int index, char ch, int n, int delay) {
+  if (fixedCadence && index == 0)
+    due = observe_now();
   // Use a real NSEvent through NSApplication on the main thread. The
   // timestamp begins before sendEvent, independent of each UI framework.
   dispatch_sync(dispatch_get_main_queue(), ^{
@@ -159,6 +207,8 @@ static void issue(const char *name, int index, char ch, int n, int delay) {
     }
     static int seq;
     seq += n;
+    if (fixedCadence)
+      fprintf(stderr, "DUE %d %.9f\n", seq, due);
     NSString *s = [NSString stringWithFormat:@"%c", ch];
     fprintf(stderr, "E %d %s %d %c %d %.9f %d\n", seq, name, index, ch, n,
             observe_now(), w.keyWindow);
@@ -182,7 +232,18 @@ static void issue(const char *name, int index, char ch, int n, int delay) {
       }
     }
   });
-  usleep(delay * 1000);
+  if (fixedCadence) {
+    due += delay / 1000.;
+    mach_timebase_info_data_t scale;
+    mach_timebase_info(&scale);
+    uint64_t now = mach_absolute_time();
+    double remaining = due - observe_now();
+    if (remaining > 0)
+      mach_wait_until(now +
+                      (uint64_t)(remaining * 1e9 * scale.denom / scale.numer));
+  } else {
+    usleep(delay * 1000);
+  }
 }
 
 static void script(void) {
@@ -245,11 +306,14 @@ void observe_init(void) {
     }
     // Only the scripted events sent synchronously below belong to the run.
     // Reject accidental keystrokes without reading or logging their contents.
-    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp
-      handler:^NSEvent *(NSEvent *event) {
-        return sendingScriptedEvent ? event : nil;
-      }];
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown |
+                                                  NSEventMaskKeyUp
+                                          handler:^NSEvent *(NSEvent *event) {
+                                            return sendingScriptedEvent ? event
+                                                                        : nil;
+                                          }];
   }
+  fixedCadence = getenv("LAB_FIXED_CADENCE") != NULL;
   snapshotPath = getenv("LAB_CAPTURE");
   double begin = observe_now();
   fprintf(stderr, "B %.9f\n", begin);

@@ -2,13 +2,36 @@
 
 import argparse
 import csv
+import math
 import os
 import sys
+from bisect import bisect_right
 from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from analyze import analyze, pct, write
+
+DIAGNOSTICS = (
+    "due_to_dispatch",
+    "due_to_display",
+    "ready_to_ui",
+    "render_complete",
+    "render_queue",
+    "render_gpu",
+    "render_to_display",
+    "present_complete",
+    "present_queue",
+    "present_gpu",
+    "present_to_display",
+)
+
+
+def elapsed(start, end):
+    # Zero means unavailable on Metal. Never clamp a reversed interval to zero.
+    if 0 < start <= end < math.inf:
+        return (end - start) * 1000
+    return None
 
 
 def compare(path, label):
@@ -33,6 +56,18 @@ def compare(path, label):
     # Keep skipped drawable slots and allow the trailing acquisitions validated
     # by analyze(). Several commands can share their first visible frame.
     acquisitions = [tuple(map(float, a)) for a in records["A"]]
+    due = {int(seq): float(t) for seq, t in records["DUE"]}
+    if len(due) != len(records["DUE"]) or due.keys() - groups.keys():
+        raise ValueError("ambiguous or unmatched DUE marker")
+    ready = {int(seq): float(t) for seq, t in records["R"]}
+    paints = sorted((float(t), int(seq)) for seq, t in records["U"])
+    gpu = {}
+    for draw, kind, commit, start, end, handler in records["G"]:
+        key = (int(draw), kind)
+        # Multiple command buffers with the same label make this sample ambiguous.
+        gpu[key] = (
+            None if key in gpu else tuple(map(float, (commit, start, end, handler)))
+        )
     yields = [float(t) for (t,) in records["YIELD"]]
     sync = int(records["L"][0][3])
     frames = sorted(
@@ -43,7 +78,7 @@ def compare(path, label):
     cases = defaultdict(list)
     for row in events:
         seq = row["seq"]
-        displayed, _, queued, draw = next(f for f in frames if f[1] >= seq)
+        displayed, scene, queued, draw = next(f for f in frames if f[1] >= seq)
         start, end = acquisitions[draw]
         if (
             displayed != row["presented"]
@@ -60,6 +95,35 @@ def compare(path, label):
             acquire=(end - start) * 1000,
             yielded=any(t <= when < queued for when in yields),
         )
+        requested = due.get(seq, 0)
+        if requested <= t:
+            row["due_to_dispatch"] = elapsed(requested, t)
+            row["due_to_display"] = elapsed(requested, displayed)
+
+        # U is emitted before nextDrawable in Revide. A skipped draw or a
+        # later coalesced revision must not charge an unrelated scene's paint.
+        i = bisect_right(paints, start, key=lambda p: p[0]) - 1
+        if i >= 0:
+            painted, revision = paints[i]
+            if revision == scene and (
+                draw == 0 or painted >= acquisitions[draw - 1][1]
+            ):
+                row["ready_to_ui"] = elapsed(ready[seq], painted)
+
+        for kind in ("render", "present"):
+            timing = gpu.get((draw, kind))
+            if not timing:
+                continue
+            commit, gpu_start, gpu_end, handler = timing
+            if not end <= commit <= gpu_start <= gpu_end <= handler < math.inf:
+                continue
+            # Equal Metal timestamps cannot resolve queue vs execution time.
+            # The host completion observation is still useful in that case.
+            row[kind + "_complete"] = elapsed(commit, handler)
+            if gpu_start < gpu_end:
+                row[kind + "_queue"] = elapsed(commit, gpu_start)
+                row[kind + "_gpu"] = elapsed(gpu_start, gpu_end)
+            row[kind + "_to_display"] = elapsed(gpu_end, displayed)
         cases[row["case"]].append(row)
 
     summaries = []
@@ -81,7 +145,12 @@ def compare(path, label):
         for col in ("gap", "ready", "render_wait", "acquire", "metal", "visible"):
             values = gaps if col == "gap" else [r[col] for r in rows]
             for p in (50, 95):
-                out[f"{col}_p{p}"] = round(pct(values, p), 3)
+                out[f"{col}_p{p}"] = round(pct(values, p), 3) if values else None
+        for col in DIAGNOSTICS:
+            values = [r[col] for r in rows if r.get(col) is not None]
+            out[col + "_n"] = len(values)
+            for p in (50, 95):
+                out[f"{col}_p{p}"] = round(pct(values, p), 3) if values else None
         summaries.append(out)
     return script, summaries
 
@@ -149,6 +218,18 @@ def main():
             for c in ("gap", "ready", "acquire", "metal", "visible"):
                 print(f"  {r[c+'_p50']:5.1f}/{r[c+'_p95']:4.1f}", end="")
             print()
+
+    if any(r[c + "_n"] for r in data for c in DIAGNOSTICS if c != "ready_to_ui"):
+        print("Diagnostics in ms (p50/p95, valid groups). Missing intervals omitted.")
+        for r in data:
+            for columns in (DIAGNOSTICS[:3], DIAGNOSTICS[3:7], DIAGNOSTICS[7:]):
+                values = [
+                    f"{c} {r[c+'_p50']:.3f}/{r[c+'_p95']:.3f} ({r[c+'_n']})"
+                    for c in columns
+                    if r[c + "_n"]
+                ]
+                if values:
+                    print(f"{r['run']:<{width}}  {r['case']:<7}  " + "  ".join(values))
 
 
 if __name__ == "__main__":

@@ -349,7 +349,7 @@ def build(app):
     )
 
 
-def run(name, out, smoke, no_vsync):
+def run(name, out, smoke, no_vsync, fixed_cadence=False, metal_timing=False):
     if not name.startswith("product-"):
         raise ValueError("Use a product-... run name")
     path = out / (name + ".log")
@@ -384,6 +384,10 @@ def run(name, out, smoke, no_vsync):
         )
         if "q1" in name or "q2" in name:
             env["LAB_QUEUE"] = "1" if "q1" in name else "2"
+        if fixed_cadence:
+            env["LAB_FIXED_CADENCE"] = "1"
+        if metal_timing:
+            env["LAB_METAL_TIMING"] = "1"
         if smoke:
             env["LAB_SMOKE"] = "1"
         with path.open("x") as f:
@@ -407,6 +411,12 @@ def run(name, out, smoke, no_vsync):
         k: sum(l.startswith(k + " ") for l in lines)
         for k in ("E", "K", "C", "R", "U", "P", "END")
     }
+    if fixed_cadence:
+        counts["DUE"] = sum(line.startswith("DUE ") for line in lines)
+    if metal_timing:
+        stages = [line.split()[2] for line in lines if line.startswith("G ")]
+        counts["render"] = stages.count("render")
+        counts["present"] = stages.count("present")
     routes = [line.split()[1:] for line in lines if line.startswith("ROUTE ")]
     for route in ("early", "fallback"):
         counts[route] = sum(label == route for _, label in routes)
@@ -416,6 +426,8 @@ def run(name, out, smoke, no_vsync):
         result.returncode == 0
         and counts["P"]
         and counts["END"]
+        and (not fixed_cadence or counts["DUE"] == counts["E"])
+        and (not metal_timing or (counts["render"] and counts["present"]))
         and counts["early"] + counts["fallback"] == counts["K"]
         and [int(seq) for seq, _ in routes] == list(range(1, counts["K"] + 1))
         and counts["C"] == counts["K"] + 1 == (132 if smoke else 510)
@@ -441,6 +453,16 @@ if __name__ == "__main__":
         action="store_true",
         help="Request unsynchronized presentation in the disposable app only (may cause tearing)",
     )
+    parser.add_argument(
+        "--fixed-cadence",
+        action="store_true",
+        help="Schedule each input on a fixed timeline within its phase",
+    )
+    parser.add_argument(
+        "--metal-timing",
+        action="store_true",
+        help="Measure render and present command buffer completion separately",
+    )
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--out", type=Path, default=TARGET / "lab/logs")
     parser.add_argument("names", nargs="*")
@@ -457,6 +479,14 @@ if __name__ == "__main__":
         opts.out.mkdir(exist_ok=True, parents=True)
         countdown(EXE, len(opts.names))
         results = (
-            run(name, opts.out, opts.smoke, opts.no_vsync) for name in opts.names
+            run(
+                name,
+                opts.out,
+                opts.smoke,
+                opts.no_vsync,
+                opts.fixed_cadence,
+                opts.metal_timing,
+            )
+            for name in opts.names
         )
         raise SystemExit(0 if all(results) else 1)
