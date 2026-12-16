@@ -115,7 +115,10 @@ physical pixel response and animation completion are excluded.
   accepted in the native host and `ROUTE <sequence> fallback` for a key
   accepted through the regular UI queue. The `K` timestamp precedes the
   successful send. Rejected attempts produce neither marker. The run
-  checks for one route per key and prints totals for both paths.
+  checks for one route per key and prints totals for both paths. `GATE`
+  records the eligibility check before sending and `BLOCK` identifies the
+  class of earlier event routed to egui. `DEFER` marks a queued key whose
+  publication can share a wake with the next key.
 - `U` tags the latest scene, `A` logs drawable acquisition and `P` records
   submission and presentation times. A zero presentation was skipped.
   GPUI can re-present the last scene without rebuilding it. The analysis

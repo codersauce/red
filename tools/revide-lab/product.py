@@ -1,6 +1,6 @@
 """Measure the complete macOS Revide app without editing the shipping crate.
 
-Run product.py --build once, then product.py product-1 product-motion --out DIR.
+Run product.py --build once, then product.py --foreground product-1 product-motion --out DIR.
 Use --smoke for a short correctness check. The output goes to analyze.py.
 Requires Python 3.11+, the pinned Red checkout, and the macOS SDK.
 """
@@ -154,6 +154,44 @@ def prepare():
         "                    self.retained = Some(rev);",
         "                    self.retained = Some(rev);\n                    self.probe_seq = frame.probe_seq;",
     )
+    # Capture the order of window events without writing pointer coordinates,
+    # composition contents or raw keyboard data. A blocker lasts until redraw.
+    patch(
+        src / "host.rs",
+        "        self.queued = true;",
+        """        let reason = match event {
+            WindowEvent::CursorMoved{..} => "pointer",
+            WindowEvent::ModifiersChanged(_) => "modifiers",
+            WindowEvent::Focused(_) => "focus",
+            WindowEvent::Ime(_) => "ime",
+            WindowEvent::KeyboardInput{..} => "key",
+            WindowEvent::Resized(_) => "resize",
+            WindowEvent::Moved(_) => "move",
+            WindowEvent::Occluded(_) => "occlusion",
+            WindowEvent::CursorEntered{..} => "enter",
+            WindowEvent::CursorLeft{..} => "leave",
+            WindowEvent::MouseInput{..} => "button",
+            WindowEvent::MouseWheel{..} => "wheel",
+            _ => "other",
+        };
+        std::io::Write::write_all(&mut std::io::stderr(),format!("BLOCK {reason}\\n").as_bytes()).unwrap();
+        self.queued = true;""",
+    )
+    patch(
+        src / "host.rs",
+        "        if self.queued || self.composing || (repeat && !held) {",
+        """        let reason = if self.queued {"queued"}
+            else if self.composing {"composing"}
+            else if repeat && !held {"repeat"}
+            else if text.is_none() {"text"}
+            else if !root.app.borrow().accepts_text() {"app"}
+            else if root.widget_owns_input() {"egui"}
+            else if !root.ctx.input(|i| i.focused) {"focus"}
+            else if !root.ctx.input(|i| i.modifiers.is_none()) {"modifiers"}
+            else {"ready"};
+        std::io::Write::write_all(&mut std::io::stderr(),format!("GATE {reason}\\n").as_bytes()).unwrap();
+        if self.queued || self.composing || (repeat && !held) {""",
+    )
     patch(
         src / "host.rs",
         "b.tx.try_send(input::text(ch, repeat))",
@@ -193,7 +231,8 @@ def prepare():
         """        pending.scene = Some(scene);
         pending.probe_seq = trace.seq;
         drop(pending);
-        if let Some(line)=log { trace.ready(line); }""",
+        if let Some(line)=log { trace.ready(line); }
+        if defer { std::io::Write::write_all(&mut std::io::stderr(), b"DEFER\\n").unwrap(); }""",
     )
     patch(
         bridge,

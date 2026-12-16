@@ -147,3 +147,47 @@ tessellation from 0.242 to 0.150 ms. Total time was 4.03 versus 4.12 ms
 at the median and 5.46 versus 7.36 ms at p95. The GPU wait also increased
 on the small grid. This comparison does not establish a consistent
 end-to-end speedup at that size.
+
+## Follow-up on document focus, animation pacing and bursts
+
+Two focused, motion-enabled sessions on the same M5 Max used the same
+509-key sequence. The first used `fc7a5a7a`; the second included all three
+changes below. Each cell shows median / p95 milliseconds from AppKit dispatch
+to Metal presentation, using nearest-rank percentiles.
+
+| Input | Samples per run | First implementation | Follow-up |
+| --- | ---: | ---: | ---: |
+| Typing | 60 | 28.38 / 43.69 | 17.28 / 23.45 |
+| Paced typing | 20 | 32.00 / 40.53 | 19.12 / 25.49 |
+| Horizontal movement | 60 | 40.24 / 48.74 | 23.80 / 35.59 |
+| Scrolling | 60 | 40.44 / 48.64 | 27.35 / 40.19 |
+| Rapid scrolling | 60 | 54.73 / 64.71 | 40.14 / 40.42 |
+| Eight-key burst | 20 | 48.11 / 59.33 | 34.30 / 37.33 |
+
+1. **Keyboard routing.** In the earlier trace, all 287 early keys followed
+   an odd number of UI passes. All 222 fallbacks followed an even number.
+   In a separate 131-key diagnostic, egui focus accounted for 55 fallbacks
+   and earlier queued events accounted for 21. A regression test reproduced
+   the document losing AccessKit focus on the second pass. Registering the
+   document ID every pass keeps it stable. The native host treats that ID
+   as editor focus and still defers to other widgets. All 509 scripted keys
+   took the early path in the follow-up. The script uses simple keys. The
+   modified and composed key paths have separate unit tests.
+2. **Animation.** Scroll, trail and particle redraws share a deadline based
+   on the beginning of paint. Editor updates can wake the UI sooner. The
+   median delay between Red publishing the typed character and Metal's
+   present call fell from 8.89 to 1.21 ms. Older frames submitted after
+   publication affected 31 of 60 typing events before and zero afterward.
+   Rapid scrolling still had an older submission on all 60 measured steps.
+3. **Bursts.** The bridge defers new UI wakes for adjacent queued character
+   keys, checking an 8 ms budget between commands. It never waits for
+   additional keys. Red still processes and serializes every input. Across
+   all 22 bursts including warmups, 133 wakes were deferred. The UI drew
+   43 times during this phase, down from 94. A test drives the actual
+   bridge through an insert, Escape, undo, Unicode insert and save.
+
+Both sessions verified key order and editor state. This is one pair of
+runs with multiple changes and variable machine load. It does not isolate
+the contribution of each change. Typing p95 remains above the 16.7 ms
+target. A useful next comparison would vary animation pacing alone and
+measure rapid scroll latency and distinct frames presented together.
