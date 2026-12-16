@@ -1,5 +1,9 @@
 # Revide frontend comparison
 
+The [latest typing results](#two-refresh-intervals-for-typing) compare the
+normal window and full screen with VSync on and off. The full-screen trials with
+VSync off measured 12.13 and 21.69 ms p95. The pooled result was 19.22 ms.
+
 **Keep egui and change how Revide dispatches input and schedules frames.**
 The full application experiment cut median typing latency from 53.2 to
 20.2 ms with motion enabled. None of the minimal clients reached the 16.7 ms
@@ -374,3 +378,142 @@ keeping the editor, renderer and VSync fixed. Separate time spent waiting
 to dispatch each key from time spent waiting for its frame to appear.
 
 See the [latency and frame spacing metrics](../tools/revide-lab/README.md#compare-presentation-timing).
+
+## Two refresh intervals for typing
+
+Use **16.7 ms at p95** from AppKit dispatch to the first display timestamp
+that includes the edit. The 120 Hz test screen also supports variable
+refresh. The target stays fixed across runs. The new typing script measures
+240 regular characters (40 ms apart) followed by 40 paced characters
+(125 ms apart). Both exclude warmup. We also check the whole command script
+separately. See the [lab guide](../tools/revide-lab/README.md#measure-the-167-ms-typing-target).
+
+### Matched typing sessions
+
+The final build (`912643c9`) ran the same fixed-deadline script in each
+session on the M5 Max. The window used 1120 × 740 pixels. Native macOS
+full screen used 6144 × 2560 pixels. Motion stayed enabled. Each run
+verified 293 commands in order, including the command to enter Insert mode
+and warmups. No typed result was stale or merged.
+
+| Window and VSync | Regular p95 ms | Within 16.7 ms | Paced p95 ms | Within 16.7 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Window, on | 30.05 | 18/240 | 35.02 | 1/40 |
+| Window, off | 31.03 | 66/240 | 27.99 | 6/40 |
+| Full screen, on | 33.85 | 39/240 | 34.09 | 2/40 |
+| Full screen, off, first run | 12.13 | 239/240 | 11.08 | 40/40 |
+| Full screen, off, repeat | 21.69 | 185/240 | 23.72 | 24/40 |
+
+**The goal is still open.** Pooling the two identical full-screen runs
+with VSync off gave 19.22 ms p95 for regular typing (424/480 inside budget)
+and 23.29 ms for paced typing (64/80). From the scripted deadline, the
+corresponding p95 values were 27.74 and 32.61 ms. These include time before
+AppKit dispatch. No test includes physical keyboard delivery or pixel response.
+
+Regular typing slowed on both sides of GPU completion. The dispatch-to-GPU
+p95 rose from 6.94 to 9.50 ms. GPU completion to display rose from 6.23 to
+13.46 ms. The key queue took 0.051 and 0.027 ms at p95, respectively.
+Of 55 misses on the repeat, 36 spent more than half the budget on each
+side of GPU completion. The data cannot isolate the reason for that change.
+
+In the default window, 195 of 240 regular characters spent over 16.7 ms
+after GPU completion alone. Keep VSync on by default. To try the fastest
+configuration measured here, start Revide with `--no-vsync` and enter
+macOS full screen. Disabling sync can cause
+[screen tearing](https://developer.apple.com/documentation/quartzcore/cametallayer/displaysyncenabled).
+The setting lasts for one launch.
+
+### The default window
+
+The same 509-command input script ran on the saved pre-change probe
+(`694ac12f`) and the updated one in separate 1120 × 740 windows with
+motion and VSync enabled. Both stayed focused and processed every key
+in order. We ran the updated build first and then the control. Times
+start at AppKit dispatch and use the nearest-rank percentile.
+
+| Action | Previous median / p95 ms | Updated median / p95 ms |
+| --- | ---: | ---: |
+| Typing | 27.41 / 36.66 | 19.24 / 28.45 |
+| Paced typing | 27.55 / 32.74 | 20.92 / 28.40 |
+| Eight-key burst | 47.92 / 56.67 | 33.16 / 53.21 |
+| Horizontal movement | 37.83 / 48.07 | 32.00 / 40.22 |
+| Steady scrolling | 39.04 / 48.34 | 31.90 / 45.03 |
+| Rapid scrolling | 34.84 / 40.57 | 23.77 / 32.18 |
+
+Red published a regular character in 1.69 ms median and 2.52 ms p95,
+down from 3.60 and 5.55 ms. The updated GPU-end-to-display interval
+alone took 23.91 ms p95. Neither build had stale or merged typing results.
+Two updated bursts had a stale submission versus zero in this control.
+An earlier timer trial measured steady scrolling at 36.19 ms p95 and
+bursts at 46.5 ms p95. Repeated desktop timings vary. This one paired
+comparison does not establish a consistent improvement in every workload.
+
+### Why presentation comes first
+
+A windowed timing experiment compared six presentation methods in one
+Revide session. The ordinary VSync path measured 36.33 ms p95. Presenting
+directly after Metal scheduled the command buffer took 29.74 ms. Using a
+[Core Animation transaction](https://developer.apple.com/documentation/quartzcore/cametallayer/presentswithtransaction)
+took 39.71 ms, or 36.45 ms with an explicit flush. The first unsynchronized
+sample looked promising at 18.74 ms. The longer windowed runs did not
+repeat that result. Each variant in the short experiment had 60 regular
+characters. None lost or merged a key.
+
+A separate Metal program measured the display path using a small progress
+indicator. It did no editing, text layout or egui work. Its fastest
+windowed result was 22.53 ms p95. A
+[Metal display link](https://developer.apple.com/documentation/quartzcore/cametaldisplaylink/preferredframelatency)
+requested a single frame of latency, but its median target presentation
+time was 24.93 ms after the callback. These observations apply to this
+desktop and workload. They do not establish a lower bound for every Mac.
+
+Changing the same test window from 1120 × 740 to full screen at 6144 × 2560
+brought the unsynchronized p95 from 23.79 to 11.56 ms. All 40 full-screen
+samples finished inside budget. Apple describes
+[direct-to-display eligibility](https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos)
+for opaque full-screen Metal content. We did not verify the compositor path.
+Revide has a much larger grid to draw at that size. The indicator results
+cannot be used as editor timings.
+
+### Independent editor and rendering checks
+
+- **Command processing.** Red used to publish complete plugin snapshots
+  for a buffer edit and immediately rebuild them for the cursor event.
+  It now shares the first publication across those adjacent notifications,
+  keeps unchanged viewport rows, and skips language server lookup when
+  there are no clients. In a headless comparison at 110 × 34 cells with
+  224 measured edits per build, p95 fell from 3.51 to 2.19 ms at 40 ms
+  intervals. These tests run the same editor and plugins without the
+  native window or a GPU.
+- **Grid paint.** Printable ASCII spans skip the Unicode segmentation step
+  and advance through padding without painting it. Mixed text retains the
+  grapheme path. Median paint time improved in 20 of 21 workload and size
+  combinations. At 613 × 121 cells, the typing median fell from 1.14 to
+  0.53 ms and animated scrolling from 2.14 to 0.94 ms. Shape and changed-row
+  counts matched in the paired runs.
+- **Background fills.** Omitting fills that duplicate the opaque base
+  reduced median shapes per full-screen typing frame from 8,760 to 6,279.
+  Tessellation fell from 0.38 to 0.20 ms. Median total offscreen time
+  was similar at 5.37 and 5.33 ms. Four pixel comparisons at 1×, 1.25×,
+  1.5× and 2× matched. Each grid experiment used an A–B–B–A order,
+  seven workloads, three sizes and 8,400 samples.
+- **Retained text and accessibility.** Unchanged rows reuse their text shapes
+  while the layout, font atlas and styled spans match. Rows with shared
+  vector symbols and moving viewports keep the ordinary paint path.
+  AccessKit receives every row and a fresh selection. On the full-size
+  grid, median typing paint fell from 0.487 to 0.076 ms. Median scrolling
+  paint with animation disabled stayed near 0.51 ms. This third comparison
+  used the same 8,400-sample protocol.
+- **Work between keys.** In a traced replay of 60 unsaved characters at
+  125 ms intervals, Git completed 15 status scans outside a repository.
+  The plugin now waits for disk and workspace events and retains polling
+  and explicit refresh. The same replay logged one scan. The indent-guide
+  plugin also avoids a redundant viewport request on column-only moves.
+  A native trial that temporarily raised key-processing priority had mixed
+  results across blocks. The app keeps its original scheduling priority.
+
+Red and Revide retain the same division of work. The [editor](../src/editor.rs)
+provides snapshots to plugins and publishes changed rows to Revide. The
+[grid](../crates/revide/src/grid.rs) checks [cached shapes](../crates/revide/src/grid/retained.rs)
+against the current row before drawing it. The [accessibility tree](../crates/revide/src/accessibility.rs)
+uses the current document text independently of the retained visual shapes.
