@@ -58,6 +58,7 @@ jobs:
         shell: pwsh
         run: |
           $exe = "$env:LOCALAPPDATA\Programs\Revide\revide.exe"
+          New-Item -ItemType Directory -Force "$env:USERPROFILE\.config\red" | Out-Null
           foreach ($asset in @($env:PREVIOUS, $env:ARCHIVE)) {
             $install = Start-Process ".\$asset" -ArgumentList '/VERYSILENT','/NORESTART','/SUPPRESSMSGBOXES','/NOCLOSEAPPLICATIONS' -Wait -PassThru
             if ($install.ExitCode) { exit $install.ExitCode }
@@ -69,6 +70,6 @@ jobs:
               $check = Start-Process $exe -ArgumentList $flag -RedirectStandardOutput output.txt -RedirectStandardError error.txt -Wait -PassThru
               Write-Output "$flag exited with $($check.ExitCode)"
               Get-Content output.txt,error.txt | Select-Object -First 30
-              if ($asset -eq $env:ARCHIVE -and $check.ExitCode) { throw "Failed $flag" }
+              if ($check.ExitCode) { throw "Failed $flag" }
             }
           }
