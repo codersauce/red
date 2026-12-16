@@ -669,7 +669,7 @@ impl eframe::App for App {
         self.updates
             .poll(ctx, self.settings.updates, frame.check_updates);
         if frame.restart_blocked {
-            self.updates.blocked = true;
+            self.updates.blocked = Some("Finish the active agent turn before restarting.".into());
             updates::request_check(ctx);
         }
         if self.updates.take_close_settings()

@@ -62,7 +62,7 @@ pub struct Updates {
     pub position: Option<(usize, usize)>,
     pub reserved: bool,
     pub restart: bool,
-    pub blocked: bool,
+    pub blocked: Option<String>,
 }
 
 pub fn request_check(ctx: &Context) {
@@ -317,8 +317,8 @@ impl Updates {
                             });
                         });
                         ui.add_space(10.);
-                        if self.blocked {
-                            ui.label("Finish the active agent turn before restarting.");
+                        if let Some(reason) = &self.blocked {
+                            ui.label(reason);
                         }
                         if let State::Failed(e) = &self.state {
                             ui.label(e);
@@ -389,8 +389,12 @@ impl Updates {
                     )
                     .clicked() =>
             {
+                if let Some(Err(error)) = self.session.as_ref().map(Session::can_restart) {
+                    self.blocked = Some(error.to_string());
+                    return;
+                }
                 self.open = false;
-                self.blocked = false;
+                self.blocked = None;
                 pending.push_back(Request::Restart);
             }
             _ => {}

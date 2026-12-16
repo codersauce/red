@@ -38,6 +38,23 @@ impl Session {
         managed_root(&self.executable)
     }
 
+    /// Preflight before asking the editor to quit. Recheck during installation
+    /// because a second process can start while the user is saving.
+    pub fn can_restart(&self) -> Result<()> {
+        self.lock.unlock()?;
+        let exclusive = self.lock.try_lock();
+        if exclusive.is_ok() {
+            self.lock.unlock()?;
+        }
+        self.lock.lock_shared()?;
+        exclusive.context("Close other Revide windows before restarting")?;
+        ensure!(
+            self.identity == same_file::Handle::from_path(&self.executable)?,
+            "Revide changed on disk"
+        );
+        Ok(())
+    }
+
     pub fn apply(self, staged: Staged, restart: bool) -> Result<()> {
         self.lock.unlock()?;
         self.lock
@@ -126,26 +143,12 @@ impl Staged {
                     .success(),
                 "Gatekeeper rejected Revide"
             );
-            ensure!(
-                Command::new("/usr/bin/lipo")
-                    .arg(app.join("Contents/MacOS/revide"))
-                    .args([
-                        "-verify_arch",
-                        if cfg!(target_arch = "aarch64") {
-                            "arm64"
-                        } else {
-                            "x86_64"
-                        }
-                    ])
-                    .status()?
-                    .success(),
-                "Wrong Revide architecture"
-            );
             verify_version(&app.join("Contents/MacOS/revide"), version)?;
         }
         #[cfg(target_os = "linux")]
         {
             let app = dir.path().join("revide");
+            fs::create_dir(&app)?;
             let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
             for entry in tar.entries()? {
                 let mut entry = entry?;
@@ -220,7 +223,22 @@ impl Staged {
 
 #[cfg(unix)]
 fn verify_version(exe: &Path, version: &str) -> Result<()> {
-    let output = Command::new(exe).arg("--version").output()?;
+    // Use the OS launcher so checking an update never prompts the user
+    // to install Xcode command line tools.
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut arch = Command::new("/usr/bin/arch");
+        arch.arg(if cfg!(target_arch = "aarch64") {
+            "-arm64"
+        } else {
+            "-x86_64"
+        })
+        .arg(exe);
+        arch
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut command = Command::new(exe);
+    let output = command.arg("--version").output()?;
     ensure!(
         output.status.success()
             && String::from_utf8(output.stdout)?.trim() == format!("revide {version}"),
@@ -265,6 +283,25 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn restart_waits_for_other_windows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session");
+        let first = File::create(&path)?;
+        let other = File::open(&path)?;
+        first.lock_shared()?;
+        other.lock_shared()?;
+        let session = Session {
+            lock: first,
+            executable: path.clone(),
+            identity: same_file::Handle::from_path(&path)?,
+            stamp: path,
+        };
+        assert!(session.can_restart().is_err());
+        drop(other);
+        session.can_restart()
+    }
+
     #[test]
     fn failed_restart_restores_the_entire_previous_install() {
         let parent = tempfile::tempdir().unwrap();

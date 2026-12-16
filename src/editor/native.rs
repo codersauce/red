@@ -60,7 +60,7 @@ impl DetachedEditorCore {
     pub fn reserve_update_hint(
         &mut self,
         show: bool,
-    ) -> anyhow::Result<crate::headless::RenderDelta> {
+    ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
         self.editor.update.reserve_hint = show;
         self.editor.render(&mut self.render_buffer)?;
         self.finish_render()
