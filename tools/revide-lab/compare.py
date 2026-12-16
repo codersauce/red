@@ -34,6 +34,33 @@ def elapsed(start, end):
     return None
 
 
+def cadence(case, rows, frames, painted_at):
+    """Count distinct refreshed draws, not merely repeated presentations."""
+    if case not in ("move", "scroll", "fast"):
+        return None, None, None
+    # Use the display window of the measured inputs, excluding warmup and
+    # the animation tail. Merged keys sharing a frame count just once.
+    first, last = rows[0], rows[-1]
+    times = sorted(
+        {
+            displayed
+            for displayed, scene, _, draw in frames
+            if draw in painted_at
+            and first["presented"] <= displayed <= last["presented"]
+            # A later revision can be the first to show the final input.
+            and first["seq"] <= scene
+        }
+    )
+    if len(times) < 2:
+        return len(times), None, None
+    gaps = [(b - a) * 1000 for a, b in zip(times, times[1:])]
+    return (
+        len(times),
+        round(len(gaps) / (times[-1] - times[0]), 3),
+        round(pct(gaps, 95), 3),
+    )
+
+
 def compare(path, label):
     records = defaultdict(list)
     for line in path.read_text(errors="replace").splitlines():
@@ -75,16 +102,33 @@ def compare(path, label):
         for draw, seq, q, d in records["P"]
         if float(d) > 0 and int(seq) < 2**63
     )
+    # A fresh U before nextDrawable can repaint the same revision at a new
+    # animation position. Submissions reusing a prior paint have no new U.
+    painted_at = {}
+    for _, scene, queued, draw in frames:
+        start, end = acquisitions[draw]
+        if not start <= end <= queued or (
+            draw + 1 < len(acquisitions) and acquisitions[draw + 1][0] < queued
+        ):
+            raise ValueError(f"ambiguous acquisition for drawable {draw}")
+        i = bisect_right(paints, start, key=lambda p: p[0]) - 1
+        if i >= 0:
+            painted, revision = paints[i]
+            if revision == scene and (
+                draw == 0 or painted >= acquisitions[draw - 1][1]
+            ):
+                painted_at[draw] = painted
+
+    # Count already submitted draws with a future display timestamp at
+    # dispatch. This includes compositor buffering beyond the drawable pool.
+    submitted = sorted(q for _, _, q, _ in frames)
+    displayed_at = [d for d, _, _, _ in frames]
     cases = defaultdict(list)
     for row in events:
         seq = row["seq"]
-        displayed, scene, queued, draw = next(f for f in frames if f[1] >= seq)
+        displayed, _, queued, draw = next(f for f in frames if f[1] >= seq)
         start, end = acquisitions[draw]
-        if (
-            displayed != row["presented"]
-            or not start <= end <= queued
-            or (draw + 1 < len(acquisitions) and acquisitions[draw + 1][0] < queued)
-        ):
+        if displayed != row["presented"]:
             raise ValueError(f"ambiguous drawable for group {seq}")
         t, size = groups[seq]
         early = sum(route == "early" for _, route in routes[seq - size : seq])
@@ -92,6 +136,8 @@ def compare(path, label):
             t=t,
             size=size,
             early=early,
+            pending_at_dispatch=bisect_right(submitted, t)
+            - bisect_right(displayed_at, t),
             acquire=(end - start) * 1000,
             yielded=any(t <= when < queued for when in yields),
         )
@@ -100,15 +146,8 @@ def compare(path, label):
             row["due_to_dispatch"] = elapsed(requested, t)
             row["due_to_display"] = elapsed(requested, displayed)
 
-        # U is emitted before nextDrawable in Revide. A skipped draw or a
-        # later coalesced revision must not charge an unrelated scene's paint.
-        i = bisect_right(paints, start, key=lambda p: p[0]) - 1
-        if i >= 0:
-            painted, revision = paints[i]
-            if revision == scene and (
-                draw == 0 or painted >= acquisitions[draw - 1][1]
-            ):
-                row["ready_to_ui"] = elapsed(ready[seq], painted)
+        if draw in painted_at:
+            row["ready_to_ui"] = elapsed(ready[seq], painted_at[draw])
 
         for kind in ("render", "present"):
             timing = gpu.get((draw, kind))
@@ -142,7 +181,15 @@ def compare(path, label):
             stale_frames=sum(r["stale"] for r in rows),
             coalesced=sum(r["newer"] for r in rows),
         )
-        for col in ("gap", "ready", "render_wait", "acquire", "metal", "visible"):
+        for col in (
+            "gap",
+            "ready",
+            "render_wait",
+            "acquire",
+            "metal",
+            "visible",
+            "pending_at_dispatch",
+        ):
             values = gaps if col == "gap" else [r[col] for r in rows]
             for p in (50, 95):
                 out[f"{col}_p{p}"] = round(pct(values, p), 3) if values else None
@@ -151,6 +198,9 @@ def compare(path, label):
             out[col + "_n"] = len(values)
             for p in (50, 95):
                 out[f"{col}_p{p}"] = round(pct(values, p), 3) if values else None
+        out["painted_frames"], out["painted_fps"], out["frame_gap_p95"] = cadence(
+            case, rows, frames, painted_at
+        )
         summaries.append(out)
     return script, summaries
 
@@ -201,10 +251,10 @@ def main():
 
     width = max(3, *map(len, labels))
     print(
-        "Milliseconds p50/p95. Gap measures actual dispatch intervals. Stale counts groups."
+        "Timings in ms, p50/p95. Gap measures dispatch intervals. Stale counts groups. Pending counts frames."
     )
     print(
-        f"{'run':<{width}}  case      n  sync  focused   early   stale  merged         gap       ready     acquire       Metal     visible"
+        f"{'run':<{width}}  case      n  sync  focused   early   stale  merged  pending p50/p95         gap       ready     acquire       Metal     visible"
     )
     for case in dict.fromkeys(r["case"] for r in data):
         for r in data:
@@ -212,12 +262,21 @@ def main():
                 continue
             print(
                 f"{r['run']:<{width}}  {case:<7} {r['groups']:3}  {r['display_sync']:4} {r['focused']:7} "
-                f"{r['early']:3}/{r['keys']:<3}  {r['stale_groups']:5}  {r['coalesced']:6}",
+                f"{r['early']:3}/{r['keys']:<3}  {r['stale_groups']:5}  {r['coalesced']:6}"
+                f"        {r['pending_at_dispatch_p50']:3}/{r['pending_at_dispatch_p95']:<3}",
                 end="",
             )
             for c in ("gap", "ready", "acquire", "metal", "visible"):
                 print(f"  {r[c+'_p50']:5.1f}/{r[c+'_p95']:4.1f}", end="")
             print()
+
+    print("Motion cadence of newly painted frames (excluding warmup and settling).")
+    for r in data:
+        if r["painted_fps"] is not None:
+            print(
+                f"{r['run']:<{width}}  {r['case']:<7}  {r['painted_frames']:4} frames  "
+                f"{r['painted_fps']:6.1f} fps  p95 gap {r['frame_gap_p95']:.2f} ms"
+            )
 
     if any(r[c + "_n"] for r in data for c in DIAGNOSTICS if c != "ready_to_ui"):
         print("Diagnostics in ms (p50/p95, valid groups). Missing intervals omitted.")

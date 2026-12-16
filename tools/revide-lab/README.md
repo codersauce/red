@@ -94,6 +94,23 @@ dispatch gap too. The script sends keys synchronously on the main thread,
 so presentation stalls can delay the next input. Acquisition and display
 waits measure different portions of the total. Stage percentiles do not add.
 
+The comparison also reports two independent measures of visual timing.
+
+- `pending_at_dispatch` counts earlier submissions whose display timestamps
+  are later than the AppKit event. This includes time in the compositor.
+  The number can exceed the Metal drawable limit. Skipped submissions with
+  no display timestamp are excluded.
+- `painted_frames`, `painted_fps` and `frame_gap_p95` cover the interval
+  between the first and last measured movement results. A fresh scene
+  paint can show the same editor revision at a new animation position.
+  Count distinct display timestamps backed by such paints. Exclude skipped
+  draws, presentations without a new paint, warmup and settling. FPS is
+  the number of gaps divided by their duration in seconds. This measures
+  frame delivery without comparing pixels.
+
+Run `python3 -B tools/revide-lab/test_compare.py` to check these joins
+without launching a window.
+
 ## Reproduce the minimal client comparison
 
 Run from the root of the performance worktree on Apple Silicon with a working
