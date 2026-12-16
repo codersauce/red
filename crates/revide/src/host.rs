@@ -6,6 +6,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::HashSet,
     rc::Rc,
+    time::{Duration, Instant},
 };
 use winit::{
     application::ApplicationHandler,
@@ -77,9 +78,34 @@ struct Keys {
     queued: bool,
     composing: bool,
     pressed: HashSet<PhysicalKey>,
+    first_sent: Option<Instant>,
 }
 
 impl Keys {
+    /// An animation timer can fire while Red is handling the key. Let its
+    /// publication preempt the timer, but never block the event loop or
+    /// extend the deadline for another key.
+    fn animation_retry(&self, id: WindowId, root: &Root, now: Instant) -> Option<UserEvent> {
+        // About half one 120 Hz interval. A slow command must not stall motion.
+        let when = self.first_sent? + Duration::from_millis(4);
+        if self.editor != Some(id) || self.queued || now >= when {
+            return None;
+        }
+        let app = root.app.borrow();
+        if !crate::scene::pacing::animating(&root.ctx)
+            || !app.accepts_text()
+            || !app.bridge.as_ref()?.is_idle()
+        {
+            return None;
+        }
+        let viewport_id = egui::ViewportId::ROOT;
+        Some(UserEvent::RequestRepaint {
+            viewport_id,
+            when,
+            cumulative_pass_nr: root.ctx.cumulative_pass_nr_for(viewport_id),
+        })
+    }
+
     fn consume(&mut self, id: WindowId, event: &WindowEvent, root: &Root) -> bool {
         if self.editor != Some(id) {
             return false;
@@ -137,6 +163,7 @@ impl Keys {
             return false;
         }
         if text.is_some_and(|ch| root.send(ch, repeat)) {
+            self.first_sent.get_or_insert_with(Instant::now);
             self.pressed.insert(physical);
             return true;
         }
@@ -202,12 +229,18 @@ impl Root {
 
 impl ApplicationHandler<UserEvent> for Host<'_> {
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if self
-            .root
-            .get()
-            .is_some_and(|root| self.keys.consume(id, &event, root))
-        {
-            return;
+        if let Some(root) = self.root.get() {
+            if self.keys.consume(id, &event, root) {
+                return;
+            }
+            if matches!(event, WindowEvent::RedrawRequested) {
+                if let Some(retry) = self.keys.animation_retry(id, root, Instant::now()) {
+                    // egui can coalesce a new wake with the very pass we skipped.
+                    // Arm eframe's deadline directly, without acknowledging a draw.
+                    self.native.user_event(el, retry);
+                    return;
+                }
+            }
         }
         self.native.window_event(el, id, event);
         // Only a root paint invokes App::update. Settings has a separate
@@ -215,6 +248,7 @@ impl ApplicationHandler<UserEvent> for Host<'_> {
         if let Some(root) = self.root.get().filter(|r| r.updated.replace(false)) {
             self.keys.editor = Some(id);
             self.keys.queued = false;
+            self.keys.first_sent = None;
             root.after_draw();
         }
     }
@@ -397,6 +431,44 @@ mod tests {
             assert!(keys.key(&root, A, Pressed, false, Some('a')));
             assert!(rx.try_recv().is_ok());
         }
+    }
+
+    #[test]
+    fn only_stale_animation_passes_yield_until_the_first_keys_deadline() {
+        let (root, mut rx) = editor(2);
+        let id = WindowId::dummy();
+        let mut keys = Keys {
+            editor: Some(id),
+            ..Default::default()
+        };
+        let _ = root.ctx.run(Default::default(), |ctx| {
+            crate::scene::pacing::begin(ctx);
+            crate::scene::pacing::animate(ctx);
+        });
+        assert!(keys.animation_retry(id, &root, Instant::now()).is_none());
+        assert!(keys.key(&root, A, Pressed, false, Some('a')));
+        let first = keys.first_sent.unwrap();
+        assert!(keys.key(&root, A, Pressed, true, Some('a')));
+        let now = first + Duration::from_millis(1);
+        let Some(UserEvent::RequestRepaint {
+            when, viewport_id, ..
+        }) = keys.animation_retry(id, &root, now)
+        else {
+            panic!("expected bounded retry")
+        };
+        assert_eq!(viewport_id, egui::ViewportId::ROOT);
+        assert_eq!(when, first + Duration::from_millis(4));
+        assert!(keys.animation_retry(id, &root, when).is_none());
+        assert_eq!(rx.len(), 2);
+        assert!(matches!(rx.try_recv(), Ok(Request::Input(_))));
+        keys.queued = true;
+        assert!(keys.animation_retry(id, &root, now).is_none());
+        keys.queued = false;
+        root.app.borrow_mut().pending.push_back(Request::Snapshot);
+        assert!(keys.animation_retry(id, &root, now).is_none());
+        root.app.borrow_mut().pending.clear();
+        crate::scene::pacing::begin(&root.ctx);
+        assert!(keys.animation_retry(id, &root, now).is_none());
     }
 
     #[test]

@@ -17,12 +17,22 @@ fn paint_id() -> Id {
     Id::new("revide-scene-paint")
 }
 
-pub(super) fn begin(ctx: &Context) {
+pub(crate) fn begin(ctx: &Context) {
     let paint = Paint {
         start: Instant::now(),
         scheduled: Duration::MAX,
     };
     ctx.data_mut(|data| *data.get_temp_mut_or_default::<Option<Paint>>(paint_id()) = Some(paint));
+}
+
+/// Was the last editor paint animating? A long blink timer by itself
+/// must not turn an ordinary redraw into an animation opportunity.
+pub(crate) fn animating(ctx: &Context) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<Option<Paint>>(paint_id())
+            .flatten()
+            .is_some_and(|paint| paint.scheduled <= FRAME)
+    })
 }
 
 pub(crate) fn animate(ctx: &Context) {
@@ -75,7 +85,9 @@ mod tests {
         });
         let _ = ctx.run(RawInput::default(), |ctx| {
             begin(ctx);
+            assert!(!animating(ctx));
             animate(ctx);
+            assert!(animating(ctx));
             animate(ctx);
             after(ctx, Duration::from_millis(550));
         });

@@ -101,6 +101,19 @@ impl Bridge {
         )
     }
 
+    /// Only an empty handoff can safely yield an animation pass. A writer
+    /// holding the lock may already be publishing the frame we want.
+    pub fn is_idle(&self) -> bool {
+        self.frame.try_lock().is_ok_and(|frame| {
+            frame.revision.is_none()
+                && frame.settings.is_none()
+                && frame.error.is_none()
+                && frame.exit.is_none()
+                && !frame.check_updates
+                && !frame.restart_blocked
+        })
+    }
+
     pub fn take(&self) -> Frame {
         std::mem::take(&mut *self.frame.lock().unwrap())
     }
@@ -610,6 +623,22 @@ mod tests {
             }))
         ));
         assert!(!plain_key(Some(&Request::Input(press(KeyCode::Escape)))));
+    }
+
+    #[test]
+    fn only_empty_handoffs_can_yield_an_animation() {
+        let (bridge, _rx) = Bridge::test_channel(1);
+        assert!(bridge.is_idle());
+        let mut writing = bridge.frame.lock().unwrap();
+        assert!(!bridge.is_idle());
+        writing.revision = Some(5);
+        drop(writing);
+        assert!(!bridge.is_idle());
+        assert_eq!(bridge.take().revision, Some(5));
+        bridge.frame.lock().unwrap().check_updates = true;
+        assert!(!bridge.is_idle());
+        assert!(bridge.take().check_updates);
+        assert!(bridge.is_idle());
     }
 
     #[test]
