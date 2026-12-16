@@ -16,6 +16,8 @@ DIAGNOSTICS = (
     "due_to_dispatch",
     "due_to_display",
     "ready_to_ui",
+    "input_wait",
+    "dispatch_to_gpu_end",
     "render_complete",
     "render_queue",
     "render_gpu",
@@ -97,6 +99,7 @@ def compare(path, label):
         )
     yields = [float(t) for (t,) in records["YIELD"]]
     sync = int(records["L"][0][3])
+    surface = (records["FULL"] or records["L"])[0]
     frames = sorted(
         (float(d), int(seq), float(q), int(draw))
         for draw, seq, q, d in records["P"]
@@ -163,6 +166,8 @@ def compare(path, label):
                 row[kind + "_queue"] = elapsed(commit, gpu_start)
                 row[kind + "_gpu"] = elapsed(gpu_start, gpu_end)
             row[kind + "_to_display"] = elapsed(gpu_end, displayed)
+            if kind == "render" and gpu_end <= displayed:
+                row["dispatch_to_gpu_end"] = elapsed(t, gpu_end)
         cases[row["case"]].append(row)
 
     summaries = []
@@ -174,8 +179,8 @@ def compare(path, label):
             groups=len(rows),
             display_sync=sync,
             fullscreen=int(bool(records["FULL"])),
-            width=int((records["FULL"] or records["L"])[0][0]),
-            height=int((records["FULL"] or records["L"])[0][1]),
+            width=int(surface[0]),
+            height=int(surface[1]),
             yielded_groups=sum(r["yielded"] for r in rows),
             focused=sum(r["focus"] for r in rows),
             early=sum(r["early"] for r in rows),
@@ -279,6 +284,7 @@ def main():
             print(
                 f"{r['run']:<{width}}  {r['case']:<7}  "
                 f"{r['within_budget']}/{r['groups']} within {BUDGET_MS} ms  "
+                f"p95 {r['visible_p95']:.3f} ms  "
                 f"{r['width']}×{r['height']} {'full screen' if r['fullscreen'] else 'window'}"
             )
 
@@ -294,7 +300,7 @@ def main():
     if any(r[c + "_n"] for r in data for c in DIAGNOSTICS if c != "ready_to_ui"):
         print("Diagnostics in ms (p50/p95, valid groups). Missing intervals omitted.")
         for r in data:
-            for columns in (DIAGNOSTICS[:3], DIAGNOSTICS[3:7], DIAGNOSTICS[7:]):
+            for columns in (DIAGNOSTICS[:5], DIAGNOSTICS[5:9], DIAGNOSTICS[9:]):
                 values = [
                     f"{c} {r[c+'_p50']:.3f}/{r[c+'_p95']:.3f} ({r[c+'_n']})"
                     for c in columns

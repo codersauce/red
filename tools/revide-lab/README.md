@@ -108,6 +108,23 @@ the grid size and the presentation path. Compare runs of the same size
 before attributing a change to the editor. Use `--no-vsync` only for a
 separate trial because it can cause tearing.
 
+To check repeatability, give `analyze.py` the logs from the same build.
+It pools samples from matching product workloads, sizes, timing modes,
+drawable counts and VSync settings. Use `compare.py` to inspect the
+individual runs. A pooled percentile uses every key. Averaging the
+per-run p95 values gives a different result.
+
+```fish
+set logs "$results"/repeat-*/product-motion.log
+python3 $lab/analyze.py --out "$results/pooled" $logs
+python3 $lab/compare.py --out "$results/repeats.csv" $logs
+```
+
+`input_wait` spans the first accepted key's queue timestamp through the
+start of command processing. With Metal timing, `dispatch_to_gpu_end` and
+`render_to_display` split the visible interval at the render command
+buffer's GPU end time. Compare their distributions separately.
+
 ### Compare presentation timing
 
 Use a separate directory for each run with the same input script. These

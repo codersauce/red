@@ -52,6 +52,7 @@ G 1 render 1.015 1.016 1.017 1.018
         self.assertEqual(row["ready_to_ui_p50"], 1.0)
         self.assertEqual(row["render_complete_p50"], 3.0)
         self.assertEqual(row["render_gpu_p50"], 1.0)
+        self.assertEqual(row["dispatch_to_gpu_end_p50"], 7.0)
         self.assertEqual(row["render_to_display_p50"], 23.0)
         self.assertEqual(row["present_to_display_p50"], 22.0)
         self.assertIsNone(row["present_gpu_p50"])
@@ -213,9 +214,22 @@ P 3 1 1.016 1.040
             [(r["case"], r["groups"], r["within_budget"]) for r in rows],
             [("type", 240, 239), ("paced", 40, 40)],
         )
-        log.read_text.return_value = log.read_text.return_value.replace(
-            "type 10 ", "type 9 "
+        self.assertEqual(rows[0]["input_wait_p95"], 0.0)
+        window = log.read_text.return_value
+        _, control = compare.analyze(log)
+        for change in [
+            window.replace("L 1120 740 2 1", "L 1120 740 2 0"),
+            "FULL 6144 2560 1.00 120 1\n" + window,
+        ]:
+            log.read_text.return_value = change
+            _, changed = compare.analyze(log)
+            self.assertNotEqual(control["backend"], changed["backend"])
+        log.read_text.return_value = window.replace(
+            "E 1 insert 0 i 1 2.125 1", "E 1 insert 0 i 1 2.125 0"
         )
+        with self.assertRaisesRegex(AssertionError, "lost focus"):
+            compare.compare(log, "test")
+        log.read_text.return_value = window.replace("type 10 ", "type 9 ")
         with self.assertRaisesRegex(AssertionError, "wrong phase or warmup"):
             compare.compare(log, "test")
 
@@ -239,6 +253,7 @@ P 3 1 1.016 1.040
         ):
             with self.subTest(extra=extra):
                 row = self.summarize(extra)
+                self.assertEqual(row["dispatch_to_gpu_end_n"], 0)
                 self.assertEqual(row["render_to_display_n"], 0)
                 self.assertIsNone(row["render_to_display_p95"])
                 self.assertIsNone(row["due_to_dispatch_p50"])

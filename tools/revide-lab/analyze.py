@@ -41,6 +41,7 @@ def analyze(path):
         assert grouped["TYPING"] == [["240", "40"]]
         assert expected == "i" + "xa" * 125 + "ax" * 21, "typing script mismatch"
         assert len(events) == 293
+        assert all(e[-1] == "1" for e in events), "typing run lost focus"
         assert [int(seq) for seq, _ in grouped["DUE"]] == list(range(1, 294))
         phases = [(e[1], int(e[2])) for e in events]
         assert phases == [
@@ -50,13 +51,22 @@ def analyze(path):
         ], "wrong phase or warmup"
     else:
         assert len(expected) in {509, 131, 88}, "truncated input script"
+    width, height, drawables, sync = grouped["L"][0]
     if grouped["FULL"]:
         (full,) = grouped["FULL"]
-        width, height, scale, hz, sync = full
+        width, height, scale, hz, measured_sync = full
         assert int(width) > 0 and int(height) > 0 and float(scale) > 0
-        assert int(hz) > 0 and sync == grouped["L"][0][3]
+        assert int(hz) > 0 and measured_sync == sync
+        surface = f"full {width}x{height} {scale}x {hz}Hz"
     else:
-        assert grouped["L"][0][:2] == ["1120", "740"], grouped["L"]
+        assert [width, height] == ["1120", "740"], grouped["L"]
+        surface = f"window {width}x{height}"
+    # Desktop scripts use the same filename in separate output folders.
+    # Keep different product workloads and presentation settings apart.
+    if path.stem.startswith("product-"):
+        workload = "typing" if grouped["TYPING"] else "mixed"
+        cadence = "fixed" if grouped["DUE"] else "relative"
+        backend += f" {workload} {len(expected)} {cadence} {surface} drawables={drawables} sync={sync}"
     # GPUI 0.2.2 still presents cached scenes after the last input. These
     # callbacks must be contiguous through the final result; up to four
     # trailing acquisitions may still be in flight at process exit.
@@ -136,6 +146,7 @@ def analyze(path):
                 newer=int(seq != s),
                 presented=onscreen,
                 dispatch=(sent - t) * 1e3,
+                input_wait=(start - sent) * 1e3,
                 editor=(done - start) * 1e3,
                 ready=(ready[s] - t) * 1e3,
                 render_wait=(queued - ready[s]) * 1e3,
@@ -221,6 +232,7 @@ def main():
             )
             for col in (
                 "dispatch",
+                "input_wait",
                 "editor",
                 "ready",
                 "render_wait",
