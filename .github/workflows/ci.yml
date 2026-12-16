@@ -95,6 +95,7 @@ jobs:
         with:
           version: 1.7.12
 
+      - run: python3 scripts/desktop_version.py
       - name: Verify README release version
         run: python3 scripts/readme_release.py --check
 

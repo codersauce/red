@@ -140,7 +140,7 @@ pub enum Command {
     Revert,
 }
 
-fn icon(ctx: &Context) -> TextureHandle {
+pub(crate) fn icon(ctx: &Context) -> TextureHandle {
     let img =
         eframe::icon_data::from_png_bytes(include_bytes!("../../../images/revide/revide-64.png"))
             .expect("bundled Revide icon");

@@ -5210,7 +5210,7 @@ dependencies = [
 
 [[package]]
 name = "revide"
-version = "0.1.0"
+version = "0.16.2"
 dependencies = [
  "allsorts",
  "anyhow",
@@ -5218,8 +5218,10 @@ dependencies = [
  "clap",
  "crossterm",
  "eframe",
+ "flate2",
  "fontdb",
  "husk-cli",
+ "libc",
  "muda",
  "nix 0.28.0",
  "objc2 0.6.4",
@@ -5230,7 +5232,9 @@ dependencies = [
  "objc2-uniform-type-identifiers 0.3.2",
  "red",
  "rfd",
+ "same-file",
  "serde",
+ "tar",
  "tempfile",
  "tokio",
  "toml 0.8.23",

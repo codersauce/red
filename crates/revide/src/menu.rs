@@ -45,6 +45,7 @@ impl MenuBar {
             true,
             &[
                 &System::about(Some("About Revide"), None),
+                &MenuItem::with_id("updates", "Check for Updates…", true, None),
                 &System::separator(),
                 &command("settings", "Settings…", Code::Comma),
                 &shifted("settings-embedded", "Settings in Editor…", Code::Comma),
@@ -142,6 +143,7 @@ fn dispatch(
     cmd: &mut Command,
 ) {
     match item {
+        "updates" => crate::updates::request_check(ctx),
         "settings" => *cmd = Command::Open,
         "settings-embedded" => *cmd = Command::Embedded,
         "quit" if editor_open => pending.push_back(Action::Quit(false).into()),

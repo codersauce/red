@@ -36,6 +36,34 @@ failed signing, notarization, stapling or assessment stop the draft release.
 The standalone preview workflow labels its Mac downloads `-adhoc.zip`.
 Those builds lack Developer ID signing and notarization.
 
+### Desktop update gate
+
+Release preparation sets both Cargo package versions and both lockfile entries
+with `python3 scripts/desktop_version.py --set VERSION`. CI checks parity.
+The macOS short version follows Cargo and the build offsets the major by three
+to sort after legacy builds 1 and 2. Inno reads the executable's ProductVersion.
+
+Keep the release in draft while verifying downloads. Compare the extracted
+executables, Finder version and installer version against the tag. Verify the
+Minisign signature and trusted comment for that tag before using any archive.
+On each Mac architecture run the following from a clean checkout with the
+verified ZIP and version, using the corresponding Linux tarball on Linux.
+
+```sh
+REVIDE_ARCHIVE="$archive" REVIDE_VERSION="$version" cargo test -p revide packaged_upgrade -- --ignored
+```
+
+Rehearse an upgrade from the previous version in an isolated installation.
+Verify a declined quit leaves the original intact, then save and restart.
+Check the workspace and version. Check a silent Windows upgrade at the same
+per-user path. Publishing as latest makes the release discoverable immediately.
+
+The desktop updater shares the release key rotation procedure below. For a
+bad release, remove its latest designation, restore the previous verified
+release as latest and publish a corrected higher patch. Clients reject
+downgrades. For immediate recovery quit Revide and reinstall the last verified
+package manually. Keep settings and session data in place.
+
 ### Release permissions and notes
 
 The release workflow uses the repository `GITHUB_TOKEN` to create a draft

@@ -48,6 +48,33 @@ fn row(ui: &mut Ui, p: Palette, name: &str, hint: &str, control: impl FnOnce(&mu
 pub(super) fn show(ui: &mut Ui, d: &mut Dialog) {
     let p = d.palette;
     let find = d.find.take();
+    section(ui, p, "Software Update", 4., |ui| {
+        use crate::updates::Mode;
+        row(
+            ui,
+            p,
+            concat!("Revide ", env!("CARGO_PKG_VERSION")),
+            "Stable releases · daily",
+            |ui| {
+                ui.add_enabled_ui(!d.locks.contains_key("updates"), |ui| {
+                    let mode = &mut d.draft.updates;
+                    let choice = ComboBox::from_id_salt("update-mode")
+                        .selected_text(mode.label())
+                        .show_ui(ui, |ui| {
+                            for value in [Mode::Auto, Mode::Download, Mode::Notify, Mode::Off] {
+                                ui.selectable_value(mode, value, value.label());
+                            }
+                        });
+                    if find == Some("updates") {
+                        choice.response.scroll_to_me(None);
+                    }
+                });
+            },
+        );
+        if ui.button("Check for Updates…").clicked() {
+            crate::updates::request_check(ui.ctx());
+        }
+    });
     section(ui, p, "Workspace chooser", 4., |ui| {
         let lock = d.locks.get("default_directory");
         ui.add_space(11.);

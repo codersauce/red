@@ -72,16 +72,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="$VERSION" perl -0pi -e '
-            BEGIN { $version = $ENV{"VERSION"}; $updated = 0 }
-            $updated += s/\A(\[package\]\nname = "red"\nversion = ")[^"]+("\n)/$1$version$2/;
-            END { die "failed to update Cargo.toml version\n" unless $updated == 1 }
-          ' Cargo.toml
-          VERSION="$VERSION" perl -0pi -e '
-            BEGIN { $version = $ENV{"VERSION"}; $updated = 0 }
-            $updated += s/(\[\[package\]\]\nname = "red"\nversion = ")[^"]+("\n)/$1$version$2/;
-            END { die "failed to update Cargo.lock version\n" unless $updated == 1 }
-          ' Cargo.lock
+          python3 scripts/desktop_version.py --set "$VERSION"
 
           changelog_body="$(mktemp)"
           normalized_release_changes="$(mktemp)"
@@ -119,7 +110,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
-          git add Cargo.toml Cargo.lock CHANGELOG.md README.md release/campaign.toml
+          git add crates/revide/Cargo.toml Cargo.toml Cargo.lock CHANGELOG.md README.md release/campaign.toml
           git commit -m "chore(release): prepare v$VERSION"
           git fetch origin "$BRANCH:refs/remotes/origin/$BRANCH" || true
           git push --force-with-lease origin "$BRANCH"

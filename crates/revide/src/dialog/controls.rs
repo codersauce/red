@@ -149,6 +149,7 @@ pub(super) fn rows() -> impl Iterator<Item = (&'static str, &'static str, Page)>
     .flat_map(|(fields, page)| fields.iter().map(move |f| (f.key, f.name, page)))
     .chain([
         ("cursor.vfx_mode", "Effects", Page::Motion),
+        ("updates", "Software Update", Page::General),
         ("default_directory", "Starting folder", Page::General),
         (
             "remember_workspaces",

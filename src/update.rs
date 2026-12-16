@@ -181,20 +181,7 @@ async fn install_from(
         return Ok(format!("Red {installed} is already up to date."));
     };
 
-    let checksums_url = download_url(source, &candidate.tag, CHECKSUM_ASSET);
-    let checksums = download_exact_bytes(&client, &checksums_url, candidate.checksum_size).await?;
-    let signature_url = download_url(source, &candidate.tag, SIGNATURE_ASSET);
-    let signature = download_exact_bytes(&client, &signature_url, candidate.signature_size).await?;
-    verify_checksums(&checksums, &signature, &candidate.tag, source.public_keys)?;
-    let expected_digest = checksum_for(&checksums, &candidate.archive)?;
-    let archive_url = download_url(source, &candidate.tag, &candidate.archive);
-    let mut archive = download_archive(
-        &client,
-        &archive_url,
-        candidate.archive_size,
-        &expected_digest,
-    )
-    .await?;
+    let mut archive = verified_archive(&client, &candidate, source, |_| {}).await?;
     let staged = stage_binary(&mut archive, &managed.executable)?;
     validate_candidate(&staged, &candidate.version).await?;
 
@@ -499,11 +486,94 @@ async fn download_exact_bytes(
     Ok(bytes)
 }
 
+/// A desktop asset from the official stable feed. Keep the asset and its
+/// signature metadata together so the GUI cannot accidentally fetch a CLI binary.
+#[derive(Clone, Debug)]
+pub struct DesktopRelease {
+    candidate: Candidate,
+    notes: String,
+}
+
+impl DesktopRelease {
+    pub fn version(&self) -> String {
+        self.candidate.version.to_string()
+    }
+
+    pub fn notes(&self) -> &str {
+        &self.notes
+    }
+
+    pub async fn download(&self, progress: impl FnMut(u8)) -> anyhow::Result<NamedTempFile> {
+        verified_archive(
+            &http_client()?,
+            &self.candidate,
+            OFFICIAL_RELEASES,
+            progress,
+        )
+        .await
+    }
+}
+
+fn desktop_asset() -> anyhow::Result<String> {
+    let suffix = match std::env::consts::OS {
+        "macos" => ".zip",
+        "windows" => "-setup.exe",
+        _ => ".tar.gz",
+    };
+    Ok(format!("revide-{}{suffix}", release_target()?))
+}
+
+pub async fn check_desktop() -> anyhow::Result<Option<DesktopRelease>> {
+    let bytes = download_bytes(&http_client()?, RELEASE_API, MAX_METADATA_BYTES).await?;
+    let release: LatestRelease = serde_json::from_slice(&bytes)?;
+    let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    let Some(candidate) = select_candidate(&release, &current, desktop_asset)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        candidate.version.build.is_empty(),
+        "expected a stable desktop version"
+    );
+    // Display release copy as bounded plain text, never as markup or executable links.
+    let metadata: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let notes = metadata["body"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(1200)
+        .collect();
+    Ok(Some(DesktopRelease { candidate, notes }))
+}
+
+async fn verified_archive(
+    client: &reqwest::Client,
+    candidate: &Candidate,
+    source: ReleaseSource<'_>,
+    progress: impl FnMut(u8),
+) -> anyhow::Result<NamedTempFile> {
+    let checksums_url = download_url(source, &candidate.tag, CHECKSUM_ASSET);
+    let checksums = download_exact_bytes(client, &checksums_url, candidate.checksum_size).await?;
+    let signature_url = download_url(source, &candidate.tag, SIGNATURE_ASSET);
+    let signature = download_exact_bytes(client, &signature_url, candidate.signature_size).await?;
+    verify_checksums(&checksums, &signature, &candidate.tag, source.public_keys)?;
+    let expected_digest = checksum_for(&checksums, &candidate.archive)?;
+    let archive_url = download_url(source, &candidate.tag, &candidate.archive);
+    download_archive(
+        client,
+        &archive_url,
+        candidate.archive_size,
+        &expected_digest,
+        progress,
+    )
+    .await
+}
+
 async fn download_archive(
     client: &reqwest::Client,
     url: &str,
     expected_size: u64,
     expected_digest: &str,
+    mut progress: impl FnMut(u8),
 ) -> anyhow::Result<NamedTempFile> {
     anyhow::ensure!(
         expected_size <= MAX_ARCHIVE_BYTES,
@@ -512,6 +582,8 @@ async fn download_archive(
     let response = response(client, url, expected_size).await?;
     let mut archive = NamedTempFile::new().context("could not create update download")?;
     let mut digest = Sha256::new();
+    let mut bytes = 0;
+    let mut percent = 0;
     let received = crate::download::receive(
         response,
         expected_size,
@@ -519,6 +591,12 @@ async fn download_archive(
         |chunk| {
             digest.update(chunk);
             archive.write_all(chunk)?;
+            bytes += chunk.len() as u64;
+            let next = (bytes * 100 / expected_size) as u8;
+            if next > percent {
+                percent = next;
+                progress(percent);
+            }
             Ok(())
         },
     )
@@ -1069,6 +1147,22 @@ mod tests {
         )
         .await;
         (directory, executable, before, result)
+    }
+
+    #[test]
+    fn desktop_selection_never_falls_back_to_the_terminal_archive() {
+        let Ok(asset) = desktop_asset() else { return };
+        let mut latest = release("1.0.1");
+        let current = Version::parse("1.0.0").unwrap();
+        latest.assets[0].name = archive_name().unwrap();
+        assert!(select_candidate(&latest, &current, desktop_asset).is_err());
+        latest.assets[0].name = asset.clone();
+        let selected = select_candidate(&latest, &current, desktop_asset)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.archive, asset);
+        latest.assets.push(latest.assets[0].clone());
+        assert!(select_candidate(&latest, &current, desktop_asset).is_err());
     }
 
     #[test]

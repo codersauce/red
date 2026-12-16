@@ -4401,7 +4401,16 @@ impl Editor {
         let right_separator = self.theme.statusline_style.outer_chars[2];
         let right_start =
             draw_statusline_right(buffer, y, term_width, right, &base_style, right_separator);
-        draw_statusline_left(buffer, y, right_start, &left, &base_style, left_separator);
+        // Revide paints its button in this gap. Leave custom sections and
+        // terminal layouts untouched, and give zoom hints precedence.
+        let mut end = right_start;
+        self.update.hint_position = None;
+        if self.native_window && self.update.reserve_hint && self.zoomed_pane.is_none() && end >= 18
+        {
+            end -= 11;
+            self.update.hint_position = Some((end, y));
+        }
+        draw_statusline_left(buffer, y, end, &left, &base_style, left_separator);
         if self.zoomed_pane.is_some() {
             let hint = truncate_display_width(" ZOOM · Ctrl-w z ", term_width);
             buffer.set_text(

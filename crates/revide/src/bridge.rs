@@ -21,11 +21,14 @@ pub struct Launch {
 
 pub enum Exit {
     Quit,
+    Restart,
     Chooser,
 }
 
 pub enum Request {
     CloseProject,
+    UpdateHint(bool),
+    Restart,
     Input(InputEvent),
     Resize(u16, u16),
     Focus(bool),
@@ -46,6 +49,9 @@ impl From<InputEvent> for Request {
 
 #[derive(Default)]
 pub struct Frame {
+    pub check_updates: bool,
+    pub update_position: Option<(usize, usize)>,
+    pub restart_blocked: bool,
     pub scene: Option<red::editor::native::Presentation>,
     pub settings: Option<anyhow::Result<crate::settings::Settings>>,
     pub lines: BTreeMap<usize, LinePatch>,
@@ -159,6 +165,7 @@ async fn run(
         last_revision = Some(frame.revision);
         let scene = core.presentation();
         let mut pending = output.lock().unwrap();
+        pending.update_position = core.update_position();
         pending.merge(frame, base);
         pending.scene = Some(scene);
         drop(pending);
@@ -172,9 +179,15 @@ async fn run(
             .then(crate::launcher::Recents::record)
             .flatten();
         let mut close_project = false;
+        let mut restart = false;
         while !core.stopped() {
             // Forget rejected closes and cancelled writes before accepting another quit.
             close_project &= core.quit_pending();
+            restart &= core.quit_pending();
+            if core.take_update_check() {
+                output.lock().unwrap().check_updates = true;
+                ctx.request_repaint();
+            }
             let request = tokio::select! {
                 _ = reload.tick() => {
                     if let Some(settings)=source.reload(){
@@ -207,13 +220,26 @@ async fn run(
                     publish(&core, None);
                     continue;
                 }
+                Some(Request::UpdateHint(show)) => core.reserve_update_hint(show)?,
+                Some(Request::Restart) => {
+                    if !core.can_restart_for_update() {
+                        output.lock().unwrap().restart_blocked = true;
+                        ctx.request_repaint();
+                        continue;
+                    }
+                    close_project = false;
+                    restart = true;
+                    core.window_action(Action::Quit(false)).await?
+                }
                 Some(Request::CloseProject) => {
+                    restart = false;
                     close_project = true;
                     core.window_action(Action::Quit(false)).await?
                 }
                 Some(Request::Action(action)) => {
                     if matches!(*action, Action::Quit(_)) {
                         close_project = false;
+                        restart = false;
                     }
                     core.window_action(*action).await?
                 }
@@ -238,7 +264,11 @@ async fn run(
             }
             return Ok(Exit::Chooser);
         }
-        Ok(Exit::Quit)
+        Ok(if restart && core.stopped() {
+            Exit::Restart
+        } else {
+            Exit::Quit
+        })
     }
     .await;
     if result.is_err() {
@@ -323,6 +353,7 @@ mod tests {
                 press(KeyCode::Character('i')).into(),
                 press(KeyCode::Character('x')).into(),
                 press(KeyCode::Escape).into(),
+                Request::Restart,
                 Request::CloseProject,
                 Action::Undo.into(),
                 Action::Quit(false).into(),
@@ -347,6 +378,10 @@ mod tests {
         assert!(
             matches!(startup(&blank, false, true), Startup::Restore(root) if root == second.to_str().unwrap())
         );
+        assert!(matches!(
+            session(&second, vec![Request::UpdateHint(true), Request::Restart]),
+            Exit::Restart
+        ));
         Recents::remove(&second).unwrap();
         assert!(matches!(startup(&blank, false, true), Startup::Choose));
     }

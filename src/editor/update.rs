@@ -28,6 +28,9 @@ const UPDATE_NOTICE_KEY: &str = "red-update-available";
 
 #[derive(Default)]
 pub(super) struct UpdateState {
+    pub(super) desktop_check: bool,
+    pub(super) reserve_hint: bool,
+    pub(super) hint_position: Option<(usize, usize)>,
     executable: Option<PathBuf>,
     check_stamp: Option<PathBuf>,
     check_after: Option<Instant>,
@@ -73,9 +76,7 @@ impl Editor {
 
     pub(super) fn start_red_update(&mut self) {
         if self.native_window {
-            self.set_legacy_message(Some(
-                "Update Revide through its desktop distribution".into(),
-            ));
+            self.update.desktop_check = true;
             return;
         }
         if self.update.pending.is_some() {

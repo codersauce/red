@@ -51,18 +51,44 @@ jobs:
           codesign --verify --strict "$RUNNER_TEMP/check/Revide.app"
           "$RUNNER_TEMP/check/Revide.app/Contents/MacOS/revide" --version
       - if: runner.os == 'Linux'
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           sh packaging/revide/linux.sh
-          tar -C target/revide-linux -czf "target/$ASSET.tar.gz" usr
+          cp packaging/revide/install-linux.sh target/revide-linux/
+          tar -C target/revide-linux -czf "target/$ASSET.tar.gz" usr install-linux.sh
           tar -xzf "target/$ASSET.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/usr/bin/revide" --version
+          HOME="$RUNNER_TEMP/test-home" sh "$RUNNER_TEMP/install-linux.sh"
+          version=$(target/release/revide --version | cut -d' ' -f2)
+          "$RUNNER_TEMP/test-home/.local/bin/revide" --version | grep -Fx "revide $version"
+          if [[ -z "$RELEASE_TAG" ]]; then
+            curl --fail --location --retry 3 -o previous.tar.gz "https://github.com/codersauce/red/releases/download/v0.16.2/$ASSET.tar.gz"
+            echo '46591b15365095bd6083c8579c8398008456ad4ad47e58b10a65c7669b711ddb  previous.tar.gz' | sha256sum -c -
+            export REVIDE_PREVIOUS="$PWD/previous.tar.gz"
+          fi
+          REVIDE_ARCHIVE="$PWD/target/$ASSET.tar.gz" REVIDE_VERSION="$version" cargo test --locked --release -p revide packaged_upgrade -- --ignored
+      - name: Install the last pre-updater Windows build for the upgrade rehearsal
+        if: runner.os == 'Windows' && !inputs.tag
+        shell: pwsh
+        run: |
+          $previous = "$env:RUNNER_TEMP\previous.exe"
+          Invoke-WebRequest "https://github.com/codersauce/red/releases/download/v0.16.2/$env:ASSET-setup.exe" -OutFile $previous
+          if ((Get-FileHash $previous).Hash -ne '0440a4b50657eaf340792d96314b35bd4d5f9aa9a59dde6ed1d09a95a0f4bf8a') { throw "Unexpected v0.16.2 installer" }
+          $install = Start-Process $previous -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          if ($install.ExitCode) { exit $install.ExitCode }
+          if ((Get-Item "$env:LOCALAPPDATA\Programs\Revide\revide.exe").VersionInfo.ProductVersion -ne '0.1.0') { throw "Unexpected baseline" }
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/F$env:ASSET-setup" packaging\revide\windows.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $install = Start-Process "target/$env:ASSET-setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+          $install = Start-Process "target/$env:ASSET-setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCLOSEAPPLICATIONS' -Wait -PassThru
           if ($install.ExitCode) { exit $install.ExitCode }
+          $version = (Get-Item target/release/revide.exe).VersionInfo.ProductVersion
+          $installed = "$env:LOCALAPPDATA\Programs\Revide\revide.exe"
+          if ((Get-Item $installed).VersionInfo.ProductVersion -ne $version) { throw "Wrong desktop version" }
+          $upgrade = Start-Process "target/$env:ASSET-setup.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCLOSEAPPLICATIONS','/REVIDEPID=99999999' -Wait -PassThru
+          if ($upgrade.ExitCode) { exit $upgrade.ExitCode }
           $app = Start-Process "$env:LOCALAPPDATA\Programs\Revide\revide.exe" -ArgumentList '--version' -Wait -PassThru
           exit $app.ExitCode
       - name: Check native Mac binary

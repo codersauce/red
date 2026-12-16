@@ -17,6 +17,36 @@ On macOS, **⌘O** opens Red's project picker, **⌘S** saves, **⌘⇧P** opens
 
 Closing the window ends the session only after Red accepts the quit request. Launch with `--resume` for crash recovery. Live attachment to a different process is outside the preview.
 
+## Software Update
+
+Install Revide 0.16.3 manually once if you have an earlier version. The desktop
+app checks GitHub for a newer stable release each day. When one is available,
+click the status line hint to see release notes or download progress. Choose
+**Restart & Update** to install now, or keep working. Closing a project returns
+to the chooser. Only quitting the app can install a download.
+
+Open **Settings → General → Software Update** to choose a policy. You can also
+set `updates` in `revide.toml` or under `[revide]` in Red's config.
+
+| Setting | Behavior |
+| --- | --- |
+| `auto` (default) | Download in the background and install on clean quit |
+| `download` | Download in the background and wait for Restart & Update |
+| `notify` | Show the hint and wait for Download |
+| `off` | Only check when requested |
+
+Use `:update`, **Check for Revide Updates** in the command palette, or the
+macOS **Revide → Check for Updates…** menu at any time. Save modified buffers
+and finish active agent turns before restarting. Your normal workspace
+reopening preference applies. The terminal editor keeps its own update policy.
+
+On macOS, move Revide.app into a writable Applications folder. On Windows,
+use the default per-user installer location. On Linux, extract the official
+archive and run `sh install-linux.sh` from the extracted folder for a managed
+installation in `~/.local/opt/revide`. Include `~/.local/bin` on your PATH.
+The script refuses to overwrite existing launchers. For portable Linux
+archives and package manager builds, use your original installation method.
+
 ## Choose a workspace
 
 Launch Revide without a path from the desktop or a terminal to reopen your last project. Use `revide .` for the current directory or `revide --chooser` to pick a different workspace. The chooser also appears on first use, when the previous folder is unavailable, or when **Remember recent workspaces** is off.
