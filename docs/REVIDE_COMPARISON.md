@@ -297,3 +297,80 @@ and from 3.49 to 3.22 ms on the larger grid. The retained build has no
 separate native latency result from this cycle.
 
 See the [fixed-cadence and Metal timing instructions](../tools/revide-lab/README.md#distinguish-gpu-work-from-display-waiting).
+
+## Display timing and unread frames
+
+**Keep VSync and the timer.** During rapid scrolling, the timer with the
+revised redraw check produced fewer stale submissions than the other three
+variants. Median latency stayed close to 32 ms for all four. Revide still
+uses egui and wgpu. The display link and its dependencies were experimental.
+
+### Repeated scrolling in one window
+
+One M5 Max session used a 1120 × 740 Metal surface, fixed input deadlines
+and the same 10,000-line Rust fixture. Four variants ran three times each
+in varied order. Each block contained 20 steady steps 40 ms apart and
+70 rapid steps 8 ms apart. We excluded the first 5 and 10 respectively,
+leaving 45 steady and 180 rapid steps per variant. All 1,120 keys, including
+40 initial warmup commands, reached Red in order and passed state checks.
+
+The table shows the median of each variant's three block statistics. The
+two rightmost columns count steps across all three rapid blocks. A stale
+step had an older scene submitted after Red published its result. A merged
+step first appeared as part of a later result. These counts can overlap.
+
+| Animation clock and redraw check | Steady fps | Steady median ms | Rapid median / p95 ms | Stale / 180 | Merged / 180 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Timer, original | 116.4 | 30.33 | 31.91 / 32.10 | 19 | 14 |
+| Timer, revised | 114.6 | 27.89 | 31.90 / 32.19 | 7 | 9 |
+| Display link, original | 120.0 | 32.00 | 31.97 / 35.98 | 19 | 47 |
+| Display link, revised | 120.0 | 31.95 | 31.96 / 36.10 | 21 | 41 |
+
+The timer's rapid stale counts were 16, 0 and 3 with the original check,
+and 4, 2 and 1 with the revised check. One block accounts for most of the
+difference. The revised timer also had one stale steady step versus zero
+with the original check. Treat these results as evidence for a bounded
+scheduling change, with no demonstrated reduction in rapid input latency.
+
+### Which redraws can yield
+
+Previously, any unread frame bypassed the animation guard. A frame
+published before dispatch cannot contain the new key. Revide now records
+the publish time under the existing frame lock and can let Red merge the
+next result into that frame. The deadline stays four milliseconds from the
+first key. The event loop arms its own retry because merging into an unread
+frame can skip a second wake. Settings, errors and a busy publisher still
+take priority. A blink deadline alone never qualifies as motion.
+
+All variants measured their timer from the start of the root update,
+including grid preparation. This also clears animation demand when another
+screen replaces the grid. The retained build uses the same timer policy,
+with the display link code removed. The trial used an instrumented binary.
+
+### Why the first pair looked different
+
+The separate 509-key runs used a timer, a
+[view-bound display link](https://developer.apple.com/documentation/appkit/nsview/displaylink%28target%3Aselector%3A%29)
+and then the link with the revised check. Each validated every key and
+kept focus. The link requested animation redraws only. It paused before
+typing in both runs.
+
+| Full script | Steady fps | Steady p95 gap ms | Rapid median / p95 ms | Rapid stale / 60 | Typing median / p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Timer | 102.6 | 16.67 | 23.72 / 31.25 | 2 | 24.49 / 32.35 |
+| Display link | 118.3 | 8.34 | 35.44 / 40.14 | 32 | 25.95 / 36.23 |
+| Display link, revised | 119.1 | 8.34 | 31.85 / 36.87 | 11 | 24.20 / 29.11 |
+
+At dispatch on every measured rapid step, the first run had two earlier
+submissions awaiting display and the second had three. Median Metal
+submission-to-display time was 15.6 and 23.4 ms respectively. All four
+variants in the repeated comparison had a median of three pending frames.
+The first pair overstated the latency difference between clocks.
+
+Typing began with zero frames pending at the median in each full run.
+Median GPU completion to display still took 18.7–19.8 ms. The next useful
+test should vary the timing of the first presentation after idle while
+keeping the editor, renderer and VSync fixed. Separate time spent waiting
+to dispatch each key from time spent waiting for its frame to appear.
+
+See the [latency and frame spacing metrics](../tools/revide-lab/README.md#compare-presentation-timing).
