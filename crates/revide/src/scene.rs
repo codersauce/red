@@ -1,4 +1,6 @@
 //! Paint transient desktop layers over the authoritative retained frame.
+pub(crate) mod pacing;
+
 use crate::grid::Grid;
 use eframe::egui::*;
 use red::{
@@ -15,7 +17,7 @@ pub struct Scene {
 }
 
 struct Scroll {
-    remaining: f32,
+    started: f64,
     distance: f32,
     leaving: Vec<LinePatch>,
 }
@@ -76,7 +78,9 @@ impl Scene {
                 };
                 let leaving = exiting.filter_map(|i| lines.get(i)?.clone()).collect();
                 self.scroll = Some(Scroll {
-                    remaining: d as f32,
+                    // Keep the initial step after idle, then sample by elapsed
+                    // time. egui's stable_dt is fixed on scheduled repaints.
+                    started: ctx.input(|i| i.time - f64::from(i.stable_dt.clamp(0., 0.033))),
                     distance: d as f32,
                     leaving,
                 });
@@ -107,12 +111,21 @@ impl Scene {
         self.scroll = None;
     }
     pub fn paint(&mut self, p: &Painter, g: &Grid, lines: &[Option<LinePatch>]) {
+        pacing::begin(p.ctx());
+        let offset = self.scroll.as_ref().map_or(0., |scroll| {
+            let elapsed = p.ctx().input(|i| (i.time - scroll.started).max(0.) as f32);
+            scroll.distance * g.cell.y * (-elapsed * 32.).exp()
+        });
+        // Draw the resting grid on the final pass, without a trailing wake.
+        if offset.abs() < 0.5 {
+            self.scroll = None;
+        }
         let bg = crate::grid::rgb(
             self.current.as_ref().and_then(|s| s.background),
             Color32::from_rgb(24, 24, 24),
         );
         p.rect_filled(p.clip_rect(), 0., bg);
-        let scrolling = self.scroll.as_mut().zip(
+        let scrolling = self.scroll.as_ref().zip(
             self.current
                 .as_ref()
                 .and_then(|scene| scene.viewport.as_ref()),
@@ -155,22 +168,18 @@ impl Scene {
             let top = v.origin.1;
             let layer = p.with_clip_rect(covered);
             layer.rect_filled(covered, 0., bg);
-            scroll.remaining *= (-p.ctx().input(|i| i.stable_dt).min(0.033) * 32.).exp();
             let leaving = scroll
                 .leaving
                 .iter()
-                .map(|line| (line, (scroll.remaining - scroll.distance) * g.cell.y));
+                .map(|line| (line, offset - scroll.distance * g.cell.y));
             let entering = lines
                 .iter()
                 .skip(top)
                 .take(v.size.1)
                 .flatten()
-                .map(|line| (line, scroll.remaining * g.cell.y));
+                .map(|line| (line, offset));
             g.paint_lines(&layer, leaving.chain(entering));
-            if scroll.remaining.abs() * g.cell.y < 0.5 {
-                self.scroll = None;
-            }
-            p.ctx().request_repaint();
+            pacing::animate(p.ctx());
         }
     }
     pub fn accessibility(&self, ctx: &Context, grid: &Grid, lines: &[Option<LinePatch>]) {
@@ -231,6 +240,9 @@ fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
         let grid = Grid::new(&ctx, Rect::from_min_size(Pos2::ZERO, vec2(300., 200.)), 16.);
         let mut scene = Scene::default();
         scene.update(&ctx, presentation(from), &lines, false);
+        // The first title command requests an unrelated extra pass.
+        let _ = ctx.end_pass();
+        ctx.begin_pass(Default::default());
         scene.update(&ctx, presentation(to), &lines, true);
         let painter = ctx.layer_painter(LayerId::background());
         scene.paint(&painter, &grid, &lines);
@@ -251,5 +263,22 @@ fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
         }
         assert_eq!(base, if from == to { "HLMRS" } else { "HLRS" });
         assert_eq!(moving, usize::from(from != to));
+        // A late scheduled wake should immediately show the static editor,
+        // even when predicted_dt still says only 1/60 s has passed.
+        ctx.begin_pass(RawInput {
+            time: Some(1.),
+            ..Default::default()
+        });
+        scene.paint(&painter, &grid, &lines);
+        let rest = ctx.end_pass();
+        assert!(scene.scroll.is_none());
+        assert!(rest
+            .shapes
+            .iter()
+            .all(|s| s.clip_rect == painter.clip_rect()));
+        assert_eq!(
+            rest.viewport_output[&ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX
+        );
     }
 }
