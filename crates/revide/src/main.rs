@@ -10,6 +10,7 @@ mod dialog;
 mod documents;
 mod effects;
 mod grid;
+mod host;
 mod input;
 mod launcher;
 #[cfg(target_os = "macos")]
@@ -160,6 +161,10 @@ fn main() -> eframe::Result {
         .first()
         .map_or_else(|| "Revide".to_owned(), |p| format!("{p} — Revide"));
     let options = eframe::NativeOptions {
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            desired_maximum_frame_latency: Some(1),
+            ..Default::default()
+        },
         centered: cfg!(windows) && !eframe::storage_dir("Revide").is_some_and(|p| p.exists()),
         viewport: ViewportBuilder::default()
             .with_inner_size([1100., 740.])
@@ -168,7 +173,7 @@ fn main() -> eframe::Result {
             .with_title(title),
         ..Default::default()
     };
-    eframe::run_native(
+    host::run(
         "Revide",
         options,
         Box::new(move |cc| {
@@ -234,7 +239,7 @@ fn main() -> eframe::Result {
                 ..Default::default()
             };
             app.prepare_launch(&cc.egui_ctx, args, loaded);
-            Ok(Box::new(app))
+            Ok(app)
         }),
     )
 }
@@ -461,6 +466,24 @@ impl App {
         }
     }
 
+    fn accepts_text(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.menu.as_ref().is_some_and(menu::MenuBar::pending)
+            || self.documents.as_ref().is_some_and(|d| d.pending())
+        {
+            return false;
+        }
+        self.retained.is_some()
+            && self.pending.is_empty()
+            && self.dialog.is_none()
+            && self.chooser.is_none()
+            && self.error.is_none()
+            && !self.show_settings
+            && !self.done
+            && !self.input.dragging()
+            && self.input.preedit.is_empty()
+    }
+
     fn embedded(&self) -> bool {
         self.dialog.as_ref().is_some_and(|w| w.embedded())
     }
@@ -579,13 +602,8 @@ impl eframe::App for App {
                             break;
                         }
                     }
-                    if let Some(last) = self.presented.replace(rev) {
-                        self.pending.push_back(Request::Presented(last));
-                    }
-                    ctx.request_repaint();
+                    self.presented = Some(rev);
                 }
-            } else if let Some(rev) = self.presented.take() {
-                self.pending.push_back(Request::Presented(rev));
             }
         }
         self.collect_closed(ctx);
@@ -609,7 +627,7 @@ impl eframe::App for App {
             SettingsCommand::None
         };
         #[cfg(target_os = "macos")]
-        if let Some(menu) = &self.menu {
+        if let Some(menu) = &mut self.menu {
             menu.enable_close_project(
                 self.bridge.is_some() && self.error.is_none() && !embedded && !self.done,
             );

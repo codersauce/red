@@ -63,10 +63,13 @@ pub struct Frame {
     pub exit: Option<Exit>,
 }
 impl Frame {
-    fn merge(&mut self, delta: RenderDelta, base: Option<u64>) {
+    // The UI atomically takes all pending rows. Only the first unread
+    // revision needs to wake the renderer.
+    fn merge(&mut self, delta: RenderDelta, base: Option<u64>) -> bool {
+        let wake = self.revision.is_none();
         // Unconsumed patches still depend on the revision visible when the
         // first row was published. A full frame supersedes every older patch.
-        if self.revision.is_none() {
+        if wake {
             self.base_revision = base;
         }
         if base.is_none() {
@@ -77,6 +80,7 @@ impl Frame {
             self.lines.insert(line.row, line);
         }
         self.revision = Some(delta.revision);
+        wake
     }
 }
 
@@ -85,6 +89,18 @@ pub struct Bridge {
     frame: Arc<Mutex<Frame>>,
 }
 impl Bridge {
+    #[cfg(test)]
+    pub fn test_channel(capacity: usize) -> (Self, mpsc::Receiver<Request>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (
+            Self {
+                tx,
+                frame: Default::default(),
+            },
+            rx,
+        )
+    }
+
     pub fn take(&self) -> Frame {
         std::mem::take(&mut *self.frame.lock().unwrap())
     }
@@ -128,6 +144,12 @@ impl Bridge {
         Ok(Self { tx, frame })
     }
 }
+fn wake_editor(ctx: &egui::Context) {
+    // In egui 0.32 a zero delay requests two passes. A positive delay
+    // below the predicted frame time wakes immediately for just one.
+    ctx.request_repaint_after_for(Duration::from_micros(1), egui::ViewportId::ROOT);
+}
+
 async fn run(
     launch: Launch,
     size: (u16, u16),
@@ -166,10 +188,12 @@ async fn run(
         let scene = core.presentation();
         let mut pending = output.lock().unwrap();
         pending.update_position = core.update_position();
-        pending.merge(frame, base);
+        let wake = pending.merge(frame, base);
         pending.scene = Some(scene);
         drop(pending);
-        ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+        if wake {
+            wake_editor(ctx);
+        }
     };
     let result = async {
         core.prepare_startup_welcome()?;
@@ -485,16 +509,18 @@ mod tests {
             cursor_state: None,
         };
         let mut frame = Frame::default();
-        frame.merge(delta(0, 12), Some(11));
-        frame.merge(delta(1, 13), Some(12));
-        frame.merge(delta(0, 14), Some(13));
+        assert!(frame.merge(delta(0, 12), Some(11)));
+        assert!(!frame.merge(delta(1, 13), Some(12)));
+        assert!(!frame.merge(delta(0, 14), Some(13)));
         assert_eq!(frame.base_revision, Some(11));
         assert_eq!(frame.lines[&0].text, "14");
         assert_eq!(frame.lines[&1].text, "13");
-        frame.merge(delta(2, 20), None);
+        assert!(!frame.merge(delta(2, 20), None));
         assert_eq!(frame.base_revision, None);
         assert_eq!(frame.lines.len(), 1);
         assert_eq!(frame.revision, Some(20));
+        let _consumed = std::mem::take(&mut frame);
+        assert!(frame.merge(delta(3, 21), Some(20)));
     }
 
     #[test]
@@ -747,4 +773,20 @@ mod tests {
         }
         core.shutdown().await;
     }
+}
+
+#[test]
+fn editor_wake_schedules_one_pass() {
+    let ctx = egui::Context::default();
+    let pass = || {
+        let _ = ctx.run(Default::default(), |_| {});
+    };
+    for _ in 0..3 {
+        pass();
+    }
+    assert!(!ctx.has_requested_repaint());
+    wake_editor(&ctx);
+    assert!(ctx.has_requested_repaint());
+    pass();
+    assert!(!ctx.has_requested_repaint());
 }

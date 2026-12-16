@@ -75,6 +75,10 @@ impl Documents {
         }
     }
 
+    pub fn pending(&self) -> bool {
+        !self.ivars().paths.borrow().is_empty()
+    }
+
     pub fn take(&self, ctx: &Context) -> Vec<String> {
         self.ivars().ctx.get_or_init(|| ctx.clone());
         self.ivars().paths.take()
