@@ -2,7 +2,9 @@
 [Setup]
 AppId=dev.getred.revide
 AppName=Revide
-AppVersion=0.1.0
+#define RevideVersion GetStringFileInfo("..\..\target\release\revide.exe", "ProductVersion")
+AppVersion={#RevideVersion}
+VersionInfoVersion={#RevideVersion}.0
 DefaultDirName={localappdata}\Programs\Revide
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible

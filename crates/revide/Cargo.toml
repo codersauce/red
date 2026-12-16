@@ -1,6 +1,6 @@
 [package]
 name = "revide"
-version = "0.1.0"
+version = "0.16.2"
 edition = "2021"
 publish = false
 

@@ -5210,7 +5210,7 @@ dependencies = [
 
 [[package]]
 name = "revide"
-version = "0.1.0"
+version = "0.16.2"
 dependencies = [
  "allsorts",
  "anyhow",
