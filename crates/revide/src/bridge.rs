@@ -8,7 +8,7 @@ use red::{
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
@@ -144,6 +144,35 @@ impl Bridge {
         Ok(Self { tx, frame })
     }
 }
+
+// Never wait for a burst to form. Look ahead by one request, leaving
+// non-text input in order and limiting the time between UI notifications.
+#[derive(Default)]
+struct KeyBurst {
+    next: Option<Request>,
+    started: Option<Instant>,
+}
+
+fn plain_key(request: Option<&Request>) -> bool {
+    matches!(request, Some(Request::Input(InputEvent::Key {
+        code: red::headless::KeyCode::Character(_), modifiers, ..
+    })) if modifiers.is_empty())
+}
+
+impl KeyBurst {
+    fn continues(&mut self, rx: &mut mpsc::Receiver<Request>, now: Instant) -> bool {
+        let start = *self.started.get_or_insert(now);
+        if now.duration_since(start) < Duration::from_millis(8) {
+            self.next = rx.try_recv().ok();
+            if plain_key(self.next.as_ref()) {
+                return true;
+            }
+        }
+        self.started = None;
+        false
+    }
+}
+
 fn wake_editor(ctx: &egui::Context) {
     // In egui 0.32 a zero delay requests two passes. A positive delay
     // below the predicted frame time wakes immediately for just one.
@@ -177,7 +206,8 @@ async fn run(
     let mut interval = tokio::time::interval(Duration::from_millis(10));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_revision: Option<u64> = None;
-    let mut publish = |core: &DetachedEditorCore, delta: Option<RenderDelta>| {
+    let mut wake_pending = false;
+    let mut publish = |core: &DetachedEditorCore, delta: Option<RenderDelta>, defer: bool| {
         let (frame, base) = match (delta, last_revision) {
             (Some(d), Some(rev)) if (rev..=rev.saturating_add(1)).contains(&d.revision) => {
                 (d, Some(rev))
@@ -188,22 +218,25 @@ async fn run(
         let scene = core.presentation();
         let mut pending = output.lock().unwrap();
         pending.update_position = core.update_position();
-        let wake = pending.merge(frame, base);
+        // Keep every revision available to an animation already in progress.
+        // Only defer the new wake, never editor processing or row merging.
+        wake_pending |= pending.merge(frame, base);
         pending.scene = Some(scene);
         drop(pending);
-        if wake {
+        if !defer && std::mem::take(&mut wake_pending) {
             wake_editor(ctx);
         }
     };
     let result = async {
         core.prepare_startup_welcome()?;
         let mut release = core.prepare_startup_whats_new()?;
-        publish(&core, None);
+        publish(&core, None, false);
         let recorded = remember_workspace
             .then(crate::launcher::Recents::record)
             .flatten();
         let mut close_project = false;
         let mut restart = false;
+        let mut burst = KeyBurst::default();
         while !core.stopped() {
             // Forget rejected closes and cancelled writes before accepting another quit.
             close_project &= core.quit_pending();
@@ -212,22 +245,27 @@ async fn run(
                 output.lock().unwrap().check_updates = true;
                 ctx.request_repaint();
             }
-            let request = tokio::select! {
-                _ = reload.tick() => {
-                    if let Some(settings)=source.reload(){
-                        output.lock().unwrap().settings=Some(settings);
-                        ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+            let request = if let Some(next) = burst.next.take() {
+                Some(next)
+            } else {
+                tokio::select! {
+                    _ = reload.tick() => {
+                        if let Some(settings) = source.reload() {
+                            output.lock().unwrap().settings = Some(settings);
+                            ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                _ = interval.tick() => {
-                    if let Some(delta) = core.tick().await? {
-                        publish(&core,Some(delta));
+                    _ = interval.tick() => {
+                        if let Some(delta) = core.tick().await? {
+                            publish(&core, Some(delta), false);
+                        }
+                        continue;
                     }
-                    continue;
+                    request = rx.recv() => request,
                 }
-                request = rx.recv() => request,
             };
+            let key = plain_key(request.as_ref());
             let delta = match request {
                 None => {
                     core.persist();
@@ -237,11 +275,11 @@ async fn run(
                 Some(Request::Focus(focused)) => core.focus(focused).await?,
                 Some(Request::Resize(w, h)) => {
                     core.resize(w, h).await?;
-                    publish(&core, None);
+                    publish(&core, None, false);
                     continue;
                 }
                 Some(Request::Snapshot) => {
-                    publish(&core, None);
+                    publish(&core, None, false);
                     continue;
                 }
                 Some(Request::UpdateHint(show)) => core.reserve_update_hint(show)?,
@@ -277,7 +315,8 @@ async fn run(
                 }
             };
             if !core.stopped() {
-                publish(&core, Some(delta));
+                let defer = key && burst.continues(&mut rx, Instant::now());
+                publish(&core, Some(delta), defer);
             }
         }
         if close_project && core.stopped() {
@@ -327,10 +366,71 @@ mod tests {
         assert!(status.success(), "failed at {stage}");
     }
 
+    fn session(folder: &std::path::Path, requests: Vec<Request>) -> Exit {
+        use crate::settings::Source;
+        let source = Source::new(Default::default());
+        let launch = Launch {
+            args: Args::parse_from(["revide", "-r", folder.to_str().unwrap(), "file.txt"]),
+            config: Box::new(source.load().unwrap()),
+            source,
+            remember_workspace: true,
+        };
+        let (tx, rx) = mpsc::channel(requests.len());
+        for request in requests {
+            tx.try_send(request).unwrap();
+        }
+        drop(tx);
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(tokio::task::LocalSet::new().run_until(run(
+                launch,
+                (80, 24),
+                rx,
+                &Mutex::default(),
+                &egui::Context::default(),
+                &mut None,
+            )))
+            .unwrap()
+    }
+
+    #[test]
+    fn burst_preserves_text_undo_and_command_boundaries() {
+        let test = "bridge::tests::burst_preserves_text_undo_and_command_boundaries";
+        if std::env::var_os("REVIDE_TEST_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            drive(dir.path(), test, "burst");
+            return;
+        }
+        let folder = std::env::current_dir().unwrap();
+        // An empty profile routes the first keys to the welcome tutorial.
+        std::fs::create_dir_all(folder.join("red")).unwrap();
+        std::fs::write(
+            folder.join("red/config.toml"),
+            "show_whats_new=false\ndisable_ai=true\n[lsp]\nenabled=false",
+        )
+        .unwrap();
+        std::fs::write(folder.join("file.txt"), "original\n").unwrap();
+        let text = |s: &'static str| {
+            s.chars()
+                .map(|ch| Request::Input(press(KeyCode::Character(ch))))
+        };
+        let requests = text("idiscard this")
+            .chain([press(KeyCode::Escape).into(), Action::Undo.into()])
+            .chain(text("iOlá 東京 "))
+            .chain([press(KeyCode::Escape).into()])
+            .chain(text(":wq"))
+            .chain([press(KeyCode::Enter).into()])
+            .collect();
+        assert!(matches!(session(&folder, requests), Exit::Quit));
+        assert_eq!(
+            std::fs::read_to_string(folder.join("file.txt")).unwrap(),
+            "Olá 東京 original\n"
+        );
+    }
+
     #[test]
     fn close_project_only_returns_to_chooser_after_safe_shutdown() {
         use crate::launcher::{startup, Recents, Startup};
-        use crate::settings::Source;
         let test = "bridge::tests::close_project_only_returns_to_chooser_after_safe_shutdown";
         if std::env::var_os("REVIDE_TEST_CHILD").is_none() {
             let dir = tempfile::tempdir().unwrap();
@@ -345,31 +445,6 @@ mod tests {
             std::fs::write(folder.join("file.txt"), "hello").unwrap();
         }
         let blank = Args::parse_from(["revide"]);
-        let session = |folder: &std::path::Path, requests: Vec<Request>| {
-            let source = Source::new(Default::default());
-            let launch = Launch {
-                args: Args::parse_from(["revide", "-r", folder.to_str().unwrap(), "file.txt"]),
-                config: Box::new(source.load().unwrap()),
-                source,
-                remember_workspace: true,
-            };
-            let (tx, rx) = mpsc::channel(16);
-            for request in requests {
-                tx.try_send(request).unwrap();
-            }
-            drop(tx);
-            tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(tokio::task::LocalSet::new().run_until(run(
-                    launch,
-                    (80, 24),
-                    rx,
-                    &Mutex::default(),
-                    &egui::Context::default(),
-                    &mut None,
-                )))
-                .unwrap()
-        };
         assert!(matches!(startup(&blank, false, true), Startup::Choose));
         let rejected = session(
             &first,
@@ -494,6 +569,47 @@ mod tests {
                 assert!(!core.stopped());
                 core.shutdown().await;
             }));
+    }
+
+    #[test]
+    fn bursts_stop_at_an_empty_queue_non_text_requests_and_frame_budget() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut burst = KeyBurst::default();
+        let now = Instant::now();
+        assert!(!burst.continues(&mut rx, now));
+        let enqueue = |ch| tx.try_send(press(KeyCode::Character(ch)).into()).unwrap();
+        enqueue('a');
+        tx.try_send(Request::Focus(false)).unwrap();
+        enqueue('b');
+        enqueue('c');
+        assert!(burst.continues(&mut rx, now));
+        assert!(matches!(
+            burst.next.take(),
+            Some(Request::Input(InputEvent::Key {
+                code: KeyCode::Character('a'),
+                ..
+            }))
+        ));
+        assert!(!burst.continues(&mut rx, now));
+        assert!(matches!(burst.next.take(), Some(Request::Focus(false))));
+        assert!(burst.continues(&mut rx, now));
+        assert!(matches!(
+            burst.next.take(),
+            Some(Request::Input(InputEvent::Key {
+                code: KeyCode::Character('b'),
+                ..
+            }))
+        ));
+        assert!(!burst.continues(&mut rx, now + Duration::from_millis(8)));
+        assert!(burst.next.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Request::Input(InputEvent::Key {
+                code: KeyCode::Character('c'),
+                ..
+            }))
+        ));
+        assert!(!plain_key(Some(&Request::Input(press(KeyCode::Escape)))));
     }
 
     #[test]
