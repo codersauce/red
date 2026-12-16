@@ -1,4 +1,6 @@
 mod box_drawing;
+mod retained;
+pub(crate) use retained::RetainedInk;
 mod fonts;
 #[cfg(target_os = "macos")]
 mod macos_fonts;
@@ -7,7 +9,11 @@ pub use fonts::{install as fonts, installed_fonts, preview_fonts, STRONG};
 mod tests;
 
 use eframe::egui::{self, *};
-use red::{color::Color, headless::LinePatch, unicode_utils::display_width};
+use red::{
+    color::Color,
+    headless::LinePatch,
+    unicode_utils::{display_width, is_printable_ascii},
+};
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -41,8 +47,8 @@ struct GlyphLayer<'a> {
 }
 
 impl GlyphLayer<'_> {
-    // Each layer uses one grid and font set. Keep the last style per byte
-    // only for this paint, so no galley survives an atlas or DPI change.
+    // This short-lived lookup only accelerates freshly drawn glyphs. The
+    // separate row cache checks grid geometry and atlas identity on reuse.
     fn galley(
         &mut self,
         glyph: &str,
@@ -70,6 +76,28 @@ impl GlyphLayer<'_> {
         });
         galley
     }
+}
+
+/// Visit cells with ink, returning the whole span width for positioning
+/// subsequent spans and underlines. Wide grids have long runs of padding.
+fn visit_glyphs(text: &str, mut draw: impl FnMut(usize, usize, &str)) -> usize {
+    if is_printable_ascii(text) {
+        for (col, byte) in text.trim_ascii_end().bytes().enumerate() {
+            if byte != b' ' {
+                draw(col, 1, &text[col..col + 1]);
+            }
+        }
+        return text.len();
+    }
+    let mut col = 0;
+    for glyph in text.graphemes(true) {
+        let width = display_width(glyph);
+        if glyph != " " && width > 0 {
+            draw(col, width, glyph);
+        }
+        col += width;
+    }
+    col
 }
 
 impl Grid {
@@ -129,7 +157,7 @@ impl Grid {
         p: &Painter,
         rows: impl Iterator<Item = (&'a LinePatch, f32)> + Clone,
     ) {
-        self.paint_lines_behind(p, rows, Rect::NOTHING);
+        self.paint_lines_behind(p, rows, Rect::NOTHING, None, None);
     }
 
     pub fn paint_lines_behind<'a>(
@@ -137,7 +165,12 @@ impl Grid {
         p: &Painter,
         rows: impl Iterator<Item = (&'a LinePatch, f32)> + Clone,
         covered: Rect,
+        background: Option<Color32>,
+        cache: Option<&mut RetainedInk>,
     ) {
+        // Only the scene's opaque base has already painted these pixels.
+        // Previews and moving layers must supply their own backgrounds.
+        let background = background.filter(|_| p.opacity() == 1.);
         // Keep the fringe where the opaque overlay and the ink can round
         // to different physical pixels or blend across a split boundary.
         let covered = covered.shrink(2. / self.scale);
@@ -145,10 +178,13 @@ impl Grid {
             let mut col = 0;
             for span in &line.spans {
                 let width = display_width(&span.text);
-                if span.style.bg.is_some() {
-                    let bounds = self.cell_rect(col, line.row, width, dy);
-                    if !covered.contains_rect(bounds) {
-                        p.rect_filled(bounds, 0., rgb(span.style.bg, Color32::BLACK));
+                if let Some(bg) = span.style.bg {
+                    let color = rgb(Some(bg), Color32::BLACK);
+                    if Some(color) != background {
+                        let bounds = self.cell_rect(col, line.row, width, dy);
+                        if !covered.contains_rect(bounds) {
+                            p.rect_filled(bounds, 0., color);
+                        }
                     }
                 }
                 col += width;
@@ -162,30 +198,38 @@ impl Grid {
             covered,
             ascii: &mut [const { None }; 128],
         };
+        let mut cache =
+            cache.filter(|_| !covered.is_positive() && p.opacity() == 1. && p.is_visible());
+        if let Some(cache) = &mut cache {
+            cache.prepare(self, p);
+        }
         for (line, dy) in rows {
-            let mut col = 0;
-            for span in &line.spans {
-                let first = col;
-                for g in span.text.graphemes(true) {
-                    let n = display_width(g);
-                    if g != " " && n > 0 {
-                        let bounds = self.cell_rect(col, line.row, n, dy);
-                        self.draw_glyph(p, &mut layer, bounds, g, &span.style, 1.);
-                    }
-                    col += n;
-                }
-                if span.style.underline {
-                    let start = self.pos(first, line.row);
-                    p.hline(
-                        start.x..=self.pos(col, line.row).x,
-                        start.y + dy + self.cell.y - 1.,
-                        (1., rgb(span.style.fg, Color32::LIGHT_GRAY)),
-                    );
-                }
+            if let Some(cache) = cache.as_deref_mut().filter(|_| dy == 0.) {
+                cache.paint(self, p, &mut layer, line);
+            } else {
+                self.paint_ink(p, &mut layer, line, dy);
             }
         }
         if !layer.symbols.is_empty() {
             p.set(slot, layer.symbols);
+        }
+    }
+    fn paint_ink(&self, p: &Painter, layer: &mut GlyphLayer<'_>, line: &LinePatch, dy: f32) {
+        let mut col = 0;
+        for span in &line.spans {
+            let first = col;
+            col += visit_glyphs(&span.text, |offset, width, glyph| {
+                let bounds = self.cell_rect(first + offset, line.row, width, dy);
+                self.draw_glyph(p, layer, bounds, glyph, &span.style, 1.);
+            });
+            if span.style.underline {
+                let start = self.pos(first, line.row);
+                p.hline(
+                    start.x..=self.pos(col, line.row).x,
+                    start.y + dy + self.cell.y - 1.,
+                    (1., rgb(span.style.fg, Color32::LIGHT_GRAY)),
+                );
+            }
         }
     }
     pub fn paint_cursor_glyph(

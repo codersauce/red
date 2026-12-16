@@ -111,7 +111,47 @@ pub fn document_id() -> Id {
     Id::new("revide-document")
 }
 
-pub fn update(ctx: &Context, grid: &Grid, lines: &[Option<LinePatch>], scene: &Presentation) {
+// AccessKit still receives a full tree each pass. Reuse the grapheme, word
+// and cell measurements for unchanged text. Bounds and selection stay live.
+#[derive(Default)]
+pub(crate) struct Runs {
+    advance: f32,
+    rows: Vec<Option<(String, ax::Node)>>,
+}
+
+impl Runs {
+    fn prepare(&mut self, height: usize, advance: f32) {
+        if self.advance != advance || self.rows.len() != height {
+            // The final row is the only one without a newline.
+            self.advance = advance;
+            self.rows.clear();
+            self.rows.resize_with(height, || None);
+        }
+    }
+
+    fn populate(&mut self, row: usize, text: &str, node: &mut ax::Node) {
+        let newline = row + 1 < self.rows.len();
+        let Some(cached) = self.rows.get_mut(row) else {
+            return text_run(node, text, newline, self.advance);
+        };
+        if let Some((source, run)) = cached {
+            if source == text {
+                node.clone_from(run);
+                return;
+            }
+        }
+        text_run(node, text, newline, self.advance);
+        *cached = Some((text.to_string(), node.clone()));
+    }
+}
+
+pub fn update(
+    ctx: &Context,
+    grid: &Grid,
+    lines: &[Option<LinePatch>],
+    scene: &Presentation,
+    runs: &mut Runs,
+) {
     let id = document_id();
     let scale = ctx.pixels_per_point();
     if ctx
@@ -137,6 +177,7 @@ pub fn update(ctx: &Context, grid: &Grid, lines: &[Option<LinePatch>], scene: &P
             }
         });
     }
+    runs.prepare(lines.len(), grid.cell.x * scale);
     ctx.with_accessibility_parent(id, || {
         for line in lines.iter().flatten() {
             let rect = Rect::from_min_size(
@@ -144,16 +185,30 @@ pub fn update(ctx: &Context, grid: &Grid, lines: &[Option<LinePatch>], scene: &P
                 eframe::egui::vec2(grid.rect.width(), grid.cell.y),
             );
             ctx.accesskit_node_builder(run(id, line.row), |node| {
+                runs.populate(line.row, &line.text, node);
                 node.set_bounds(bounds(rect, scale));
-                text_run(
-                    node,
-                    &line.text,
-                    line.row + 1 < lines.len(),
-                    grid.cell.x * scale,
-                );
             });
         }
     });
+}
+
+#[test]
+fn repeated_runs_track_text_scale_and_the_final_newline() {
+    let mut runs = Runs::default();
+    for (height, advance, text) in [
+        (2, 8., "東京"),
+        (2, 8., "東京"),
+        (2, 8., "e\u{301}東"),
+        (2, 10., "e\u{301}東"),
+        (1, 10., "e\u{301}東"),
+    ] {
+        runs.prepare(height, advance);
+        let mut actual = ax::Node::default();
+        let mut expected = ax::Node::default();
+        runs.populate(0, text, &mut actual);
+        text_run(&mut expected, text, height > 1, advance);
+        assert_eq!(actual, expected);
+    }
 }
 
 #[test]
@@ -236,7 +291,8 @@ fn assistive_technology_sees_the_active_grapheme_selection() {
             navigation: None,
         }),
     };
-    update(&ctx, &grid, &lines, &scene);
+    let mut runs = Runs::default();
+    update(&ctx, &grid, &lines, &scene, &mut runs);
     let output = ctx.end_pass().platform_output.accesskit_update.unwrap();
     let (_, node) = output
         .nodes
@@ -253,7 +309,7 @@ fn assistive_technology_sees_the_active_grapheme_selection() {
     // Consecutive passes should continue to expose focus on the same editor.
     for _ in 0..3 {
         ctx.begin_pass(Default::default());
-        update(&ctx, &grid, &lines, &scene);
+        update(&ctx, &grid, &lines, &scene, &mut runs);
         let next = ctx.end_pass().platform_output.accesskit_update.unwrap();
         assert_eq!(next.focus, output.focus);
         assert_eq!(ctx.memory(|m| m.focused()), Some(document_id()));

@@ -2,6 +2,34 @@ use super::*;
 use red::{headless::StyledSpan, theme::Style};
 
 #[test]
+fn ink_and_advance_match_grapheme_layout_including_blank_padding() {
+    let ascii: String = (b' '..=b'~').map(char::from).collect();
+    for text in [
+        "",
+        "  a  b   ",
+        &" ".repeat(613),
+        &ascii,
+        "a\u{301} 東  ",
+        "a\t\r\nb",
+        "🏳️‍🌈 z",
+    ] {
+        let mut reference = Vec::new();
+        let mut col = 0;
+        for g in text.graphemes(true) {
+            let width = display_width(g);
+            if g != " " && width > 0 {
+                reference.push((col, width, g.to_owned()));
+            }
+            col += width;
+        }
+        let mut actual = Vec::new();
+        let advance = visit_glyphs(text, |x, w, g| actual.push((x, w, g.to_owned())));
+        assert_eq!(actual, reference, "{text:?}");
+        assert_eq!(advance, col, "{text:?}");
+    }
+}
+
+#[test]
 fn repeated_ascii_skips_layout_only_for_the_same_face_and_color() {
     let ctx = Context::default();
     ctx.begin_pass(Default::default());
@@ -91,6 +119,68 @@ fn cached_ink_matches_individual_layout_at_fractional_scale() {
     let reference = render(&mut []);
     assert!(!reference.is_empty());
     assert_eq!(reference, render(&mut [const { None }; 128]));
+}
+
+#[test]
+fn retained_rows_match_fresh_paints_across_text_and_layout_changes() {
+    let mut cache = RetainedInk::default();
+    let ctx = Context::default();
+    for (text, red, scale, size, shift, dy) in [
+        ("a e\u{301} 東", 80, 1., 16., 0., 0.),
+        ("a e\u{301} 東", 80, 1., 16., 0., 0.),
+        ("a e\u{301} 東", 90, 1., 16., 0., 0.),
+        ("new", 90, 1., 16., 0., 0.),
+        ("new", 90, 1.25, 16., 0., 0.),
+        ("new", 90, 1.25, 18., 0., 0.),
+        ("new", 90, 1.25, 18., 5., 0.),
+        ("new", 90, 1.25, 18., 5., 0.5),
+        ("█┃", 90, 1.25, 18., 5., 0.),
+        ("█┃", 90, 1.25, 18., 5., 0.),
+    ] {
+        let line = LinePatch {
+            row: 1,
+            text: text.into(),
+            spans: vec![StyledSpan {
+                text: text.into(),
+                style: Style {
+                    bold: true,
+                    italic: true,
+                    underline: true,
+                    fg: Some(Color::Rgb {
+                        r: red,
+                        g: 60,
+                        b: 70,
+                    }),
+                    ..Default::default()
+                },
+            }],
+        };
+        let draw = |retained: Option<&mut RetainedInk>| {
+            let mut input = RawInput::default();
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            ctx.begin_pass(input);
+            let grid = Grid::new(
+                &ctx,
+                Rect::from_min_size(pos2(shift, 0.), vec2(300., 200.)),
+                size,
+            );
+            let p = ctx.layer_painter(LayerId::background());
+            grid.paint_lines_behind(
+                &p,
+                std::iter::once((&line, dy)),
+                Rect::NOTHING,
+                None,
+                retained,
+            );
+            ctx.end_pass().shapes
+        };
+        let actual = draw(Some(&mut cache));
+        assert_eq!(actual, draw(None), "{text} at {scale}×");
+    }
 }
 
 fn symbol(ch: char, width: f32, height: f32) -> Mesh {
@@ -271,7 +361,7 @@ fn covered_cell_keeps_overhanging_ink_and_crossing_backgrounds() {
     };
     let cell = grid.cell_rect(4, line.row, 1, 0.);
     let covered = cell.expand(2.);
-    grid.paint_lines_behind(&painter, std::iter::once((&line, 0.)), covered);
+    grid.paint_lines_behind(&painter, std::iter::once((&line, 0.)), covered, None, None);
     let output = ctx.end_pass();
     let mut backgrounds = Vec::new();
     let mut ink = Vec::new();

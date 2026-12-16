@@ -221,7 +221,7 @@ cargo test --locked -p revide
 cargo test --locked --release -p revide benchmark::editor_to_gpu -- --ignored --nocapture
 ```
 
-The second command requires a GPU adapter. It times the editor, paint and GPU stages on 10,000 synthetic lines and reads back the status line and an Agent card to check for symbol clipping and gaps. Set `REVIDE_GLYPH_PROBE` to a PNG path to save the comparison. These offscreen samples exclude input delivery, window scheduling and physical display refresh.
+The second command requires a GPU adapter. It times the editor, paint and GPU stages on 10,000 synthetic lines and reads back the status line and an Agent card to check for symbol clipping and gaps. It also compares the optimized background against a full repaint at four display scales. Set `REVIDE_GLYPH_PROBE` to a PNG path to save the comparison. These offscreen samples exclude input delivery, window scheduling and physical display refresh.
 
 For a per-frame breakdown, run from the repository root with a fresh CSV path.
 
@@ -233,6 +233,7 @@ This mode uses numbered Rust lines and the default cursor. It records 100 sample
 after 10 warmups for forced redraws, horizontal movement, scrolling with and
 without motion, native undo and redo, and typing. Add `REVIDE_PROFILE_LARGE=1`
 to compare 1800 × 1100 points with the usual 1120 × 740, both at 2×.
+Use `REVIDE_PROFILE_ULTRAWIDE=1` for 6144 × 2560 at 1× instead.
 The CSV replaces the pixel checks for this run. Columns ending in `_ns` use
 nanoseconds. `input_ns` includes Red's own rendering and row serialization.
 `wait_ns` measures the synchronous wait after submission. Use `total_ns` for

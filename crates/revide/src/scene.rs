@@ -14,6 +14,9 @@ pub struct Scene {
     current: Option<Presentation>,
     images: HashMap<u64, TextureHandle>,
     scroll: Option<Scroll>,
+    runs: crate::accessibility::Runs,
+    ink: crate::grid::RetainedInk,
+    viewport_moved: bool,
 }
 
 struct Scroll {
@@ -65,6 +68,9 @@ impl Scene {
             .as_ref()
             .and_then(|p| p.viewport.as_ref())
             .zip(next.viewport.as_ref());
+        // Even with animation disabled, a scroll replaces most rows.
+        // Avoid copying the whole grid just to discard it on the next step.
+        self.viewport_moved = pair.is_some_and(|(a, b)| a.anchors.first() != b.anchors.first());
         let delta = pair.and_then(|(a, b)| movement(a, b));
         match (delta, &next.viewport) {
             (Some(0), _) if animate => {}
@@ -135,7 +141,13 @@ impl Scene {
                 g.cell * vec2(v.size.0 as f32, v.size.1 as f32),
             )
         });
-        g.paint_lines_behind(p, lines.iter().flatten().map(|line| (line, 0.)), covered);
+        g.paint_lines_behind(
+            p,
+            lines.iter().flatten().map(|line| (line, 0.)),
+            covered,
+            Some(bg),
+            (!std::mem::take(&mut self.viewport_moved)).then_some(&mut self.ink),
+        );
         let Some(scene) = &self.current else { return };
         for image in &scene.images {
             let pos = g.pos(image.origin.0.into(), image.origin.1.into());
@@ -181,9 +193,9 @@ impl Scene {
             pacing::animate(p.ctx());
         }
     }
-    pub fn accessibility(&self, ctx: &Context, grid: &Grid, lines: &[Option<LinePatch>]) {
+    pub fn accessibility(&mut self, ctx: &Context, grid: &Grid, lines: &[Option<LinePatch>]) {
         if let Some(scene) = &self.current {
-            crate::accessibility::update(ctx, grid, lines, scene);
+            crate::accessibility::update(ctx, grid, lines, scene, &mut self.runs);
         }
     }
 }
