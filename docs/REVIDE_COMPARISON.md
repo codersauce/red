@@ -3,6 +3,8 @@
 The [latest typing results](#two-refresh-intervals-for-typing) compare the
 normal window and full screen with VSync on and off. The full-screen trials with
 VSync off measured 12.13 and 21.69 ms p95. The pooled result was 19.22 ms.
+The [Linux and Windows checks](#linux-and-windows-checks) also found an
+input routing issue on Linux and measured software rendering.
 
 **Keep egui and change how Revide dispatches input and schedules frames.**
 The full application experiment cut median typing latency from 53.2 to
@@ -423,6 +425,33 @@ macOS full screen. Disabling sync can cause
 [screen tearing](https://developer.apple.com/documentation/quartzcore/cametallayer/displaysyncenabled).
 The setting lasts for one launch.
 
+### Where the full-screen runs diverged
+
+Comparing the same 240 regular keys in each trace, **62% of the increase in
+mean latency came after the GPU finished**. These averages divide the same
+end-to-end interval into consecutive stages. Percentiles cannot be added
+this way.
+
+| Mean milliseconds per key | First | Repeat | Change |
+| --- | ---: | ---: | ---: |
+| Red processing the edit | 1.99 | 3.53 | +1.53 |
+| Other work and waits up to GPU completion | 2.86 | 3.35 | +0.48 |
+| GPU completion to first display | 4.17 | 7.43 | +3.26 |
+| AppKit dispatch to first display | 9.03 | 14.31 | +5.27 |
+
+Neither run had an earlier submitted frame awaiting presentation at key
+dispatch. Metal completed the separate presentation command within 0.002 ms
+of the render completion signal at p95 in each run. Switching the endpoint
+to that second completion barely changes the gap.
+
+In the repeat, 44 frames belonged to stretches with at least two consecutive
+gaps within 0.1 ms of whole 120 Hz refresh intervals. These accounted for
+27 of the 55 misses. The first run had no such stretches. This pattern uses
+the current or a later frame. Using only the previous two gaps known at
+dispatch identified just 7 misses in 24 predictions. Keep the display
+settings fixed and test changes in presentation timing independently of
+key handling before using cadence to schedule work.
+
 ### The default window
 
 The same 509-command input script ran on the saved pre-change probe
@@ -517,3 +546,58 @@ provides snapshots to plugins and publishes changed rows to Revide. The
 [grid](../crates/revide/src/grid.rs) checks [cached shapes](../crates/revide/src/grid/retained.rs)
 against the current row before drawing it. The [accessibility tree](../crates/revide/src/accessibility.rs)
 uses the current document text independently of the retained visual shapes.
+
+## Linux and Windows checks
+
+On 16 December 2026 we ran the same [offscreen workload](../crates/revide/src/benchmark/profile.rs)
+on the M5 Max and two Squatch desktops. We compared `694ac12f` with
+`a975069e` in A–B–B–A order. Each value is a median in milliseconds
+over 200 samples per build, after warmup. All three used 2240 × 1480
+pixels at 2×. The grid had 110 × 34 cells on Mac and Linux and 123 × 34
+on Windows. Each row compares builds within one machine. The x86-64
+guest builds used GNU Linux and Windows GNU LLVM targets. The Windows
+numbers do not cover MSVC builds.
+
+| Platform and renderer | Type, editor | Type, paint | Type, full frame | Animated scroll, full frame |
+| --- | ---: | ---: | ---: | ---: |
+| macOS, Metal | 1.08 → 0.51 | 0.200 → 0.029 | 2.84 → 1.91 | 2.72 → 2.26 |
+| Ubuntu 24.04, Vulkan llvmpipe | 1.59 → 0.97 | 0.317 → 0.068 | 18.95 → 9.86 | 26.54 → 23.02 |
+| Windows 11, DX12 Basic Render Driver | 1.95 → 1.40 | 0.387 → 0.087 | 26.73 → 14.65 | 38.18 → 30.42 |
+
+Full frames include the synchronous GPU wait and exclude the window system.
+The guests rendered in software. Their scrolling medians still exceed
+16.7 ms. The pixel check compares each status icon at the same coordinates
+across two render passes. Comparing adjacent rows on llvmpipe had flagged
+38 pixels that differed by one channel level, even on the control build.
+Swapping the two span boundaries in place kept the exact equality check.
+Both icons, the prompt interior and four background scales matched on all
+three platforms.
+
+### Isolated keys in native windows
+
+We also measured real guest keyboard events in instrumented 1120 × 740
+windows at 1×. The two probes timestamped a plain key in winit, checked
+the growing text and caret, and painted a small sequence marker in the
+same frame. A separate thread sampled the virtual desktop for that marker.
+The intervals below start at winit and show median / p95 milliseconds.
+The keyboard calls were more than 800 ms apart. These runs answer a
+different question from the 40 ms Mac typing workload.
+
+| Desktop | Early keys | Red published | Draw returned | First positive desktop read |
+| --- | ---: | ---: | ---: | ---: |
+| Ubuntu X11, original | 0/44 | 2.47 / 4.09 | 15.69 / 31.32 | 36.13 / 39.36 |
+| Ubuntu X11, input fix | 44/44 | 2.90 / 4.27 | 10.09 / 11.29 | 14.11 / 15.89 |
+| Windows 11, original | 40/40 | 3.35 / 4.49 | 6.27 / 7.52 | Inconclusive |
+
+On X11 the input method enabled on focus, before any composition. The
+[host](../crates/revide/src/host.rs) had treated that as an active
+composition indefinitely. It now waits for preedit on Linux and still
+lets egui drain queued input. The updated view was ready in 3.79 ms
+median, down from 8.20 ms, despite Red publishing slightly later. The
+desktop read is an upper bound on marker availability. These two small
+runs do not establish a general hardware latency or Wayland result.
+
+On Windows the last pixel read alone took 30.11 ms median. It found the
+marker on the first attempt for 28 of 40 keys. The data establishes command
+and draw timing but cannot resolve when the desktop actually changed.
+Use presentation timestamps on a hardware-backed desktop for that question.
