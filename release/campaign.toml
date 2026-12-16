@@ -1,5 +1,5 @@
 schema_version = 1
-version = "0.16.2"
+version = "0.16.3"
 headline = "Find a folder without losing your place"
 summary = "In Red and Revide, Neo-tree brings back the surrounding files when you finish a search. Jumps to the last line keep wrapped text in view, and compatible Rust Glancer builds can show named type links in hover documentation."
 website = "https://github.com/codersauce/red/releases/latest"

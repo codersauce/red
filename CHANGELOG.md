@@ -2,6 +2,16 @@
 
 All notable changes to Red are documented in this file.
 
+## [0.16.3](https://github.com/codersauce/red/compare/v0.16.2...v0.16.3)
+
+### Features
+
+- **revide:** Keep desktop releases in sync and install verified updates on quit ([#525](https://github.com/codersauce/red/issues/525)) ([168b905](https://github.com/codersauce/red/commit/168b90593b47c872b78ca577b5d3c89682ee52d4))
+
+### Bug Fixes
+
+- **packaging:** Update Scoop and Arch packages to v0.16.2 ([#524](https://github.com/codersauce/red/issues/524)) ([cd81195](https://github.com/codersauce/red/commit/cd81195578ac7b79463c705ec0b5563d9bb18941))
+
 ## [0.16.2](https://github.com/codersauce/red/compare/v0.16.1...v0.16.2)
 
 ### Features
