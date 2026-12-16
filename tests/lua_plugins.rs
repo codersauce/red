@@ -66,8 +66,12 @@ fn examples_run_in_the_installed_editor_without_checkout_assets() {
     );
     ok(dir, &["install", "--path", "demo-picker"]);
     assert!(ok(dir, &["list"]).contains("demo-picker"));
-    for (name, count) in [("@git", 16), ("@neotree", 9)] {
-        assert_eq!(data(dir, &["test", name, "--json"])["passed"], count);
+    for (name, count) in [("@git", 17), ("@neotree", 9)] {
+        assert_eq!(
+            data(dir, &["test", name, "--json"])["passed"],
+            count,
+            "{name}"
+        );
     }
 }
 
