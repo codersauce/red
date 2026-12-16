@@ -381,11 +381,31 @@ function M.add_separator(segments)
     return segments
 end
 
+-- Keep one line's candidates per immutable outline. Sending the entire
+-- outline to the host copies every symbol on each cursor movement.
+-- Include both boundary lines so the host still decides UTF-16 columns,
+-- exclusive ends and ancestry using the original symbol order.
+local function chain_at(record, position)
+    local line = position.line
+    if record.candidate_line ~= line then
+        local candidates = red.array()
+        for _, symbol in ipairs(record.symbols) do
+            local range = symbol.range
+            if range.start.line <= line and line <= range["end"].line then
+                table.insert(candidates, symbol)
+            end
+        end
+        record.candidate_line = line
+        record.candidates = candidates
+    end
+    return red.lsp.symbol_chain(record.candidates, position, record.file)
+end
+
 function M.symbol_chain(window)
     local position = M.window_position(window)
     for _, record in ipairs(red.state.symbols) do
         if record.document_id == window.document_id and record.revision == window.revision then
-            local chain = red.lsp.symbol_chain(record.symbols, position, record.file)
+            local chain = chain_at(record, position)
             if #chain > 0 then
                 M.remember_fallback_symbols(record)
                 return chain
@@ -398,7 +418,7 @@ function M.symbol_chain(window)
     end
     for _, record in ipairs(red.state.fallback_symbols) do
         if record.document_id == window.document_id then
-            return red.lsp.symbol_chain(record.symbols, position, record.file)
+            return chain_at(record, position)
         end
     end
     return red.array()
