@@ -1,0 +1,12 @@
+[package]
+name = "revide-gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "../shared/build.rs"
+
+[workspace]
+
+[dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+async-channel = "2"

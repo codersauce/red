@@ -1,0 +1,115 @@
+# Revide frontend comparison
+
+**Keep egui and change how Revide dispatches input and schedules frames.**
+The full application experiment cut median typing latency from 53.2 to
+20.2 ms with motion enabled. None of the minimal clients reached the 16.7 ms
+typing p95 target. The next independent bottlenecks are scroll animation and
+bursts of input.
+
+Measured on 16 December 2026 at Red 0.16.3 (`d6baca2d`) on an M5 Max,
+macOS 27.2.1 and Metal. This follows the [initial baseline](REVIDE_PERFORMANCE.md).
+The initial driver explicitly requested an egui repaint before injecting input.
+This comparison instead dispatches synthetic key-down and key-up events through
+AppKit. The measurement ends at Metal's first nonzero presentation timestamp
+for a frame containing the command. It excludes physical keyboard latency and
+time to finish any transition. Compare within this experiment.
+
+## Full application
+
+In a disposable copy, the direct path sends plain keys from winit to Red
+before a redraw, wakes once when Red publishes output, and acknowledges
+the rendered revision when the draw call returns. The original path takes
+the previous frame, dispatches the key, paints, then requests another
+pass after new output arrives. The normal editor, plugins, scene and
+cursor code ran in both builds.
+
+Each cell shows **median / p95 in ms** from one focused run per configuration.
+Each run measured 60 single-character edits and 60 steady scroll steps after
+warmup. The two queue settings request one or two frames of latency from wgpu.
+
+| Motion | Input and redraw | Queue | Typing | Scrolling |
+| --- | --- | ---: | ---: | ---: |
+| On | Original | 2 | 53.21 / 59.63 | 48.61 / 64.27 |
+| On | Direct | 1 | 20.21 / 29.66 | 44.27 / 52.41 |
+| Off | Original | 2 | 56.63 / 69.90 | 55.67 / 72.81 |
+| Off | Original | 1 | 39.67 / 50.14 | 37.29 / 43.15 |
+| Off | Direct | 2 | 24.00 / 30.02 | 20.82 / 29.11 |
+| Off | Direct | 1 | 21.05 / 28.48 | 21.62 / 28.27 |
+
+With motion enabled, median time to publish a character was 3.14 ms on the
+original path and 3.27 ms on the direct path. All 60 original typing events
+had a stale presentation submitted after Red was ready. On the direct path,
+zero typing events and all 60 steady scroll events had one. Continuous motion
+can still fill the queue. Test taking the latest available scene just before
+encoding each animated frame.
+
+At the original queue depth with motion off, direct dispatch and a single
+wake saved 32.6 ms for typing. Queue depth alone saved 17.0 ms. The effects
+interact. The comparison does not separate dispatch, wake and acknowledgement
+changes from each other. The experimental shortcut accepts only the scripted
+plain keys and requires full input routing, IME, focus, backpressure and
+acknowledgement tests before it can ship.
+
+## Matched prototypes
+
+All clients used the same embedded Red core and 110 × 34 grid. The lab
+requested 16-point Menlo and used an identical 1120 × 740 pixel drawable.
+Two passes in reverse order measured 120 events per ordinary action and
+40 eight-key bursts per client. AI and language servers were off.
+
+| Frontend | Typing | Scroll | Eight-key burst |
+| --- | ---: | ---: | ---: |
+| eframe control | 48.20 / 55.34 | 48.00 / 61.42 | 59.85 / 70.07 |
+| Optimized eframe | 22.37 / 28.28 | 19.80 / 28.07 | 56.89 / 66.15 |
+| Custom winit + egui | 22.98 / 28.65 | 24.06 / 29.57 | 57.09 / 70.49 |
+| GPUI 0.2.2 | 48.86 / 65.18 | 46.84 / 61.13 | 55.40 / 65.15 |
+| GPUI standalone 9648ef81 | 29.35 / 34.90 | 29.20 / 35.97 | 54.13 / 66.57 |
+| Rune a1724dc0 | 29.48 / 36.06 | 29.65 / 35.45 | 43.89 / 55.76 |
+
+The optimized eframe path used the same grid painter as custom egui.
+Their typing results were close, and custom egui had no focused samples.
+For focused typing alone the medians were 22.4 ms for optimized eframe,
+30.0 ms for standalone GPUI and 28.1 ms for Rune. The 0.2.2 GPUI client
+re-presented the same scene frequently. Current GPUI performed substantially
+better with the same adapter.
+
+Rune handled bursts best. They still consumed 15.4 ms median inside Red in
+that run. In the full app with motion on, Red spent 18.8 ms on eight input
+commands and the direct path took 60.0 ms to present them. Try deferring
+intermediate rendering within a burst while preserving every command,
+undo grouping, plugin callbacks and completion behavior.
+
+## Animation and resources
+
+The common animation driver sent 120 fractional positions per second.
+Displayed updates count distinct positions in the middle 2.8 seconds of
+each run. The ranges show two trials. The first run favored the original
+eframe control and the reverse run favored optimized eframe. No path
+consistently displayed all 336 updates. These results do not establish a
+stable ranking for animation.
+
+Other columns give the median of the two input runs. Idle CPU covers two
+seconds after startup. Active CPU covers the command script. CPU percentages
+refer to one core. Launch ends at the first presented editor frame and can
+include cold macOS checks. Binary size excludes the shared 57 MiB editor
+library. RSS is resident memory at the end of the script.
+
+| Frontend | Updates/s | Launch ms | Idle CPU | Active CPU | RSS MiB | Exe MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| eframe control | 70.0–117.5 | 344 | 1.32% | 20.1% | 198 | 10.9 |
+| Optimized eframe | 98.9–119.6 | 470 | 0.16% | 11.8% | 196 | 10.9 |
+| Custom winit + egui | 96.8–112.5 | 343 | 0.13% | 11.5% | 191 | 10.9 |
+| GPUI 0.2.2 | 84.6–87.5 | 348 | 0.58% | 17.3% | 129 | 5.4 |
+| GPUI standalone | 95.0–101.8 | 649 | 0.04% | 11.6% | 129 | 5.9 |
+| Rune | 78.6–109.6 | 349 | 0.48% | 15.8% | 146 | 30.9 |
+
+These timings describe small clients with different native font loading,
+graphics backends and build graphs. Standalone GPUI used Rust 1.100.0.
+The rest used 1.99.1. Both egui hosts requested the same Menlo font data
+and loaded an extra Unicode fallback. Separate GPU readbacks put the orange
+cursor in the same 42 pixels on all five captures after inserting `xax`.
+The two egui images matched byte for byte. Font weight and missing icon
+fallback differed across toolkits. No client establishes full UI parity.
+
+See the [lab guide](../tools/revide-lab/README.md) for source pins,
+workloads, build commands, event definitions and reproduction steps.

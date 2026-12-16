@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en"><head><meta charset="UTF-8"><title>Revide · Native rendering comparison</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}body{font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:auto;max-width:1100px;padding:40px 4vw;color:#182d34;background:#fbfaf6}
+header{border-top:5px solid #123d43;padding-top:18px}
+summary{cursor:pointer;padding:8px 0;color:#006252;font-weight:600}section,footer{padding:20px 0;border-top:1px solid #bdc9c6;margin-top:24px}
+small,footer,.note{font-size:14px;color:#486069}h1,h2{line-height:1.1;letter-spacing:-.04em;margin:12px 0}h1{font-size:clamp(32px,5vw,54px)}h2{font-size:24px}
+p{max-width:82ch;margin:12px 0}nav{display:flex;flex-wrap:wrap;gap:16px;margin:22px 0}
+label{font-size:14px}select{display:block;background:#fff;color:#102d35;font:inherit;padding:8px;margin-top:4px;border-radius:5px;border:1px solid #769092}
+.bars{display:grid;grid-template-columns:minmax(140px,1.2fr) 3fr 76px;align-items:center;gap:12px 16px;margin:18px 0}
+.track{background:#e5e8e3;height:21px;position:relative}
+.mark{position:absolute;border-left:1.5px dashed #192932;top:-5px;height:31px}
+.bar{height:100%;background:#407a8b}.winner{background:#008266}.ref{background:#c25c32}
+.num,td,th{font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}td,th{border-bottom:1px solid #d6e0db;padding:9px 8px}
+th{font-size:13px;color:#476068}td:first-child,th:first-child{text-align:left;padding-left:0}table{width:100%;border-collapse:collapse;font-size:15px}
+.scroll{overflow-x:auto}strong{color:#083e40}.pill{font-size:13px;font-weight:600;color:#006252;padding:4px 8px;background:#d8eee6;border-radius:4px}
+@media(max-width:580px){.bars{grid-template-columns:110px 1fr 65px;gap:10px;font-size:13px}select{max-width:90vw}body{padding:22px 5vw}}
+</style></head><body>
+<header><small>RED 0.16.3 &nbsp; / &nbsp; APPLE M5 MAX &nbsp; / &nbsp; 16 DEC 2026</small>
+<h1>Revide rendering comparison</h1>
+<p>From a key event in AppKit to the first Metal presentation that includes its effect. Each frontend runs the same Red commands on a 10,000-line Rust file.</p>
+<nav>
+<label>Workload<select id="case"><option value="type">Typing</option><option value="paced">Paced typing</option><option value="move">Horizontal movement</option><option value="scroll">Steady scrolling</option><option value="fast">Rapid scrolling</option><option value="burst">Eight keys at once</option></select></label>
+<label>Timing<select id="metric"><option>Input to display</option><option>Input to Red publication</option><option>Red processing</option><option>Metal present call to display</option></select></label>
+<label>Percentile<select id="rank"><option value="50">Median</option><option value="95">p95</option><option value="99">p99</option></select></label>
+<label>Focus at dispatch<select id="focus"><option value="-1">All events</option><option value="1">Key window</option><option value="0">Other window focused</option></select></label>
+</nav><p id="hint" class="note"></p></header>
+<main id="charts"></main>
+<section><h2>Resource use and animation</h2>
+<div class="scroll"><table><thead><tr><th>Prototype</th><th>Launch, ms</th><th>Idle CPU</th><th>Active CPU</th><th>RSS, MiB</th><th>Exe, MiB</th><th>Updates/s</th></tr></thead><tbody id="resources"></tbody></table></div>
+<p class="note">The last column shows the range across two animation runs. Other columns show the median across two input runs. Launch includes process startup through the first displayed editor frame. CPU is relative to one core. RSS is resident memory at the end of the script. Executable sizes exclude the common Red library. The animation test offers 120 translated grid positions per second and counts distinct positions that reached presentation.</p></section>
+<section><h2>What the comparison covers</h2>
+<p>The full Revide tests use disposable builds of the editor. Direct dispatch forwards just the test keys earlier, acknowledges the frame when drawing returns and asks for a single repaint. Its queue limit is one by default. The control requests two. Queue overrides isolate this setting.</p>
+<p>The small prototypes use a 110 × 34 grid, Menlo at 16 points and a 1120 × 740 drawable. The eframe control uses the usual take-then-send ordering. The optimized and custom hosts forward plain keys as they arrive and wake for editor output. GPUI and Rune use their own input and redraw paths.</p>
+<p>Automated AppKit events stay within each test window. They exclude hardware keyboard and monitor pixel response. A newer frame counts when the editor merges several results. The coalesced column counts these cases. The key window was allowed to change while the test ran. Both custom egui trials ran in the background. The test verifies key order and the editor’s rendered state, including the typed prefix.</p>
+<p>Each input starts at the AppKit call. The Red and Metal columns isolate parts of that interval. Percentiles of separate stages do not add up. Use the focus selector to check sensitivity to another application taking focus. A dash means no samples for that selection.</p></section>
+<footer>macOS 27.2.1 · Rust release builds · d6baca2d · Metal timestamps · No LSP or AI workload</footer>
+<script>
+const data=/*RESULTS*/null;
+const names={control:"eframe control",optimized:"Optimized eframe",custom:"Custom egui",current:"GPUI 9648ef81",gpui:"GPUI 0.2.2",rune:"Rune a1724dc",product:"Revide control",direct:"Direct dispatch",productMotion:"Revide control",directMotion:"Direct dispatch",productQ1:"Control · queue 1",directQ2:"Direct · queue 2"};
+const $=s=>document.getElementById(s);
+const pct=(a,i,p)=>a.length?[...a].sort((l,r)=>l[i]-r[i])[Math.ceil(p*a.length/100)-1][i]:null;
+const fmt=n=>n==null?"—":n.toFixed(2);
+const base=["control","optimized","custom","gpui","current","rune"];
+const sections=[["Full Revide, motion enabled",["productMotion","directMotion"]],["Full Revide, motion disabled",["product","direct","productQ1","directQ2"]],["Minimal editor prototypes",base]];
+function render(){
+ const key=$("case").value,focus=+$("focus").value,p=+$("rank").value,m=$("metric").selectedIndex;
+ const workload={type:"One character every 40 ms",paced:"One character every 125 ms",move:"Alternating l and h",scroll:"Repeated j after the viewport starts moving",fast:"Repeated j with 8 ms between deliveries",burst:"Eight keys dispatched together"};
+ $("hint").textContent=workload[key]+". Requested pacing excludes scheduler delays. The dashed line marks 16.7 ms, two refresh intervals at 120 Hz, when within range.";
+ let groups=sections.map(([title,ids])=>[title,ids.filter(id=>data[id]).map(id=>{
+   const a=(data[id].tests[key]||[]).filter(v=>focus===-1||v[4]===focus);return {id,a,v:pct(a,m,p)}
+ })]).filter(g=>g[1].length);
+ let max=Math.max(1,...groups.flatMap(g=>g[1].map(o=>o.v||0)))*1.05;
+ $("charts").innerHTML=groups.map(([title,rows])=>{
+   const min=Math.min(...rows.map(o=>o.v??Infinity));
+   let bars=rows.map(({id,v})=>'<div>'+names[id]+'</div><div class="track"><div class="bar '+(v===min?'winner':(id==='control'||id.startsWith('product'))?'ref':'')+'" style="width:'+100*(v||0)/max+'%"></div>'+(max>=1000/60?'<i class="mark" style="left:'+100000/(60*max)+'%"></i>':'')+'</div><div class="num">'+fmt(v)+(v==null?'':' ms')+'</div>').join('');
+   let table=rows.map(({id,a})=>'<tr><td>'+names[id]+'</td><td>'+a.length+'</td>'+[2,1,3,0].map(i=>'<td>'+fmt(pct(a,i,p))+'</td>').join('')+'<td>'+a.filter(x=>x[5]).length+'</td></tr>').join('');
+   return '<section><h2>'+title+'</h2><span class="pill">p'+p+' · '+$('metric').selectedOptions[0].text+'</span><div class="bars">'+bars+'</div><div class="scroll"><table><thead><tr><th>Window</th><th>Samples</th><th>Red, ms</th><th>Published, ms</th><th>Metal, ms</th><th>Total, ms</th><th>Coalesced</th></tr></thead><tbody>'+table+'</tbody></table></div></section>';
+ }).join('');
+}
+$("resources").innerHTML=base.filter(id=>data[id]).map(id=>{let d=data[id].summary;return '<tr><td>'+names[id]+'</td><td>'+Math.round(d.startup)+'</td><td>'+fmt(d.idle_cpu)+'%</td><td>'+d.active_cpu.toFixed(1)+'%</td><td>'+Math.round(d.rss)+'</td><td>'+d.binary.toFixed(1)+'</td><td>'+d.fps+'</td></tr>'}).join('');
+document.querySelectorAll("select").forEach(s=>s.onchange=render);render();
+</script></body></html>

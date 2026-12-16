@@ -1,6 +1,10 @@
 //! Repeatable editor-to-GPU timings without a desktop or a user profile.
 //! This includes the actual editor, changed rows, egui and GPU completion.
 //! It excludes OS input, event-loop scheduling, swapchain and scanout.
+//! Set REVIDE_PROFILE_CSV to a file path for the detailed workloads.
+//! Add REVIDE_PROFILE_LARGE=1 to use 1800 × 1100 points at the same 2× scale.
+mod profile;
+
 use crate::{
     cursor::Cursor,
     effects::{CursorSettings, Effect},
@@ -44,6 +48,9 @@ fn editor_to_gpu() {
 }
 
 async fn measure() -> anyhow::Result<()> {
+    let profile_csv = std::env::var_os("REVIDE_PROFILE_CSV");
+    let large =
+        profile_csv.is_some() && std::env::var("REVIDE_PROFILE_LARGE").as_deref() == Ok("1");
     let start = Instant::now();
     let instance = wgpu::Instance::default();
     let adapter = instance.request_adapter(&Default::default()).await?;
@@ -51,7 +58,7 @@ async fn measure() -> anyhow::Result<()> {
     let format = wgpu::TextureFormat::Bgra8Unorm;
     let mut renderer = egui_wgpu::Renderer::new(&device, format, None, 1, false);
     let screen = egui_wgpu::ScreenDescriptor {
-        size_in_pixels: [2240, 1480],
+        size_in_pixels: if large { [3600, 2200] } else { [2240, 1480] },
         pixels_per_point: 2.,
     };
     let surface = device.create_texture(&wgpu::TextureDescriptor {
@@ -71,7 +78,11 @@ async fn measure() -> anyhow::Result<()> {
     let view = surface.create_view(&Default::default());
     let ctx = egui::Context::default();
     grid::fonts(&ctx, None, 400);
-    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1120., 740.));
+    let [w, h] = screen.size_in_pixels;
+    let rect = egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(w as f32, h as f32) / screen.pixels_per_point,
+    );
     let begin = || {
         let mut input = egui::RawInput {
             screen_rect: Some(rect),
@@ -92,8 +103,11 @@ async fn measure() -> anyhow::Result<()> {
     )?;
     let root = tempfile::tempdir()?;
     let theme = red::theme::load(&config.theme, root.path())?;
-    let source =
-        "fn demo() { let greeting = \"Olá 東京\"; println!(\"{greeting}\"); }\n".repeat(10_000);
+    let source = if profile_csv.is_some() {
+        profile::source()
+    } else {
+        "fn demo() { let greeting = \"Olá 東京\"; println!(\"{greeting}\"); }\n".repeat(10_000)
+    };
     let editor = Editor::test_with_size(
         Box::new(LspManager::new(config.lsp.clone())),
         grid.size.0.into(),
@@ -104,11 +118,15 @@ async fn measure() -> anyhow::Result<()> {
     )?;
     let mut core = DetachedEditorCore::embedded(editor).await?;
     let mut scene = Scene::default();
-    let mut cursor = Cursor::new(CursorSettings {
-        vfx_mode: vec![Effect::Railgun],
-        animate_in_insert_mode: false,
-        ..Default::default()
-    });
+    let mut cursor = if profile_csv.is_some() {
+        Cursor::default()
+    } else {
+        Cursor::new(CursorSettings {
+            vfx_mode: vec![Effect::Railgun],
+            animate_in_insert_mode: false,
+            ..Default::default()
+        })
+    };
     let mut lines: Vec<_> = core.snapshot(None).lines.into_iter().map(Some).collect();
     let paint = |scene: &mut Scene, cursor: &mut Cursor, grid: &Grid, lines: &[_]| {
         let painter = ctx.layer_painter(egui::LayerId::background());
@@ -119,7 +137,7 @@ async fn measure() -> anyhow::Result<()> {
         (output.textures_delta, shapes)
     };
     let mut submit =
-        |delta: egui::TexturesDelta, shapes: &[egui::ClippedPrimitive]| -> anyhow::Result<()> {
+        |delta: egui::TexturesDelta, shapes: &[egui::ClippedPrimitive]| -> anyhow::Result<_> {
             for (id, image) in delta.set {
                 renderer.update_texture(&device, &queue, id, &image);
             }
@@ -141,11 +159,13 @@ async fn measure() -> anyhow::Result<()> {
             renderer.render(&mut pass, shapes, &screen);
             drop(pass);
             queue.submit(buffers.into_iter().chain([encoder.finish()]));
+            let waiting = Instant::now();
             device.poll(wgpu::PollType::Wait)?;
+            let wait = waiting.elapsed();
             for id in delta.free {
                 renderer.free_texture(&id);
             }
-            Ok(())
+            Ok(wait)
         };
     scene.update(&ctx, core.presentation(), &lines, false);
     let (delta, shapes) = paint(&mut scene, &mut cursor, &grid, &lines);
@@ -156,6 +176,12 @@ async fn measure() -> anyhow::Result<()> {
         grid.size,
         start.elapsed().as_secs_f64() * 1000.
     );
+    if let Some(path) = profile_csv {
+        let csv = profile::measure(&ctx, &mut core, grid.size.1, begin, submit).await?;
+        core.shutdown().await;
+        std::fs::write(path, csv)?;
+        return Ok(());
+    }
     for name in ["navigation", "typing"] {
         let mut samples = Vec::new();
         for n in 0..110 {

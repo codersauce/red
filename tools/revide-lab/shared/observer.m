@@ -1,0 +1,251 @@
+// Test process only. AppKit events never go to another application. Observe
+// the drawable at submission: Rune can acquire before taking the new scene.
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <mach/mach.h>
+#import <objc/runtime.h>
+#import <stdatomic.h>
+#import <unistd.h>
+
+static _Atomic uint64_t painted = UINT64_MAX;
+static _Atomic uint64_t draws;
+static _Atomic bool started;
+// A separate visual smoke test can read back our own texture. This
+// changes framebufferOnly and is never enabled during measurements.
+static const char *snapshotPath;
+static void snapshot(id<MTLCommandBuffer> cmd, id<CAMetalDrawable> d) {
+  if (atomic_load(&painted) != 8)
+    return;
+  static dispatch_once_t capture;
+  dispatch_once(&capture, ^{
+    id<MTLTexture> t = d.texture;
+    NSUInteger w = t.width, h = t.height, row = (4 * w + 255) & ~255;
+    if (t.pixelFormat != MTLPixelFormatBGRA8Unorm &&
+        t.pixelFormat != MTLPixelFormatBGRA8Unorm_sRGB) {
+      fprintf(stderr, "unsupported format %lu\n", (unsigned long)t.pixelFormat);
+      return;
+    }
+    id<MTLBuffer> buf =
+        [cmd.device newBufferWithLength:row * h
+                                options:MTLResourceStorageModeShared];
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    [blit copyFromTexture:t
+                     sourceSlice:0
+                     sourceLevel:0
+                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                      sourceSize:MTLSizeMake(w, h, 1)
+                        toBuffer:buf
+               destinationOffset:0
+          destinationBytesPerRow:row
+        destinationBytesPerImage:row * h];
+    [blit endEncoding];
+    [cmd addCompletedHandler:^(id<MTLCommandBuffer> _) {
+      CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+      CGContextRef ctx = CGBitmapContextCreate(
+          buf.contents, w, h, 8, row, cs,
+          kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+      CGImageRef image = CGBitmapContextCreateImage(ctx);
+      NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
+      NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG
+                                      properties:@{}];
+      [png writeToFile:[NSString stringWithUTF8String:snapshotPath]
+            atomically:YES];
+      CGImageRelease(image);
+      CGContextRelease(ctx);
+      CGColorSpaceRelease(cs);
+    }];
+  });
+}
+double observe_now(void) { return CACurrentMediaTime(); }
+
+static void watch(id<MTLDrawable> drawable) {
+  uint64_t seq = atomic_load(&painted);
+  uint64_t draw = atomic_fetch_add(&draws, 1);
+  double queued = observe_now();
+  [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+    fprintf(stderr, "P %llu %llu %.9f %.9f\n", draw, seq, queued,
+            d.presentedTime);
+  }];
+}
+
+static void watchMetal(void) {
+  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+  id<MTLCommandQueue> queue = [device newCommandQueue];
+  id<MTLCommandBuffer> cmd = [queue commandBuffer];
+  SEL sel = @selector(presentDrawable:);
+  Method m = class_getInstanceMethod(object_getClass(cmd), sel);
+  void (*orig)(id, SEL, id) = (void *)method_getImplementation(m);
+  method_setImplementation(
+      m, imp_implementationWithBlock(^(id obj, id<MTLDrawable> d) {
+        if (snapshotPath)
+          snapshot(obj, (id<CAMetalDrawable>)d);
+        watch(d);
+        orig(obj, sel, d);
+      }));
+  SEL next = @selector(nextDrawable);
+  Method get = class_getInstanceMethod(CAMetalLayer.class, next);
+  id (*acquire)(id, SEL) = (void *)method_getImplementation(get);
+  method_setImplementation(
+      get, imp_implementationWithBlock(^id(CAMetalLayer *layer) {
+        if (snapshotPath)
+          layer.framebufferOnly = NO;
+        double a = observe_now();
+        id<CAMetalDrawable> drawable = acquire(layer, next);
+        double b = observe_now();
+        if (!drawable)
+          return nil;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+          fprintf(stderr, "L %.0f %.0f %lu %d\n", layer.drawableSize.width,
+                  layer.drawableSize.height,
+                  (unsigned long)layer.maximumDrawableCount,
+                  layer.displaySyncEnabled);
+          // Some integrations present directly in a Core Animation transaction.
+          SEL present = @selector(present);
+          Method pm =
+              class_getInstanceMethod(object_getClass(drawable), present);
+          void (*direct)(id, SEL) = (void *)method_getImplementation(pm);
+          method_setImplementation(
+              pm, imp_implementationWithBlock(^(id<MTLDrawable> d) {
+                if (NSThread.isMainThread)
+                  watch(d);
+                direct(d, present);
+              }));
+        });
+        fprintf(stderr, "A %.9f %.9f\n", a, b);
+        return drawable;
+      }));
+}
+
+static void resources(const char *tag) {
+  struct task_vm_info info = {0};
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count);
+  fprintf(stderr, "M %s %.9f %.9f %llu %llu\n", tag, observe_now(),
+          clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID) / 1e9,
+          (uint64_t)info.phys_footprint, (uint64_t)info.resident_size);
+}
+
+static unsigned short code(char ch) {
+  switch (ch) {
+  case 'h':
+    return 4;
+  case 'l':
+    return 37;
+  case 'j':
+    return 38;
+  case 'k':
+    return 40;
+  case 'i':
+    return 34;
+  case 'a':
+    return 0;
+  case 'x':
+    return 7;
+  default:
+    abort();
+  }
+}
+static void issue(const char *name, int index, char ch, int n, int delay) {
+  // Use a real NSEvent through NSApplication on the main thread. The
+  // timestamp begins before sendEvent, independent of each UI framework.
+  dispatch_sync(dispatch_get_main_queue(), ^{
+    NSWindow *w = NSApp.keyWindow;
+    if (!w)
+      for (NSWindow *candidate in NSApp.windows)
+        if (candidate.visible &&
+            candidate.contentView.bounds.size.width > 500) {
+          w = candidate;
+          break;
+        }
+    if (!w) {
+      fprintf(stderr, "NO_WINDOW\n");
+      _exit(3);
+    }
+    static int seq;
+    seq += n;
+    NSString *s = [NSString stringWithFormat:@"%c", ch];
+    fprintf(stderr, "E %d %s %d %c %d %.9f %d\n", seq, name, index, ch, n,
+            observe_now(), w.keyWindow);
+    for (int i = 0; i < n; i++) {
+      for (int down = 1; down >= 0; down--) {
+        NSEvent *e = [NSEvent
+                       keyEventWithType:down ? NSEventTypeKeyDown
+                                             : NSEventTypeKeyUp
+                               location:NSZeroPoint
+                          modifierFlags:0
+                              timestamp:NSProcessInfo.processInfo.systemUptime
+                           windowNumber:w.windowNumber
+                                context:nil
+                             characters:s
+            charactersIgnoringModifiers:s
+                              isARepeat:NO
+                                keyCode:code(ch)];
+        [NSApp sendEvent:e];
+      }
+    }
+  });
+  usleep(delay * 1000);
+}
+
+static void script(void) {
+  int n = getenv("LAB_SMOKE") ? 6 : 60;
+  usleep(1250000);
+  if (snapshotPath) {
+    const char *steps = "lhjjixax";
+    for (int i = 0; i < 8; i++)
+      issue("capture", i, steps[i], 1, 50);
+    usleep(500000);
+    _exit(access(snapshotPath, R_OK) == 0 ? 0 : 4);
+  }
+  resources("idle");
+  usleep(n == 6 ? 200000 : 2000000);
+  resources("active");
+  if (getenv("LAB_ANIMATE")) {
+    for (int i = 0; i < 40; i++)
+      issue("warm", i, 'j', 1, 20);
+    for (int i = 0; i < 48; i++)
+      issue("animation", i, 'j', 1, 56);
+    usleep(1200000);
+    resources("end");
+    fprintf(stderr, "END %.9f\n", observe_now());
+    _exit(0);
+  }
+  for (int i = 0; i < n + 10; i++)
+    issue("move", i, i % 2 ? 'h' : 'l', 1, 40);
+  for (int i = 0; i < n + 40; i++)
+    issue("scroll", i, 'j', 1, 40);
+  for (int i = 0; i < n + 10; i++)
+    issue("fast", i, 'j', 1, 8);
+  usleep(250000);
+  issue("insert", 0, 'i', 1, 100);
+  for (int i = 0; i < n + 10; i++)
+    issue("type", i, i % 2 ? 'a' : 'x', 1, 40);
+  for (int i = 0; i < n / 3 + 2; i++)
+    issue("paced", i, i % 2 ? 'x' : 'a', 1, 125);
+  for (int i = 0; i < n / 3 + 2; i++)
+    issue("burst", i, i % 2 ? 'a' : 'x', 8, 75);
+  resources("end");
+  usleep(600000);
+  fprintf(stderr, "END %.9f\n", observe_now());
+  _exit(0);
+}
+
+void observe_paint(uint64_t seq) {
+  atomic_store(&painted, seq);
+  fprintf(stderr, "U %llu %.9f\n", seq, observe_now());
+  if (!atomic_exchange(&started, true) && !getenv("LAB_MANUAL"))
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      script();
+    });
+}
+
+void observe_init(void) {
+  snapshotPath = getenv("LAB_CAPTURE");
+  double begin = observe_now();
+  fprintf(stderr, "B %.9f\n", begin);
+  @autoreleasepool {
+    watchMetal();
+  }
+}

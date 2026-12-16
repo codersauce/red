@@ -1,0 +1,112 @@
+# Revide native comparison
+
+This is a macOS performance experiment. All clients link the same optimized
+Red editor, run in separate processes and use the same input sequence. The
+standalone Cargo projects stay outside Red's dependency graph.
+
+## Reproduce
+
+Run from the root of the performance worktree on Apple Silicon with a working
+macOS SDK, Python 3.11 or newer, Rust 1.99.1 and Rust 1.100.0 for the pinned
+standalone GPUI client. The build fetches the pinned Rune workspace and the
+GPUI dependencies. It reuses the locked Red test graph. No user configuration
+or existing session is required.
+
+```fish
+sh tools/revide-lab/build.sh
+set lab tools/revide-lab
+set results (mktemp -d "$PWD/target/lab/comparison.XXXXXX")
+
+python3 $lab/run.py --out "$results/logs" current-a optimized-a rune-a control-a custom-a gpui-a gpui-b custom-b control-b rune-b optimized-b current-b
+python3 $lab/run.py --out "$results/logs" optimized-anim current-anim custom-anim gpui-anim rune-anim control-anim control-anim-b rune-anim-b gpui-anim-b custom-anim-b current-anim-b optimized-anim-b optimized-anim-q2 control-anim-q1
+python3 $lab/run.py --out "$results/pixels" optimized-capture custom-capture current-capture gpui-capture rune-capture
+python3 $lab/product.py --out "$results/product" product-a direct-a direct-q2 product-q1 product-motion direct-motion
+
+python3 $lab/analyze.py --out "$results/clients" "$results"/logs/*.log
+python3 $lab/analyze.py --out "$results/full" "$results"/product/*.log
+python3 $lab/report.py "$results/clients" "$results/full" --pixels "$results/pixels" --out "$results/Revide.html"
+```
+
+The test windows open and exit on their own. Keep them visible on the same
+display. Avoid interacting with them during a run. The analysis requires a
+1120 × 740 pixel drawable at 1× for this baseline. Check the measured
+dimensions, focus and refresh cadence when changing machines. The current
+GPUI adapter accounts for the 32-point macOS title bar in its outer bounds.
+The clients contain the absolute path to the shared editor library. Rebuild
+after moving the worktree.
+
+## What the clients do
+
+- `control` uses eframe 0.32.3, reads the pending snapshot before forwarding
+  the input and requests another redraw for a changed frame. It models the
+  ordering in Revide with a simpler row renderer.
+- `optimized` wraps eframe's native event handler. It sends plain keys
+  immediately and requests a single UI pass after publication. It asks wgpu
+  for a maximum frame latency of one. The control requests two.
+- `custom` uses winit and egui-wgpu directly. A worker wake schedules a
+  redraw. All three egui modes share one executable and painter.
+- `gpui` uses GPUI 0.2.2. `current` uses standalone GPUI at `9648ef81`.
+  They share one grid adapter. Each version supplies its own platform,
+  focus and text APIs. Both compile Metal shaders at runtime.
+- `rune` uses anomalyco/rune at `a1724dc0` with native Metal. The poll
+  callback invalidates the tree when a newer Red frame is available.
+
+The prototypes render Red's actual styled rows, backgrounds and caret.
+They request Menlo 16 with 10 × 21 point cells. The cursor is a fixed
+2-point bar. They omit most desktop features, including native settings,
+image rendering and the full cursor effects. Fallback glyphs and text
+rasterization can differ. The capture workload checks an eight-key sequence
+ending with `xax` on line three. It reads the application's own Metal texture
+in a separate run. No GPU readback is enabled during timing.
+
+`product.py` builds an instrumented copy of the complete application inside
+`target/lab/product`. The default arm keeps the original input and repaint
+path. The direct arm intercepts only the seven plain test keys, uses one
+publication wake and acknowledges the submitted revision at the end of
+the redraw call. The acknowledgement does not provide a display timestamp.
+The suffixes `-q1` and `-q2` override queue settings. Motion is disabled
+except in the `-motion` runs. This is an experiment, with no support for
+routing the shortcut around dialogs, composition, modifiers or queue
+saturation in the direct arm.
+
+## How to read the data
+
+The observer runs only in each test process. It sends synthetic AppKit
+key-down and key-up events to its own window. It uses process-local Objective-C
+method instrumentation for Metal acquisition and presentation. The endpoint
+is the first nonzero drawable presentation timestamp that includes the
+command. Acquisition can precede scene construction, so the sequence tag
+is sampled at submission. Hardware input, time waiting to enter AppKit,
+physical pixel response and animation completion are excluded.
+
+- `E` marks a scripted group at AppKit dispatch, `K` an individual key sent
+  to the worker, `C` a processed command with editor state validation and
+  `R` its publication. Each ordinary run verifies 509 keys and 355 groups.
+- `U` tags the latest scene, `A` logs drawable acquisition and `P` records
+  submission and presentation times. A zero presentation was skipped.
+  GPUI can re-present the last scene without rebuilding it. The analysis
+  checks continuity through the last result and allows up to four trailing
+  callbacks in flight at process exit.
+- `M` records process CPU time, physical footprint and RSS. Idle samples
+  cover two seconds. Startup includes loading the executable and library.
+  The first invocation after building can incur extra macOS checks.
+- The regular script discards warmups and keeps 60 events each for lateral
+  movement, scrolling, fast scrolling and typing, plus 20 each for paced
+  typing and eight-key bursts. Requested delays are 40 ms, 8 ms for fast
+  scrolling, 125 ms for paced typing and 75 ms between bursts. The clock
+  starts before the first key of each group. Event delivery itself can
+  extend the gap before the next group.
+- `visible` includes dispatch, editor work, queueing and presentation.
+  `editor` measures Red through presentation metadata. For bursts this
+  spans all eight commands. `newer` marks a later revision that included
+  the effect. `stale` counts older presented scenes submitted after the
+  result was ready. The analyzer computes nearest-rank percentiles.
+- The separate animation script advances 48 source rows after warmup and
+  offers eight fractional grid positions per row at 120 Hz. It moves the
+  entire test grid, including the status line. Count distinct positions
+  presented in the middle 336 samples over 2.8 seconds. This measures
+  throughput under a common animation driver. It does not reproduce
+  Revide's complete scroll effect or concurrent editing during motion.
+
+The regular test checks each source row, cursor movement and inserted prefix.
+It does not establish complete visual, accessibility, IME or shortcut parity.
