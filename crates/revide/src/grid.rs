@@ -8,6 +8,7 @@ mod tests;
 
 use eframe::egui::{self, *};
 use red::{color::Color, headless::LinePatch, unicode_utils::display_width};
+use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub fn rgb(color: Option<Color>, fallback: Color32) -> Color32 {
@@ -26,9 +27,49 @@ pub struct Grid {
     faces: fonts::Faces,
 }
 
-struct GlyphLayer {
+struct CachedGlyph {
+    bold: bool,
+    italic: bool,
+    color: Color32,
+    galley: Arc<Galley>,
+}
+
+struct GlyphLayer<'a> {
     symbols: Mesh,
     covered: Rect,
+    ascii: &'a mut [Option<CachedGlyph>],
+}
+
+impl GlyphLayer<'_> {
+    // Each layer uses one grid and font set. Keep the last style per byte
+    // only for this paint, so no galley survives an atlas or DPI change.
+    fn galley(
+        &mut self,
+        glyph: &str,
+        style: &red::theme::Style,
+        color: Color32,
+        layout: impl FnOnce() -> Arc<Galley>,
+    ) -> Arc<Galley> {
+        let [byte] = glyph.as_bytes() else {
+            return layout();
+        };
+        let Some(slot) = self.ascii.get_mut(usize::from(*byte)) else {
+            return layout();
+        };
+        if let Some(cached) = slot {
+            if cached.bold == style.bold && cached.italic == style.italic && cached.color == color {
+                return cached.galley.clone();
+            }
+        }
+        let galley = layout();
+        *slot = Some(CachedGlyph {
+            bold: style.bold,
+            italic: style.italic,
+            color,
+            galley: galley.clone(),
+        });
+        galley
+    }
 }
 
 impl Grid {
@@ -119,6 +160,7 @@ impl Grid {
         let mut layer = GlyphLayer {
             symbols: Mesh::default(),
             covered,
+            ascii: &mut [const { None }; 128],
         };
         for (line, dy) in rows {
             let mut col = 0;
@@ -157,6 +199,7 @@ impl Grid {
         let mut layer = GlyphLayer {
             symbols: Mesh::default(),
             covered: Rect::NOTHING,
+            ascii: &mut [],
         };
         self.draw_glyph(p, &mut layer, bounds, g, style, opacity);
         if !layer.symbols.is_empty() {
@@ -166,7 +209,7 @@ impl Grid {
     fn draw_glyph(
         &self,
         p: &Painter,
-        layer: &mut GlyphLayer,
+        layer: &mut GlyphLayer<'_>,
         bounds: Rect,
         g: &str,
         style: &red::theme::Style,
@@ -184,19 +227,21 @@ impl Grid {
             return;
         }
         let face = self.faces.select(style);
-        let galley = if face.synthetic_italic {
-            p.layout_job(egui::text::LayoutJob::single_section(
-                g.into(),
-                TextFormat {
-                    font_id: face.font.clone(),
-                    color: fg,
-                    italics: true,
-                    ..Default::default()
-                },
-            ))
-        } else {
-            p.layout_no_wrap(g.into(), face.font.clone(), fg)
-        };
+        let galley = layer.galley(g, style, fg, || {
+            if face.synthetic_italic {
+                p.layout_job(egui::text::LayoutJob::single_section(
+                    g.into(),
+                    TextFormat {
+                        font_id: face.font.clone(),
+                        color: fg,
+                        italics: true,
+                        ..Default::default()
+                    },
+                ))
+            } else {
+                p.layout_no_wrap(g.into(), face.font.clone(), fg)
+            }
+        });
         let at = center - galley.size() * 0.5;
         const BOLD_OFFSET: f32 = 0.65;
         if layer.covered.is_positive() {

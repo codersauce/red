@@ -1,6 +1,98 @@
 use super::*;
 use red::{headless::StyledSpan, theme::Style};
 
+#[test]
+fn repeated_ascii_skips_layout_only_for_the_same_face_and_color() {
+    let ctx = Context::default();
+    ctx.begin_pass(Default::default());
+    let painter = ctx.layer_painter(LayerId::background());
+    let mut layer = GlyphLayer {
+        symbols: Mesh::default(),
+        covered: Rect::NOTHING,
+        ascii: &mut [const { None }; 128],
+    };
+    let mut layouts = 0;
+    let mut draw = |text: &str, bold, italic, color| {
+        let style = Style {
+            bold,
+            italic,
+            ..Default::default()
+        };
+        layer.galley(text, &style, color, || {
+            layouts += 1;
+            painter.layout_no_wrap(text.into(), FontId::monospace(16.), color)
+        })
+    };
+    draw("a", false, false, Color32::RED);
+    draw("b", false, false, Color32::RED);
+    draw("a", false, false, Color32::RED);
+    draw("a", true, false, Color32::RED);
+    draw("a", true, true, Color32::RED);
+    let blue = draw("a", true, true, Color32::BLUE);
+    assert_eq!(blue.job.sections[0].format.color, Color32::BLUE);
+    for text in ["a\u{301}", "東"] {
+        for _ in 0..2 {
+            assert_eq!(draw(text, true, true, Color32::BLUE).text(), text);
+        }
+    }
+    draw("a", true, true, Color32::BLUE);
+    assert_eq!(layouts, 9, "five ASCII layouts and four Unicode clusters");
+    let _ = ctx.end_pass();
+}
+
+#[test]
+fn cached_ink_matches_individual_layout_at_fractional_scale() {
+    let ctx = Context::default();
+    let render = |cache: &mut [Option<CachedGlyph>]| {
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.25);
+        ctx.begin_pass(input);
+        let grid = Grid::new(&ctx, Rect::from_min_size(Pos2::ZERO, vec2(300., 200.)), 16.);
+        let painter = ctx.layer_painter(LayerId::background());
+        let mut layer = GlyphLayer {
+            symbols: Mesh::default(),
+            covered: Rect::NOTHING,
+            ascii: cache,
+        };
+        for (row, (bold, italic)) in [(false, false), (false, true), (true, true), (true, false)]
+            .into_iter()
+            .enumerate()
+        {
+            for (col, g) in ["a", "b", "a", "a", "a", "a\u{301}", "東", "a"]
+                .into_iter()
+                .enumerate()
+            {
+                let style = Style {
+                    bold,
+                    italic,
+                    fg: Some(Color::Rgb {
+                        r: if col < 3 { 255 } else { 0 },
+                        g: 96,
+                        b: 136,
+                    }),
+                    ..Default::default()
+                };
+                grid.draw_glyph(
+                    &painter,
+                    &mut layer,
+                    grid.cell_rect(col, row, display_width(g), -0.25),
+                    g,
+                    &style,
+                    1.,
+                );
+            }
+        }
+        ctx.end_pass().shapes
+    };
+    let reference = render(&mut []);
+    assert!(!reference.is_empty());
+    assert_eq!(reference, render(&mut [const { None }; 128]));
+}
+
 fn symbol(ch: char, width: f32, height: f32) -> Mesh {
     let mut mesh = Mesh::default();
     let bounds = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
