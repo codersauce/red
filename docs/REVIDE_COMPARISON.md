@@ -237,3 +237,63 @@ from AppKit dispatch until the first Metal presentation with the update.
   drawing conclusions about typing.
 
 See the [comparison commands](../tools/revide-lab/README.md#compare-presentation-timing).
+
+## Fixed-cadence typing and Metal completion
+
+**Keep per-paint glyph reuse and the existing animation timer.** Two focused
+runs on the M5 Max used VSync and identical scripts. Both processed all
+509 keys in order through early dispatch. New instrumentation schedules
+inputs against absolute deadlines and tracks Metal command completion.
+These numbers are separate from the earlier relative-delay runs. The
+comparison uses the complete sessions only. One interrupted run lost focus
+and was excluded.
+
+| AppKit dispatch to presentation, median / p95 ms | Control, `ba3ba12e` | Glyph reuse plus timer experiment |
+| --- | ---: | ---: |
+| Typing | 24.26 / 29.94 | 25.82 / 35.17 |
+| Paced typing | 27.63 / 34.18 | 28.27 / 38.52 |
+| Steady scrolling | 36.28 / 47.93 | 31.81 / 40.12 |
+| Rapid scrolling | 31.95 / 40.27 | 35.88 / 44.02 |
+| Eight-key burst | 40.57 / 65.24 | 43.92 / 52.50 |
+
+The experiment armed animation redraws after submission and skipped missed
+animation deadlines. Steady scrolling improved, but rapid scrolling had five
+stale submissions in 60 steps, up from zero. This was one pair of runs with
+two changes. The evidence did not justify keeping the timer change.
+
+For the 60 measured typing events in each run, there were no stale or
+merged results. In the control, the render command buffer's completion
+callback ran a median 0.71 ms after commit. The frame reached the display
+18.71 ms after the GPU end timestamp. The experiment measured 0.76 and
+20.02 ms, respectively. Completion callbacks include queueing and host
+scheduling. Metal often reported identical start and end timestamps, so
+these are not estimates of shader execution time.
+
+Most of the observed delay follows GPU completion. Earlier synchronized
+runs of an unchanged eframe prototype also varied by 5.3 ms in median
+submission-to-display time. There is no evidence that the stale-frame
+guard directly slowed typing. The next test should isolate display timing
+with repeated, counterbalanced trials, keeping refresh rate and other
+desktop activity as consistent as possible.
+
+### Isolated grid measurement
+
+The retained change reuses a glyph's layout only for the current grid paint
+and only while its foreground, weight and italic style match. Unicode
+clusters, vector symbols and the cursor keep their existing paths. The
+offscreen test isolated this change from the timer experiment in an
+A–B–B–A sequence, with 200 measured frames per workload, build and size.
+
+| Median paint time in ms | 110 × 34 before | After | 178 × 51 before | After |
+| --- | ---: | ---: | ---: | ---: |
+| Forced redraw | 0.222 | 0.178 | 0.358 | 0.289 |
+| Typing | 0.293 | 0.193 | 0.367 | 0.298 |
+| Animated scroll | 0.399 | 0.317 | 0.716 | 0.541 |
+
+Median paint time fell in all 14 workload and size combinations. Shape
+and changed-row counts matched at every sample index. Total offscreen
+typing time was mixed, moving from 3.40 to 3.49 ms on the smaller grid
+and from 3.49 to 3.22 ms on the larger grid. The retained build has no
+separate native latency result from this cycle.
+
+See the [fixed-cadence and Metal timing instructions](../tools/revide-lab/README.md#distinguish-gpu-work-from-display-waiting).
