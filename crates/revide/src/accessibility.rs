@@ -107,8 +107,12 @@ fn text_run(node: &mut ax::Node, text: &str, newline: bool, advance: f32) {
     node.set_text_direction(ax::TextDirection::LeftToRight);
 }
 
+pub fn document_id() -> Id {
+    Id::new("revide-document")
+}
+
 pub fn update(ctx: &Context, grid: &Grid, lines: &[Option<LinePatch>], scene: &Presentation) {
-    let id = Id::new("revide-document");
+    let id = document_id();
     let scale = ctx.pixels_per_point();
     if ctx
         .accesskit_node_builder(id, |node| {
@@ -123,8 +127,15 @@ pub fn update(ctx: &Context, grid: &Grid, lines: &[Option<LinePatch>], scene: &P
     {
         return;
     }
+    // This custom node does not allocate an egui widget. Register it on
+    // every pass so egui doesn't discard its focus as a disappeared widget.
+    ctx.check_for_id_clash(id, grid.rect, "Revide document");
     if ctx.input(|i| i.focused) {
-        ctx.memory_mut(|m| m.request_focus(id));
+        ctx.memory_mut(|m| {
+            if m.focused().is_none() {
+                m.request_focus(id);
+            }
+        });
     }
     ctx.with_accessibility_parent(id, || {
         for line in lines.iter().flatten() {
@@ -238,4 +249,13 @@ fn assistive_technology_sees_the_active_grapheme_selection() {
     assert_eq!(range.anchor.character_index, 1);
     assert_eq!(range.focus.character_index, 3);
     assert!(node.children().contains(&range.anchor.node));
+
+    // Consecutive passes should continue to expose focus on the same editor.
+    for _ in 0..3 {
+        ctx.begin_pass(Default::default());
+        update(&ctx, &grid, &lines, &scene);
+        let next = ctx.end_pass().platform_output.accesskit_update.unwrap();
+        assert_eq!(next.focus, output.focus);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(document_id()));
+    }
 }

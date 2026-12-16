@@ -1,6 +1,6 @@
 //! Deliver simple text to Red without first submitting the previous scene.
 //! Eframe still owns window creation, every other event, and all rendering.
-use crate::{input, App, Request};
+use crate::{accessibility, input, App, Request};
 use eframe::{egui, UserEvent};
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -90,7 +90,16 @@ impl Keys {
                 self.composing = false;
                 self.pressed.clear();
             }
-            WindowEvent::Ime(ime) => self.composing = !matches!(ime, Ime::Disabled),
+            // macOS need not send Disabled after a commit. A hidden IME
+            // cursor can still have an active preedit string.
+            // Always let egui drain the IME event before routing another key.
+            WindowEvent::Ime(ime) => {
+                self.composing = match ime {
+                    Ime::Enabled => true,
+                    Ime::Preedit(text, _) => !text.is_empty(),
+                    Ime::Commit(_) | Ime::Disabled => false,
+                };
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,
@@ -136,6 +145,9 @@ impl Keys {
 }
 
 fn plain_text(key: &Key, text: Option<&str>) -> Option<char> {
+    if matches!(key, Key::Named(winit::keyboard::NamedKey::Space)) && text == Some(" ") {
+        return Some(' ');
+    }
     let Key::Character(logical) = key else {
         return None;
     };
@@ -148,10 +160,19 @@ fn plain_text(key: &Key, text: Option<&str>) -> Option<char> {
 }
 
 impl Root {
+    // AccessKit represents the editor itself as a focused text input.
+    // Only another widget should divert a plain key to egui.
+    fn widget_owns_input(&self) -> bool {
+        self.ctx.memory(|m| {
+            m.focused()
+                .is_some_and(|id| id != accessibility::document_id())
+        })
+    }
+
     fn send(&self, ch: char, repeat: bool) -> bool {
         let app = self.app.borrow();
         if !app.accepts_text()
-            || self.ctx.wants_keyboard_input()
+            || self.widget_owns_input()
             || !self.ctx.input(|i| i.focused && i.modifiers.is_none())
         {
             return false;
@@ -256,6 +277,11 @@ mod tests {
         for text in [None, Some("á"), Some("ab"), Some("A")] {
             assert_eq!(plain_text(&logical, text), None);
         }
+        assert_eq!(
+            plain_text(&Key::Named(NamedKey::Space), Some(" ")),
+            Some(' ')
+        );
+        assert_eq!(plain_text(&Key::Named(NamedKey::Space), Some("x")), None);
         assert_eq!(plain_text(&Key::Named(NamedKey::Enter), Some("\r")), None);
         assert_eq!(plain_text(&Key::Dead(None), Some("a")), None);
         assert_eq!(plain_text(&Key::Character("é".into()), Some("é")), None);
@@ -329,6 +355,48 @@ mod tests {
         root.app.borrow_mut().pending.push_back(Request::Snapshot);
         assert!(!root.send('a', false));
         assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn document_focus_accepts_editor_text_but_widget_focus_does_not() {
+        let (root, mut rx) = editor(1);
+        root.ctx
+            .memory_mut(|m| m.request_focus(accessibility::document_id()));
+        assert!(root.ctx.wants_keyboard_input());
+        assert!(root.send('a', false));
+        assert!(rx.try_recv().is_ok());
+        root.ctx
+            .memory_mut(|m| m.request_focus(egui::Id::new("settings-search")));
+        assert!(!root.send('b', false));
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn commit_and_cancel_end_composition_after_the_normal_pass() {
+        for end in [
+            Ime::Commit("é".into()),
+            Ime::Preedit(String::new(), None),
+            Ime::Preedit(String::new(), Some((0, 0))),
+        ] {
+            let (root, mut rx) = editor(1);
+            let id = WindowId::dummy();
+            let mut keys = Keys {
+                editor: Some(id),
+                ..Default::default()
+            };
+            keys.consume(id, &WindowEvent::Ime(Ime::Enabled), &root);
+            keys.consume(id, &WindowEvent::Ime(Ime::Preedit("e".into(), None)), &root);
+            keys.queued = false;
+            assert!(
+                !keys.key(&root, A, Pressed, false, Some('a')),
+                "preedit with hidden caret"
+            );
+            keys.consume(id, &WindowEvent::Ime(end), &root);
+            assert!(!keys.key(&root, A, Pressed, false, Some('a')));
+            keys.queued = false;
+            assert!(keys.key(&root, A, Pressed, false, Some('a')));
+            assert!(rx.try_recv().is_ok());
+        }
     }
 
     #[test]
