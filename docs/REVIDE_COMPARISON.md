@@ -113,3 +113,37 @@ fallback differed across toolkits. No client establishes full UI parity.
 
 See the [lab guide](../tools/revide-lab/README.md) for source pins,
 workloads, build commands, event definitions and reproduction steps.
+
+## First implementation check
+
+A later focused run used the production host with motion enabled. It
+accepted unmodified printable ASCII keys early when the editor owned
+input and the queue was clear. It kept the normal route for other events.
+The bridge combined repaint requests for unread revisions and still
+processed each Red command. The renderer omitted text and backgrounds
+fully covered by the animated viewport.
+
+| Input | Earlier control | Updated host |
+| --- | ---: | ---: |
+| Typing | 53.21 / 59.63 | 28.38 / 43.69 |
+| Horizontal movement | 48.28 / 73.53 | 40.24 / 48.74 |
+| Scrolling | 48.61 / 64.27 | 40.44 / 48.64 |
+| Eight-key burst | 69.24 / 77.74 | 48.11 / 59.33 |
+
+These are median / p95 milliseconds from separate sessions on the same
+Mac. All 509 commands arrived in order and the state checks passed. The
+early path handled 287 keys and the normal queue handled 222. Of the 60
+timed typing events, 29 took the early path (21.06 ms median) and 31 used
+the normal route (33.48 ms median). Record fallback reasons before changing
+the eligibility rules. The current measurements identify the route only.
+The early path in the original prototype had fewer eligibility checks.
+
+A separate offscreen comparison alternated the original and updated
+scroll renderer in A–B–B–A order, with 200 samples each per size. On
+the large grid the median number of shapes fell from 7,196 to 3,811,
+tessellation from 0.384 to 0.203 ms and total time from 4.91 to 4.28 ms.
+On the smaller grid the shape count fell from 4,681 to 2,519 and
+tessellation from 0.242 to 0.150 ms. Total time was 4.03 versus 4.12 ms
+at the median and 5.46 versus 7.36 ms at p95. The GPU wait also increased
+on the small grid. This comparison does not establish a consistent
+end-to-end speedup at that size.

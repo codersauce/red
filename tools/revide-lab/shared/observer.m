@@ -11,6 +11,7 @@
 static _Atomic uint64_t painted = UINT64_MAX;
 static _Atomic uint64_t draws;
 static _Atomic bool started;
+static BOOL sendingScriptedEvent;
 // A separate visual smoke test can read back our own texture. This
 // changes framebufferOnly and is never enabled during measurements.
 static const char *snapshotPath;
@@ -152,14 +153,7 @@ static void issue(const char *name, int index, char ch, int n, int delay) {
   // timestamp begins before sendEvent, independent of each UI framework.
   dispatch_sync(dispatch_get_main_queue(), ^{
     NSWindow *w = NSApp.keyWindow;
-    if (!w)
-      for (NSWindow *candidate in NSApp.windows)
-        if (candidate.visible &&
-            candidate.contentView.bounds.size.width > 500) {
-          w = candidate;
-          break;
-        }
-    if (!w) {
+    if (!w || !NSApp.active || w.contentView.bounds.size.width < 500) {
       fprintf(stderr, "NO_WINDOW\n");
       _exit(3);
     }
@@ -182,7 +176,9 @@ static void issue(const char *name, int index, char ch, int n, int delay) {
             charactersIgnoringModifiers:s
                               isARepeat:NO
                                 keyCode:code(ch)];
+        sendingScriptedEvent = YES;
         [NSApp sendEvent:e];
+        sendingScriptedEvent = NO;
       }
     }
   });
@@ -242,6 +238,18 @@ void observe_paint(uint64_t seq) {
 }
 
 void observe_init(void) {
+  if (!getenv("LAB_MANUAL")) {
+    if (!getenv("LAB_FOREGROUND")) {
+      fprintf(stderr, "Scripted windows require LAB_FOREGROUND.\n");
+      _exit(2);
+    }
+    // Only the scripted events sent synchronously below belong to the run.
+    // Reject accidental keystrokes without reading or logging their contents.
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp
+      handler:^NSEvent *(NSEvent *event) {
+        return sendingScriptedEvent ? event : nil;
+      }];
+  }
   snapshotPath = getenv("LAB_CAPTURE");
   double begin = observe_now();
   fprintf(stderr, "B %.9f\n", begin);

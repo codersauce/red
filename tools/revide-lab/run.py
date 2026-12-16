@@ -6,6 +6,10 @@ import os
 import subprocess
 import tempfile
 import time
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from foreground import countdown
 
 LAB = Path(__file__).resolve().parents[2] / "target" / "lab"
 BACKENDS = {
@@ -31,6 +35,7 @@ def run(name, dest, smoke):
             if not k.startswith(("LAB_", "RED_PERF"))
         }
         env.update(
+            LAB_FOREGROUND="1",
             HOME=tmp,
             XDG_CONFIG_HOME=tmp + "/config",
             XDG_CACHE_HOME=tmp + "/cache",
@@ -94,9 +99,19 @@ def run(name, dest, smoke):
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("names", nargs="+")
+    p.add_argument(
+        "--foreground",
+        action="store_true",
+        help="Allow scripted windows to use the foreground",
+    )
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--out", type=Path, default=LAB / "logs")
     args = p.parse_args()
+    if not args.foreground:
+        p.error(
+            "Native runs take keyboard focus. Pass --foreground only when the desktop is free."
+        )
     args.out.mkdir(exist_ok=True, parents=True)
-    ok = [run(name, args.out, args.smoke) for name in args.names]
+    countdown(LAB / "librevidelab.dylib", len(args.names))
+    ok = (run(name, args.out, args.smoke) for name in args.names)
     raise SystemExit(0 if all(ok) else 1)

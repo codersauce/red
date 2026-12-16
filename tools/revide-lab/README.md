@@ -4,7 +4,48 @@ This is a macOS performance experiment. All clients link the same optimized
 Red editor, run in separate processes and use the same input sequence. The
 standalone Cargo projects stay outside Red's dependency graph.
 
-## Reproduce
+## Reserve the desktop for native tests
+
+The native benchmarks use keyboard focus. Only run them when the desktop is
+free. A full run needs about 25 seconds per name. They reject unscripted
+keyboard input and stop if the test window loses focus. Pass `--foreground`
+explicitly. Each invocation plays one short Tink at the current system volume
+and counts down five seconds before its first window opens. Ctrl-C during
+the countdown cancels the run. Builds, analysis and offscreen GPU tests stay
+silent and need no foreground window.
+
+## Measure the current Revide application
+
+Run from the repository root on Apple Silicon with Python 3.11 or newer,
+the macOS SDK and Rust. This path only builds the application and observer.
+
+```fish
+set lab tools/revide-lab
+python3 $lab/product.py --build
+set results (mktemp -d "$PWD/target/lab/live.XXXXXX")
+python3 $lab/product.py --foreground --out "$results/logs" product-a product-q1 product-q2 product-motion
+python3 $lab/analyze.py --out "$results/full" "$results"/logs/*.log
+```
+
+Read the per-case percentiles in `full/summary.csv`. Use `--prepare` to check
+source insertion points without compiling. A `--smoke` run sends 131 keys
+for a short correctness check. Store it separately from the full results.
+
+`product.py` instruments a disposable copy of the current Revide application.
+The executable is `target/lab/product/revide-live`. It leaves the reference
+binary `revide-product` intact. The probe uses the application's own host,
+bounded input queue, publication wake and frame acknowledgement. Each run
+opens a fresh 10,000-line Rust file in a 1120 × 740 point window, with
+AI, language servers, clipboard and updates disabled. The product's
+queue limit applies unless the run name contains `-q1` or `-q2`.
+Motion is disabled unless the name contains `-motion`.
+
+The original instructions for the `product` versus `direct` experiment and
+its HTML report apply at commit `99cb7aae`. Use the sources and README from
+that commit to repeat it. The current harness accepts only `product-*` names.
+Keep these results separate from the original control and direct experiment.
+
+## Reproduce the minimal client comparison
 
 Run from the root of the performance worktree on Apple Silicon with a working
 macOS SDK, Python 3.11 or newer, Rust 1.99.1 and Rust 1.100.0 for the pinned
@@ -17,14 +58,12 @@ sh tools/revide-lab/build.sh
 set lab tools/revide-lab
 set results (mktemp -d "$PWD/target/lab/comparison.XXXXXX")
 
-python3 $lab/run.py --out "$results/logs" current-a optimized-a rune-a control-a custom-a gpui-a gpui-b custom-b control-b rune-b optimized-b current-b
-python3 $lab/run.py --out "$results/logs" optimized-anim current-anim custom-anim gpui-anim rune-anim control-anim control-anim-b rune-anim-b gpui-anim-b custom-anim-b current-anim-b optimized-anim-b optimized-anim-q2 control-anim-q1
-python3 $lab/run.py --out "$results/pixels" optimized-capture custom-capture current-capture gpui-capture rune-capture
-python3 $lab/product.py --out "$results/product" product-a direct-a direct-q2 product-q1 product-motion direct-motion
+python3 $lab/run.py --foreground --out "$results/logs" current-a optimized-a rune-a control-a custom-a gpui-a gpui-b custom-b control-b rune-b optimized-b current-b
+python3 $lab/run.py --foreground --out "$results/logs" optimized-anim current-anim custom-anim gpui-anim rune-anim control-anim control-anim-b rune-anim-b gpui-anim-b custom-anim-b current-anim-b optimized-anim-b optimized-anim-q2 control-anim-q1
+python3 $lab/run.py --foreground --out "$results/pixels" optimized-capture custom-capture current-capture gpui-capture rune-capture
 
 python3 $lab/analyze.py --out "$results/clients" "$results"/logs/*.log
-python3 $lab/analyze.py --out "$results/full" "$results"/product/*.log
-python3 $lab/report.py "$results/clients" "$results/full" --pixels "$results/pixels" --out "$results/Revide.html"
+python3 $lab/report.py "$results/clients" --pixels "$results/pixels" --out "$results/Revide.html"
 ```
 
 The test windows open and exit on their own. Keep them visible on the same
@@ -59,16 +98,6 @@ rasterization can differ. The capture workload checks an eight-key sequence
 ending with `xax` on line three. It reads the application's own Metal texture
 in a separate run. No GPU readback is enabled during timing.
 
-`product.py` builds an instrumented copy of the complete application inside
-`target/lab/product`. The default arm keeps the original input and repaint
-path. The direct arm intercepts only the seven plain test keys, uses one
-publication wake and acknowledges the submitted revision at the end of
-the redraw call. The acknowledgement does not provide a display timestamp.
-The suffixes `-q1` and `-q2` override queue settings. Motion is disabled
-except in the `-motion` runs. This is an experiment, with no support for
-routing the shortcut around dialogs, composition, modifiers or queue
-saturation in the direct arm.
-
 ## How to read the data
 
 The observer runs only in each test process. It sends synthetic AppKit
@@ -82,6 +111,11 @@ physical pixel response and animation completion are excluded.
 - `E` marks a scripted group at AppKit dispatch, `K` an individual key sent
   to the worker, `C` a processed command with editor state validation and
   `R` its publication. Each ordinary run verifies 509 keys and 355 groups.
+- Full application logs include `ROUTE <sequence> early` for a plain key
+  accepted in the native host and `ROUTE <sequence> fallback` for a key
+  accepted through the regular UI queue. The `K` timestamp precedes the
+  successful send. Rejected attempts produce neither marker. The run
+  checks for one route per key and prints totals for both paths.
 - `U` tags the latest scene, `A` logs drawable acquisition and `P` records
   submission and presentation times. A zero presentation was skipped.
   GPUI can re-present the last scene without rebuilding it. The analysis
