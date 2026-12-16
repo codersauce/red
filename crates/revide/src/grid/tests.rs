@@ -150,6 +150,55 @@ fn disabling_geometry_keeps_font_glyphs_and_hit_targets() {
 }
 
 #[test]
+fn covered_cell_keeps_overhanging_ink_and_crossing_backgrounds() {
+    let ctx = Context::default();
+    let mut input = RawInput::default();
+    input
+        .viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(1.25);
+    ctx.begin_pass(input);
+    let mut grid = Grid::new(&ctx, Rect::from_min_size(Pos2::ZERO, vec2(300., 200.)), 24.);
+    // Force italic ink wider than a cell independently of system fonts.
+    grid.cell.x = 2.;
+    let painter = ctx.layer_painter(LayerId::background());
+    let span = |text: &str| StyledSpan {
+        text: text.into(),
+        style: Style {
+            bg: Some(Color::Rgb { r: 1, g: 2, b: 3 }),
+            bold: true,
+            italic: true,
+            ..Default::default()
+        },
+    };
+    let line = LinePatch {
+        row: 1,
+        text: "    W    ".into(),
+        spans: vec![span("    "), span("W"), span("    ")],
+    };
+    let cell = grid.cell_rect(4, line.row, 1, 0.);
+    let covered = cell.expand(2.);
+    grid.paint_lines_behind(&painter, std::iter::once((&line, 0.)), covered);
+    let output = ctx.end_pass();
+    let mut backgrounds = Vec::new();
+    let mut ink = Vec::new();
+    for shape in output.shapes {
+        match shape.shape {
+            Shape::Rect(fill) => backgrounds.push(fill.rect),
+            Shape::Text(text) => ink.push(text.visual_bounding_rect()),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        backgrounds,
+        [grid.cell_rect(0, 1, 4, 0.), grid.cell_rect(5, 1, 4, 0.)]
+    );
+    assert_eq!(ink.len(), 2, "both synthetic bold glyphs must survive");
+    assert!(ink.iter().all(|bounds| !covered.contains_rect(*bounds)));
+}
+
+#[test]
 fn half_pixel_origins_keep_the_same_line_weight_across_a_long_row() {
     let ctx = Context::default();
     ctx.begin_pass(Default::default());

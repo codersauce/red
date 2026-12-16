@@ -112,7 +112,18 @@ impl Scene {
             Color32::from_rgb(24, 24, 24),
         );
         p.rect_filled(p.clip_rect(), 0., bg);
-        g.paint_lines(p, lines.iter().flatten().map(|line| (line, 0.)));
+        let scrolling = self.scroll.as_mut().zip(
+            self.current
+                .as_ref()
+                .and_then(|scene| scene.viewport.as_ref()),
+        );
+        let covered = scrolling.as_ref().map_or(Rect::NOTHING, |(_, v)| {
+            Rect::from_min_size(
+                g.pos(v.origin.0, v.origin.1),
+                g.cell * vec2(v.size.0 as f32, v.size.1 as f32),
+            )
+        });
+        g.paint_lines_behind(p, lines.iter().flatten().map(|line| (line, 0.)), covered);
         let Some(scene) = &self.current else { return };
         for image in &scene.images {
             let pos = g.pos(image.origin.0.into(), image.origin.1.into());
@@ -140,14 +151,10 @@ impl Scene {
                 Color32::WHITE,
             );
         }
-        if let (Some(scroll), Some(v)) = (&mut self.scroll, &scene.viewport) {
+        if let Some((scroll, v)) = scrolling {
             let top = v.origin.1;
-            let r = Rect::from_min_size(
-                g.pos(v.origin.0, top),
-                g.cell * vec2(v.size.0 as f32, v.size.1 as f32),
-            );
-            let layer = p.with_clip_rect(r);
-            layer.rect_filled(r, 0., bg);
+            let layer = p.with_clip_rect(covered);
+            layer.rect_filled(covered, 0., bg);
             scroll.remaining *= (-p.ctx().input(|i| i.stable_dt).min(0.033) * 32.).exp();
             let leaving = scroll
                 .leaving
@@ -179,4 +186,70 @@ fn only_animate_contiguous_source_rows() {
     assert_eq!(displacement(&rows[1..], &rows[..3]), Some(-1));
     assert_eq!(displacement(&rows, &[(4, 70), (5, 15)]), None);
     assert_eq!(displacement(&rows, &[(8, 0)]), None);
+}
+
+#[test]
+fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
+    use red::{buffer::Buffer, headless::StyledSpan, window::WindowId};
+
+    let buffer = Buffer::new(None, String::new()).id();
+    let presentation = |first: usize| Presentation {
+        viewport: Some(Viewport {
+            window: WindowId(1),
+            buffer,
+            revision: 0,
+            origin: (2, 1),
+            size: (7, 5),
+            anchors: (first..first + 5).map(|line| (line, 0)).collect(),
+        }),
+        grid_size: (11, 7),
+        caret: None,
+        selection: None,
+        focus_label: String::new(),
+        title: String::new(),
+        wheel_lines: 3,
+        background: None,
+        images: vec![],
+    };
+    let lines = ["H", "", "", "L    M    R", "", "", "S"]
+        .into_iter()
+        .enumerate()
+        .map(|(row, text)| {
+            Some(LinePatch {
+                row,
+                text: text.into(),
+                spans: vec![StyledSpan {
+                    text: text.into(),
+                    style: Default::default(),
+                }],
+            })
+        })
+        .collect::<Vec<_>>();
+    for (from, to) in [(0, 1), (1, 0), (0, 0)] {
+        let ctx = Context::default();
+        ctx.begin_pass(Default::default());
+        let grid = Grid::new(&ctx, Rect::from_min_size(Pos2::ZERO, vec2(300., 200.)), 16.);
+        let mut scene = Scene::default();
+        scene.update(&ctx, presentation(from), &lines, false);
+        scene.update(&ctx, presentation(to), &lines, true);
+        let painter = ctx.layer_painter(LayerId::background());
+        scene.paint(&painter, &grid, &lines);
+        let mut base = String::new();
+        let mut moving = 0;
+        for shape in ctx.end_pass().shapes {
+            if let Shape::Text(text) = shape.shape {
+                if shape.clip_rect == painter.clip_rect() {
+                    base.push_str(text.galley.text());
+                } else if text.galley.text() == "M" {
+                    assert_eq!(
+                        shape.clip_rect,
+                        Rect::from_min_max(grid.pos(2, 1), grid.pos(9, 6))
+                    );
+                    moving += 1;
+                }
+            }
+        }
+        assert_eq!(base, if from == to { "HLMRS" } else { "HLRS" });
+        assert_eq!(moving, usize::from(from != to));
+    }
 }

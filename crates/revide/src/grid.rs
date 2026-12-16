@@ -25,6 +25,12 @@ pub struct Grid {
     scale: f32,
     faces: fonts::Faces,
 }
+
+struct GlyphLayer {
+    symbols: Mesh,
+    covered: Rect,
+}
+
 impl Grid {
     pub fn new(ctx: &Context, rect: Rect, size: f32) -> Self {
         Self::from_faces(ctx, rect, fonts::Faces::new(ctx, size))
@@ -82,16 +88,27 @@ impl Grid {
         p: &Painter,
         rows: impl Iterator<Item = (&'a LinePatch, f32)> + Clone,
     ) {
+        self.paint_lines_behind(p, rows, Rect::NOTHING);
+    }
+
+    pub fn paint_lines_behind<'a>(
+        &self,
+        p: &Painter,
+        rows: impl Iterator<Item = (&'a LinePatch, f32)> + Clone,
+        covered: Rect,
+    ) {
+        // Keep the fringe where the opaque overlay and the ink can round
+        // to different physical pixels or blend across a split boundary.
+        let covered = covered.shrink(2. / self.scale);
         for (line, dy) in rows.clone() {
             let mut col = 0;
             for span in &line.spans {
                 let width = display_width(&span.text);
                 if span.style.bg.is_some() {
-                    p.rect_filled(
-                        self.cell_rect(col, line.row, width, dy),
-                        0.,
-                        rgb(span.style.bg, Color32::BLACK),
-                    );
+                    let bounds = self.cell_rect(col, line.row, width, dy);
+                    if !covered.contains_rect(bounds) {
+                        p.rect_filled(bounds, 0., rgb(span.style.bg, Color32::BLACK));
+                    }
                 }
                 col += width;
             }
@@ -99,7 +116,10 @@ impl Grid {
         // Insert one mesh before text. This keeps neighboring font overhangs
         // intact, including in the clipped scrolling layer.
         let slot = p.add(Shape::Noop);
-        let mut symbols = Mesh::default();
+        let mut layer = GlyphLayer {
+            symbols: Mesh::default(),
+            covered,
+        };
         for (line, dy) in rows {
             let mut col = 0;
             for span in &line.spans {
@@ -108,7 +128,7 @@ impl Grid {
                     let n = display_width(g);
                     if g != " " && n > 0 {
                         let bounds = self.cell_rect(col, line.row, n, dy);
-                        self.draw_glyph(p, &mut symbols, bounds, g, &span.style, 1.);
+                        self.draw_glyph(p, &mut layer, bounds, g, &span.style, 1.);
                     }
                     col += n;
                 }
@@ -122,8 +142,8 @@ impl Grid {
                 }
             }
         }
-        if !symbols.is_empty() {
-            p.set(slot, symbols);
+        if !layer.symbols.is_empty() {
+            p.set(slot, layer.symbols);
         }
     }
     pub fn paint_cursor_glyph(
@@ -134,16 +154,19 @@ impl Grid {
         style: &red::theme::Style,
         opacity: f32,
     ) {
-        let mut symbols = Mesh::default();
-        self.draw_glyph(p, &mut symbols, bounds, g, style, opacity);
-        if !symbols.is_empty() {
-            p.add(symbols);
+        let mut layer = GlyphLayer {
+            symbols: Mesh::default(),
+            covered: Rect::NOTHING,
+        };
+        self.draw_glyph(p, &mut layer, bounds, g, style, opacity);
+        if !layer.symbols.is_empty() {
+            p.add(layer.symbols);
         }
     }
     fn draw_glyph(
         &self,
         p: &Painter,
-        symbols: &mut Mesh,
+        layer: &mut GlyphLayer,
         bounds: Rect,
         g: &str,
         style: &red::theme::Style,
@@ -153,7 +176,7 @@ impl Grid {
             return;
         }
         let fg = rgb(style.fg, Color32::LIGHT_GRAY).gamma_multiply(opacity);
-        if self.box_drawing && box_drawing::draw(symbols, g, bounds, self.scale, fg) {
+        if self.box_drawing && box_drawing::draw(&mut layer.symbols, g, bounds, self.scale, fg) {
             return;
         }
         let center = bounds.center();
@@ -175,8 +198,18 @@ impl Grid {
             p.layout_no_wrap(g.into(), face.font.clone(), fg)
         };
         let at = center - galley.size() * 0.5;
+        const BOLD_OFFSET: f32 = 0.65;
+        if layer.covered.is_positive() {
+            let mut ink = galley.mesh_bounds.translate(at.to_vec2());
+            if face.synthetic_bold {
+                ink.max.x += BOLD_OFFSET;
+            }
+            if layer.covered.contains_rect(ink) {
+                return;
+            }
+        }
         if face.synthetic_bold {
-            p.galley(at + vec2(0.65, 0.), galley.clone(), fg);
+            p.galley(at + vec2(BOLD_OFFSET, 0.), galley.clone(), fg);
         }
         p.galley(at, galley, fg);
     }
