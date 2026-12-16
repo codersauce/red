@@ -124,6 +124,9 @@ impl Keys {
             // Always let egui drain the IME event before routing another key.
             WindowEvent::Ime(ime) => {
                 self.composing = match ime {
+                    // Linux can enable the input method on focus. Like
+                    // egui-winit, wait for preedit to start composition.
+                    Ime::Enabled if cfg!(target_os = "linux") => self.composing,
                     Ime::Enabled => true,
                     Ime::Preedit(text, _) => !text.is_empty(),
                     Ime::Commit(_) | Ime::Disabled => false,
@@ -351,7 +354,7 @@ mod tests {
 
     #[test]
     fn composition_focus_shortcuts_and_older_events_keep_the_normal_route() {
-        let (root, rx) = editor(1);
+        let (root, mut rx) = editor(1);
         let id = WindowId::dummy();
         let mut keys = Keys::default();
         assert!(!keys.consume(id, &WindowEvent::Ime(Ime::Enabled), &root));
@@ -361,8 +364,15 @@ mod tests {
         );
         keys.editor = Some(id);
         keys.consume(id, &WindowEvent::Ime(Ime::Enabled), &root);
-        keys.queued = false;
         assert!(!keys.key(&root, A, Pressed, false, Some('a')));
+        keys.queued = false;
+        if cfg!(target_os = "linux") {
+            assert!(keys.key(&root, A, Pressed, false, Some('a')));
+            assert!(keys.key(&root, A, Released, false, None));
+            assert!(matches!(rx.try_recv(), Ok(Request::Input(_))));
+        } else {
+            assert!(!keys.key(&root, A, Pressed, false, Some('a')));
+        }
         keys.consume(id, &WindowEvent::Ime(Ime::Disabled), &root);
         assert!(
             !keys.key(&root, A, Pressed, false, Some('a')),
@@ -424,6 +434,8 @@ mod tests {
             };
             keys.consume(id, &WindowEvent::Ime(Ime::Enabled), &root);
             keys.consume(id, &WindowEvent::Ime(Ime::Preedit("e".into(), None)), &root);
+            // A second enable must not cancel composition.
+            keys.consume(id, &WindowEvent::Ime(Ime::Enabled), &root);
             keys.queued = false;
             assert!(
                 !keys.key(&root, A, Pressed, false, Some('a')),
