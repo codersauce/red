@@ -473,6 +473,11 @@ impl LspManager {
     }
 
     fn ready_client_key(&self, file: &str, method: &str, force: bool) -> Option<String> {
+        // Completion and signature help both ask on each keystroke. With
+        // no clients, resolving the document and workspace cannot help.
+        if self.clients.is_empty() {
+            return None;
+        }
         self.candidate_keys_for_file(file).into_iter().find(|key| {
             if self.failed_clients.contains(key) {
                 return false;
@@ -1842,6 +1847,23 @@ mod tests {
         assert_eq!(document.language_id, "fish");
         assert_eq!(document.server_name, "fish");
         assert_eq!(document.uri, file_uri(&document.path).unwrap());
+    }
+
+    #[test]
+    fn capability_checks_without_clients_skip_workspace_discovery() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let path = root.path().join("lib.rs");
+        let file = path.to_str().unwrap();
+        let manager = LspManager::new(LspConfig::default());
+        for method in ["textDocument/completion", "textDocument/signatureHelp"] {
+            assert!(manager
+                .server_capabilities_for_method(file, method)
+                .is_none());
+        }
+        assert!(manager.cargo_workspace_roots.lock().unwrap().is_empty());
+        assert!(manager.resolve_document(file).is_some());
+        assert_eq!(manager.cargo_workspace_roots.lock().unwrap().len(), 1);
     }
 
     #[test]
