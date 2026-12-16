@@ -1,36 +1,36 @@
 schema_version = 1
-version = "0.16.2"
-headline = "Find a folder without losing your place"
-summary = "In Red and Revide, Neo-tree brings back the surrounding files when you finish a search. Jumps to the last line keep wrapped text in view, and compatible Rust Glancer builds can show named type links in hover documentation."
+version = "0.16.3"
+headline = "Revide keeps itself up to date"
+summary = "Install Revide 0.16.3 manually once. For future releases, follow download progress in the status line and restart when you’re ready. Red and Revide now share a version number."
 website = "https://github.com/codersauce/red/releases/latest"
 
-x_post = """{launch}. Press D in Neo-tree to find a folder, then Enter to see it alongside its neighbors. Esc returns you to where you started. This patch also improves jumps in wrapped files and Rust Glancer hover navigation.
+x_post = """{launch}. Install Revide 0.16.3 once to get future updates in the app. Follow progress in the status line and restart on your schedule. Red and Revide now share a version number.
 
 {url}"""
-bluesky_post = """{launch}. Find a folder with D in Neo-tree and press Enter to see its neighbors. Esc restores the previous selection. This patch also improves jumps in wrapped files and Rust Glancer hover navigation.
+bluesky_post = """{launch}. Install Revide 0.16.3 once to get future updates in the app. Follow progress in the status line and restart on your schedule. Red and Revide now share a version number.
 
 {url}"""
 
 [[stories]]
-id = "neotree-search"
-title = "Jump to a folder in Neo-tree"
-summary = "Press D to find a folder or / to search files and folders. Enter on a folder reveals it in the full tree. Esc restores the previous selection and expanded folders. Use f to keep a filter and Ctrl-x to clear it."
-status = "improved"
-pull_requests = [521]
+id = "revide-updates"
+title = "Keep editing while Revide downloads"
+summary = "A small status line hint shows when an update is available. Click it to see release notes and download progress. Choose Restart & Update when you’re ready or let Revide install on quit."
+status = "new"
+pull_requests = [525]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "wrapped-last-line"
-title = "Keep wrapped lines in view at the end of a file"
-summary = "With wrapping enabled, press G or use :$ to jump to the last line. Short final lines now appear with the preceding text above them instead of leaving most of the window blank."
-status = "improved"
-pull_requests = [520]
+id = "revide-preferences"
+title = "Choose when to update"
+summary = "Open Settings → General → Software Update to choose automatic installation, downloads only, notifications or manual checks. Use :update to check now. Portable Linux copies keep using their original installation method."
+status = "new"
+pull_requests = [525]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "glancer-hover-navigation"
-title = "Follow named types with Rust Glancer"
-summary = "With a Rust Glancer build that supports hover actions, press K twice to focus documentation. Select a type and press Enter to jump to its definition. Ctrl-o takes you back."
+id = "revide-version"
+title = "One version for Red and Revide"
+summary = "Revide now reports the version of the Red editor it includes. Check the version in Settings or run revide --version."
 status = "improved"
-pull_requests = [522]
+pull_requests = [525]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
