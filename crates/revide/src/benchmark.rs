@@ -303,28 +303,34 @@ async fn measure() -> anyhow::Result<()> {
     grid::fonts(&ctx, Some("Maple Mono"), 400);
     let _ = begin();
     let grid = Grid::new(&ctx, rect.shrink(6.), 24.);
-    let (first, second) = status_rows();
-    let painter = ctx.layer_painter(egui::LayerId::background());
-    let mut rows = vec![Some(first), Some(second)];
-    rows.extend(prompt_rows(2).into_iter().map(Some));
-    Scene::default().paint(&painter, &grid, &rows);
-    let output = ctx.end_pass();
-    let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
-    submit(output.textures_delta, &shapes)?;
     let cell = (grid.cell * screen.pixels_per_point).round();
+    let width = (cell.x as u32 * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4);
+    let height = cell.y as u32 * 5;
     let origin = wgpu::Origin3d {
         x: (grid.rect.left() * screen.pixels_per_point).round() as u32,
         y: (grid.rect.top() * screen.pixels_per_point).round() as u32,
         z: 0,
     };
-    compare_rows(
-        &device,
-        &queue,
-        &surface,
-        origin,
-        cell.x as u32,
-        cell.y as u32,
-    )
+    // Compare each icon at the same coordinates. Moving it down one row
+    // can change rasterization by a color level on llvmpipe.
+    let mut capture = |swap_spans: bool| -> anyhow::Result<_> {
+        let (mut first, mut second) = status_rows();
+        if swap_spans {
+            std::mem::swap(&mut first.spans, &mut second.spans);
+        }
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let mut rows = vec![Some(first), Some(second)];
+        rows.extend(prompt_rows(2).into_iter().map(Some));
+        Scene::default().paint(&painter, &grid, &rows);
+        let output = ctx.end_pass();
+        let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
+        submit(output.textures_delta, &shapes)?;
+        read_pixels(&device, &queue, &surface, origin, width, height)
+    };
+    let rgba = capture(false)?;
+    let _ = begin();
+    let reference = capture(true)?;
+    compare_rows(rgba, &reference, width, cell.x as u32, cell.y as u32)
 }
 fn mixed_rows() -> Vec<red::headless::LinePatch> {
     use red::{
@@ -497,25 +503,20 @@ fn read_pixels(
 }
 
 fn compare_rows(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    surface: &wgpu::Texture,
-    origin: wgpu::Origin3d,
+    rgba: Vec<u8>,
+    reference: &[u8],
+    width: u32,
     cell_width: u32,
     row_height: u32,
 ) -> anyhow::Result<()> {
     use eframe::icon_data::IconDataExt;
-    let width = (cell_width * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4);
     let height = row_height * 5;
-    let bytes_per_row = width * 4;
-    let rgba = read_pixels(device, queue, surface, origin, width, height)?;
-    let row_bytes = (bytes_per_row * row_height) as usize;
-    let (actual, reference) = rgba[..2 * row_bytes].split_at(row_bytes);
-    let different = actual
+    let status_bytes = (width * 4 * row_height * 2) as usize;
+    let different = rgba[..status_bytes]
         .as_chunks::<4>()
         .0
         .iter()
-        .zip(reference.as_chunks::<4>().0.iter())
+        .zip(reference[..status_bytes].as_chunks::<4>().0)
         .filter(|(a, b)| a != b)
         .count();
     eprintln!("Rust status icon, differing pixels: {different}");
