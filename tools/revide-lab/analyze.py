@@ -7,6 +7,8 @@ import csv
 import math
 import sys
 
+BUDGET_MS = 16.7
+
 
 def pct(values, p):
     vals = sorted(values)
@@ -35,8 +37,26 @@ def analyze(path):
     events = grouped["E"]
     expected = "".join(e[3] * int(e[4]) for e in events)
     assert expected and grouped["END"], "unfinished"
-    assert len(expected) in {509, 131, 88}, "truncated input script"
-    assert grouped["L"][0][:2] == ["1120", "740"], grouped["L"]
+    if grouped["TYPING"]:
+        assert grouped["TYPING"] == [["240", "40"]]
+        assert expected == "i" + "xa" * 125 + "ax" * 21, "typing script mismatch"
+        assert len(events) == 293
+        assert [int(seq) for seq, _ in grouped["DUE"]] == list(range(1, 294))
+        phases = [(e[1], int(e[2])) for e in events]
+        assert phases == [
+            ("insert", 0),
+            *(("type", i) for i in range(250)),
+            *(("paced", i) for i in range(42)),
+        ], "wrong phase or warmup"
+    else:
+        assert len(expected) in {509, 131, 88}, "truncated input script"
+    if grouped["FULL"]:
+        (full,) = grouped["FULL"]
+        width, height, scale, hz, sync = full
+        assert int(width) > 0 and int(height) > 0 and float(scale) > 0
+        assert int(hz) > 0 and sync == grouped["L"][0][3]
+    else:
+        assert grouped["L"][0][:2] == ["1120", "740"], grouped["L"]
     # GPUI 0.2.2 still presents cached scenes after the last input. These
     # callbacks must be contiguous through the final result; up to four
     # trailing acquisitions may still be in flight at process exit.
@@ -197,7 +217,7 @@ def main():
                 case=case,
                 n=len(sample),
                 coalesced=sum(r["newer"] for r in sample),
-                over_budget=sum(r["visible"] > 1000 / 60 for r in sample),
+                over_budget=sum(r["visible"] > BUDGET_MS for r in sample),
             )
             for col in (
                 "dispatch",

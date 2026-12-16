@@ -349,7 +349,16 @@ def build(app):
     )
 
 
-def run(name, out, smoke, no_vsync, fixed_cadence=False, metal_timing=False):
+def run(
+    name,
+    out,
+    smoke,
+    no_vsync,
+    fixed_cadence=False,
+    metal_timing=False,
+    typing=False,
+    fullscreen=False,
+):
     if not name.startswith("product-"):
         raise ValueError("Use a product-... run name")
     path = out / (name + ".log")
@@ -384,6 +393,11 @@ def run(name, out, smoke, no_vsync, fixed_cadence=False, metal_timing=False):
         )
         if "q1" in name or "q2" in name:
             env["LAB_QUEUE"] = "1" if "q1" in name else "2"
+        if fullscreen:
+            env["LAB_FULLSCREEN"] = "1"
+        if typing:
+            env["LAB_TYPING"] = "1"
+            fixed_cadence = True
         if fixed_cadence:
             env["LAB_FIXED_CADENCE"] = "1"
         if metal_timing:
@@ -403,7 +417,7 @@ def run(name, out, smoke, no_vsync, fixed_cadence=False, metal_timing=False):
                 env=env,
                 stdout=f,
                 stderr=subprocess.STDOUT,
-                timeout=18 if smoke else 26,
+                timeout=(18 if smoke else 26) + (4 if fullscreen else 0),
             )
         assert (home / "bench.rs").read_text() == source
     lines = path.read_text(errors="replace").splitlines()
@@ -420,17 +434,20 @@ def run(name, out, smoke, no_vsync, fixed_cadence=False, metal_timing=False):
     routes = [line.split()[1:] for line in lines if line.startswith("ROUTE ")]
     for route in ("early", "fallback"):
         counts[route] = sum(label == route for _, label in routes)
+    expected = 293 if typing else (131 if smoke else 509)
     bad = [l for l in lines if l.startswith("C ") and l.split()[-2] != "1"]
     print(name, result.returncode, counts, "bad states", len(bad), bad[:2], flush=True)
     return (
         result.returncode == 0
         and counts["P"]
         and counts["END"]
+        and (not fullscreen or any(line.startswith("FULL ") for line in lines))
         and (not fixed_cadence or counts["DUE"] == counts["E"])
         and (not metal_timing or (counts["render"] and counts["present"]))
         and counts["early"] + counts["fallback"] == counts["K"]
         and [int(seq) for seq, _ in routes] == list(range(1, counts["K"] + 1))
-        and counts["C"] == counts["K"] + 1 == (132 if smoke else 510)
+        and counts["K"] == expected
+        and counts["C"] == expected + 1
         and not bad
     )
 
@@ -463,7 +480,18 @@ if __name__ == "__main__":
         action="store_true",
         help="Measure render and present command buffer completion separately",
     )
-    parser.add_argument("--smoke", action="store_true")
+    parser.add_argument(
+        "--fullscreen",
+        action="store_true",
+        help="Use native macOS full screen for the script and return before closing",
+    )
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--smoke", action="store_true")
+    workload.add_argument(
+        "--typing",
+        action="store_true",
+        help="Measure 240 typing and 40 paced keys on fixed deadlines, plus warmup",
+    )
     parser.add_argument("--out", type=Path, default=TARGET / "lab/logs")
     parser.add_argument("names", nargs="*")
     opts = parser.parse_args()
@@ -477,6 +505,12 @@ if __name__ == "__main__":
             build(src)
     if opts.names:
         opts.out.mkdir(exist_ok=True, parents=True)
+        if opts.fullscreen or opts.typing:
+            binary = EXE.read_bytes()
+            if (opts.fullscreen and b"LAB_FULLSCREEN" not in binary) or (
+                opts.typing and b"LAB_TYPING" not in binary
+            ):
+                parser.error("Rebuild the probe with --build to use this workload.")
         countdown(EXE, len(opts.names))
         results = (
             run(
@@ -486,6 +520,8 @@ if __name__ == "__main__":
                 opts.no_vsync,
                 opts.fixed_cadence,
                 opts.metal_timing,
+                opts.typing,
+                opts.fullscreen,
             )
             for name in opts.names
         )

@@ -168,6 +168,67 @@ P 3 1 1.016 1.040
             )
         self.assertIsNone(self.summarize()["painted_frames"])
 
+    def test_typing_budget_excludes_warmups_and_rejects_a_changed_script(self):
+        log = Mock()
+        log.stem = "product-motion"
+        lines = [
+            "TYPING 240 40",
+            "L 1120 740 2 1",
+            "BIN 10 0",
+            "M idle 1 0 0 0",
+            "M active 2 0 0 0",
+            "M end 80 0 0 0",
+            "A 1 1",
+            "P 0 0 1 1.01",
+            "C 0 - 1 1 0 0 0 0 1 0",
+            "R 0 1",
+        ]
+        # All warmup keys miss budget, along with one measured regular key.
+        for seq, ch in enumerate("i" + "xa" * 125 + "ax" * 21, 1):
+            case, i = (
+                ("insert", 0)
+                if seq == 1
+                else (("type", seq - 2) if seq <= 251 else ("paced", seq - 252))
+            )
+            t = 2 + seq / 8
+            late = seq <= 12 or 252 <= seq <= 253
+            shown = t + (0.018 if late else 0.016)
+            lines.extend(
+                [
+                    f"DUE {seq} {t}",
+                    f"E {seq} {case} {i} {ch} 1 {t} 1",
+                    f"K {ch} {t}",
+                    f"ROUTE {seq} early",
+                    f"C {seq} {ch} {t} {t} 1 1 1 1 1 {seq-1}",
+                    f"R {seq} {t}",
+                    f"U {seq} {t}",
+                    f"A {t} {t}",
+                    f"P {seq} {seq} {t} {shown}",
+                ]
+            )
+        lines.append("END 80")
+        log.read_text.return_value = "\n".join(lines)
+        _, rows = compare.compare(log, "test")
+        self.assertEqual(
+            [(r["case"], r["groups"], r["within_budget"]) for r in rows],
+            [("type", 240, 239), ("paced", 40, 40)],
+        )
+        log.read_text.return_value = log.read_text.return_value.replace(
+            "type 10 ", "type 9 "
+        )
+        with self.assertRaisesRegex(AssertionError, "wrong phase or warmup"):
+            compare.compare(log, "test")
+
+    def test_fullscreen_uses_measured_dimensions(self):
+        row = self.summarize("FULL 6144 2560 1.00 120 1\n")
+        self.assertEqual(
+            (row["width"], row["height"], row["fullscreen"]), (6144, 2560, 1)
+        )
+        window = self.summarize()
+        self.assertEqual(
+            (window["width"], window["height"], window["fullscreen"]), (1120, 740, 0)
+        )
+
     def test_missing_ambiguous_and_invalid_samples(self):
         good = "G 1 render 1.015 1.016 1.017 1.018\n"
         for extra in (

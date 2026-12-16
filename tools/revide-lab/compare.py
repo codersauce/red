@@ -10,7 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from analyze import analyze, pct, write
+from analyze import BUDGET_MS, analyze, pct, write
 
 DIAGNOSTICS = (
     "due_to_dispatch",
@@ -173,6 +173,9 @@ def compare(path, label):
             case=case,
             groups=len(rows),
             display_sync=sync,
+            fullscreen=int(bool(records["FULL"])),
+            width=int((records["FULL"] or records["L"])[0][0]),
+            height=int((records["FULL"] or records["L"])[0][1]),
             yielded_groups=sum(r["yielded"] for r in rows),
             focused=sum(r["focus"] for r in rows),
             early=sum(r["early"] for r in rows),
@@ -180,6 +183,7 @@ def compare(path, label):
             stale_groups=sum(r["stale"] > 0 for r in rows),
             stale_frames=sum(r["stale"] for r in rows),
             coalesced=sum(r["newer"] for r in rows),
+            within_budget=sum(r["visible"] <= BUDGET_MS for r in rows),
         )
         for col in (
             "gap",
@@ -270,7 +274,16 @@ def main():
                 print(f"  {r[c+'_p50']:5.1f}/{r[c+'_p95']:4.1f}", end="")
             print()
 
-    print("Motion cadence of newly painted frames (excluding warmup and settling).")
+    for r in data:
+        if r["case"] in ("type", "paced"):
+            print(
+                f"{r['run']:<{width}}  {r['case']:<7}  "
+                f"{r['within_budget']}/{r['groups']} within {BUDGET_MS} ms  "
+                f"{r['width']}×{r['height']} {'full screen' if r['fullscreen'] else 'window'}"
+            )
+
+    if any(r["painted_frames"] is not None for r in data):
+        print("Motion cadence of newly painted frames (excluding warmup and settling).")
     for r in data:
         if r["painted_fps"] is not None:
             print(

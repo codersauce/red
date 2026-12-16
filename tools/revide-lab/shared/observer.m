@@ -13,6 +13,8 @@ static _Atomic uint64_t painted = UINT64_MAX;
 static _Atomic uint64_t draws;
 static _Atomic bool started;
 static BOOL sendingScriptedEvent;
+static BOOL fullscreen;
+static __weak CAMetalLayer *productLayer;
 // A separate visual smoke test can read back our own texture. This
 // changes framebufferOnly and is never enabled during measurements.
 static const char *snapshotPath;
@@ -139,6 +141,7 @@ static void watchMetal(void) {
           return nil;
         static dispatch_once_t once;
         dispatch_once(&once, ^{
+          productLayer = layer;
           fprintf(stderr, "L %.0f %.0f %lu %d\n", layer.drawableSize.width,
                   layer.drawableSize.height,
                   (unsigned long)layer.maximumDrawableCount,
@@ -201,7 +204,8 @@ static void issue(const char *name, int index, char ch, int n, int delay) {
   // timestamp begins before sendEvent, independent of each UI framework.
   dispatch_sync(dispatch_get_main_queue(), ^{
     NSWindow *w = NSApp.keyWindow;
-    if (!w || !NSApp.active || w.contentView.bounds.size.width < 500) {
+    if (!w || !NSApp.active || w.contentView.bounds.size.width < 500 ||
+        (fullscreen && !(w.styleMask & NSWindowStyleMaskFullScreen))) {
       fprintf(stderr, "NO_WINDOW\n");
       _exit(3);
     }
@@ -246,6 +250,40 @@ static void issue(const char *name, int index, char ch, int n, int delay) {
   }
 }
 
+// Use the ordinary macOS transition. Keep both transitions outside the
+// measured phases and record the actual drawable after the resize settles.
+static void toggleFullscreen(BOOL enter) {
+  dispatch_sync(dispatch_get_main_queue(), ^{
+    NSWindow *w = NSApp.keyWindow;
+    if (!w || !NSApp.active ||
+        ((w.styleMask & NSWindowStyleMaskFullScreen) != 0) == enter) {
+      fprintf(stderr, "UNEXPECTED_WINDOW_STATE\n");
+      _exit(3);
+    }
+    [w toggleFullScreen:nil];
+  });
+  usleep(1200000);
+  dispatch_sync(dispatch_get_main_queue(), ^{
+    NSWindow *w = NSApp.keyWindow;
+    if (!w || !NSApp.active ||
+        ((w.styleMask & NSWindowStyleMaskFullScreen) != 0) != enter) {
+      fprintf(stderr, "INCOMPLETE_TRANSITION\n");
+      _exit(3);
+    }
+    if (enter) {
+      CAMetalLayer *layer = productLayer;
+      CGSize size = [w.contentView convertRectToBacking:w.contentView.bounds].size;
+      if (!layer || !CGSizeEqualToSize(size, layer.drawableSize)) {
+        fprintf(stderr, "UNEXPECTED_DRAWABLE_SIZE\n");
+        _exit(3);
+      }
+      fprintf(stderr, "FULL %.0f %.0f %.2f %ld %d\n", size.width,
+              size.height, w.backingScaleFactor, (long)w.screen.maximumFramesPerSecond,
+              layer.displaySyncEnabled);
+    }
+  });
+}
+
 static void script(void) {
   int n = getenv("LAB_SMOKE") ? 6 : 60;
   usleep(1250000);
@@ -256,6 +294,8 @@ static void script(void) {
     usleep(500000);
     _exit(access(snapshotPath, R_OK) == 0 ? 0 : 4);
   }
+  if (fullscreen)
+    toggleFullscreen(YES);
   resources("idle");
   usleep(n == 6 ? 200000 : 2000000);
   resources("active");
@@ -269,22 +309,31 @@ static void script(void) {
     fprintf(stderr, "END %.9f\n", observe_now());
     _exit(0);
   }
-  for (int i = 0; i < n + 10; i++)
-    issue("move", i, i % 2 ? 'h' : 'l', 1, 40);
-  for (int i = 0; i < n + 40; i++)
-    issue("scroll", i, 'j', 1, 40);
-  for (int i = 0; i < n + 10; i++)
-    issue("fast", i, 'j', 1, 8);
-  usleep(250000);
+  BOOL typing = getenv("LAB_TYPING") != NULL;
+  if (typing) {
+    fprintf(stderr, "TYPING 240 40\n");
+  } else {
+    for (int i = 0; i < n + 10; i++)
+      issue("move", i, i % 2 ? 'h' : 'l', 1, 40);
+    for (int i = 0; i < n + 40; i++)
+      issue("scroll", i, 'j', 1, 40);
+    for (int i = 0; i < n + 10; i++)
+      issue("fast", i, 'j', 1, 8);
+    usleep(250000);
+  }
   issue("insert", 0, 'i', 1, 100);
-  for (int i = 0; i < n + 10; i++)
+  for (int i = 0; i < (typing ? 240 : n) + 10; i++)
     issue("type", i, i % 2 ? 'a' : 'x', 1, 40);
-  for (int i = 0; i < n / 3 + 2; i++)
+  for (int i = 0; i < (typing ? 40 : n / 3) + 2; i++)
     issue("paced", i, i % 2 ? 'x' : 'a', 1, 125);
-  for (int i = 0; i < n / 3 + 2; i++)
-    issue("burst", i, i % 2 ? 'a' : 'x', 8, 75);
+  if (!typing) {
+    for (int i = 0; i < n / 3 + 2; i++)
+      issue("burst", i, i % 2 ? 'a' : 'x', 8, 75);
+  }
   resources("end");
   usleep(600000);
+  if (fullscreen)
+    toggleFullscreen(NO);
   fprintf(stderr, "END %.9f\n", observe_now());
   _exit(0);
 }
@@ -313,6 +362,7 @@ void observe_init(void) {
                                                                         : nil;
                                           }];
   }
+  fullscreen = getenv("LAB_FULLSCREEN") != NULL;
   fixedCadence = getenv("LAB_FIXED_CADENCE") != NULL;
   snapshotPath = getenv("LAB_CAPTURE");
   double begin = observe_now();

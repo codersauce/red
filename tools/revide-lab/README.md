@@ -73,6 +73,41 @@ python3 $lab/product.py --foreground --fixed-cadence --metal-timing --out "$resu
   breakdown. Missing, reversed or ambiguous timestamps produce no sample.
   A merged frame can be the first presentation for several inputs.
 
+### Measure the 16.7 ms typing target
+
+Use `--typing` with the optimized product probe to isolate key-to-display
+latency. It schedules characters at fixed deadlines in a fresh 10,000-line
+Rust document. The first phase sends 250 characters 40 ms apart. The next
+sends 42 characters 125 ms apart. The analysis excludes the insert
+command and the first 10 regular and 2 paced characters. That leaves
+240 regular and 40 paced samples. Motion stays enabled
+when the run name contains `-motion`.
+
+```fish
+python3 $lab/product.py --foreground --typing --metal-timing --out "$results/typing" product-motion
+python3 $lab/analyze.py --out "$results/typing" "$results/typing/product-motion.log"
+```
+
+`summary.csv` reports `visible_p95` and `over_budget`. The target starts
+at AppKit dispatch and ends at the first Metal presentation containing the
+edit. When comparing matching scripts with `compare.py`, also check
+`within_budget`, `due_to_display_p95` and `display_sync`. The deadline
+measurement includes delays before AppKit dispatch. Keep regular and paced
+results separate. A run with missing focus, incorrect editor states,
+unmatched callbacks or unexpected input is invalid. A merged step still
+counts toward latency. Repeat with the full script to catch regressions in
+movement and bursts.
+
+For a full-screen comparison, add `--fullscreen` to the product command.
+The probe toggles native macOS full screen before the idle measurement,
+checks focus and the Metal drawable, then leaves full screen before exit.
+Allow about 25 seconds without keyboard or mouse input. `FULL` records the
+measured pixel dimensions, backing scale, maximum refresh rate and VSync
+flag. The `L` record still describes the initial window. Full screen changes
+the grid size and the presentation path. Compare runs of the same size
+before attributing a change to the editor. Use `--no-vsync` only for a
+separate trial because it can cause tearing.
+
 ### Compare presentation timing
 
 Use a separate directory for each run with the same input script. These
