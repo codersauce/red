@@ -264,6 +264,12 @@ async fn measure() -> anyhow::Result<()> {
                 // Keep contrasting pixels under the clip edges, as in a split.
                 p.rect_filled(area, 0., egui::Color32::WHITE);
                 let viewport = egui::Rect::from_min_max(grid.pos(1, 0), grid.pos(12, 3));
+                let covered = if skip_base {
+                    viewport
+                } else {
+                    egui::Rect::NOTHING
+                };
+                crate::scene::paint_background(&p.with_clip_rect(area), bg, covered);
                 p = p.with_clip_rect(viewport);
                 p.rect_filled(viewport, 0., bg);
             } else {
@@ -284,10 +290,12 @@ async fn measure() -> anyhow::Result<()> {
                 .iter()
                 .filter(|s| matches!(s.shape, egui::Shape::Rect(_)))
                 .count();
-            assert_eq!(
-                fills,
-                1 + usize::from(moving) + if skip_base { n } else { 3 * n }
-            );
+            let backgrounds = match (moving, skip_base) {
+                (false, _) => 1,
+                (true, false) => 3, // Surround, full base, scrolling layer.
+                (true, true) => 6,  // Surround, four strips, scrolling layer.
+            };
+            assert_eq!(fills, backgrounds + if skip_base { n } else { 3 * n });
             let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
             submit(output.textures_delta, &shapes)?;
             read_pixels(&device, &queue, &surface, wgpu::Origin3d::ZERO, 1024, 320)

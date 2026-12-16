@@ -25,6 +25,27 @@ struct Scroll {
     leaving: Vec<LinePatch>,
 }
 
+/// The scrolling pane fills its own background. Keep a two-pixel overlap
+/// for antialiasing and use disjoint clips so split edges keep the original
+/// rounding even at fractional scale.
+pub(super) fn paint_background(p: &Painter, bg: Color32, covered: Rect) {
+    let area = p.clip_rect();
+    let inside = covered.shrink(2. / p.pixels_per_point()).intersect(area);
+    if !inside.is_positive() || p.opacity() != 1. {
+        p.rect_filled(area, 0., bg);
+        return;
+    }
+    let (top, rest) = area.split_top_bottom_at_y(inside.top());
+    let (middle, bottom) = rest.split_top_bottom_at_y(inside.bottom());
+    let (left, rest) = middle.split_left_right_at_x(inside.left());
+    let (_, right) = rest.split_left_right_at_x(inside.right());
+    for clip in [top, bottom, left, right] {
+        if clip.is_positive() {
+            p.with_clip_rect(clip).rect_filled(area, 0., bg);
+        }
+    }
+}
+
 fn displacement(old: &[(usize, usize)], new: &[(usize, usize)]) -> Option<isize> {
     let (&a, &b) = (old.first()?, new.first()?);
     let (early, late, sign) = if a <= b {
@@ -129,7 +150,6 @@ impl Scene {
             self.current.as_ref().and_then(|s| s.background),
             Color32::from_rgb(24, 24, 24),
         );
-        p.rect_filled(p.clip_rect(), 0., bg);
         let scrolling = self.scroll.as_ref().zip(
             self.current
                 .as_ref()
@@ -141,6 +161,7 @@ impl Scene {
                 g.cell * vec2(v.size.0 as f32, v.size.1 as f32),
             )
         });
+        paint_background(p, bg, covered);
         g.paint_lines_behind(
             p,
             lines.iter().flatten().map(|line| (line, 0.)),
@@ -205,6 +226,26 @@ impl Scene {
         }
     }
 }
+#[test]
+fn only_opaque_scrolling_layers_can_cover_the_background() {
+    let ctx = Context::default();
+    ctx.begin_pass(Default::default());
+    let mut painter = ctx.layer_painter(LayerId::background());
+    let clip = Rect::from_min_max(pos2(10., 20.), pos2(110., 120.));
+    painter.set_clip_rect(clip);
+    let pane = Rect::from_min_max(Pos2::ZERO, pos2(150., 100.));
+    paint_background(&painter, Color32::BLACK, pane);
+    painter.set_opacity(0.5);
+    paint_background(&painter, Color32::BLACK, pane);
+    let shapes = ctx.end_pass().shapes;
+    assert_eq!(shapes.len(), 2);
+    assert_eq!(
+        shapes[0].clip_rect,
+        Rect::from_min_max(pos2(10., 98.), clip.max)
+    );
+    assert_eq!(shapes[1].clip_rect, clip);
+}
+
 #[test]
 fn only_animate_contiguous_source_rows() {
     let rows = [(4, 0), (4, 70), (5, 0), (6, 0)];
@@ -288,7 +329,7 @@ fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
         }
         assert_eq!(base, if from == to { "HLMRS" } else { "HLRS" });
         assert_eq!(moving, usize::from(from != to));
-        assert_eq!(fills, 1 + moving, "one background per opaque layer");
+        assert_eq!(fills, if moving == 0 { 1 } else { 5 });
         // A late scheduled wake should immediately show the static editor,
         // even when predicted_dt still says only 1/60 s has passed.
         ctx.begin_pass(RawInput {

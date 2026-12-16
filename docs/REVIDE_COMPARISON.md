@@ -627,3 +627,30 @@ the updated passes took 22.29 and 29.22 ms. On Metal, tessellation fell
 from 0.099 to 0.062 ms median with little change in total frame time.
 The change only affects moving rows. The typing workload stayed on the
 static path, with noise in both Mac and Windows timings.
+
+### Avoiding the hidden background
+
+The stationary grid still filled the entire window under the opaque
+scrolling pane. [Scene](../crates/revide/src/scene.rs) now clips that
+fill to the surrounding strips and keeps a two-physical-pixel overlap.
+It keeps the full background when the painter is translucent. This adds
+three shapes in the benchmark but reduces the number of pixels painted.
+
+We compared `4be790b4` with this change on another set of desktops,
+using the same sample counts and ordering as the first scrolling test.
+Compare builds within each row. Combining times from different desktop
+sessions would also count differences in machine load.
+
+| Animated scroll | Median ms | p95 ms | Median with motion off, ms |
+| --- | ---: | ---: | ---: |
+| Metal | 2.53 → 2.20 | 2.89 → 2.59 | 2.47 → 2.13 |
+| Vulkan llvmpipe | 17.44 → 11.11 | 22.36 → 13.20 | 11.08 → 10.84 |
+| DX12 Basic Render Driver | 24.32 → 17.47 | 38.43 → 19.33 | 16.93 → 16.88 |
+
+Both updated guest medians beat both corresponding controls. The GPU
+wait dropped from 15.17 to 8.92 ms median on Linux and 21.20 to 14.49 ms
+on Windows. All 200 Linux frames and 45 of 200 Windows frames finished
+within 16.7 ms offscreen. The static Mac workload improved by a similar
+amount to the animated one, so these runs show no clear Metal gain from
+clipping. Pixel comparisons at all four scales passed on all three
+renderers. These changes leave the Mac typing and display target open.
