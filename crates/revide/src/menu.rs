@@ -11,12 +11,14 @@ use muda::{
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSApplication;
 use red::editor::Action;
-use std::{collections::VecDeque, sync::mpsc};
+use std::collections::VecDeque;
+use tokio::sync::mpsc;
 
 pub struct MenuBar {
     _menu: Menu,
     close_project: MenuItem,
-    events: mpsc::Receiver<(MenuEvent, bool)>,
+    events: mpsc::UnboundedReceiver<(MenuEvent, bool)>,
+    clipboard_pending: bool,
 }
 
 impl MenuBar {
@@ -92,7 +94,7 @@ impl MenuBar {
         let menu = Menu::with_items(&[&app, &file, &edit, &window])?;
         menu.init_for_nsapp();
         window.set_as_windows_menu_for_nsapp();
-        let (tx, events) = mpsc::channel();
+        let (tx, events) = mpsc::unbounded_channel();
         MenuEvent::set_event_handler(Some(move |event| {
             // The key window can change before the editor drains this queue.
             let settings_key = MainThreadMarker::new()
@@ -106,6 +108,7 @@ impl MenuBar {
             _menu: menu,
             close_project,
             events,
+            clipboard_pending: false,
         })
     }
 
@@ -115,15 +118,22 @@ impl MenuBar {
         }
     }
 
+    pub fn pending(&self) -> bool {
+        self.clipboard_pending || !self.events.is_empty()
+    }
+
     pub fn drain(
-        &self,
+        &mut self,
         ctx: &Context,
         pending: &mut VecDeque<Request>,
         editor_open: bool,
         modal: bool,
         cmd: &mut Command,
     ) {
-        for (event, settings_key) in self.events.try_iter() {
+        self.clipboard_pending = false;
+        while let Ok((event, settings_key)) = self.events.try_recv() {
+            // The native paste command produces egui input on the next pass.
+            self.clipboard_pending |= event.id.0 == "paste";
             let settings = if modal {
                 Some(ViewportId::ROOT)
             } else {

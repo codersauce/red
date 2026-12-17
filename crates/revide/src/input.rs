@@ -28,6 +28,10 @@ fn key(code: K, m: Modifiers, repeat: bool) -> Request {
     }
     .into()
 }
+pub fn text(ch: char, repeat: bool) -> Request {
+    key(K::Character(ch), Modifiers::NONE, repeat)
+}
+
 fn special(k: Key, m: Modifiers) -> Option<K> {
     Some(match k {
         Key::Enter => K::Enter,
@@ -173,7 +177,7 @@ impl Input {
             }
             Event::Text(s) => {
                 for c in s.chars() {
-                    send(key(K::Character(c), Modifiers::NONE, self.repeat))
+                    send(text(c, self.repeat))
                 }
                 self.repeat = false;
             }

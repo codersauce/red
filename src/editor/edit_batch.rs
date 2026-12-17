@@ -187,7 +187,8 @@ impl Editor {
     pub(super) async fn flush_edit_batch_changes(
         &mut self,
         runtime: &mut Runtime,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<PluginSnapshots> {
+        let mut snapshots = PluginSnapshots::CheckForChanges;
         while let Some(id) = self.edit_batch.changed.first().copied() {
             if let Some(index) = self
                 .buffer_manager
@@ -197,11 +198,12 @@ impl Editor {
                 let revision = self.buffer_manager[index].revision();
                 if !self.lsp_coordinator.is_revision_notified(id, revision) {
                     self.notify_buffer_change(index, runtime).await?;
+                    snapshots = PluginSnapshots::AlreadyPublished;
                 }
             }
             self.edit_batch.changed.remove(0);
         }
-        Ok(())
+        Ok(snapshots)
     }
 
     pub(super) async fn flush_edit_batch_events(
@@ -209,7 +211,9 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         self.edit_batch.suspended += 1;
-        let result = self.flush_deferred_plugin_event(runtime).await;
+        let result = self
+            .flush_deferred_plugin_event(runtime, PluginSnapshots::CheckForChanges)
+            .await;
         self.edit_batch.suspended -= 1;
         result
     }
@@ -221,7 +225,13 @@ impl Editor {
     ) -> anyhow::Result<()> {
         self.edit_batch.suspended += 1;
         let notification_result = self.flush_edit_batch_changes(runtime).await;
-        let event_result = self.flush_deferred_plugin_event(runtime).await;
+        // Buffer callbacks see the final viewport, windows and editor info.
+        // Their actions stay queued until after the adjacent cursor events.
+        let snapshots = notification_result
+            .as_ref()
+            .copied()
+            .unwrap_or(PluginSnapshots::CheckForChanges);
+        let event_result = self.flush_deferred_plugin_event(runtime, snapshots).await;
         let render_result = if self.defer_motion_render {
             Ok(())
         } else {
@@ -735,6 +745,65 @@ mod tests {
                 .lsp_coordinator
                 .is_revision_notified(source.id(), source.revision()));
         }
+    }
+
+    #[tokio::test]
+    async fn buffer_and_cursor_callbacks_see_the_same_completed_edit() {
+        let mut h = Harness::new("value\n");
+        h.keys("i").await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("observer.lua");
+        std::fs::write(
+            &path,
+            r#"
+                local red = require("red")
+                local function record(kind)
+                    local view = red.snapshot.viewport()
+                    local info = red.snapshot.info()
+                    red.ui.message(kind .. ":" .. view.rows[1].text .. ":" ..
+                        view.cursor.x .. ":" .. info.cx)
+                    -- Each callback can change its own Lua table.
+                    view.rows[1].text = "local"
+                end
+                red.on("buffer:changed", function() record("buffer") end)
+                red.on("cursor:moved", function() record("cursor") end)
+            "#,
+        )
+        .unwrap();
+        h.editor
+            .plugin_registry
+            .add("observer", path.to_str().unwrap());
+        h.editor
+            .plugin_registry
+            .initialize(&mut h.runtime)
+            .await
+            .unwrap();
+        while ACTION_DISPATCHER.try_recv_request().is_some() {}
+        for ch in ['x', 'é'] {
+            h.editor
+                .execute(
+                    &Action::InsertCharAtCursorPos(ch),
+                    &mut h.frame,
+                    &mut h.runtime,
+                )
+                .await
+                .unwrap();
+        }
+        let mut messages = Vec::new();
+        while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
+            if let PluginRequest::Action(Action::Print(message)) = request {
+                messages.push(message);
+            }
+        }
+        assert_eq!(
+            messages,
+            [
+                "buffer:xvalue:1:1",
+                "cursor:xvalue:1:1",
+                "buffer:xévalue:2:2",
+                "cursor:xévalue:2:2",
+            ]
+        );
     }
 
     #[tokio::test]

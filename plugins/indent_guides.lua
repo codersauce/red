@@ -57,6 +57,11 @@ red.on("buffer:changed", function(_, event)
     return M.refresh(event)
 end)
 red.on("cursor:moved", function(_, event)
+    -- The scope stays the same within a line. Edits and viewport
+    -- changes have their own notifications, including horizontal scrolling.
+    if type(event.from) == "table" and type(event.y) == "number" and event.from.y == event.y then
+        return
+    end
     return M.refresh(event)
 end)
 red.on("viewport:changed", function(_, event)

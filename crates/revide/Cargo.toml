@@ -10,6 +10,7 @@ anyhow = "1"
 husk-cli.workspace = true
 # eframe without default features leaves wgpu without a native backend.
 wgpu = { version = "25", default-features = false, features = ["metal","dx12","vulkan","gles","wgsl"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.27"
 eframe = { version = "0.32", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland", "accesskit", "persistence"] }

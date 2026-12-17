@@ -100,7 +100,10 @@ function M.schedule_refresh(_, event)
     red.state.refresh_timer = red.time.set_timeout(120)
 end
 
-red.on("buffer:changed", M.schedule_refresh)
+-- Status and gutter diffs read files on disk. In-memory edits do not change
+-- either input and must not push back an already scheduled save refresh.
+red.on("file:external_change", M.schedule_refresh)
+red.on("file:reloaded", M.schedule_refresh)
 red.on("file:opened", M.schedule_refresh)
 red.on("file:saved", M.schedule_refresh)
 red.on("window:buffer_changed", M.schedule_refresh)

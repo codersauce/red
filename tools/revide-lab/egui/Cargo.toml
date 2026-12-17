@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "egui-lab"
+edition = "2021"
+version = "0.0.0"
+publish = false
+build = "../shared/build.rs"
+
+[dependencies]
+eframe = { version = "=0.32.3", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "persistence", "wayland", "x11"] }
+egui-winit = { version = "=0.32.3", default-features = false }
+pollster = "=0.4.0"
+wgpu = { version = "=25.0.2", default-features = false, features = ["metal", "dx12", "vulkan", "gles", "wgsl"] }
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }

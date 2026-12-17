@@ -148,6 +148,7 @@ struct RedHost {
     pending_timeouts: Vec<PendingTimeout>,
     next_timeout_at: Option<Instant>,
     snapshots: HashMap<String, Value>,
+    viewport_rows: Vec<(super::host::ViewportRow, Value)>,
     policy: RedPluginPolicy,
     staged_policy: Option<RedPluginPolicy>,
     teardown_policy: Option<RedPluginPolicy>,
@@ -733,6 +734,7 @@ impl RedHost {
             pending_timeouts: Vec::new(),
             next_timeout_at: None,
             snapshots: HashMap::new(),
+            viewport_rows: Vec::new(),
             request_ids: Sequence::default(),
             picker_ids: Sequence::default(),
             composer_ids: Sequence::default(),
@@ -4202,6 +4204,40 @@ impl Runtime {
         inner.host.set_snapshot(name, value);
     }
 
+    /// Reuse the immutable host records at unchanged screen rows. Keep just
+    /// one viewport and build fresh metadata for every publication. Lua
+    /// callbacks still receive their own mutable tables.
+    pub(crate) fn set_viewport_snapshot(
+        &mut self,
+        metadata: serde_json::Value,
+        rows: Vec<super::host::ViewportRow>,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        let host = &mut inner.host;
+        let Value::Object(mut viewport) = Value::from_json(metadata) else {
+            unreachable!("the editor supplies a viewport object")
+        };
+        host.viewport_rows = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let value = match host.viewport_rows.get(i) {
+                    Some((previous, value)) if previous == &row => value.clone(),
+                    _ => Value::from_json(serde_json::json!(&row)),
+                };
+                (row, value)
+            })
+            .collect();
+        let records = host
+            .viewport_rows
+            .iter()
+            .map(|(_, row)| row.clone())
+            .collect();
+        Arc::make_mut(&mut viewport).insert("rows".into(), Value::Array(Arc::new(records)));
+        host.snapshots
+            .insert("viewport_layout".into(), Value::Object(viewport));
+    }
+
     /// Replaces only the cursor in an existing viewport snapshot.
     ///
     /// Shared row and metadata values remain untouched, and previously cloned
@@ -6229,6 +6265,55 @@ mod tests {
         assert_eq!(runtime.pending_timeout_count(), 1);
         runtime.cancel_test_timeout(&pending);
         assert_eq!(runtime.pending_timeout_count(), 0);
+    }
+
+    #[test]
+    fn viewport_publication_only_shares_unchanged_records() {
+        let row = |line, text: &str, end_col| crate::plugin::host::ViewportRow {
+            screen_row: line,
+            line,
+            start_col: 0,
+            end_col,
+            start_grapheme: 0,
+            end_grapheme: text.chars().count(),
+            first_segment: true,
+            indent_width: 0,
+            visual_offset: 0,
+            text: text.into(),
+        };
+        let mut runtime = Runtime::new();
+        let read = |runtime: &Runtime| {
+            let inner = runtime.inner.lock().unwrap();
+            let Value::Object(view) = &inner.host.snapshots["viewport_layout"] else {
+                panic!()
+            };
+            let Value::Array(rows) = &view["rows"] else {
+                panic!()
+            };
+            (view["revision"].clone(), rows.clone())
+        };
+        runtime.set_viewport_snapshot(
+            serde_json::json!({"revision": 1}),
+            vec![row(0, "A", 1), row(1, "B", 1), row(2, "東", 2)],
+        );
+        let (first_revision, before) = read(&runtime);
+        let next = vec![row(0, "A", 1), row(1, "C", 1), row(2, "東", 1)];
+        let expected = serde_json::json!(&next);
+        runtime.set_viewport_snapshot(serde_json::json!({"revision": 2}), next);
+        let (revision, after) = read(&runtime);
+        assert_eq!(first_revision, Value::Int(1));
+        assert_eq!(revision, Value::Int(2));
+        for (i, (left, right)) in before.iter().zip(after.iter()).enumerate() {
+            let (Value::Object(old), Value::Object(new)) = (left, right) else {
+                panic!()
+            };
+            assert_eq!(Arc::ptr_eq(old, new), i == 0);
+        }
+        assert_eq!(before[1].to_json()["text"], "B");
+        assert_eq!(Value::Array(after).to_json(), expected);
+        runtime.set_viewport_snapshot(serde_json::json!({"revision": 3}), vec![]);
+        assert!(read(&runtime).1.is_empty());
+        assert!(runtime.inner.lock().unwrap().host.viewport_rows.is_empty());
     }
 
     #[test]

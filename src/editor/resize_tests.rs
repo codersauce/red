@@ -277,7 +277,12 @@ async fn plugin_queries_follow_focus_and_cursor_without_redraw() {
             _ => editor.scroll_half_page(true, 7),
         }
         editor
-            .notify_editor_event_changes(before, &mut runtime, "test")
+            .notify_editor_event_changes(
+                before,
+                &mut runtime,
+                "test",
+                PluginSnapshots::CheckForChanges,
+            )
             .await
             .unwrap();
         runtime.execute_command("ProbeViews").await.unwrap();

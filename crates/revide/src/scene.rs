@@ -1,4 +1,6 @@
 //! Paint transient desktop layers over the authoritative retained frame.
+pub(crate) mod pacing;
+
 use crate::grid::Grid;
 use eframe::egui::*;
 use red::{
@@ -12,12 +14,36 @@ pub struct Scene {
     current: Option<Presentation>,
     images: HashMap<u64, TextureHandle>,
     scroll: Option<Scroll>,
+    runs: crate::accessibility::Runs,
+    ink: crate::grid::RetainedInk,
+    viewport_moved: bool,
 }
 
 struct Scroll {
-    remaining: f32,
+    started: f64,
     distance: f32,
     leaving: Vec<LinePatch>,
+}
+
+/// The scrolling pane fills its own background. Keep a two-pixel overlap
+/// for antialiasing and use disjoint clips so split edges keep the original
+/// rounding even at fractional scale.
+pub(super) fn paint_background(p: &Painter, bg: Color32, covered: Rect) {
+    let area = p.clip_rect();
+    let inside = covered.shrink(2. / p.pixels_per_point()).intersect(area);
+    if !inside.is_positive() || p.opacity() != 1. {
+        p.rect_filled(area, 0., bg);
+        return;
+    }
+    let (top, rest) = area.split_top_bottom_at_y(inside.top());
+    let (middle, bottom) = rest.split_top_bottom_at_y(inside.bottom());
+    let (left, rest) = middle.split_left_right_at_x(inside.left());
+    let (_, right) = rest.split_left_right_at_x(inside.right());
+    for clip in [top, bottom, left, right] {
+        if clip.is_positive() {
+            p.with_clip_rect(clip).rect_filled(area, 0., bg);
+        }
+    }
 }
 
 fn displacement(old: &[(usize, usize)], new: &[(usize, usize)]) -> Option<isize> {
@@ -63,6 +89,9 @@ impl Scene {
             .as_ref()
             .and_then(|p| p.viewport.as_ref())
             .zip(next.viewport.as_ref());
+        // Even with animation disabled, a scroll replaces most rows.
+        // Avoid copying the whole grid just to discard it on the next step.
+        self.viewport_moved = pair.is_some_and(|(a, b)| a.anchors.first() != b.anchors.first());
         let delta = pair.and_then(|(a, b)| movement(a, b));
         match (delta, &next.viewport) {
             (Some(0), _) if animate => {}
@@ -76,7 +105,9 @@ impl Scene {
                 };
                 let leaving = exiting.filter_map(|i| lines.get(i)?.clone()).collect();
                 self.scroll = Some(Scroll {
-                    remaining: d as f32,
+                    // Keep the initial step after idle, then sample by elapsed
+                    // time. egui's stable_dt is fixed on scheduled repaints.
+                    started: ctx.input(|i| i.time - f64::from(i.stable_dt.clamp(0., 0.033))),
                     distance: d as f32,
                     leaving,
                 });
@@ -107,12 +138,37 @@ impl Scene {
         self.scroll = None;
     }
     pub fn paint(&mut self, p: &Painter, g: &Grid, lines: &[Option<LinePatch>]) {
+        let offset = self.scroll.as_ref().map_or(0., |scroll| {
+            let elapsed = p.ctx().input(|i| (i.time - scroll.started).max(0.) as f32);
+            scroll.distance * g.cell.y * (-elapsed * 32.).exp()
+        });
+        // Draw the resting grid on the final pass, without a trailing wake.
+        if offset.abs() < 0.5 {
+            self.scroll = None;
+        }
         let bg = crate::grid::rgb(
             self.current.as_ref().and_then(|s| s.background),
             Color32::from_rgb(24, 24, 24),
         );
-        p.rect_filled(p.clip_rect(), 0., bg);
-        g.paint_lines(p, lines.iter().flatten().map(|line| (line, 0.)));
+        let scrolling = self.scroll.as_ref().zip(
+            self.current
+                .as_ref()
+                .and_then(|scene| scene.viewport.as_ref()),
+        );
+        let covered = scrolling.as_ref().map_or(Rect::NOTHING, |(_, v)| {
+            Rect::from_min_size(
+                g.pos(v.origin.0, v.origin.1),
+                g.cell * vec2(v.size.0 as f32, v.size.1 as f32),
+            )
+        });
+        paint_background(p, bg, covered);
+        g.paint_lines_behind(
+            p,
+            lines.iter().flatten().map(|line| (line, 0.)),
+            covered,
+            Some(bg),
+            (!std::mem::take(&mut self.viewport_moved)).then_some(&mut self.ink),
+        );
         let Some(scene) = &self.current else { return };
         for image in &scene.images {
             let pos = g.pos(image.origin.0.into(), image.origin.1.into());
@@ -140,38 +196,56 @@ impl Scene {
                 Color32::WHITE,
             );
         }
-        if let (Some(scroll), Some(v)) = (&mut self.scroll, &scene.viewport) {
+        if let Some((scroll, v)) = scrolling {
             let top = v.origin.1;
-            let r = Rect::from_min_size(
-                g.pos(v.origin.0, top),
-                g.cell * vec2(v.size.0 as f32, v.size.1 as f32),
-            );
-            let layer = p.with_clip_rect(r);
-            layer.rect_filled(r, 0., bg);
-            scroll.remaining *= (-p.ctx().input(|i| i.stable_dt).min(0.033) * 32.).exp();
+            let layer = p.with_clip_rect(covered);
+            layer.rect_filled(covered, 0., bg);
             let leaving = scroll
                 .leaving
                 .iter()
-                .map(|line| (line, (scroll.remaining - scroll.distance) * g.cell.y));
+                .map(|line| (line, offset - scroll.distance * g.cell.y));
             let entering = lines
                 .iter()
                 .skip(top)
                 .take(v.size.1)
                 .flatten()
-                .map(|line| (line, scroll.remaining * g.cell.y));
-            g.paint_lines(&layer, leaving.chain(entering));
-            if scroll.remaining.abs() * g.cell.y < 0.5 {
-                self.scroll = None;
-            }
-            p.ctx().request_repaint();
+                .map(|line| (line, offset));
+            g.paint_lines_behind(
+                &layer,
+                leaving.chain(entering),
+                Rect::NOTHING,
+                Some(bg),
+                None,
+            );
+            pacing::animate(p.ctx());
         }
     }
-    pub fn accessibility(&self, ctx: &Context, grid: &Grid, lines: &[Option<LinePatch>]) {
+    pub fn accessibility(&mut self, ctx: &Context, grid: &Grid, lines: &[Option<LinePatch>]) {
         if let Some(scene) = &self.current {
-            crate::accessibility::update(ctx, grid, lines, scene);
+            crate::accessibility::update(ctx, grid, lines, scene, &mut self.runs);
         }
     }
 }
+#[test]
+fn only_opaque_scrolling_layers_can_cover_the_background() {
+    let ctx = Context::default();
+    ctx.begin_pass(Default::default());
+    let mut painter = ctx.layer_painter(LayerId::background());
+    let clip = Rect::from_min_max(pos2(10., 20.), pos2(110., 120.));
+    painter.set_clip_rect(clip);
+    let pane = Rect::from_min_max(Pos2::ZERO, pos2(150., 100.));
+    paint_background(&painter, Color32::BLACK, pane);
+    painter.set_opacity(0.5);
+    paint_background(&painter, Color32::BLACK, pane);
+    let shapes = ctx.end_pass().shapes;
+    assert_eq!(shapes.len(), 2);
+    assert_eq!(
+        shapes[0].clip_rect,
+        Rect::from_min_max(pos2(10., 98.), clip.max)
+    );
+    assert_eq!(shapes[1].clip_rect, clip);
+}
+
 #[test]
 fn only_animate_contiguous_source_rows() {
     let rows = [(4, 0), (4, 70), (5, 0), (6, 0)];
@@ -179,4 +253,99 @@ fn only_animate_contiguous_source_rows() {
     assert_eq!(displacement(&rows[1..], &rows[..3]), Some(-1));
     assert_eq!(displacement(&rows, &[(4, 70), (5, 15)]), None);
     assert_eq!(displacement(&rows, &[(8, 0)]), None);
+}
+
+#[test]
+fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
+    use red::{buffer::Buffer, color::Color, headless::StyledSpan, theme::Style, window::WindowId};
+
+    let buffer = Buffer::new(None, String::new()).id();
+    let bg = Color::Rgb { r: 8, g: 10, b: 12 };
+    let presentation = |first: usize| Presentation {
+        viewport: Some(Viewport {
+            window: WindowId(1),
+            buffer,
+            revision: 0,
+            origin: (2, 1),
+            size: (7, 5),
+            anchors: (first..first + 5).map(|line| (line, 0)).collect(),
+        }),
+        grid_size: (11, 7),
+        caret: None,
+        selection: None,
+        focus_label: String::new(),
+        title: String::new(),
+        wheel_lines: 3,
+        background: Some(bg),
+        images: vec![],
+    };
+    let lines = ["H", "", "", "L    M    R", "", "", "S"]
+        .into_iter()
+        .enumerate()
+        .map(|(row, text)| {
+            Some(LinePatch {
+                row,
+                text: text.into(),
+                spans: vec![StyledSpan {
+                    text: text.into(),
+                    style: Style {
+                        bg: Some(bg),
+                        ..Default::default()
+                    },
+                }],
+            })
+        })
+        .collect::<Vec<_>>();
+    for (from, to) in [(0, 1), (1, 0), (0, 0)] {
+        let ctx = Context::default();
+        ctx.begin_pass(Default::default());
+        let grid = Grid::new(&ctx, Rect::from_min_size(Pos2::ZERO, vec2(300., 200.)), 16.);
+        let mut scene = Scene::default();
+        scene.update(&ctx, presentation(from), &lines, false);
+        // The first title command requests an unrelated extra pass.
+        let _ = ctx.end_pass();
+        ctx.begin_pass(Default::default());
+        scene.update(&ctx, presentation(to), &lines, true);
+        let painter = ctx.layer_painter(LayerId::background());
+        scene.paint(&painter, &grid, &lines);
+        let mut base = String::new();
+        let mut moving = 0;
+        let mut fills = 0;
+        for shape in ctx.end_pass().shapes {
+            if matches!(shape.shape, Shape::Rect(_)) {
+                fills += 1;
+            }
+            if let Shape::Text(text) = shape.shape {
+                if shape.clip_rect == painter.clip_rect() {
+                    base.push_str(text.galley.text());
+                } else if text.galley.text() == "M" {
+                    assert_eq!(
+                        shape.clip_rect,
+                        Rect::from_min_max(grid.pos(2, 1), grid.pos(9, 6))
+                    );
+                    moving += 1;
+                }
+            }
+        }
+        assert_eq!(base, if from == to { "HLMRS" } else { "HLRS" });
+        assert_eq!(moving, usize::from(from != to));
+        assert_eq!(fills, if moving == 0 { 1 } else { 5 });
+        // A late scheduled wake should immediately show the static editor,
+        // even when predicted_dt still says only 1/60 s has passed.
+        ctx.begin_pass(RawInput {
+            time: Some(1.),
+            ..Default::default()
+        });
+        scene.paint(&painter, &grid, &lines);
+        let rest = ctx.end_pass();
+        assert!(scene.scroll.is_none());
+        assert!(rest
+            .shapes
+            .iter()
+            .all(|s| s.clip_rect == painter.clip_rect()));
+        assert_eq!(
+            rest.viewport_output[&ViewportId::ROOT].repaint_delay,
+            std::time::Duration::MAX
+        );
+    }
 }

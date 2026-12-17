@@ -83,7 +83,7 @@ The [offscreen benchmark](../crates/revide/src/benchmark.rs) exercises a 10,000-
 
 ## Remaining release gates
 
-- Measure visible response, missed frames and idle power on real 60 Hz and 120 Hz displays, including agent streaming. The target is p95 within two refresh intervals. Frame acknowledgments occur on the following UI pass and provide no physical presentation timestamp.
+- Measure visible response, missed frames and idle power on real 60 Hz and 120 Hz displays, including agent streaming. The target is p95 within two refresh intervals. Revide acknowledges a frame after the renderer returns. The [measured presentation results](REVIDE_COMPARISON.md#two-refresh-intervals-for-typing) use Metal display timestamps. Repeated typing runs still exceed the target.
 - Qualify VoiceOver, Narrator and Orca, AltGr, primary selection on Linux, mixed-DPI transitions, complex scripts, color emoji and device loss. Exercise genuine agent approvals and an external language server in an installed build.
 - Exercise the chooser, native folder pickers and file association changes on installed Windows and Linux desktops. Run the Windows MSVC installer and uninstall checks. Sign and notarize macOS with a Developer ID and notarytool credentials. Keep the ad hoc build for local testing.
 

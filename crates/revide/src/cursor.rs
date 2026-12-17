@@ -9,6 +9,7 @@ use red::{
 use std::time::Duration;
 
 use crate::effects::{CursorSettings, Effects};
+use crate::scene::pacing;
 use red::editing::Mode;
 
 fn eased(elapsed: f64, duration: f64) -> f32 {
@@ -230,7 +231,7 @@ impl Cursor {
             .effects
             .paint(painter, &self.settings, grid.cell, color, now)
         {
-            ctx.request_repaint();
+            pacing::animate(ctx);
         }
         let elapsed = (now - self.changed_at).max(0.);
         use CursorShape::*;
@@ -252,7 +253,7 @@ impl Cursor {
                     elapsed,
                     self.duration,
                 );
-                ctx.request_repaint();
+                pacing::animate(ctx);
             } else {
                 self.from = None;
             }
@@ -266,9 +267,9 @@ impl Cursor {
         {
             if self.settings.smooth_blink {
                 opacity = 0.5 + 0.5 * ((elapsed / BLINK) as f32 * std::f32::consts::PI).cos();
-                ctx.request_repaint();
+                pacing::animate(ctx);
             } else {
-                ctx.request_repaint_after(Duration::from_secs_f64(BLINK - elapsed % BLINK));
+                pacing::after(ctx, Duration::from_secs_f64(BLINK - elapsed % BLINK));
                 if elapsed % (2. * BLINK) >= BLINK {
                     return;
                 }

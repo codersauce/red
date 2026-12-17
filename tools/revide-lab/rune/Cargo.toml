@@ -1,0 +1,12 @@
+[package]
+name = "revide-rune"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "../shared/build.rs"
+
+[workspace]
+
+[dependencies]
+# anomalyco/rune dev at a1724dc01d01bfcdf078fa5d7e5c535223f7d986.
+rune = { path = "../../../target/lab/rune-src/crates/rune", default-features = false, features = ["metal-backend", "text-full", "embedded-fonts"] }

@@ -1,0 +1,13 @@
+[package]
+name = "revide-gpui-current"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "../shared/build.rs"
+
+[workspace]
+
+[dependencies]
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "9648ef810bafe573d06cb14c0fa62754da44aa89", default-features = false }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "9648ef810bafe573d06cb14c0fa62754da44aa89", default-features = false, features = ["font-kit", "runtime_shaders"] }
+async-channel = "2"
