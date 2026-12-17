@@ -38,7 +38,7 @@ def elapsed(start, end):
 
 def cadence(case, rows, frames, painted_at):
     """Count distinct refreshed draws, not merely repeated presentations."""
-    if case not in ("move", "scroll", "fast"):
+    if case not in ("move", "scroll", "fast", "type", "paced"):
         return None, None, None
     # Use the display window of the measured inputs, excluding warmup and
     # the animation tail. Merged keys sharing a frame count just once.
@@ -178,6 +178,9 @@ def compare(path, label):
             case=case,
             groups=len(rows),
             display_sync=sync,
+            auto_completion="off" if records["AUTO_COMPLETION"] else "default",
+            strict_timer=int(bool(records["TIMER"])),
+            font_size=float(records["FONT_SIZE"][0][0]) if records["FONT_SIZE"] else None,
             fullscreen=int(bool(records["FULL"])),
             width=int(surface[0]),
             height=int(surface[1]),
@@ -205,6 +208,10 @@ def compare(path, label):
         for col in DIAGNOSTICS:
             values = [r[col] for r in rows if r.get(col) is not None]
             out[col + "_n"] = len(values)
+            if col == "render_to_display":
+                out["render_to_display_over_budget"] = (
+                    sum(ms > BUDGET_MS for ms in values) if values else None
+                )
             for p in (50, 95):
                 out[f"{col}_p{p}"] = round(pct(values, p), 3) if values else None
         out["painted_frames"], out["painted_fps"], out["frame_gap_p95"] = cadence(
@@ -259,6 +266,15 @@ def main():
         write(args.out, data)
 
     width = max(3, *map(len, labels))
+    disabled = dict.fromkeys(r["run"] for r in data if r["auto_completion"] == "off")
+    if disabled:
+        print("Automatic completion disabled for " + ", ".join(disabled))
+    strict = dict.fromkeys(r["run"] for r in data if r["strict_timer"])
+    if strict:
+        print("Strict input timer used for " + ", ".join(strict))
+    fonts = {r["run"]: r["font_size"] for r in data if r["font_size"] is not None}
+    for label, size in fonts.items():
+        print(f"{label} requested {size:g} point text")
     print(
         "Timings in ms, p50/p95. Gap measures dispatch intervals. Stale counts groups. Pending counts frames."
     )
@@ -281,15 +297,22 @@ def main():
 
     for r in data:
         if r["case"] in ("type", "paced"):
+            display = ""
+            if n := r["render_to_display_n"]:
+                display = (
+                    f"  {r['render_to_display_over_budget']}/{n} over budget "
+                    "after GPU completion alone"
+                )
             print(
                 f"{r['run']:<{width}}  {r['case']:<7}  "
                 f"{r['within_budget']}/{r['groups']} within {BUDGET_MS} ms  "
                 f"p95 {r['visible_p95']:.3f} ms  "
                 f"{r['width']}×{r['height']} {'full screen' if r['fullscreen'] else 'window'}"
+                f"{display}"
             )
 
     if any(r["painted_frames"] is not None for r in data):
-        print("Motion cadence of newly painted frames (excluding warmup and settling).")
+        print("Newly painted frames between the first and last measured results.")
     for r in data:
         if r["painted_fps"] is not None:
             print(

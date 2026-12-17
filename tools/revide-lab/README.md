@@ -60,6 +60,12 @@ python3 $lab/product.py --foreground --fixed-cadence --metal-timing --out "$resu
   time. The difference from `E` measures scheduling slip. Compare both
   dispatch-to-display and deadline-to-display. Keep older relative-delay
   runs separate.
+- `--strict-timer` implies `--fixed-cadence` and uses a strict dispatch
+  timer in the test process. It reduces wakeup jitter, especially when
+  simulating rapid scroll. A busy main thread can still delay dispatch.
+  Rebuild the probe before using this flag. Compare builds with the same
+  timer and check `due_to_dispatch`. The analyzer separates logs marked
+  `TIMER strict` from other fixed-deadline runs.
 - `--metal-timing` observes wgpu 25's separate render and present command
   buffers in the benchmark process. A `G` record contains the draw number,
   stage, commit time, GPU start and end timestamps, and completion callback
@@ -108,6 +114,15 @@ the grid size and the presentation path. Compare runs of the same size
 before attributing a change to the editor. Use `--no-vsync` only for a
 separate trial because it can cause tearing.
 
+Use `--font-size` to vary the grid while preserving the drawable size.
+The test passes the override to Revide in points, records `FONT_SIZE`,
+and pools each requested size separately. Omit it for the editor default.
+The following trial uses the strict timer, 24-point text and full screen.
+
+```fish
+python3 $lab/product.py --foreground --typing --strict-timer --metal-timing --fullscreen --no-vsync --font-size 24 --out "$results/full24" product-motion
+```
+
 To check repeatability, give `analyze.py` the logs from the same build.
 It pools samples from matching product workloads, sizes, timing modes,
 drawable counts and VSync settings. Use `compare.py` to inspect the
@@ -124,6 +139,27 @@ python3 $lab/compare.py --out "$results/repeats.csv" $logs
 start of command processing. With Metal timing, `dispatch_to_gpu_end` and
 `render_to_display` split the visible interval at the render command
 buffer's GPU end time. Compare their distributions separately.
+`render_to_display_over_budget` counts groups for which the wait after
+GPU completion alone exceeded 16.7 ms. Its denominator is
+`render_to_display_n`. A blank count means there were no valid samples.
+
+### Isolate cursor redraws
+
+Automatic completion can open a dialog on the first character of the
+typing script. A dialog hides the document navigation target that starts
+cursor motion. In that case, even `product-motion` can paint just once
+per edit. Use `--no-auto-completion` to disable automatic suggestions only
+in the temporary profile.
+
+```fish
+python3 $lab/product.py --foreground --typing --metal-timing --no-auto-completion --out "$results/trails" product-motion
+python3 $lab/compare.py "$results/typing/product-motion.log" "$results/trails/product-motion.log"
+```
+
+Use this pair to see whether the script exercises the cursor. The switch
+also changes completion work. For a performance comparison across builds,
+use the same setting in both. The log marks the override with
+`AUTO_COMPLETION off`. The analyzer pools the two settings separately.
 
 ### Compare presentation timing
 
@@ -153,12 +189,15 @@ The comparison also reports two independent measures of visual timing.
   The number can exceed the Metal drawable limit. Skipped submissions with
   no display timestamp are excluded.
 - `painted_frames`, `painted_fps` and `frame_gap_p95` cover the interval
-  between the first and last measured movement results. A fresh scene
-  paint can show the same editor revision at a new animation position.
-  Count distinct display timestamps backed by such paints. Exclude skipped
-  draws, presentations without a new paint, warmup and settling. FPS is
-  the number of gaps divided by their duration in seconds. This measures
-  frame delivery without comparing pixels.
+  between the first and last measured results for movement, scrolling
+  and typing. A fresh paint can show the same editor revision at a new
+  animation position. Count distinct display timestamps backed by such
+  paints. Exclude skipped draws, presentations without a new paint, warmup
+  and settling. FPS is the number of gaps divided by their duration in
+  seconds. This measures frame delivery without comparing pixels.
+  Typing includes idle gaps between characters. Compare frame counts
+  at the same input cadence and use `visible_p95` to check when edits
+  actually appeared.
 
 Run `python3 -B tools/revide-lab/test_compare.py` to check these joins
 without launching a window.

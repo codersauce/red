@@ -1,8 +1,18 @@
 # Revide frontend comparison
 
-The [latest typing results](#two-refresh-intervals-for-typing) compare the
-normal window and full screen with VSync on and off. The full-screen trials with
-VSync off measured 12.13 and 21.69 ms p95. The pooled result was 19.22 ms.
+The [strict-timer trials](#when-typing-meets-167-ms) met the **16.7 ms p95**
+target in five consecutive full-screen runs during rapid typing with VSync
+off. Both typing rates passed at 24 points. The default window still
+missed the target. Disabling VSync can cause tearing.
+
+The [command and display measurements](#command-processing-and-display-timing)
+show faster command processing with automatic completion enabled. The
+[cursor timing trials](#cursor-redraws-during-typing) reduced redraws during
+fast typing with automatic completion off.
+The [earlier presentation trials](#two-refresh-intervals-for-typing) compare
+the normal window and full screen with VSync on and off. The full-screen
+trials with VSync off measured 12.13 and 21.69 ms p95. The pooled result
+was 19.22 ms.
 The [Linux and Windows checks](#linux-and-windows-checks) also found an
 input routing issue on Linux and measured software rendering.
 
@@ -546,6 +556,222 @@ provides snapshots to plugins and publishes changed rows to Revide. The
 [grid](../crates/revide/src/grid.rs) checks [cached shapes](../crates/revide/src/grid/retained.rs)
 against the current row before drawing it. The [accessibility tree](../crates/revide/src/accessibility.rs)
 uses the current document text independently of the retained visual shapes.
+
+## Cursor redraws during typing
+
+Revide now asks for 60 Hz redraws when a short Insert-mode move interrupts
+an active Insert trail and the cursor head is already at its destination.
+The tail follows the same curve and duration with fewer intermediate
+samples. New edits paint as soon as they are ready. Isolated moves,
+moving cursor heads, scrolls and particle effects keep the 120 Hz timer.
+
+**This result applies when the document cursor animates.** In a headless
+replay with default completion, a dialog owned the cursor for all 240
+regular characters. Disabling automatic completion kept the document
+caret active for all 240. The [lab guide](../tools/revide-lab/README.md#isolate-cursor-redraws)
+explains how to check this distinction on the standard fixture.
+
+### Paired native measurements
+
+On the M5 Max, each workload ran twice in a 1120 × 740 window with motion
+and VSync on. A temporary probe alternated the original timer at
+`9887f406` and the new timer within each session. The second session
+reversed the order. Both disabled automatic completion. The Rust file
+had 10,000 lines and a live rust-analyzer. The other file had 100,000
+lines, a local incremental language server and a simulated streaming
+reply in Red's Agent pane.
+
+After ten warmups, each run sent 16 blocks of 15 characters at 40 ms
+intervals. Excluding the first four keys of each block gives 176 keys per
+timer per workload across both sessions. Times run from AppKit dispatch
+to the first matching Metal presentation. Each draw counts toward the
+latest key it contains, including subsequent paints of that revision.
+
+| Workload | Median ms | Pooled p95 ms | Draws | Keys with 2+ frames waiting | Keys within 16.7 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rust | 28.46 → 23.82 | 40.01 → 32.97 | 702 → 393 | 162 → 22 | 4 → 7 |
+| Agent streaming | 31.84 → 25.47 | 40.39 → 36.40 | 720 → 491 | 168 → 67 | 2 → 8 |
+
+- Draw counts fell in all 32 adjacent block pairs. Median latency fell
+  in 27. Mean application CPU time per key across complete blocks fell
+  from 8.26 to 6.47 ms for Rust and 9.48 to 7.78 ms during streaming.
+- The streaming p95 rose 0.46 ms in one session and fell 1.51 ms in the
+  other. The pooled p95 ranks all keys together. It can hide variation
+  between sessions. No measured character was lost or merged.
+- At 125 ms per character, the new timer applied to only one of 80
+  paced keys assigned to it. The runs show no reliable gain at this pace.
+- With the new timer, GPU completion to display alone exceeded 16.7 ms
+  for 141 of 176 Rust keys and 151 of 176 streaming keys.
+
+A separate experiment delayed background updates to share a trail redraw.
+Their publication-to-display p95 climbed from 27.23 to 41.25 ms. Revide
+continues to wake immediately for background updates.
+
+The standard mixed script verified all 509 commands with automatic
+completion enabled. Each regular key arrived with no earlier frames
+waiting and produced one new paint. Red published edits in 2.48 ms p95.
+Dispatch to GPU completion took 4.41 ms p95 and dispatch to display took
+26.85 ms p95. For 39 of 60 keys, the wait after GPU completion alone
+exceeded 16.7 ms. During rapid scroll, four of 60 steps had stale
+submissions and two first appeared in a later frame.
+
+## Command processing and display timing
+
+**Keep the editor changes and the standard Metal presentation path.**
+Revide spent less time processing commands in both paired native runs.
+The difference in visible latency between desktop sessions was much
+larger than the difference between implementations within a session.
+
+### Work inside Red
+
+- Plugin snapshots reuse the converted theme while its contents match.
+  Every publication still builds current buffer, viewport and cursor data.
+  In an allocation probe on the editor thread, median allocation and
+  reallocation calls per typed key fell from 4,038 to 1,614. Requested
+  bytes fell from 1.23 MB to 0.47 MB. The runtime retains one theme.
+- Buffer completion borrows words from rope chunks and joins words across
+  chunk boundaries. It can skip an ASCII span missing both cases of the
+  first letter. The scan still counts Unicode scalars, keeps the first
+  spelling of each word and searches the active document first. In the
+  existing `performance_hotspots buffer-completion` benchmark, the median
+  time per scan for a missing prefix fell from 701 to 87 µs. Each value
+  summarizes six runs of eight scans.
+
+The optimized headless editor ran eight workloads in A–B–B–A order
+against `9887f406`. Each run started in a fresh profile, typed 64 characters
+per line and excluded two warmup lines. The table shows median / p95
+milliseconds for the editor input call, excluding the UI and display.
+Burst times sum eight adjacent calls. Only the last row uses a language server.
+
+| Workload | Samples per build | Original | Revised |
+| --- | ---: | ---: | ---: |
+| Consecutive characters, 10,000 lines | 1,536 | 0.33 / 0.41 | 0.26 / 0.34 |
+| Code input, 100,000 lines | 768 | 0.34 / 0.99 | 0.26 / 0.93 |
+| Eight-key bursts every 75 ms | 80 | 9.96 / 15.84 | 7.27 / 11.30 |
+| Characters every 40 ms | 256 | 1.43 / 2.58 | 1.28 / 2.23 |
+| Characters every 40 ms with rust-analyzer | 256 | 2.61 / 4.39 | 2.15 / 3.56 |
+
+### What reached the screen
+
+Two sessions alternated the editor implementations in the same Revide
+window with rust-analyzer, automatic completion, motion and VSync on.
+Both used the cursor timer described above. The second session reversed
+the order. The same 15-key blocks and four settling keys left 176 regular
+keys per implementation. All 584 characters across both sessions were
+sent to the language server. The word scan ran during warmup. These
+steady typing results mostly exercise snapshot reuse.
+
+| Interval | Original median / p95 ms | Revised median / p95 ms |
+| --- | ---: | ---: |
+| Command processing alone | 1.80 / 2.46 | 1.54 / 2.19 |
+| AppKit dispatch to first matching presentation | 20.65 / 27.42 | 20.80 / 26.67 |
+
+Median command time fell in all 16 adjacent block pairs. Median time
+to display fell in nine. Only 43 of 176 revised keys met the 16.7 ms
+goal, versus 45 originally.
+Across all 240 regular keys in each session, the mean wait from GPU
+completion to the next observed screen update changed little, from
+4.17 to 4.03 ms. The wait from that update to presentation fell from
+15.35 to 10.21 ms. The display clock explains where the time changed.
+The traces do not identify the cause.
+
+Two more sessions compared four synchronized Metal submission methods
+with 88 scored keys each. Pooled p95 ranged from 30.28 to 31.94 ms.
+The fastest method differed between sessions. No presentation setting
+changed in Revide.
+
+The final 509-command check measured 15.74 ms median and 23.84 ms p95
+for typing. Ten rapid scroll steps first appeared with a newer step,
+up from two in the earlier run. In all ten cases the next key arrived
+before Red published the previous result. Future runs can use the
+[strict input timer](../tools/revide-lab/README.md#distinguish-gpu-work-from-display-waiting)
+to reduce driver jitter. These results used the original timer.
+
+### Offscreen cross-check
+
+The same editor-to-GPU benchmark ran in A–B–B–A then B–A–A–B order
+against `9887f406`. All 16,800 frames matched on shape and changed-row
+counts at the same sample index. Each entry below is the p95 of 400
+frames per build, including GPU completion and excluding presentation.
+
+| Grid | Typing p95 ms | Animated scrolling p95 ms |
+| --- | ---: | ---: |
+| 110 × 34 | 4.03 → 3.57 | 3.42 → 3.07 |
+| 178 × 51 at 2× | 4.33 → 4.34 | 3.89 → 3.67 |
+| 613 × 121 | 3.92 → 4.23 | 6.80 → 6.58 |
+
+The ultrawide typing median barely moved, from 3.38 to 3.40 ms.
+The first four runs suggested a scrolling slowdown there. Reversing
+the order did not reproduce it. The offscreen check cannot determine
+what caused the extra merged steps in the native window.
+
+## When typing meets 16.7 ms
+
+On 17 December 2026 the M5 Max ran the complete editor with motion,
+the strict input timer and two Metal drawables. Each run measured 240
+fast characters (40 ms apart) and 40 spaced characters (125 ms apart)
+after warmup. The endpoint is the first Metal presentation containing
+the edit. Automatic completion was enabled unless indicated.
+
+| Setup | Runs | Fast p95 ms | Spaced p95 ms |
+| --- | ---: | ---: | ---: |
+| Window, VSync on, 16 pt | 1 | 30.83 | 32.48 |
+| Window, VSync off, 16 pt | 1 | 25.48 | 24.10 |
+| Full screen, VSync on, 16 pt | 1 | 24.98 | 31.44 |
+| Full screen, VSync off, 16 pt | 5 | 14.955 | 18.34 |
+| Same, automatic completion off | 1 | 17.81 | 13.72 |
+| Full screen, VSync off, 24 pt | 2 | 12.72 | 14.85 |
+| Same, automatic completion off | 1 | 8.68 | 13.98 |
+| Same, rust-analyzer and automatic completion on | 1 | 11.53 | 13.77 |
+
+The screen supports variable refresh up to 120 Hz. The normal window
+was 1120 × 740 and full screen was 6144 × 2560. The standard fixture
+contains 10,000 single-line Rust functions with no language server.
+The rust-analyzer case used 1,000 functions over 10,000 lines. Red
+sent 292 change notifications. Each session verified every edit.
+
+- All five 16-point unsynchronized fast runs passed individually.
+  Their p95 values were 15.19, 14.83, 14.86, 13.40 and 15.57 ms.
+  Of 1,200 keys, 1,186 met the target. Pooled p95 from the intended
+  dispatch deadline was 15.33 ms. Spaced typing missed in every run.
+- With 24-point text, both rates passed in both standard sessions.
+  The grid fits fewer cells. Results with active trails and a language
+  server each come from a single additional run.
+- Waiting after GPU completion alone exceeded 16.7 ms for 148 of 240
+  fast keys in the default window and none of 1,200 in the five-run
+  series. These sessions do not establish which compositor path ran.
+
+To try the fastest measured setup, launch `revide --no-vsync --font-size 24`
+and enter native macOS full screen. Both options last for one launch.
+VSync stays on by default. See the [lab guide](../tools/revide-lab/README.md#measure-the-167-ms-typing-target).
+
+### Removing a redundant background fill
+
+The root editor now clears opaque BGRA8 and RGBA8 UNORM targets to
+the scene background. This eliminates one canvas-sized rectangle while
+typing. Scrolling keeps the moving layer fill and skips the four outer
+strips. Other formats and the settings viewport keep the explicit fill.
+Dark and light pixel comparisons with dithering matched at four scales.
+
+Two unsynchronized full-screen trials alternated the fill and clear in
+15-key blocks and reversed the order. Median submission to GPU completion
+fell from 1.23 to 0.95 ms and improved in all 16 adjacent block pairs.
+Median time to display improved in eight. The GPU saving alone cannot
+explain the much larger difference between presentation modes.
+
+Separate offscreen sessions showed a worse ultrawide p95 with the clear
+for typing (6.61 → 9.00 ms) and animated scroll (7.75 → 12.26 ms).
+Two sessions slowed down even before painting. A follow-up alternated
+the two methods within each session and reversed the order across
+sessions. At 400 matched samples per method, ultrawide p95 changed
+from 4.94 to 4.40 ms for typing and 7.67 to 7.60 ms for scrolling.
+The separate-session slowdown did not repeat.
+
+In a separate strict-timer run before the clear change, the mixed script
+verified all 509 commands. Rapid scrolling merged nine of 60 steps.
+Waits for drawables overlapped 85% of total deadline-to-dispatch delay
+during those steps. A more accurate input timer cannot preempt a main
+thread waiting on a drawable.
 
 ## Linux and Windows checks
 

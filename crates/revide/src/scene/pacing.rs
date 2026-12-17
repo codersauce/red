@@ -41,6 +41,13 @@ pub(crate) fn animate(ctx: &Context) {
     schedule(ctx, FRAME, true);
 }
 
+/// Sample short typing trails at 60 Hz so their redraws leave room for the
+/// next edit. Keep the final wake within the usual frame of the end time.
+pub(crate) fn typing_trail(ctx: &Context, remaining: f64) {
+    let interval = Duration::from_secs_f64(remaining).clamp(FRAME, FRAME * 2);
+    schedule(ctx, interval, true);
+}
+
 pub(crate) fn after(ctx: &Context, interval: Duration) {
     schedule(ctx, interval, false);
 }
@@ -74,6 +81,34 @@ fn delay(interval: Duration, elapsed: Duration, predicted: Duration) -> Duration
 mod tests {
     use super::*;
     use eframe::egui::{RawInput, ViewportId};
+
+    #[test]
+    fn typing_yields_to_faster_motion_and_finishes_on_time() {
+        let ctx = Context::default();
+        let scheduled = || {
+            ctx.data(|data| {
+                data.get_temp::<Option<Paint>>(paint_id())
+                    .flatten()
+                    .unwrap()
+                    .scheduled
+            })
+        };
+        let _ = ctx.run(Default::default(), |ctx| {
+            begin(ctx);
+            typing_trail(ctx, 0.04);
+            assert!(animating(ctx));
+            assert_eq!(scheduled(), FRAME * 2);
+            animate(ctx);
+            typing_trail(ctx, 0.04);
+            assert_eq!(scheduled(), FRAME);
+
+            begin(ctx);
+            typing_trail(ctx, 0.012);
+            assert_eq!(scheduled(), Duration::from_millis(12));
+            typing_trail(ctx, 0.001);
+            assert_eq!(scheduled(), FRAME);
+        });
+    }
 
     #[test]
     fn a_near_blink_deadline_is_not_motion() {

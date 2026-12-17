@@ -358,6 +358,9 @@ def run(
     metal_timing=False,
     typing=False,
     fullscreen=False,
+    no_auto_completion=False,
+    strict_timer=False,
+    font_size=None,
 ):
     if not name.startswith("product-"):
         raise ValueError("Use a product-... run name")
@@ -374,6 +377,7 @@ def run(
         (config / "config.toml").write_text(
             "disable_ai=true\nshow_whats_new=false\n[lsp]\nenabled=false\n"
             '[clipboard]\nenabled=false\n[updates]\nmode="off"\n'
+            + ("[completion]\nauto_trigger=false\n" if no_auto_completion else "")
         )
         (config / "revide.toml").write_text(
             'updates="off"\nremember_workspaces=false\n'
@@ -398,6 +402,9 @@ def run(
         if typing:
             env["LAB_TYPING"] = "1"
             fixed_cadence = True
+        if strict_timer:
+            env["LAB_STRICT_TIMER"] = "1"
+            fixed_cadence = True
         if fixed_cadence:
             env["LAB_FIXED_CADENCE"] = "1"
         if metal_timing:
@@ -405,10 +412,15 @@ def run(
         if smoke:
             env["LAB_SMOKE"] = "1"
         with path.open("x") as f:
+            if no_auto_completion:
+                print("AUTO_COMPLETION off", file=f)
             print(
                 f"BIN {EXE.stat().st_size} {time.monotonic():.9f}", file=f, flush=True
             )
             flags = [] if "motion" in name else ["--no-motion"]
+            if font_size is not None:
+                flags.extend(["--font-size", str(font_size)])
+                print("FONT_SIZE", font_size, file=f, flush=True)
             if no_vsync:
                 flags.append("--no-vsync")
             result = subprocess.run(
@@ -443,6 +455,7 @@ def run(
         and counts["END"]
         and (not fullscreen or any(line.startswith("FULL ") for line in lines))
         and (not fixed_cadence or counts["DUE"] == counts["E"])
+        and (not strict_timer or lines.count("TIMER strict") == 1)
         and (not metal_timing or (counts["render"] and counts["present"]))
         and counts["early"] + counts["fallback"] == counts["K"]
         and [int(seq) for seq, _ in routes] == list(range(1, counts["K"] + 1))
@@ -471,9 +484,24 @@ if __name__ == "__main__":
         help="Request unsynchronized presentation in the disposable app only (may cause tearing)",
     )
     parser.add_argument(
+        "--font-size",
+        type=float,
+        help="Override the editor font size in points for this test only",
+    )
+    parser.add_argument(
+        "--no-auto-completion",
+        action="store_true",
+        help="Keep the document caret active by disabling automatic completion in the test profile",
+    )
+    parser.add_argument(
         "--fixed-cadence",
         action="store_true",
         help="Schedule each input on a fixed timeline within its phase",
+    )
+    parser.add_argument(
+        "--strict-timer",
+        action="store_true",
+        help="Use a strict dispatch timer for the test driver. Implies --fixed-cadence",
     )
     parser.add_argument(
         "--metal-timing",
@@ -495,6 +523,8 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, default=TARGET / "lab/logs")
     parser.add_argument("names", nargs="*")
     opts = parser.parse_args()
+    if opts.font_size is not None and not 8 <= opts.font_size <= 64:
+        parser.error("--font-size must be between 8 and 64 points")
     if opts.names and not opts.foreground:
         parser.error(
             "Native runs take keyboard focus. Pass --foreground only when the desktop is free."
@@ -505,10 +535,12 @@ if __name__ == "__main__":
             build(src)
     if opts.names:
         opts.out.mkdir(exist_ok=True, parents=True)
-        if opts.fullscreen or opts.typing:
+        if opts.fullscreen or opts.typing or opts.strict_timer:
             binary = EXE.read_bytes()
-            if (opts.fullscreen and b"LAB_FULLSCREEN" not in binary) or (
-                opts.typing and b"LAB_TYPING" not in binary
+            if (
+                (opts.fullscreen and b"LAB_FULLSCREEN" not in binary)
+                or (opts.typing and b"LAB_TYPING" not in binary)
+                or (opts.strict_timer and b"LAB_STRICT_TIMER" not in binary)
             ):
                 parser.error("Rebuild the probe with --build to use this workload.")
         countdown(EXE, len(opts.names))
@@ -522,6 +554,9 @@ if __name__ == "__main__":
                 opts.metal_timing,
                 opts.typing,
                 opts.fullscreen,
+                no_auto_completion=opts.no_auto_completion,
+                strict_timer=opts.strict_timer,
+                font_size=opts.font_size,
             )
             for name in opts.names
         )

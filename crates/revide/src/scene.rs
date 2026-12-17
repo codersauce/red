@@ -25,6 +25,14 @@ struct Scroll {
     leaving: Vec<LinePatch>,
 }
 
+/// On normalized 8-bit surfaces egui and the render-pass clear both write
+/// gamma-encoded bytes. Other formats keep the explicit background fill.
+pub(super) fn clear_color(bg: Color32, format: wgpu::TextureFormat) -> Option<[f32; 4]> {
+    use wgpu::TextureFormat::{Bgra8Unorm, Rgba8Unorm};
+    (bg.is_opaque() && matches!(format, Bgra8Unorm | Rgba8Unorm))
+        .then(|| bg.to_normalized_gamma_f32())
+}
+
 /// The scrolling pane fills its own background. Keep a two-pixel overlap
 /// for antialiasing and use disjoint clips so split edges keep the original
 /// rounding even at fractional scale.
@@ -137,7 +145,15 @@ impl Scene {
     pub fn settle(&mut self) {
         self.scroll = None;
     }
-    pub fn paint(&mut self, p: &Painter, g: &Grid, lines: &[Option<LinePatch>]) {
+    /// Pass a surface format only when this scene owns the entire canvas.
+    /// The caller must use the returned color to clear the render target.
+    pub fn paint(
+        &mut self,
+        p: &Painter,
+        g: &Grid,
+        lines: &[Option<LinePatch>],
+        surface: Option<wgpu::TextureFormat>,
+    ) -> Option<[f32; 4]> {
         let offset = self.scroll.as_ref().map_or(0., |scroll| {
             let elapsed = p.ctx().input(|i| (i.time - scroll.started).max(0.) as f32);
             scroll.distance * g.cell.y * (-elapsed * 32.).exp()
@@ -161,7 +177,12 @@ impl Scene {
                 g.cell * vec2(v.size.0 as f32, v.size.1 as f32),
             )
         });
-        paint_background(p, bg, covered);
+        let clear = surface
+            .filter(|_| p.opacity() == 1.)
+            .and_then(|format| clear_color(bg, format));
+        if clear.is_none() {
+            paint_background(p, bg, covered);
+        }
         g.paint_lines_behind(
             p,
             lines.iter().flatten().map(|line| (line, 0.)),
@@ -169,7 +190,9 @@ impl Scene {
             Some(bg),
             (!std::mem::take(&mut self.viewport_moved)).then_some(&mut self.ink),
         );
-        let Some(scene) = &self.current else { return };
+        let Some(scene) = &self.current else {
+            return clear;
+        };
         for image in &scene.images {
             let pos = g.pos(image.origin.0.into(), image.origin.1.into());
             let size = g.cell * vec2(image.size.0.into(), image.size.1.into());
@@ -219,6 +242,7 @@ impl Scene {
             );
             pacing::animate(p.ctx());
         }
+        clear
     }
     pub fn accessibility(&mut self, ctx: &Context, grid: &Grid, lines: &[Option<LinePatch>]) {
         if let Some(scene) = &self.current {
@@ -226,6 +250,22 @@ impl Scene {
         }
     }
 }
+#[test]
+fn only_opaque_gamma_encoded_backgrounds_can_replace_the_clear() {
+    use wgpu::TextureFormat::*;
+    let color = Color32::from_rgb(23, 47, 89);
+    for format in [Bgra8Unorm, Rgba8Unorm] {
+        assert_eq!(
+            clear_color(color, format),
+            Some(color.to_normalized_gamma_f32())
+        );
+        assert_eq!(clear_color(Color32::TRANSPARENT, format), None);
+    }
+    for format in [Bgra8UnormSrgb, Rgba8UnormSrgb, Rgba16Float] {
+        assert_eq!(clear_color(color, format), None);
+    }
+}
+
 #[test]
 fn only_opaque_scrolling_layers_can_cover_the_background() {
     let ctx = Context::default();
@@ -307,7 +347,7 @@ fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
         ctx.begin_pass(Default::default());
         scene.update(&ctx, presentation(to), &lines, true);
         let painter = ctx.layer_painter(LayerId::background());
-        scene.paint(&painter, &grid, &lines);
+        scene.paint(&painter, &grid, &lines, None);
         let mut base = String::new();
         let mut moving = 0;
         let mut fills = 0;
@@ -336,7 +376,7 @@ fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
             time: Some(1.),
             ..Default::default()
         });
-        scene.paint(&painter, &grid, &lines);
+        scene.paint(&painter, &grid, &lines, None);
         let rest = ctx.end_pass();
         assert!(scene.scroll.is_none());
         assert!(rest
