@@ -7,6 +7,9 @@ missed the target. Disabling VSync can cause tearing.
 The [windowed compositor trace](#following-a-frame-through-windowserver)
 links these waits to desktop frames queued by macOS. Revide itself rarely
 had an earlier draw awaiting display while typing in this workload.
+The [same-window comparison](#edits-and-a-metal-marker-in-the-same-window)
+found similar display waits with a minimal Metal renderer. A bounded
+redraw delay reduced input blocking during rapid keyboard scrolling.
 
 The [command and display measurements](#command-processing-and-display-timing)
 show faster command processing with automatic completion enabled. The
@@ -882,6 +885,61 @@ Recording can change scheduling. A third trace with an error in the
 Core Animation Commits instrument was excluded. The results explain
 the timing on this desktop and support keeping the windowed renderer
 unchanged. They do not identify why macOS selected each swap time.
+
+### Edits and a Metal marker in the same window
+
+Two runs at `4e5ae77b` alternated Revide edits with separate events
+that advanced a small bar directly through Metal. Both paths used the
+same 1120 × 740 window, Metal surface, VSync and 40 ms input schedule.
+The marker used one command buffer, a separate GPU queue and no editor
+work. The second session swapped the block assignments. After five
+settling events per block, 400 events per path remained.
+
+| Path | Dispatch to GPU end median | GPU end to display p95 | Visible p95 | Within 16.7 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Revide edit | 2.65 ms | 25.56 ms | 28.92 ms | 70/400 |
+| Metal marker | 0.59 ms | 25.32 ms | 26.13 ms | 76/400 |
+
+With regular observed update intervals, 4 of 398 edits and 1 of 399
+markers appeared on the first refresh after GPU completion. Matching
+the time until the next refresh within 0.5 ms yielded 280 pairs.
+The marker needed fewer refreshes in 39, the same number in 173
+and more in 68. This controlled test gives little reason to replace
+the renderer to reduce windowed presentation latency on this desktop.
+
+### Let the event loop accept rapid scroll input
+
+On a synchronized macOS window, an editor paint can block the main
+thread waiting for a drawable. After a root paint longer than one
+120 Hz interval, Revide can defer another redraw during continued
+Normal-mode scrolling in the same document. It requires repeated
+identical character keys and a pending scroll in the same direction.
+Both the key repeat and the slow paint must be recent. The event loop
+stays available to input. The retry targets 8 ms after the last draw.
+A newer key can extend that target up to 12 ms after that draw.
+An early trial triggered after 3 ms paints and lost up to 12 fps.
+
+Two sessions alternated the original scheduler and the revised one,
+then reversed assignments. Each of 16 blocks had four steady steps
+and 70 rapid steps at 8 ms intervals. Excluding the first ten rapid
+steps per block left 960 scored steps per policy. Results are pooled.
+
+| Rapid navigation | Original | Revised |
+| --- | ---: | ---: |
+| Wall time acquiring drawables | 58.8% | 42.6% |
+| Median dispatch delay | 2.49 ms | 0.30 ms |
+| Deadline to display p95 | 42.44 ms | 39.40 ms |
+| Dispatch to display p95 | 39.43 ms | 38.00 ms |
+| Steps with a stale submission | 44 | 31 |
+| Steps first shown with a later step | 91 | 100 |
+| Fresh frames per second | 114.0 | 112.1 |
+
+The dispatch median and acquisition share each fell in 14 of 16
+neighboring block pairs. Deadline-to-display p95 fell in nine.
+Every command passed the position checks. The retry never triggered
+during steady navigation. The final 509-command mixed script passed
+all state checks. Fast scrolling merged seven of 60 steps. Windowed
+typing remained above target at 28.56 ms p95.
 
 ## Linux and Windows checks
 

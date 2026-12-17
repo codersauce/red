@@ -64,6 +64,15 @@ pub struct Frame {
     pub exit: Option<Exit>,
 }
 impl Frame {
+    fn has_notification(&self) -> bool {
+        self.check_updates
+            || self.restart_blocked
+            || self.settings.is_some()
+            || self.error.is_some()
+            || self.failed_open.is_some()
+            || self.exit.is_some()
+    }
+
     // The UI atomically takes all pending rows. Only the first unread
     // revision needs to wake the renderer.
     fn merge(&mut self, delta: RenderDelta, base: Option<u64>) -> bool {
@@ -108,13 +117,27 @@ impl Bridge {
     /// A busy writer or any non-frame notification takes priority.
     pub fn can_yield_animation(&self, sent: Instant) -> bool {
         self.frame.try_lock().is_ok_and(|frame| {
-            frame.published.is_none_or(|at| at < sent)
-                && frame.settings.is_none()
-                && frame.error.is_none()
-                && frame.exit.is_none()
-                && !frame.check_updates
-                && !frame.restart_blocked
+            frame.published.is_none_or(|at| at < sent) && !frame.has_notification()
         })
+    }
+
+    /// Inspect without consuming the rows or waiting for a writer. A snapshot
+    /// or broken chain of incremental updates must reach the UI promptly.
+    pub(crate) fn scroll_published(
+        &self,
+        scene: &crate::scene::Scene,
+        retained: Option<u64>,
+    ) -> Option<Instant> {
+        let base = retained?;
+        let frame = self.frame.try_lock().ok()?;
+        if frame.base_revision != Some(base)
+            || frame.revision? < base
+            || frame.has_notification()
+            || !scene.continues_scroll(frame.scene.as_ref()?)
+        {
+            return None;
+        }
+        frame.published
     }
 
     pub fn take(&self) -> Frame {
@@ -659,6 +682,35 @@ mod tests {
         assert!(!bridge.can_yield_animation(sent));
         assert!(bridge.take().check_updates);
         assert!(bridge.can_yield_animation(sent));
+    }
+
+    #[test]
+    fn scroll_retry_requires_an_uninterrupted_frame_chain_and_document_motion() {
+        use crate::scene::{document_at, Scene};
+        let (bridge, _rx) = Bridge::test_channel(1);
+        let buffer = red::buffer::Buffer::new(None, String::new()).id();
+        let mut scene = Scene::default();
+        let ctx = egui::Context::default();
+        scene.update(&ctx, document_at(buffer, 0), &[], false);
+        scene.update(&ctx, document_at(buffer, 1), &[], true);
+        let published = Instant::now();
+        let mut frame = bridge.frame.lock().unwrap();
+        frame.revision = Some(6);
+        frame.base_revision = Some(4);
+        frame.scene = Some(document_at(buffer, 2));
+        frame.published = Some(published);
+        let eligible = || bridge.scroll_published(&scene, Some(4));
+        assert_eq!(eligible(), None);
+        drop(frame);
+        assert_eq!(eligible(), Some(published));
+        assert_eq!(bridge.scroll_published(&scene, Some(5)), None);
+        bridge.frame.lock().unwrap().check_updates = true;
+        assert_eq!(eligible(), None);
+        bridge.frame.lock().unwrap().check_updates = false;
+        bridge.frame.lock().unwrap().base_revision = None;
+        assert_eq!(eligible(), None);
+        assert_eq!(bridge.scroll_published(&scene, None), None);
+        assert_eq!(bridge.take().published, Some(published));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 // Aim for one sample per 120 Hz refresh. Slower displays keep their vsync.
 // The timer runs from the start of the root update, including time spent
 // preparing the grid and cursor, so they share one deadline.
-const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 120);
+pub(crate) const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 120);
 
 #[derive(Clone, Copy)]
 struct Paint {
