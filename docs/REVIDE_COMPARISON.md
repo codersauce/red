@@ -4,8 +4,9 @@ The [strict-timer trials](#when-typing-meets-167-ms) met the **16.7 ms p95**
 target in five consecutive full-screen runs during rapid typing with VSync
 off. Both typing rates passed at 24 points. The default window still
 missed the target. Disabling VSync can cause tearing.
-In the [windowed follow-up](#windowed-presentation-with-vsync), delays
-persisted without an earlier Revide frame waiting for display.
+The [windowed compositor trace](#following-a-frame-through-windowserver)
+links these waits to desktop frames queued by macOS. Revide itself rarely
+had an earlier draw awaiting display while typing in this workload.
 
 The [command and display measurements](#command-processing-and-display-timing)
 show faster command processing with automatic completion enabled. The
@@ -835,6 +836,52 @@ To repeat the queue check on ordinary runs, use the
 [Metal timing diagnostics](../tools/revide-lab/README.md#measure-the-167-ms-typing-target).
 `render_to_display_no_pending` reports the post-GPU wait for inputs
 with no earlier Revide drawable pending at dispatch.
+
+### Following a frame through WindowServer
+
+**The desktop queue and Revide's queue are different.** In two windowed
+runs at `6b07f29c`, only one of 480 fast keys had a Revide frame pending
+at dispatch. When macOS queued the desktop frame containing the edit,
+an older desktop swap was still ahead for 168 keys. All 168 missed
+16.7 ms. In 157 cases, WindowServer had both completed its command
+buffer and queued the new frame before the older swap occurred.
+This does not establish that Revide could replace that older frame.
+
+| Desktop state when queued | Fast keys | Within 16.7 ms | Median queue to swap | Visible p95 |
+| --- | ---: | ---: | ---: | ---: |
+| An earlier swap stayed ahead | 168 | 0 | 11.69 ms | 25.79 ms |
+| None ahead, swap ≥ one refresh past its target | 112 | 3 | 10.79 ms | 32.35 ms |
+| None ahead, swap < one refresh past its target | 200 | 144 | 4.06 ms | 23.52 ms |
+
+The first two groups account for 277 of 333 fast misses. Every frame
+in the second group entered the queue less than 2 ms before the
+desktop's desired presentation time or after it. The same was true
+of 22 frames in the last group. This pattern is retrospective and
+does not define a scheduling deadline for the application.
+
+Fast typing averaged 19.27 ms from input to display. The consecutive
+intervals averaged 2.29 ms through Revide GPU completion, 7.03 ms up
+to the WindowServer commit, 1.74 ms from commit to desktop queue and
+8.21 ms until swap. The WindowServer completion signal sometimes
+arrived after queueing, so adding its duration would double-count
+overlapping work. Pooled p95 was 26.26 ms for fast typing and
+24.74 ms for spaced typing. No scored edit merged or had a stale draw.
+
+Xcode Instruments 27.3 recorded Metal System Trace, Core Animation
+Server and Points of Interest on macOS 27.2.1. The probe used the
+default 1120 × 740 window, motion, VSync and automatic completion.
+There was no language server, agent or custom backdrop. In each
+session, 300 draw signposts aligned the clocks. Each of the 560
+scored edits matched one desktop swap within 0.34 µs and one
+WindowServer command buffer reading the app surface and writing the
+swapped desktop surface. Queue and swap IDs and framebuffer index
+had to agree. Surface IDs can be reused, so the join also checked
+submission and presentation times.
+
+Recording can change scheduling. A third trace with an error in the
+Core Animation Commits instrument was excluded. The results explain
+the timing on this desktop and support keeping the windowed renderer
+unchanged. They do not identify why macOS selected each swap time.
 
 ## Linux and Windows checks
 
