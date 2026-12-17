@@ -143,6 +143,13 @@ buffer's GPU end time. Compare their distributions separately.
 GPU completion alone exceeded 16.7 ms. Its denominator is
 `render_to_display_n`. A blank count means there were no valid samples.
 
+To check whether long waits also occur without an earlier Revide draw
+awaiting display at dispatch, inspect `render_to_display_no_pending`.
+It reports the same percentiles, valid sample count and over-budget
+count for groups with `pending_at_dispatch` equal to zero. The count
+excludes skipped draws and cannot measure other windows' work or
+older scenes submitted after dispatch. Check stale submissions separately.
+
 ### Isolate cursor redraws
 
 Automatic completion can open a dialog on the first character of the

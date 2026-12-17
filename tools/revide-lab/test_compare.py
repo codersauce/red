@@ -60,6 +60,9 @@ G 1 render 1.015 1.016 1.017 1.018
         self.assertEqual(row["dispatch_to_gpu_end_p50"], 7.0)
         self.assertEqual(row["render_to_display_p50"], 23.0)
         self.assertEqual(row["render_to_display_over_budget"], 1)
+        self.assertEqual(row["render_to_display_no_pending_n"], 1)
+        self.assertEqual(row["render_to_display_no_pending_p95"], 23.0)
+        self.assertEqual(row["render_to_display_no_pending_over_budget"], 1)
         self.assertEqual(row["present_to_display_p50"], 22.0)
         self.assertIsNone(row["present_gpu_p50"])
         self.assertEqual(row["pending_at_dispatch_p50"], 0)
@@ -141,6 +144,7 @@ P 2 0 1.009 1.030
 P 1 0 1.006 1.020
 P 0 0 1.003 1.010
 P 3 1 1.016 1.040
+G 3 render 1.015 1.016 1.017 1.018
 """
         event = dict(
             seq=1,
@@ -159,6 +163,10 @@ P 3 1 1.016 1.040
         # Draw 0 displayed exactly at dispatch. Draw 3 was submitted later.
         self.assertEqual(rows[0]["pending_at_dispatch_p50"], 2)
         self.assertEqual(rows[0]["pending_at_dispatch_p95"], 2)
+        self.assertEqual(rows[0]["render_to_display_over_budget"], 1)
+        self.assertEqual(rows[0]["render_to_display_no_pending_n"], 0)
+        self.assertIsNone(rows[0]["render_to_display_no_pending_p95"])
+        self.assertIsNone(rows[0]["render_to_display_no_pending_over_budget"])
 
     def test_last_movement_can_share_a_frame_with_the_next_phase(self):
         rows = [dict(seq=2, presented=1.020), dict(seq=3, presented=1.040)]
@@ -328,6 +336,7 @@ P 3 1 1.016 1.040
         self.assertEqual(row["within_budget"], 0)
         self.assertEqual(row["render_to_display_n"], 1)
         self.assertEqual(row["render_to_display_over_budget"], 0)
+        self.assertEqual(row["render_to_display_no_pending_over_budget"], 0)
 
     def test_missing_ambiguous_and_invalid_samples(self):
         good = "G 1 render 1.015 1.016 1.017 1.018\n"
@@ -342,6 +351,8 @@ P 3 1 1.016 1.040
                 self.assertEqual(row["dispatch_to_gpu_end_n"], 0)
                 self.assertEqual(row["render_to_display_n"], 0)
                 self.assertIsNone(row["render_to_display_over_budget"])
+                self.assertEqual(row["render_to_display_no_pending_n"], 0)
+                self.assertIsNone(row["render_to_display_no_pending_over_budget"])
                 self.assertIsNone(row["render_to_display_p95"])
                 self.assertIsNone(row["due_to_dispatch_p50"])
 

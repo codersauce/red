@@ -4,6 +4,8 @@ The [strict-timer trials](#when-typing-meets-167-ms) met the **16.7 ms p95**
 target in five consecutive full-screen runs during rapid typing with VSync
 off. Both typing rates passed at 24 points. The default window still
 missed the target. Disabling VSync can cause tearing.
+In the [windowed follow-up](#windowed-presentation-with-vsync), delays
+persisted without an earlier Revide frame waiting for display.
 
 The [command and display measurements](#command-processing-and-display-timing)
 show faster command processing with automatic completion enabled. The
@@ -772,6 +774,67 @@ verified all 509 commands. Rapid scrolling merged nine of 60 steps.
 Waits for drawables overlapped 85% of total deadline-to-dispatch delay
 during those steps. A more accurate input timer cannot preempt a main
 thread waiting on a drawable.
+
+## Windowed presentation with VSync
+
+**Keep the existing window and Metal layer.** None of the tested windowed
+configurations met 16.7 ms p95. On the ordinary desktop, the existing
+renderer finished GPU work in 4.89 ms p95. The subsequent wait alone
+exceeded 16.7 ms for 71 of 120 edits. No earlier Revide frame was waiting
+for display at dispatch.
+
+Eight sessions at `5559dea4` ran on the same 120 Hz M5 Max desktop with
+the strict timer, motion and default completion. The 10,000-line Rust
+fixture had no language server or agent activity. All 2,344 commands
+passed state checks. All 1,456 scored results matched the independent
+screen clock within 0.05 ms. None had a pending draw at dispatch, a stale
+submission or a merged edit.
+
+### Desktop activity and Metal layer placement
+
+The normal 1120 × 740 window draws through a Metal sublayer. In two
+disposable test processes, the view instead used Metal as its
+[backing layer](https://developer.apple.com/documentation/metal/creating-a-custom-metal-view).
+The four launches ran in sublayer, backing, backing, sublayer order.
+Each session used the regular desktop and an opaque backdrop, either
+still or with a small animated bar. The backdrop covered the usable
+area behind the editor on the same display. Each condition appeared in
+four blocks of 20 fast keys. We excluded the first five keys per block
+and reversed the block order for the second session of each layer.
+
+| Metal layer | Backdrop | Visible median / p95 ms | Within 16.7 ms | GPU end to display p95 ms |
+| --- | --- | ---: | ---: | ---: |
+| Sublayer | Desktop | 21.23 / 27.98 | 32/120 | 24.12 |
+| Sublayer | Still | 17.57 / 25.30 | 50/120 | 22.81 |
+| Sublayer | Animated | 20.68 / 25.49 | 20/120 | 22.63 |
+| Backing | Desktop | 18.01 / 26.91 | 51/120 | 23.61 |
+| Backing | Still | 14.96 / 22.81 | 83/120 | 19.40 |
+| Backing | Animated | 18.73 / 26.19 | 42/120 | 22.67 |
+
+The still backdrop had the lowest median in each session. To compare
+similar points in the refresh cycle, we matched edits from neighboring
+blocks with regular screen updates and at most 0.5 ms difference in
+time from GPU completion to the next observed update. Across 117 pairs,
+the animated backdrop added 2.21 ms on average after that first update.
+Matching within 0.25 or 1 ms gave 2.58 or 2.22 ms. This analysis covers
+a subset of edits. It cannot identify the internal compositor policy.
+Layer placement changed between launches, so its effect is harder to
+separate from desktop variation.
+
+### Opacity and window size
+
+- The window and Metal sublayer were already opaque. Marking the parent
+  layer opaque increased pooled visible p95 from 29.54 to 30.55 ms
+  across two sessions with opposite orders and 176 keys per setting.
+- Maximizing the window to 6144 × 2498 raised the median from 20.26
+  to 25.58 ms. Holding the grid at 110 × 34 in a second session
+  raised it from 20.45 to 22.51 ms. Each size contributed 96 keys
+  per session. The intervals around resizes were excluded.
+
+To repeat the queue check on ordinary runs, use the
+[Metal timing diagnostics](../tools/revide-lab/README.md#measure-the-167-ms-typing-target).
+`render_to_display_no_pending` reports the post-GPU wait for inputs
+with no earlier Revide drawable pending at dispatch.
 
 ## Linux and Windows checks
 

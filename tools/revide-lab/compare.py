@@ -22,6 +22,7 @@ DIAGNOSTICS = (
     "render_queue",
     "render_gpu",
     "render_to_display",
+    "render_to_display_no_pending",
     "present_complete",
     "present_queue",
     "present_gpu",
@@ -168,6 +169,8 @@ def compare(path, label):
             row[kind + "_to_display"] = elapsed(gpu_end, displayed)
             if kind == "render" and gpu_end <= displayed:
                 row["dispatch_to_gpu_end"] = elapsed(t, gpu_end)
+                if row["pending_at_dispatch"] == 0 and t <= gpu_end:
+                    row["render_to_display_no_pending"] = row["render_to_display"]
         cases[row["case"]].append(row)
 
     summaries = []
@@ -208,8 +211,8 @@ def compare(path, label):
         for col in DIAGNOSTICS:
             values = [r[col] for r in rows if r.get(col) is not None]
             out[col + "_n"] = len(values)
-            if col == "render_to_display":
-                out["render_to_display_over_budget"] = (
+            if col in ("render_to_display", "render_to_display_no_pending"):
+                out[col + "_over_budget"] = (
                     sum(ms > BUDGET_MS for ms in values) if values else None
                 )
             for p in (50, 95):
@@ -323,7 +326,7 @@ def main():
     if any(r[c + "_n"] for r in data for c in DIAGNOSTICS if c != "ready_to_ui"):
         print("Diagnostics in ms (p50/p95, valid groups). Missing intervals omitted.")
         for r in data:
-            for columns in (DIAGNOSTICS[:5], DIAGNOSTICS[5:9], DIAGNOSTICS[9:]):
+            for columns in (DIAGNOSTICS[:5], DIAGNOSTICS[5:10], DIAGNOSTICS[10:]):
                 values = [
                     f"{c} {r[c+'_p50']:.3f}/{r[c+'_p95']:.3f} ({r[c+'_n']})"
                     for c in columns
