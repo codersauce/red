@@ -15018,7 +15018,7 @@ mod tests {
         let symbol_request_id = symbol_request_id.expect("expected symbol request");
         assert_eq!(symbol_request_count, 1);
 
-        let symbols = (0..1_000)
+        let mut symbols = (0..1_000)
             .map(|index| {
                 let (id, name, parent_id, depth, start_line, end_line) = if index == 905 {
                     (
@@ -15066,6 +15066,7 @@ mod tests {
                 })
             })
             .collect::<Vec<_>>();
+        symbols[906]["range"]["end"] = serde_json::json!({"line": 906, "character": 6});
         runtime
             .resolve_request(
                 symbol_request_id,
@@ -15102,6 +15103,35 @@ mod tests {
             }
         }
         assert!(saw_outer && saw_inner);
+
+        // The same outline serves both splits. Moving across an exclusive
+        // UTF-16 boundary on one line must still change the active symbol.
+        for (line, character, expected) in [
+            (906, 6, "symbol:root:905:outer"),
+            (906, 5, "symbol:root:905:outer:0:inner"),
+            (922, 1, "symbol:symbol-922"),
+            (906, 1, "symbol:root:905:outer:0:inner"),
+        ] {
+            runtime
+                .notify(
+                    "cursor:moved",
+                    serde_json::json!({
+                        "window_id": 7, "x": 1, "y": line, "lsp_character": character
+                    }),
+                )
+                .await
+                .unwrap();
+            let Some(PluginRequest::UpdateWindowBar {
+                window_id,
+                segments,
+                ..
+            }) = ACTION_DISPATCHER.try_recv_request()
+            else {
+                panic!("missing breadcrumb update at {line}:{character}");
+            };
+            assert_eq!(window_id, 7);
+            assert_eq!(segments.last().unwrap().id.as_deref(), Some(expected));
+        }
 
         runtime
             .notify(

@@ -87,20 +87,36 @@ fn bytecount_newlines(text: &str) -> usize {
     text.as_bytes().iter().filter(|&&b| b == b'\n').count()
 }
 
+/// Count the bytes in a quoted JSON string without allocating a second copy.
+/// Charging every byte as a six-byte escape rejects ordinary didOpen messages
+/// once the source file reaches about one sixth of the pending byte limit.
+fn json_string_size(text: &str) -> usize {
+    if text.len() >= MAX_PENDING_LSP_BYTES {
+        return usize::MAX;
+    }
+    text.bytes().fold(2, |size, byte| {
+        size + match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        }
+    })
+}
+
 fn json_value_size(value: &Value) -> usize {
     match value {
         Value::Null => 4,
         Value::Bool(_) => 5,
         Value::Number(_) => 32,
-        Value::String(value) => value.len().saturating_mul(6).saturating_add(2),
+        Value::String(value) => json_string_size(value),
         Value::Array(values) => values.iter().fold(2usize, |size, value| {
             size.saturating_add(json_value_size(value))
                 .saturating_add(1)
         }),
         Value::Object(values) => values.iter().fold(2usize, |size, (key, value)| {
-            size.saturating_add(key.len().saturating_mul(6))
+            size.saturating_add(json_string_size(key))
                 .saturating_add(json_value_size(value))
-                .saturating_add(4)
+                .saturating_add(2)
         }),
     }
 }
@@ -3733,6 +3749,50 @@ mod test {
             panic!("expected didChange notification");
         };
         assert_eq!(notification.params["contentChanges"][0]["text"], "latest");
+    }
+
+    #[test]
+    fn queued_text_accounts_for_json_escapes_and_non_ascii_bytes() {
+        let mut text: String = (0..=127).map(char::from).collect();
+        text.push_str("Olá 東京 👋");
+        let value = Value::String(text);
+        assert_eq!(
+            json_value_size(&value),
+            serde_json::to_vec(&value).unwrap().len()
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_large_document_fits_but_escaped_text_still_counts_toward_the_limit() {
+        let (request_tx, _requests) = mpsc::channel(1);
+        let (_responses, response_rx) = mpsc::channel(1);
+        let mut client = RealLspClient::with_test_channels(
+            request_tx,
+            response_rx,
+            default_language_servers().remove("rust").unwrap(),
+            std::env::current_dir().unwrap(),
+        );
+        client.initialized = false;
+        let size = MAX_PENDING_LSP_BYTES / 6 + 1;
+        let text = "x".repeat(size);
+        client.did_open("/tmp/large.rs", &text).await.unwrap();
+        let [OutboundMessage::Notification(open)] = client.pending_messages.as_slice() else {
+            panic!("expected one queued notification")
+        };
+        assert_eq!(open.method, "textDocument/didOpen");
+        assert!(open.params["textDocument"]["text"] == text);
+        assert!(client.pending_message_bytes >= notification_body(open).unwrap().len());
+
+        // This message fits on its own, but each NUL needs six bytes in JSON.
+        let change = json!({ "text": "\0".repeat(MAX_PENDING_LSP_BYTES / 7) });
+        assert!(json_value_size(&change) < MAX_PENDING_LSP_BYTES);
+        let error = client
+            .send_notification("textDocument/didChange", change, false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("pending queue exceeded"));
+        assert!(client.pending_messages.is_empty());
+        assert_eq!(client.pending_message_bytes, 0);
     }
 
     #[test]
