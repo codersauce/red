@@ -12,9 +12,10 @@ use crate::{
     cursor::Cursor,
     effects::{CursorSettings, Effect},
     grid::{self, Grid},
-    scene::Scene,
+    scene::{paint_background, Scene},
 };
 use eframe::{egui, egui_wgpu};
+use egui::{ClippedPrimitive, TexturesDelta};
 use red::{
     buffer::Buffer,
     config::Config,
@@ -52,20 +53,19 @@ fn editor_to_gpu() {
 
 async fn measure() -> anyhow::Result<()> {
     let profile_csv = std::env::var_os("REVIDE_PROFILE_CSV");
-    let large =
-        profile_csv.is_some() && std::env::var("REVIDE_PROFILE_LARGE").as_deref() == Ok("1");
-    let ultrawide =
-        profile_csv.is_some() && std::env::var("REVIDE_PROFILE_ULTRAWIDE").as_deref() == Ok("1");
+    let enabled = |name| std::env::var(name).as_deref() == Ok("1");
+    let large = profile_csv.is_some() && enabled("REVIDE_PROFILE_LARGE");
+    let ultrawide = profile_csv.is_some() && enabled("REVIDE_PROFILE_ULTRAWIDE");
     let start = Instant::now();
     let instance = wgpu::Instance::default();
     let adapter = instance.request_adapter(&Default::default()).await?;
     let (device, queue) = adapter.request_device(&Default::default()).await?;
-    let format = if std::env::var("REVIDE_PIXEL_RGBA").as_deref() == Ok("1") {
+    let format = if enabled("REVIDE_PIXEL_RGBA") {
         wgpu::TextureFormat::Rgba8Unorm
     } else {
         wgpu::TextureFormat::Bgra8Unorm
     };
-    let target = (std::env::var("REVIDE_PROFILE_RECT").as_deref() != Ok("1")).then_some(format);
+    let target = (!enabled("REVIDE_PROFILE_RECT")).then_some(format);
     // Pixel checks use eframe's default dithering. Preserve the existing
     // offscreen timing configuration for historical CSV comparisons.
     let mut renderer = egui_wgpu::Renderer::new(&device, format, None, 1, profile_csv.is_none());
@@ -155,51 +155,42 @@ async fn measure() -> anyhow::Result<()> {
         let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
         (output.textures_delta, shapes, clear)
     };
-    let mut submit = |delta: egui::TexturesDelta,
-                      shapes: &[egui::ClippedPrimitive],
-                      clear: Option<[f32; 4]>|
-     -> anyhow::Result<_> {
-        let screen = egui_wgpu::ScreenDescriptor {
-            pixels_per_point: ctx.pixels_per_point(),
-            ..screen
+    let mut submit =
+        |delta: TexturesDelta, shapes: &[ClippedPrimitive], clear: Option<[f32; 4]>| {
+            let [r, g, b, a] = clear.unwrap_or([0., 0., 0., 1.]).map(f64::from);
+            let screen = egui_wgpu::ScreenDescriptor {
+                pixels_per_point: ctx.pixels_per_point(),
+                ..screen
+            };
+            for (id, image) in delta.set {
+                renderer.update_texture(&device, &queue, id, &image);
+            }
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let buffers = renderer.update_buffers(&device, &queue, &mut encoder, shapes, &screen);
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            renderer.render(&mut pass, shapes, &screen);
+            drop(pass);
+            queue.submit(buffers.into_iter().chain([encoder.finish()]));
+            let waiting = Instant::now();
+            device.poll(wgpu::PollType::Wait)?;
+            let wait = waiting.elapsed();
+            for id in delta.free {
+                renderer.free_texture(&id);
+            }
+            Ok(wait)
         };
-        for (id, image) in delta.set {
-            renderer.update_texture(&device, &queue, id, &image);
-        }
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let buffers = renderer.update_buffers(&device, &queue, &mut encoder, shapes, &screen);
-        let mut pass = encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear.map_or(
-                            wgpu::Color::BLACK,
-                            |[r, g, b, a]| wgpu::Color {
-                                r: r.into(),
-                                g: g.into(),
-                                b: b.into(),
-                                a: a.into(),
-                            },
-                        )),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            })
-            .forget_lifetime();
-        renderer.render(&mut pass, shapes, &screen);
-        drop(pass);
-        queue.submit(buffers.into_iter().chain([encoder.finish()]));
-        let waiting = Instant::now();
-        device.poll(wgpu::PollType::Wait)?;
-        let wait = waiting.elapsed();
-        for id in delta.free {
-            renderer.free_texture(&id);
-        }
-        Ok(wait)
-    };
     scene.update(&ctx, core.presentation(), &lines, false);
     let (delta, shapes, clear) = paint(&mut scene, &mut cursor, &grid, &lines);
     submit(delta, &shapes, clear)?;
@@ -266,11 +257,7 @@ async fn measure() -> anyhow::Result<()> {
 
     for scale in [1., 1.25, 1.5, 2.] {
         let mut ink = grid::RetainedInk::default();
-        let mut capture = |skip_base: bool,
-                           dy: f32,
-                           bg: egui::Color32,
-                           clear: Option<[f32; 4]>|
-         -> anyhow::Result<Vec<u8>> {
+        let mut capture = |skip_base: bool, dy: f32, bg, target: Option<_>| {
             let mut input = egui::RawInput::default();
             input
                 .viewports
@@ -282,22 +269,20 @@ async fn measure() -> anyhow::Result<()> {
             let grid = Grid::new(&ctx, area, 16.);
             let mut p = ctx.layer_painter(egui::LayerId::background());
             let moving = dy != 0.;
+            if moving && target.is_none() {
+                // Keep contrasting pixels under the clip edges, as in a split.
+                p.rect_filled(area, 0., egui::Color32::WHITE);
+            }
+            let viewport = egui::Rect::from_min_max(grid.pos(1, 0), grid.pos(12, 3));
+            let covered = if moving && skip_base {
+                viewport
+            } else {
+                egui::Rect::NOTHING
+            };
+            let clear = paint_background(&p.with_clip_rect(area), bg, covered, target);
             if moving {
-                let viewport = egui::Rect::from_min_max(grid.pos(1, 0), grid.pos(12, 3));
-                let covered = if skip_base {
-                    viewport
-                } else {
-                    egui::Rect::NOTHING
-                };
-                if clear.is_none() {
-                    // Keep contrasting pixels under the clip edges, as in a split.
-                    p.rect_filled(area, 0., egui::Color32::WHITE);
-                    crate::scene::paint_background(&p.with_clip_rect(area), bg, covered);
-                }
                 p = p.with_clip_rect(viewport);
                 p.rect_filled(viewport, 0., bg);
-            } else if clear.is_none() {
-                p.rect_filled(area, 0., bg);
             }
             let rows = mixed_rows(bg);
             let n = rows.len();
@@ -315,7 +300,7 @@ async fn measure() -> anyhow::Result<()> {
                 .filter(|s| matches!(s.shape, egui::Shape::Rect(_)))
                 .count();
             let backgrounds = match (moving, skip_base) {
-                _ if clear.is_some() => usize::from(moving),
+                _ if target.is_some() => usize::from(moving),
                 (false, _) => 1,
                 (true, false) => 3, // Surround, full base, scrolling layer.
                 (true, true) => 6,  // Surround, four strips, scrolling layer.
@@ -323,14 +308,9 @@ async fn measure() -> anyhow::Result<()> {
             assert_eq!(fills, backgrounds + if skip_base { n } else { 3 * n });
             let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
             submit(output.textures_delta, &shapes, clear)?;
-            read_pixels(
-                &device,
-                &queue,
-                &surface,
-                wgpu::Origin3d::ZERO,
-                (area.width() * scale) as u32,
-                (area.height() * scale) as u32,
-            )
+            let w = (area.width() * scale) as u32;
+            let h = (area.height() * scale) as u32;
+            read_pixels(&device, &queue, &surface, wgpu::Origin3d::ZERO, w, h)
         };
         let dark = egui::Color32::from_rgb(24, 24, 24);
         let reference = capture(false, 0., dark, None)?;
@@ -362,10 +342,9 @@ async fn measure() -> anyhow::Result<()> {
             egui::Color32::from_rgb(11, 22, 35),
             egui::Color32::from_rgb(251, 245, 217),
         ] {
-            let clear = crate::scene::clear_color(bg, format).expect("opaque UNORM background");
             for dy in [0., -5.37, 4.25] {
                 let painted = capture(true, dy, bg, None)?;
-                let cleared = capture(true, dy, bg, Some(clear))?;
+                let cleared = capture(true, dy, bg, Some(format))?;
                 assert_eq!(cleared[..4], bg.to_array());
                 assert!(painted == cleared, "GPU clear changed pixels at {scale}×, offset {dy}, background {bg:?}, {format:?}");
             }

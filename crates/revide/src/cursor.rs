@@ -381,6 +381,9 @@ mod tests {
         assert_eq!(step(Mode::Insert, (3, 2), 1., 1.02), frame);
         assert_eq!(step(Mode::Insert, (4, 2), 1., 1.04), frame * 2);
         assert_eq!(step(Mode::Insert, (4, 2), 1., 1.06), frame * 2);
+        let remaining = step(Mode::Insert, (4, 2), 1., 1.068);
+        assert_eq!(remaining, Duration::from_millis(12));
+        assert_eq!(step(Mode::Insert, (4, 2), 1., 1.079), frame);
         assert_eq!(step(Mode::Insert, (4, 2), 1., 1.09), Duration::MAX);
         assert_eq!(step(Mode::Insert, (5, 2), 1., 2.), frame);
         assert_eq!(step(Mode::Insert, (7, 2), 1., 2.04), frame * 2);

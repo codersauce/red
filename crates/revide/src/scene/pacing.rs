@@ -83,34 +83,6 @@ mod tests {
     use eframe::egui::{RawInput, ViewportId};
 
     #[test]
-    fn typing_yields_to_faster_motion_and_finishes_on_time() {
-        let ctx = Context::default();
-        let scheduled = || {
-            ctx.data(|data| {
-                data.get_temp::<Option<Paint>>(paint_id())
-                    .flatten()
-                    .unwrap()
-                    .scheduled
-            })
-        };
-        let _ = ctx.run(Default::default(), |ctx| {
-            begin(ctx);
-            typing_trail(ctx, 0.04);
-            assert!(animating(ctx));
-            assert_eq!(scheduled(), FRAME * 2);
-            animate(ctx);
-            typing_trail(ctx, 0.04);
-            assert_eq!(scheduled(), FRAME);
-
-            begin(ctx);
-            typing_trail(ctx, 0.012);
-            assert_eq!(scheduled(), Duration::from_millis(12));
-            typing_trail(ctx, 0.001);
-            assert_eq!(scheduled(), FRAME);
-        });
-    }
-
-    #[test]
     fn a_near_blink_deadline_is_not_motion() {
         let ctx = Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
@@ -146,11 +118,21 @@ mod tests {
             animate(ctx);
             assert!(animating(ctx));
             animate(ctx);
+            typing_trail(ctx, 0.04);
             after(ctx, Duration::from_millis(550));
         });
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         let _ = ctx.run(RawInput::default(), |_| {});
         assert!(!ctx.has_requested_repaint());
+
+        // A scroll that starts after the typing trail shortens its deadline.
+        let output = ctx.run(RawInput::default(), |ctx| {
+            begin(ctx);
+            typing_trail(ctx, 0.04);
+            assert!(animating(ctx));
+            animate(ctx);
+        });
+        assert!(output.viewport_output[&ViewportId::ROOT].repaint_delay <= FRAME);
     }
 
     #[test]
