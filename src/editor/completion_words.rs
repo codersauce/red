@@ -52,15 +52,15 @@ pub(super) fn find(
                 carry.push_str(chunk);
                 continue;
             };
-            let span = if carry.is_empty() {
-                body
-            } else {
-                carry.push_str(body);
-                &carry
-            };
-            // Only skip ASCII spans. A non-ASCII initial like K can fold to k.
-            let ascii = span.is_ascii();
-            if !ascii || span.contains(first) || span.contains(first.to_ascii_uppercase()) {
+            // Join only the boundary word. Borrow the rest from the rope.
+            let (head, interior) = body.split_once(separator).unwrap_or((body, ""));
+            carry.push_str(head);
+            for span in [carry.as_str(), interior] {
+                // Only skip ASCII spans. A non-ASCII initial like K can fold to k.
+                let ascii = span.is_ascii();
+                if ascii && !span.contains(first) && !span.contains(first.to_ascii_uppercase()) {
+                    continue;
+                }
                 for word in span.split(separator).filter(|w| new_match(w, ascii)) {
                     words.push(word.to_owned());
                     if words.len() == limit {
