@@ -38,7 +38,7 @@ def elapsed(start, end):
 
 def cadence(case, rows, frames, painted_at):
     """Count distinct refreshed draws, not merely repeated presentations."""
-    if case not in ("move", "scroll", "fast"):
+    if case not in ("move", "scroll", "fast", "type", "paced"):
         return None, None, None
     # Use the display window of the measured inputs, excluding warmup and
     # the animation tail. Merged keys sharing a frame count just once.
@@ -178,6 +178,7 @@ def compare(path, label):
             case=case,
             groups=len(rows),
             display_sync=sync,
+            auto_completion="off" if records["AUTO_COMPLETION"] else "default",
             fullscreen=int(bool(records["FULL"])),
             width=int(surface[0]),
             height=int(surface[1]),
@@ -259,6 +260,9 @@ def main():
         write(args.out, data)
 
     width = max(3, *map(len, labels))
+    disabled = dict.fromkeys(r["run"] for r in data if r["auto_completion"] == "off")
+    if disabled:
+        print("Automatic completion disabled for " + ", ".join(disabled))
     print(
         "Timings in ms, p50/p95. Gap measures dispatch intervals. Stale counts groups. Pending counts frames."
     )
@@ -289,7 +293,7 @@ def main():
             )
 
     if any(r["painted_frames"] is not None for r in data):
-        print("Motion cadence of newly painted frames (excluding warmup and settling).")
+        print("Newly painted frames between the first and last measured results.")
     for r in data:
         if r["painted_fps"] is not None:
             print(

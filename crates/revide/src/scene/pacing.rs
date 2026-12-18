@@ -41,6 +41,13 @@ pub(crate) fn animate(ctx: &Context) {
     schedule(ctx, FRAME, true);
 }
 
+/// Sample short typing trails at 60 Hz so their redraws leave room for the
+/// next edit. Keep the final wake within the usual frame of the end time.
+pub(crate) fn typing_trail(ctx: &Context, remaining: f64) {
+    let interval = Duration::from_secs_f64(remaining).clamp(FRAME, FRAME * 2);
+    schedule(ctx, interval, true);
+}
+
 pub(crate) fn after(ctx: &Context, interval: Duration) {
     schedule(ctx, interval, false);
 }
@@ -111,11 +118,21 @@ mod tests {
             animate(ctx);
             assert!(animating(ctx));
             animate(ctx);
+            typing_trail(ctx, 0.04);
             after(ctx, Duration::from_millis(550));
         });
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         let _ = ctx.run(RawInput::default(), |_| {});
         assert!(!ctx.has_requested_repaint());
+
+        // A scroll that starts after the typing trail shortens its deadline.
+        let output = ctx.run(RawInput::default(), |ctx| {
+            begin(ctx);
+            typing_trail(ctx, 0.04);
+            assert!(animating(ctx));
+            animate(ctx);
+        });
+        assert!(output.viewport_output[&ViewportId::ROOT].repaint_delay <= FRAME);
     }
 
     #[test]

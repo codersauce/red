@@ -270,6 +270,7 @@ struct App {
     show_settings: bool,
     chooser: Option<dialog::Chooser>,
     scene: scene::Scene,
+    surface_clear: Option<[f32; 4]>,
     launch: Option<bridge::Launch>,
     config_error: Option<dialog::Problem>,
     bridge: Option<Bridge>,
@@ -530,7 +531,9 @@ impl eframe::App for App {
         }
     }
 
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        self.surface_clear = None;
+        let format = frame.wgpu_render_state().map(|state| state.target_format);
         let screen = ctx.screen_rect();
         let mut grid = Grid::new(
             ctx,
@@ -806,7 +809,9 @@ impl eframe::App for App {
         }
         grid.box_drawing = self.settings.box_drawing;
         let painter = ctx.layer_painter(LayerId::background());
-        self.scene.paint(&painter, &grid, &self.lines);
+        // Eframe shares the app's clear color with the settings viewport.
+        let format = format.filter(|_| self.dialog.is_none());
+        self.surface_clear = self.scene.paint(&painter, &grid, &self.lines, format);
         if self.lines.is_empty() {
             painter.text(
                 screen.center(),
