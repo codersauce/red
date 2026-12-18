@@ -1663,7 +1663,7 @@ pub struct InlayHintLabelPart {
     pub command: Option<Command>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompletionResponseItem {
     #[serde(skip)]

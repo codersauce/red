@@ -28674,19 +28674,18 @@ impl Editor {
         let Some((prefix, replacement_range)) = self.completion_prefix() else {
             return Vec::new();
         };
-        let active_buffer_id = self.current_buffer().id();
-        let mut buffers = self.buffer_manager.iter().collect::<Vec<_>>();
-        buffers.sort_by_key(|buffer| buffer.id() != active_buffer_id);
+        let active = self.current_buffer();
+        let others = self.buffer_manager.iter().filter(|b| b.id() != active.id());
+        let buffers = std::iter::once(active).chain(others);
 
         completion_words::find(
-            buffers.into_iter().map(Buffer::contents_snapshot),
+            buffers.map(Buffer::contents_snapshot),
             &prefix,
             self.config.completion.max_buffer_words,
             MAX_BUFFER_COMPLETION_SCAN_CHARS,
         )
         .into_iter()
         .map(|word| CompletionResponseItem {
-            source: None,
             label: word.clone(),
             label_details: Some(CompletionItemLabelDetails {
                 detail: None,
@@ -28694,21 +28693,13 @@ impl Editor {
             }),
             kind: Some(CompletionItemKind::Text),
             detail: Some("Buffer word".to_string()),
-            documentation: None,
-            deprecated: None,
-            preselect: None,
             sort_text: Some(format!("~buffer:{word}")),
             filter_text: Some(word.clone()),
-            insert_text: None,
-            insert_text_format: None,
             text_edit: Some(LspTextEdit {
                 range: replacement_range.clone(),
                 new_text: word,
             }),
-            additional_text_edits: None,
-            command: None,
-            data: None,
-            commit_characters: None,
+            ..Default::default()
         })
         .collect()
     }

@@ -1,12 +1,10 @@
-//! Buffer word completion scans a bounded prefix of the open documents.
-//! Borrow words directly from the rope unless they straddle a chunk boundary.
-use std::{collections::HashSet, ops::ControlFlow};
+//! Collect completions in discovery order, preserving each word's first spelling.
+use std::collections::HashSet;
 
-use ropey::{Rope, RopeSlice};
+use ropey::Rope;
 
 use crate::unicode_utils::is_keyword_char;
 
-/// Preserve the first spelling and discovery order across open documents.
 pub(super) fn find(
     buffers: impl Iterator<Item = Rope>,
     prefix: &str,
@@ -14,54 +12,64 @@ pub(super) fn find(
     mut remaining: usize,
 ) -> Vec<String> {
     let mut words = Vec::new();
-    let mut seen = HashSet::new();
-    let lower = prefix.to_lowercase();
-    let Some(initial) = lower.chars().next() else {
-        return words;
-    };
-    let length = prefix.chars().count();
-    let ascii = prefix.is_ascii();
     if limit == 0 {
         return words;
     }
-
-    let mut consider = |word: &str| {
+    let lower = prefix.to_lowercase();
+    let Some(first) = lower.chars().next() else {
+        return words;
+    };
+    let length = prefix.chars().count();
+    let mut seen = HashSet::new();
+    let mut new_match = |word: &str, ascii_span: bool| {
         if word.len() <= length {
-            return ControlFlow::Continue(());
+            return false;
         }
-        let normalized = if ascii && word.is_ascii() {
-            // Common lowercase identifiers are already stored verbatim.
-            if !word[..length].eq_ignore_ascii_case(prefix) || seen.contains(word) {
-                return ControlFlow::Continue(());
-            }
-            word.to_ascii_lowercase()
-        } else {
-            // Check the first scalar before allocating a lowercase copy of
-            // a Unicode word. The complete comparison still uses str casing.
-            if word.chars().next().and_then(|c| c.to_lowercase().next()) != Some(initial)
-                || word.chars().count() <= length
-            {
-                return ControlFlow::Continue(());
-            }
-            let normalized = word.to_lowercase();
-            if !normalized.starts_with(&lower) {
-                return ControlFlow::Continue(());
-            }
-            normalized
-        };
-        if seen.insert(normalized) {
-            words.push(word.to_owned());
-            if words.len() == limit {
-                return ControlFlow::Break(());
-            }
+        if ascii_span || word.is_ascii() {
+            return word
+                .get(..lower.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(&lower))
+                && !seen.contains(word)
+                && seen.insert(word.to_ascii_lowercase());
         }
-        ControlFlow::Continue(())
+        if word.chars().next().and_then(|c| c.to_lowercase().next()) != Some(first)
+            || word.chars().nth(length).is_none()
+        {
+            return false;
+        }
+        let normalized = word.to_lowercase();
+        normalized.starts_with(&lower) && seen.insert(normalized)
     };
 
+    let separator = |c| !is_keyword_char(c);
+    let mut carry = String::new();
     for buffer in buffers {
         let count = buffer.len_chars().min(remaining);
-        if visit_candidates(buffer.slice(..count), initial, &mut consider).is_break() {
-            break;
+        // Scan through the last word boundary. Carry the unfinished word
+        // into the next chunk and flush it with a final separator.
+        for chunk in buffer.slice(..count).chunks().chain([" "]) {
+            let Some((body, tail)) = chunk.rsplit_once(separator) else {
+                carry.push_str(chunk);
+                continue;
+            };
+            let span = if carry.is_empty() {
+                body
+            } else {
+                carry.push_str(body);
+                &carry
+            };
+            // Only skip ASCII spans. A non-ASCII initial like K can fold to k.
+            let ascii = span.is_ascii();
+            if !ascii || span.contains(first) || span.contains(first.to_ascii_uppercase()) {
+                for word in span.split(separator).filter(|w| new_match(w, ascii)) {
+                    words.push(word.to_owned());
+                    if words.len() == limit {
+                        return words;
+                    }
+                }
+            }
+            carry.clear();
+            carry.push_str(tail);
         }
         remaining -= count;
         if remaining == 0 {
@@ -69,52 +77,6 @@ pub(super) fn find(
         }
     }
     words
-}
-
-fn visit_candidates(
-    text: RopeSlice<'_>,
-    first: char,
-    mut visit: impl FnMut(&str) -> ControlFlow<()>,
-) -> ControlFlow<()> {
-    let separator = |c: char| !is_keyword_char(c);
-    let mut pending = String::new();
-    for mut chunk in text.chunks() {
-        if !pending.is_empty() {
-            let Some((end, rest)) = chunk.split_once(separator) else {
-                pending.push_str(chunk);
-                continue;
-            };
-            pending.push_str(end);
-            visit(&pending)?;
-            pending.clear();
-            chunk = rest;
-        }
-
-        let Some((body, tail)) = chunk.rsplit_once(separator) else {
-            pending.push_str(chunk);
-            continue;
-        };
-        pending.push_str(tail);
-
-        // A Unicode word can start with a character such as K that folds
-        // to ASCII. Only rule out complete words in an all-ASCII span.
-        if first.is_ascii()
-            && body.is_ascii()
-            && !body.contains(first)
-            && !body.contains(first.to_ascii_uppercase())
-        {
-            continue;
-        }
-        for word in body.split(separator) {
-            if !word.is_empty() {
-                visit(word)?;
-            }
-        }
-    }
-    if !pending.is_empty() {
-        visit(&pending)?;
-    }
-    ControlFlow::Continue(())
 }
 
 #[cfg(test)]
