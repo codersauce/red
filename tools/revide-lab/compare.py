@@ -22,7 +22,6 @@ DIAGNOSTICS = (
     "render_queue",
     "render_gpu",
     "render_to_display",
-    "render_to_display_no_pending",
     "present_complete",
     "present_queue",
     "present_gpu",
@@ -169,8 +168,6 @@ def compare(path, label):
             row[kind + "_to_display"] = elapsed(gpu_end, displayed)
             if kind == "render" and gpu_end <= displayed:
                 row["dispatch_to_gpu_end"] = elapsed(t, gpu_end)
-                if row["pending_at_dispatch"] == 0 and t <= gpu_end:
-                    row["render_to_display_no_pending"] = row["render_to_display"]
         cases[row["case"]].append(row)
 
     summaries = []
@@ -182,8 +179,6 @@ def compare(path, label):
             groups=len(rows),
             display_sync=sync,
             auto_completion="off" if records["AUTO_COMPLETION"] else "default",
-            strict_timer=int(bool(records["TIMER"])),
-            font_size=float(records["FONT_SIZE"][0][0]) if records["FONT_SIZE"] else None,
             fullscreen=int(bool(records["FULL"])),
             width=int(surface[0]),
             height=int(surface[1]),
@@ -211,10 +206,6 @@ def compare(path, label):
         for col in DIAGNOSTICS:
             values = [r[col] for r in rows if r.get(col) is not None]
             out[col + "_n"] = len(values)
-            if col in ("render_to_display", "render_to_display_no_pending"):
-                out[col + "_over_budget"] = (
-                    sum(ms > BUDGET_MS for ms in values) if values else None
-                )
             for p in (50, 95):
                 out[f"{col}_p{p}"] = round(pct(values, p), 3) if values else None
         out["painted_frames"], out["painted_fps"], out["frame_gap_p95"] = cadence(
@@ -272,12 +263,6 @@ def main():
     disabled = dict.fromkeys(r["run"] for r in data if r["auto_completion"] == "off")
     if disabled:
         print("Automatic completion disabled for " + ", ".join(disabled))
-    strict = dict.fromkeys(r["run"] for r in data if r["strict_timer"])
-    if strict:
-        print("Strict input timer used for " + ", ".join(strict))
-    fonts = {r["run"]: r["font_size"] for r in data if r["font_size"] is not None}
-    for label, size in fonts.items():
-        print(f"{label} requested {size:g} point text")
     print(
         "Timings in ms, p50/p95. Gap measures dispatch intervals. Stale counts groups. Pending counts frames."
     )
@@ -300,18 +285,11 @@ def main():
 
     for r in data:
         if r["case"] in ("type", "paced"):
-            display = ""
-            if n := r["render_to_display_n"]:
-                display = (
-                    f"  {r['render_to_display_over_budget']}/{n} over budget "
-                    "after GPU completion alone"
-                )
             print(
                 f"{r['run']:<{width}}  {r['case']:<7}  "
                 f"{r['within_budget']}/{r['groups']} within {BUDGET_MS} ms  "
                 f"p95 {r['visible_p95']:.3f} ms  "
                 f"{r['width']}×{r['height']} {'full screen' if r['fullscreen'] else 'window'}"
-                f"{display}"
             )
 
     if any(r["painted_frames"] is not None for r in data):
@@ -326,7 +304,7 @@ def main():
     if any(r[c + "_n"] for r in data for c in DIAGNOSTICS if c != "ready_to_ui"):
         print("Diagnostics in ms (p50/p95, valid groups). Missing intervals omitted.")
         for r in data:
-            for columns in (DIAGNOSTICS[:5], DIAGNOSTICS[5:10], DIAGNOSTICS[10:]):
+            for columns in (DIAGNOSTICS[:5], DIAGNOSTICS[5:9], DIAGNOSTICS[9:]):
                 values = [
                     f"{c} {r[c+'_p50']:.3f}/{r[c+'_p95']:.3f} ({r[c+'_n']})"
                     for c in columns

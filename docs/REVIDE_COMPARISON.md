@@ -550,55 +550,34 @@ uses the current document text independently of the retained visual shapes.
 
 ## What changed while typing
 
-With automatic completion on, rust-analyzer running and VSync on,
-command processing got faster. **Edits appeared on screen in about
-21 ms at the median with either build.** Only 43 of 176 keys met the
-16.7 ms target, compared with 45 before.
+On the M5 Max with VSync, completion and rust-analyzer on, processing
+an edit took less time. **The median time to see it stayed near 21 ms.**
+Only 43 of 176 keys appeared within 16.7 ms, compared with 45 before.
 
-| Rust typing, completion on | Before | After |
+| Paired windowed trials | Before | After |
 | --- | ---: | ---: |
 | Key to screen, median | 20.65 ms | 20.80 ms |
 | Key to screen, p95 | 27.42 ms | 26.67 ms |
-| Command processing alone, p95 | 2.46 ms | 2.19 ms |
+| Command processing, p95 | 2.46 ms | 2.19 ms |
 
-On an M5 Max, we alternated the original and revised editor in one
-window, then reversed the order in a second run. Both editors used the
-revised cursor timer. We timed 176 keys per editor, sent 40 ms apart,
-from AppKit dispatch to the first Metal presentation containing the edit.
+A separate allocation probe measured 4,038 → 1,614 median allocation
+calls per key after reusing the theme in plugin snapshots. Two rendering
+savings depend on the workload.
 
-### Where Revide did less work
+- With completion **off** and cursor trails active, draws fell from 702
+  to 393. Key-to-screen p95 fell from 40.01 to 32.97 ms. Spaced typing
+  showed no reliable gain. A completion popup can hide the trail.
+- In full screen with VSync **off**, clearing to the theme color cut
+  median time from submission to GPU completion from 1.23 to 0.95 ms.
+  Light and dark pixels matched at four scales.
 
-- **Plugin snapshots.** Reusing the theme until its contents change
-  cut median allocation and reallocation calls per key from 4,038 to
-  1,614. Plugins still get fresh cursor and buffer data.
-- **Buffer completion.** A missing-prefix scan fell from 701 to 87 µs.
-  This fixture favors the new search because it repeats ASCII lines
-  without the prefix's first letter.
-- **Cursor trails.** With completion off and the trail active, draws
-  fell from 702 to 393. Key-to-screen p95 fell from 40.01 to 32.97 ms.
-  Sampling the fading trail less often showed no reliable benefit at
-  125 ms per key. The completion popup can hide the trail entirely.
-- **Background fill.** Clearing to the theme color saved one full-window
-  rectangle. Light and dark pixels matched at four scales. In paired
-  full-screen trials with VSync off, median submission to GPU completion
-  fell from 1.23 to 0.95 ms.
+A minimal Metal marker in the same window also waited about 25 ms p95
+between GPU completion and display. Revide keeps egui and VSync on.
 
-### What still limits windowed typing?
-
-After GPU completion, an edit and a minimal Metal marker in the same
-window both waited about 25 ms p95 for display. An older desktop frame
-was queued ahead of 168 of 480 edits in a separate WindowServer trace.
-All 168 missed the target. The trace doesn't show why macOS chose
-those display times.
-
-In two full-screen runs with 24-point text and VSync off, pooled p95
-was 12.72 ms at 40 ms per key and 14.85 ms at 125 ms per key.
-Turning off VSync can cause tearing.
-Revide keeps egui and leaves VSync on by default.
-
-Use the [lab guide](../tools/revide-lab/README.md#measure-the-167-ms-typing-target)
-to repeat the replay. The [experiment record](https://github.com/codersauce/red/blob/4e5ae77b7c1a34348d9c43e506e69c590c961e47/docs/REVIDE_COMPARISON.md#cursor-redraws-during-typing)
-has the paired workloads, session variation and trace methodology.
+These display measurements predate the scanner and painter cleanup.
+See the [experiment record](https://github.com/codersauce/red/blob/4e5ae77b7c1a34348d9c43e506e69c590c961e47/docs/REVIDE_COMPARISON.md#cursor-redraws-during-typing)
+for exact workloads and sample counts, or [replay typing](../tools/revide-lab/README.md#measure-the-167-ms-typing-target)
+on your display.
 
 ## Linux and Windows checks
 

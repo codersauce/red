@@ -196,42 +196,6 @@ static unsigned short code(char ch) {
 // Schedule only within each phase; explicit pauses between phases still apply.
 static double due;
 static BOOL fixedCadence;
-static dispatch_source_t strictTimer;
-static dispatch_semaphore_t tick;
-
-// A late wake can turn two scheduled motion keys into one burst. Use
-// strict deadlines only in the opt-in, short-lived benchmark process.
-static void startStrictTimer(void) {
-  tick = dispatch_semaphore_create(0);
-  strictTimer = dispatch_source_create(
-      DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT,
-      dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
-  dispatch_source_set_event_handler(strictTimer, ^{
-    dispatch_semaphore_signal(tick);
-  });
-  dispatch_activate(strictTimer);
-  fprintf(stderr, "TIMER strict\n");
-}
-
-static void waitForDeadline(double deadline) {
-  if (strictTimer) {
-    double remaining = deadline - observe_now();
-    if (remaining <= 0)
-      return;
-    dispatch_source_set_timer(
-        strictTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * 1e9)),
-        DISPATCH_TIME_FOREVER, 0);
-    dispatch_semaphore_wait(tick, DISPATCH_TIME_FOREVER);
-  }
-  // Dispatch timers can fire early. Preserve the same lower bound.
-  mach_timebase_info_data_t scale;
-  mach_timebase_info(&scale);
-  uint64_t now = mach_absolute_time();
-  double remaining = deadline - observe_now();
-  if (remaining > 0)
-    mach_wait_until(now +
-                    (uint64_t)(remaining * 1e9 * scale.denom / scale.numer));
-}
 
 static void issue(const char *name, int index, char ch, int n, int delay) {
   if (fixedCadence && index == 0)
@@ -274,7 +238,13 @@ static void issue(const char *name, int index, char ch, int n, int delay) {
   });
   if (fixedCadence) {
     due += delay / 1000.;
-    waitForDeadline(due);
+    mach_timebase_info_data_t scale;
+    mach_timebase_info(&scale);
+    uint64_t now = mach_absolute_time();
+    double remaining = due - observe_now();
+    if (remaining > 0)
+      mach_wait_until(now +
+                      (uint64_t)(remaining * 1e9 * scale.denom / scale.numer));
   } else {
     usleep(delay * 1000);
   }
@@ -315,8 +285,6 @@ static void toggleFullscreen(BOOL enter) {
 }
 
 static void script(void) {
-  if (fixedCadence && getenv("LAB_STRICT_TIMER"))
-    startStrictTimer();
   int n = getenv("LAB_SMOKE") ? 6 : 60;
   usleep(1250000);
   if (snapshotPath) {

@@ -1,11 +1,9 @@
 """Exercise Metal timing joins without launching a window or playing audio."""
 
-import io
 import sys
 import tempfile
 import tomllib
 import unittest
-from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -59,15 +57,16 @@ G 1 render 1.015 1.016 1.017 1.018
         self.assertEqual(row["render_gpu_p50"], 1.0)
         self.assertEqual(row["dispatch_to_gpu_end_p50"], 7.0)
         self.assertEqual(row["render_to_display_p50"], 23.0)
-        self.assertEqual(row["render_to_display_over_budget"], 1)
-        self.assertEqual(row["render_to_display_no_pending_n"], 1)
-        self.assertEqual(row["render_to_display_no_pending_p95"], 23.0)
-        self.assertEqual(row["render_to_display_no_pending_over_budget"], 1)
         self.assertEqual(row["present_to_display_p50"], 22.0)
         self.assertIsNone(row["present_gpu_p50"])
         self.assertEqual(row["pending_at_dispatch_p50"], 0)
 
-    def test_motion_counts_fresh_paints_and_excludes_skips_repeats_and_tails(self):
+    def test_cadence_counts_fresh_paints_and_excludes_skips_repeats_and_tails(self):
+        for case in ("scroll", "type", "paced"):
+            with self.subTest(case=case):
+                self.check_painted_cadence(case)
+
+    def check_painted_cadence(self, case):
         log = Mock()
         log.read_text.return_value = """L 1120 740 2 1
 E 1 scroll 39 j 1 1.000 1
@@ -105,11 +104,11 @@ P 5 2 1.029 1.030
 P 4 2 1.026 1.030
 P 6 4 1.041 1.050
 P 7 4 1.054 1.060
-"""
+""".replace("scroll", case)
         events = [
             dict(
                 seq=seq,
-                case="scroll",
+                case=case,
                 focus=1,
                 stale=0,
                 newer=seq == 3,
@@ -144,7 +143,6 @@ P 2 0 1.009 1.030
 P 1 0 1.006 1.020
 P 0 0 1.003 1.010
 P 3 1 1.016 1.040
-G 3 render 1.015 1.016 1.017 1.018
 """
         event = dict(
             seq=1,
@@ -163,30 +161,12 @@ G 3 render 1.015 1.016 1.017 1.018
         # Draw 0 displayed exactly at dispatch. Draw 3 was submitted later.
         self.assertEqual(rows[0]["pending_at_dispatch_p50"], 2)
         self.assertEqual(rows[0]["pending_at_dispatch_p95"], 2)
-        self.assertEqual(rows[0]["render_to_display_over_budget"], 1)
-        self.assertEqual(rows[0]["render_to_display_no_pending_n"], 0)
-        self.assertIsNone(rows[0]["render_to_display_no_pending_p95"])
-        self.assertIsNone(rows[0]["render_to_display_no_pending_over_budget"])
 
     def test_last_movement_can_share_a_frame_with_the_next_phase(self):
         rows = [dict(seq=2, presented=1.020), dict(seq=3, presented=1.040)]
         frames = [(1.020, 2, 1.011, 1), (1.040, 4, 1.031, 2), (1.060, 4, 1.051, 3)]
         paints = {1: 1.010, 2: 1.030, 3: 1.050}
         self.assertEqual(compare.cadence("scroll", rows, frames, paints), (2, 50, 20))
-
-    def test_typing_counts_intermediate_paints_between_edits(self):
-        rows = [dict(seq=2, presented=1.020), dict(seq=3, presented=1.060)]
-        frames = [
-            (1.010, 1, 1.001, 0),  # Warmup
-            (1.020, 2, 1.011, 1),
-            (1.030, 2, 1.021, 2),  # Reused draw without a paint
-            (1.040, 2, 1.031, 3),  # Cursor trail
-            (1.060, 3, 1.051, 4),
-            (1.080, 3, 1.071, 5),  # Settling
-        ]
-        paints = {0: 1.000, 1: 1.010, 3: 1.030, 4: 1.050, 5: 1.070}
-        for case in ("type", "paced"):
-            self.assertEqual(compare.cadence(case, rows, frames, paints), (3, 50, 20))
 
     def test_cadence_requires_two_distinct_frames_for_intervals(self):
         rows = [dict(seq=2, presented=1.020)]
@@ -249,6 +229,15 @@ G 3 render 1.015 1.016 1.017 1.018
         )
         self.assertEqual(rows[0]["input_wait_p95"], 0.0)
         window = log.read_text.return_value
+        _, control = compare.analyze(log)
+        for change in [
+            window.replace("L 1120 740 2 1", "L 1120 740 2 0"),
+            "FULL 6144 2560 1.00 120 1\n" + window,
+            "AUTO_COMPLETION off\n" + window,
+        ]:
+            log.read_text.return_value = change
+            _, changed = compare.analyze(log)
+            self.assertNotEqual(control["backend"], changed["backend"])
         log.read_text.return_value = window.replace(
             "E 1 insert 0 i 1 2.125 1", "E 1 insert 0 i 1 2.125 0"
         )
@@ -258,68 +247,45 @@ G 3 render 1.015 1.016 1.017 1.018
         with self.assertRaisesRegex(AssertionError, "wrong phase or warmup"):
             compare.compare(log, "test")
 
-    def test_different_surfaces_timers_and_completion_settings_do_not_pool(self):
-        log = self.typing_log()
-        window = log.read_text.return_value
-        _, rows = compare.compare(log, "default")
-        _, control = compare.analyze(log)
-        for change in [
-            window.replace("L 1120 740 2 1", "L 1120 740 2 0"),
-            "FULL 6144 2560 1.00 120 1\n" + window,
-            "AUTO_COMPLETION off\n" + window,
-            "TIMER strict\n" + window,
-            "FONT_SIZE 24\n" + window,
-        ]:
-            log.read_text.return_value = change
-            _, changed = compare.analyze(log)
-            self.assertNotEqual(control["backend"], changed["backend"])
-        log.read_text.return_value = "AUTO_COMPLETION off\n" + window
-        _, trails = compare.compare(log, "trails")
-        self.assertEqual(rows[0]["auto_completion"], "default")
-        self.assertEqual(trails[0]["auto_completion"], "off")
-        log.read_text.return_value = "AUTO_COMPLETION off\n" + log.read_text.return_value
-        with self.assertRaisesRegex(AssertionError, "invalid completion setting"):
-            compare.analyze(log)
-        log.read_text.return_value = "TIMER strict\n" + window
-        _, strict = compare.compare(log, "strict")
-        self.assertEqual(rows[0]["strict_timer"], 0)
-        self.assertEqual(strict[0]["strict_timer"], 1)
-        log.read_text.return_value = "TIMER strict\nTIMER strict\n" + window
-        with self.assertRaisesRegex(AssertionError, "invalid timer marker"):
-            compare.analyze(log)
-
-    def test_probe_applies_strict_timer_and_completion_settings(self):
-        def run_probe(args, *, cwd, env, stdout, **kwargs):
+    def test_probe_disables_completion_only_when_requested(self):
+        def run_probe(args, *, cwd, stdout, **kwargs):
             config = tomllib.loads((cwd / "config/red/config.toml").read_text())
-            self.assertEqual(args[args.index("--font-size") + 1], "24")
-            self.assertFalse(config["completion"]["auto_trigger"])
-            self.assertEqual(env["LAB_STRICT_TIMER"], "1")
-            self.assertEqual(env["LAB_FIXED_CADENCE"], "1")
-            stdout.write("TIMER strict\n" + self.typing_log().read_text.return_value)
+            expected = {"auto_trigger": False} if disabled else None
+            self.assertEqual(config.get("completion"), expected)
+            stdout.write(self.typing_log().read_text())
             return Mock(returncode=0)
 
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            patch.object(product, "EXE", Path(__file__)),
-            patch.object(product.subprocess, "run", side_effect=run_probe),
-            redirect_stdout(io.StringIO()),
-        ):
-            self.assertTrue(
-                product.run(
+        for disabled, setting in ((False, "default"), (True, "off")):
+            with (
+                self.subTest(setting=setting),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(product, "EXE", Path(__file__)),
+                patch.object(product.subprocess, "run", side_effect=run_probe),
+                patch("sys.stdout"),
+            ):
+                ok = product.run(
                     "product-motion",
                     Path(tmp),
                     smoke=False,
                     no_vsync=False,
                     typing=True,
-                    no_auto_completion=True,
-                    strict_timer=True,
-                    font_size=24,
+                    no_auto_completion=disabled,
                 )
-            )
-            _, rows = compare.compare(Path(tmp) / "product-motion.log", "test")
-            self.assertEqual(rows[0]["strict_timer"], 1)
-            self.assertEqual(rows[0]["font_size"], 24)
-            self.assertEqual(rows[0]["auto_completion"], "off")
+                self.assertTrue(ok)
+                _, rows = compare.compare(Path(tmp) / "product-motion.log", "test")
+                self.assertEqual(rows[0]["auto_completion"], setting)
+
+    def test_ambiguous_or_archived_settings_cannot_pool_with_default_runs(self):
+        log = self.typing_log()
+        window = log.read_text()
+        for marker, error, reason in (
+            ("AUTO_COMPLETION off\n" * 2, AssertionError, "invalid completion setting"),
+            ("TIMER strict\n", ValueError, "38743031"),
+            ("FONT_SIZE 24\n", ValueError, "38743031"),
+        ):
+            log.read_text.return_value = marker + window
+            with self.assertRaisesRegex(error, reason):
+                compare.analyze(log)
 
     def test_fullscreen_uses_measured_dimensions(self):
         row = self.summarize("FULL 6144 2560 1.00 120 1\n")
@@ -330,13 +296,6 @@ G 3 render 1.015 1.016 1.017 1.018
         self.assertEqual(
             (window["width"], window["height"], window["fullscreen"]), (1120, 740, 0)
         )
-
-    def test_slow_command_does_not_count_as_a_long_display_wait(self):
-        row = self.summarize("G 1 render 1.015 1.016 1.030 1.031\n")
-        self.assertEqual(row["within_budget"], 0)
-        self.assertEqual(row["render_to_display_n"], 1)
-        self.assertEqual(row["render_to_display_over_budget"], 0)
-        self.assertEqual(row["render_to_display_no_pending_over_budget"], 0)
 
     def test_missing_ambiguous_and_invalid_samples(self):
         good = "G 1 render 1.015 1.016 1.017 1.018\n"
@@ -350,9 +309,6 @@ G 3 render 1.015 1.016 1.017 1.018
                 row = self.summarize(extra)
                 self.assertEqual(row["dispatch_to_gpu_end_n"], 0)
                 self.assertEqual(row["render_to_display_n"], 0)
-                self.assertIsNone(row["render_to_display_over_budget"])
-                self.assertEqual(row["render_to_display_no_pending_n"], 0)
-                self.assertIsNone(row["render_to_display_no_pending_over_budget"])
                 self.assertIsNone(row["render_to_display_p95"])
                 self.assertIsNone(row["due_to_dispatch_p50"])
 

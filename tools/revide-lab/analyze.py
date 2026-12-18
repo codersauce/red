@@ -66,21 +66,12 @@ def analyze(path):
     if path.stem.startswith("product-"):
         workload = "typing" if grouped["TYPING"] else "mixed"
         cadence = "fixed" if grouped["DUE"] else "relative"
-        if grouped["TIMER"]:
-            assert grouped["TIMER"] == [["strict"]], "invalid timer marker"
-            assert [seq for seq, _ in grouped["DUE"]] == [
-                e[0] for e in events
-            ], "strict timer requires matching deadlines"
-            cadence = "strict"
         backend += f" {workload} {len(expected)} {cadence} {surface} drawables={drawables} sync={sync}"
         if grouped["AUTO_COMPLETION"]:
             assert grouped["AUTO_COMPLETION"] == [["off"]], "invalid completion setting"
             backend += " auto_completion=off"
-        if grouped["FONT_SIZE"]:
-            [[points]] = grouped["FONT_SIZE"]
-            size = float(points)
-            assert 8 <= size <= 64, "invalid font size"
-            backend += f" font={size}"
+        if grouped["TIMER"] or grouped["FONT_SIZE"]:
+            raise ValueError("Analyze TIMER or FONT_SIZE logs with the lab at 38743031")
     # GPUI 0.2.2 still presents cached scenes after the last input. These
     # callbacks must be contiguous through the final result; up to four
     # trailing acquisitions may still be in flight at process exit.
