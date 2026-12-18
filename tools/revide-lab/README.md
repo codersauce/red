@@ -60,12 +60,9 @@ python3 $lab/product.py --foreground --fixed-cadence --metal-timing --out "$resu
   time. The difference from `E` measures scheduling slip. Compare both
   dispatch-to-display and deadline-to-display. Keep older relative-delay
   runs separate.
-- `--strict-timer` implies `--fixed-cadence` and uses a strict dispatch
-  timer in the test process. It reduces wakeup jitter, especially when
-  simulating rapid scroll. A busy main thread can still delay dispatch.
-  Rebuild the probe before using this flag. Compare builds with the same
-  timer and check `due_to_dispatch`. The analyzer separates logs marked
-  `TIMER strict` from other fixed-deadline runs.
+- `--strict-timer` uses fixed deadlines and a strict dispatch timer.
+  Check `due_to_dispatch` for late keys. A busy main thread can still
+  delay them. Use the same timer on both builds.
 - `--metal-timing` observes wgpu 25's separate render and present command
   buffers in the benchmark process. A `G` record contains the draw number,
   stage, commit time, GPU start and end timestamps, and completion callback
@@ -114,14 +111,8 @@ the grid size and the presentation path. Compare runs of the same size
 before attributing a change to the editor. Use `--no-vsync` only for a
 separate trial because it can cause tearing.
 
-Use `--font-size` to vary the grid while preserving the drawable size.
-The test passes the override to Revide in points, records `FONT_SIZE`,
-and pools each requested size separately. Omit it for the editor default.
-The following trial uses the strict timer, 24-point text and full screen.
-
-```fish
-python3 $lab/product.py --foreground --typing --strict-timer --metal-timing --fullscreen --no-vsync --font-size 24 --out "$results/full24" product-motion
-```
+To fit fewer cells in the same window, try `--font-size 24`. The analyzer
+pools each requested size separately.
 
 To check repeatability, give `analyze.py` the logs from the same build.
 It pools samples from matching product workloads, sizes, timing modes,
@@ -143,30 +134,24 @@ buffer's GPU end time. Compare their distributions separately.
 GPU completion alone exceeded 16.7 ms. Its denominator is
 `render_to_display_n`. A blank count means there were no valid samples.
 
-To check whether long waits also occur without an earlier Revide draw
-awaiting display at dispatch, inspect `render_to_display_no_pending`.
-It reports the same percentiles, valid sample count and over-budget
-count for groups with `pending_at_dispatch` equal to zero. The count
-excludes skipped draws and cannot measure other windows' work or
-older scenes submitted after dispatch. Check stale submissions separately.
+`render_to_display_no_pending` limits those measurements to inputs
+dispatched when no earlier Revide draw was waiting for display. It
+cannot tell whether macOS had a desktop frame queued.
 
 ### Isolate cursor redraws
 
-Automatic completion can open a dialog on the first character of the
-typing script. A dialog hides the document navigation target that starts
-cursor motion. In that case, even `product-motion` can paint just once
-per edit. Use `--no-auto-completion` to disable automatic suggestions only
-in the temporary profile.
+The completion popup can hide the document caret on the first key.
+If you see only one paint per edit with motion on, try disabling
+automatic completion in the test profile.
 
 ```fish
 python3 $lab/product.py --foreground --typing --metal-timing --no-auto-completion --out "$results/trails" product-motion
 python3 $lab/compare.py "$results/typing/product-motion.log" "$results/trails/product-motion.log"
 ```
 
-Use this pair to see whether the script exercises the cursor. The switch
-also changes completion work. For a performance comparison across builds,
-use the same setting in both. The log marks the override with
-`AUTO_COMPLETION off`. The analyzer pools the two settings separately.
+Compare the paint counts to check whether the trail was active. For
+timing comparisons across builds, use the same completion setting on
+both. Disabling it also changes how much work Red does per key.
 
 ### Compare presentation timing
 

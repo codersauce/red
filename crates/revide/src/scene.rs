@@ -142,28 +142,6 @@ impl Scene {
     pub fn caret(&self) -> Option<&red::editor::native::Caret> {
         self.current.as_ref()?.caret.as_ref()
     }
-
-    pub(crate) fn continues_scroll(&self, next: &Presentation) -> bool {
-        fn document(scene: &Presentation) -> Option<&Viewport> {
-            let viewport = scene.viewport.as_ref()?;
-            let caret = scene.caret.as_ref()?;
-            let focused = caret.navigation == Some((viewport.window, viewport.buffer));
-            (focused && caret.mode == red::editing::Mode::Normal).then_some(viewport)
-        }
-
-        let (Some(scroll), Some(current)) = (&self.scroll, &self.current) else {
-            return false;
-        };
-        let (Some(old), Some(new)) = (document(current), document(next)) else {
-            return false;
-        };
-        current.grid_size == next.grid_size
-            && movement(old, new).is_some_and(|rows| {
-                rows.signum() as f32 == scroll.distance.signum()
-                    && rows.unsigned_abs() <= new.size.1 / 2
-            })
-    }
-
     pub fn settle(&mut self) {
         self.scroll = None;
     }
@@ -317,11 +295,13 @@ fn only_animate_contiguous_source_rows() {
     assert_eq!(displacement(&rows, &[(8, 0)]), None);
 }
 
-#[cfg(test)]
-pub(crate) fn document_at(buffer: red::buffer::BufferId, first: usize) -> Presentation {
-    use red::{editor::native::Caret, window::WindowId};
+#[test]
+fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
+    use red::{buffer::Buffer, color::Color, headless::StyledSpan, theme::Style, window::WindowId};
 
-    Presentation {
+    let buffer = Buffer::new(None, String::new()).id();
+    let bg = Color::Rgb { r: 8, g: 10, b: 12 };
+    let presentation = |first: usize| Presentation {
         viewport: Some(Viewport {
             window: WindowId(1),
             buffer,
@@ -331,54 +311,14 @@ pub(crate) fn document_at(buffer: red::buffer::BufferId, first: usize) -> Presen
             anchors: (first..first + 5).map(|line| (line, 0)).collect(),
         }),
         grid_size: (11, 7),
-        caret: Some(Caret {
-            position: (3, 2),
-            text: " ".into(),
-            style: Default::default(),
-            shape: Default::default(),
-            mode: red::editing::Mode::Normal,
-            cell_style: None,
-            navigation: Some((WindowId(1), buffer)),
-        }),
+        caret: None,
         selection: None,
         focus_label: String::new(),
         title: String::new(),
         wheel_lines: 3,
-        background: Some(red::color::Color::Rgb { r: 8, g: 10, b: 12 }),
+        background: Some(bg),
         images: vec![],
-    }
-}
-
-#[test]
-fn only_continuing_normal_navigation_can_share_a_scroll_deadline() {
-    let buffer = red::buffer::Buffer::new(None, String::new()).id();
-    let mut scene = Scene::default();
-    let ctx = Context::default();
-    scene.update(&ctx, document_at(buffer, 4), &[], false);
-    scene.update(&ctx, document_at(buffer, 3), &[], true);
-    let mut next = document_at(buffer, 2);
-    assert!(scene.continues_scroll(&next));
-    assert!(!scene.continues_scroll(&document_at(buffer, 3)));
-    assert!(!scene.continues_scroll(&document_at(buffer, 4)));
-    next.viewport.as_mut().unwrap().revision += 1;
-    assert!(!scene.continues_scroll(&next));
-    next = document_at(buffer, 2);
-    next.caret.as_mut().unwrap().mode = red::editing::Mode::Insert;
-    assert!(!scene.continues_scroll(&next));
-    next = document_at(buffer, 2);
-    next.caret.as_mut().unwrap().navigation = None;
-    assert!(!scene.continues_scroll(&next));
-    scene.settle();
-    assert!(!scene.continues_scroll(&document_at(buffer, 2)));
-}
-
-#[test]
-fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
-    use red::{buffer::Buffer, headless::StyledSpan, theme::Style};
-
-    let buffer = Buffer::new(None, String::new()).id();
-    let presentation = |first| document_at(buffer, first);
-    let bg = presentation(0).background.unwrap();
+    };
     let lines = ["H", "", "", "L    M    R", "", "", "S"]
         .into_iter()
         .enumerate()

@@ -52,8 +52,6 @@ type Create = Box<
 pub fn run(name: &str, options: eframe::NativeOptions, create: Create) -> eframe::Result {
     let events = EventLoop::with_user_event().build()?;
     let root = OnceCell::new();
-    let pace_scroll = cfg!(target_os = "macos")
-        && options.wgpu_options.present_mode == wgpu::PresentMode::AutoVsync;
     let native = eframe::create_native(
         name,
         options,
@@ -71,10 +69,7 @@ pub fn run(name: &str, options: eframe::NativeOptions, create: Create) -> eframe
     events.run_app(&mut Host {
         native,
         root: &root,
-        keys: Keys {
-            scroll: pace_scroll.then(ScrollPacing::default),
-            ..Keys::default()
-        },
+        keys: Keys::default(),
     })?;
     Ok(())
 }
@@ -92,84 +87,26 @@ struct Keys {
     composing: bool,
     pressed: HashSet<PhysicalKey>,
     first_sent: Option<Instant>,
-    scroll: Option<ScrollPacing>,
-}
-
-const KEY_GRACE: Duration = Duration::from_millis(4);
-
-/// During rapid navigation a synchronized Metal draw can block input waiting
-/// for a drawable. A recent slow root paint is a hint, not proof of a stall.
-#[derive(Default)]
-struct ScrollPacing {
-    latest: Option<(char, Instant)>,
-    repeating: bool,
-    drawn: Option<Instant>,
-    slow: Option<Instant>,
-}
-
-impl ScrollPacing {
-    const RECENT: Duration = Duration::from_millis(25);
-    const GAP: Duration = Duration::from_millis(8);
-
-    fn key(&mut self, ch: char, at: Instant) {
-        self.repeating = self
-            .latest
-            .is_some_and(|(prev, t)| prev == ch && at - t < Self::RECENT);
-        self.latest = Some((ch, at));
-    }
-
-    fn after_draw(&mut self, start: Instant, end: Instant) {
-        self.drawn = Some(end);
-        if end - start > pacing::FRAME {
-            self.slow = Some(end);
-        }
-    }
-
-    fn retry(&self, now: Instant, published: impl FnOnce() -> Option<Instant>) -> Option<Instant> {
-        let minimum = self.drawn? + Self::GAP;
-        let cap = minimum + KEY_GRACE;
-        if !self.repeating || now >= cap || now >= self.slow? + Self::RECENT {
-            return None;
-        }
-        let (_, key) = self.latest?;
-        // A newer key can join the unread scroll. Keep the upper bound
-        // anchored to the previous draw so more keys cannot starve painting.
-        let deadline = if published()? < key {
-            (key + KEY_GRACE).clamp(minimum, cap)
-        } else {
-            minimum
-        };
-        (now < deadline).then_some(deadline)
-    }
 }
 
 impl Keys {
     /// An animation timer can fire while Red is handling the key. Let its
     /// publication preempt the timer, but never block the event loop or
-    /// extend a stale animation's deadline for another key.
+    /// extend the deadline for another key.
     fn animation_retry(&self, id: WindowId, root: &Root, now: Instant) -> Option<UserEvent> {
         // About half one 120 Hz interval. A slow command must not stall motion.
         let sent = self.first_sent?;
-        if self.editor != Some(id) || self.queued || self.composing {
+        let when = sent + Duration::from_millis(4);
+        if self.editor != Some(id) || self.queued || now >= when {
             return None;
         }
         let app = root.app.borrow();
-        if !pacing::animating(&root.ctx) || !app.accepts_text() {
+        if !pacing::animating(&root.ctx)
+            || !app.accepts_text()
+            || !app.bridge.as_ref()?.can_yield_animation(sent)
+        {
             return None;
         }
-        let bridge = app.bridge.as_ref()?;
-        let scroll = self.scroll.as_ref().and_then(|scroll| {
-            scroll.retry(now, || {
-                if root.ctx.input(|i| i.viewport().fullscreen == Some(true)) {
-                    return None;
-                }
-                bridge.scroll_published(&app.scene, app.retained)
-            })
-        });
-        let when = scroll.or_else(|| {
-            let when = sent + KEY_GRACE;
-            (now < when && bridge.can_yield_animation(sent)).then_some(when)
-        })?;
         let viewport_id = egui::ViewportId::ROOT;
         Some(UserEvent::RequestRepaint {
             viewport_id,
@@ -217,9 +154,6 @@ impl Keys {
         // A later key must not overtake mouse input, a shortcut, a focus
         // change or a key which could not enter the bounded editor queue.
         self.queued = true;
-        if let Some(scroll) = &mut self.scroll {
-            *scroll = ScrollPacing::default();
-        }
         false
     }
 
@@ -241,11 +175,8 @@ impl Keys {
             return false;
         }
         let sent = Instant::now();
-        if let Some(ch) = text.filter(|&ch| root.send(ch, repeat)) {
+        if text.is_some_and(|ch| root.send(ch, repeat)) {
             self.first_sent.get_or_insert(sent);
-            if let Some(scroll) = &mut self.scroll {
-                scroll.key(ch, sent);
-            }
             self.pressed.insert(physical);
             return true;
         }
@@ -324,15 +255,10 @@ impl ApplicationHandler<UserEvent> for Host<'_> {
                 }
             }
         }
-        let paint = (self.keys.scroll.is_some() && matches!(event, WindowEvent::RedrawRequested))
-            .then(Instant::now);
         self.native.window_event(el, id, event);
         // Only a root paint invokes App::update. Settings has a separate
         // viewport callback. Acknowledge after the renderer returns.
         if let Some(root) = self.root.get().filter(|r| r.updated.replace(false)) {
-            if let (Some(start), Some(scroll)) = (paint, &mut self.keys.scroll) {
-                scroll.after_draw(start, Instant::now());
-            }
             self.keys.editor = Some(id);
             self.keys.queued = false;
             self.keys.first_sent = None;
@@ -527,37 +453,6 @@ mod tests {
             assert!(keys.key(&root, A, Pressed, false, Some('a')));
             assert!(rx.try_recv().is_ok());
         }
-    }
-
-    #[test]
-    fn scroll_deadline_needs_recent_pressure_and_never_drifts_with_new_input() {
-        let mut scroll = ScrollPacing::default();
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        scroll.key('j', at(0));
-        scroll.after_draw(at(1), at(2));
-        scroll.key('j', at(4));
-        assert!(scroll.retry(at(6), || Some(at(5))).is_none());
-
-        scroll.after_draw(at(0), at(10));
-        scroll.key('j', at(12));
-        assert_eq!(scroll.retry(at(14), || Some(at(13))), Some(at(18)));
-        assert!(scroll.retry(at(14), || None).is_none());
-        scroll.key('j', at(17));
-        assert_eq!(scroll.retry(at(18), || Some(at(13))), Some(at(21)));
-        assert!(scroll.retry(at(18), || Some(at(18))).is_none());
-        scroll.key('j', at(20));
-        assert_eq!(scroll.retry(at(21), || Some(at(19))), Some(at(22)));
-        assert!(scroll.retry(at(22), || Some(at(19))).is_none());
-
-        scroll.after_draw(at(28), at(29));
-        scroll.key('k', at(30));
-        assert!(scroll.retry(at(32), || Some(at(31))).is_none());
-        scroll.key('k', at(33));
-        assert!(scroll.retry(at(35), || Some(at(34))).is_none());
-        scroll.after_draw(at(53), at(62));
-        scroll.key('k', at(63));
-        assert!(scroll.retry(at(65), || Some(at(64))).is_none());
     }
 
     #[test]
