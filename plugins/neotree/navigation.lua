@@ -75,6 +75,16 @@ function M.request_directory(path)
     red.state.pending_directories = util.append(pending, { path = path, request_id = request_id })
 end
 
+-- Reveal and pane restoration can reach the same directory in either order.
+function M.ensure_directory_requested(path)
+    for _, entry in ipairs(red.state.pending_directories) do
+        if entry.path == path then
+            return
+        end
+    end
+    M.request_directory(path)
+end
+
 function M.request_git_status()
     if not red.state.created then
         return
@@ -125,7 +135,17 @@ function M.directory_loaded(listing, request_id)
             end
         end
         M.set_children(path, entries, util.boolean(listing.truncated))
-        M.watch_directory(path)
+        if not M.is_watched(path) then
+            M.watch_directory(path)
+            -- Saved expansions are shared across workspaces. Follow only directories
+            -- present in this listing, one level at a time.
+            for _, child in ipairs(red.state.expanded) do
+                if child ~= "." and M.path_parent(child) == path
+                    and M.find_child(entries, M.path_name(child), "directory") then
+                    M.ensure_directory_requested(child)
+                end
+            end
+        end
     end
     if util.text(red.state.reveal_target) ~= "" then
         M.continue_reveal()
@@ -225,9 +245,6 @@ function M.directory_changed(event)
 end
 
 function M.watch_directory(path)
-    if M.is_watched(path) then
-        return
-    end
     local watch_id = 700 + #red.state.watches
     local watches = util.append(red.state.watches, { path = path, id = watch_id })
     red.state.watches = watches
@@ -329,7 +346,7 @@ function M.continue_reveal()
     local index = util.integer(red.state.reveal_index)
     local parent = util.text(red.state.reveal_parent, ".")
     if not M.has_children(parent) then
-        M.request_directory(parent)
+        M.ensure_directory_requested(parent)
         return
     end
     local kind = "directory"
@@ -357,7 +374,7 @@ function M.continue_reveal()
     if M.has_children(child.path) then
         M.continue_reveal()
     else
-        M.request_directory(child.path)
+        M.ensure_directory_requested(child.path)
         M.render()
     end
 end

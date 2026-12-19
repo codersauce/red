@@ -19838,7 +19838,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn neotree_recreates_a_restored_pane_without_stealing_focus() {
+    async fn neotree_restores_expanded_directories_without_stealing_focus() {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime.load_bundled_plugin("neotree").await.unwrap();
@@ -19868,7 +19868,7 @@ mod tests {
             .resolve_request(
                 request_id,
                 serde_json::json!({
-                    "value": { "expanded": [".", "src"], "selected": [] }
+                    "value": { "expanded": [".", "./bios", "./rom", "./gone"], "selected": [] }
                 }),
             )
             .await
@@ -19886,6 +19886,74 @@ mod tests {
             ACTION_DISPATCHER.recv_request(),
             PluginRequest::GetConfig { .. }
         ));
+
+        let root = drain_collect()
+            .into_iter()
+            .find_map(|request| match request {
+                PluginRequest::ListDirectory { path, request_id } if path == "." => {
+                    Some(request_id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        runtime
+            .resolve_request(
+                root,
+                json!({
+                    "path": ".",
+                    "entries": [
+                        {"name":"bios","path":"./bios","kind":"directory"},
+                        {"name":"rom","path":"./rom","kind":"directory"},
+                        {"name":"src","path":"./src","kind":"directory"}
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut listings = drain_collect()
+            .into_iter()
+            .filter_map(|request| match request {
+                PluginRequest::ListDirectory { path, request_id } => Some((path, request_id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        listings.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            listings
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            ["./bios", "./rom"]
+        );
+        for (path, request_id) in listings.into_iter().rev() {
+            runtime
+                .resolve_request(request_id, json!({
+                    "path": path,
+                    "entries": [{"name":"test.rom","path":format!("{path}/test.rom"),"kind":"file"}]
+                }))
+                .await
+                .unwrap();
+        }
+        let rows = drain_collect()
+            .into_iter()
+            .rev()
+            .find_map(|request| match request {
+                PluginRequest::UpdatePanel { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            [
+                ".",
+                "./bios",
+                "./bios/test.rom",
+                "./rom",
+                "./rom/test.rom",
+                "./src"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -20227,11 +20295,15 @@ mod tests {
         runtime.execute_command("NeoTree").await.unwrap();
         let mut cwd_request_id = None;
         let mut windows_request_id = None;
+        let mut root_directory_request_id = None;
         let mut git_status_request_id = None;
         for _ in 0..7 {
             match ACTION_DISPATCHER.recv_request() {
                 PluginRequest::GetConfig { request_id, .. } => cwd_request_id = Some(request_id),
                 PluginRequest::GetWindows { request_id } => windows_request_id = Some(request_id),
+                PluginRequest::ListDirectory { path, request_id } if path == "." => {
+                    root_directory_request_id = Some(request_id)
+                }
                 PluginRequest::GetGitStatus { request_id, .. } => {
                     git_status_request_id = Some(request_id)
                 }
@@ -20259,18 +20331,17 @@ mod tests {
             )
             .await
             .unwrap();
-        let root_directory_request_id = loop {
-            if let PluginRequest::ListDirectory { path, request_id } =
-                ACTION_DISPATCHER.recv_request()
-            {
-                assert_eq!(path, ".");
-                break request_id;
-            }
-        };
+
+        assert!(
+            !drain_collect()
+                .iter()
+                .any(|request| matches!(request, PluginRequest::ListDirectory { .. })),
+            "revealing the active file should reuse the pending root listing"
+        );
 
         runtime
             .resolve_request(
-                root_directory_request_id,
+                root_directory_request_id.expect("expected root directory request"),
                 serde_json::json!({
                     "path": ".",
                     "entries": [
