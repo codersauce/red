@@ -16,7 +16,7 @@ This document describes how to publish a Red release.
 
 Each tag build and manual release rerun packages Revide from the selected tag.
 The standalone Revide workflow produces previews without Apple credentials.
-All four desktop packages are covered by Red's Minisign signature on
+All six desktop packages are covered by Red's Minisign signature on
 `SHA256SUMS.txt`. The Windows installer has no Authenticode signature.
 
 Configure these secrets in the `revide-signing` GitHub environment before tagging.
@@ -35,6 +35,20 @@ Only the dedicated Mac signing job uses this environment. Missing secrets or
 failed signing, notarization, stapling or assessment stop the draft release.
 The standalone preview workflow labels its Mac downloads `-adhoc.zip`.
 Those builds lack Developer ID signing and notarization.
+
+Each Mac release includes a Woodblock DMG for drag-and-drop installation
+and a ZIP for manual downloads and the updater. Both contain the same
+stapled app. The signing job also signs, notarizes and staples the DMG.
+
+To preview the Finder layout locally, run these commands from the repo root
+with Python 3.13 and an existing release build of Revide.app.
+
+```sh
+python3 -m venv target/dmg-env
+target/dmg-env/bin/python -m pip install --only-binary=:all: --require-hashes -r packaging/revide/dmg-requirements.txt
+PATH="$PWD/target/dmg-env/bin:$PATH" bash packaging/revide/dmg.sh target/release/Revide.app target/Revide-preview.dmg
+open target/Revide-preview.dmg
+```
 
 ### Desktop update gate
 
@@ -155,14 +169,14 @@ automatically posted announcement.
    ```
 
 6. Watch the **Release** workflow in GitHub Actions. It verifies the package version
-   and matching `CHANGELOG.md` section, builds four CLI archives and four Revide packages, and runs the
+   and matching `CHANGELOG.md` section, builds four CLI archives and six Revide packages, and runs the
    extracted editor's embedded-runtime self-check on each target platform. It also
    generates GitHub release notes with the reviewed campaign highlights followed
    by the complete grouped changelog, pull request authors, and a contributors
    section that identifies first-time contributors.
 7. Review the draft GitHub release and confirm:
    - all four Red CLI archives are attached
-   - the four `revide-*` downloads (Apple Silicon and Intel Mac ZIPs, Linux x86_64 tarball and Windows x64 installer) match the signed checksums and expected signing status
+   - the six `revide-*` downloads (Apple Silicon and Intel Mac DMGs and ZIPs, Linux x86_64 tarball and Windows x64 installer) match the signed checksums and expected signing status
    - `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig` are attached
    - `install.sh` and `install.ps1` are attached
    - install instructions match the release tag

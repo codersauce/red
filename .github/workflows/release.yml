@@ -188,6 +188,12 @@ jobs:
         with:
           name: unsigned-${{ matrix.target }}
           path: target/release
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install pinned DMG tools
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r packaging/revide/dmg-requirements.txt
       - name: Package Mac release
         env:
           REVIDE_P12_BASE64: ${{ secrets.REVIDE_P12_BASE64 }}
@@ -196,7 +202,7 @@ jobs:
           REVIDE_APP_PASSWORD: ${{ secrets.REVIDE_APP_PASSWORD }}
           REVIDE_TEAM_ID: ${{ secrets.REVIDE_TEAM_ID }}
         run: bash packaging/revide/release-macos.sh
-      - name: Verify final download
+      - name: Verify Mac downloads
         run: |
           ditto -x -k "target/$ASSET.zip" "$RUNNER_TEMP/check"
           app="$RUNNER_TEMP/check/Revide.app"
@@ -205,11 +211,22 @@ jobs:
           codesign --verify --strict "$app"
           xcrun stapler validate "$app"
           spctl --assess --type execute "$app"
+          mount=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "target/$ASSET.dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+          test "$(readlink "$mount/Applications")" = /Applications
+          test -s "$mount/.DS_Store"
+          test -s "$mount/.background.tiff"
+          codesign --verify --strict "$mount/Revide.app"
+          xcrun stapler validate "$mount/Revide.app"
+          diff -r "$app/Contents" "$mount/Revide.app/Contents"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ASSET }}
           if-no-files-found: error
-          path: target/${{ env.ASSET }}.zip
+          path: |
+            target/${{ env.ASSET }}.zip
+            target/${{ env.ASSET }}.dmg
 
   publish:
     name: Publish draft release
@@ -343,6 +360,8 @@ jobs:
           test -f revide-x86_64-pc-windows-msvc-setup.exe
           test -f revide-aarch64-apple-darwin.zip
           test -f revide-x86_64-apple-darwin.zip
+          test -f revide-aarch64-apple-darwin.dmg
+          test -f revide-x86_64-apple-darwin.dmg
           sha256sum red-* revide-* > SHA256SUMS.txt
 
       # Red's updater installs unattended only when a release key signed SHA256SUMS.txt for
@@ -416,7 +435,8 @@ jobs:
           ### Revide desktop preview
 
           Download the revide-* asset for your platform. Choose aarch64 for Apple
-          Silicon or x86_64 for Intel. Both Mac apps are signed with Developer
+          Silicon or x86_64 for Intel. On Mac, open the DMG and drag Revide to
+          Applications, or download the ZIP. The Mac apps and DMGs are signed with Developer
           ID and notarized by Apple. The Windows installer has no Authenticode
           signature. The signed checksums below cover all desktop packages.
 

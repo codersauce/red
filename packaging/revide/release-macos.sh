@@ -26,9 +26,11 @@ identity=$(security find-identity -v -p codesigning "$keychain" |
 export REVIDE_SIGN_IDENTITY="$identity" REVIDE_NOTARY_PROFILE=revide REVIDE_KEYCHAIN="$keychain"
 xcrun notarytool store-credentials "$REVIDE_NOTARY_PROFILE" --keychain "$keychain" \
     --apple-id "$REVIDE_APPLE_ID" --password "$REVIDE_APP_PASSWORD" --team-id "$REVIDE_TEAM_ID"
+unset REVIDE_P12_BASE64 REVIDE_P12_PASSWORD REVIDE_APPLE_ID REVIDE_APP_PASSWORD REVIDE_TEAM_ID
 sh packaging/revide/notarize-macos.sh
 # Do not fetch or run third-party fixture code in the signing job. A library
 # without a grammar export must reach symbol lookup, beyond library validation.
 printf 'void probe(void) {}\n' | cc -arch arm64 -arch x86_64 -dynamiclib -x c - -o "$dir/probe.so"
 sh packaging/revide/check-grammar.sh target/release/Revide.app "$dir/probe.so"
 mv target/release/Revide-macOS.zip "target/$ASSET.zip"
+mv target/release/Revide-macOS.dmg "target/$ASSET.dmg"

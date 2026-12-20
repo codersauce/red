@@ -18,3 +18,14 @@ xcrun stapler validate "$app"
 spctl --assess --type execute "$app"
 rm -f "$archive"
 ditto -c -k --keepParent "$app" "$archive"
+
+# Both downloads contain the same stapled app. Sign and notarize the
+# outer disk image separately so Gatekeeper can assess it offline too.
+dmg="$out/Revide-macOS.dmg"
+bash packaging/revide/dmg.sh "$app" "$dmg"
+codesign --timestamp --sign "$REVIDE_SIGN_IDENTITY" "$dmg"
+xcrun notarytool submit "$dmg" "$@" --wait
+xcrun stapler staple "$dmg"
+codesign --verify --strict "$dmg"
+xcrun stapler validate "$dmg"
+spctl --assess --type open --context context:primary-signature "$dmg"
