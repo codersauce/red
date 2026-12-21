@@ -29,6 +29,12 @@ workspaces retain their own interaction, ownership, and security boundaries.
   Pickers, Messages, inline history, F1, and action menus paint it; completion shares the
   highlight but keeps its compact columns without a marker. Filter fields start with `/`,
   so a query never looks like a selected row.
+- `src/ui/action_bar.rs` owns footers. Every picker and panel footer keeps its Enter action
+  and Esc visible. Labels are lowercase verbs, keys are written `Ctrl+x`, and Esc reads
+  `close`, `cancel` when something is pending, `back` when there is a parent, or `clear`
+  for a query. `+N` counts only actions a wider footer would show.
+- `Placeholder` in `src/ui/row.rs` paints a list's empty, loading, or error text where its
+  first row would start. Progress text ends in `…`.
 - `src/ui/pointer.rs` owns pointer timing: a click selects a row, a double click accepts it
   as Enter does, and the wheel moves three rows. Pickers and Learn share it; plugin panels
   use the same double-click interval.

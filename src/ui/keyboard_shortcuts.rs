@@ -12,7 +12,8 @@ use crate::{
 
 use super::{
     dialog::{Dialog, SurfaceRole},
-    RowStyles, ScreenRect, UiAction, QUERY_MARKER, ROW_PREFIX_WIDTH,
+    ActionBar, ActionPriority, Placeholder, RowStyles, ScreenRect, UiAction, QUERY_MARKER,
+    ROW_PREFIX_WIDTH,
 };
 
 /// Alternate help chord. Shift is allowed for layouts that need it to type `/`.
@@ -407,7 +408,7 @@ impl KeyboardShortcuts {
             }
         };
         if rect.width < 16 || rect.height < 10 {
-            paint(buffer, 1, "F1 or Alt+/ · Esc back", &palette.secondary);
+            paint(buffer, 1, "F1 or Alt+/ · Esc close", &palette.secondary);
             return Ok(());
         }
         paint(buffer, 1, &self.context, &palette.muted);
@@ -475,7 +476,14 @@ impl KeyboardShortcuts {
             buffer.set_text(key_x + key_width + 2, y, &row.text, &styles.text);
         }
         if entries.is_empty() {
-            paint(buffer, 5, "No matching shortcuts", &palette.muted);
+            Placeholder::Info("No matching shortcuts").paint(
+                buffer,
+                theme,
+                &palette.surface,
+                rect.x + 1,
+                rect.y + 5,
+                inner,
+            );
         }
         let detail = entries
             .get(selected)
@@ -491,13 +499,39 @@ impl KeyboardShortcuts {
         let executable = entries
             .get(selected)
             .is_some_and(|entry| entry.target.is_some());
-        let footer = format!(
-            "{}Tab scope · / find · Esc back  {}/{}",
-            if executable { "↵ run · " } else { "" },
+        let essential =
+            |id, key, label| UiAction::new(id, key, label).with_priority(ActionPriority::Essential);
+        let leave = if self.searching || !self.query.is_empty() {
+            "clear"
+        } else {
+            "close"
+        };
+        let actions = [
+            if self.searching {
+                essential("done", "Enter", "done")
+            } else {
+                essential("run", "Enter", "run").with_enabled(executable)
+            },
+            UiAction::new("scope", "Tab", "scope"),
+            UiAction::new("find", QUERY_MARKER, "find").with_enabled(!self.searching),
+            essential("close", "Esc", leave),
+        ];
+        let position = format!(
+            "{}/{}",
             if entries.is_empty() { 0 } else { selected + 1 },
             entries.len()
         );
-        paint(buffer, rect.height - 2, &footer, &palette.secondary);
+        ActionBar::new(&actions)
+            .without_shortcut_help()
+            .with_status(Some(&position))
+            .render(
+                buffer,
+                rect.x + 2,
+                rect.y + rect.height - 2,
+                rect.width - 4,
+                theme,
+                &palette.surface,
+            );
         Ok(())
     }
 }

@@ -7,7 +7,7 @@ use serde_json::json;
 use super::{completion::CompletionUI, draw_keymap_hints, Component, *};
 use crate::{
     buffer::Buffer, config::Config, editor::Editor, highlighter::LanguageRegistry,
-    lsp::manager::LspManager, notification::NotificationCenter,
+    lsp::manager::LspManager, notification::NotificationCenter, theme::ThemeMode,
 };
 
 const HEIGHT: usize = 30;
@@ -29,6 +29,15 @@ fn picker_item(index: usize) -> PickerItem {
         "detail": "detail",
     }))
     .unwrap()
+}
+
+fn theme_entries() -> Vec<ThemeCatalogEntry> {
+    vec![ThemeCatalogEntry {
+        name: "Red".into(),
+        file: "red.json".into(),
+        mode: Some(ThemeMode::Dark),
+        detail: "bundled".into(),
+    }]
 }
 
 /// Every modal and popup, with enough content to draw its rows and footer.
@@ -84,6 +93,30 @@ pub(super) fn surfaces(theme: &Theme, width: usize) -> Vec<(&'static str, Box<dy
                 Some("Picker".into()),
                 &editor,
                 &["alpha".into(), "beta".into()],
+                None,
+            )),
+        ),
+        (
+            "themes",
+            Box::new(ThemeBrowser::new(
+                &editor,
+                theme_entries(),
+                None,
+                false,
+                "red.json",
+                Default::default(),
+                None,
+            )),
+        ),
+        (
+            "themes for light mode",
+            Box::new(ThemeBrowser::new(
+                &editor,
+                theme_entries(),
+                Some(ThemeMode::Light),
+                true,
+                "red.json",
+                Default::default(),
                 None,
             )),
         ),
@@ -355,6 +388,42 @@ fn hints_menus_and_shortcuts_use_the_shared_frame() {
             .render(&mut buffer, &theme)
             .unwrap();
             assert_closed_frame(&format!("shortcuts in {theme_name}"), &buffer);
+        }
+    }
+}
+
+#[test]
+fn every_footer_shows_its_essential_actions() {
+    let theme = Theme::default();
+    for width in [60, 100, 160] {
+        for (name, surface) in surfaces(&theme, width) {
+            let mut buffer = RenderBuffer::new(width, HEIGHT, &theme.style);
+            surface.draw(&mut buffer).unwrap();
+            let text = buffer
+                .cells
+                .chunks(width)
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            for action in surface.surface_actions() {
+                if action.priority != ActionPriority::Essential || !action.enabled {
+                    continue;
+                }
+                let full = format!("{} {}", action.key, action.label);
+                let compact = format!(
+                    "{} {}",
+                    action.compact_key.as_deref().unwrap_or(&action.key),
+                    action.compact_label.as_deref().unwrap_or(&action.label)
+                );
+                assert!(
+                    text.contains(&full) || text.contains(&compact),
+                    "{name} at {width} hides {full:?}\n{text}"
+                );
+            }
         }
     }
 }

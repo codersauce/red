@@ -103,8 +103,8 @@ impl Component for InputPrompt {
     }
     fn surface_actions(&self) -> Vec<super::UiAction> {
         let mut actions = vec![
-            super::UiAction::new("submit", "Enter", "Submit"),
-            super::UiAction::new("cancel", "Esc", "Cancel"),
+            super::UiAction::new("submit", "Enter", "submit"),
+            super::UiAction::new("cancel", "Esc", "cancel"),
         ];
         actions.extend(super::reference_actions(&[
             ("Editing", "← / → / Home / End", "Move the text cursor"),

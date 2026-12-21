@@ -87,7 +87,7 @@ function M.progress(_, event)
         if kind == "end" then
             message = "Completed"
         else
-            message = "In progress..."
+            message = "In progress…"
         end
     end
     local percentage = details.percentage

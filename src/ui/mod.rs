@@ -100,7 +100,7 @@ pub(crate) use prompt_buffer::{
     PROMPT_MAX_BYTES,
 };
 pub(crate) use rich_text::paint_rich_text;
-pub(crate) use row::{RowStyles, QUERY_MARKER, ROW_PREFIX_WIDTH, SELECTION_MARKER};
+pub(crate) use row::{Placeholder, RowStyles, QUERY_MARKER, ROW_PREFIX_WIDTH, SELECTION_MARKER};
 pub(crate) use selection::{FollowTailViewport, SelectionViewport};
 pub(crate) use shortcut_catalog::{
     common_shortcut_entries, picker_reference_actions, prompt_reference_actions, reference_actions,

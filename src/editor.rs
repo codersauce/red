@@ -13329,7 +13329,7 @@ impl Editor {
             .status("Loading actions...")
             .busy(true)
             .build(self);
-        picker.set_empty_message(Some("Fetching available code actions...".to_string()));
+        picker.set_empty_message(Some("Loading code actions…".to_string()));
         picker
     }
 
@@ -45424,7 +45424,7 @@ while True:
             .unwrap();
         assert!(render_text_rows(&loading)
             .join("\n")
-            .contains("Fetching available code actions..."));
+            .contains("Loading code actions…"));
         let message = InboundMessage::Message(ResponseMessage {
             id: 43,
             result: serde_json::json!([{

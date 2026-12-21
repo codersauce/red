@@ -7,7 +7,8 @@ use crossterm::event::{
 use super::{
     dialog::{Dialog, SurfaceRole},
     geometry::ScreenRect,
-    wrap_text, ActionBar, ActionPriority, Component, RowStyles, UiAction, ROW_PREFIX_WIDTH,
+    wrap_text, ActionBar, ActionPriority, Component, Placeholder, RowStyles, UiAction,
+    ROW_PREFIX_WIDTH,
 };
 use crate::{
     action::{Action, KeyAction},
@@ -206,8 +207,8 @@ impl Component for MessagesPanel {
             UiAction::new("filter", "f", "filter"),
             essential("acknowledge", "Enter", "dismiss"),
             UiAction::new("copy", "y", "copy"),
-            UiAction::new("scroll", "Ctrl-d/u", "details").with_priority(ActionPriority::Secondary),
-            essential("close", "Esc", "return"),
+            UiAction::new("scroll", "Ctrl+d/u", "details").with_priority(ActionPriority::Secondary),
+            essential("close", "Esc", "close"),
         ];
         if self.view.tasks {
             actions.push(
@@ -219,7 +220,7 @@ impl Component for MessagesPanel {
             actions.insert(0, essential("install", "i", "install and retry"));
         }
         if self.view.can_cancel {
-            actions.insert(0, essential("cancel", "Ctrl-c", "cancel command"));
+            actions.insert(0, essential("cancel", "Ctrl+c", "cancel command"));
         }
         actions
     }
@@ -264,11 +265,13 @@ impl Component for MessagesPanel {
         dialog.draw(buffer, &self.theme);
 
         if self.view.rows.is_empty() {
-            buffer.set_text(
-                x + 1,
-                y + 1,
-                &truncate_display_width("No matching messages", list.width),
-                &self.theme.ui_style.muted,
+            Placeholder::Info("No matching messages").paint(
+                buffer,
+                &self.theme,
+                &self.theme.ui_style.dialog,
+                list.x,
+                list.y,
+                list.width,
             );
         }
         let palette = SurfacePalette::new(&self.theme, &self.theme.ui_style.dialog);

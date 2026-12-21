@@ -4,8 +4,9 @@
 //! Callers keep their own columns and only decide where the row starts.
 
 use crate::{
-    theme::{SelectionForegroundPriority, Style, Theme},
+    theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
     ui::RenderBuffer,
+    unicode_utils::truncate_display_width,
 };
 
 /// Marks the selected row.
@@ -78,6 +79,38 @@ impl RowStyles {
     }
 }
 
+/// Text shown where a list has no rows: nothing to show, still loading, or failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placeholder<'a> {
+    Info(&'a str),
+    Error(&'a str),
+}
+
+impl Placeholder<'_> {
+    /// Paints the message on the list's first line, in the column where row text starts.
+    pub fn paint(
+        self,
+        buffer: &mut RenderBuffer,
+        theme: &Theme,
+        base: &Style,
+        x: usize,
+        y: usize,
+        width: usize,
+    ) {
+        let palette = SurfacePalette::new(theme, base);
+        let (text, style) = match self {
+            Self::Info(text) => (text, &palette.muted),
+            Self::Error(text) => (text, &palette.error),
+        };
+        buffer.set_text(
+            x + ROW_PREFIX_WIDTH,
+            y,
+            &truncate_display_width(text, width.saturating_sub(ROW_PREFIX_WIDTH)),
+            style,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +148,20 @@ mod tests {
         let mut buffer = RenderBuffer::new(4, 1, &theme.style);
         RowStyles::new(&theme, &theme.ui_style.dialog, true).paint(&mut buffer, 0, 0, 0);
         assert_eq!(buffer.cells[0].c, ' ');
+    }
+
+    #[test]
+    fn placeholders_start_where_row_text_does() {
+        let theme = Theme::default();
+        let base = &theme.ui_style.dialog;
+        let mut buffer = RenderBuffer::new(12, 2, &theme.style);
+        Placeholder::Info("No matches at all").paint(&mut buffer, &theme, base, 1, 0, 10);
+        Placeholder::Error("Failed").paint(&mut buffer, &theme, base, 1, 1, 10);
+        assert_eq!(buffer.cells[3].c, 'N');
+        assert_eq!(buffer.cells[11].c, ' ');
+        assert_eq!(
+            buffer.cells[15].style.fg,
+            SurfacePalette::new(&theme, base).error.fg
+        );
     }
 }
