@@ -7,7 +7,7 @@ use crossterm::event::{
 use super::{
     dialog::{Dialog, SurfaceRole},
     geometry::ScreenRect,
-    wrap_text, ActionBar, ActionPriority, Component, UiAction,
+    wrap_text, ActionBar, ActionPriority, Component, RowStyles, UiAction, ROW_PREFIX_WIDTH,
 };
 use crate::{
     action::{Action, KeyAction},
@@ -271,49 +271,40 @@ impl Component for MessagesPanel {
                 &self.theme.ui_style.muted,
             );
         }
-        let palette = SurfacePalette::new(&self.theme, &self.theme.ui_style.picker_item);
+        let palette = SurfacePalette::new(&self.theme, &self.theme.ui_style.dialog);
         for (index, row) in self.view.rows.iter().enumerate().skip(first).take(visible) {
             let selected = index == self.view.selected;
-            let style = if selected {
-                &self.theme.ui_style.picker_selected_item
-            } else {
-                &self.theme.ui_style.picker_item
-            };
-            let marker = if selected { "> " } else { "  " };
-            let row_y = y + 1 + (index - first) * 2;
-            if row_y < y + 1 + list.height {
+            let styles = RowStyles::new(&self.theme, &self.theme.ui_style.dialog, selected);
+            let row_y = list.y + (index - first) * 2;
+            let text_x = list.x + ROW_PREFIX_WIDTH;
+            let text_width = list.width.saturating_sub(ROW_PREFIX_WIDTH);
+            if row_y < list.y + list.height {
+                styles.paint(buffer, list.x, row_y, list.width);
+                let marker = row.severity.marker();
                 buffer.set_text(
-                    x + 1,
+                    text_x,
                     row_y,
-                    &fit_display_width(
-                        &format!("{marker}{} {}", row.severity.marker(), row.summary),
-                        list.width,
-                    ),
-                    style,
+                    &fit_display_width(&format!("{marker} {}", row.summary), text_width),
+                    &styles.text,
                 );
                 // A selection keeps its own foreground so the row stays legible.
                 if !selected {
-                    let mut tone = match row.severity {
+                    let tone = match row.severity {
                         Severity::Info => &palette.info,
                         Severity::Success => &palette.success,
                         Severity::Warning => &palette.warning,
                         Severity::Error => &palette.error,
-                    }
-                    .clone();
-                    tone.bg = style.bg;
-                    buffer.set_text(x + 3, row_y, row.severity.marker(), &tone);
+                    };
+                    buffer.set_text(text_x, row_y, marker, &tone.with_bg(styles.text.bg));
                 }
             }
-            if row_y + 1 < y + 1 + list.height {
+            if row_y + 1 < list.y + list.height {
+                styles.fill(buffer, list.x, row_y + 1, list.width);
                 buffer.set_text(
-                    x + 1,
+                    text_x,
                     row_y + 1,
-                    &fit_display_width(&format!("  {}", row.metadata), list.width),
-                    if selected {
-                        style
-                    } else {
-                        &self.theme.ui_style.muted
-                    },
+                    &fit_display_width(&row.metadata, text_width),
+                    &styles.detail,
                 );
             }
         }
@@ -726,10 +717,13 @@ pub(super) mod tests {
             assert_eq!(cell.c, '×');
             cell.style.clone()
         };
-        let palette = SurfacePalette::new(&theme, &theme.ui_style.picker_item);
-        assert_eq!(marker(0).fg, theme.ui_style.picker_selected_item.fg);
+        let palette = SurfacePalette::new(&theme, &theme.ui_style.dialog);
+        assert_eq!(
+            marker(0).fg,
+            RowStyles::new(&theme, &theme.ui_style.dialog, true).text.fg
+        );
         assert_eq!(marker(2).fg, palette.error.fg);
-        assert_eq!(marker(2).bg, theme.ui_style.picker_item.bg);
+        assert_eq!(marker(2).bg, theme.ui_style.dialog.bg);
     }
 
     #[test]
@@ -740,6 +734,7 @@ pub(super) mod tests {
             g: 42,
             b: 73,
         });
+        let selected_bg = RowStyles::new(&theme, &theme.ui_style.dialog, true).text.bg;
         let height = 30;
         let mut center = NotificationCenter::default();
 
@@ -780,14 +775,14 @@ pub(super) mod tests {
                     for column in list_x..list_x + list_width {
                         let style = &buffer.cells[row_y * viewport_width + column].style;
                         assert_eq!(
-                            style.bg == theme.ui_style.picker_selected_item.bg,
+                            style.bg == selected_bg,
                             is_selected,
                             "viewport={viewport_width}, selected={selected}, cell=({column},{row_y})"
                         );
                     }
                     let boundary = &buffer.cells[row_y * viewport_width + list_x + list_width];
                     assert_eq!(boundary.c, '│');
-                    assert_ne!(boundary.style.bg, theme.ui_style.picker_selected_item.bg);
+                    assert_ne!(boundary.style.bg, selected_bg);
                 }
             }
         }

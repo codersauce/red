@@ -12,7 +12,8 @@ pub(crate) use render_cache::HistoryRenderCache;
 
 use super::{
     dialog::{Dialog, SurfaceRole},
-    spinner_frame, ActionBar, ActionPriority, Component, UiAction, SPINNER_FRAME_INTERVAL_MS,
+    spinner_frame, ActionBar, ActionPriority, Component, RowStyles, UiAction, ROW_PREFIX_WIDTH,
+    SPINNER_FRAME_INTERVAL_MS,
 };
 use crate::{
     action::{Action, KeyAction},
@@ -295,12 +296,12 @@ impl Component for InlineHistoryPanel {
         let list_width = list.width;
         let list_height = list.height;
         for (offset, row) in self.rows.iter().enumerate().skip(first).take(visible_items) {
-            let style = if offset == self.selected {
-                &self.theme.ui_style.picker_selected_item
-            } else {
-                &self.theme.ui_style.picker_item
-            };
-            let marker = if offset == self.selected { "> " } else { "  " };
+            let styles = RowStyles::new(
+                &self.theme,
+                &self.theme.ui_style.dialog,
+                offset == self.selected,
+            );
+            let text_width = list_width.saturating_sub(ROW_PREFIX_WIDTH);
             let row_y = y + 1 + (offset - first) * item_height;
             let mut lines = row.text.lines();
             let spinner = if row.running {
@@ -314,26 +315,25 @@ impl Component for InlineHistoryPanel {
             } else {
                 String::new()
             };
-            let text = fit_display_width(
-                &format!("{marker}{spinner}{}", lines.next().unwrap_or_default()),
-                list_width,
-            );
             if row_y < y + 1 + list_height {
-                buffer.set_text(1, row_y, &text, style);
+                styles.paint(buffer, 1, row_y, list_width);
+                buffer.set_text(
+                    1 + ROW_PREFIX_WIDTH,
+                    row_y,
+                    &fit_display_width(
+                        &format!("{spinner}{}", lines.next().unwrap_or_default()),
+                        text_width,
+                    ),
+                    &styles.text,
+                );
             }
             if wide && row_y + 1 < y + 1 + list_height {
+                styles.fill(buffer, 1, row_y + 1, list_width);
                 buffer.set_text(
-                    1,
+                    1 + ROW_PREFIX_WIDTH,
                     row_y + 1,
-                    &fit_display_width(
-                        &format!("  {}", lines.next().unwrap_or_default()),
-                        list_width,
-                    ),
-                    if offset == self.selected {
-                        style
-                    } else {
-                        &self.theme.ui_style.muted
-                    },
+                    &fit_display_width(lines.next().unwrap_or_default(), text_width),
+                    &styles.detail,
                 );
             }
         }
@@ -828,6 +828,7 @@ mod tests {
             g: 42,
             b: 73,
         });
+        let selected_bg = RowStyles::new(&theme, &theme.ui_style.dialog, true).text.bg;
         let height = 30;
 
         for (viewport_width, list_width) in [(120, 47), (64, 62)] {
@@ -875,14 +876,14 @@ mod tests {
                 for row_y in row_y..row_y + selected_height {
                     for column in 1..=list_width {
                         assert_eq!(
-                            buffer.cells[row_y * viewport_width + column].style,
-                            theme.ui_style.picker_selected_item,
+                            buffer.cells[row_y * viewport_width + column].style.bg,
+                            selected_bg,
                             "viewport={viewport_width}, selected={selected}, cell=({column},{row_y})"
                         );
                     }
                     let boundary = &buffer.cells[row_y * viewport_width + list_width + 1];
                     assert_eq!(boundary.c, '│');
-                    assert_ne!(boundary.style.bg, theme.ui_style.picker_selected_item.bg);
+                    assert_ne!(boundary.style.bg, selected_bg);
                 }
             }
         }

@@ -5,14 +5,14 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     action::KeyAction,
-    theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
+    theme::{Style, SurfacePalette, Theme},
     ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 
 use super::{
     dialog::{Dialog, SurfaceRole},
-    ScreenRect, UiAction,
+    RowStyles, ScreenRect, UiAction, QUERY_MARKER, ROW_PREFIX_WIDTH,
 };
 
 /// Alternate help chord. Shift is allowed for layouts that need it to type `/`.
@@ -415,7 +415,10 @@ impl KeyboardShortcuts {
         paint(
             buffer,
             3,
-            &format!("/ {query}{}", if self.searching { "▏" } else { "" }),
+            &format!(
+                "{QUERY_MARKER} {query}{}",
+                if self.searching { "▏" } else { "" }
+            ),
             &palette.secondary,
         );
         paint(
@@ -426,7 +429,7 @@ impl KeyboardShortcuts {
         );
         let entries = self.matching();
         let selected = self.selected.min(entries.len().saturating_sub(1));
-        let content_width = rect.width.saturating_sub(4);
+        let content_width = rect.width.saturating_sub(3 + ROW_PREFIX_WIDTH);
         let (key_width, rows) = Self::rows(&entries, content_width);
         let visible = rect.height.saturating_sub(8);
         let first = Self::first_row(&rows, selected, visible);
@@ -436,27 +439,20 @@ impl KeyboardShortcuts {
                 paint(buffer, 5 + offset, &row.text, &palette.muted);
                 continue;
             }
-            let style = if row.entry == Some(selected) {
-                theme.selected_style(
-                    &palette.surface,
-                    &theme.list_selection_style(),
-                    SelectionForegroundPriority::Selection,
-                )
-            } else {
-                palette.surface.clone()
-            };
-            buffer.set_text(rect.x + 1, y, &" ".repeat(inner), &style);
+            let styles = RowStyles::new(theme, &palette.surface, row.entry == Some(selected));
+            styles.paint(buffer, rect.x + 1, y, inner);
+            let key_x = rect.x + 1 + ROW_PREFIX_WIDTH;
             buffer.set_text(
-                rect.x + 2,
+                key_x,
                 y,
                 &row.key,
-                &Style {
+                &theme.ensure_text_contrast(&Style {
                     bold: true,
                     fg: palette.accent.fg,
-                    ..style.clone()
-                },
+                    ..styles.text.clone()
+                }),
             );
-            buffer.set_text(rect.x + 2 + key_width + 2, y, &row.text, &style);
+            buffer.set_text(key_x + key_width + 2, y, &row.text, &styles.text);
         }
         if entries.is_empty() {
             paint(buffer, 5, "No matching shortcuts", &palette.muted);

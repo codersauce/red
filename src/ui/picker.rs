@@ -52,8 +52,8 @@ use crate::{
 use super::{
     first_prompt_line,
     picker_matching::{match_path, path_match_highlights, PathCandidate},
-    spinner_frame, ActionBar, ActionPriority, Component, Dialog, IconCatalog, List, ScreenRect,
-    UiAction, SPINNER_FRAME_INTERVAL_MS,
+    spinner_frame, ActionBar, ActionPriority, Component, Dialog, IconCatalog, List, RowStyles,
+    ScreenRect, UiAction, QUERY_MARKER, ROW_PREFIX_WIDTH, SPINNER_FRAME_INTERVAL_MS,
 };
 
 type SelectAction = Box<dyn Fn(String) -> Action + Send>;
@@ -1310,22 +1310,8 @@ impl Picker {
         }
     }
 
-    fn result_row_style(&self, selected: bool) -> Style {
-        let base = self.theme.ui_style.picker_item.clone();
-        if !selected {
-            return base;
-        }
-        let selection = Style {
-            fg: self
-                .theme_color("peekViewResult.selectionForeground")
-                .or(self.theme.ui_style.picker_selected_item.fg),
-            bg: self
-                .theme_color("peekViewResult.selectionBackground")
-                .or(self.theme.ui_style.picker_selected_item.bg),
-            ..self.theme.ui_style.picker_selected_item.clone()
-        };
-        self.theme
-            .selected_style(&base, &selection, SelectionForegroundPriority::Selection)
+    fn row_styles(&self, selected: bool) -> RowStyles {
+        RowStyles::new(&self.theme, &self.theme.ui_style.picker_item, selected)
     }
 
     fn result_label_style(&self, base: &Style) -> Style {
@@ -1570,16 +1556,7 @@ impl Picker {
         selected: bool,
     ) {
         let (x, y) = position;
-        if selected {
-            let marker_style = self.semantic_foreground(
-                row_style,
-                Some(self.theme.ui_style.picker_prompt.clone()),
-                true,
-            );
-            buffer.set_text(x, y, "›", &marker_style);
-        }
-
-        let mut icon_x = x + 2;
+        let mut icon_x = x + ROW_PREFIX_WIDTH;
         if !tree_prefix.is_empty() {
             let semantic = self
                 .color_style(&[
@@ -1995,7 +1972,7 @@ impl Picker {
         buffer.set_text(
             self.x + 1,
             layout.query_y,
-            "›",
+            QUERY_MARKER,
             &self.theme.ui_style.picker_prompt,
         );
 
@@ -2055,7 +2032,7 @@ impl Picker {
             let item = &items[*index];
             let item_index = top + offset;
             let is_selected = selected == Some(item_index);
-            let row_style = self.result_row_style(is_selected);
+            let row = self.row_styles(is_selected);
             let filter_highlights = self
                 .filter_highlight_action
                 .as_ref()
@@ -2067,7 +2044,8 @@ impl Picker {
                 .filter(|matches| !matches.is_empty());
             let label_matches = derived_label_matches.unwrap_or(&item.matches);
             let y = rect.y + offset;
-            buffer.fill_ascii_spaces(rect.x, y, rect.width, &row_style);
+            row.paint(buffer, rect.x, y, rect.width);
+            let row_style = row.text;
 
             let tree_prefix =
                 Self::visible_tree_prefix(tree_prefixes.as_deref(), *index, content_width);
@@ -2531,18 +2509,10 @@ impl Picker {
             let item_index = top + offset;
             let y = rect.y + offset;
             let is_selected = selected == Some(item_index);
-            let row_style = self.result_row_style(is_selected);
-            buffer.fill_ascii_spaces(rect.x, y, rect.width, &row_style);
-            if is_selected {
-                let marker_style = self.semantic_foreground(
-                    &row_style,
-                    Some(self.theme.ui_style.picker_prompt.clone()),
-                    true,
-                );
-                buffer.set_text(rect.x, y, "›", &marker_style);
-            }
+            let row = self.row_styles(is_selected);
+            row.paint(buffer, rect.x, y, rect.width);
             let visible = fit_display_width(item, content_width);
-            buffer.set_text(x, y, &visible, &row_style);
+            buffer.set_text(x, y, &visible, &row.text);
         }
     }
 

@@ -386,17 +386,15 @@ impl Component for ThemeSettings {
         ];
         for (index, text) in rows.into_iter().take(layout.results.height).enumerate() {
             let selected = index == self.row + 1;
-            let mut style = picker.result_row_style(selected);
+            let row = picker.row_styles(selected);
+            let mut style = row.text.clone();
             if index >= 2 && !self.enabled {
                 style.fg = picker.theme.ui_style.muted.fg;
             }
             let y = layout.results.y + index;
             let x = layout.results.x;
             let width = layout.results.width;
-            buffer.fill_ascii_spaces(x, y, width, &style);
-            if selected {
-                buffer.set_text(x, y, "›", &style);
-            }
+            row.paint(buffer, x, y, width);
             buffer.set_text(
                 x + 2,
                 y,
