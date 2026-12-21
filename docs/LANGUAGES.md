@@ -269,10 +269,10 @@ from every attached server and commands are sent back to their origin.
 
 Red sends ordinary single-result requests, such as completion, hover,
 navigation, symbols, and inlay hints, to the first ready attached server that
-advertises the capability. Server configuration names provide the stable
-alphabetical tie-breaker when more than one server supports the same request.
-Unsupported requests are not sent to an earlier server simply because its name
-sorts first.
+advertises the capability. A selected profile puts its primary server first,
+then its enabled companions in the order listed by the pack. For independently
+configured servers without a profile, configuration names still determine the
+order alphabetically. Red skips servers that lack the requested capability.
 
 For example, TypeScript and ESLint can share `.ts` and `.tsx` selectors:
 
