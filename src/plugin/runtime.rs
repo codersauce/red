@@ -15674,54 +15674,25 @@ mod tests {
             .notify_picker(menu_handle, PickerCallback::Selected(create_item))
             .unwrap();
         let prompt_handle = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::OpenCallbackPicker {
+            PluginRequest::OpenCallbackInput {
                 owner,
                 handle,
                 title,
-                items,
-                options,
+                initial,
             } => {
                 assert_eq!(owner, "git");
-                assert_eq!(title.as_deref(), Some("New branch name"));
-                assert!(options.external_filter);
-                assert_eq!(items.len(), 1);
-                assert_eq!(items[0].id, "submit");
+                assert_eq!(title, "New branch name");
+                assert_eq!(initial, "");
                 handle
             }
             _ => panic!("expected callback-backed branch prompt"),
         };
 
         runtime
-            .notify_picker(
+            .notify_composer(
                 prompt_handle,
-                PickerCallback::Query("feature/readable-pickers".to_string()),
+                ComposerCallback::Submitted("feature/readable-pickers".to_string()),
             )
-            .unwrap();
-        let submit_item = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::UpdatePickerItems { id, items } => {
-                assert_eq!(id, prompt_handle.get());
-                assert_eq!(items.len(), 1);
-                assert_eq!(
-                    items[0]
-                        .data
-                        .get("query")
-                        .and_then(serde_json::Value::as_str),
-                    Some("feature/readable-pickers")
-                );
-                assert_eq!(
-                    items[0]
-                        .data
-                        .get("prompt_kind")
-                        .and_then(serde_json::Value::as_str),
-                    Some("branch-create")
-                );
-                items[0].clone()
-            }
-            _ => panic!("expected prompt item update"),
-        };
-
-        runtime
-            .notify_picker(prompt_handle, PickerCallback::Selected(submit_item))
             .unwrap();
         runtime
             .notify(
@@ -17414,25 +17385,26 @@ mod tests {
         runtime
             .notify_picker(commit_picker, PickerCallback::Selected(no_edit))
             .unwrap();
-        let (confirmation, proceed) = loop {
-            if let PluginRequest::OpenCallbackPicker {
+        let confirmation = loop {
+            if let PluginRequest::OpenCallbackConfirmation {
                 handle,
                 title,
-                items,
+                options,
                 ..
             } = ACTION_DISPATCHER.recv_request()
             {
-                if title.as_deref() == Some("Amend commit") {
-                    let proceed = items
-                        .into_iter()
-                        .find(|item| item.id == "proceed")
-                        .expect("amend confirmation should contain proceed");
-                    break (handle, proceed);
-                }
+                assert_eq!(title, "Amend commit");
+                assert_eq!(options.accept_label.as_deref(), Some("Amend commit"));
+                break handle;
             }
         };
+        let accept = serde_json::from_value(serde_json::json!({
+            "id": "accept",
+            "label": "Amend commit",
+        }))
+        .unwrap();
         runtime
-            .notify_picker(confirmation, PickerCallback::Selected(proceed))
+            .notify_picker(confirmation, PickerCallback::Selected(accept))
             .unwrap();
 
         let mut amend_started = false;
@@ -17791,12 +17763,16 @@ mod tests {
             .starts_with(b"?? new-file.txt"));
     }
 
+    /// Opens the dashboard on a two-hunk change and returns its first added line.
     #[cfg(not(windows))]
-    #[tokio::test]
-    async fn git_dashboard_renders_structured_diff_and_stages_one_selected_line() {
+    async fn open_dashboard_on_changed_line(
+        root: &Path,
+    ) -> (
+        Runtime,
+        crate::plugin::workspace::WorkspaceRow,
+        crate::plugin::workspace::WorkspaceDocumentLine,
+    ) {
         drain_requests();
-        let repository = tempfile::tempdir().unwrap();
-        let root = repository.path();
         let file = root.join("tracked.rs");
         assert!(Command::new("git")
             .args(["init", "-q"])
@@ -17883,6 +17859,145 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
+        (runtime, selected_row, selected_line)
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn git_dashboard_discards_a_selected_line_only_after_confirmation() {
+        let repository = tempfile::tempdir().unwrap();
+        let root = repository.path();
+        let file = root.join("tracked.rs");
+        let (mut runtime, row, line) = open_dashboard_on_changed_line(root).await;
+        runtime
+            .notify(
+                "workspace:event:git-dashboard",
+                serde_json::json!({
+                    "action": "X",
+                    "focus": "detail",
+                    "detail_index": 0,
+                    "detail_line": line,
+                    "detail_selection": null,
+                    "row": row,
+                }),
+            )
+            .await
+            .unwrap();
+        let handle = loop {
+            if let PluginRequest::OpenCallbackConfirmation {
+                handle,
+                title,
+                message,
+                options,
+                ..
+            } = ACTION_DISPATCHER.recv_request()
+            {
+                assert_eq!(title, "Discard changes");
+                assert!(message.contains("tracked.rs"));
+                assert_eq!(options.accept_label.as_deref(), Some("Discard changes"));
+                break handle;
+            }
+        };
+        assert_eq!(fs::read_to_string(&file).unwrap(), "ONE\ntwo\nTHREE\n");
+
+        let accept = serde_json::from_value(serde_json::json!({
+            "id": "accept",
+            "label": "Accept",
+        }))
+        .unwrap();
+        runtime
+            .notify_picker(handle, PickerCallback::Selected(accept))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(&file).unwrap() != "one\ntwo\nthree\n" {
+            pump_process_events(&mut runtime).await.unwrap();
+            drain_requests();
+            assert!(
+                Instant::now() < deadline,
+                "confirmed hunk was not discarded"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn git_worktree_add_asks_for_a_branch_or_detached_head() {
+        drain_requests();
+        let repository = tempfile::tempdir().unwrap();
+        let root = repository.path();
+        assert!(Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+        let mut runtime = load_git_runtime(root).await;
+        drain_requests();
+        runtime
+            .notify(
+                "workspace:event:git-dashboard",
+                serde_json::json!({ "action": "w", "row": null }),
+            )
+            .await
+            .unwrap();
+
+        let choose = |runtime: &mut Runtime, expected: &str, choice: &str| {
+            let PluginRequest::OpenCallbackPicker {
+                handle,
+                title,
+                items,
+                ..
+            } = ACTION_DISPATCHER.recv_request()
+            else {
+                panic!("expected the {expected} menu");
+            };
+            assert_eq!(title.as_deref(), Some(expected));
+            let item = items.into_iter().find(|item| item.id == choice).unwrap();
+            runtime
+                .notify_picker(handle, PickerCallback::Selected(item))
+                .unwrap();
+        };
+        choose(&mut runtime, "Worktree", "Add");
+        let PluginRequest::OpenCallbackInput { handle, title, .. } =
+            ACTION_DISPATCHER.recv_request()
+        else {
+            panic!("expected the worktree path input");
+        };
+        assert_eq!(title, "Worktree path");
+        runtime
+            .notify_composer(
+                handle,
+                ComposerCallback::Submitted("../detached".to_string()),
+            )
+            .unwrap();
+        choose(&mut runtime, "New worktree", "Detached HEAD");
+        drain_requests();
+
+        runtime
+            .notify(
+                "workspace:event:git-dashboard",
+                serde_json::json!({ "action": "$", "row": null }),
+            )
+            .await
+            .unwrap();
+        let PluginRequest::OpenCallbackPicker { items, .. } = ACTION_DISPATCHER.recv_request()
+        else {
+            panic!("expected the command log");
+        };
+        assert!(items
+            .iter()
+            .any(|item| item.label == "git worktree add --detach ../detached"));
+        runtime.deactivate_all().await.unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn git_dashboard_renders_structured_diff_and_stages_one_selected_line() {
+        let repository = tempfile::tempdir().unwrap();
+        let root = repository.path();
+        let file = root.join("tracked.rs");
+        let (mut runtime, selected_row, selected_line) = open_dashboard_on_changed_line(root).await;
 
         runtime
             .notify(

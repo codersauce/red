@@ -312,7 +312,7 @@ function M.menu_selected(item)
         M.stash_item_selected(kind, value)
     elseif kind == "remote-menu" or kind == "remotes" then
         M.remote_item_selected(kind, value)
-    elseif kind == "worktree-menu" or kind == "worktrees" then
+    elseif kind == "worktree-menu" or kind == "worktree-head" or kind == "worktrees" then
         M.worktree_item_selected(kind, value)
     elseif kind == "reset-mode" then
         M.reset_mode_selected(value)
@@ -448,6 +448,13 @@ function M.worktree_item_selected(kind, value)
         else
             red.state.worktree_action = red.text.lower(value)
             M.capture_git("worktrees", { "worktree", "list", "--porcelain" })
+        end
+    elseif kind == "worktree-head" then
+        -- An empty input means cancel, so a detached worktree is its own choice.
+        if value == "New branch" then
+            M.open_prompt("worktree-add-branch", "New branch name", "")
+        else
+            M.run_simple_git { "worktree", "add", "--detach", util.text(red.state.worktree_path) }
         end
     else
         local action = util.text(red.state.worktree_action)

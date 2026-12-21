@@ -22,6 +22,8 @@ use super::{
 };
 
 const BUTTON_GAP: usize = 2;
+/// Widest message shown on one line before a confirmation wraps instead.
+const COMPACT_WIDTH: usize = 60;
 /// A choice dialog that opens unprompted ignores keys this soon after it appears, so
 /// keystrokes meant for the buffer cannot pick an option.
 const CHOICE_ARMING_DELAY: Duration = Duration::from_millis(350);
@@ -116,11 +118,15 @@ impl Confirmation {
     ) -> Self {
         let accept_label = options.accept_label.as_deref().unwrap_or("Accept");
         let cancel_label = options.cancel_label.as_deref().unwrap_or("Cancel");
-        let multiline = !options.rows.is_empty();
+        let message = message.into();
+        // Never clip the target of an action the user is about to approve.
+        let multiline = !options.rows.is_empty()
+            || message.contains('\n')
+            || display_width(&message) > COMPACT_WIDTH;
         Self::with_target(
             host,
             title.into(),
-            message.into(),
+            message,
             vec![accept_label.to_string(), cancel_label.to_string()],
             1,
             multiline,
@@ -512,7 +518,7 @@ fn confirmation_size(
         .max()
         .unwrap_or_default();
     let desired_width = message_width.max(rows_width).max(buttons_width);
-    let max_width = if multiline { 76 } else { 60 };
+    let max_width = if multiline { 76 } else { COMPACT_WIDTH };
     let width = desired_width
         .min(max_width.max(buttons_width))
         .min(viewport_width.saturating_sub(2))
@@ -670,20 +676,27 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_stays_compact_and_clips_long_messages() {
+    fn confirmation_stays_compact_but_wraps_long_targets() {
         let view = SurfaceView::test_terminal(80, 20);
-        let confirmation = Confirmation::new_callback(
-            &view,
-            "Delete?",
-            "A very long explanation that should stay inside a compact dialog instead of becoming a picker.",
-            PickerHandle::from_raw(1),
-        );
+        let confirmation = |message: &str| {
+            Confirmation::new_callback(&view, "Delete?", message, PickerHandle::from_raw(1))
+        };
+        let short = confirmation("feature/short-branch");
+        assert_eq!(short.dialog.height, 2);
+        assert!(short.dialog.width <= COMPACT_WIDTH);
+
+        let target = format!("{}/the-actual-target", "nested/".repeat(14));
+        let long = confirmation(&target);
         let mut buffer = RenderBuffer::new(80, 20, &Style::default());
-
-        confirmation.draw(&mut buffer).unwrap();
-
-        assert_eq!(confirmation.dialog.height, 2);
-        assert!(confirmation.dialog.width <= 60);
+        long.draw(&mut buffer).unwrap();
+        let shown = long
+            .body_rows()
+            .iter()
+            .flatten()
+            .map(|segment| segment.text.as_str())
+            .collect::<String>();
+        assert_eq!(shown, target);
+        assert!(long.dialog.height > 2);
     }
 
     #[test]

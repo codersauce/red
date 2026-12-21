@@ -352,10 +352,11 @@ function M.run_detail_action(event)
     end
     if normalized == "x" then
         red.state.hunk_patch = selected
-        red.ui.open_dynamic_picker("Discard selected changes", 490, {
-            { id = "cancel", label = "Cancel", kind = "Cancel" },
-            { id = "proceed", label = "Proceed", kind = "Destructive" },
-        }, { status = util.text(line.data.path) .. " · this cannot be undone by Red" })
+        M.open_action_confirmation(
+            "Discard changes",
+            util.text(line.data.path) .. "\nThis cannot be undone by Red.",
+            M.reset_confirmed
+        )
     elseif normalized == "s" then
         M.apply_hunk("stage", selected)
     else

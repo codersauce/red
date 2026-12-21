@@ -16,15 +16,22 @@ function M.confirm_commit(mode, message)
     M.open_confirmation("Amend commit", "Rewrite HEAD with the new message.")
 end
 
+-- The title names the action, so it also labels the button that performs it.
+function M.open_action_confirmation(title, impact, selected)
+    red.ui.open_confirm(
+        title,
+        impact,
+        { selected = selected },
+        { accept_label = title, cancel_label = "Cancel" }
+    )
+end
+
 function M.open_confirmation(title, impact)
-    red.ui.open_picker(title, {
-        { id = "cancel", label = "Cancel", kind = "Cancel" },
-        { id = "proceed", label = "Proceed", kind = "Proceed" },
-    }, { status = impact }, { selected = M.confirmation_selected })
+    M.open_action_confirmation(title, impact, M.confirmation_selected)
 end
 
 function M.confirmation_selected(item)
-    if item.id ~= "proceed" then
+    if item.id ~= "accept" then
         return
     end
     local mode = util.text(red.state.confirm_mode)
