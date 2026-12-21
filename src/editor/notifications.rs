@@ -16,6 +16,10 @@ fn pack_for_message(config: &Config, record: &Notification) -> Option<(String, b
     let NotificationKey::Text(key) = record.key.as_ref()? else {
         return None;
     };
+    pack_for_issue(config, key)
+}
+
+fn pack_for_issue(config: &Config, key: &str) -> Option<(String, bool)> {
     let (kind, name) = key.split_once(':')?;
     if kind == "lsp" && name.starts_with("rust:") {
         return Some(("rust".into(), true));
@@ -234,16 +238,36 @@ impl Editor {
     /// Publish only an unresolved condition with a concrete remedy. Producers own
     /// its stable key and must resolve it when that condition no longer applies.
     pub(super) fn report_issue(&mut self, key: String, message: String) {
-        let notice = Notice::new(NotificationSource::Editor, Severity::Error, &message)
+        self.report_issue_details(key, &message, &message);
+    }
+
+    /// Keep the remedy visible in narrow terminals and the full failure in :messages.
+    pub(super) fn report_lsp_startup_failure(&mut self, server_key: &str, details: &str) {
+        let key = format!("lsp:{server_key}");
+        let Some((language, true)) = pack_for_issue(&self.config, &key) else {
+            self.report_issue_details(key, details, details);
+            return;
+        };
+        let command = crate::lsp::manager::launch_config(&self.config.lsp, server_key)
+            .and_then(|s| std::path::Path::new(&s.command).file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Language server");
+        let remedy = format!(":LspStatus {language}");
+        let summary = format!("{} · {command} unavailable", remedy.trim_end());
+        self.report_issue_details(key, &summary, details);
+    }
+
+    fn report_issue_details(&mut self, key: String, message: &str, details: &str) {
+        let notice = Notice::new(NotificationSource::Editor, Severity::Error, message)
             .with_key(key)
-            .with_details(&message);
+            .with_details(details);
         if let Err(error) = self.publish_notification(notice) {
             log!("could not retain issue: {error}");
-            self.notification_fallback = Some(message.clone());
+            self.notification_fallback = Some(message.to_owned());
         } else {
             self.notification_fallback = None;
         }
-        self.set_notification_message(Severity::Error, Some(message));
+        self.set_notification_message(Severity::Error, Some(message.to_owned()));
     }
 
     pub(super) fn resolve_issue(&mut self, source: &NotificationSource, key: &str) {
@@ -981,7 +1005,19 @@ mod tests {
             },
         );
         editor.config.package_language_ids.insert("k1".into());
-        editor.report_issue("lsp:k1:/project".into(), "missing tool".into());
+        let mut server = editor.config.lsp.servers["rust"].clone();
+        server.command = "k1lsp".into();
+        editor.config.lsp.servers.insert("k1".into(), server);
+        let failure = "k1 failed to start k1lsp: No such file or directory. Workspace: /project";
+        editor.report_lsp_startup_failure("k1:/project", failure);
+        assert_eq!(
+            editor.last_error.as_deref(),
+            Some(":LspStatus k1 · k1lsp unavailable")
+        );
+        assert!(editor
+            .notifications
+            .records()
+            .any(|n| n.content.details.as_deref() == Some(failure)));
         editor.open_messages();
         let event = Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
         let dialog = editor.current_dialog.as_mut().unwrap();

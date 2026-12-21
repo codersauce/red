@@ -14312,7 +14312,7 @@ impl Editor {
                 None
             }
             InboundMessage::StartupFailure { key, message } => {
-                self.report_issue(format!("lsp:{key}"), message.clone());
+                self.report_lsp_startup_failure(key, message);
                 None
             }
             InboundMessage::ClientFailure { source, error } => {
