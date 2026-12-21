@@ -12,8 +12,10 @@ workspaces retain their own interaction, ownership, and security boundaries.
 - `src/plugin/overlay.rs` composites every visible plugin overlay into every frame,
   ordered by its existing z-index. A clean overlay is still visible in the next newly
   allocated render buffer.
-- `src/ui/dialog.rs` owns modal and popup border clipping, title and footer insets,
-  optional rounded corners, and `Dialog` or `Popup` theme-role updates.
+- `src/ui/dialog.rs` owns modal and popup border clipping, title and footer insets, and
+  `Dialog` or `Popup` theme-role updates. Every frame has rounded corners and a
+  left-aligned title. Surfaces that do not use `Dialog` (completion, Learn, and action
+  menus) paint the same frame through `draw_border`; they do not draw their own.
 - `src/ui/prompt_buffer.rs` owns real, unnamed, rope-backed prompt buffers, grapheme
   cursors, Vim modes, actual undo history, bounded prompt history, non-destructive
   reverse-history previews, and terminal-paste normalization. Floating and docked

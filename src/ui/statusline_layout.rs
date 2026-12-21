@@ -15,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     ActionPriority, Component, IconCatalog, UiAction,
 };
 
@@ -85,7 +85,6 @@ impl StatuslineLayoutPanel {
             y,
             width,
             height,
-            BorderStyle::Rounded,
             SurfaceRole::Dialog,
         );
         dialog.set_actions(statusline_actions());

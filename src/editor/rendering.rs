@@ -5047,16 +5047,16 @@ mod tests {
         let first = expected
             .cells
             .iter()
-            .position(|cell| cell.c == '┌')
+            .position(|cell| cell.c == '╭')
             .unwrap();
         let (left, top) = (first % 60, first / 60);
         let right = left
             + expected.cells[first..(top + 1) * 60]
                 .iter()
-                .position(|cell| cell.c == '┐')
+                .position(|cell| cell.c == '╮')
                 .unwrap();
         let bottom = (top..10)
-            .find(|row| expected.cells[row * 60 + left].c == '└')
+            .find(|row| expected.cells[row * 60 + left].c == '╰')
             .unwrap();
         editor.render_commands.push_back(RenderCommand::BufferText {
             x: 0,

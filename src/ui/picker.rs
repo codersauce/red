@@ -50,7 +50,6 @@ use crate::{
 };
 
 use super::{
-    dialog::BorderStyle,
     first_prompt_line,
     picker_matching::{match_path, path_match_highlights, PathCandidate},
     spinner_frame, ActionBar, ActionPriority, Component, Dialog, IconCatalog, List, ScreenRect,
@@ -428,7 +427,6 @@ impl Picker {
             geometry.y,
             geometry.width,
             geometry.height.saturating_sub(1),
-            BorderStyle::Single,
             super::dialog::SurfaceRole::Popup,
         );
         let list = List::new(
@@ -5187,8 +5185,8 @@ mod tests {
         assert!(picker.y + picker.height < 10);
         let top = render_row(&buffer, picker.y);
         let bottom = render_row(&buffer, picker.y + picker.height);
-        assert_eq!(top.chars().last(), Some('┐'));
-        assert_eq!(bottom.chars().last(), Some('┘'));
+        assert_eq!(top.chars().last(), Some('╮'));
+        assert_eq!(bottom.chars().last(), Some('╯'));
     }
 
     #[test]

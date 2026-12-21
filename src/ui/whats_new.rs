@@ -23,7 +23,7 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     hover_info::hover_span_style,
     paint_rich_text, ActionPriority, Component, UiAction,
 };
@@ -138,11 +138,9 @@ impl WhatsNewPanel {
             y,
             width,
             height,
-            BorderStyle::Rounded,
             SurfaceRole::Dialog,
         )
-        .with_uniform_background()
-        .with_left_aligned_title();
+        .with_uniform_background();
         dialog.set_header_status(Some(format!("v{}", notes.version)));
 
         let mut panel = Self {

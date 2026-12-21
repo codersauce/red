@@ -11,7 +11,9 @@ use crate::{
     unicode_utils::{display_width, truncate_display_width},
 };
 
-use super::{ActionBar, ActionBarRole, ActionPriority, Component, UiAction};
+use super::{
+    dialog::draw_border, ActionBar, ActionBarRole, ActionPriority, Component, ScreenRect, UiAction,
+};
 
 const WIDE_HUB: usize = 92;
 const LIST_WIDTH: usize = 40;
@@ -791,25 +793,13 @@ fn horizontal_rule(buffer: &mut RenderBuffer, x: usize, y: usize, width: usize, 
 }
 
 fn draw_frame(buffer: &mut RenderBuffer, area: Region, style: &Style) {
-    if area.width < 2 || area.height < 2 {
-        return;
-    }
-    let last_x = area.right() - 1;
-    let last_y = area.bottom() - 1;
-    horizontal_rule(buffer, area.x + 1, area.y, area.width - 2, style);
-    horizontal_rule(buffer, area.x + 1, last_y, area.width - 2, style);
-    for y in area.y + 1..last_y {
-        put(buffer, area.x, y, 1, "│", style);
-        put(buffer, last_x, y, 1, "│", style);
-    }
-    for (x, y, glyph) in [
-        (area.x, area.y, "╭"),
-        (last_x, area.y, "╮"),
-        (area.x, last_y, "╰"),
-        (last_x, last_y, "╯"),
-    ] {
-        put(buffer, x, y, 1, glyph, style);
-    }
+    let bounds = ScreenRect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: area.height,
+    };
+    draw_border(buffer, bounds, style);
 }
 
 /// Uses the same caps and continuous rails as selected agent-scrollback prompts.

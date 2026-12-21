@@ -11,7 +11,7 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     ScreenRect, UiAction,
 };
 
@@ -376,10 +376,8 @@ impl KeyboardShortcuts {
             rect.y,
             inner,
             rect.height - 2,
-            BorderStyle::Rounded,
             SurfaceRole::Dialog,
-        )
-        .with_left_aligned_title();
+        );
         if inner > display_width(" Keyboard shortcuts ") + display_width(" F1 or Alt+/ ") {
             dialog.set_header_status(Some("F1 or Alt+/".to_owned()));
         }
