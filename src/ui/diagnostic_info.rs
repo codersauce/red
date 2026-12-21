@@ -11,7 +11,7 @@ use textwrap::Options;
 use crate::{
     action::{Action, KeyAction},
     lsp::{normalized_file_path, Diagnostic, DiagnosticSeverity},
-    theme::{Style, Theme},
+    theme::{Style, Theme, Tone},
     ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
@@ -346,30 +346,12 @@ pub(crate) fn diagnostic_color(
     theme: &Theme,
     severity: Option<&DiagnosticSeverity>,
 ) -> Option<crate::color::Color> {
-    let color = |keys: &[&str]| keys.iter().find_map(|key| theme.colors.get(*key).copied());
-    match severity {
-        Some(DiagnosticSeverity::Warning) => color(&[
-            "editorWarning.foreground",
-            "list.warningForeground",
-            "terminal.ansiYellow",
-        ]),
-        Some(DiagnosticSeverity::Information) => color(&[
-            "editorInfo.foreground",
-            "notificationsInfoIcon.foreground",
-            "terminal.ansiBlue",
-        ]),
-        Some(DiagnosticSeverity::Hint) => color(&[
-            "editorHint.foreground",
-            "editorInlayHint.foreground",
-            "descriptionForeground",
-        ]),
-        Some(DiagnosticSeverity::Error) | None => color(&[
-            "editorError.foreground",
-            "errorForeground",
-            "terminal.ansiRed",
-        ])
-        .or_else(|| theme.error_style.as_ref().and_then(|style| style.fg)),
-    }
+    theme.tone_color(match severity {
+        Some(DiagnosticSeverity::Warning) => Tone::Warning,
+        Some(DiagnosticSeverity::Information) => Tone::Info,
+        Some(DiagnosticSeverity::Hint) => Tone::Hint,
+        Some(DiagnosticSeverity::Error) | None => Tone::Error,
+    })
 }
 
 fn diagnostic_style(theme: &Theme, severity: Option<&DiagnosticSeverity>) -> Style {

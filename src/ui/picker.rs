@@ -41,7 +41,7 @@ use crate::{
     highlighter::{style_info_to_highlight_spans, HighlightSpan, Highlighter, LanguageRegistry},
     keyboard::is_word_backspace,
     plugin_contract::dialogs::{PickerCallback, PickerHandle},
-    theme::{SelectionForegroundPriority, Style, Theme},
+    theme::{SelectionForegroundPriority, Style, Theme, Tone},
     ui::RenderBuffer,
     unicode_utils::{
         byte_to_char, char_slice, delete_last_word, display_width, fit_display_width,
@@ -1341,6 +1341,13 @@ impl Picker {
         })
     }
 
+    fn tone_style(&self, tone: Tone) -> Option<Style> {
+        self.theme.tone_color(tone).map(|fg| Style {
+            fg: Some(fg),
+            ..Style::default()
+        })
+    }
+
     fn role_style(&self, role: &str) -> Option<Style> {
         match role.to_ascii_lowercase().as_str() {
             "file" | "filepath" | "filematch" | "folder" | "buffer" => self
@@ -1350,39 +1357,19 @@ impl Picker {
                 Some(self.theme.ui_style.picker_prompt.clone())
             }
             "success" | "preferred" | "proceed" | "added" | "created" | "staged" => self
-                .color_style(&[
-                    "gitDecoration.addedResourceForeground",
-                    "editorGutter.addedBackground",
-                    "testing.iconPassed",
-                ])
+                .tone_style(Tone::Success)
                 .or_else(|| self.theme.get_style("markup.inserted")),
             "warning" | "warn" | "modified" | "amend" | "permission" => self
-                .color_style(&[
-                    "editorWarning.foreground",
-                    "notificationsWarningIcon.foreground",
-                    "gitDecoration.modifiedResourceForeground",
-                ])
+                .tone_style(Tone::Warning)
                 .or_else(|| self.theme.get_style("markup.changed")),
             "error" | "failed" | "deleted" | "conflict" | "destructive" => self
-                .color_style(&[
-                    "editorError.foreground",
-                    "errorForeground",
-                    "gitDecoration.deletedResourceForeground",
-                ])
+                .tone_style(Tone::Error)
                 .or_else(|| self.theme.get_style("markup.deleted")),
             "info" | "reference" | "match" | "search" => self
-                .color_style(&[
-                    "editorInfo.foreground",
-                    "notificationsInfoIcon.foreground",
-                    "peekViewResult.fileForeground",
-                ])
+                .tone_style(Tone::Info)
                 .or_else(|| Some(self.theme.ui_style.picker_prompt.clone())),
             "hint" => self
-                .color_style(&[
-                    "editorHint.foreground",
-                    "notificationsInfoIcon.foreground",
-                    "editorInfo.foreground",
-                ])
+                .tone_style(Tone::Hint)
                 .or_else(|| Some(self.theme.ui_style.muted.clone())),
             "gitbranch" | "gitremote" => self
                 .color_style(&[

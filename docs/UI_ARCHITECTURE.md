@@ -16,6 +16,9 @@ workspaces retain their own interaction, ownership, and security boundaries.
   `Dialog` or `Popup` theme-role updates. Every frame has rounded corners and a
   left-aligned title. Surfaces that do not use `Dialog` (completion, Learn, and action
   menus) paint the same frame through `draw_border`; they do not draw their own.
+- `src/theme/surface.rs` owns the meaning of UI color. `Theme::tone_color` maps success,
+  warning, error, info, and hint to theme keys, and `SurfacePalette` adds contrast repair
+  for a given background. Components use these instead of reading theme keys themselves.
 - `src/ui/prompt_buffer.rs` owns real, unnamed, rope-backed prompt buffers, grapheme
   cursors, Vim modes, actual undo history, bounded prompt history, non-destructive
   reverse-history previews, and terminal-paste normalization. Floating and docked
