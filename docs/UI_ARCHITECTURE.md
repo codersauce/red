@@ -29,6 +29,13 @@ workspaces retain their own interaction, ownership, and security boundaries.
   Pickers, Messages, inline history, F1, and action menus paint it; completion shares the
   highlight but keeps its compact columns without a marker. Filter fields start with `/`,
   so a query never looks like a selected row.
+- `src/ui/pointer.rs` owns pointer timing: a click selects a row, a double click accepts it
+  as Enter does, and the wheel moves three rows. Pickers and Learn share it; plugin panels
+  use the same double-click interval.
+- Read-only panels close with `q` or Esc and move with `j`/`k`, `g`/`G`, Home/End,
+  Ctrl-d/u, and PageUp/PageDown. A panel's own command wins over a shared letter: `g` in
+  inline history jumps to the code, so Home is its first-row key. In surfaces that take
+  typing, letters are always text.
 - `src/ui/selection.rs` owns selected-row viewport clamping and streaming
   `FollowTailViewport` state. Text panels preserve a manually interrupted tail rather
   than jumping to a newly streamed response.

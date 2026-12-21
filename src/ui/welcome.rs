@@ -443,7 +443,16 @@ impl Component for WelcomePanel {
                 }
                 (KeyCode::Char('c'), _) => Some(KeyAction::Single(Action::CreateStarterConfig)),
                 (KeyCode::Char('v'), _) => self.open_highlights(),
-                (KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab, _) => {
+                (
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Char('j' | 'k')
+                    | KeyCode::Tab
+                    | KeyCode::BackTab,
+                    _,
+                ) => {
                     self.toggle_selection();
                     Some(KeyAction::Single(Action::Refresh))
                 }
@@ -469,6 +478,17 @@ impl Component for WelcomePanel {
                 }
                 (KeyCode::Up | KeyCode::Char('k'), _) => {
                     self.release_scroll = self.release_scroll.saturating_sub(1);
+                    Some(KeyAction::Single(Action::Refresh))
+                }
+                (KeyCode::Home | KeyCode::Char('g'), _) => {
+                    self.release_scroll = 0;
+                    Some(KeyAction::Single(Action::Refresh))
+                }
+                (KeyCode::End | KeyCode::Char('G'), _) => {
+                    self.release_scroll = self
+                        .release_lines
+                        .len()
+                        .saturating_sub(self.release_body_height());
                     Some(KeyAction::Single(Action::Refresh))
                 }
                 (KeyCode::Char('d'), KeyModifiers::CONTROL) | (KeyCode::PageDown, _) => {

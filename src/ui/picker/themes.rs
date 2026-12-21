@@ -259,14 +259,9 @@ impl Component for ThemeBrowser {
                         self.activate_surface_action(&action)
                     };
                 }
-                let index = clicked_row(&self.picker, mouse)? + self.picker.list.top_index();
-                self.picker.visible_dynamic_items.get(index)?;
-                let previous = self.picker.selected_item();
-                self.picker.list.set_selected_index(index);
-                let selected = self.picker.selected_item();
-                return (selected != previous).then(|| {
-                    KeyAction::Single(Action::ThemeBrowser(ThemeAction::Preview(selected)))
-                });
+                if self.picker.is_accept_click(event) {
+                    return self.handle_event(&ENTER);
+                }
             }
             _ => {}
         }

@@ -420,6 +420,8 @@ impl Component for MessagesPanel {
         Self::action(match key.code {
             KeyCode::Char('j') | KeyCode::Down => MessageAction::Next,
             KeyCode::Char('k') | KeyCode::Up => MessageAction::Previous,
+            KeyCode::Char('g') | KeyCode::Home => MessageAction::Select(self.view.rows.first()?.id),
+            KeyCode::Char('G') | KeyCode::End => MessageAction::Select(self.view.rows.last()?.id),
             KeyCode::Char('/') => MessageAction::Search,
             KeyCode::Char('f') => MessageAction::CycleFilter,
             KeyCode::Enter | KeyCode::Char('d') => MessageAction::Acknowledge,
@@ -785,6 +787,30 @@ pub(super) mod tests {
                     assert_ne!(boundary.style.bg, selected_bg);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn g_and_shift_g_select_the_first_and_last_messages() {
+        let mut center = NotificationCenter::default();
+        let rows = (0..4)
+            .map(|n| message_row(&mut center, format!("message {n}"), String::new()))
+            .collect::<Vec<_>>();
+        let (first, last) = (rows[0].id, rows[3].id);
+        let mut panel = MessagesPanel::new(view(rows), 120, 30, &Theme::default());
+        for (code, id) in [
+            (KeyCode::Char('G'), last),
+            (KeyCode::End, last),
+            (KeyCode::Char('g'), first),
+            (KeyCode::Home, first),
+        ] {
+            assert_eq!(
+                panel.handle_event(&Event::Key(crossterm::event::KeyEvent::new(
+                    code,
+                    KeyModifiers::NONE
+                ))),
+                MessagesPanel::action(MessageAction::Select(id))
+            );
         }
     }
 }

@@ -64,7 +64,11 @@ impl List {
         self.move_by(-(self.height as isize));
     }
 
-    fn move_by(&mut self, delta: isize) {
+    pub(crate) fn len(&self) -> usize {
+        self.viewport.len()
+    }
+
+    pub(crate) fn move_by(&mut self, delta: isize) {
         if self.viewport.len() == 0 || self.height == 0 {
             return;
         }

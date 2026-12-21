@@ -33,6 +33,7 @@ pub(crate) mod text_link;
 pub(crate) use picker::{ThemeBrowser, ThemeCatalogEntry, ThemeSettings};
 mod picker_items;
 mod picker_matching;
+mod pointer;
 mod prompt_buffer;
 pub mod render_buffer;
 pub use render_buffer::RenderBuffer;
@@ -93,6 +94,7 @@ pub use picker::{
     PickerPresentation, PickerPreview, PickerUpdate,
 };
 pub(crate) use picker::{MAX_UNFOCUSED_PREVIEW_BYTES, MIN_HORIZONTAL_PREVIEW_PANE_WIDTH};
+pub(crate) use pointer::{RowClicks, DOUBLE_CLICK_INTERVAL, WHEEL_ROWS};
 pub(crate) use prompt_buffer::{
     first_prompt_line, normalize_prompt_newlines, PromptBuffer, PromptInput, PromptKeyPolicy,
     PROMPT_MAX_BYTES,

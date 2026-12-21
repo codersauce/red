@@ -16,7 +16,7 @@ use std::{
     hash::{Hash, Hasher},
     ops::Range,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use crossterm::event::{Event, KeyCode, KeyModifiers};
@@ -3256,8 +3256,6 @@ impl PanelPresentation {
     }
 }
 
-const ROW_DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
-
 struct RowClick {
     panel_id: String,
     row_id: String,
@@ -4968,7 +4966,7 @@ impl PanelManager {
         let is_double_click = self.last_text_link_click.take().is_some_and(|click| {
             click.panel_id == panel_id
                 && click.link_id == link.id
-                && now.duration_since(click.at) <= ROW_DOUBLE_CLICK_INTERVAL
+                && now.duration_since(click.at) <= crate::ui::DOUBLE_CLICK_INTERVAL
         });
         if is_double_click {
             Some(link.target)
@@ -5825,7 +5823,7 @@ impl PanelManager {
             let is_double_click = previous_row_click.is_some_and(|click| {
                 click.panel_id == panel.id
                     && click.row_id == row.id
-                    && now.duration_since(click.at) <= ROW_DOUBLE_CLICK_INTERVAL
+                    && now.duration_since(click.at) <= crate::ui::DOUBLE_CLICK_INTERVAL
             });
             if is_double_click {
                 "activate"
@@ -8253,6 +8251,7 @@ mod tests {
         color::{contrast_ratio, Color},
         theme::parse_vscode_theme,
     };
+    use std::time::Duration;
 
     #[test]
     fn inline_handoff_draft_requires_confirmation_and_is_undoable() {
@@ -11374,7 +11373,7 @@ mod tests {
             None
         );
         manager.last_text_link_click.as_mut().unwrap().at -=
-            ROW_DOUBLE_CLICK_INTERVAL + Duration::from_millis(1);
+            crate::ui::DOUBLE_CLICK_INTERVAL + Duration::from_millis(1);
         assert_eq!(
             manager.double_clicked_text_link_at_position(placement.x + 1, 2, 80, 20),
             None
@@ -12702,7 +12701,7 @@ mod tests {
         assert_eq!(different_row.action, "select");
 
         manager.last_row_click.as_mut().unwrap().at -=
-            ROW_DOUBLE_CLICK_INTERVAL + Duration::from_millis(1);
+            crate::ui::DOUBLE_CLICK_INTERVAL + Duration::from_millis(1);
         let expired = manager.focus_panel_at_position(1, 1, 80, 20).unwrap();
         assert_eq!(expired.action, "select");
     }
