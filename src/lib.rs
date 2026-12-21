@@ -52,6 +52,7 @@ pub mod inline_context;
 pub mod inline_history;
 pub mod keyboard;
 pub mod language;
+pub mod language_tools;
 mod learn;
 pub mod logger;
 pub mod lsp;

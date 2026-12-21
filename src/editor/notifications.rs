@@ -8,6 +8,46 @@ use crate::{
     ui::{MessageRow, MessagesPanel, MessagesView},
 };
 
+fn pack_for_message(config: &Config, record: &Notification) -> Option<(String, bool)> {
+    use crate::notification::NotificationKey;
+    if record.is_dismissed() || record.source != NotificationSource::Editor {
+        return None;
+    }
+    let NotificationKey::Text(key) = record.key.as_ref()? else {
+        return None;
+    };
+    let (kind, name) = key.split_once(':')?;
+    if kind == "lsp" && name.starts_with("rust:") {
+        return Some(("rust".into(), true));
+    }
+    let mut matches = config.package_language_ids.iter().filter(|id| {
+        let Some(spec) = config.languages.get(*id) else {
+            return false;
+        };
+        match kind {
+            "lsp" => spec.lsp.as_ref().is_some_and(|server| {
+                name.strip_prefix(server.server.as_deref().unwrap_or(id.as_str()))
+                    .is_some_and(|suffix| suffix.starts_with(':'))
+            }),
+            "formatter" => spec
+                .formatter
+                .as_ref()
+                .is_some_and(|tool| tool.name == name),
+            _ => false,
+        }
+    });
+    let id = matches.next()?;
+    // A shared formatter can have different plugins for each language.
+    Some((
+        if matches.next().is_none() {
+            id.clone()
+        } else {
+            String::new()
+        },
+        kind == "lsp",
+    ))
+}
+
 #[derive(Clone, Copy, Default)]
 enum MessageFilter {
     #[default]
@@ -713,8 +753,15 @@ impl Editor {
                 detail.push_str(&format!("\n\n{}\n\ny copies the command. After a manual install, run :languages reload.", offer.command()));
             }
         }
+        let has_pack_tools = offer.is_none()
+            && browser
+                .selected
+                .and_then(|id| self.notifications.get(id))
+                .and_then(|record| pack_for_message(&self.config, record))
+                .is_some();
         let view = MessagesView {
             can_install,
+            has_pack_tools,
             confirming_install: browser.confirming_install.is_some(),
             tasks: browser.tasks,
             rows,
@@ -809,6 +856,17 @@ impl Editor {
                 browser.scroll = 0;
             }
             MessageAction::Install => {
+                if offer.is_none() {
+                    if let Some((group, lsp)) = browser
+                        .selected
+                        .and_then(|id| self.notifications.get(id))
+                        .and_then(|record| pack_for_message(&self.config, record))
+                    {
+                        self.close_messages();
+                        self.inspect_pack_tools(&group, lsp);
+                        return;
+                    }
+                }
                 browser.confirming_install = offer.cloned();
                 browser.scroll = 0;
             }
@@ -900,6 +958,47 @@ mod tests {
             relative_notice_age(now - Duration::from_secs(3 * 24 * 60 * 60), now).as_deref(),
             Some("3d ago")
         );
+    }
+
+    #[test]
+    fn language_tool_actions_resolve_the_failed_pack_server() {
+        let mut editor = editor(100, 24);
+        let runtime = Runtime::new();
+        for name in ["LspStatus", "LspInstall", "LspUpdate"] {
+            assert_eq!(
+                editor.handle_command(&format!("{name} k1"), &runtime),
+                vec![Action::PluginManagerSelect("servers:k1".into())]
+            );
+        }
+        editor.config.languages.insert(
+            "k1".into(),
+            crate::config::LanguageConfig {
+                lsp: Some(crate::config::LanguageLspConfig {
+                    command: Some("k1lsp".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        editor.config.package_language_ids.insert("k1".into());
+        editor.report_issue("lsp:k1:/project".into(), "missing tool".into());
+        editor.open_messages();
+        let event = Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        let dialog = editor.current_dialog.as_mut().unwrap();
+        assert!(matches!(
+            dialog.handle_event(&event),
+            Some(KeyAction::Single(Action::MessageHistory(
+                MessageAction::Install
+            )))
+        ));
+        editor.config.package_language_ids.clear();
+        editor.refresh_message_browser();
+        assert!(editor
+            .current_dialog
+            .as_mut()
+            .unwrap()
+            .handle_event(&event)
+            .is_none());
     }
 
     #[test]

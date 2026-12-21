@@ -120,6 +120,10 @@ impl Editor {
                         "Retrying official language-pack catalog…".to_string(),
                     ));
                     runtime.send_request(PluginRequest::Action(Action::ListPlugins));
+                } else if let Some(id) = selection.strip_prefix("tools:") {
+                    self.inspect_pack_tools(id, false);
+                } else if let Some(id) = selection.strip_prefix("servers:") {
+                    self.inspect_pack_tools(id, true);
                 } else if selection == "custom-source" {
                     self.current_dialog = Some(Box::new(InputPrompt::new(
                         self,
@@ -167,6 +171,14 @@ impl Editor {
                             "Check for updates",
                             format!("Installed v{}", installed.version),
                             "Update",
+                        ));
+                    }
+                    if installed.enabled && installed.has_languages {
+                        actions.push(plugin_manager_action_item(
+                            format!("tools:{id}"),
+                            "Tools",
+                            "Language servers and formatters",
+                            "Tools",
                         ));
                     }
                     actions.push(plugin_manager_action_item(
@@ -225,7 +237,9 @@ impl Editor {
                         .status(status)
                         .content_sized(84, 8)
                         .select_action(|operation| {
-                            if let Some(package) = operation.strip_prefix("trust\t") {
+                            if operation.starts_with("tools:") {
+                                Action::PluginManagerSelect(operation)
+                            } else if let Some(package) = operation.strip_prefix("trust\t") {
                                 Action::PluginManagerTrustConsent(package.to_string())
                             } else {
                                 Action::PluginManagerAction(operation)
@@ -262,7 +276,7 @@ impl Editor {
                         choices.push(plugin_manager_action_item(
                             "install-and-trust".to_string(),
                             "Install with syntax highlighting",
-                            format!("Approve {} verified grammar(s)", artifact.grammars.len()),
+                            "Native code runs inside Red",
                             "Warning",
                         ));
                     }
@@ -280,6 +294,14 @@ impl Editor {
                         },
                         "Install",
                     ));
+                    if has_native_grammars {
+                        choices.push(plugin_manager_action_item(
+                            "inspect".to_string(),
+                            "Inspect grammar digests",
+                            "SHA-256 and source",
+                            "Details",
+                        ));
+                    }
                     choices.push(plugin_manager_action_item(
                         "cancel".to_string(),
                         "Back to language packs",
@@ -288,7 +310,11 @@ impl Editor {
                     ));
                     let confirmed_package = package.clone();
                     let confirmed_catalog_url = self.plugin_catalog_url.clone();
-                    let mut status = catalog_package_action_status(package);
+                    let mut status = format!(
+                        "{} · {}",
+                        package.repository,
+                        catalog_package_action_status(package)
+                    );
                     if replacing_custom {
                         status.push_str(" · Replaces custom install");
                     }
@@ -301,7 +327,12 @@ impl Editor {
                         .content_sized(84, 8)
                         .select_action(move |choice| match choice.as_str() {
                             "cancel" => Action::ListPlugins,
-                            "install-and-trust" => Action::PluginManagerCatalogConsent {
+                            "install-and-trust" => confirmed_catalog_install_action(
+                                &confirmed_catalog_url,
+                                &confirmed_package,
+                                true,
+                            ),
+                            "inspect" => Action::PluginManagerCatalogConsent {
                                 catalog_url: confirmed_catalog_url.clone(),
                                 package: Box::new(confirmed_package.clone()),
                             },
@@ -393,6 +424,7 @@ impl Editor {
                         ),
                     };
                     runtime.send_request(PluginRequest::Action(Action::PluginManagerFinished {
+                        package: None,
                         message,
                         reload_languages,
                         restart_plugins,
@@ -414,77 +446,31 @@ impl Editor {
                     let result = manager
                         .install_catalog_package(&catalog_url, &package, trust_native_grammars)
                         .await;
-                    let (message, reload_languages) = match result {
-                        Ok(package)
-                            if package.has_native_grammars && !trust_native_grammars => (
-                            format!(
-                                "Installed {} {}. Its native grammar remains disabled until you approve it.",
-                                package.name, package.version
-                            ),
-                            false,
-                        ),
-                        Ok(package) => {
-                            let reload_languages = package.has_languages;
-                            (
-                                format!("Installed {} {}.", package.name, package.version),
-                                reload_languages,
-                            )
-                        }
-                        Err(error) => (format!("Language pack install failed: {error}"), false),
-                    };
-                    runtime.send_request(PluginRequest::Action(Action::PluginManagerFinished {
-                        message,
-                        reload_languages,
-                        restart_plugins: false,
-                    }));
+                    runtime.send_request(PluginRequest::Action(pack_tools::installation_finished(
+                        result,
+                        trust_native_grammars,
+                        false,
+                    )));
                 });
             }
             Action::PluginManagerInstall(source) => {
-                let source = source.trim().to_string();
-                if source.is_empty() {
-                    self.set_legacy_message(Some("plugin source cannot be empty".to_string()));
-                } else {
-                    self.set_legacy_message(Some(format!("Installing plugin from {source}…")));
-                    let runtime = runtime.clone();
-                    tokio::spawn(async move {
-                        let manager =
-                            plugin::package::PluginPackageManager::new(Config::config_dir());
-                        let result = if Path::new(&source).exists() {
-                            manager.install_path(Path::new(&source)).await
-                        } else {
-                            let (repository, version) = source
-                                .rsplit_once('@')
-                                .map_or((source.as_str(), None), |(repository, version)| {
-                                    (repository, Some(version))
-                                });
-                            manager.install_github(repository, version).await
-                        };
-                        let (message, reload_languages, restart_plugins) = match result {
-                            Ok(plugin) => (
-                                if plugin.has_native_grammars {
-                                    format!(
-                                        "Installed {} {}. Its native grammar remains disabled until you approve it.",
-                                        plugin.name, plugin.version
-                                    )
-                                } else {
-                                    format!("Installed {} {}.", plugin.name, plugin.version)
-                                },
-                                plugin.has_languages && !plugin.has_native_grammars,
-                                plugin.restart_required(),
-                            ),
-                            Err(error) => (format!("Plugin install failed: {error}"), false, false),
-                        };
-                        runtime.send_request(PluginRequest::Action(
-                            Action::PluginManagerFinished {
-                                message,
-                                reload_languages,
-                                restart_plugins,
-                            },
-                        ));
-                    });
-                }
+                self.review_package(source.trim(), false);
+                self.render(buffer)?;
+            }
+            Action::PackageDecision(generation, trust) => {
+                self.apply_package_review(*generation, *trust, runtime);
+                self.render(buffer)?;
+            }
+            Action::LanguageTool(generation, choice) => {
+                self.tool_choice(*generation, choice);
+                self.render(buffer)?;
             }
             Action::PluginManagerAction(operation) => {
+                if let Some(id) = operation.strip_prefix("update\t") {
+                    self.review_package(id, true);
+                    self.render(buffer)?;
+                    return Ok(());
+                }
                 let operation = operation.clone();
                 self.set_legacy_message(Some("Updating plugin installation…".to_string()));
                 let runtime = runtime.clone();
@@ -500,6 +486,7 @@ impl Editor {
                         Err(error) => (format!("Plugin operation failed: {error}"), false, false),
                     };
                     runtime.send_request(PluginRequest::Action(Action::PluginManagerFinished {
+                        package: None,
                         message,
                         reload_languages,
                         restart_plugins,
@@ -507,6 +494,7 @@ impl Editor {
                 });
             }
             Action::PluginManagerFinished {
+                package,
                 message,
                 reload_languages,
                 restart_plugins,
@@ -533,8 +521,24 @@ impl Editor {
                     &self.plugin_catalog,
                     &self.plugin_catalog_url,
                 );
-                self.current_dialog =
-                    Some(Box::new(language_pack_picker(self, items, message, false)));
+                let offer_tools = package.as_ref().filter(|id| {
+                    *reload_languages
+                        && installed.iter().any(|p| {
+                            p.id.as_str() == id.as_str()
+                                && p.languages.iter().any(|l| {
+                                    self.config.languages.get(l).is_some_and(|spec| {
+                                        (self.config.lsp.enabled && spec.lsp.is_some())
+                                            || spec.formatter.is_some()
+                                    })
+                                })
+                        })
+                });
+                if let Some(id) = offer_tools {
+                    self.inspect_pack_tools(id, false);
+                } else {
+                    self.current_dialog =
+                        Some(Box::new(language_pack_picker(self, items, message, false)));
+                }
                 self.render(buffer)?;
             }
             _ => unreachable!("non-package action routed to package dispatcher"),

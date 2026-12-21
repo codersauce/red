@@ -23,6 +23,13 @@ pub struct LspConfig {
         deserialize_with = "deserialize_language_servers"
     )]
     pub servers: HashMap<String, LanguageServerConfig>,
+    /// Profile-selected launches keyed by server and project. Selectors stay on
+    /// the original server, so overrides never cause a second attachment.
+    #[serde(skip)]
+    pub project_servers: HashMap<String, LanguageServerConfig>,
+    /// Ordered profile attachments. An empty list disables this route.
+    #[serde(skip)]
+    pub profile_servers: HashMap<String, Vec<String>>,
 }
 
 fn enabled_by_default() -> bool {
@@ -35,6 +42,8 @@ impl Default for LspConfig {
             enabled: enabled_by_default(),
             format_on_save: false,
             servers: default_language_servers(),
+            project_servers: HashMap::new(),
+            profile_servers: HashMap::new(),
         }
     }
 }

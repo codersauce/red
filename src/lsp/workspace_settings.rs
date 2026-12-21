@@ -982,6 +982,7 @@ mod tests {
             enabled: true,
             format_on_save: true,
             servers: HashMap::from([("rust".to_string(), rust_server())]),
+            ..Default::default()
         });
 
         manager.did_open(&file, source).await.unwrap();

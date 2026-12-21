@@ -1,0 +1,8 @@
+[
+  {"scheme":"numeric","installed":"v2026.12.02","wanted":"2026.12.2","status":"up_to_date"},
+  {"scheme":"numeric","installed":"v2026.2.12","wanted":"v2026.12.01","status":"upgrade_available"},
+  {"scheme":"numeric","installed":"ALPHA","wanted":"v2026.12.02","status":"different"},
+  {"scheme":"semver","installed":"1.10.0","wanted":"1.9.9","status":"newer"},
+  {"scheme":"semver","installed":"1.0.0","wanted":"v1.0.0","status":"up_to_date"},
+  {"scheme":"opaque","installed":"spring","wanted":"summer","status":"different"}
+]

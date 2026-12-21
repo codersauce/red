@@ -425,10 +425,14 @@ red plugin install --catalog go-language
 Catalog entries resolve to immutable, target-specific release archives. Red
 checks the archive's declared byte length and SHA-256 digest before extracting
 it, validates its manifest against the catalog entry, and verifies every
-bundled grammar digest. The catalog establishes provenance and integrity; it
-does not make native grammar code safe. Choose the separate approval action in
-the picker or pass `--trust-native-grammars` only when you want Red to load
-those exact verified grammar bytes:
+bundled grammar digest. **Grammars run native code inside Red.** Install
+only from a source you trust. The default picker action and interactive
+terminal installs approve the verified grammar bytes during installation.
+Choose the option without approval to review the package first.
+
+Scripts, CI, redirected input or output, and bulk updates grant no new
+approvals by default. To approve the installed bytes explicitly, use this
+option.
 
 ```shell
 red plugin install --catalog swift-language --trust-native-grammars
@@ -438,6 +442,108 @@ The default catalog is published from
 [`codersauce/red-language-packs`](https://github.com/codersauce/red-language-packs).
 Set `RED_PLUGIN_CATALOG_URL` or pass `--catalog-url` to use another catalog that
 follows the same schema.
+
+## Set up language servers and formatters
+
+In **Language packs** (`:plugins`), choose an installed pack and open
+**Tools**. Successful interactive installs also offer this screen. Choose a
+tool to inspect its executable, source, version and setup instructions.
+`:LspStatus`, `:LspInstall` and `:LspUpdate` open the same list filtered to
+servers. Add a language ID to narrow the list. Press `i` on a pack tool
+failure in `:messages` to open the relevant tools.
+
+The CLI can inspect tools offline, including the ones declared by older packs.
+
+```sh
+red language tools --json
+red language tools k1 --role lsp
+red language tools php --file src/index.php --role formatter
+```
+
+Use **Locate executable** or `--locate PATH` if Red cannot find a tool.
+When a pack offers a supported download, Red can install its recommended
+version or the newest compatible version listed by the pack. Reviewing a
+supplier update never installs it. An unrecognized executable version does
+not mean the tool is outdated.
+
+```sh
+red language tools k1 --role lsp --check-updates
+red language tools k1 --role lsp --install
+red language tools k1 --role lsp --update --latest-compatible
+```
+
+A tool change requires confirmation. Review the download origin and scope.
+Use `--yes` to authorize a specific change in a script. `--rollback`
+restores the previous saved selection when available. `--forget` clears a
+selection without deleting the executable. CLI changes with `--file` select
+a tool for that project. In the editor, changes apply globally unless a project
+selection already exists. **Configure this project** limits a choice to the
+current document's project. **Configure global defaults** leaves project
+choices intact. Existing explicit configuration takes precedence.
+
+Reopen **Tools** to see the cached upstream version and the time of the last
+check. To refresh it daily in the background, enable this setting.
+
+```toml
+[updates]
+language_tools = true
+```
+
+Network checks are opt-in. Tool downloads and upstream checks use Python 3.9
+or later. npm tools also require Node.js and npm. Set `RED_NPM_REGISTRY` to
+an HTTPS mirror if your network requires one. The pack pins direct package
+and plugin integrity hashes. npm resolves transitive dependencies into a
+local lockfile with lifecycle scripts disabled. Tool installation is separate from
+native grammar approval. Declining a tool download leaves highlighting and
+indentation enabled. CLI changes take effect in an open editor after
+`:languages reload`.
+
+### Choose a language profile
+
+Open **Profiles and prerequisites** when a language offers alternative servers.
+For built-in Rust, open `:LspStatus rust` or select **Rust** in `:plugins`.
+The default profile uses rust-analyzer. The Glancer profile uses
+`rust-glancer lsp` and needs the `rust-src` component of the project's Rust
+toolchain. Existing explicit server settings win. If you already configured
+Glancer, review its prerequisites without replacing your diagnostics settings.
+
+```sh
+red language tools rust --file src/main.rs
+red language tools rust --file src/main.rs --profile glancer
+red language tools rust --file src/main.rs --profile glancer --update
+```
+
+Choose **Review selection** to see the selected tool and its required
+dependencies. Optional components start unchecked. In the CLI, pass
+`--optional ID` for each extra you want, or `--no-optional` to clear the list.
+Omitting both preserves the existing selection. `--profile off` disables the
+language server while keeping the formatter. Use `--role formatter` to manage
+formatting independently.
+
+Review the whole group before confirming. Changes to external toolchains, such
+as a rustup component installation, may persist even if another step fails.
+
+### Provide tools with a pack
+
+Keep the launch command, arguments and project markers in `red-plugin.toml`.
+An optional `red-tools.toml` beside it describes downloads. Red ignores
+unsupported recipes and can still locate an existing executable.
+
+- Schema 1 groups recipes by language and role (`lsp` or `formatter`).
+  For an archive, pin the version and a GitHub release URL, SHA-256 and
+  relative executable path per target. For npm, pin the package, version
+  and SHA-512 integrity of each direct dependency. For manual setup,
+  provide instructions and list required components.
+- Schema 2 adds named profiles. See [the built-in Rust definition](../src/language_tools/rust.toml)
+  for a default, an alternative and a toolchain prerequisite. Each profile
+  selects one `primary` and may list optional `companions` in priority order.
+  The default must match the manifest's command and arguments. A tool may
+  declare `requires` and `optional` lists of tool IDs. Cycles and unknown
+  dependencies invalidate the profile.
+- The supplier's latest release is informational. To offer other compatible
+  downloads, include `releases` with exact versions and the same verification
+  fields as the recommendation. Verify actual initialization or formatting
+  before publishing a pin. Red never runs a pack-provided installation script.
 
 ## Create or install a custom language package
 
@@ -490,10 +596,13 @@ red plugin install --path ./acme-languages
 red plugin install acme/red-languages
 ```
 
-Omit `--trust-native-grammars` to install any package without approving its
-native grammar. Run `red language trust acme` after inspecting the installed
-artifact, or use the manager's trust action. A package cannot self-approve
-native code through its manifest.
+Pass `--no-trust-native-grammars` to skip approval even in an interactive
+terminal. You can approve the exact installed bytes later with
+`red language trust acme` or withdraw approval with `red language untrust acme`.
+An interactive update of a single approved pack can approve changed bytes in
+the same step. A previous refusal or revocation still defaults to no approval.
+A local rebuild that changes a grammar invalidates its approval. A package
+cannot grant itself permission to load native code.
 
 If a package and user configuration define the same language ID, the explicit
 user definition wins.

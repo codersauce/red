@@ -26,6 +26,8 @@ use crossterm::{cursor, event, terminal, ExecutableCommand};
 #[cfg(any(unix, test))]
 use crossterm::{style, QueueableCommand};
 
+mod language_tools_cli;
+
 use red::assets;
 use red::cli::{write_completions, Args, LanguageCommand, PluginCommand, RootCommand};
 use red::cli_style;
@@ -137,7 +139,10 @@ async fn run() -> anyhow::Result<()> {
             return Box::pin(run_plugin_command(&plugin.command)).await
         }
         Some(RootCommand::Language(language)) => {
-            return run_language_command(&language.command, &args.config_overrides)
+            if let LanguageCommand::Tools(arguments) = &language.command {
+                return Box::pin(language_tools_cli::run(arguments, &args.config_overrides)).await;
+            }
+            return run_language_command(&language.command, &args.config_overrides);
         }
         Some(RootCommand::Completions(completions)) => {
             write_completions(completions.shell, &mut std::io::stdout())?;
@@ -353,7 +358,28 @@ async fn run_plugin_command(command: &PluginCommand) -> anyhow::Result<()> {
         PluginCommand::Worker { input } => return red::run_plugin_worker(input).await,
         PluginCommand::Author(cmd) => return red::plugin::author::run(cmd).await,
         PluginCommand::Install(arguments) => {
-            let installed = if let Some(path) = &arguments.path {
+            let installed = if language_tools_cli::interactive() {
+                let review = if let Some(path) = &arguments.path {
+                    manager.review_path(path).await?
+                } else if let Some(id) = &arguments.catalog {
+                    let url = arguments.catalog_url.clone().unwrap_or_else(catalog_url);
+                    manager.review_catalog(&url, &PluginId::parse(id)?).await?
+                } else {
+                    let source = arguments.source.as_deref().expect("source");
+                    let (repository, version) = source
+                        .rsplit_once('@')
+                        .map_or((source, None), |(repository, version)| {
+                            (repository, Some(version))
+                        });
+                    manager.review_github(repository, version).await?
+                };
+                language_tools_cli::activate(
+                    &manager,
+                    review,
+                    arguments.trust_native_grammars,
+                    arguments.no_trust_native_grammars,
+                )?
+            } else if let Some(path) = &arguments.path {
                 manager
                     .install_path_with_trust(path, arguments.trust_native_grammars)
                     .await?
@@ -497,9 +523,19 @@ async fn run_plugin_command(command: &PluginCommand) -> anyhow::Result<()> {
                     .as_deref()
                     .expect("clap requires an id or --all"),
             )?;
-            let plugin = manager
-                .update_with_trust(&id, arguments.trust_native_grammars)
-                .await?;
+            let plugin = if language_tools_cli::interactive() {
+                let review = manager.review_update(&id).await?;
+                language_tools_cli::activate(
+                    &manager,
+                    review,
+                    arguments.trust_native_grammars,
+                    arguments.no_trust_native_grammars,
+                )?
+            } else {
+                manager
+                    .update_with_trust(&id, arguments.trust_native_grammars)
+                    .await?
+            };
             cli_style::print_line(&cli_style::success(
                 &format!(
                     "Updated {} to {}",
@@ -595,7 +631,9 @@ fn run_language_command(command: &LanguageCommand, overrides: &[String]) -> anyh
         LanguageCommand::Trust(arguments) | LanguageCommand::Untrust(arguments) => {
             arguments.language_or_path.as_str()
         }
-        LanguageCommand::Detect(_) | LanguageCommand::CheckIndent(_) => unreachable!(),
+        LanguageCommand::Detect(_)
+        | LanguageCommand::CheckIndent(_)
+        | LanguageCommand::Tools(_) => unreachable!(),
     };
     let config_dir = Config::config_dir();
     let loaded = Config::load_user_file(&Config::path("config.toml"), overrides)?;
@@ -655,7 +693,9 @@ fn run_language_command(command: &LanguageCommand, overrides: &[String]) -> anyh
                 color,
             ));
         }
-        LanguageCommand::Detect(_) | LanguageCommand::CheckIndent(_) => unreachable!(),
+        LanguageCommand::Detect(_)
+        | LanguageCommand::CheckIndent(_)
+        | LanguageCommand::Tools(_) => unreachable!(),
     }
     Ok(())
 }

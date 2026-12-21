@@ -117,6 +117,17 @@ impl GrammarTrustStore {
         })
     }
 
+    /// A mutable local checkout can already contain the next build. For the
+    /// update summary, compare it to the bytes the user last approved.
+    pub(crate) fn last_approval(&self, path: &Path) -> Result<Option<String>> {
+        let path = path.canonicalize()?;
+        Ok(self
+            .load()?
+            .grammars
+            .get(path.to_string_lossy().as_ref())
+            .cloned())
+    }
+
     /// Check an existing approval without staging, approving or loading native code.
     pub(crate) fn is_approved(&self, path: &Path) -> Result<bool> {
         NativeGrammar::inspect(path)?.is_approved(&self.load()?)
