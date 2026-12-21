@@ -75,6 +75,7 @@ pub(crate) const BUILTIN_COLON_COMMANDS: &[CommandSpec] = &[
     CommandSpec::exact("ft"),
     CommandSpec::exact("languages"),
     CommandSpec::exact("LspStatus"),
+    CommandSpec::exact("LspSetup"),
     CommandSpec::exact("LspInstall"),
     CommandSpec::exact("LspUpdate"),
     CommandSpec::exact("explore"),
@@ -605,6 +606,15 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
             Some(":statusline"),
             &["status bar", "branch", "syntax", "layout"],
             Action::OpenStatuslineManager,
+        ),
+        builtin(
+            "editor.lsp_setup",
+            "Set up language server",
+            "Editor",
+            "Find or install a server for the current language",
+            Some(":LspSetup"),
+            &["lsp", "server"],
+            Action::PluginManagerSelect("setup:".to_string()),
         ),
         builtin(
             "editor.language_tools",

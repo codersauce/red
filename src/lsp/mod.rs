@@ -817,6 +817,12 @@ pub trait LspClient: std::any::Any + Send {
             .unwrap_or_default()
     }
 
+    /// The primary startup failure for an open document without a working
+    /// attachment. Rendering must not rediscover workspaces or inspect files.
+    fn failed_server_for_file(&self, _file: &str) -> Option<&str> {
+        None
+    }
+
     /// Reports whether a previously captured managed server identity is still current.
     fn request_source_is_current(&self, source: &LspRequestSource) -> bool {
         self.server_instance_for_file(&source.key)

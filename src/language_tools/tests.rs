@@ -385,3 +385,20 @@ async fn a_rust_member_uses_the_profile_selected_for_its_workspace() {
     let manager = crate::lsp::LspManager::new(configuration(&root).lsp);
     assert!(manager.resolve_documents(file.to_str().unwrap()).is_empty());
 }
+
+#[tokio::test]
+async fn quick_enable_rejects_replaced_bytes_and_publishes_only_the_reviewed_candidate() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_, dir) = install(temp.path()).await;
+    let path = executable(&dir, "outside");
+    let mut tool = report(&dir, None, "lsp");
+    tool.candidates = vec![path.clone()];
+    let previous = tool.setup_candidates().remove(0);
+    assert_eq!(previous.version, None);
+    fs::write(&path, "different server").unwrap();
+    assert!(tool.use_candidate(&previous).await.is_err());
+    assert!(report(&dir, None, "lsp").path.is_none());
+    let current = tool.setup_candidates().remove(0);
+    tool.use_candidate(&current).await.unwrap();
+    assert_eq!(report(&dir, None, "lsp").path.as_ref(), Some(&path));
+}

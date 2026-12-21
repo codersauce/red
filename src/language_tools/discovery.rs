@@ -104,11 +104,14 @@ pub(super) fn version(path: &Path, recipe: &Recipe) -> Option<String> {
     {
         return None;
     }
-    let actual = digest(path).ok()?;
+    archive_version(&digest(path).ok()?, recipe)
+}
+
+fn archive_version(actual: &str, recipe: &Recipe) -> Option<String> {
     let mut matching = recipe.versions().filter(|r| {
         r.target()
             .and_then(|t| t.executable_sha256.as_ref())
-            .is_some_and(|hash| hash.eq_ignore_ascii_case(&actual))
+            .is_some_and(|hash| hash.eq_ignore_ascii_case(actual))
     });
     let version = &matching.next()?.version;
     matching.next().is_none().then(|| version.clone())
@@ -152,4 +155,100 @@ pub(super) fn missing_component(
         }
     }
     None
+}
+
+/// Called once on startup failure, never from the renderer. Only an absent
+/// package default can be repaired by suggesting an alternative executable.
+pub(crate) fn setup_hint(config: &crate::config::Config, key: &str) -> Option<(String, bool)> {
+    let server = crate::lsp::manager::launch_config(&config.lsp, key)?;
+    let (name, _) = key.split_once(':')?;
+    if !config.lsp.enabled
+        || config.package_tools.explicit.contains(name)
+        || crate::utils::find_executable_with_path(
+            &server.command,
+            server.env.get("PATH").map(String::as_str),
+        )
+        .is_some()
+    {
+        return None;
+    }
+    let mut matches = config.package_language_ids.iter().filter(|id| {
+        config
+            .languages
+            .get(*id)
+            .and_then(|l| l.lsp.as_ref())
+            .is_some_and(|l| {
+                l.server.as_deref().unwrap_or(id) == name
+                    && l.command.as_ref() == Some(&server.command)
+            })
+    });
+    let id = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let found = candidates(&server.command)
+        .iter()
+        .any(|p| complete(p, &server.command));
+    Some((id.clone(), found))
+}
+
+fn complete(path: &Path, command: &str) -> bool {
+    if command != "k1lsp" {
+        return true;
+    }
+    k1_home(path).is_some_and(|root| root.join("modules/std").is_dir())
+}
+
+/// Keep the exact executable reviewed by the user. A path discovered again
+/// after confirmation could point to different bytes.
+#[derive(Clone, Debug)]
+pub(crate) struct Candidate {
+    pub path: PathBuf,
+    pub version: Option<String>,
+    pub(super) installation: super::store::Installation,
+}
+
+impl super::Tool {
+    pub(crate) fn setup_candidates(&self) -> Vec<Candidate> {
+        self.candidates
+            .iter()
+            .filter(|p| complete(p, &self.command))
+            .filter_map(|p| {
+                let installation =
+                    super::store::Installation::external(p.clone(), &self.command).ok()?;
+                let version = self.context.recipe.as_ref().and_then(|r| {
+                    if r.method == "archive" {
+                        archive_version(&installation.sha256, r)
+                    } else {
+                        version(p, r)
+                    }
+                });
+                Some(Candidate {
+                    path: p.clone(),
+                    version,
+                    installation,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn use_candidate(&self, candidate: &Candidate) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.can_locate
+                && self.can_enable_directly(&candidate.path)
+                && self.candidates.contains(&candidate.path)
+                && complete(&candidate.path, &self.command),
+            "Server selection changed. Reopen setup."
+        );
+        if self.profiles.is_empty() {
+            self.publish(Some(candidate.installation.clone()), false)
+        } else {
+            super::profiles::change(
+                self,
+                super::Change::Locate(candidate.path.clone()),
+                Some(&candidate.installation),
+            )
+            .await
+        }
+    }
 }

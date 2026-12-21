@@ -89,6 +89,7 @@ pub struct Confirmation {
     scroll: usize,
     theme: Theme,
     armed_at: Option<Instant>,
+    tab_choice: Option<usize>,
 }
 
 impl Confirmation {
@@ -236,7 +237,15 @@ impl Confirmation {
             scroll: 0,
             theme: view.theme.clone(),
             armed_at: None,
+            tab_choice: None,
         }
+    }
+
+    /// Let Tab open more options in a compact setup prompt.
+    pub(crate) fn with_tab_choice(mut self, index: usize) -> Self {
+        assert!(index < self.labels.len());
+        self.tab_choice = Some(index);
+        self
     }
 
     /// Delays arming, for tests that drive keys immediately.
@@ -347,8 +356,14 @@ impl Component for Confirmation {
                 actions.push(super::UiAction::new("reject", "n", &self.labels[1]));
             }
         }
+        let navigation = if let Some(index) = self.tab_choice {
+            actions.push(super::UiAction::new("more", "Tab", &self.labels[index]));
+            "← / → / Shift+Tab"
+        } else {
+            "← / → / Tab / Shift+Tab"
+        };
         actions.push(
-            super::UiAction::new("options", "← / → / Tab / Shift+Tab", "Choose an option")
+            super::UiAction::new("options", navigation, "Choose an option")
                 .with_priority(super::ActionPriority::Reference),
         );
         actions.push(
@@ -453,6 +468,9 @@ impl Component for Confirmation {
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                 Some(self.terminal_action(self.cancel_index()))
+            }
+            (KeyCode::Tab, _) if self.tab_choice.is_some() => {
+                self.tab_choice.map(|index| self.terminal_action(index))
             }
             _ if !armed => Some(KeyAction::Single(Action::Refresh)),
             (KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Char('k'), _) => {

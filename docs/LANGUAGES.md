@@ -445,9 +445,16 @@ follows the same schema.
 
 ## Set up language servers and formatters
 
+If a pack's server is missing when you open a file, click **Enable** or
+**Set up** on the bottom row, or run `:LspSetup`. Add a language ID to
+set up a specific server, for example `:LspSetup k1`. Installing a pack
+from the editor also offers setup if its server is missing. Choose **Use
+this server** to activate an existing installation, Tab for more options
+or Esc to dismiss. Downloads require a separate review.
+
 In **Language packs** (`:plugins`), choose an installed pack and open
-**Tools**. Successful interactive installs also offer this screen. Choose a
-tool to inspect its executable, source, version and setup instructions.
+**Tools**. Choose a tool to inspect its executable, source, version and
+setup instructions.
 `:LspStatus`, `:LspInstall` and `:LspUpdate` open the same list filtered to
 servers. Add a language ID to narrow the list. Press `i` on a pack tool
 failure in `:messages` to open the relevant tools.

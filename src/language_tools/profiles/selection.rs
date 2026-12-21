@@ -33,6 +33,19 @@ enum Step<'a> {
 }
 
 impl Tool {
+    /// An enable prompt only authorizes using the existing executable.
+    /// A profile that also needs downloads gets a full group review.
+    pub(crate) fn can_enable_directly(&self, path: &Path) -> bool {
+        self.profiles.is_empty()
+            || self
+                .plan(&Change::Locate(path.to_owned()))
+                .is_ok_and(|(_, steps)| {
+                    steps
+                        .iter()
+                        .all(|(_, s)| matches!(s, Step::Locate(_) | Step::Keep(_)))
+                })
+    }
+
     fn plan<'a>(
         &'a self,
         action: &Change,
@@ -204,7 +217,11 @@ impl Tool {
     }
 }
 
-pub(in crate::language_tools) async fn change(tool: &Tool, action: Change) -> Result<()> {
+pub(in crate::language_tools) async fn change(
+    tool: &Tool,
+    action: Change,
+    reviewed: Option<&Installation>,
+) -> Result<()> {
     let mut prepared = BTreeMap::new();
     let old = tool.context.group.as_ref();
     let mut external = Vec::new();
@@ -256,7 +273,10 @@ pub(in crate::language_tools) async fn change(tool: &Tool, action: Change) -> Re
                             Step::Locate(p) => {
                                 files.insert(
                                     item.id.clone(),
-                                    Installation::external(p, &item.launch.command)?,
+                                    match reviewed {
+                                        Some(snapshot) => snapshot.clone(),
+                                        None => Installation::external(p, &item.launch.command)?,
+                                    },
                                 );
                             }
                             Step::Download(child, latest) => {

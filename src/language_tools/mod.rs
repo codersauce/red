@@ -1,6 +1,7 @@
 //! Pack tools are optional. Diagnosis is offline and has no installation or
 //! execution side effects. Reviewed offers bind changes to a package snapshot.
 mod discovery;
+pub(crate) use discovery::{setup_hint, Candidate};
 mod profiles;
 mod rustup;
 pub use profiles::Profile;
@@ -249,7 +250,7 @@ impl Tool {
 /// Inspect the same server and project-local formatter routes the editor uses.
 /// Never load or execute a candidate to learn its version.
 pub fn inspect(config_dir: &Path, config: &Config, file: Option<&Path>) -> Result<Vec<Tool>> {
-    reports(config_dir, config, file, false)
+    reports(config_dir, config, file, false, "")
 }
 
 /// CLI changes with --file apply to the same project root as the running tool.
@@ -258,14 +259,15 @@ pub fn inspect_scoped(
     config: &Config,
     file: Option<&Path>,
 ) -> Result<Vec<Tool>> {
-    reports(config_dir, config, file, true)
+    reports(config_dir, config, file, true, "")
 }
 
-fn reports(
+pub(crate) fn reports(
     config_dir: &Path,
     config: &Config,
     file: Option<&Path>,
     scoped: bool,
+    group: &str,
 ) -> Result<Vec<Tool>> {
     let store = Store::load(config_dir)?;
     let mut reports = Vec::new();
@@ -297,6 +299,10 @@ fn reports(
         for (id, lang) in &pkg.manifest.languages {
             let effective =
                 enabled && seen.insert(id.clone()) && config.package_language_ids.contains(id);
+            // Avoid hashing unrelated installed tools to open a focused prompt.
+            if !(group.is_empty() || id == group || pkg.manifest.plugin.id.as_str() == group) {
+                continue;
+            }
             for role in ["lsp", "formatter"] {
                 let mut overridden = !effective;
                 let mut project = None;
@@ -539,7 +545,7 @@ fn reports(
             }
         }
     }
-    if !seen.contains("rust") {
+    if matches!(group, "" | "rust" | "builtin-rust") && !seen.contains("rust") {
         if let Some(rust) = profiles::builtin(config_dir, config, &store, file.as_deref(), scoped) {
             reports.push(rust);
         }

@@ -124,6 +124,19 @@ impl Editor {
                     self.inspect_pack_tools(id, false);
                 } else if let Some(id) = selection.strip_prefix("servers:") {
                     self.inspect_pack_tools(id, true);
+                } else if let Some(id) = selection.strip_prefix("setup:") {
+                    let language = if id.is_empty() {
+                        self.server_setup_language()
+                    } else {
+                        Some(id.to_string())
+                    };
+                    if let Some(language) = language {
+                        self.setup_language_server(&language);
+                    } else {
+                        self.set_quiet_message(Some(
+                            "Choose a language with :LspSetup <id>".into(),
+                        ));
+                    }
                 } else if selection == "custom-source" {
                     self.current_dialog = Some(Box::new(InputPrompt::new(
                         self,
@@ -534,7 +547,7 @@ impl Editor {
                         })
                 });
                 if let Some(id) = offer_tools {
-                    self.inspect_pack_tools(id, false);
+                    self.offer_package_setup(id);
                 } else {
                     self.current_dialog =
                         Some(Box::new(language_pack_picker(self, items, message, false)));

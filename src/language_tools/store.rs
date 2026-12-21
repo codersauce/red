@@ -66,7 +66,7 @@ pub(super) struct Installation {
     pub path: PathBuf,
     pub version: Option<String>,
     pub artifact: Option<String>,
-    sha256: String,
+    pub(super) sha256: String,
     pub k1_home: Option<PathBuf>,
     pub plugins: BTreeMap<String, PathBuf>,
     required: Vec<PathBuf>,
@@ -398,7 +398,7 @@ impl Tool {
         Ok(())
     }
 
-    fn publish(&self, next: Option<Installation>, latest: bool) -> Result<()> {
+    pub(super) fn publish(&self, next: Option<Installation>, latest: bool) -> Result<()> {
         Store::modify(&self.context.dir, |store| {
             self.unchanged()?;
             let old = store.choices.remove(&self.context.key);
@@ -555,7 +555,7 @@ pub async fn change(tool: &Tool, action: Change) -> Result<()> {
     );
     tool.unchanged()?;
     if !tool.profiles.is_empty() {
-        return super::profiles::change(tool, action).await;
+        return super::profiles::change(tool, action, None).await;
     }
     match action {
         Change::Profile { .. } => anyhow::bail!("No language profiles"),

@@ -87,6 +87,7 @@ mod notifications;
 mod pack_tools;
 mod package_actions;
 mod rust_analyzer_recovery;
+mod server_setup;
 use crate::perf;
 use crate::workspace_access::{
     agent_context_path_is_ignored, agent_context_path_is_sensitive, ensure_agent_writable_path,
@@ -2051,6 +2052,7 @@ pub struct Editor {
     update: update::UpdateState,
     message_browser: Option<notifications::MessageBrowser>,
     rust_analyzer_recovery: rust_analyzer_recovery::Recovery,
+    server_setup: server_setup::Hints,
     notification_presentation: notifications::NotificationPresentation,
     notification_frame_candidate: Option<notifications::NotificationExposureKey>,
     notification_exposure: Option<notifications::NotificationExposure>,
@@ -3441,6 +3443,7 @@ impl Editor {
         self.config.filetypes = loaded.config.filetypes;
         self.config.package_language_ids = loaded.config.package_language_ids;
         self.config.package_tools = loaded.config.package_tools;
+        self.server_setup = Default::default();
         self.buffer_manager.filetypes = Default::default();
         self.config.lsp = loaded.config.lsp;
         self.mark_diagnostic_cache_dirty();
@@ -3942,6 +3945,7 @@ impl Editor {
             update: update::UpdateState::default(),
             message_browser: None,
             rust_analyzer_recovery: Default::default(),
+            server_setup: Default::default(),
             notification_presentation: notifications::NotificationPresentation::default(),
             notification_frame_candidate: None,
             notification_exposure: None,
@@ -14437,6 +14441,12 @@ impl Editor {
         if let Some(action) = self.inline_completion_click(ev) {
             return Ok(Some(action));
         }
+        if let Some(action) = self.server_setup_click(ev) {
+            self.waiting_key_action = None;
+            self.waiting_command = None;
+            self.clear_keymap_hints();
+            return Ok(Some(action));
+        }
         if !self.has_term()
             && (self.notifications.records().len() > 0 || self.notification_fallback.is_some())
             && matches!(ev, Event::Mouse(MouseEvent {
@@ -15978,6 +15988,12 @@ impl Editor {
             return vec![Action::SetSyntax(syntax.to_string())];
         }
 
+        if name == "LspSetup" {
+            return vec![Action::PluginManagerSelect(format!(
+                "setup:{}",
+                arguments.trim()
+            ))];
+        }
         if matches!(name, "LspStatus" | "LspInstall" | "LspUpdate") {
             return vec![Action::PluginManagerSelect(format!(
                 "servers:{}",

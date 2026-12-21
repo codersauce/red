@@ -221,6 +221,7 @@ pub struct LspManager {
     clients: HashMap<String, RealLspClient>,
     client_poll_order: Vec<String>,
     failed_clients: HashSet<String>,
+    failed_documents: HashMap<String, String>,
     opened_documents: HashSet<String>,
     document_clients: HashMap<String, Vec<String>>,
     pending_requests: VecDeque<PendingDocumentRequest>,
@@ -316,6 +317,7 @@ impl LspManager {
             clients: HashMap::new(),
             client_poll_order: Vec::new(),
             failed_clients: HashSet::new(),
+            failed_documents: HashMap::new(),
             opened_documents: HashSet::new(),
             document_clients: HashMap::new(),
             pending_requests: VecDeque::new(),
@@ -1077,6 +1079,7 @@ impl LspClient for LspManager {
         }
         // Explicit language reload retries failed launches even after an in-place install.
         self.failed_clients.clear();
+        self.failed_documents.clear();
         self.pending_outcomes
             .retain(|(msg, _)| !matches!(msg, InboundMessage::StartupFailure { .. }));
         self.opened_documents.retain(|document| {
@@ -1105,6 +1108,7 @@ impl LspClient for LspManager {
         // Sorting client keys here can put a companion before the primary.
         let mut keys = Vec::with_capacity(documents.len());
         let mut first_error = None;
+        let mut failed = None;
         for document in documents {
             let document_key = document_key(&document);
             let client_key = client_key(&document);
@@ -1120,7 +1124,10 @@ impl LspClient for LspManager {
                         .did_open_with_language_id(file, contents, &document.language_id)
                         .await
                 }
-                Ok(None) => continue,
+                Ok(None) => {
+                    failed.get_or_insert(client_key);
+                    continue;
+                }
                 Err(error) => Err(error),
             };
             match result {
@@ -1133,6 +1140,11 @@ impl LspClient for LspManager {
                     first_error.get_or_insert(error);
                 }
             }
+        }
+        if let Some(key) = failed.filter(|_| keys.is_empty()) {
+            self.failed_documents.insert(file.to_owned(), key);
+        } else {
+            self.failed_documents.remove(file);
         }
         if !keys.is_empty() {
             self.document_clients.insert(document_route_key(file), keys);
@@ -1173,6 +1185,7 @@ impl LspClient for LspManager {
     }
 
     async fn did_close(&mut self, file: &str) -> Result<(), LspError> {
+        self.failed_documents.remove(file);
         self.retire_pending_requests_for_file(file);
         let keys = self
             .document_clients
@@ -1585,6 +1598,10 @@ impl LspClient for LspManager {
             .into_iter()
             .filter(|key| !self.failed_clients.contains(key))
             .collect()
+    }
+
+    fn failed_server_for_file(&self, file: &str) -> Option<&str> {
+        self.failed_documents.get(file).map(String::as_str)
     }
 
     fn request_source_is_current(&self, source: &LspRequestSource) -> bool {

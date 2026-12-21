@@ -35,6 +35,11 @@ use crate::{
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolChoice {
     Select(usize),
+    Advanced,
+    DismissSetup,
+    ChooseCandidate,
+    UseCandidate(usize),
+    ReviewMissing,
     ProjectScope(bool),
     Profiles,
     Profile(usize),

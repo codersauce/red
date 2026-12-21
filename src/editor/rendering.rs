@@ -4556,6 +4556,7 @@ impl Editor {
     pub fn draw_commandline(&mut self, buffer: &mut RenderBuffer) {
         self.notification_frame_candidate = None;
         self.inline_completion_notice.clear_hit();
+        self.server_setup.clear_hit();
         let style = self.theme.style.clone();
         let width = self.size.0 as usize;
         if width == 0 || self.size.1 == 0 {
@@ -4696,7 +4697,11 @@ impl Editor {
                 message_style.fg = Some(color);
             }
             if message.is_empty() {
-                self.draw_inline_completion_notice(buffer, message_width, y);
+                if self.inline_completion_notice_available() {
+                    self.draw_inline_completion_notice(buffer, message_width, y);
+                } else {
+                    self.draw_server_setup(buffer, message_width, y);
+                }
             } else {
                 buffer.set_text(
                     0,

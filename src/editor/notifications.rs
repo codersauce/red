@@ -243,6 +243,9 @@ impl Editor {
 
     /// Keep the remedy visible in narrow terminals and the full failure in :messages.
     pub(super) fn report_lsp_startup_failure(&mut self, server_key: &str, details: &str) {
+        if self.offer_server_hint(server_key, details) {
+            return;
+        }
         let key = format!("lsp:{server_key}");
         let Some((language, true)) = pack_for_issue(&self.config, &key) else {
             self.report_issue_details(key, details, details);
@@ -886,8 +889,15 @@ impl Editor {
                         .and_then(|id| self.notifications.get(id))
                         .and_then(|record| pack_for_message(&self.config, record))
                     {
+                        let setup = browser
+                            .selected
+                            .is_some_and(|id| self.server_setup.contains(id));
                         self.close_messages();
-                        self.inspect_pack_tools(&group, lsp);
+                        if setup {
+                            self.setup_language_server(&group);
+                        } else {
+                            self.inspect_pack_tools(&group, lsp);
+                        }
                         return;
                     }
                 }
@@ -994,6 +1004,14 @@ mod tests {
                 vec![Action::PluginManagerSelect("servers:k1".into())]
             );
         }
+        assert_eq!(
+            editor.handle_command("LspSetup k1", &runtime),
+            vec![Action::PluginManagerSelect("setup:k1".into())]
+        );
+        assert_eq!(
+            editor.handle_command("LspSetup", &runtime),
+            vec![Action::PluginManagerSelect("setup:".into())]
+        );
         editor.config.languages.insert(
             "k1".into(),
             crate::config::LanguageConfig {
@@ -1007,17 +1025,16 @@ mod tests {
         editor.config.package_language_ids.insert("k1".into());
         let mut server = editor.config.lsp.servers["rust"].clone();
         server.command = "k1lsp".into();
+        server.env.insert("PATH".into(), String::new());
         editor.config.lsp.servers.insert("k1".into(), server);
         let failure = "k1 failed to start k1lsp: No such file or directory. Workspace: /project";
         editor.report_lsp_startup_failure("k1:/project", failure);
-        assert_eq!(
-            editor.last_error.as_deref(),
-            Some(":LspStatus k1 · k1lsp unavailable")
-        );
+        assert!(editor.notifications.primary(Instant::now()).is_none());
         assert!(editor
             .notifications
             .records()
-            .any(|n| n.content.details.as_deref() == Some(failure)));
+            .any(|n| n.content.details.as_deref() == Some(failure)
+                && n.content.summary.starts_with(":LspSetup k1")));
         editor.open_messages();
         let event = Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
         let dialog = editor.current_dialog.as_mut().unwrap();

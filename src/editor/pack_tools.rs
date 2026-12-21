@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod profiles;
+mod setup;
 
 const PROGRESS: i32 = 9_105;
 
@@ -41,9 +42,10 @@ impl ToolMenu {
 
 enum Page {
     Review(Box<PackageReview>),
-    Tools(Vec<Tool>),
+    Tools(Vec<Tool>, bool),
+    Candidates(Vec<language_tools::Candidate>),
     Updates(Box<Tool>),
-    Changed,
+    Changed { return_to_file: bool },
 }
 
 #[derive(Default)]
@@ -61,6 +63,8 @@ pub(super) struct Dialogs {
     scope: Scope,
     profile: usize,
     optional: Vec<String>,
+    candidates: Vec<language_tools::Candidate>,
+    return_to_file: bool,
 }
 
 impl Drop for Dialogs {
@@ -167,7 +171,7 @@ impl Editor {
         match result {
             // Cancellation can race the final atomic switch. Keep the live routes in
             // sync if the switch was already published, without reopening a dialog.
-            Ok(Ok(Page::Changed)) => {
+            Ok(Ok(Page::Changed { return_to_file })) => {
                 if let Err(error) = self.reload_languages().await {
                     self.report_issue(
                         "languages".into(),
@@ -176,10 +180,18 @@ impl Editor {
                         ),
                     );
                 } else {
-                    self.set_legacy_message(Some(
-                        "Tool changed. Language definitions reloaded.".into(),
-                    ));
-                    if visible {
+                    let message = if return_to_file {
+                        format!(
+                            "Selected {}.",
+                            self.pack_tools.tools[self.pack_tools.selected].command
+                        )
+                    } else {
+                        "Tool changed. Language definitions reloaded.".into()
+                    };
+                    self.set_legacy_message(Some(message));
+                    if return_to_file {
+                        self.dismiss_server_setup();
+                    } else if visible {
                         self.inspect_scope(
                             &self.pack_tools.group.clone(),
                             self.pack_tools.lsp,
@@ -190,9 +202,18 @@ impl Editor {
             }
             _ if !visible => return false,
             Ok(Ok(Page::Review(review))) => self.show_package_review(*review),
-            Ok(Ok(Page::Tools(tools))) => {
+            Ok(Ok(Page::Tools(tools, setup))) => {
+                if self.pack_tools.file != self.current_buffer().file {
+                    return true;
+                }
                 self.pack_tools.tools = tools;
-                self.tool_list();
+                self.open_tool_results(setup);
+            }
+            Ok(Ok(Page::Candidates(items))) => {
+                if self.pack_tools.file == self.current_buffer().file {
+                    self.pack_tools.candidates = items;
+                    self.show_setup();
+                }
             }
             Ok(Ok(Page::Updates(tool))) => {
                 self.pack_tools.tools[self.pack_tools.selected] = *tool;
@@ -363,6 +384,12 @@ impl Editor {
     }
 
     fn inspect_scope(&mut self, group: &str, lsp: bool, scope: Scope) {
+        self.inspect_tools(group, lsp, scope, false);
+    }
+
+    fn inspect_tools(&mut self, group: &str, lsp: bool, scope: Scope, setup: bool) {
+        self.pack_tools.candidates.clear();
+        self.pack_tools.return_to_file = false;
         let group = group.to_string();
         self.pack_tools.scope = scope;
         self.pack_tools.group = group.clone();
@@ -372,19 +399,22 @@ impl Editor {
         let (dir, config) = self.pack_tool_config();
         let task = tokio::task::spawn_blocking(move || {
             let file = file.as_deref().map(Path::new);
-            let mut tools = match scope {
-                Scope::Active => language_tools::inspect(&dir, &config, file),
-                Scope::Global => language_tools::inspect(&dir, &config, None),
-                Scope::Project => language_tools::inspect_scoped(&dir, &config, file),
-            }?;
-            tools.retain(|t| {
-                if lsp {
-                    t.role == "lsp" && (group.is_empty() || t.language == group)
-                } else {
-                    group.is_empty() || t.package == group || t.language == group
-                }
-            });
-            Ok(Page::Tools(tools))
+            let file = if matches!(scope, Scope::Global) {
+                None
+            } else {
+                file
+            };
+            let mut tools = language_tools::reports(
+                &dir,
+                &config,
+                file,
+                matches!(scope, Scope::Project),
+                &group,
+            )?;
+            if lsp {
+                tools.retain(|t| t.role == "lsp" && (group.is_empty() || t.language == group));
+            }
+            Ok(Page::Tools(tools, setup))
         });
         self.pack_work("Checking language tools…", task);
     }
@@ -462,7 +492,11 @@ impl Editor {
             }
             menu.add("Locate executable", "Choose a file", ToolChoice::Locate);
         }
-        if tool.profiles.is_empty() && tool.offer(false).is_some() {
+        let already_found = state
+            .candidates
+            .iter()
+            .any(|c| c.version.is_some() && c.version == tool.recommended);
+        if !already_found && tool.profiles.is_empty() && tool.offer(false).is_some() {
             menu.add(
                 if tool.path.is_some() {
                     "Use recommended version"
@@ -558,16 +592,28 @@ impl Editor {
             return;
         }
         if let ToolChoice::Select(index) = choice {
-            self.tool_menu(*index);
+            self.open_tool(*index);
             return;
         }
         let index = self.pack_tools.selected;
         let Some(tool) = self.pack_tools.tools.get(index) else {
             return;
         };
-        let back = Action::LanguageTool(generation, ToolChoice::Select(index));
+        let back = Action::LanguageTool(generation, ToolChoice::Advanced);
         let change = match choice {
             ToolChoice::Select(_) => unreachable!(),
+            ToolChoice::Advanced => {
+                self.pack_tools.return_to_file = false;
+                self.tool_menu(index);
+                return;
+            }
+            ToolChoice::DismissSetup
+            | ToolChoice::ChooseCandidate
+            | ToolChoice::UseCandidate(_)
+            | ToolChoice::ReviewMissing => {
+                self.setup_choice(choice);
+                return;
+            }
             ToolChoice::ProjectScope(project) => {
                 let lang = tool.language.clone();
                 self.inspect_scope(
@@ -637,9 +683,10 @@ impl Editor {
                     return;
                 };
                 let tool = tool.clone();
+                let return_to_file = self.pack_tools.return_to_file;
                 let task = tokio::spawn(async move {
                     language_tools::change(&tool, change).await?;
-                    Ok(Page::Changed)
+                    Ok(Page::Changed { return_to_file })
                 });
                 self.pack_work("Changing language tool…", task);
                 return;
