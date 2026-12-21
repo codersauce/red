@@ -11,6 +11,7 @@ pub(crate) use detail::{HistoryBlock, HistoryDetail, HistoryStatus, HistoryTone}
 pub(crate) use render_cache::HistoryRenderCache;
 
 use super::{
+    confirmation::ConfirmationLayout,
     dialog::{BorderStyle, Dialog, SurfaceRole},
     spinner_frame, ActionBar, ActionPriority, Component, UiAction, SPINNER_FRAME_INTERVAL_MS,
 };
@@ -104,6 +105,19 @@ impl InlineHistoryPanel {
     }
     fn action(action: HistoryAction) -> Option<KeyAction> {
         Some(KeyAction::Single(Action::InlineHistoryAction(action)))
+    }
+
+    const FORGET_MESSAGE: &str = "Remove this conversation from inline history?";
+
+    fn forget_layout(&self) -> ConfirmationLayout {
+        ConfirmationLayout::new(
+            self.width,
+            self.height,
+            "Forget conversation?",
+            Self::FORGET_MESSAGE,
+            &[],
+            &self.surface_actions(),
+        )
     }
 
     fn layout(&self) -> HistoryLayout {
@@ -246,7 +260,7 @@ impl Component for InlineHistoryPanel {
         if self.confirm_forget {
             return vec![
                 essential("confirm", "y", "forget conversation"),
-                essential("cancel", "Esc", "cancel"),
+                essential("cancel", "Esc", "Cancel"),
             ];
         }
         if self.searching {
@@ -367,15 +381,13 @@ impl Component for InlineHistoryPanel {
                 &self.theme,
             );
         }
-        if height > 0 {
+        if self.confirm_forget {
+            let layout = self.forget_layout();
+            layout.draw(buffer, &self.theme, &self.surface_actions(), None);
+            layout.draw_body(buffer, &self.theme, Self::FORGET_MESSAGE, &[], 0);
+        } else if height > 0 {
             ActionBar::new(&self.surface_actions())
-                .with_context(if self.confirm_forget {
-                    "CONFIRM"
-                } else if self.searching {
-                    "SEARCH"
-                } else {
-                    "HISTORY"
-                })
+                .with_context(if self.searching { "SEARCH" } else { "HISTORY" })
                 .render(
                     buffer,
                     1,
@@ -418,6 +430,10 @@ impl Component for InlineHistoryPanel {
                 },
                 _ => None,
             };
+        }
+        if self.confirm_forget && matches!(event, Event::Mouse(_)) {
+            let index = self.forget_layout().clicked(event)?;
+            return self.handle_event(&self.surface_actions()[index].event()?);
         }
         if !self.confirm_forget {
             if let Event::Mouse(mouse) = event {

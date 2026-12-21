@@ -10,6 +10,16 @@ when an agent edits a file. See [Agent workflow](docs/AGENT_WORKFLOW.md).
   [good-pr](.agents/skills/good-pr/SKILL.md) over generic defaults.
   Use drafts or title prefixes such as `[codex]` only when requested.
 
+## Confirmation dialogs
+
+- Use `ui::Confirmation` for decisions, including setup, trust and plugin prompts.
+  Extend the shared dialog and `ActionBar` when a new layout is needed.
+- Pass plain message text and action labels. Declare shortcuts separately so
+  keyboard input, mouse targets and shortcut help agree. Let the dialog own
+  padding, the divider, wrapping and bold, theme-aware keys.
+- Preserve safe defaults, cancellation and any arming delay. Test the rendered
+  key and label styles, narrow layouts and the action each input actually takes.
+
 ## Plugin compatibility
 
 Before changing `RED_HOST_API_VERSION`, check the latest Red release and its

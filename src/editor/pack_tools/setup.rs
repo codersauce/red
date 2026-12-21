@@ -45,7 +45,7 @@ impl Prompt {
             [candidate] if tool.can_enable_directly(&candidate.path) => {
                 let found = match &candidate.version {
                     Some(v) if Some(v) == tool.recommended.as_ref() => {
-                        format!("Red found {command} {v}, the version this pack recommends.")
+                        format!("Red found {command} {v} (recommended).")
                     }
                     Some(v) => format!("Red found {command} {v}.\n{}", candidate.path.display()),
                     None => format!(
@@ -158,20 +158,16 @@ impl Editor {
             first.make_ascii_uppercase();
         }
         let title = format!("Enable {name} language support?");
-        let action = |c| Action::LanguageTool(state.generation, c);
-        let choices = vec![
-            ConfirmationChoice::new(
-                format!("Enter {}", prompt.button),
-                None,
-                action(prompt.choice),
-            ),
-            ConfirmationChoice::new("Esc Not now", None, action(ToolChoice::DismissSetup)),
-            ConfirmationChoice::new("Tab More options", None, action(ToolChoice::Advanced)),
-        ];
-        let message = format!(" {}\n ", prompt.message.replace('\n', "\n "));
-        self.current_dialog = Some(Box::new(
-            Confirmation::new_choices(self, title, message, choices, 0, 1).with_tab_choice(2),
-        ));
+        let generation = state.generation;
+        let action = |c| Action::LanguageTool(generation, c);
+        self.current_dialog = Some(Box::new(Confirmation::new_prompt(
+            self,
+            title,
+            prompt.message,
+            (prompt.button, action(prompt.choice)),
+            ("Not now", action(ToolChoice::DismissSetup)),
+            ("More options", action(ToolChoice::Advanced)),
+        )));
     }
 
     pub(super) fn setup_choice(&mut self, choice: &ToolChoice) {
@@ -286,10 +282,13 @@ mod tests {
         candidates.truncate(1);
         let unverified = Prompt::new(&tool, &candidates);
         assert!(unverified.message.contains("unconfirmed"));
-        assert!(!unverified.message.contains("recommends"));
+        assert!(!unverified.message.contains("recommended"));
         candidates[0].version = tool.recommended.clone();
         let prompt = Prompt::new(&tool, &candidates);
         assert_eq!(prompt.choice, ToolChoice::UseCandidate(0));
-        assert!(prompt.message.contains("recommends"));
+        assert_eq!(
+            prompt.message,
+            "Red found demo 1.0.0 (recommended).\nNothing to download."
+        );
     }
 }
