@@ -671,7 +671,7 @@ pub fn editor_tool_schemas(schema_key: &str) -> Vec<Value> {
         ),
         (
             "apply_edits",
-            "Atomically apply up to 128 non-overlapping, half-open text edits through Red and save the file, creating missing parent directories. Lines are zero-based: the first line of read_file content is line 0. Characters are zero-based UTF-16 offsets within the line. Set old_text to the exact text currently in [start, end) (empty for an insertion). If any old_text differs, Red applies nothing and reports what the range contains.",
+            "Atomically apply up to 128 non-overlapping, half-open text edits through Red and save the file, creating missing parent directories. Lines are zero-based file lines, one less than read_file's one-based numbers: the first line of a page is line start_line - 1. Characters are zero-based UTF-16 offsets within the line. Set old_text to the exact text currently in [start, end) (empty for an insertion). If any old_text differs, Red applies nothing and reports what the range contains.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1122,10 +1122,9 @@ mod tests {
             item["required"],
             json!(["start", "end", "old_text", "new_text"])
         );
-        assert!(apply["description"]
-            .as_str()
-            .unwrap()
-            .contains("zero-based"));
+        // Pages can start past line 1, so the first content line is not always 0.
+        let description = apply["description"].as_str().unwrap();
+        assert!(description.contains("start_line - 1"), "{description}");
     }
 
     #[test]
