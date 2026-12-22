@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     geometry::anchored_popup_geometry_avoiding_rows,
     OverlayLayout, ScreenRect,
 };
@@ -204,16 +204,7 @@ pub(crate) fn render(
     } else {
         "Signature".to_owned()
     };
-    Dialog::new(
-        Some(title),
-        x,
-        y,
-        width,
-        height,
-        BorderStyle::Rounded,
-        SurfaceRole::Popup,
-    )
-    .draw(buffer, theme);
+    Dialog::new(Some(title), x, y, width, height, SurfaceRole::Popup).draw(buffer, theme);
     let base = &theme.ui_style.popup;
     let mut selected = theme.selected_style(
         base,

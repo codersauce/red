@@ -345,8 +345,11 @@ function M.show_help()
         { id = "direct", label = "c / m  copy / move to path", kind = "Move" },
         { id = "remove", label = "d / T / u / U  delete / trash / restore", kind = "Remove" },
         { id = "details", label = "i / R / ?  details / refresh / help", kind = "Other" },
-    }, {}, {})
+    }, {}, { selected = M.help_closed })
 end
+
+-- The help rows are reference text, but the host requires a picker callback.
+function M.help_closed(_) end
 
 function M.reset_tree()
     M.reset_tree_revealing("")

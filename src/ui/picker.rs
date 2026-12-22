@@ -16,7 +16,8 @@ pub use crate::plugin_contract::dialogs::{
     PickerPresentation, PickerPreview, PickerUpdate,
 };
 use crossterm::event::{
-    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use fuzzy_matcher::skim::SkimMatcherV2;
 use rayon::prelude::*;
@@ -41,7 +42,7 @@ use crate::{
     highlighter::{style_info_to_highlight_spans, HighlightSpan, Highlighter, LanguageRegistry},
     keyboard::is_word_backspace,
     plugin_contract::dialogs::{PickerCallback, PickerHandle},
-    theme::{SelectionForegroundPriority, Style, Theme},
+    theme::{SelectionForegroundPriority, Style, Theme, Tone},
     ui::RenderBuffer,
     unicode_utils::{
         byte_to_char, char_slice, delete_last_word, display_width, fit_display_width,
@@ -50,11 +51,11 @@ use crate::{
 };
 
 use super::{
-    dialog::BorderStyle,
     first_prompt_line,
     picker_matching::{match_path, path_match_highlights, PathCandidate},
-    spinner_frame, ActionBar, ActionPriority, Component, Dialog, IconCatalog, List, ScreenRect,
-    UiAction, SPINNER_FRAME_INTERVAL_MS,
+    spinner_frame, ActionBar, ActionPriority, Component, Dialog, IconCatalog, List, Placeholder,
+    RowClicks, RowStyles, ScreenRect, UiAction, QUERY_MARKER, ROW_PREFIX_WIDTH,
+    SPINNER_FRAME_INTERVAL_MS, WHEEL_ROWS,
 };
 
 type SelectAction = Box<dyn Fn(String) -> Action + Send>;
@@ -249,6 +250,8 @@ pub struct Picker {
     filter_highlight_action: Option<FilterHighlightAction>,
     search: String,
     empty_message: Option<String>,
+    empty_is_error: bool,
+    accept_label: &'static str,
     theme: Theme,
     live: bool,
     dynamic_items: Option<PickerItems>,
@@ -271,6 +274,9 @@ pub struct Picker {
     item_preview_root: Option<PathBuf>,
     placeholder: Option<String>,
     preview_scroll: isize,
+    /// Offsets the drawn preview can reach, so scrolling never runs past its ends.
+    preview_scroll_range: Cell<(isize, isize)>,
+    clicks: RowClicks<String>,
     preview_highlighter: PreviewHighlighter,
     preview_highlight_cache: RefCell<Option<CachedPreviewHighlights>>,
     preview_text_cache: RefCell<VecDeque<Arc<CachedLocationPreview>>>,
@@ -428,7 +434,6 @@ impl Picker {
             geometry.y,
             geometry.width,
             geometry.height.saturating_sub(1),
-            BorderStyle::Single,
             super::dialog::SurfaceRole::Popup,
         );
         let list = List::new(
@@ -463,6 +468,8 @@ impl Picker {
             filter_highlight_action: None,
             search: String::new(),
             empty_message: None,
+            empty_is_error: false,
+            accept_label: "select",
             theme: view.surface.theme.clone(),
             live: false,
             dynamic_items: None,
@@ -485,6 +492,8 @@ impl Picker {
             item_preview_root: None,
             placeholder: None,
             preview_scroll: 0,
+            preview_scroll_range: Cell::new((isize::MIN, isize::MAX)),
+            clicks: RowClicks::default(),
             preview_highlighter: PreviewHighlighter::new(view.surface.theme, view.registry.clone()),
             preview_highlight_cache: RefCell::new(None),
             preview_text_cache: RefCell::new(VecDeque::new()),
@@ -524,7 +533,7 @@ impl Picker {
                     .map(PickerItems::len)
                     .unwrap_or_else(|| self.items.len());
                 let rows = item_count.clamp(4, sizing.max_rows.max(4));
-                let height = rows.saturating_add(3).min(total_height.saturating_sub(1));
+                let height = rows.saturating_add(4).min(total_height.saturating_sub(1));
                 PickerRect {
                     x: total_width.saturating_sub(width.saturating_add(2)) / 2,
                     y: total_height.saturating_sub(height.saturating_add(1)) / 2,
@@ -1019,6 +1028,27 @@ impl Picker {
 
     pub fn set_empty_message(&mut self, message: Option<String>) {
         self.empty_message = message;
+        self.empty_is_error = false;
+    }
+
+    pub(crate) fn set_empty_error(&mut self, message: impl Into<String>) {
+        self.empty_message = Some(message.into());
+        self.empty_is_error = true;
+    }
+
+    /// Names what Enter does in the footer.
+    pub(crate) fn set_accept_label(&mut self, label: &'static str) {
+        self.accept_label = label;
+    }
+
+    fn placeholder_row(&self) -> Placeholder<'_> {
+        match &self.empty_message {
+            Some(message) if self.empty_is_error => Placeholder::Error(message),
+            Some(message) => Placeholder::Info(message),
+            None if self.busy_since.is_some() => Placeholder::Info("Loading…"),
+            None if self.search.is_empty() => Placeholder::Info("No items"),
+            None => Placeholder::Info("No matches"),
+        }
     }
 
     pub fn set_status(&mut self, status: Option<String>) {
@@ -1107,7 +1137,72 @@ impl Picker {
             return None;
         }
         self.preview_scroll = 0;
+        self.preview_scroll_range.set((isize::MIN, isize::MAX));
         selected
+    }
+
+    fn scroll_preview(&mut self, rows: isize) -> Option<KeyAction> {
+        let (first, last) = self.preview_scroll_range.get();
+        self.preview_scroll = self.preview_scroll.saturating_add(rows).clamp(first, last);
+        Some(KeyAction::Single(Action::Refresh))
+    }
+
+    /// The visible result under the pointer.
+    fn result_at(&self, mouse: &MouseEvent) -> Option<usize> {
+        let results = self.layout().results;
+        let row = usize::from(mouse.row);
+        if !results.contains(mouse.column.into(), row) {
+            return None;
+        }
+        let index = self.list.top_index() + row - results.y;
+        (index < self.list.len()).then_some(index)
+    }
+
+    /// Whether this click accepts the selected result, as Enter does. Wrappers with their
+    /// own Enter behavior check this before passing the event on.
+    pub(super) fn is_accept_click(&self, event: &Event) -> bool {
+        let Event::Mouse(mouse) = event else {
+            return false;
+        };
+        mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && self
+                .result_at(mouse)
+                .is_some_and(|index| self.list.selected_index() == Some(index))
+            && self
+                .selected_item()
+                .is_some_and(|item| self.clicks.completes(&item))
+    }
+
+    fn handle_mouse(&mut self, mouse: &MouseEvent) -> Option<KeyAction> {
+        let rows = match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let index = self.result_at(mouse)?;
+                let previous = self.selected_item();
+                self.list.set_selected_index(index);
+                if let Some(item) = self.selected_item() {
+                    self.clicks.record(item);
+                }
+                return self.notify_selection_changed(previous);
+            }
+            MouseEventKind::ScrollUp => -WHEEL_ROWS,
+            MouseEventKind::ScrollDown => WHEEL_ROWS,
+            _ => return None,
+        };
+        self.clicks.clear();
+        let layout = self.layout();
+        let (x, y) = (usize::from(mouse.column), usize::from(mouse.row));
+        if layout
+            .preview
+            .is_some_and(|preview| preview.rect.contains(x, y))
+        {
+            return self.scroll_preview(rows);
+        }
+        if !layout.results.contains(x, y) {
+            return None;
+        }
+        let previous = self.selected_item();
+        self.list.move_by(rows);
+        self.notify_selection_changed(previous)
     }
 
     fn notify_selection_changed(&mut self, previous: Option<String>) -> Option<KeyAction> {
@@ -1312,22 +1407,8 @@ impl Picker {
         }
     }
 
-    fn result_row_style(&self, selected: bool) -> Style {
-        let base = self.theme.ui_style.picker_item.clone();
-        if !selected {
-            return base;
-        }
-        let selection = Style {
-            fg: self
-                .theme_color("peekViewResult.selectionForeground")
-                .or(self.theme.ui_style.picker_selected_item.fg),
-            bg: self
-                .theme_color("peekViewResult.selectionBackground")
-                .or(self.theme.ui_style.picker_selected_item.bg),
-            ..self.theme.ui_style.picker_selected_item.clone()
-        };
-        self.theme
-            .selected_style(&base, &selection, SelectionForegroundPriority::Selection)
+    fn row_styles(&self, selected: bool) -> RowStyles {
+        RowStyles::new(&self.theme, &self.theme.ui_style.picker_item, selected)
     }
 
     fn result_label_style(&self, base: &Style) -> Style {
@@ -1343,6 +1424,13 @@ impl Picker {
         })
     }
 
+    fn tone_style(&self, tone: Tone) -> Option<Style> {
+        self.theme.tone_color(tone).map(|fg| Style {
+            fg: Some(fg),
+            ..Style::default()
+        })
+    }
+
     fn role_style(&self, role: &str) -> Option<Style> {
         match role.to_ascii_lowercase().as_str() {
             "file" | "filepath" | "filematch" | "folder" | "buffer" => self
@@ -1352,39 +1440,19 @@ impl Picker {
                 Some(self.theme.ui_style.picker_prompt.clone())
             }
             "success" | "preferred" | "proceed" | "added" | "created" | "staged" => self
-                .color_style(&[
-                    "gitDecoration.addedResourceForeground",
-                    "editorGutter.addedBackground",
-                    "testing.iconPassed",
-                ])
+                .tone_style(Tone::Success)
                 .or_else(|| self.theme.get_style("markup.inserted")),
             "warning" | "warn" | "modified" | "amend" | "permission" => self
-                .color_style(&[
-                    "editorWarning.foreground",
-                    "notificationsWarningIcon.foreground",
-                    "gitDecoration.modifiedResourceForeground",
-                ])
+                .tone_style(Tone::Warning)
                 .or_else(|| self.theme.get_style("markup.changed")),
             "error" | "failed" | "deleted" | "conflict" | "destructive" => self
-                .color_style(&[
-                    "editorError.foreground",
-                    "errorForeground",
-                    "gitDecoration.deletedResourceForeground",
-                ])
+                .tone_style(Tone::Error)
                 .or_else(|| self.theme.get_style("markup.deleted")),
             "info" | "reference" | "match" | "search" => self
-                .color_style(&[
-                    "editorInfo.foreground",
-                    "notificationsInfoIcon.foreground",
-                    "peekViewResult.fileForeground",
-                ])
+                .tone_style(Tone::Info)
                 .or_else(|| Some(self.theme.ui_style.picker_prompt.clone())),
             "hint" => self
-                .color_style(&[
-                    "editorHint.foreground",
-                    "notificationsInfoIcon.foreground",
-                    "editorInfo.foreground",
-                ])
+                .tone_style(Tone::Hint)
                 .or_else(|| Some(self.theme.ui_style.muted.clone())),
             "gitbranch" | "gitremote" => self
                 .color_style(&[
@@ -1585,16 +1653,7 @@ impl Picker {
         selected: bool,
     ) {
         let (x, y) = position;
-        if selected {
-            let marker_style = self.semantic_foreground(
-                row_style,
-                Some(self.theme.ui_style.picker_prompt.clone()),
-                true,
-            );
-            buffer.set_text(x, y, "›", &marker_style);
-        }
-
-        let mut icon_x = x + 2;
+        let mut icon_x = x + ROW_PREFIX_WIDTH;
         if !tree_prefix.is_empty() {
             let semantic = self
                 .color_style(&[
@@ -1733,12 +1792,7 @@ impl Picker {
     }
 
     fn layout(&self) -> PickerLayout {
-        let action_rows = usize::from(
-            (!self.key_actions.is_empty()
-                || !self.native_actions.is_empty()
-                || self.show_filter_reset())
-                && self.height >= 6,
-        );
+        let action_rows = usize::from(self.height >= 6);
         let action_y = (action_rows > 0).then_some(self.y + self.height.saturating_sub(1));
         let content_y = match self.input_position {
             PickerInputPosition::Top => self.y + 3,
@@ -2010,7 +2064,7 @@ impl Picker {
         buffer.set_text(
             self.x + 1,
             layout.query_y,
-            "›",
+            QUERY_MARKER,
             &self.theme.ui_style.picker_prompt,
         );
 
@@ -2070,7 +2124,7 @@ impl Picker {
             let item = &items[*index];
             let item_index = top + offset;
             let is_selected = selected == Some(item_index);
-            let row_style = self.result_row_style(is_selected);
+            let row = self.row_styles(is_selected);
             let filter_highlights = self
                 .filter_highlight_action
                 .as_ref()
@@ -2082,7 +2136,8 @@ impl Picker {
                 .filter(|matches| !matches.is_empty());
             let label_matches = derived_label_matches.unwrap_or(&item.matches);
             let y = rect.y + offset;
-            buffer.fill_ascii_spaces(rect.x, y, rect.width, &row_style);
+            row.paint(buffer, rect.x, y, rect.width);
+            let row_style = row.text;
 
             let tree_prefix =
                 Self::visible_tree_prefix(tree_prefixes.as_deref(), *index, content_width);
@@ -2546,18 +2601,10 @@ impl Picker {
             let item_index = top + offset;
             let y = rect.y + offset;
             let is_selected = selected == Some(item_index);
-            let row_style = self.result_row_style(is_selected);
-            buffer.fill_ascii_spaces(rect.x, y, rect.width, &row_style);
-            if is_selected {
-                let marker_style = self.semantic_foreground(
-                    &row_style,
-                    Some(self.theme.ui_style.picker_prompt.clone()),
-                    true,
-                );
-                buffer.set_text(rect.x, y, "›", &marker_style);
-            }
+            let row = self.row_styles(is_selected);
+            row.paint(buffer, rect.x, y, rect.width);
             let visible = fit_display_width(item, content_width);
-            buffer.set_text(x, y, &visible, &row_style);
+            buffer.set_text(x, y, &visible, &row.text);
         }
     }
 
@@ -2629,6 +2676,17 @@ impl Picker {
                 .saturating_add_signed(self.preview_scroll)
                 .min(max_start)
         };
+        self.preview_scroll_range
+            .set(if window_first_line.is_some() {
+                // A partly read file has no known end, so only its start is a bound.
+                let centered = focus_line
+                    .unwrap_or_default()
+                    .saturating_sub(preview_height / 2);
+                (-(centered as isize), isize::MAX)
+            } else {
+                let centered = centered_start as isize;
+                (-centered, max_start as isize - centered)
+            });
         let lines = cached_line_starts.map_or_else(
             || preview_lines(text, start, preview_height),
             |line_starts| preview_lines_with_starts(text, line_starts, start, preview_height),
@@ -3748,6 +3806,14 @@ fn merge_preview_style(base: &Style, syntax: &Style) -> Style {
     }
 }
 
+/// What a double click sends, so every picker accepts exactly as it does for Enter.
+pub(super) const ENTER: Event = Event::Key(KeyEvent {
+    code: KeyCode::Enter,
+    modifiers: KeyModifiers::NONE,
+    kind: KeyEventKind::Press,
+    state: crossterm::event::KeyEventState::NONE,
+});
+
 impl Component for Picker {
     fn shortcut_context(&self) -> &str {
         self.dialog.title().unwrap_or("Picker")
@@ -3756,9 +3822,8 @@ impl Component for Picker {
         if !self.native_actions.is_empty() {
             return self.native_actions.clone();
         }
-        let mut actions = vec![
-            UiAction::new("select", "Enter", "select").with_priority(ActionPriority::Essential)
-        ];
+        let mut actions = vec![UiAction::new("select", "Enter", self.accept_label)
+            .with_priority(ActionPriority::Essential)];
         actions.extend(self.key_actions.iter().map(|action| {
             UiAction::new(
                 format!("custom:{}", action.action),
@@ -3771,12 +3836,11 @@ impl Component for Picker {
             actions.push(UiAction::new(
                 Self::RESET_FILTERS_ACTION,
                 Self::RESET_FILTERS_KEY,
-                "Reset filters",
+                "reset filters",
             ));
         }
-        actions.push(
-            UiAction::new("cancel", "Esc", "cancel").with_priority(ActionPriority::Essential),
-        );
+        actions
+            .push(UiAction::new("cancel", "Esc", "close").with_priority(ActionPriority::Essential));
         actions.extend(super::picker_reference_actions());
         actions
     }
@@ -3821,7 +3885,12 @@ impl Component for Picker {
             return None;
         }
         self.sync_list_bounds();
+        if self.is_accept_click(ev) {
+            self.clicks.clear();
+            return self.handle_event(&ENTER);
+        }
         match ev {
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => {
                 self.reset_history_navigation();
                 let previous = self.selected_item();
@@ -3858,9 +3927,7 @@ impl Component for Picker {
                     KeyCode::Char('f') if event.modifiers.contains(KeyModifiers::CONTROL) => {
                         if self.dynamic_items.is_some() && self.has_preview() {
                             let page_height = self.preview_page_height();
-                            self.preview_scroll =
-                                self.preview_scroll.saturating_add(page_height as isize);
-                            Some(KeyAction::Single(Action::Refresh))
+                            self.scroll_preview(page_height as isize)
                         } else {
                             let previous = self.selected_item();
                             self.list.page_down();
@@ -3870,9 +3937,7 @@ impl Component for Picker {
                     KeyCode::Char('b') if event.modifiers.contains(KeyModifiers::CONTROL) => {
                         if self.dynamic_items.is_some() && self.has_preview() {
                             let page_height = self.preview_page_height();
-                            self.preview_scroll =
-                                self.preview_scroll.saturating_sub(page_height as isize);
-                            Some(KeyAction::Single(Action::Refresh))
+                            self.scroll_preview(-(page_height as isize))
                         } else {
                             let previous = self.selected_item();
                             self.list.page_up();
@@ -3983,13 +4048,20 @@ impl Component for Picker {
             self.draw_plain_items(buffer, layout.results);
         }
         if self.list.is_empty() {
-            if let Some(message) = &self.empty_message {
-                let line = fit_display_width(message, layout.results.width.saturating_sub(2));
-                buffer.set_text(
-                    layout.results.x + 1,
-                    layout.results.y,
-                    &line,
+            let PickerRect {
+                x,
+                y,
+                width,
+                height,
+            } = layout.results;
+            if height > 0 {
+                self.placeholder_row().paint(
+                    buffer,
+                    &self.theme,
                     &self.theme.ui_style.picker_item,
+                    x,
+                    y,
+                    width,
                 );
             }
         }
@@ -4370,6 +4442,8 @@ impl PickerBuilder {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::WHEEL_ROWS;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use std::{
         collections::HashMap,
         sync::{
@@ -4730,9 +4804,114 @@ mod tests {
             select(&mut picker),
             Some(KeyAction::Multiple(vec![
                 Action::CloseDialog,
-                Action::Picked("item-14".to_string(), None),
+                Action::Picked("item-13".to_string(), None),
             ]))
         );
+    }
+
+    fn mouse(kind: MouseEventKind, column: usize, row: usize) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: column as u16,
+            row: row as u16,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn a_click_selects_and_a_double_click_accepts_like_enter() {
+        let editor = test_editor();
+        let build = || {
+            Picker::builder()
+                .items(vec!["one".into(), "two".into(), "three".into()])
+                .id(7)
+                .build(&editor)
+        };
+        let mut picker = build();
+        let rect = picker.layout().results;
+        let click = |row| {
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                rect.x + 3,
+                rect.y + row,
+            )
+        };
+
+        assert_eq!(picker.handle_event(&click(1)), None);
+        assert_eq!(picker.selected_item().as_deref(), Some("two"));
+        // Clicking a different row only moves the selection.
+        assert_eq!(picker.handle_event(&click(2)), None);
+        assert_eq!(picker.selected_item().as_deref(), Some("three"));
+
+        let mut by_key = build();
+        by_key.list.set_selected_index(2);
+        assert_eq!(picker.handle_event(&click(2)), select(&mut by_key));
+
+        // A slow second click stays a selection, and so does one on empty space.
+        let mut picker = build();
+        picker.handle_event(&click(1));
+        picker.clicks.expire();
+        assert_eq!(picker.handle_event(&click(1)), None);
+        let mut picker = build();
+        assert_eq!(picker.handle_event(&click(3)), None);
+        assert_eq!(picker.handle_event(&click(3)), None);
+        assert_eq!(picker.selected_item().as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn a_double_click_does_not_open_a_row_that_replaced_the_clicked_one() {
+        let editor = test_editor();
+        let mut picker = Picker::builder()
+            .items(vec!["alpha".into(), "beta".into()])
+            .build(&editor);
+        let rect = picker.layout().results;
+        let click = mouse(MouseEventKind::Down(MouseButton::Left), rect.x + 3, rect.y);
+        picker.handle_event(&click);
+        picker.filter("beta");
+        assert_eq!(picker.selected_item().as_deref(), Some("beta"));
+        assert_eq!(picker.handle_event(&click), None);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_whichever_pane_is_under_the_pointer() {
+        let editor = test_editor();
+        let text = (0..200).map(|n| format!("line {n}\n")).collect::<String>();
+        let items = (0..40)
+            .map(|n| PickerItem {
+                preview: Some(PickerPreview::Text {
+                    text: text.clone(),
+                    language: None,
+                }),
+                ..dynamic_item(&n.to_string(), &format!("item {n}"))
+            })
+            .collect::<Vec<_>>();
+        let mut picker = Picker::builder().structured_items(items).build(&editor);
+        let mut buffer = RenderBuffer::new(80, 24, &Style::default());
+        picker.draw(&mut buffer).unwrap();
+        let layout = picker.layout();
+        let (list, preview) = (layout.results, layout.preview.unwrap().rect);
+
+        picker.handle_event(&mouse(MouseEventKind::ScrollDown, list.x, list.y));
+        assert_eq!(picker.selected_item().as_deref(), Some("3"));
+        picker.handle_event(&mouse(MouseEventKind::ScrollUp, list.x, list.y));
+        assert_eq!(picker.selected_item().as_deref(), Some("0"));
+
+        picker.draw(&mut buffer).unwrap();
+        // Scrolling past the top is not remembered, so the next step moves at once.
+        for _ in 0..5 {
+            picker.handle_event(&mouse(MouseEventKind::ScrollUp, preview.x, preview.y));
+        }
+        assert_eq!(picker.preview_scroll, 0);
+        picker.handle_event(&mouse(MouseEventKind::ScrollDown, preview.x, preview.y));
+        assert_eq!(picker.preview_scroll, WHEEL_ROWS);
+        for _ in 0..200 {
+            picker.handle_event(&mouse(MouseEventKind::ScrollDown, preview.x, preview.y));
+        }
+        assert_eq!(
+            picker.preview_scroll,
+            200 - isize::try_from(preview.height).unwrap()
+        );
+        assert_eq!(picker.selected_item().as_deref(), Some("0"));
     }
 
     #[test]
@@ -4798,7 +4977,7 @@ mod tests {
             select(&mut picker),
             Some(KeyAction::Multiple(vec![
                 Action::CloseDialog,
-                Action::Picked("item-14".to_string(), None),
+                Action::Picked("item-13".to_string(), None),
             ]))
         );
     }
@@ -4878,6 +5057,50 @@ mod tests {
     }
 
     #[test]
+    fn every_picker_names_enter_and_esc_at_any_width() {
+        for width in [40, 60, 100, 160] {
+            let editor = test_editor_with_theme_and_size(Theme::default(), width, 24);
+            for presentation in [PickerPresentation::Default, PickerPresentation::Compact] {
+                let mut picker = Picker::new_live_with_options(
+                    Some("Files".into()),
+                    &editor,
+                    &["one".to_string()],
+                    None,
+                    LegacyPickerOptions {
+                        initial_selection: None,
+                        presentation,
+                    },
+                );
+                picker.set_accept_label("open");
+                let mut buffer = RenderBuffer::new(width, 24, &Style::default());
+                picker.draw(&mut buffer).unwrap();
+                let footer = render_row(&buffer, picker.layout().action_y.unwrap());
+                assert!(footer.contains("Enter open"), "{width}: {footer}");
+                assert!(footer.contains("Esc close"), "{width}: {footer}");
+                assert!(!footer.contains('+'), "{width}: {footer}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_picker_says_whether_it_is_loading_empty_or_failed() {
+        let editor = test_editor();
+        let mut picker = Picker::new(Some("Files".into()), &editor, &["one".to_string()], None);
+        let first_row = |picker: &Picker| {
+            let mut buffer = RenderBuffer::new(80, 24, &Style::default());
+            picker.draw(&mut buffer).unwrap();
+            render_row(&buffer, picker.layout().results.y)
+        };
+        assert!(first_row(&picker).contains("one"));
+        picker.set_search("zzz".into());
+        assert!(first_row(&picker).contains("No matches"));
+        picker.set_busy(true);
+        assert!(first_row(&picker).contains("Loading…"));
+        picker.set_empty_error("Could not load");
+        assert!(first_row(&picker).contains("Could not load"));
+    }
+
+    #[test]
     fn picker_status_does_not_overwrite_the_query() {
         let editor = test_editor();
         let mut picker = Picker::new(
@@ -4893,8 +5116,7 @@ mod tests {
 
         picker.draw(&mut buffer).unwrap();
 
-        let separator_y = picker.y + picker.height.saturating_sub(2);
-        let prompt_y = picker.y + picker.height.saturating_sub(1);
+        let (separator_y, prompt_y) = (picker.layout().separator_y, picker.layout().query_y);
         assert!(render_row(&buffer, separator_y).contains("Searching (0/500)"));
         assert!(render_row(&buffer, prompt_y).contains("ProjectSearch"));
         assert!(!render_row(&buffer, prompt_y).contains("Searching"));
@@ -5187,8 +5409,8 @@ mod tests {
         assert!(picker.y + picker.height < 10);
         let top = render_row(&buffer, picker.y);
         let bottom = render_row(&buffer, picker.y + picker.height);
-        assert_eq!(top.chars().last(), Some('┐'));
-        assert_eq!(bottom.chars().last(), Some('┘'));
+        assert_eq!(top.chars().last(), Some('╮'));
+        assert_eq!(bottom.chars().last(), Some('╯'));
     }
 
     #[test]
@@ -7577,7 +7799,7 @@ mod tests {
                 dynamic_item("custom", "+ Add custom source…"),
             ])
             .placeholder("Search language packs")
-            .status("2 packs · Enter open")
+            .status("2 packs")
             .content_sized(88, 14)
             .fit_content_width(56)
             .status_on_query_line()
@@ -7587,7 +7809,7 @@ mod tests {
         picker.draw(&mut buffer).unwrap();
 
         assert_eq!(picker.width, 56);
-        assert_eq!(picker.height, 7);
+        assert_eq!(picker.height, 8);
         assert!(picker.layout().preview.is_none());
         let result_row = render_row(&buffer, picker.layout().results.y);
         assert!(result_row.contains("Go language support"));
@@ -7599,7 +7821,7 @@ mod tests {
         assert!(result_row.contains("Official · v0.1.0  │"));
         assert!(render_row(&buffer, picker.layout().results.y + 2).contains("+ Add custom source…"));
         assert!(!render_row(&buffer, picker.layout().separator_y).contains("2 packs"));
-        assert!(render_row(&buffer, picker.layout().query_y).contains("2 packs · Enter open"));
+        assert!(render_row(&buffer, picker.layout().query_y).contains("2 packs"));
 
         picker.filter("go");
         assert_eq!(picker.width, 56);
@@ -8530,8 +8752,7 @@ mod tests {
         let item_cell = &buffer.cells[(picker.y + 2) * buffer.width + picker.x + 3];
         assert_eq!(item_cell.style, theme.ui_style.picker_item);
 
-        let prompt_cell = &buffer.cells
-            [(picker.y + picker.height.saturating_sub(1)) * buffer.width + picker.x + 3];
+        let prompt_cell = &buffer.cells[picker.layout().query_y * buffer.width + picker.x + 3];
         assert_eq!(prompt_cell.style, theme.ui_style.picker_prompt);
     }
 }

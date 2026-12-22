@@ -11,7 +11,7 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     Component,
 };
 
@@ -67,15 +67,7 @@ impl Info {
             height,
             style: style.clone(),
             text,
-            dialog: Dialog::new(
-                None,
-                x,
-                y,
-                width,
-                height,
-                BorderStyle::Single,
-                SurfaceRole::Dialog,
-            ),
+            dialog: Dialog::new(None, x, y, width, height, SurfaceRole::Dialog),
             theme: view.theme.clone(),
         }
     }
@@ -137,7 +129,7 @@ mod tests {
             style: style.clone(),
             text: "hello".to_string(),
             theme: theme.clone(),
-            dialog: Dialog::new(None, 3, 1, 5, 1, BorderStyle::Single, SurfaceRole::Dialog),
+            dialog: Dialog::new(None, 3, 1, 5, 1, SurfaceRole::Dialog),
         };
 
         info.draw(&mut buffer).unwrap();
@@ -161,7 +153,7 @@ mod tests {
             style: style.clone(),
             text: "👋ab".to_string(),
             theme: theme.clone(),
-            dialog: Dialog::new(None, 0, 1, 4, 1, BorderStyle::Single, SurfaceRole::Dialog),
+            dialog: Dialog::new(None, 0, 1, 4, 1, SurfaceRole::Dialog),
         };
 
         info.draw(&mut buffer).unwrap();

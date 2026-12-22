@@ -12,8 +12,9 @@ pub(crate) use render_cache::HistoryRenderCache;
 
 use super::{
     confirmation::ConfirmationLayout,
-    dialog::{BorderStyle, Dialog, SurfaceRole},
-    spinner_frame, ActionBar, ActionPriority, Component, UiAction, SPINNER_FRAME_INTERVAL_MS,
+    dialog::{Dialog, SurfaceRole},
+    spinner_frame, ActionBar, ActionPriority, Component, RowStyles, UiAction, ROW_PREFIX_WIDTH,
+    SPINNER_FRAME_INTERVAL_MS,
 };
 use crate::{
     action::{Action, KeyAction},
@@ -282,7 +283,7 @@ impl Component for InlineHistoryPanel {
             UiAction::new("resolve", "d", "resolve").with_priority(ActionPriority::Secondary),
             UiAction::new("forget", "D", "forget…").with_priority(ActionPriority::Secondary),
             UiAction::new("jump", "g", "jump"),
-            essential("return", "Esc", "return"),
+            essential("return", "Esc", "close"),
         ]
     }
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
@@ -304,25 +305,17 @@ impl Component for InlineHistoryPanel {
         } else {
             self.title.clone()
         };
-        let dialog = Dialog::new(
-            Some(title),
-            0,
-            y,
-            width,
-            height,
-            BorderStyle::Single,
-            SurfaceRole::Dialog,
-        );
+        let dialog = Dialog::new(Some(title), 0, y, width, height, SurfaceRole::Dialog);
         dialog.draw(buffer, &self.theme);
         let list_width = list.width;
         let list_height = list.height;
         for (offset, row) in self.rows.iter().enumerate().skip(first).take(visible_items) {
-            let style = if offset == self.selected {
-                &self.theme.ui_style.picker_selected_item
-            } else {
-                &self.theme.ui_style.picker_item
-            };
-            let marker = if offset == self.selected { "> " } else { "  " };
+            let styles = RowStyles::new(
+                &self.theme,
+                &self.theme.ui_style.dialog,
+                offset == self.selected,
+            );
+            let text_width = list_width.saturating_sub(ROW_PREFIX_WIDTH);
             let row_y = y + 1 + (offset - first) * item_height;
             let mut lines = row.text.lines();
             let spinner = if row.running {
@@ -336,26 +329,25 @@ impl Component for InlineHistoryPanel {
             } else {
                 String::new()
             };
-            let text = fit_display_width(
-                &format!("{marker}{spinner}{}", lines.next().unwrap_or_default()),
-                list_width,
-            );
             if row_y < y + 1 + list_height {
-                buffer.set_text(1, row_y, &text, style);
+                styles.paint(buffer, 1, row_y, list_width);
+                buffer.set_text(
+                    1 + ROW_PREFIX_WIDTH,
+                    row_y,
+                    &fit_display_width(
+                        &format!("{spinner}{}", lines.next().unwrap_or_default()),
+                        text_width,
+                    ),
+                    &styles.text,
+                );
             }
             if wide && row_y + 1 < y + 1 + list_height {
+                styles.fill(buffer, 1, row_y + 1, list_width);
                 buffer.set_text(
-                    1,
+                    1 + ROW_PREFIX_WIDTH,
                     row_y + 1,
-                    &fit_display_width(
-                        &format!("  {}", lines.next().unwrap_or_default()),
-                        list_width,
-                    ),
-                    if offset == self.selected {
-                        style
-                    } else {
-                        &self.theme.ui_style.muted
-                    },
+                    &fit_display_width(lines.next().unwrap_or_default(), text_width),
+                    &styles.detail,
                 );
             }
         }
@@ -383,7 +375,7 @@ impl Component for InlineHistoryPanel {
         }
         if self.confirm_forget {
             let layout = self.forget_layout();
-            layout.draw(buffer, &self.theme, &self.surface_actions(), None);
+            layout.draw(buffer, &self.theme, &self.surface_actions(), None, None);
             layout.draw_body(buffer, &self.theme, Self::FORGET_MESSAGE, &[], 0);
         } else if height > 0 {
             ActionBar::new(&self.surface_actions())
@@ -485,6 +477,11 @@ impl Component for InlineHistoryPanel {
         Self::action(match key.code {
             KeyCode::Char('j') | KeyCode::Down => HistoryAction::Next,
             KeyCode::Char('k') | KeyCode::Up => HistoryAction::Previous,
+            // `g` already jumps to the annotated code here, so Home reaches the first row.
+            KeyCode::Home => HistoryAction::Select(0),
+            KeyCode::Char('G') | KeyCode::End => {
+                HistoryAction::Select(self.rows.len().checked_sub(1)?)
+            }
             KeyCode::Char('l') | KeyCode::Right => HistoryAction::Expand,
             KeyCode::Char('h') | KeyCode::Left => HistoryAction::Collapse,
             KeyCode::Char('w') => HistoryAction::ToggleWorkspace,
@@ -852,6 +849,7 @@ mod tests {
             g: 42,
             b: 73,
         });
+        let selected_bg = RowStyles::new(&theme, &theme.ui_style.dialog, true).text.bg;
         let height = 30;
 
         for (viewport_width, list_width) in [(120, 47), (64, 62)] {
@@ -899,14 +897,14 @@ mod tests {
                 for row_y in row_y..row_y + selected_height {
                     for column in 1..=list_width {
                         assert_eq!(
-                            buffer.cells[row_y * viewport_width + column].style,
-                            theme.ui_style.picker_selected_item,
+                            buffer.cells[row_y * viewport_width + column].style.bg,
+                            selected_bg,
                             "viewport={viewport_width}, selected={selected}, cell=({column},{row_y})"
                         );
                     }
                     let boundary = &buffer.cells[row_y * viewport_width + list_width + 1];
                     assert_eq!(boundary.c, '│');
-                    assert_ne!(boundary.style.bg, theme.ui_style.picker_selected_item.bg);
+                    assert_ne!(boundary.style.bg, selected_bg);
                 }
             }
         }

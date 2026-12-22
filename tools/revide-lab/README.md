@@ -98,6 +98,11 @@ unmatched callbacks or unexpected input is invalid. A merged step still
 counts toward latency. Repeat with the full script to catch regressions in
 movement and bursts.
 
+If you see one paint per edit with motion on, the completion popup may
+be hiding the caret. Repeat the typing run with `--no-auto-completion`
+in a new output directory and compare `painted_frames`. Completion
+adds work per key, so keep this setting fixed across builds.
+
 For a full-screen comparison, add `--fullscreen` to the product command.
 The probe toggles native macOS full screen before the idle measurement,
 checks focus and the Metal drawable, then leaves full screen before exit.
@@ -153,15 +158,23 @@ The comparison also reports two independent measures of visual timing.
   The number can exceed the Metal drawable limit. Skipped submissions with
   no display timestamp are excluded.
 - `painted_frames`, `painted_fps` and `frame_gap_p95` cover the interval
-  between the first and last measured movement results. A fresh scene
+  between the first and last results in a measured phase. A fresh scene
   paint can show the same editor revision at a new animation position.
   Count distinct display timestamps backed by such paints. Exclude skipped
   draws, presentations without a new paint, warmup and settling. FPS is
   the number of gaps divided by their duration in seconds. This measures
   frame delivery without comparing pixels.
+  These metrics cover movement, scrolling and typing. Typing FPS includes
+  pauses between keys. Compare it at equal input cadences and use
+  `visible_p95` to check when edits appeared.
 
 Run `python3 -B tools/revide-lab/test_compare.py` to check these joins
 without launching a window.
+
+To reproduce the desktop queue measurements or analyze strict-timer and
+font-size logs, use the [lab guide at `38743031`][desktop-lab].
+
+[desktop-lab]: https://github.com/codersauce/red/blob/38743031887fede72d66b67597516e566bff892c/tools/revide-lab/README.md
 
 ## Reproduce the minimal client comparison
 

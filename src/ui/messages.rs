@@ -5,21 +5,23 @@ use crossterm::event::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     geometry::ScreenRect,
-    wrap_text, ActionBar, ActionPriority, Component, UiAction,
+    wrap_text, ActionBar, ActionPriority, Component, Placeholder, RowStyles, UiAction,
+    ROW_PREFIX_WIDTH,
 };
 use crate::{
     action::{Action, KeyAction},
     keyboard::is_word_backspace,
-    notification::{MessageAction, NotificationCounts, NotificationId},
-    theme::Theme,
+    notification::{MessageAction, NotificationCounts, NotificationId, Severity},
+    theme::{SurfacePalette, Theme},
     ui::RenderBuffer,
     unicode_utils::{fit_display_width, truncate_display_width},
 };
 
 pub(crate) struct MessageRow {
     pub id: NotificationId,
+    pub severity: Severity,
     pub summary: String,
     pub metadata: String,
 }
@@ -206,8 +208,8 @@ impl Component for MessagesPanel {
             UiAction::new("filter", "f", "filter"),
             essential("acknowledge", "Enter", "dismiss"),
             UiAction::new("copy", "y", "copy"),
-            UiAction::new("scroll", "Ctrl-d/u", "details").with_priority(ActionPriority::Secondary),
-            essential("close", "Esc", "return"),
+            UiAction::new("scroll", "Ctrl+d/u", "details").with_priority(ActionPriority::Secondary),
+            essential("close", "Esc", "close"),
         ];
         if self.view.tasks {
             actions.push(
@@ -222,7 +224,7 @@ impl Component for MessagesPanel {
             actions.insert(0, essential("tools", "i", "language tools"));
         }
         if self.view.can_cancel {
-            actions.insert(0, essential("cancel", "Ctrl-c", "cancel command"));
+            actions.insert(0, essential("cancel", "Ctrl+c", "cancel command"));
         }
         actions
     }
@@ -262,46 +264,54 @@ impl Component for MessagesPanel {
             y,
             width,
             height,
-            BorderStyle::Single,
             SurfaceRole::Dialog,
         );
         dialog.draw(buffer, &self.theme);
 
         if self.view.rows.is_empty() {
-            buffer.set_text(
-                x + 1,
-                y + 1,
-                &truncate_display_width("No matching messages", list.width),
-                &self.theme.ui_style.muted,
+            Placeholder::Info("No matching messages").paint(
+                buffer,
+                &self.theme,
+                &self.theme.ui_style.dialog,
+                list.x,
+                list.y,
+                list.width,
             );
         }
+        let palette = SurfacePalette::new(&self.theme, &self.theme.ui_style.dialog);
         for (index, row) in self.view.rows.iter().enumerate().skip(first).take(visible) {
             let selected = index == self.view.selected;
-            let style = if selected {
-                &self.theme.ui_style.picker_selected_item
-            } else {
-                &self.theme.ui_style.picker_item
-            };
-            let marker = if selected { "> " } else { "  " };
-            let row_y = y + 1 + (index - first) * 2;
-            if row_y < y + 1 + list.height {
+            let styles = RowStyles::new(&self.theme, &self.theme.ui_style.dialog, selected);
+            let row_y = list.y + (index - first) * 2;
+            let text_x = list.x + ROW_PREFIX_WIDTH;
+            let text_width = list.width.saturating_sub(ROW_PREFIX_WIDTH);
+            if row_y < list.y + list.height {
+                styles.paint(buffer, list.x, row_y, list.width);
+                let marker = row.severity.marker();
                 buffer.set_text(
-                    x + 1,
+                    text_x,
                     row_y,
-                    &fit_display_width(&format!("{marker}{}", row.summary), list.width),
-                    style,
+                    &fit_display_width(&format!("{marker} {}", row.summary), text_width),
+                    &styles.text,
                 );
+                // A selection keeps its own foreground so the row stays legible.
+                if !selected {
+                    let tone = match row.severity {
+                        Severity::Info => &palette.info,
+                        Severity::Success => &palette.success,
+                        Severity::Warning => &palette.warning,
+                        Severity::Error => &palette.error,
+                    };
+                    buffer.set_text(text_x, row_y, marker, &tone.with_bg(styles.text.bg));
+                }
             }
-            if row_y + 1 < y + 1 + list.height {
+            if row_y + 1 < list.y + list.height {
+                styles.fill(buffer, list.x, row_y + 1, list.width);
                 buffer.set_text(
-                    x + 1,
+                    text_x,
                     row_y + 1,
-                    &fit_display_width(&format!("  {}", row.metadata), list.width),
-                    if selected {
-                        style
-                    } else {
-                        &self.theme.ui_style.muted
-                    },
+                    &fit_display_width(&row.metadata, text_width),
+                    &styles.detail,
                 );
             }
         }
@@ -417,6 +427,8 @@ impl Component for MessagesPanel {
         Self::action(match key.code {
             KeyCode::Char('j') | KeyCode::Down => MessageAction::Next,
             KeyCode::Char('k') | KeyCode::Up => MessageAction::Previous,
+            KeyCode::Char('g') | KeyCode::Home => MessageAction::Select(self.view.rows.first()?.id),
+            KeyCode::Char('G') | KeyCode::End => MessageAction::Select(self.view.rows.last()?.id),
             KeyCode::Char('/') => MessageAction::Search,
             KeyCode::Char('f') => MessageAction::CycleFilter,
             KeyCode::Enter | KeyCode::Char('d') => MessageAction::Acknowledge,
@@ -434,7 +446,7 @@ impl Component for MessagesPanel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         color::Color,
@@ -443,7 +455,7 @@ mod tests {
         },
     };
 
-    fn message_row(
+    pub(in crate::ui) fn message_row(
         center: &mut NotificationCenter,
         summary: String,
         metadata: String,
@@ -456,6 +468,7 @@ mod tests {
             .unwrap();
         MessageRow {
             id,
+            severity: Severity::Info,
             summary,
             metadata,
         }
@@ -681,6 +694,53 @@ mod tests {
             .any(|action| action.id == "cancel"));
     }
 
+    pub(in crate::ui) fn view(rows: Vec<MessageRow>) -> MessagesView {
+        MessagesView {
+            tasks: false,
+            rows,
+            selected: 0,
+            detail: "preview".into(),
+            scroll: 0,
+            query: String::new(),
+            searching: false,
+            filter: "all",
+            counts: NotificationCounts::default(),
+            can_cancel: false,
+            can_install: false,
+            has_pack_tools: false,
+            confirming_install: false,
+            feedback: None,
+        }
+    }
+
+    #[test]
+    fn severity_colors_only_unselected_markers() {
+        let theme = Theme::default();
+        let mut center = NotificationCenter::default();
+        let mut rows = vec![
+            message_row(&mut center, "first".into(), "red".into()),
+            message_row(&mut center, "second".into(), "red".into()),
+        ];
+        for row in &mut rows {
+            row.severity = Severity::Error;
+        }
+        let panel = MessagesPanel::new(view(rows), 100, 30, &theme);
+        let mut buffer = RenderBuffer::new(100, 30, &theme.style);
+        panel.draw(&mut buffer).unwrap();
+        let marker = |row: usize| {
+            let cell = &buffer.cells[(panel.layout().unwrap().list.y + row) * 100 + 4];
+            assert_eq!(cell.c, '×');
+            cell.style.clone()
+        };
+        let palette = SurfacePalette::new(&theme, &theme.ui_style.dialog);
+        assert_eq!(
+            marker(0).fg,
+            RowStyles::new(&theme, &theme.ui_style.dialog, true).text.fg
+        );
+        assert_eq!(marker(2).fg, palette.error.fg);
+        assert_eq!(marker(2).bg, theme.ui_style.dialog.bg);
+    }
+
     #[test]
     fn selection_fills_both_lines_without_crossing_pane_boundary() {
         let mut theme = Theme::default();
@@ -689,6 +749,7 @@ mod tests {
             g: 42,
             b: 73,
         });
+        let selected_bg = RowStyles::new(&theme, &theme.ui_style.dialog, true).text.bg;
         let height = 30;
         let mut center = NotificationCenter::default();
 
@@ -730,16 +791,40 @@ mod tests {
                     for column in list_x..list_x + list_width {
                         let style = &buffer.cells[row_y * viewport_width + column].style;
                         assert_eq!(
-                            style.bg == theme.ui_style.picker_selected_item.bg,
+                            style.bg == selected_bg,
                             is_selected,
                             "viewport={viewport_width}, selected={selected}, cell=({column},{row_y})"
                         );
                     }
                     let boundary = &buffer.cells[row_y * viewport_width + list_x + list_width];
                     assert_eq!(boundary.c, '│');
-                    assert_ne!(boundary.style.bg, theme.ui_style.picker_selected_item.bg);
+                    assert_ne!(boundary.style.bg, selected_bg);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn g_and_shift_g_select_the_first_and_last_messages() {
+        let mut center = NotificationCenter::default();
+        let rows = (0..4)
+            .map(|n| message_row(&mut center, format!("message {n}"), String::new()))
+            .collect::<Vec<_>>();
+        let (first, last) = (rows[0].id, rows[3].id);
+        let mut panel = MessagesPanel::new(view(rows), 120, 30, &Theme::default());
+        for (code, id) in [
+            (KeyCode::Char('G'), last),
+            (KeyCode::End, last),
+            (KeyCode::Char('g'), first),
+            (KeyCode::Home, first),
+        ] {
+            assert_eq!(
+                panel.handle_event(&Event::Key(crossterm::event::KeyEvent::new(
+                    code,
+                    KeyModifiers::NONE
+                ))),
+                MessagesPanel::action(MessageAction::Select(id))
+            );
         }
     }
 }

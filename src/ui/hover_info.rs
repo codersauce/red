@@ -19,7 +19,7 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     paint_rich_text,
     view::AnchoredViewport,
     ActionPriority, Component, OverlayLayout, UiAction,
@@ -103,15 +103,7 @@ impl HoverInfo {
             viewport: anchored.into(),
             scroll: 0,
             lines: Vec::new(),
-            dialog: Dialog::new(
-                Some("Hover".into()),
-                0,
-                0,
-                0,
-                0,
-                BorderStyle::Single,
-                SurfaceRole::Dialog,
-            ),
+            dialog: Dialog::new(Some("Hover".into()), 0, 0, 0, 0, SurfaceRole::Dialog),
             theme,
             registry,
         };
@@ -1114,11 +1106,11 @@ mod tests {
         assert!(footer.contains("Esc close"), "{footer:?}");
         assert_eq!(
             buffer.cells[(footer_y + 1) * buffer.width + info.dialog.x].c,
-            '└'
+            '╰'
         );
         assert_eq!(
             buffer.cells[(footer_y + 1) * buffer.width + info.dialog.x + info.dialog.width + 1].c,
-            '┘'
+            '╯'
         );
     }
 

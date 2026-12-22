@@ -14,14 +14,14 @@ use crate::{
     action::{Action, KeyAction},
     editing::Mode,
     lsp::types::{CompletionItemKind, CompletionResponseItem},
-    theme::{SelectionForegroundPriority, Style, Theme, UiStyle},
+    theme::{Style, Theme, UiStyle},
     ui::RenderBuffer,
     unicode_utils::{
         display_width, fit_display_width, truncate_display_width_with_marker, TruncationSide,
     },
 };
 
-use super::{dialog::BorderStyle, Component, IconCatalog, SelectionViewport};
+use super::{dialog::draw_border, Component, IconCatalog, RowStyles, SelectionViewport};
 
 const MIN_INNER_WIDTH: usize = 15;
 const MAX_INNER_WIDTH: usize = 78;
@@ -79,6 +79,7 @@ pub struct CompletionUI {
     visible_rows: usize,
     commit_chars: Vec<char>,
     styles: UiStyle,
+    selected_detail: Style,
 }
 
 impl CompletionUI {
@@ -88,19 +89,19 @@ impl CompletionUI {
 
     pub fn with_theme(theme: &Theme) -> Self {
         let mut styles = theme.ui_style.clone();
-        styles.picker_selected_item = theme.selected_style(
-            &styles.picker_item,
-            &styles.picker_selected_item,
-            SelectionForegroundPriority::Selection,
-        );
+        let selected = RowStyles::new(theme, &styles.picker_item, true);
+        styles.picker_selected_item = selected.text;
         Self {
             styles,
+            selected_detail: selected.detail,
             ..Default::default()
         }
     }
 
     pub fn set_theme(&mut self, theme: &Theme) {
-        self.styles = Self::with_theme(theme).styles;
+        let themed = Self::with_theme(theme);
+        self.styles = themed.styles;
+        self.selected_detail = themed.selected_detail;
     }
 
     pub fn show(&mut self, items: Vec<CompletionResponseItem>, x: usize, y: usize) {
@@ -568,22 +569,23 @@ impl CompletionUI {
         output
     }
 
+    fn popup_background(&self) -> crate::color::Color {
+        crate::color::concrete_rgb(
+            self.styles.popup.bg,
+            crate::color::Color::Rgb {
+                r: 32,
+                g: 32,
+                b: 36,
+            },
+        )
+    }
+
     fn render_completion(&self) -> Vec<(usize, usize, String, Style)> {
         if !self.visible || self.items.is_empty() || self.width < 2 || self.visible_rows == 0 {
             return Vec::new();
         }
 
         let mut output = Vec::new();
-        let [horizontal, _, top_left, top_right, bottom_left, bottom_right] =
-            BorderStyle::Rounded.glyphs();
-        let horizontal = horizontal.to_string().repeat(self.width.saturating_sub(2));
-        output.push((
-            self.x,
-            self.y,
-            format!("{top_left}{horizontal}{top_right}"),
-            self.styles.popup_border.clone(),
-        ));
-
         let visible_count = self.visible_rows;
         let max_scroll_offset = self.items.len().saturating_sub(visible_count);
         let offset = if self.viewport.selected() < self.viewport.top() {
@@ -613,14 +615,7 @@ impl CompletionUI {
             let selected = self.has_selection() && item_position == self.viewport.selected();
             let base_style = self.row_style(selected, item.deprecated.unwrap_or(false));
             let inner_width = self.width.saturating_sub(2);
-            output.push((self.x, y, "│".to_string(), self.styles.popup_border.clone()));
             output.push((self.x + 1, y, " ".repeat(inner_width), base_style.clone()));
-            output.push((
-                self.x + self.width.saturating_sub(1),
-                y,
-                "│".to_string(),
-                self.styles.popup_border.clone(),
-            ));
 
             let icon = item.kind.as_ref().map(Self::kind_to_icon).unwrap_or(" ");
             output.push((
@@ -657,8 +652,11 @@ impl CompletionUI {
             ));
 
             if let Some(description_space) = description_space {
-                let mut description_style = self.styles.muted.clone();
-                description_style.bg = base_style.bg;
+                let description_style = if selected {
+                    self.selected_detail.clone()
+                } else {
+                    self.styles.muted.with_bg(base_style.bg)
+                };
                 output.push((
                     self.x + 1 + inner_width.saturating_sub(description_space),
                     y,
@@ -669,12 +667,6 @@ impl CompletionUI {
         }
 
         let bottom_y = self.y + visible_count + 1;
-        output.push((
-            self.x,
-            bottom_y,
-            format!("{bottom_left}{horizontal}{bottom_right}"),
-            self.styles.popup_border.clone(),
-        ));
 
         if scroll_offset > 0 {
             output.push((
@@ -693,14 +685,7 @@ impl CompletionUI {
             ));
         }
 
-        let popup_bg = crate::color::concrete_rgb(
-            self.styles.popup.bg,
-            crate::color::Color::Rgb {
-                r: 32,
-                g: 32,
-                b: 36,
-            },
-        );
+        let popup_bg = self.popup_background();
         for (_, _, _, style) in &mut output {
             *style = style.with_concrete_bg(popup_bg);
         }
@@ -740,15 +725,22 @@ impl Component for CompletionUI {
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        if self.visible && self.width > 0 && self.visible_rows > 0 {
-            buffer.note_overlay(super::geometry::ScreenRect {
+        let rows = self.render_completion();
+        if !rows.is_empty() {
+            let bounds = super::ScreenRect {
                 x: self.x,
                 y: self.y,
                 width: self.width,
                 height: self.visible_rows.saturating_add(2),
-            });
+            };
+            buffer.note_overlay(bounds);
+            let border = self
+                .styles
+                .popup_border
+                .with_concrete_bg(self.popup_background());
+            draw_border(buffer, bounds, &border);
         }
-        for (x, y, text, style) in self.render_completion() {
+        for (x, y, text, style) in rows {
             buffer.set_text(x, y, &text, &style);
         }
         Ok(())
@@ -895,6 +887,7 @@ impl Component for CompletionUI {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::SelectionForegroundPriority;
     use crate::{color::Color, unicode_utils::display_width};
 
     fn assert_segments_within_popup(ui: &CompletionUI, rows: &[(usize, usize, String, Style)]) {
@@ -1328,19 +1321,22 @@ mod tests {
         let mut ui = CompletionUI::with_theme(&theme);
         ui.show(vec![item("hello", Some(CompletionItemKind::Text))], 0, 0);
 
-        let rows = ui.render_completion();
         let selected_style = theme.selected_style(
             &theme.ui_style.picker_item,
             &theme.ui_style.picker_selected_item,
             SelectionForegroundPriority::Selection,
         );
-
-        assert!(rows
+        let mut buffer = RenderBuffer::new(40, 5, &Style::default());
+        ui.draw(&mut buffer).unwrap();
+        let row_start = (ui.y + 1) * buffer.width + ui.x;
+        let row = &buffer.cells[row_start..row_start + ui.width];
+        assert_eq!(row[0].c, '│');
+        assert_eq!(row[ui.width - 1].c, '│');
+        assert_eq!(row[0].style, theme.ui_style.popup_border);
+        assert_eq!(row[ui.width - 1].style, theme.ui_style.popup_border);
+        assert!(row[1..ui.width - 1]
             .iter()
-            .any(|(_, _, row, style)| row == "│" && *style == theme.ui_style.popup_border));
-        assert!(rows
-            .iter()
-            .any(|(_, _, row, style)| { row.contains("hello") && *style == selected_style }));
+            .all(|cell| cell.style.bg == selected_style.bg));
     }
 
     #[test]
@@ -1354,7 +1350,8 @@ mod tests {
         let rows = ui.render_completion();
         assert!(rows.iter().any(|(_, _, row, _)| row.contains("alpha")));
         assert!(!rows.iter().any(|(_, _, row, _)| row.contains("fn alpha()")));
-        assert_eq!(rows.iter().map(|(_, y, _, _)| *y).max(), Some(3));
+        assert_eq!(ui.completion_popup_bounds().unwrap().3, 3);
+        assert_eq!(rows.iter().map(|(_, y, _, _)| *y).max(), Some(2));
     }
 
     #[test]
@@ -1379,8 +1376,7 @@ mod tests {
         assert!(rows
             .iter()
             .any(|(_, _, row, _)| row.contains(&selected_label)));
-        let content_rows = rows.iter().filter(|(_, _, row, _)| row == "│").count() / 2;
-        assert_eq!(content_rows, PAGE_SIZE);
+        assert_eq!(ui.completion_popup_bounds().unwrap().3, PAGE_SIZE + 2);
     }
 
     #[test]

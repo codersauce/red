@@ -5,14 +5,15 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     action::KeyAction,
-    theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
+    theme::{Style, SurfacePalette, Theme},
     ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
-    ScreenRect, UiAction,
+    dialog::{Dialog, SurfaceRole},
+    ActionBar, ActionPriority, Placeholder, RowStyles, ScreenRect, UiAction, QUERY_MARKER,
+    ROW_PREFIX_WIDTH,
 };
 
 /// Alternate help chord. Shift is allowed for layouts that need it to type `/`.
@@ -183,6 +184,11 @@ impl KeyboardShortcuts {
         self.selected = 0;
     }
 
+    /// Text columns in a row. Drawing and hit testing wrap entries at the same width.
+    fn content_width(rect: ScreenRect) -> usize {
+        rect.width.saturating_sub(3 + ROW_PREFIX_WIDTH)
+    }
+
     fn geometry(width: usize, height: usize) -> ScreenRect {
         let width = width.saturating_sub(usize::from(width > 4) * 4).min(96);
         let height = height.saturating_sub(usize::from(height > 4) * 2).min(29);
@@ -271,6 +277,8 @@ impl KeyboardShortcuts {
             Event::Key(key) if key.code == KeyCode::Down => self.move_by(1),
             Event::Key(key) if key.code == KeyCode::PageUp => self.move_by(-page),
             Event::Key(key) if key.code == KeyCode::PageDown => self.move_by(page),
+            Event::Key(key) if key.code == KeyCode::Home => self.selected = 0,
+            Event::Key(key) if key.code == KeyCode::End => self.move_by(isize::MAX),
             Event::Key(key) if key.code == KeyCode::Enter => {
                 if self.searching {
                     self.searching = false;
@@ -290,10 +298,17 @@ impl KeyboardShortcuts {
             }
             Event::Key(key)
                 if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && key.code == KeyCode::Char('u') =>
+                    && matches!(key.code, KeyCode::Char('d' | 'u')) =>
             {
-                self.query.clear();
-                self.selected = 0;
+                if key.code == KeyCode::Char('d') {
+                    self.move_by(page);
+                } else if self.query.is_empty() {
+                    self.move_by(-page);
+                } else {
+                    // As in other prompts, Ctrl-u erases a typed query first.
+                    self.query.clear();
+                    self.selected = 0;
+                }
             }
             Event::Key(key)
                 if !key.modifiers.intersects(
@@ -343,7 +358,7 @@ impl KeyboardShortcuts {
                             self.searching = true;
                         } else if row >= 5 && row < rect.height.saturating_sub(3) {
                             let entries = self.matching();
-                            let (_, rows) = Self::rows(&entries, rect.width.saturating_sub(4));
+                            let (_, rows) = Self::rows(&entries, Self::content_width(rect));
                             let first = Self::first_row(
                                 &rows,
                                 self.selected,
@@ -376,10 +391,8 @@ impl KeyboardShortcuts {
             rect.y,
             inner,
             rect.height - 2,
-            BorderStyle::Rounded,
             SurfaceRole::Dialog,
-        )
-        .with_left_aligned_title();
+        );
         if inner > display_width(" Keyboard shortcuts ") + display_width(" F1 or Alt+/ ") {
             dialog.set_header_status(Some("F1 or Alt+/".to_owned()));
         }
@@ -395,7 +408,7 @@ impl KeyboardShortcuts {
             }
         };
         if rect.width < 16 || rect.height < 10 {
-            paint(buffer, 1, "F1 or Alt+/ · Esc back", &palette.secondary);
+            paint(buffer, 1, "F1 or Alt+/ · Esc close", &palette.secondary);
             return Ok(());
         }
         paint(buffer, 1, &self.context, &palette.muted);
@@ -417,7 +430,10 @@ impl KeyboardShortcuts {
         paint(
             buffer,
             3,
-            &format!("/ {query}{}", if self.searching { "▏" } else { "" }),
+            &format!(
+                "{QUERY_MARKER} {query}{}",
+                if self.searching { "▏" } else { "" }
+            ),
             &palette.secondary,
         );
         paint(
@@ -428,7 +444,7 @@ impl KeyboardShortcuts {
         );
         let entries = self.matching();
         let selected = self.selected.min(entries.len().saturating_sub(1));
-        let content_width = rect.width.saturating_sub(4);
+        let content_width = Self::content_width(rect);
         let (key_width, rows) = Self::rows(&entries, content_width);
         let visible = rect.height.saturating_sub(8);
         let first = Self::first_row(&rows, selected, visible);
@@ -438,30 +454,36 @@ impl KeyboardShortcuts {
                 paint(buffer, 5 + offset, &row.text, &palette.muted);
                 continue;
             }
-            let style = if row.entry == Some(selected) {
-                theme.selected_style(
-                    &palette.surface,
-                    &theme.list_selection_style(),
-                    SelectionForegroundPriority::Selection,
-                )
+            let styles = RowStyles::new(theme, &palette.surface, row.entry == Some(selected));
+            // Only an entry's first line carries the marker.
+            let index = first + offset;
+            if index > 0 && rows[index - 1].entry == row.entry {
+                styles.fill(buffer, rect.x + 1, y, inner);
             } else {
-                palette.surface.clone()
-            };
-            buffer.set_text(rect.x + 1, y, &" ".repeat(inner), &style);
+                styles.paint(buffer, rect.x + 1, y, inner);
+            }
+            let key_x = rect.x + 1 + ROW_PREFIX_WIDTH;
             buffer.set_text(
-                rect.x + 2,
+                key_x,
                 y,
                 &row.key,
-                &Style {
+                &theme.ensure_text_contrast(&Style {
                     bold: true,
                     fg: palette.accent.fg,
-                    ..style.clone()
-                },
+                    ..styles.text.clone()
+                }),
             );
-            buffer.set_text(rect.x + 2 + key_width + 2, y, &row.text, &style);
+            buffer.set_text(key_x + key_width + 2, y, &row.text, &styles.text);
         }
         if entries.is_empty() {
-            paint(buffer, 5, "No matching shortcuts", &palette.muted);
+            Placeholder::Info("No matching shortcuts").paint(
+                buffer,
+                theme,
+                &palette.surface,
+                rect.x + 1,
+                rect.y + 5,
+                inner,
+            );
         }
         let detail = entries
             .get(selected)
@@ -477,13 +499,39 @@ impl KeyboardShortcuts {
         let executable = entries
             .get(selected)
             .is_some_and(|entry| entry.target.is_some());
-        let footer = format!(
-            "{}Tab scope · / find · Esc back  {}/{}",
-            if executable { "↵ run · " } else { "" },
+        let essential =
+            |id, key, label| UiAction::new(id, key, label).with_priority(ActionPriority::Essential);
+        let leave = if self.searching || !self.query.is_empty() {
+            "clear"
+        } else {
+            "close"
+        };
+        let actions = [
+            if self.searching {
+                essential("done", "Enter", "done")
+            } else {
+                essential("run", "Enter", "run").with_enabled(executable)
+            },
+            UiAction::new("scope", "Tab", "scope"),
+            UiAction::new("find", QUERY_MARKER, "find").with_enabled(!self.searching),
+            essential("close", "Esc", leave),
+        ];
+        let position = format!(
+            "{}/{}",
             if entries.is_empty() { 0 } else { selected + 1 },
             entries.len()
         );
-        paint(buffer, rect.height - 2, &footer, &palette.secondary);
+        ActionBar::new(&actions)
+            .without_shortcut_help()
+            .with_status(Some(&position))
+            .render(
+                buffer,
+                rect.x + 2,
+                rect.y + rect.height - 2,
+                rect.width - 4,
+                theme,
+                &palette.surface,
+            );
         Ok(())
     }
 }
@@ -600,5 +648,71 @@ mod tests {
             }
         }
         assert_eq!(wrap_cells("ab漢cd", 3).concat(), "ab漢cd");
+    }
+
+    #[test]
+    fn clicks_land_on_the_drawn_row_when_entries_wrap() {
+        use crate::ui::SELECTION_MARKER;
+        use crossterm::event::MouseEvent;
+
+        let theme = Theme::default();
+        for width in 30..90 {
+            let mut help = KeyboardShortcuts::new(
+                "Editor".into(),
+                vec![
+                    ShortcutEntry::new("A", "a", "x".repeat(70)),
+                    ShortcutEntry::new("A", "b", "y".repeat(3)),
+                ],
+                Vec::new(),
+            );
+            let mut buffer = RenderBuffer::new(width, 30, &theme.style);
+            help.render(&mut buffer, &theme).unwrap();
+            let position = (0..buffer.cells.len() - 2)
+                .find(|&at| buffer.cells[at..at + 3].iter().all(|cell| cell.c == 'y'))
+                .unwrap();
+            help.handle_event(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: (position % width) as u16,
+                    row: (position / width) as u16,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                width,
+                30,
+            );
+            assert_eq!(help.matching()[help.selected].key, "b", "width {width}");
+
+            help.selected = 0;
+            let mut buffer = RenderBuffer::new(width, 30, &theme.style);
+            help.render(&mut buffer, &theme).unwrap();
+            let markers = buffer
+                .cells
+                .iter()
+                .filter(|cell| cell.text == SELECTION_MARKER)
+                .count();
+            assert_eq!(markers, 1, "width {width}");
+        }
+    }
+
+    #[test]
+    fn paging_keys_move_and_letters_still_search() {
+        let entries = (0..60)
+            .map(|n| ShortcutEntry::new("A", format!("k{n:02}"), format!("Action {n:02}")))
+            .collect();
+        let mut help = KeyboardShortcuts::new("Editor".into(), entries, Vec::new());
+        let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        help.handle_event(&key(KeyCode::End), 80, 24);
+        assert_eq!(help.selected, help.matching().len() - 1);
+        help.handle_event(&key(KeyCode::Home), 80, 24);
+        assert_eq!(help.selected, 0);
+        help.handle_event(&ctrl('d'), 80, 24);
+        assert!(help.selected > 0);
+        help.handle_event(&ctrl('u'), 80, 24);
+        assert_eq!(help.selected, 0);
+
+        help.handle_event(&key(KeyCode::Char('g')), 80, 24);
+        assert_eq!(help.query, "g");
+        help.handle_event(&ctrl('u'), 80, 24);
+        assert_eq!(help.query, "");
     }
 }

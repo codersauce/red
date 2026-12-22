@@ -15,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     normalize_prompt_newlines, ActionBar, ActionMode, ActionPriority, Component, PromptBuffer,
     PromptInput, PromptKeyPolicy, UiAction, PROMPT_MAX_BYTES,
 };
@@ -118,15 +118,7 @@ impl AgentComposer {
 
         Self {
             target,
-            dialog: Dialog::new(
-                title,
-                x,
-                y,
-                width,
-                height,
-                BorderStyle::Single,
-                SurfaceRole::Popup,
-            ),
+            dialog: Dialog::new(title, x, y, width, height, SurfaceRole::Popup),
             prompt,
             validation_status: (initial_too_large || history_too_large).then_some(OVERSIZED_STATUS),
             viewport_width,
@@ -988,10 +980,10 @@ mod tests {
                 let right = composer.dialog.x + composer.dialog.width + 1;
                 let top = composer.dialog.y;
                 let bottom = composer.dialog.y + composer.dialog.height + 1;
-                assert_eq!(buffer.cells[top * width + left].c, '┌');
-                assert_eq!(buffer.cells[top * width + right].c, '┐');
-                assert_eq!(buffer.cells[bottom * width + left].c, '└');
-                assert_eq!(buffer.cells[bottom * width + right].c, '┘');
+                assert_eq!(buffer.cells[top * width + left].c, '╭');
+                assert_eq!(buffer.cells[top * width + right].c, '╮');
+                assert_eq!(buffer.cells[bottom * width + left].c, '╰');
+                assert_eq!(buffer.cells[bottom * width + right].c, '╯');
             }
         }
     }

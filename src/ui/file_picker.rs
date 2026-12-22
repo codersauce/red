@@ -162,7 +162,8 @@ impl FilePicker {
             })
             .history_key("find_files")
             .build(view);
-        picker.set_empty_message(Some("Loading files...".to_string()));
+        picker.set_accept_label("open");
+        picker.set_empty_message(Some("Loading files…".to_string()));
         picker.enable_filter_reset();
 
         let filter_slot = view
@@ -261,8 +262,8 @@ impl FilePicker {
         self.first_results = false;
         self.picker.enable_background_filter();
         self.picker
-            .set_empty_message(Some("Loading files...".to_string()));
-        self.picker.set_status(Some("Scanning...".to_string()));
+            .set_empty_message(Some("Loading files…".to_string()));
+        self.picker.set_status(Some("Scanning…".to_string()));
         self.picker.set_badges(self.visibility.badges());
         self.picker.set_busy(true);
     }
@@ -291,8 +292,7 @@ impl FilePicker {
             Err(err) => {
                 log!("file picker load failed: {}", err);
                 self.picker.replace_structured_items(vec![]);
-                self.picker
-                    .set_empty_message(Some("Failed to load files".to_string()));
+                self.picker.set_empty_error("Could not load files");
             }
         }
         true
@@ -355,9 +355,9 @@ impl Component for FilePicker {
                 Some(format!(
                     "{} {} files",
                     if result.refreshing {
-                        "Refreshing..."
+                        "Refreshing…"
                     } else {
-                        "Scanning..."
+                        "Scanning…"
                     },
                     result.discovered
                 ))
@@ -372,16 +372,18 @@ impl Component for FilePicker {
             );
             self.picker.set_status(status);
             self.picker.set_busy(!result.done);
-            self.picker.set_empty_message(Some(
-                if failed {
-                    "Failed to load files"
-                } else if result.done {
-                    "No matching files"
-                } else {
-                    "Loading files..."
-                }
-                .to_string(),
-            ));
+            if failed {
+                self.picker.set_empty_error("Could not load files");
+            } else {
+                self.picker.set_empty_message(Some(
+                    if result.done {
+                        "No matching files"
+                    } else {
+                        "Loading files…"
+                    }
+                    .to_string(),
+                ));
+            }
             changed = true;
         }
         Ok(changed)
@@ -390,6 +392,9 @@ impl Component for FilePicker {
     fn handle_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
         if self.picker.is_filter_reset_event(ev) {
             return Some(self.set_visibility(FilePickerVisibility::default()));
+        }
+        if self.picker.is_accept_click(ev) {
+            return self.handle_event(&super::picker::ENTER);
         }
         if self.picker.query().is_empty()
             && matches!(
@@ -437,7 +442,7 @@ impl Component for FilePicker {
                 self.query_generation = generation;
                 self.query_pending = true;
                 self.preserve_selection = false;
-                self.picker.set_status(Some("Searching...".to_string()));
+                self.picker.set_status(Some("Searching…".to_string()));
                 self.picker.set_busy(true);
             }
         }
@@ -962,7 +967,7 @@ mod tests {
         wait_for_load(&mut picker);
         let mut buffer = RenderBuffer::new(80, 24, &Style::default());
         picker.draw(&mut buffer).unwrap();
-        assert!(buffer_text(&buffer).contains("Failed to load files"));
+        assert!(buffer_text(&buffer).contains("Could not load files"));
         assert!(!picker.loading);
     }
 
@@ -1010,7 +1015,7 @@ mod tests {
 
         picker.draw(&mut buffer).unwrap();
 
-        assert!(buffer_text(&buffer).contains("Loading files..."));
+        assert!(buffer_text(&buffer).contains("Loading files…"));
     }
 
     #[cfg(feature = "helix")]
@@ -1533,7 +1538,7 @@ mod tests {
         assert!(picker.tick().unwrap());
         picker.draw(&mut buffer).unwrap();
 
-        assert!(buffer_text(&buffer).contains("Failed to load files"));
+        assert!(buffer_text(&buffer).contains("Could not load files"));
     }
 
     #[test]

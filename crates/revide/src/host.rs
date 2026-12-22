@@ -25,6 +25,12 @@ struct Root {
 struct View(Rc<Root>);
 
 impl eframe::App for View {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        let app = self.0.app.borrow();
+        app.surface_clear
+            .unwrap_or_else(|| app.clear_color(visuals))
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.0.updated.set(true);
         // Reset animation demand even when a chooser or error replaces the grid.

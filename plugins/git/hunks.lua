@@ -134,17 +134,14 @@ function M.hunk_cursor_loaded(cursor)
     end
     red.state.hunk_patch = selected
     if action == "reset" then
-        red.ui.open_picker("Reset hunk", {
-            { id = "cancel", label = "Cancel", kind = "Cancel" },
-            { id = "proceed", label = "Proceed", kind = "Destructive" },
-        }, { status = "This cannot be undone by Red." }, { selected = M.reset_confirmed })
+        M.open_action_confirmation("Reset hunk", "This cannot be undone by Red.", M.reset_confirmed)
     else
         M.apply_hunk(action, selected)
     end
 end
 
 function M.reset_confirmed(item)
-    if item.id == "proceed" then
+    if item.id == "accept" then
         M.apply_hunk("reset", util.text(red.state.hunk_patch))
     end
 end

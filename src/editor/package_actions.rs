@@ -98,7 +98,7 @@ impl Editor {
                         PickerUpdate::Status(Some(error.as_ref().map_or_else(
                             || {
                                 format!(
-                                    "{} pack{} · Enter open",
+                                    "{} pack{}",
                                     self.plugin_catalog.len(),
                                     if self.plugin_catalog.len() == 1 {
                                         ""
@@ -107,7 +107,7 @@ impl Editor {
                                     }
                                 )
                             },
-                            |error| format!("Catalog unavailable: {error} · Enter to retry"),
+                            |error| format!("Catalog unavailable: {error}"),
                         ))),
                     );
                     dialog.update_picker(PLUGIN_MANAGER_PICKER_ID, PickerUpdate::Busy(false));

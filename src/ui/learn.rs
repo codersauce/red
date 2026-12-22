@@ -11,7 +11,10 @@ use crate::{
     unicode_utils::{display_width, truncate_display_width},
 };
 
-use super::{ActionBar, ActionBarRole, ActionPriority, Component, UiAction};
+use super::{
+    dialog::draw_border, ActionBar, ActionBarRole, ActionPriority, Component, RowClicks,
+    ScreenRect, UiAction,
+};
 
 const WIDE_HUB: usize = 92;
 const LIST_WIDTH: usize = 40;
@@ -99,6 +102,7 @@ pub(crate) struct LearnHub {
     width: usize,
     height: usize,
     theme: Theme,
+    clicks: RowClicks<usize>,
 }
 
 impl LearnHub {
@@ -113,6 +117,7 @@ impl LearnHub {
             width: view.width,
             height: view.height.saturating_add(1),
             theme: view.theme.clone(),
+            clicks: RowClicks::default(),
         }
     }
 
@@ -132,17 +137,17 @@ impl LearnHub {
 
     fn actions(&self) -> Vec<UiAction> {
         let open = if !self.wide() && !self.details {
-            "View track"
+            "view track"
         } else if self.selected == 0 {
             if self.completed.iter().all(|completed| *completed) {
-                "Replay lesson"
+                "replay lesson"
             } else if self.completed.iter().any(|completed| *completed) {
-                "Continue lesson"
+                "continue lesson"
             } else {
-                "Start lesson"
+                "start lesson"
             }
         } else {
-            "Track planned"
+            "track planned"
         };
         vec![
             UiAction::new("open", "Enter", open).with_priority(ActionPriority::Essential),
@@ -150,13 +155,13 @@ impl LearnHub {
                 "close",
                 "Esc",
                 if self.details && !self.wide() {
-                    "All tracks"
+                    "all tracks"
                 } else {
-                    "Start editing"
+                    "start editing"
                 },
             )
             .with_priority(ActionPriority::Essential),
-            UiAction::new("next", "j/k", "Choose track").with_trigger("j"),
+            UiAction::new("next", "j/k", "choose track").with_trigger("j"),
         ]
     }
 
@@ -482,6 +487,18 @@ impl Component for LearnHub {
     fn handle_event(&mut self, event: &Event) -> Option<KeyAction> {
         match event {
             Event::Key(key)
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('d' | 'u')) =>
+            {
+                let page = self.layout().visible_tracks(self.selected).1 as isize;
+                self.move_selection(if key.code == KeyCode::Char('d') {
+                    page
+                } else {
+                    -page
+                });
+                Some(KeyAction::Single(Action::Refresh))
+            }
+            Event::Key(key)
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
@@ -502,6 +519,23 @@ impl Component for LearnHub {
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
                         self.move_selection(-1);
+                        Some(KeyAction::Single(Action::Refresh))
+                    }
+                    KeyCode::PageDown | KeyCode::PageUp => {
+                        let page = self.layout().visible_tracks(self.selected).1 as isize;
+                        self.move_selection(if key.code == KeyCode::PageDown {
+                            page
+                        } else {
+                            -page
+                        });
+                        Some(KeyAction::Single(Action::Refresh))
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => {
+                        self.selected = 0;
+                        Some(KeyAction::Single(Action::Refresh))
+                    }
+                    KeyCode::End | KeyCode::Char('G') => {
+                        self.selected = TRACKS.len() - 1;
                         Some(KeyAction::Single(Action::Refresh))
                     }
                     KeyCode::Right | KeyCode::Tab => {
@@ -545,6 +579,11 @@ impl Component for LearnHub {
                     let row = (y - area.y) / layout.row_height();
                     let index = first + row;
                     if row < slots && index < TRACKS.len() {
+                        if self.clicks.completes(&index) {
+                            self.clicks.clear();
+                            return Some(self.open_selected());
+                        }
+                        self.clicks.record(index);
                         self.selected = index;
                         return Some(KeyAction::Single(Action::Refresh));
                     }
@@ -791,25 +830,13 @@ fn horizontal_rule(buffer: &mut RenderBuffer, x: usize, y: usize, width: usize, 
 }
 
 fn draw_frame(buffer: &mut RenderBuffer, area: Region, style: &Style) {
-    if area.width < 2 || area.height < 2 {
-        return;
-    }
-    let last_x = area.right() - 1;
-    let last_y = area.bottom() - 1;
-    horizontal_rule(buffer, area.x + 1, area.y, area.width - 2, style);
-    horizontal_rule(buffer, area.x + 1, last_y, area.width - 2, style);
-    for y in area.y + 1..last_y {
-        put(buffer, area.x, y, 1, "│", style);
-        put(buffer, last_x, y, 1, "│", style);
-    }
-    for (x, y, glyph) in [
-        (area.x, area.y, "╭"),
-        (last_x, area.y, "╮"),
-        (area.x, last_y, "╰"),
-        (last_x, last_y, "╯"),
-    ] {
-        put(buffer, x, y, 1, glyph, style);
-    }
+    let bounds = ScreenRect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: area.height,
+    };
+    draw_border(buffer, bounds, style);
 }
 
 /// Uses the same caps and continuous rails as selected agent-scrollback prompts.
@@ -932,6 +959,7 @@ mod tests {
             width,
             height: height - 1,
             theme: Theme::default(),
+            clicks: RowClicks::default(),
         }
     }
 
@@ -1081,5 +1109,26 @@ mod tests {
             Some(KeyAction::Single(Action::Refresh))
         );
         assert_eq!(hub.selected, first);
+    }
+
+    #[test]
+    fn a_double_click_opens_the_track_under_the_pointer() {
+        let mut hub = panel(120, 40);
+        let layout = hub.layout();
+        let area = layout.tracks();
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x as u16,
+            row: (area.y + layout.row_height()) as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            hub.handle_event(&click),
+            Some(KeyAction::Single(Action::Refresh))
+        );
+        assert_eq!(hub.selected, 1);
+        let mut expected = panel(120, 40);
+        expected.selected = 1;
+        assert_eq!(hub.handle_event(&click), Some(expected.open_selected()));
     }
 }

@@ -41,6 +41,7 @@ mod buffer_do;
 mod buffer_manager;
 mod command_mode;
 mod completion_resolve;
+mod completion_words;
 mod diagnostic_cache;
 mod diagnostics;
 mod diagnostics_picker;
@@ -5722,8 +5723,8 @@ impl Editor {
                 );
             }
             if editor_info {
-                let info = EditorInfo::in_directory(self, cwd.as_deref());
-                runtime.set_snapshot("editor_info", serde_json::to_value(info)?);
+                let state = EditorSnapshot::in_directory(self, cwd.as_deref());
+                runtime.set_editor_snapshot(serde_json::to_value(state)?, &self.theme)?;
             }
         }
         Ok(())
@@ -13300,7 +13301,7 @@ impl Editor {
             .status("Loading actions...")
             .busy(true)
             .build(self);
-        picker.set_empty_message(Some("Fetching available code actions...".to_string()));
+        picker.set_empty_message(Some("Loading code actions…".to_string()));
         picker
     }
 
@@ -28665,80 +28666,34 @@ impl Editor {
         let Some((prefix, replacement_range)) = self.completion_prefix() else {
             return Vec::new();
         };
-        let prefix_lower = prefix.to_lowercase();
-        let prefix_char_len = prefix.chars().count();
-        let prefix_is_ascii = prefix.is_ascii();
-        let active_buffer_id = self.current_buffer().id();
-        let mut buffers = self.buffer_manager.iter().collect::<Vec<_>>();
-        buffers.sort_by_key(|buffer| buffer.id() != active_buffer_id);
+        let active = self.current_buffer();
+        let others = self.buffer_manager.iter().filter(|b| b.id() != active.id());
+        let buffers = std::iter::once(active).chain(others);
 
-        let mut seen = HashSet::new();
-        let mut items = Vec::new();
-        let mut remaining_scan_chars = MAX_BUFFER_COMPLETION_SCAN_CHARS;
-        for buffer in buffers {
-            let contents = buffer.contents_snapshot();
-            let scan_chars = contents.len_chars().min(remaining_scan_chars);
-            let mut word = String::new();
-            for character in contents
-                .chunks()
-                .flat_map(str::chars)
-                .take(scan_chars)
-                .chain(std::iter::once(' '))
-            {
-                if is_keyword_char(character) {
-                    word.push(character);
-                    continue;
-                }
-                let matches_prefix = if prefix_is_ascii && word.len() <= prefix.len() {
-                    false
-                } else if prefix_is_ascii && word.is_ascii() {
-                    word.get(..prefix.len())
-                        .is_some_and(|start| start.eq_ignore_ascii_case(&prefix))
-                } else {
-                    word.chars().count() > prefix_char_len
-                        && word.to_lowercase().starts_with(&prefix_lower)
-                };
-                if matches_prefix {
-                    let normalized = word.to_lowercase();
-                    if seen.insert(normalized) {
-                        items.push(CompletionResponseItem {
-                            source: None,
-                            label: word.clone(),
-                            label_details: Some(CompletionItemLabelDetails {
-                                detail: None,
-                                description: Some("buffer".to_string()),
-                            }),
-                            kind: Some(CompletionItemKind::Text),
-                            detail: Some("Buffer word".to_string()),
-                            documentation: None,
-                            deprecated: None,
-                            preselect: None,
-                            sort_text: Some(format!("~buffer:{word}")),
-                            filter_text: Some(word.clone()),
-                            insert_text: None,
-                            insert_text_format: None,
-                            text_edit: Some(LspTextEdit {
-                                range: replacement_range.clone(),
-                                new_text: word.clone(),
-                            }),
-                            additional_text_edits: None,
-                            command: None,
-                            data: None,
-                            commit_characters: None,
-                        });
-                        if items.len() >= self.config.completion.max_buffer_words {
-                            return items;
-                        }
-                    }
-                }
-                word.clear();
-            }
-            remaining_scan_chars -= scan_chars;
-            if remaining_scan_chars == 0 {
-                break;
-            }
-        }
-        items
+        completion_words::find(
+            buffers.map(Buffer::contents_snapshot),
+            &prefix,
+            self.config.completion.max_buffer_words,
+            MAX_BUFFER_COMPLETION_SCAN_CHARS,
+        )
+        .into_iter()
+        .map(|word| CompletionResponseItem {
+            label: word.clone(),
+            label_details: Some(CompletionItemLabelDetails {
+                detail: None,
+                description: Some("buffer".to_string()),
+            }),
+            kind: Some(CompletionItemKind::Text),
+            detail: Some("Buffer word".to_string()),
+            sort_text: Some(format!("~buffer:{word}")),
+            filter_text: Some(word.clone()),
+            text_edit: Some(LspTextEdit {
+                range: replacement_range.clone(),
+                new_text: word,
+            }),
+            ..Default::default()
+        })
+        .collect()
     }
 
     fn completion_snapshot(&self) -> CompletionSnapshot {
@@ -30057,8 +30012,14 @@ pub struct PluginLocation {
 #[derive(Debug, Clone, Serialize)]
 /// Read-only editor state supplied to legacy plugin snapshots.
 pub struct EditorInfo {
-    buffers: Vec<BufferInfo>,
+    #[serde(flatten)]
+    state: EditorSnapshot,
     theme: Theme,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct EditorSnapshot {
+    buffers: Vec<BufferInfo>,
     size: (u16, u16),
     vtop: usize,
     vleft: usize,
@@ -30086,11 +30047,14 @@ pub struct BufferInfo {
 
 impl From<&Editor> for EditorInfo {
     fn from(editor: &Editor) -> Self {
-        Self::in_directory(editor, std::env::current_dir().ok().as_deref())
+        Self {
+            state: EditorSnapshot::in_directory(editor, std::env::current_dir().ok().as_deref()),
+            theme: editor.theme.clone(),
+        }
     }
 }
 
-impl EditorInfo {
+impl EditorSnapshot {
     fn in_directory(editor: &Editor, cwd: Option<&Path>) -> Self {
         let active_id = editor.buffer_manager.active_buffer().map(Buffer::id);
         let alternate_id = editor
@@ -30140,10 +30104,8 @@ impl EditorInfo {
             })
             .collect::<Vec<_>>();
         buffers.sort_by_key(|buffer| recent_ranks.get(&buffer.id).copied().unwrap_or(usize::MAX));
-        let theme = editor.theme.clone();
         Self {
             buffers,
-            theme,
             size: editor.size,
             vtop: editor.window().vtop,
             vleft: editor.window().vleft,
@@ -31442,7 +31404,7 @@ mod test {
         focused.cx = 2;
         focused.cy = 0;
 
-        let info = editor.info();
+        let info = editor.info().state;
 
         assert_eq!(
             info.buffers
@@ -33001,6 +32963,7 @@ mod test {
                 path: "other/nested/main.go".to_string(),
                 expected_revision: 0,
                 edits: vec![crate::agent_tools::EditorTextEdit {
+                    old_text: None,
                     start: crate::agent_tools::EditorPosition {
                         line: 0,
                         character: 0,
@@ -33181,11 +33144,13 @@ mod test {
                 expected_revision: read["revision"].as_u64().unwrap(),
                 edits: vec![
                     crate::agent_tools::EditorTextEdit {
+                        old_text: None,
                         start: at(2, 0),
                         end: at(2, 0),
                         new_text: "/// doc\n/// more\n".to_string(),
                     },
                     crate::agent_tools::EditorTextEdit {
+                        old_text: None,
                         start: at(30, 5),
                         end: at(30, 7),
                         new_text: "thirty".to_string(),
@@ -33256,6 +33221,7 @@ mod test {
                         path: "document.rs".to_string(),
                         expected_revision: editor.current_buffer().revision(),
                         edits: vec![crate::agent_tools::EditorTextEdit {
+                            old_text: None,
                             start: at(0),
                             end: at(width),
                             new_text: text.to_string(),
@@ -33747,6 +33713,7 @@ mod test {
                 path: "document.rs".to_string(),
                 expected_revision: read["revision"].as_u64().unwrap(),
                 edits: vec![crate::agent_tools::EditorTextEdit {
+                    old_text: None,
                     start: at(0),
                     end: at(7),
                     new_text: "line ten".to_string(),
@@ -45456,7 +45423,7 @@ while True:
             .unwrap();
         assert!(render_text_rows(&loading)
             .join("\n")
-            .contains("Fetching available code actions..."));
+            .contains("Loading code actions…"));
         let message = InboundMessage::Message(ResponseMessage {
             id: 43,
             result: serde_json::json!([{

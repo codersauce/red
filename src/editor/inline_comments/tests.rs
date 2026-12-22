@@ -1026,14 +1026,14 @@ fn full_comment_rect(editor: &Editor, width: usize, height: usize) -> (usize, us
         .unwrap()
         .draw(&mut frame)
         .unwrap();
-    let first = frame.cells.iter().position(|cell| cell.c == '┌').unwrap();
+    let first = frame.cells.iter().position(|cell| cell.c == '╭').unwrap();
     let (x, y) = (first % width, first / width);
     let right = frame.cells[first..(y + 1) * width]
         .iter()
-        .position(|cell| cell.c == '┐')
+        .position(|cell| cell.c == '╮')
         .unwrap();
     let bottom = (y..height)
-        .find(|row| frame.cells[row * width + x].c == '└')
+        .find(|row| frame.cells[row * width + x].c == '╰')
         .unwrap();
     (x, y, right + 1, bottom - y + 1)
 }

@@ -16,7 +16,7 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     ActionBar, Component, PickerItem, ScreenRect, UiAction,
 };
 
@@ -156,7 +156,6 @@ impl ConfirmationLayout {
                 y,
                 width,
                 height,
-                BorderStyle::Rounded,
                 SurfaceRole::Dialog,
             )
             .with_uniform_background(),
@@ -184,6 +183,7 @@ impl ConfirmationLayout {
         theme: &Theme,
         actions: &[UiAction],
         selected: Option<usize>,
+        destructive: Option<usize>,
     ) {
         self.dialog.draw(buffer, theme);
         if self.buttons.is_empty() {
@@ -208,7 +208,14 @@ impl ConfirmationLayout {
                 &edge,
             );
         }
-        ActionBar::new(actions).render_wrapped(buffer, &self.buttons, theme, &surface, selected);
+        ActionBar::new(actions).render_wrapped(
+            buffer,
+            &self.buttons,
+            theme,
+            &surface,
+            selected,
+            destructive,
+        );
     }
 
     pub fn draw_body(
@@ -265,6 +272,7 @@ pub struct Confirmation {
     target: ConfirmationTarget,
     footer: Vec<UiAction>,
     scroll: usize,
+    destructive: bool,
     theme: Theme,
     armed_at: Option<Instant>,
 }
@@ -432,9 +440,17 @@ impl Confirmation {
             target,
             footer,
             scroll: 0,
+            destructive: false,
             theme: view.theme.clone(),
             armed_at,
         }
+    }
+
+    /// Colors the accept button as an action that loses work.
+    #[must_use]
+    pub(crate) fn destructive(mut self) -> Self {
+        self.destructive = true;
+        self
     }
 
     /// Skip the delay in tests that drive keys immediately.
@@ -565,6 +581,7 @@ impl Component for Confirmation {
             &self.theme,
             &self.footer,
             (!matches!(self.target, ConfirmationTarget::Prompt(_))).then_some(self.selected),
+            self.destructive.then_some(0),
         );
         self.layout
             .draw_body(buffer, &self.theme, &self.message, &self.rows, self.scroll);
@@ -639,6 +656,7 @@ impl Component for Confirmation {
 
 #[cfg(test)]
 mod tests {
+    use crate::theme::SurfacePalette;
     use crossterm::event::{KeyEvent, KeyModifiers};
 
     use super::*;
@@ -742,6 +760,41 @@ mod tests {
                         && matches!(event.as_ref(), PickerCallback::Selected(item) if item.id == "accept")
                 )
         ));
+    }
+
+    #[test]
+    fn destructive_confirmation_colors_only_the_action_button() {
+        let view = SurfaceView::test_terminal(80, 20);
+        let build = || {
+            Confirmation::new_callback(&view, "Overwrite?", "file.rs", PickerHandle::from_raw(1))
+        };
+        let button_colors = |confirmation: &Confirmation| {
+            let mut buffer = RenderBuffer::new(80, 20, &Style::default());
+            confirmation.draw(&mut buffer).unwrap();
+            let button = |index: usize| {
+                let rect = confirmation.layout.buttons[index];
+                let start = rect.y * 80 + rect.x;
+                (
+                    buffer.cells[start].style.fg,
+                    buffer.cells[start + rect.width - 1].style.fg,
+                )
+            };
+            (button(0), button(1))
+        };
+        let surface = view
+            .theme
+            .ui_style
+            .dialog
+            .with_concrete_bg(view.theme.concrete_popup_bg());
+        let error = SurfacePalette::new(view.theme, &surface).error.fg;
+        let plain = button_colors(&build());
+        let destructive = button_colors(&build().destructive());
+        assert_ne!(plain.0, (error, error));
+        assert_eq!(destructive.0, (error, error));
+        assert_eq!(destructive.1, plain.1);
+        let mut selected = build().destructive();
+        selected.handle_event(&key(KeyCode::Left));
+        assert_ne!(button_colors(&selected).0, (error, error));
     }
 
     #[test]
@@ -852,20 +905,30 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_wraps_long_messages_inside_a_padded_body() {
+    fn confirmation_stays_compact_but_wraps_long_targets() {
         let view = SurfaceView::test_terminal(80, 20);
-        let confirmation = Confirmation::new_callback(
-            &view,
-            "Delete?",
-            "A very long explanation that should stay inside a compact dialog instead of becoming a picker.",
-            PickerHandle::from_raw(1),
-        );
+        let confirmation = |message: &str| {
+            Confirmation::new_callback(&view, "Delete?", message, PickerHandle::from_raw(1))
+        };
+        assert_eq!(confirmation("feature/short-branch").layout.body.height, 1);
+
+        // Never clip the target of an action the user is about to approve.
+        let target = format!("{}/the-actual-target", "nested/".repeat(14));
+        let long = confirmation(&target);
         let mut buffer = RenderBuffer::new(80, 20, &Style::default());
-
-        confirmation.draw(&mut buffer).unwrap();
-
-        assert_eq!(confirmation.layout.body.height, 2);
-        assert!(screen_text(&buffer).contains("becoming a picker."));
+        long.draw(&mut buffer).unwrap();
+        let body = long.layout.body;
+        let shown = (body.y..body.y + body.height)
+            .map(|y| {
+                let start = y * 80 + body.x;
+                buffer.cells[start..start + body.width]
+                    .iter()
+                    .map(|cell| cell.c)
+                    .collect::<String>()
+            })
+            .collect::<String>();
+        assert_eq!(shown.replace(' ', ""), target);
+        assert!(body.height > 1);
     }
 
     #[test]

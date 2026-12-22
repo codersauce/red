@@ -731,7 +731,8 @@ impl Editor {
                 let timestamp: chrono::DateTime<chrono::Local> = record.updated_at.into();
                 MessageRow {
                     id: record.id,
-                    summary: format!("{} {}", record.severity.marker(), record.content.summary),
+                    severity: record.severity,
+                    summary: record.content.summary.clone(),
                     metadata: format!(
                         "{} · {} · {}{}",
                         record.source.label(),

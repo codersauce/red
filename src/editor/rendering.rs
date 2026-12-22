@@ -34,7 +34,7 @@ use crate::{
     notification::{NotificationCounts, NotificationState, Severity},
     plugin::{rpc::RpcStatuslineSide, DecorationAnchor},
     splash,
-    theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
+    theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme, Tone},
     ui::{statusline_section_icon, statusline_slot_style, IconCatalog},
     undo::{TextPosition, TextRange},
     unicode_utils::{
@@ -250,15 +250,7 @@ fn statusline_segment(
                         "[CONFLICT]"
                     };
                     let offset = text.find(marker)?;
-                    let color = theme
-                        .colors
-                        .get("editorWarning.foreground")
-                        .copied()
-                        .unwrap_or(Color::Rgb {
-                            r: 213,
-                            g: 164,
-                            b: 88,
-                        });
+                    let color = theme.tone_color_or_default(Tone::Warning);
                     Some(StatuslineAccent {
                         column: display_width(&text[..offset]),
                         text: marker.to_string(),
@@ -477,25 +469,8 @@ fn statusline_diagnostics_label(
         return None;
     }
 
-    let error_color = theme
-        .colors
-        .get("editorError.foreground")
-        .copied()
-        .or_else(|| theme.error_style.as_ref().and_then(|style| style.fg))
-        .unwrap_or(Color::Rgb {
-            r: 242,
-            g: 85,
-            b: 90,
-        });
-    let warning_color = theme
-        .colors
-        .get("editorWarning.foreground")
-        .copied()
-        .unwrap_or(Color::Rgb {
-            r: 213,
-            g: 164,
-            b: 88,
-        });
+    let error_color = theme.tone_color_or_default(Tone::Error);
+    let warning_color = theme.tone_color_or_default(Tone::Warning);
     let (error_marker, warning_marker, marker_gap, count_gap) = match style {
         PickerIconStyle::NerdFont => ("", "", "  ", " "),
         PickerIconStyle::Unicode => ("●", "▲", "  ", " "),
@@ -4687,14 +4662,15 @@ impl Editor {
                 }
             }
             let mut message_style = style.clone();
-            let color = match severity {
-                Some(Severity::Error) => Some("notificationsErrorIcon.foreground"),
-                Some(Severity::Warning) => Some("notificationsWarningIcon.foreground"),
-                Some(Severity::Success) => Some("gitDecoration.addedResourceForeground"),
-                _ => None,
+            let tone = match severity {
+                Some(Severity::Error) => Some(Tone::Error),
+                Some(Severity::Warning) => Some(Tone::Warning),
+                Some(Severity::Success) => Some(Tone::Success),
+                Some(Severity::Info) | None => None,
             };
-            if let Some(color) = color.and_then(|key| self.theme.colors.get(key)).copied() {
+            if let Some(color) = tone.and_then(|tone| self.theme.tone_color(tone)) {
                 message_style.fg = Some(color);
+                message_style = self.theme.ensure_text_contrast(&message_style);
             }
             if message.is_empty() {
                 if self.inline_completion_notice_available() {
@@ -5052,16 +5028,16 @@ mod tests {
         let first = expected
             .cells
             .iter()
-            .position(|cell| cell.c == '┌')
+            .position(|cell| cell.c == '╭')
             .unwrap();
         let (left, top) = (first % 60, first / 60);
         let right = left
             + expected.cells[first..(top + 1) * 60]
                 .iter()
-                .position(|cell| cell.c == '┐')
+                .position(|cell| cell.c == '╮')
                 .unwrap();
         let bottom = (top..10)
-            .find(|row| expected.cells[row * 60 + left].c == '└')
+            .find(|row| expected.cells[row * 60 + left].c == '╰')
             .unwrap();
         editor.render_commands.push_back(RenderCommand::BufferText {
             x: 0,

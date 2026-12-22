@@ -12,14 +12,36 @@ workspaces retain their own interaction, ownership, and security boundaries.
 - `src/plugin/overlay.rs` composites every visible plugin overlay into every frame,
   ordered by its existing z-index. A clean overlay is still visible in the next newly
   allocated render buffer.
-- `src/ui/dialog.rs` owns modal and popup border clipping, title and footer insets,
-  optional rounded corners, and `Dialog` or `Popup` theme-role updates.
+- `src/ui/dialog.rs` owns modal and popup border clipping, title and footer insets, and
+  `Dialog` or `Popup` theme-role updates. Every frame has rounded corners and a
+  left-aligned title. Surfaces that do not use `Dialog` (completion, Learn, and action
+  menus) paint the same frame through `draw_border`; they do not draw their own.
+- `src/theme/surface.rs` owns the meaning of UI color. `Theme::tone_color` maps success,
+  warning, error, info, and hint to theme keys, and `SurfacePalette` adds contrast repair
+  for a given background. Components use these instead of reading theme keys themselves.
 - `src/ui/prompt_buffer.rs` owns real, unnamed, rope-backed prompt buffers, grapheme
   cursors, Vim modes, actual undo history, bounded prompt history, non-destructive
   reverse-history previews, and terminal-paste normalization. Floating and docked
   agent composers read their draft, cursor, and history directly from this buffer;
   host surfaces opt into shell-style history keys without changing the shared Vim
   engine.
+- `src/ui/row.rs` owns the selected row: its `›` marker, highlight, and secondary text.
+  Pickers, Messages, inline history, F1, and action menus paint it; completion shares the
+  highlight but keeps its compact columns without a marker. Filter fields start with `/`,
+  so a query never looks like a selected row.
+- `src/ui/action_bar.rs` owns footers. Every picker and panel footer keeps its Enter action
+  and Esc visible. Labels are lowercase verbs, keys are written `Ctrl+x`, and Esc reads
+  `close`, `cancel` when something is pending, `back` when there is a parent, or `clear`
+  for a query. `+N` counts only actions a wider footer would show.
+- `Placeholder` in `src/ui/row.rs` paints a list's empty, loading, or error text where its
+  first row would start. Progress text ends in `…`.
+- `src/ui/pointer.rs` owns pointer timing: a click selects a row, a double click accepts it
+  as Enter does, and the wheel moves three rows. Pickers and Learn share it; plugin panels
+  use the same double-click interval.
+- Read-only panels close with `q` or Esc and move with `j`/`k`, `g`/`G`, Home/End,
+  Ctrl-d/u, and PageUp/PageDown. A panel's own command wins over a shared letter: `g` in
+  inline history jumps to the code, so Home is its first-row key. In surfaces that take
+  typing, letters are always text.
 - `src/ui/selection.rs` owns selected-row viewport clamping and streaming
   `FollowTailViewport` state. Text panels preserve a manually interrupted tail rather
   than jumping to a newly streamed response.

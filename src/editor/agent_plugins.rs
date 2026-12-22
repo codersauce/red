@@ -82,12 +82,12 @@ impl Editor {
                     "expected a bounded argument object"
                 );
                 let mut info = self.info();
-                info.buffers.retain(|b| {
+                info.state.buffers.retain(|b| {
                     b.path.as_ref().is_none_or(|p| {
                         resolve_agent_tool_path_kind(&root, p, false, sensitive).is_ok()
                     })
                 });
-                info.buffers.truncate(500);
+                info.state.buffers.truncate(500);
                 let call = runtime.agent_invocation(
                     grants,
                     owner,

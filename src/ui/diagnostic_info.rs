@@ -5,19 +5,19 @@ use crate::editor::Editor;
 use crate::ui::AnchoredView;
 use std::path::Path;
 
-use crossterm::event::{Event, KeyCode, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind};
 use textwrap::Options;
 
 use crate::{
     action::{Action, KeyAction},
     lsp::{normalized_file_path, Diagnostic, DiagnosticSeverity},
-    theme::{Style, Theme},
+    theme::{Style, Theme, Tone},
     ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     view::AnchoredViewport,
     Component,
 };
@@ -62,7 +62,7 @@ impl DiagnosticInfo {
             scroll: 0,
             lines: Vec::new(),
             theme,
-            dialog: Dialog::new(None, 0, 0, 0, 0, BorderStyle::Rounded, SurfaceRole::Dialog),
+            dialog: Dialog::new(None, 0, 0, 0, 0, SurfaceRole::Dialog),
         };
         info.reflow();
         info
@@ -118,29 +118,31 @@ impl Component for DiagnosticInfo {
     fn handle_event(&mut self, event: &Event) -> Option<KeyAction> {
         let redraw = || Some(KeyAction::Single(Action::Refresh));
         match event {
-            Event::Key(key) => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => Some(KeyAction::Single(Action::CloseDialog)),
-                KeyCode::Up | KeyCode::Char('k') => {
+            Event::Key(key) => match (key.code, key.modifiers) {
+                (KeyCode::Esc | KeyCode::Char('q'), _) => {
+                    Some(KeyAction::Single(Action::CloseDialog))
+                }
+                (KeyCode::Up | KeyCode::Char('k'), _) => {
                     self.scroll_by(-1);
                     redraw()
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                (KeyCode::Down | KeyCode::Char('j'), _) => {
                     self.scroll_by(1);
                     redraw()
                 }
-                KeyCode::PageUp => {
+                (KeyCode::PageUp, _) | (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
                     self.scroll_by(-(self.dialog.height.max(1) as isize));
                     redraw()
                 }
-                KeyCode::PageDown => {
+                (KeyCode::PageDown, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
                     self.scroll_by(self.dialog.height.max(1) as isize);
                     redraw()
                 }
-                KeyCode::Home | KeyCode::Char('g') => {
+                (KeyCode::Home | KeyCode::Char('g'), _) => {
                     self.scroll = 0;
                     redraw()
                 }
-                KeyCode::End | KeyCode::Char('G') => {
+                (KeyCode::End | KeyCode::Char('G'), _) => {
                     self.scroll = self.max_scroll();
                     redraw()
                 }
@@ -346,30 +348,12 @@ pub(crate) fn diagnostic_color(
     theme: &Theme,
     severity: Option<&DiagnosticSeverity>,
 ) -> Option<crate::color::Color> {
-    let color = |keys: &[&str]| keys.iter().find_map(|key| theme.colors.get(*key).copied());
-    match severity {
-        Some(DiagnosticSeverity::Warning) => color(&[
-            "editorWarning.foreground",
-            "list.warningForeground",
-            "terminal.ansiYellow",
-        ]),
-        Some(DiagnosticSeverity::Information) => color(&[
-            "editorInfo.foreground",
-            "notificationsInfoIcon.foreground",
-            "terminal.ansiBlue",
-        ]),
-        Some(DiagnosticSeverity::Hint) => color(&[
-            "editorHint.foreground",
-            "editorInlayHint.foreground",
-            "descriptionForeground",
-        ]),
-        Some(DiagnosticSeverity::Error) | None => color(&[
-            "editorError.foreground",
-            "errorForeground",
-            "terminal.ansiRed",
-        ])
-        .or_else(|| theme.error_style.as_ref().and_then(|style| style.fg)),
-    }
+    theme.tone_color(match severity {
+        Some(DiagnosticSeverity::Warning) => Tone::Warning,
+        Some(DiagnosticSeverity::Information) => Tone::Info,
+        Some(DiagnosticSeverity::Hint) => Tone::Hint,
+        Some(DiagnosticSeverity::Error) | None => Tone::Error,
+    })
 }
 
 fn diagnostic_style(theme: &Theme, severity: Option<&DiagnosticSeverity>) -> Style {

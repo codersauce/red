@@ -10,7 +10,7 @@ use crate::{
     unicode_utils::{display_width, truncate_display_width},
 };
 
-use super::{dialog::BorderStyle, Dialog};
+use super::Dialog;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KeymapHint {
@@ -114,7 +114,6 @@ pub(crate) fn draw_keymap_hints(
         y,
         inner_width,
         rows,
-        BorderStyle::Single,
         super::dialog::SurfaceRole::Popup,
     );
     dialog.draw(buffer, theme);
@@ -469,8 +468,8 @@ mod tests {
             .join("\n");
         assert!(screen.contains("Command 8"), "{screen}");
         assert!(!screen.contains("(6/9)"), "{screen}");
-        assert!(screen.contains('┌'));
-        assert!(screen.contains('┘'));
+        assert!(screen.contains('╭'));
+        assert!(screen.contains('╯'));
     }
 
     #[test]
@@ -536,8 +535,8 @@ mod tests {
         draw_keymap_hints(&mut buffer, &Theme::default(), "Space", &hints).unwrap();
 
         assert_eq!(buffer.cells.len(), 24 * 8);
-        assert!(buffer.cells.iter().any(|cell| cell.c == '┌'));
-        assert!(buffer.cells.iter().any(|cell| cell.c == '└'));
+        assert!(buffer.cells.iter().any(|cell| cell.c == '╭'));
+        assert!(buffer.cells.iter().any(|cell| cell.c == '╰'));
     }
 
     #[test]

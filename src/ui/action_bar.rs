@@ -7,6 +7,7 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 
+use super::{dialog::draw_border, RowStyles, ScreenRect, ROW_PREFIX_WIDTH};
 use crate::{
     theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
     ui::RenderBuffer,
@@ -289,10 +290,14 @@ impl ActionBarLayout {
         self.spans.iter().map(|span| span.text.as_str()).collect()
     }
 
-    /// Returns the number of hidden but available surface actions.
+    /// Returns how many actions a wider bar would show. Reference actions belong only to
+    /// keyboard help, so they never count as hidden.
     #[must_use]
     pub fn hidden_count(&self) -> usize {
-        self.hidden_actions.len()
+        self.hidden_actions
+            .iter()
+            .filter(|action| action.priority != ActionPriority::Reference)
+            .count()
     }
 }
 
@@ -305,6 +310,7 @@ pub struct ActionBar<'a> {
     context: Option<&'a str>,
     shortcut_help: bool,
     accent_keys: bool,
+    destructive: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,6 +330,7 @@ impl<'a> ActionBar<'a> {
             context: None,
             shortcut_help: true,
             accent_keys: false,
+            destructive: false,
         }
     }
 
@@ -387,6 +394,7 @@ impl<'a> ActionBar<'a> {
         theme: &Theme,
         surface: &Style,
         selected: Option<usize>,
+        destructive: Option<usize>,
     ) {
         let focus = theme.selected_style(
             surface,
@@ -406,6 +414,7 @@ impl<'a> ActionBar<'a> {
             }
             let mut bar = ActionBar::new(std::slice::from_ref(&item)).without_shortcut_help();
             bar.accent_keys = true;
+            bar.destructive = destructive == Some(index) && selected != Some(index);
             bar.render(
                 buffer,
                 rect.x,
@@ -709,6 +718,9 @@ impl<'a> ActionBar<'a> {
             }
             let style = match span.role {
                 ActionBarRole::Mode => palette.accent.clone(),
+                ActionBarRole::Key | ActionBarRole::Label if self.destructive => {
+                    palette.error.clone()
+                }
                 ActionBarRole::Key if self.accent_keys => palette.accent.clone(),
                 ActionBarRole::Label if self.accent_keys => palette.primary.clone(),
                 ActionBarRole::Key | ActionBarRole::Overflow => Style {
@@ -959,7 +971,7 @@ impl ActionMenu {
             .unwrap_or(0);
         let width = actions
             .iter()
-            .map(|action| key_width + display_width(&action.label) + 6)
+            .map(|action| key_width + display_width(&action.label) + 5 + ROW_PREFIX_WIDTH)
             .max()
             .unwrap_or(20)
             .clamp(32, 76)
@@ -968,47 +980,32 @@ impl ActionMenu {
         let x = (buffer.width - width) / 2;
         let y = (buffer.height - height) / 2;
         let palette = SurfacePalette::new(theme, &theme.ui_style.popup);
-        for row in y..y + height {
-            buffer.set_text(x, row, &" ".repeat(width), &palette.surface);
-            buffer.set_text(x, row, "│", &palette.divider);
-            buffer.set_text(x + width - 1, row, "│", &palette.divider);
-        }
-        buffer.set_text(
+        let bounds = ScreenRect {
             x,
             y,
-            &format!("┌{}┐", "─".repeat(width - 2)),
-            &palette.divider,
-        );
-        buffer.set_text(
-            x,
-            y + height - 1,
-            &format!("└{}┘", "─".repeat(width - 2)),
-            &palette.divider,
-        );
+            width,
+            height,
+        };
+        buffer.fill_rect(x, y, width, height, ' ', &palette.surface, theme);
+        draw_border(buffer, bounds, &palette.divider);
         let title = format!(
             " Actions {}/{} ",
             selected.saturating_add(1).min(actions.len()),
             actions.len()
         );
         if display_width(&title) <= width.saturating_sub(4) {
-            buffer.set_text(x + 2, y, &title, &palette.accent);
+            buffer.set_text(x + 1, y, &title, &palette.accent);
         }
-        let content_width = width.saturating_sub(4);
+        let content_width = width.saturating_sub(3 + ROW_PREFIX_WIDTH);
         let key_width = key_width.min(content_width);
         let visible = height.saturating_sub(3);
         let first = selected.saturating_sub(visible.saturating_sub(1));
         for (offset, action) in actions.iter().skip(first).take(visible).enumerate() {
             let row = y + 1 + offset;
-            let style = if first + offset == selected {
-                theme.selected_style(
-                    &palette.surface,
-                    &theme.list_selection_style(),
-                    SelectionForegroundPriority::Selection,
-                )
-            } else {
-                palette.surface.clone()
-            };
-            buffer.set_text(x + 1, row, &" ".repeat(width - 2), &style);
+            let styles = RowStyles::new(theme, &palette.surface, first + offset == selected);
+            styles.paint(buffer, x + 1, row, width - 2);
+            let style = styles.text;
+            let key_x = x + 1 + ROW_PREFIX_WIDTH;
             let key = if display_width(&action.key) <= key_width {
                 action.key.as_str()
             } else {
@@ -1022,11 +1019,11 @@ impl ActionMenu {
                 bold: true,
                 ..style.clone()
             };
-            buffer.set_text(x + 2, row, key, &key_style);
+            buffer.set_text(key_x, row, key, &key_style);
             let label_width = content_width.saturating_sub(key_width + 2);
             if label_width > 0 {
                 buffer.set_text(
-                    x + 2 + key_width + 2,
+                    key_x + key_width + 2,
                     row,
                     &truncate_display_width(&action.label, label_width),
                     &style,

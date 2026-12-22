@@ -33,15 +33,19 @@ pub(crate) mod text_link;
 pub(crate) use picker::{ThemeBrowser, ThemeCatalogEntry, ThemeSettings};
 mod picker_items;
 mod picker_matching;
+mod pointer;
 mod prompt_buffer;
 pub mod render_buffer;
 pub use render_buffer::RenderBuffer;
 mod rich_text;
+mod row;
 mod selection;
 mod shortcut_catalog;
 pub(crate) mod signature_help;
 mod spinner;
 mod statusline_layout;
+#[cfg(test)]
+mod surface_tests;
 mod view;
 pub(crate) use view::AnchoredView;
 pub use view::{PickerSource, PickerView, SurfaceSource, SurfaceView};
@@ -90,11 +94,13 @@ pub use picker::{
     PickerPresentation, PickerPreview, PickerUpdate,
 };
 pub(crate) use picker::{MAX_UNFOCUSED_PREVIEW_BYTES, MIN_HORIZONTAL_PREVIEW_PANE_WIDTH};
+pub(crate) use pointer::{RowClicks, DOUBLE_CLICK_INTERVAL, WHEEL_ROWS};
 pub(crate) use prompt_buffer::{
     first_prompt_line, normalize_prompt_newlines, PromptBuffer, PromptInput, PromptKeyPolicy,
     PROMPT_MAX_BYTES,
 };
 pub(crate) use rich_text::paint_rich_text;
+pub(crate) use row::{Placeholder, RowStyles, QUERY_MARKER, ROW_PREFIX_WIDTH, SELECTION_MARKER};
 pub(crate) use selection::{FollowTailViewport, SelectionViewport};
 pub(crate) use shortcut_catalog::{
     common_shortcut_entries, picker_reference_actions, prompt_reference_actions, reference_actions,

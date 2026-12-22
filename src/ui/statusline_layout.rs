@@ -15,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     ActionPriority, Component, IconCatalog, UiAction,
 };
 
@@ -85,7 +85,6 @@ impl StatuslineLayoutPanel {
             y,
             width,
             height,
-            BorderStyle::Rounded,
             SurfaceRole::Dialog,
         );
         dialog.set_actions(statusline_actions());
@@ -135,8 +134,13 @@ impl StatuslineLayoutPanel {
         self.ensure_selection_visible(bucket);
     }
 
+    /// Rows above the footer.
+    fn body_rows(&self) -> usize {
+        self.dialog.height.saturating_sub(1)
+    }
+
     fn visible_rows(&self) -> usize {
-        self.dialog.height.saturating_sub(1).max(1)
+        self.body_rows().saturating_sub(1).max(1)
     }
 
     fn ensure_selection_visible(&mut self, bucket: Bucket) {
@@ -413,9 +417,9 @@ impl Component for StatuslineLayoutPanel {
         let x = self.dialog.x + 1;
         let y = self.dialog.y + 1;
         if self.dialog.width >= WIDE_LAYOUT_MIN_WIDTH {
-            self.draw_wide(buffer, x, y, self.dialog.width, self.dialog.height);
+            self.draw_wide(buffer, x, y, self.dialog.width, self.body_rows());
         } else {
-            self.draw_narrow(buffer, x, y, self.dialog.width, self.dialog.height);
+            self.draw_narrow(buffer, x, y, self.dialog.width, self.body_rows());
         }
         Ok(())
     }
@@ -490,7 +494,10 @@ impl Component for StatuslineLayoutPanel {
 fn panel_size(viewport_width: usize, viewport_height: usize) -> (usize, usize) {
     (
         DESIRED_WIDTH.min(viewport_width.saturating_sub(2)).max(1),
-        BODY_ROWS.min(viewport_height.saturating_sub(2)).max(1),
+        // One extra row keeps the footer below the lists.
+        (BODY_ROWS + 1)
+            .min(viewport_height.saturating_sub(2))
+            .max(1),
     )
 }
 

@@ -16,8 +16,8 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
-    paint_rich_text, ActionPriority, Component, UiAction,
+    dialog::{draw_border, Dialog, SurfaceRole},
+    paint_rich_text, ActionPriority, Component, ScreenRect, UiAction,
 };
 
 const MAX_WELCOME_WIDTH: usize = 98;
@@ -70,7 +70,6 @@ impl WelcomePanel {
             y,
             width,
             height,
-            BorderStyle::Rounded,
             SurfaceRole::Dialog,
         );
 
@@ -106,25 +105,25 @@ impl WelcomePanel {
         let actions = match self.page {
             WelcomePage::Home => {
                 let mut actions = vec![
-                    UiAction::new("select", "Enter", "Choose")
+                    UiAction::new("select", "Enter", "choose")
                         .with_priority(ActionPriority::Essential),
-                    UiAction::new("dismiss", "Esc", "Start editing")
+                    UiAction::new("dismiss", "Esc", "start editing")
                         .with_priority(ActionPriority::Essential),
-                    UiAction::new("quick", "i", "Quick tour"),
-                    UiAction::new("notes", "v", "What’s new"),
-                    UiAction::new("config", "c", "Create config")
+                    UiAction::new("quick", "i", "quick tour"),
+                    UiAction::new("notes", "v", "what’s new"),
+                    UiAction::new("config", "c", "create config")
                         .with_priority(ActionPriority::Secondary),
                 ];
                 if self.can_resume {
-                    actions.push(UiAction::new("resume", "r", "Resume tour"));
+                    actions.push(UiAction::new("resume", "r", "resume tour"));
                 }
                 actions
             }
             WelcomePage::ReleaseHighlights => vec![
-                UiAction::new("back", "Esc", "Back").with_priority(ActionPriority::Essential),
-                UiAction::new("tour", "t", "Guided tour").with_priority(ActionPriority::Essential),
-                UiAction::new("scroll", "j/k", "Scroll"),
-                UiAction::new("release", "o", "Full release notes"),
+                UiAction::new("back", "Esc", "back").with_priority(ActionPriority::Essential),
+                UiAction::new("tour", "t", "guided tour").with_priority(ActionPriority::Essential),
+                UiAction::new("scroll", "j/k", "scroll"),
+                UiAction::new("release", "o", "full release notes"),
             ],
         };
         self.dialog.set_actions(actions);
@@ -141,7 +140,7 @@ impl WelcomePanel {
     }
 
     fn draw_brand(&self, buffer: &mut RenderBuffer, row: usize) {
-        let palette = splash::palette(&self.theme);
+        let palette = splash::palette(&self.theme).on_surface(&self.theme.ui_style.dialog);
         let mark = "red";
         let width = display_width(mark) + 2;
         let x = self.dialog.x + 1 + self.dialog.width.saturating_sub(width) / 2;
@@ -177,7 +176,7 @@ impl WelcomePanel {
         } else {
             self.theme.ui_style.dialog.clone()
         };
-        let palette = splash::palette(&self.theme);
+        let palette = splash::palette(&self.theme).on_surface(&self.theme.ui_style.dialog);
         let border = if selected {
             palette.style(Role::Key).with_bg(surface.bg)
         } else {
@@ -196,12 +195,13 @@ impl WelcomePanel {
         };
 
         buffer.fill_rect(x, y, width, 5, ' ', &surface, &self.theme);
-        buffer.set_text(x, y, &format!("╭{}╮", "─".repeat(width - 2)), &border);
-        buffer.set_text(x, y + 4, &format!("╰{}╯", "─".repeat(width - 2)), &border);
-        for row in 1..4 {
-            buffer.set_text(x, y + row, "│", &border);
-            buffer.set_text(x + width - 1, y + row, "│", &border);
-        }
+        let bounds = ScreenRect {
+            x,
+            y,
+            width,
+            height: 5,
+        };
+        draw_border(buffer, bounds, &border.with_bg(surface.bg));
         let title_style = Style {
             bold: true,
             ..surface.clone()
@@ -228,12 +228,13 @@ impl WelcomePanel {
     }
 
     fn draw_home(&self, buffer: &mut RenderBuffer) {
-        let palette = splash::palette(&self.theme);
+        let palette = splash::palette(&self.theme).on_surface(&self.theme.ui_style.dialog);
         let tall = self.dialog.height >= 17;
         let brand_row = if tall { 1 } else { 0 };
         self.draw_brand(buffer, brand_row);
         let title = Style {
             bold: true,
+            bg: self.theme.ui_style.dialog.bg,
             ..self.theme.ui_style.dialog_title.clone()
         };
         self.center(
@@ -306,9 +307,10 @@ impl WelcomePanel {
     }
 
     fn draw_release(&self, buffer: &mut RenderBuffer) {
-        let palette = splash::palette(&self.theme);
+        let palette = splash::palette(&self.theme).on_surface(&self.theme.ui_style.dialog);
         let title = Style {
             bold: true,
+            bg: self.theme.ui_style.dialog.bg,
             ..self.theme.ui_style.dialog_title.clone()
         };
         self.center(buffer, 0, "What’s new in Red", &title);
@@ -441,7 +443,16 @@ impl Component for WelcomePanel {
                 }
                 (KeyCode::Char('c'), _) => Some(KeyAction::Single(Action::CreateStarterConfig)),
                 (KeyCode::Char('v'), _) => self.open_highlights(),
-                (KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab, _) => {
+                (
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Char('j' | 'k')
+                    | KeyCode::Tab
+                    | KeyCode::BackTab,
+                    _,
+                ) => {
                     self.toggle_selection();
                     Some(KeyAction::Single(Action::Refresh))
                 }
@@ -467,6 +478,17 @@ impl Component for WelcomePanel {
                 }
                 (KeyCode::Up | KeyCode::Char('k'), _) => {
                     self.release_scroll = self.release_scroll.saturating_sub(1);
+                    Some(KeyAction::Single(Action::Refresh))
+                }
+                (KeyCode::Home | KeyCode::Char('g'), _) => {
+                    self.release_scroll = 0;
+                    Some(KeyAction::Single(Action::Refresh))
+                }
+                (KeyCode::End | KeyCode::Char('G'), _) => {
+                    self.release_scroll = self
+                        .release_lines
+                        .len()
+                        .saturating_sub(self.release_body_height());
                     Some(KeyAction::Single(Action::Refresh))
                 }
                 (KeyCode::Char('d'), KeyModifiers::CONTROL) | (KeyCode::PageDown, _) => {
@@ -531,16 +553,15 @@ impl TutorialDemoPanel {
             y,
             width,
             height,
-            BorderStyle::Rounded,
             SurfaceRole::Dialog,
         );
         let actions = match kind {
-            TutorialDemoKind::Git => vec![UiAction::new("continue", "Esc", "Continue")
+            TutorialDemoKind::Git => vec![UiAction::new("continue", "Esc", "continue")
                 .with_priority(ActionPriority::Essential)],
             TutorialDemoKind::Agent => vec![
-                UiAction::new("accept", "a", "Apply practice change")
+                UiAction::new("accept", "a", "apply practice change")
                     .with_priority(ActionPriority::Essential),
-                UiAction::new("reject", "r", "Skip").with_priority(ActionPriority::Essential),
+                UiAction::new("reject", "r", "skip").with_priority(ActionPriority::Essential),
             ],
         };
         dialog.set_actions(actions);
@@ -555,7 +576,7 @@ impl TutorialDemoPanel {
 impl Component for TutorialDemoPanel {
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
         self.dialog.draw(buffer, &self.theme);
-        let palette = splash::palette(&self.theme);
+        let palette = splash::palette(&self.theme).on_surface(&self.theme.ui_style.dialog);
         let lines = match self.kind {
             TutorialDemoKind::Git => [
                 "  practice/src/prices.rs                         modified",
@@ -650,21 +671,17 @@ pub(crate) fn draw_tutorial_coach(
     let width = buffer.width.saturating_sub(4).min(96);
     let x = buffer.width.saturating_sub(width) / 2;
     let y = buffer.height.saturating_sub(COACH_HEIGHT + 2);
-    let palette = splash::palette(theme);
+    let palette = splash::palette(theme).on_surface(&theme.ui_style.dialog);
     let surface = &theme.ui_style.dialog;
     let border = &theme.ui_style.dialog_border;
     buffer.fill_rect(x, y, width, COACH_HEIGHT, ' ', surface, theme);
-    buffer.set_text(x, y, &format!("╭{}╮", "─".repeat(width - 2)), border);
-    buffer.set_text(
+    let bounds = ScreenRect {
         x,
-        y + COACH_HEIGHT - 1,
-        &format!("╰{}╯", "─".repeat(width - 2)),
-        border,
-    );
-    for row in 1..COACH_HEIGHT - 1 {
-        buffer.set_text(x, y + row, "│", border);
-        buffer.set_text(x + width - 1, y + row, "│", border);
-    }
+        y,
+        width,
+        height: COACH_HEIGHT,
+    };
+    draw_border(buffer, bounds, &border.with_bg(surface.bg));
 
     let progress = tutorial.progress();
     let heading = format!(

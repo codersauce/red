@@ -209,6 +209,7 @@ impl Component for CopilotSignInDialog {
             &self.theme,
             &Self::actions(&model),
             Some(usize::from(!self.accept_selected)),
+            None,
         );
         self.layout.draw_body(buffer, &self.theme, &message, &[], 0);
         Ok(())

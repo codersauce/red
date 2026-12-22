@@ -17,9 +17,9 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     first_prompt_line, spinner_frame, wrap_text, ActionBar, ActionPriority, Component,
-    OverlayLayout, PromptBuffer, UiAction, SPINNER_FRAME_INTERVAL_MS,
+    OverlayLayout, PromptBuffer, UiAction, SELECTION_MARKER, SPINNER_FRAME_INTERVAL_MS,
 };
 
 const MAX_WIDTH: usize = 72;
@@ -95,7 +95,6 @@ impl InlineAssistPopup {
             y,
             width,
             height,
-            BorderStyle::Rounded,
             SurfaceRole::Dialog,
         );
         Self {
@@ -276,7 +275,7 @@ impl InlineAssistPopup {
             } else {
                 &self.theme.ui_style.dialog
             };
-            let label = format!("{} {label}", if selected { "›" } else { " " });
+            let label = format!("{} {label}", if selected { SELECTION_MARKER } else { " " });
             let label = crate::unicode_utils::fit_display_width(&label, width);
             buffer.set_text(x, top + offset - scroll, &label, style);
         }
@@ -389,15 +388,15 @@ impl Component for InlineAssistPopup {
                 essential("apply", "Enter", "ask"),
                 essential("close", "Esc", "close"),
                 UiAction::new("move", "↑↓", "move through prompt"),
-                UiAction::new("previous-prompt", "Ctrl-p", "previous prompt")
+                UiAction::new("previous-prompt", "Ctrl+p", "previous prompt")
                     .with_enabled(!self.prompt.history().is_empty()),
-                UiAction::new("next-prompt", "Ctrl-n", "next prompt")
+                UiAction::new("next-prompt", "Ctrl+n", "next prompt")
                     .with_enabled(!self.prompt.history().is_empty()),
-                UiAction::new("cancel", "Ctrl-c", "close"),
+                UiAction::new("cancel", "Ctrl+c", "close"),
             ],
             InlineAssistPopupState::Working => vec![
                 essential("hide", "Esc", "hide"),
-                UiAction::new("cancel", "Ctrl-c", "cancel request"),
+                UiAction::new("cancel", "Ctrl+c", "cancel request"),
                 UiAction::new("history", "H", "history"),
             ],
             InlineAssistPopupState::Ready { .. } => {
@@ -445,7 +444,7 @@ impl Component for InlineAssistPopup {
                 UiAction::new("pin", "p", "pin annotations"),
                 UiAction::new("undo", "u", if *edited { "undo" } else { "dismiss" }),
                 UiAction::new("refine", "r", "refine"),
-                UiAction::new("agent", "A", "agent"),
+                UiAction::new("agent", "A", "Agent"),
             ],
             InlineAssistPopupState::NeedsAgent(_) => vec![
                 essential("agent", "A", "continue in Agent"),

@@ -108,7 +108,7 @@ impl ThemeBrowser {
             if self.show_all {
                 "No themes found"
             } else {
-                "No matching themes · Ctrl+r shows all"
+                "No matches · Ctrl+r shows all"
             }
             .into(),
         ));
@@ -124,25 +124,26 @@ impl ThemeBrowser {
             self.picker.select_dynamic_id(preference);
         }
 
-        self.picker.native_actions = vec![UiAction::new("select", "Enter", "select")
-            .with_compact_label("")
-            .with_priority(ActionPriority::Essential)];
+        self.picker.native_actions = vec![
+            UiAction::new("select", "Enter", "select").with_priority(ActionPriority::Essential)
+        ];
         if let Some(slot) = self.slot {
             self.picker.native_actions.push(
-                UiAction::new("slot", "Tab", slot.opposite().label())
+                UiAction::new("slot", "Tab", slot.opposite().label().to_lowercase())
                     .with_description(
                         "Switch the preference being edited. Shift+Tab also switches.",
                     )
-                    .with_priority(ActionPriority::Essential),
+                    .with_priority(ActionPriority::Primary),
             );
         }
         self.picker.native_actions.extend([
-            UiAction::new("settings", "Ctrl+t", SETTINGS_TITLE)
+            UiAction::new("settings", "Ctrl+t", "light/dark themes")
+                .with_compact_label("auto")
                 .with_description("Use different light and dark themes")
                 .with_priority(if self.slot.is_some() {
                     ActionPriority::Secondary
                 } else {
-                    ActionPriority::Essential
+                    ActionPriority::Primary
                 }),
             UiAction::new(
                 "cancel",
@@ -153,7 +154,6 @@ impl ThemeBrowser {
                     "cancel"
                 },
             )
-            .with_compact_label("")
             .with_priority(ActionPriority::Essential),
         ]);
         if self.slot.is_some() {
@@ -162,9 +162,9 @@ impl ThemeBrowser {
                     "filter",
                     "Ctrl+r",
                     if self.show_all {
-                        "Matching themes"
+                        "matching themes"
                     } else {
-                        "All themes"
+                        "all themes"
                     },
                 )
                 .with_priority(ActionPriority::Secondary),
@@ -259,14 +259,9 @@ impl Component for ThemeBrowser {
                         self.activate_surface_action(&action)
                     };
                 }
-                let index = clicked_row(&self.picker, mouse)? + self.picker.list.top_index();
-                self.picker.visible_dynamic_items.get(index)?;
-                let previous = self.picker.selected_item();
-                self.picker.list.set_selected_index(index);
-                let selected = self.picker.selected_item();
-                return (selected != previous).then(|| {
-                    KeyAction::Single(Action::ThemeBrowser(ThemeAction::Preview(selected)))
-                });
+                if self.picker.is_accept_click(event) {
+                    return self.handle_event(&ENTER);
+                }
             }
             _ => {}
         }
@@ -386,17 +381,15 @@ impl Component for ThemeSettings {
         ];
         for (index, text) in rows.into_iter().take(layout.results.height).enumerate() {
             let selected = index == self.row + 1;
-            let mut style = picker.result_row_style(selected);
+            let row = picker.row_styles(selected);
+            let mut style = row.text.clone();
             if index >= 2 && !self.enabled {
                 style.fg = picker.theme.ui_style.muted.fg;
             }
             let y = layout.results.y + index;
             let x = layout.results.x;
             let width = layout.results.width;
-            buffer.fill_ascii_spaces(x, y, width, &style);
-            if selected {
-                buffer.set_text(x, y, "›", &style);
-            }
+            row.paint(buffer, x, y, width);
             buffer.set_text(
                 x + 2,
                 y,
