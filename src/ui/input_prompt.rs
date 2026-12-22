@@ -8,6 +8,7 @@
 
 use crate::ui::SurfaceSource;
 use crossterm::event::Event;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::{
     action::{Action, KeyAction},
@@ -150,7 +151,7 @@ impl Component for InputPrompt {
         let visible = if self.masked {
             "*".repeat(grapheme_len(text).min(self.dialog.width))
         } else {
-            truncate_display_width(text, self.dialog.width)
+            truncate_display_width(&text[self.visible_start()..], self.dialog.width)
         };
         let style = if self.selected {
             self.theme.selected_style(
@@ -228,7 +229,7 @@ impl Component for InputPrompt {
         let offset = if self.masked {
             grapheme_len(prefix)
         } else {
-            display_width(prefix)
+            display_width(&prefix[self.visible_start()..])
         }
         .min(self.dialog.width.saturating_sub(1));
         let x = self.dialog.x + 1 + offset;
@@ -237,6 +238,24 @@ impl Component for InputPrompt {
 }
 
 impl InputPrompt {
+    /// First visible byte: long values scroll just far enough to keep the caret in view.
+    fn visible_start(&self) -> usize {
+        let prefix = &self.prompt.text()[..self.prompt.caret().0];
+        let mut hidden = display_width(prefix)
+            .saturating_add(1)
+            .saturating_sub(self.dialog.width);
+        prefix
+            .grapheme_indices(true)
+            .find_map(|(index, grapheme)| {
+                if hidden == 0 {
+                    return Some(index);
+                }
+                hidden = hidden.saturating_sub(display_width(grapheme));
+                None
+            })
+            .unwrap_or(prefix.len())
+    }
+
     fn cancel_action(&self) -> KeyAction {
         if let Some(handle) = self.callback_handle {
             KeyAction::Multiple(vec![
@@ -288,6 +307,32 @@ mod tests {
             assert!(prompt.is_sensitive_input());
             assert!(!format!("{:?}", prompt.prompt).contains("rest"));
         }
+    }
+
+    #[test]
+    fn long_values_scroll_to_keep_the_caret_visible() {
+        let view = SurfaceView::test_terminal(22, 12);
+        let mut prompt = InputPrompt::new(&view, "Remote URL", "", Action::Print);
+        prompt.handle_event(&Event::Paste(
+            "https://example.test/日本/repository.git".into(),
+        ));
+        let row = |prompt: &InputPrompt| {
+            let mut buffer = RenderBuffer::new(22, 12, &Style::default());
+            prompt.draw(&mut buffer).unwrap();
+            let (_, y) = prompt.cursor_position().unwrap();
+            buffer.cells[y * 22..(y + 1) * 22]
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect::<String>()
+        };
+
+        assert!(row(&prompt).contains("repository.git"));
+        let right_edge = prompt.dialog.x + prompt.dialog.width;
+        assert_eq!(prompt.cursor_position().unwrap().0, right_edge);
+
+        prompt.handle_event(&key(KeyCode::Home));
+        assert!(row(&prompt).contains("https://example.test"));
+        assert_eq!(prompt.cursor_position().unwrap().0, prompt.dialog.x + 1);
     }
 
     #[test]

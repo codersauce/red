@@ -114,47 +114,15 @@ function M.open_menu_picker(title, items, placeholder)
     red.ui.open_picker(title, items, { placeholder = placeholder }, { selected = M.menu_selected })
 end
 
-function M.prompt_item(kind, query)
-    return {
-        id = "submit",
-        label = "Submit",
-        kind = "Proceed",
-        data = { prompt_kind = kind, query = query },
-    }
-end
-
 function M.open_prompt(kind, title, initial)
     red.state.prompt_kind = kind
-    local handle = red.ui.open_picker(
-        title,
-        { M.prompt_item(kind, initial) },
-        { external_filter = true, initial_query = initial, placeholder = title },
-        {
-            query = M.prompt_query_changed,
-            selected = M.prompt_submitted,
-            cancelled = M.prompt_cancelled,
-        }
-    )
-    red.state.prompt_picker = handle
+    red.ui.open_input(title, initial, { submitted = M.prompt_submitted })
 end
 
-function M.prompt_query_changed(query)
-    if util.present(red.state.prompt_picker) then
-        local handle = red.state.prompt_picker
-        local kind = util.text(red.state.prompt_kind)
-        red.ui.update_picker_items(handle, { M.prompt_item(kind, query) })
-    end
-end
-
-function M.prompt_cancelled(event)
-    red.state.prompt_picker = nil
-end
-
-function M.prompt_submitted(item)
-    red.state.prompt_picker = nil
-    local kind = util.text(util.get(item, "data", "prompt_kind"), "")
-    local query = red.text.trim(util.text(util.get(item, "data", "query"), ""))
-    if query == "" and kind ~= "worktree-add-branch" then
+function M.prompt_submitted(value)
+    local kind = util.text(red.state.prompt_kind)
+    local query = red.text.trim(util.text(value))
+    if query == "" then
         return
     end
     if kind == "branch-create" then
@@ -186,24 +154,15 @@ function M.prompt_submitted(item)
         M.open_choices("reset-mode", "Reset mode", { "Soft", "Mixed", "Hard", "Cancel" })
     elseif kind == "worktree-add-path" then
         red.state.worktree_path = query
-        M.open_prompt("worktree-add-branch", "New branch (empty for detached)", "")
+        M.open_choices("worktree-head", "New worktree", { "New branch", "Detached HEAD", "Cancel" })
     elseif kind == "worktree-add-branch" then
-        if query == "" then
-            M.run_simple_git {
-                "worktree",
-                "add",
-                "--detach",
-                util.text(red.state.worktree_path),
-            }
-        else
-            M.run_simple_git {
-                "worktree",
-                "add",
-                "-b",
-                query,
-                util.text(red.state.worktree_path),
-            }
-        end
+        M.run_simple_git {
+            "worktree",
+            "add",
+            "-b",
+            query,
+            util.text(red.state.worktree_path),
+        }
     elseif kind == "worktree-move-destination" then
         M.run_simple_git { "worktree", "move", util.text(red.state.worktree_old), query }
     elseif kind == "rebase-base" then
