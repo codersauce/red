@@ -5,14 +5,14 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     action::KeyAction,
-    theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
+    theme::{Style, SurfacePalette, Theme},
     ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 
 use super::{
     dialog::{Dialog, SurfaceRole},
-    ScreenRect, UiAction,
+    RowStyles, ScreenRect, UiAction, QUERY_MARKER, ROW_PREFIX_WIDTH,
 };
 
 /// Alternate help chord. Shift is allowed for layouts that need it to type `/`.
@@ -183,6 +183,11 @@ impl KeyboardShortcuts {
         self.selected = 0;
     }
 
+    /// Text columns in a row. Drawing and hit testing wrap entries at the same width.
+    fn content_width(rect: ScreenRect) -> usize {
+        rect.width.saturating_sub(3 + ROW_PREFIX_WIDTH)
+    }
+
     fn geometry(width: usize, height: usize) -> ScreenRect {
         let width = width.saturating_sub(usize::from(width > 4) * 4).min(96);
         let height = height.saturating_sub(usize::from(height > 4) * 2).min(29);
@@ -343,7 +348,7 @@ impl KeyboardShortcuts {
                             self.searching = true;
                         } else if row >= 5 && row < rect.height.saturating_sub(3) {
                             let entries = self.matching();
-                            let (_, rows) = Self::rows(&entries, rect.width.saturating_sub(4));
+                            let (_, rows) = Self::rows(&entries, Self::content_width(rect));
                             let first = Self::first_row(
                                 &rows,
                                 self.selected,
@@ -415,7 +420,10 @@ impl KeyboardShortcuts {
         paint(
             buffer,
             3,
-            &format!("/ {query}{}", if self.searching { "▏" } else { "" }),
+            &format!(
+                "{QUERY_MARKER} {query}{}",
+                if self.searching { "▏" } else { "" }
+            ),
             &palette.secondary,
         );
         paint(
@@ -426,7 +434,7 @@ impl KeyboardShortcuts {
         );
         let entries = self.matching();
         let selected = self.selected.min(entries.len().saturating_sub(1));
-        let content_width = rect.width.saturating_sub(4);
+        let content_width = Self::content_width(rect);
         let (key_width, rows) = Self::rows(&entries, content_width);
         let visible = rect.height.saturating_sub(8);
         let first = Self::first_row(&rows, selected, visible);
@@ -436,27 +444,26 @@ impl KeyboardShortcuts {
                 paint(buffer, 5 + offset, &row.text, &palette.muted);
                 continue;
             }
-            let style = if row.entry == Some(selected) {
-                theme.selected_style(
-                    &palette.surface,
-                    &theme.list_selection_style(),
-                    SelectionForegroundPriority::Selection,
-                )
+            let styles = RowStyles::new(theme, &palette.surface, row.entry == Some(selected));
+            // Only an entry's first line carries the marker.
+            let index = first + offset;
+            if index > 0 && rows[index - 1].entry == row.entry {
+                styles.fill(buffer, rect.x + 1, y, inner);
             } else {
-                palette.surface.clone()
-            };
-            buffer.set_text(rect.x + 1, y, &" ".repeat(inner), &style);
+                styles.paint(buffer, rect.x + 1, y, inner);
+            }
+            let key_x = rect.x + 1 + ROW_PREFIX_WIDTH;
             buffer.set_text(
-                rect.x + 2,
+                key_x,
                 y,
                 &row.key,
-                &Style {
+                &theme.ensure_text_contrast(&Style {
                     bold: true,
                     fg: palette.accent.fg,
-                    ..style.clone()
-                },
+                    ..styles.text.clone()
+                }),
             );
-            buffer.set_text(rect.x + 2 + key_width + 2, y, &row.text, &style);
+            buffer.set_text(key_x + key_width + 2, y, &row.text, &styles.text);
         }
         if entries.is_empty() {
             paint(buffer, 5, "No matching shortcuts", &palette.muted);
@@ -598,5 +605,49 @@ mod tests {
             }
         }
         assert_eq!(wrap_cells("ab漢cd", 3).concat(), "ab漢cd");
+    }
+
+    #[test]
+    fn clicks_land_on_the_drawn_row_when_entries_wrap() {
+        use crate::ui::SELECTION_MARKER;
+        use crossterm::event::MouseEvent;
+
+        let theme = Theme::default();
+        for width in 30..90 {
+            let mut help = KeyboardShortcuts::new(
+                "Editor".into(),
+                vec![
+                    ShortcutEntry::new("A", "a", "x".repeat(70)),
+                    ShortcutEntry::new("A", "b", "y".repeat(3)),
+                ],
+                Vec::new(),
+            );
+            let mut buffer = RenderBuffer::new(width, 30, &theme.style);
+            help.render(&mut buffer, &theme).unwrap();
+            let position = (0..buffer.cells.len() - 2)
+                .find(|&at| buffer.cells[at..at + 3].iter().all(|cell| cell.c == 'y'))
+                .unwrap();
+            help.handle_event(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: (position % width) as u16,
+                    row: (position / width) as u16,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                width,
+                30,
+            );
+            assert_eq!(help.matching()[help.selected].key, "b", "width {width}");
+
+            help.selected = 0;
+            let mut buffer = RenderBuffer::new(width, 30, &theme.style);
+            help.render(&mut buffer, &theme).unwrap();
+            let markers = buffer
+                .cells
+                .iter()
+                .filter(|cell| cell.text == SELECTION_MARKER)
+                .count();
+            assert_eq!(markers, 1, "width {width}");
+        }
     }
 }

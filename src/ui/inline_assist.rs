@@ -19,7 +19,7 @@ use crate::{
 use super::{
     dialog::{Dialog, SurfaceRole},
     first_prompt_line, spinner_frame, wrap_text, ActionBar, ActionPriority, Component,
-    OverlayLayout, PromptBuffer, UiAction, SPINNER_FRAME_INTERVAL_MS,
+    OverlayLayout, PromptBuffer, UiAction, SELECTION_MARKER, SPINNER_FRAME_INTERVAL_MS,
 };
 
 const MAX_WIDTH: usize = 72;
@@ -275,7 +275,7 @@ impl InlineAssistPopup {
             } else {
                 &self.theme.ui_style.dialog
             };
-            let label = format!("{} {label}", if selected { "›" } else { " " });
+            let label = format!("{} {label}", if selected { SELECTION_MARKER } else { " " });
             let label = crate::unicode_utils::fit_display_width(&label, width);
             buffer.set_text(x, top + offset - scroll, &label, style);
         }

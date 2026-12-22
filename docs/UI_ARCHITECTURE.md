@@ -25,6 +25,10 @@ workspaces retain their own interaction, ownership, and security boundaries.
   agent composers read their draft, cursor, and history directly from this buffer;
   host surfaces opt into shell-style history keys without changing the shared Vim
   engine.
+- `src/ui/row.rs` owns the selected row: its `›` marker, highlight, and secondary text.
+  Pickers, Messages, inline history, F1, and action menus paint it; completion shares the
+  highlight but keeps its compact columns without a marker. Filter fields start with `/`,
+  so a query never looks like a selected row.
 - `src/ui/selection.rs` owns selected-row viewport clamping and streaming
   `FollowTailViewport` state. Text panels preserve a manually interrupted tail rather
   than jumping to a newly streamed response.

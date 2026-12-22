@@ -7,9 +7,9 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 
-use super::{dialog::draw_border, ScreenRect};
+use super::{dialog::draw_border, RowStyles, ScreenRect, ROW_PREFIX_WIDTH};
 use crate::{
-    theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
+    theme::{Style, SurfacePalette, Theme},
     ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
@@ -890,7 +890,7 @@ impl ActionMenu {
             .unwrap_or(0);
         let width = actions
             .iter()
-            .map(|action| key_width + display_width(&action.label) + 6)
+            .map(|action| key_width + display_width(&action.label) + 5 + ROW_PREFIX_WIDTH)
             .max()
             .unwrap_or(20)
             .clamp(32, 76)
@@ -915,22 +915,16 @@ impl ActionMenu {
         if display_width(&title) <= width.saturating_sub(4) {
             buffer.set_text(x + 1, y, &title, &palette.accent);
         }
-        let content_width = width.saturating_sub(4);
+        let content_width = width.saturating_sub(3 + ROW_PREFIX_WIDTH);
         let key_width = key_width.min(content_width);
         let visible = height.saturating_sub(3);
         let first = selected.saturating_sub(visible.saturating_sub(1));
         for (offset, action) in actions.iter().skip(first).take(visible).enumerate() {
             let row = y + 1 + offset;
-            let style = if first + offset == selected {
-                theme.selected_style(
-                    &palette.surface,
-                    &theme.list_selection_style(),
-                    SelectionForegroundPriority::Selection,
-                )
-            } else {
-                palette.surface.clone()
-            };
-            buffer.set_text(x + 1, row, &" ".repeat(width - 2), &style);
+            let styles = RowStyles::new(theme, &palette.surface, first + offset == selected);
+            styles.paint(buffer, x + 1, row, width - 2);
+            let style = styles.text;
+            let key_x = x + 1 + ROW_PREFIX_WIDTH;
             let key = if display_width(&action.key) <= key_width {
                 action.key.as_str()
             } else {
@@ -944,11 +938,11 @@ impl ActionMenu {
                 bold: true,
                 ..style.clone()
             };
-            buffer.set_text(x + 2, row, key, &key_style);
+            buffer.set_text(key_x, row, key, &key_style);
             let label_width = content_width.saturating_sub(key_width + 2);
             if label_width > 0 {
                 buffer.set_text(
-                    x + 2 + key_width + 2,
+                    key_x + key_width + 2,
                     row,
                     &truncate_display_width(&action.label, label_width),
                     &style,

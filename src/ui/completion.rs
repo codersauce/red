@@ -14,14 +14,14 @@ use crate::{
     action::{Action, KeyAction},
     editing::Mode,
     lsp::types::{CompletionItemKind, CompletionResponseItem},
-    theme::{SelectionForegroundPriority, Style, Theme, UiStyle},
+    theme::{Style, Theme, UiStyle},
     ui::RenderBuffer,
     unicode_utils::{
         display_width, fit_display_width, truncate_display_width_with_marker, TruncationSide,
     },
 };
 
-use super::{dialog::draw_border, Component, IconCatalog, SelectionViewport};
+use super::{dialog::draw_border, Component, IconCatalog, RowStyles, SelectionViewport};
 
 const MIN_INNER_WIDTH: usize = 15;
 const MAX_INNER_WIDTH: usize = 78;
@@ -79,6 +79,7 @@ pub struct CompletionUI {
     visible_rows: usize,
     commit_chars: Vec<char>,
     styles: UiStyle,
+    selected_detail: Style,
 }
 
 impl CompletionUI {
@@ -88,19 +89,19 @@ impl CompletionUI {
 
     pub fn with_theme(theme: &Theme) -> Self {
         let mut styles = theme.ui_style.clone();
-        styles.picker_selected_item = theme.selected_style(
-            &styles.picker_item,
-            &styles.picker_selected_item,
-            SelectionForegroundPriority::Selection,
-        );
+        let selected = RowStyles::new(theme, &styles.picker_item, true);
+        styles.picker_selected_item = selected.text;
         Self {
             styles,
+            selected_detail: selected.detail,
             ..Default::default()
         }
     }
 
     pub fn set_theme(&mut self, theme: &Theme) {
-        self.styles = Self::with_theme(theme).styles;
+        let themed = Self::with_theme(theme);
+        self.styles = themed.styles;
+        self.selected_detail = themed.selected_detail;
     }
 
     pub fn show(&mut self, items: Vec<CompletionResponseItem>, x: usize, y: usize) {
@@ -651,8 +652,11 @@ impl CompletionUI {
             ));
 
             if let Some(description_space) = description_space {
-                let mut description_style = self.styles.muted.clone();
-                description_style.bg = base_style.bg;
+                let description_style = if selected {
+                    self.selected_detail.clone()
+                } else {
+                    self.styles.muted.with_bg(base_style.bg)
+                };
                 output.push((
                     self.x + 1 + inner_width.saturating_sub(description_space),
                     y,
@@ -883,6 +887,7 @@ impl Component for CompletionUI {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::SelectionForegroundPriority;
     use crate::{color::Color, unicode_utils::display_width};
 
     fn assert_segments_within_popup(ui: &CompletionUI, rows: &[(usize, usize, String, Style)]) {
