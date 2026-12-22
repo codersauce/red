@@ -39,6 +39,7 @@ use crate::{
     plugin_contract::dialogs::{
         ComposerCallback, ComposerCallbackKind, PickerCallback, PickerCallbackKind,
     },
+    theme::Theme,
     ui::{PickerItem, PickerOptions},
 };
 
@@ -148,6 +149,7 @@ struct RedHost {
     pending_timeouts: Vec<PendingTimeout>,
     next_timeout_at: Option<Instant>,
     snapshots: HashMap<String, Value>,
+    editor_theme: Option<(Box<Theme>, Value)>,
     viewport_rows: Vec<(super::host::ViewportRow, Value)>,
     policy: RedPluginPolicy,
     staged_policy: Option<RedPluginPolicy>,
@@ -734,6 +736,7 @@ impl RedHost {
             pending_timeouts: Vec::new(),
             next_timeout_at: None,
             snapshots: HashMap::new(),
+            editor_theme: None,
             viewport_rows: Vec::new(),
             request_ids: Sequence::default(),
             picker_ids: Sequence::default(),
@@ -4204,6 +4207,32 @@ impl Runtime {
         inner.host.set_snapshot(name, value);
     }
 
+    /// Keep one immutable theme record. Themes with the same name can
+    /// have different resolved colors, so compare the actual contents.
+    pub(crate) fn set_editor_snapshot(
+        &mut self,
+        state: serde_json::Value,
+        theme: &Theme,
+    ) -> anyhow::Result<()> {
+        let Value::Object(mut info) = Value::from_json(state) else {
+            unreachable!("the editor supplies an object")
+        };
+        let mut inner = self.inner.lock().unwrap();
+        let host = &mut inner.host;
+        let value = match &host.editor_theme {
+            Some((previous, value)) if previous.as_ref() == theme => value.clone(),
+            _ => {
+                let value = Value::from_json(serde_json::to_value(theme)?);
+                host.editor_theme = Some((Box::new(theme.clone()), value.clone()));
+                value
+            }
+        };
+        Arc::make_mut(&mut info).insert("theme".into(), value);
+        host.snapshots
+            .insert("editor_info".into(), Value::Object(info));
+        Ok(())
+    }
+
     /// Reuse the immutable host records at unchanged screen rows. Keep just
     /// one viewport and build fresh metadata for every publication. Lua
     /// callbacks still receive their own mutable tables.
@@ -6265,6 +6294,57 @@ mod tests {
         assert_eq!(runtime.pending_timeout_count(), 1);
         runtime.cancel_test_timeout(&pending);
         assert_eq!(runtime.pending_timeout_count(), 0);
+    }
+
+    #[test]
+    fn editor_snapshots_share_unchanged_themes_and_preserve_earlier_values() {
+        use crate::{
+            buffer::Buffer,
+            config::Config,
+            editor::{Editor, EditorInfo},
+            lsp::LspManager,
+        };
+
+        let config = Config::default();
+        let mut editor = Editor::with_size(
+            Box::new(LspManager::new(config.lsp.clone())),
+            80,
+            24,
+            config,
+            Theme::default(),
+            vec![Buffer::new(None, "a😀z".into())],
+        )
+        .unwrap();
+        editor.test_disable_terminal_output();
+        let mut runtime = Runtime::new();
+        let mut publish = |editor: &Editor| {
+            editor
+                .refresh_plugin_snapshots(&mut runtime, false, false, true)
+                .unwrap();
+            let info = runtime.inner.lock().unwrap().host.snapshots["editor_info"].clone();
+            assert_eq!(info.to_json(), json!(EditorInfo::from(editor)));
+            let Value::Object(fields) = info else {
+                panic!()
+            };
+            let Value::Object(theme) = &fields["theme"] else {
+                panic!()
+            };
+            (fields.clone(), theme.clone())
+        };
+        let (initial, before) = publish(&editor);
+        editor.test_set_viewport_cursor(0, 2, 0);
+        let (moved, same) = publish(&editor);
+        assert!(Arc::ptr_eq(&before, &same));
+        assert_eq!(initial["cx"], Value::Int(0));
+        assert_eq!(moved["cx"], Value::Int(2));
+        assert_eq!(moved["buffers"].to_json()[0]["column"], 5);
+
+        editor.theme.ui_style.popup.bold = !editor.theme.ui_style.popup.bold;
+        let (_, changed) = publish(&editor);
+        assert!(!Arc::ptr_eq(&before, &changed));
+        assert_ne!(before["ui_style"], changed["ui_style"]);
+        assert_eq!(before["name"], changed["name"]);
+        assert_eq!(initial["theme"].to_json(), json!(Theme::default()));
     }
 
     #[test]

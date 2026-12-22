@@ -1,8 +1,9 @@
 # Revide frontend comparison
 
-The [latest typing results](#two-refresh-intervals-for-typing) compare the
-normal window and full screen with VSync on and off. The full-screen trials with
-VSync off measured 12.13 and 21.69 ms p95. The pooled result was 19.22 ms.
+In the [latest typing comparison](#what-changed-while-typing), Red
+processed commands sooner. With completion on, median time to see an
+edit stayed near 21 ms. The p95 was 26.67 ms, above our 16.7 ms target.
+
 The [Linux and Windows checks](#linux-and-windows-checks) also found an
 input routing issue on Linux and measured software rendering.
 
@@ -546,6 +547,37 @@ provides snapshots to plugins and publishes changed rows to Revide. The
 [grid](../crates/revide/src/grid.rs) checks [cached shapes](../crates/revide/src/grid/retained.rs)
 against the current row before drawing it. The [accessibility tree](../crates/revide/src/accessibility.rs)
 uses the current document text independently of the retained visual shapes.
+
+## What changed while typing
+
+On the M5 Max with VSync, completion and rust-analyzer on, processing
+an edit took less time. **The median time to see it stayed near 21 ms.**
+Only 43 of 176 keys appeared within 16.7 ms, compared with 45 before.
+
+| Paired windowed trials | Before | After |
+| --- | ---: | ---: |
+| Key to screen, median | 20.65 ms | 20.80 ms |
+| Key to screen, p95 | 27.42 ms | 26.67 ms |
+| Command processing, p95 | 2.46 ms | 2.19 ms |
+
+A separate allocation probe measured 4,038 → 1,614 median allocation
+calls per key after reusing the theme in plugin snapshots. Two rendering
+savings depend on the workload.
+
+- With completion **off** and cursor trails active, draws fell from 702
+  to 393. Key-to-screen p95 fell from 40.01 to 32.97 ms. Spaced typing
+  showed no reliable gain. A completion popup can hide the trail.
+- In full screen with VSync **off**, clearing to the theme color cut
+  median time from submission to GPU completion from 1.23 to 0.95 ms.
+  Light and dark pixels matched at four scales.
+
+A minimal Metal marker in the same window also waited about 25 ms p95
+between GPU completion and display. Revide keeps egui and VSync on.
+
+These display measurements predate the scanner and painter cleanup.
+See the [experiment record](https://github.com/codersauce/red/blob/4e5ae77b7c1a34348d9c43e506e69c590c961e47/docs/REVIDE_COMPARISON.md#cursor-redraws-during-typing)
+for exact workloads and sample counts, or [replay typing](../tools/revide-lab/README.md#measure-the-167-ms-typing-target)
+on your display.
 
 ## Linux and Windows checks
 

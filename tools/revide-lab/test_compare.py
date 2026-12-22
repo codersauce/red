@@ -1,12 +1,15 @@
 """Exercise Metal timing joins without launching a window or playing audio."""
 
 import sys
+import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare
+import product
 
 
 class TimingTests(unittest.TestCase):
@@ -58,7 +61,12 @@ G 1 render 1.015 1.016 1.017 1.018
         self.assertIsNone(row["present_gpu_p50"])
         self.assertEqual(row["pending_at_dispatch_p50"], 0)
 
-    def test_motion_counts_fresh_paints_and_excludes_skips_repeats_and_tails(self):
+    def test_cadence_counts_fresh_paints_and_excludes_skips_repeats_and_tails(self):
+        for case in ("scroll", "type", "paced"):
+            with self.subTest(case=case):
+                self.check_painted_cadence(case)
+
+    def check_painted_cadence(self, case):
         log = Mock()
         log.read_text.return_value = """L 1120 740 2 1
 E 1 scroll 39 j 1 1.000 1
@@ -96,11 +104,11 @@ P 5 2 1.029 1.030
 P 4 2 1.026 1.030
 P 6 4 1.041 1.050
 P 7 4 1.054 1.060
-"""
+""".replace("scroll", case)
         events = [
             dict(
                 seq=seq,
-                case="scroll",
+                case=case,
                 focus=1,
                 stale=0,
                 newer=seq == 3,
@@ -160,16 +168,17 @@ P 3 1 1.016 1.040
         paints = {1: 1.010, 2: 1.030, 3: 1.050}
         self.assertEqual(compare.cadence("scroll", rows, frames, paints), (2, 50, 20))
 
-    def test_motion_requires_two_distinct_frames_for_intervals(self):
+    def test_cadence_requires_two_distinct_frames_for_intervals(self):
         rows = [dict(seq=2, presented=1.020)]
         frames = [(1.020, 2, 1.011, 1)]
-        for case in ("move", "scroll", "fast"):
+        for case in ("move", "scroll", "fast", "type", "paced"):
             self.assertEqual(
                 compare.cadence(case, rows, frames, {1: 1.010}), (1, None, None)
             )
-        self.assertIsNone(self.summarize()["painted_frames"])
+        self.assertEqual(self.summarize()["painted_frames"], 1)
+        self.assertEqual(compare.cadence("burst", rows, frames, {}), (None, None, None))
 
-    def test_typing_budget_excludes_warmups_and_rejects_a_changed_script(self):
+    def typing_log(self):
         log = Mock()
         log.stem = "product-motion"
         lines = [
@@ -209,6 +218,10 @@ P 3 1 1.016 1.040
             )
         lines.append("END 80")
         log.read_text.return_value = "\n".join(lines)
+        return log
+
+    def test_typing_budget_excludes_warmups_and_rejects_a_changed_script(self):
+        log = self.typing_log()
         _, rows = compare.compare(log, "test")
         self.assertEqual(
             [(r["case"], r["groups"], r["within_budget"]) for r in rows],
@@ -220,6 +233,7 @@ P 3 1 1.016 1.040
         for change in [
             window.replace("L 1120 740 2 1", "L 1120 740 2 0"),
             "FULL 6144 2560 1.00 120 1\n" + window,
+            "AUTO_COMPLETION off\n" + window,
         ]:
             log.read_text.return_value = change
             _, changed = compare.analyze(log)
@@ -232,6 +246,46 @@ P 3 1 1.016 1.040
         log.read_text.return_value = window.replace("type 10 ", "type 9 ")
         with self.assertRaisesRegex(AssertionError, "wrong phase or warmup"):
             compare.compare(log, "test")
+
+    def test_probe_disables_completion_only_when_requested(self):
+        def run_probe(args, *, cwd, stdout, **kwargs):
+            config = tomllib.loads((cwd / "config/red/config.toml").read_text())
+            expected = {"auto_trigger": False} if disabled else None
+            self.assertEqual(config.get("completion"), expected)
+            stdout.write(self.typing_log().read_text())
+            return Mock(returncode=0)
+
+        for disabled, setting in ((False, "default"), (True, "off")):
+            with (
+                self.subTest(setting=setting),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(product, "EXE", Path(__file__)),
+                patch.object(product.subprocess, "run", side_effect=run_probe),
+                patch("sys.stdout"),
+            ):
+                ok = product.run(
+                    "product-motion",
+                    Path(tmp),
+                    smoke=False,
+                    no_vsync=False,
+                    typing=True,
+                    no_auto_completion=disabled,
+                )
+                self.assertTrue(ok)
+                _, rows = compare.compare(Path(tmp) / "product-motion.log", "test")
+                self.assertEqual(rows[0]["auto_completion"], setting)
+
+    def test_ambiguous_or_archived_settings_cannot_pool_with_default_runs(self):
+        log = self.typing_log()
+        window = log.read_text()
+        for marker, error, reason in (
+            ("AUTO_COMPLETION off\n" * 2, AssertionError, "invalid completion setting"),
+            ("TIMER strict\n", ValueError, "38743031"),
+            ("FONT_SIZE 24\n", ValueError, "38743031"),
+        ):
+            log.read_text.return_value = marker + window
+            with self.assertRaisesRegex(error, reason):
+                compare.analyze(log)
 
     def test_fullscreen_uses_measured_dimensions(self):
         row = self.summarize("FULL 6144 2560 1.00 120 1\n")

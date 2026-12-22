@@ -64,7 +64,7 @@ impl From<crossterm::event::TerminalAppearance> for ThemeMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Theme {
     #[allow(unused)]
     pub name: String,
@@ -639,7 +639,7 @@ impl Default for Theme {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenStyle {
     #[allow(unused)]
     pub name: Option<String>,
@@ -647,14 +647,14 @@ pub struct TokenStyle {
     pub style: Style,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatuslineStyle {
     pub outer_style: Style,
     pub outer_chars: [char; 4],
     pub inner_style: Style,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiStyle {
     pub popup: Style,
     pub popup_border: Style,

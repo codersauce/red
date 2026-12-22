@@ -28,8 +28,13 @@ pub(super) async fn measure(
     ctx: &egui::Context,
     core: &mut DetachedEditorCore,
     height: u16,
+    target: Option<wgpu::TextureFormat>,
     begin: impl Fn() -> Grid,
-    mut submit: impl FnMut(egui::TexturesDelta, &[egui::ClippedPrimitive]) -> anyhow::Result<Duration>,
+    mut submit: impl FnMut(
+        egui::TexturesDelta,
+        &[egui::ClippedPrimitive],
+        Option<[f32; 4]>,
+    ) -> anyhow::Result<Duration>,
 ) -> anyhow::Result<String> {
     use Workload::*;
     const WARMUP: usize = 10;
@@ -126,14 +131,14 @@ pub(super) async fn measure(
             }
             let painter = ctx.layer_painter(egui::LayerId::background());
             let updated = start.elapsed();
-            scene.paint(&painter, &grid, &lines);
+            let clear = scene.paint(&painter, &grid, &lines, target);
             cursor.paint(&painter, &grid, scene.caret(), "", motion);
             let painted = start.elapsed();
             let output = ctx.end_pass();
             let shapes = output.shapes.len();
             let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
             let ready = start.elapsed();
-            let wait = submit(output.textures_delta, &meshes)?;
+            let wait = submit(output.textures_delta, &meshes, clear)?;
             let total = start.elapsed();
 
             let (x, y) = scene.caret().unwrap().position;

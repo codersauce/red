@@ -83,6 +83,7 @@ pub struct Cursor {
     settings: CursorSettings,
     effects: Effects,
     duration: f64,
+    typing_trail: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -128,6 +129,7 @@ impl Cursor {
         if self.last == Some(target) {
             return;
         }
+        let interrupted = self.from.is_some() && self.last.is_some_and(|t| t.mode == Mode::Insert);
         self.from = self
             .last
             .filter(|old| {
@@ -146,6 +148,10 @@ impl Cursor {
             (target.at.y - from.y).abs() < 0.1
                 && (target.at.x - from.x).abs() <= 2.01 * target.cell.x
         });
+        // Only slow a shrinking tail when another insert step interrupts it.
+        // At full trail size the head is already at the new character.
+        self.typing_trail =
+            interrupted && short && target.mode == Mode::Insert && self.settings.trail_size == 1.;
         self.duration = if short {
             self.settings
                 .short_animation_length
@@ -253,7 +259,11 @@ impl Cursor {
                     elapsed,
                     self.duration,
                 );
-                pacing::animate(ctx);
+                if self.typing_trail {
+                    pacing::typing_trail(ctx, self.duration - elapsed);
+                } else {
+                    pacing::animate(ctx);
+                }
             } else {
                 self.from = None;
             }
@@ -308,14 +318,23 @@ mod tests {
         motion: bool,
         effect: Effect,
     ) -> egui::FullOutput {
-        let ctx = Context::default();
+        cursor.settings.vfx_mode = vec![effect];
+        paint(&Context::default(), cursor, c, time, motion)
+    }
+
+    fn paint(
+        ctx: &Context,
+        cursor: &mut Cursor,
+        c: Option<&Caret>,
+        time: f64,
+        motion: bool,
+    ) -> egui::FullOutput {
         ctx.begin_pass(RawInput {
             time: Some(time),
             focused: true,
             ..Default::default()
         });
-        let grid = Grid::new(&ctx, Rect::from_min_size(Pos2::ZERO, vec2(800., 480.)), 16.);
-        cursor.settings.vfx_mode = vec![effect];
+        let grid = Grid::new(ctx, Rect::from_min_size(Pos2::ZERO, vec2(800., 480.)), 16.);
         cursor.paint(
             &ctx.layer_painter(LayerId::background()),
             &grid,
@@ -331,6 +350,48 @@ mod tests {
             Shape::Circle(c) => Some(c),
             _ => None,
         })
+    }
+
+    #[test]
+    fn only_interrupted_short_insert_steps_with_a_stationary_head_use_slower_wakes() {
+        let ctx = Context::default();
+        let mut cursor = Cursor::default();
+        let mut c = caret();
+        c.shape = CursorShape::SteadyBar;
+        let mut step = |mode, position, trail_size, time| {
+            c.mode = mode;
+            c.position = position;
+            cursor.settings.trail_size = trail_size;
+            let out = paint(&ctx, &mut cursor, Some(&c), time, true);
+            if mode == Mode::Insert && trail_size == 1. {
+                let Shape::Rect(head) = &out.shapes.last().unwrap().shape else {
+                    panic!("expected a bar cursor");
+                };
+                assert_eq!(
+                    head.rect.min,
+                    out.platform_output.ime.unwrap().cursor_rect.min
+                );
+            }
+            out.viewport_output[&ViewportId::ROOT].repaint_delay
+        };
+
+        let frame = Duration::from_secs(1) / 120;
+        step(Mode::Normal, (1, 2), 1., 0.);
+        assert_eq!(step(Mode::Normal, (2, 2), 1., 1.), frame);
+        assert_eq!(step(Mode::Insert, (3, 2), 1., 1.02), frame);
+        assert_eq!(step(Mode::Insert, (4, 2), 1., 1.04), frame * 2);
+        assert_eq!(step(Mode::Insert, (4, 2), 1., 1.06), frame * 2);
+        let remaining = step(Mode::Insert, (4, 2), 1., 1.068);
+        assert_eq!(remaining, Duration::from_millis(12));
+        assert_eq!(step(Mode::Insert, (4, 2), 1., 1.079), frame);
+        assert_eq!(step(Mode::Insert, (4, 2), 1., 1.09), Duration::MAX);
+        assert_eq!(step(Mode::Insert, (5, 2), 1., 2.), frame);
+        assert_eq!(step(Mode::Insert, (7, 2), 1., 2.04), frame * 2);
+        assert_eq!(step(Mode::Insert, (10, 2), 1., 2.06), frame);
+        assert_eq!(step(Mode::Insert, (10, 3), 1., 2.08), frame);
+        step(Mode::Insert, (10, 3), 1., 3.);
+        step(Mode::Insert, (11, 3), 0.5, 4.);
+        assert_eq!(step(Mode::Insert, (12, 3), 0.5, 4.02), frame);
     }
 
     #[test]

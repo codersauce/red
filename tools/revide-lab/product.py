@@ -358,6 +358,7 @@ def run(
     metal_timing=False,
     typing=False,
     fullscreen=False,
+    no_auto_completion=False,
 ):
     if not name.startswith("product-"):
         raise ValueError("Use a product-... run name")
@@ -374,6 +375,7 @@ def run(
         (config / "config.toml").write_text(
             "disable_ai=true\nshow_whats_new=false\n[lsp]\nenabled=false\n"
             '[clipboard]\nenabled=false\n[updates]\nmode="off"\n'
+            + ("[completion]\nauto_trigger=false\n" if no_auto_completion else "")
         )
         (config / "revide.toml").write_text(
             'updates="off"\nremember_workspaces=false\n'
@@ -405,6 +407,8 @@ def run(
         if smoke:
             env["LAB_SMOKE"] = "1"
         with path.open("x") as f:
+            if no_auto_completion:
+                print("AUTO_COMPLETION off", file=f)
             print(
                 f"BIN {EXE.stat().st_size} {time.monotonic():.9f}", file=f, flush=True
             )
@@ -471,6 +475,11 @@ if __name__ == "__main__":
         help="Request unsynchronized presentation in the disposable app only (may cause tearing)",
     )
     parser.add_argument(
+        "--no-auto-completion",
+        action="store_true",
+        help="Disable automatic completion in the test profile to observe cursor trails",
+    )
+    parser.add_argument(
         "--fixed-cadence",
         action="store_true",
         help="Schedule each input on a fixed timeline within its phase",
@@ -522,6 +531,7 @@ if __name__ == "__main__":
                 opts.metal_timing,
                 opts.typing,
                 opts.fullscreen,
+                no_auto_completion=opts.no_auto_completion,
             )
             for name in opts.names
         )
