@@ -391,6 +391,9 @@ impl Component for FilePicker {
         if self.picker.is_filter_reset_event(ev) {
             return Some(self.set_visibility(FilePickerVisibility::default()));
         }
+        if self.picker.is_accept_click(ev) {
+            return self.handle_event(&super::picker::ENTER);
+        }
         if self.picker.query().is_empty()
             && matches!(
                 ev,

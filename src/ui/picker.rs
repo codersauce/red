@@ -16,7 +16,8 @@ pub use crate::plugin_contract::dialogs::{
     PickerPresentation, PickerPreview, PickerUpdate,
 };
 use crossterm::event::{
-    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use fuzzy_matcher::skim::SkimMatcherV2;
 use rayon::prelude::*;
@@ -52,8 +53,9 @@ use crate::{
 use super::{
     first_prompt_line,
     picker_matching::{match_path, path_match_highlights, PathCandidate},
-    spinner_frame, ActionBar, ActionPriority, Component, Dialog, IconCatalog, List, RowStyles,
-    ScreenRect, UiAction, QUERY_MARKER, ROW_PREFIX_WIDTH, SPINNER_FRAME_INTERVAL_MS,
+    spinner_frame, ActionBar, ActionPriority, Component, Dialog, IconCatalog, List, RowClicks,
+    RowStyles, ScreenRect, UiAction, QUERY_MARKER, ROW_PREFIX_WIDTH, SPINNER_FRAME_INTERVAL_MS,
+    WHEEL_ROWS,
 };
 
 type SelectAction = Box<dyn Fn(String) -> Action + Send>;
@@ -270,6 +272,9 @@ pub struct Picker {
     item_preview_root: Option<PathBuf>,
     placeholder: Option<String>,
     preview_scroll: isize,
+    /// Offsets the drawn preview can reach, so scrolling never runs past its ends.
+    preview_scroll_range: Cell<(isize, isize)>,
+    clicks: RowClicks<String>,
     preview_highlighter: PreviewHighlighter,
     preview_highlight_cache: RefCell<Option<CachedPreviewHighlights>>,
     preview_text_cache: RefCell<VecDeque<Arc<CachedLocationPreview>>>,
@@ -483,6 +488,8 @@ impl Picker {
             item_preview_root: None,
             placeholder: None,
             preview_scroll: 0,
+            preview_scroll_range: Cell::new((isize::MIN, isize::MAX)),
+            clicks: RowClicks::default(),
             preview_highlighter: PreviewHighlighter::new(view.surface.theme, view.registry.clone()),
             preview_highlight_cache: RefCell::new(None),
             preview_text_cache: RefCell::new(VecDeque::new()),
@@ -1105,7 +1112,72 @@ impl Picker {
             return None;
         }
         self.preview_scroll = 0;
+        self.preview_scroll_range.set((isize::MIN, isize::MAX));
         selected
+    }
+
+    fn scroll_preview(&mut self, rows: isize) -> Option<KeyAction> {
+        let (first, last) = self.preview_scroll_range.get();
+        self.preview_scroll = self.preview_scroll.saturating_add(rows).clamp(first, last);
+        Some(KeyAction::Single(Action::Refresh))
+    }
+
+    /// The visible result under the pointer.
+    fn result_at(&self, mouse: &MouseEvent) -> Option<usize> {
+        let results = self.layout().results;
+        let row = usize::from(mouse.row);
+        if !results.contains(mouse.column.into(), row) {
+            return None;
+        }
+        let index = self.list.top_index() + row - results.y;
+        (index < self.list.len()).then_some(index)
+    }
+
+    /// Whether this click accepts the selected result, as Enter does. Wrappers with their
+    /// own Enter behavior check this before passing the event on.
+    pub(super) fn is_accept_click(&self, event: &Event) -> bool {
+        let Event::Mouse(mouse) = event else {
+            return false;
+        };
+        mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && self
+                .result_at(mouse)
+                .is_some_and(|index| self.list.selected_index() == Some(index))
+            && self
+                .selected_item()
+                .is_some_and(|item| self.clicks.completes(&item))
+    }
+
+    fn handle_mouse(&mut self, mouse: &MouseEvent) -> Option<KeyAction> {
+        let rows = match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let index = self.result_at(mouse)?;
+                let previous = self.selected_item();
+                self.list.set_selected_index(index);
+                if let Some(item) = self.selected_item() {
+                    self.clicks.record(item);
+                }
+                return self.notify_selection_changed(previous);
+            }
+            MouseEventKind::ScrollUp => -WHEEL_ROWS,
+            MouseEventKind::ScrollDown => WHEEL_ROWS,
+            _ => return None,
+        };
+        self.clicks.clear();
+        let layout = self.layout();
+        let (x, y) = (usize::from(mouse.column), usize::from(mouse.row));
+        if layout
+            .preview
+            .is_some_and(|preview| preview.rect.contains(x, y))
+        {
+            return self.scroll_preview(rows);
+        }
+        if !layout.results.contains(x, y) {
+            return None;
+        }
+        let previous = self.selected_item();
+        self.list.move_by(rows);
+        self.notify_selection_changed(previous)
     }
 
     fn notify_selection_changed(&mut self, previous: Option<String>) -> Option<KeyAction> {
@@ -2584,6 +2656,17 @@ impl Picker {
                 .saturating_add_signed(self.preview_scroll)
                 .min(max_start)
         };
+        self.preview_scroll_range
+            .set(if window_first_line.is_some() {
+                // A partly read file has no known end, so only its start is a bound.
+                let centered = focus_line
+                    .unwrap_or_default()
+                    .saturating_sub(preview_height / 2);
+                (-(centered as isize), isize::MAX)
+            } else {
+                let centered = centered_start as isize;
+                (-centered, max_start as isize - centered)
+            });
         let lines = cached_line_starts.map_or_else(
             || preview_lines(text, start, preview_height),
             |line_starts| preview_lines_with_starts(text, line_starts, start, preview_height),
@@ -3703,6 +3786,14 @@ fn merge_preview_style(base: &Style, syntax: &Style) -> Style {
     }
 }
 
+/// What a double click sends, so every picker accepts exactly as it does for Enter.
+pub(super) const ENTER: Event = Event::Key(KeyEvent {
+    code: KeyCode::Enter,
+    modifiers: KeyModifiers::NONE,
+    kind: KeyEventKind::Press,
+    state: crossterm::event::KeyEventState::NONE,
+});
+
 impl Component for Picker {
     fn shortcut_context(&self) -> &str {
         self.dialog.title().unwrap_or("Picker")
@@ -3776,7 +3867,12 @@ impl Component for Picker {
             return None;
         }
         self.sync_list_bounds();
+        if self.is_accept_click(ev) {
+            self.clicks.clear();
+            return self.handle_event(&ENTER);
+        }
         match ev {
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
             Event::Paste(text) => {
                 self.reset_history_navigation();
                 let previous = self.selected_item();
@@ -3813,9 +3909,7 @@ impl Component for Picker {
                     KeyCode::Char('f') if event.modifiers.contains(KeyModifiers::CONTROL) => {
                         if self.dynamic_items.is_some() && self.has_preview() {
                             let page_height = self.preview_page_height();
-                            self.preview_scroll =
-                                self.preview_scroll.saturating_add(page_height as isize);
-                            Some(KeyAction::Single(Action::Refresh))
+                            self.scroll_preview(page_height as isize)
                         } else {
                             let previous = self.selected_item();
                             self.list.page_down();
@@ -3825,9 +3919,7 @@ impl Component for Picker {
                     KeyCode::Char('b') if event.modifiers.contains(KeyModifiers::CONTROL) => {
                         if self.dynamic_items.is_some() && self.has_preview() {
                             let page_height = self.preview_page_height();
-                            self.preview_scroll =
-                                self.preview_scroll.saturating_sub(page_height as isize);
-                            Some(KeyAction::Single(Action::Refresh))
+                            self.scroll_preview(-(page_height as isize))
                         } else {
                             let previous = self.selected_item();
                             self.list.page_up();
@@ -4325,6 +4417,8 @@ impl PickerBuilder {
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::WHEEL_ROWS;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     use std::{
         collections::HashMap,
         sync::{
@@ -4688,6 +4782,111 @@ mod tests {
                 Action::Picked("item-14".to_string(), None),
             ]))
         );
+    }
+
+    fn mouse(kind: MouseEventKind, column: usize, row: usize) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: column as u16,
+            row: row as u16,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn a_click_selects_and_a_double_click_accepts_like_enter() {
+        let editor = test_editor();
+        let build = || {
+            Picker::builder()
+                .items(vec!["one".into(), "two".into(), "three".into()])
+                .id(7)
+                .build(&editor)
+        };
+        let mut picker = build();
+        let rect = picker.layout().results;
+        let click = |row| {
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                rect.x + 3,
+                rect.y + row,
+            )
+        };
+
+        assert_eq!(picker.handle_event(&click(1)), None);
+        assert_eq!(picker.selected_item().as_deref(), Some("two"));
+        // Clicking a different row only moves the selection.
+        assert_eq!(picker.handle_event(&click(2)), None);
+        assert_eq!(picker.selected_item().as_deref(), Some("three"));
+
+        let mut by_key = build();
+        by_key.list.set_selected_index(2);
+        assert_eq!(picker.handle_event(&click(2)), select(&mut by_key));
+
+        // A slow second click stays a selection, and so does one on empty space.
+        let mut picker = build();
+        picker.handle_event(&click(1));
+        picker.clicks.expire();
+        assert_eq!(picker.handle_event(&click(1)), None);
+        let mut picker = build();
+        assert_eq!(picker.handle_event(&click(3)), None);
+        assert_eq!(picker.handle_event(&click(3)), None);
+        assert_eq!(picker.selected_item().as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn a_double_click_does_not_open_a_row_that_replaced_the_clicked_one() {
+        let editor = test_editor();
+        let mut picker = Picker::builder()
+            .items(vec!["alpha".into(), "beta".into()])
+            .build(&editor);
+        let rect = picker.layout().results;
+        let click = mouse(MouseEventKind::Down(MouseButton::Left), rect.x + 3, rect.y);
+        picker.handle_event(&click);
+        picker.filter("beta");
+        assert_eq!(picker.selected_item().as_deref(), Some("beta"));
+        assert_eq!(picker.handle_event(&click), None);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_whichever_pane_is_under_the_pointer() {
+        let editor = test_editor();
+        let text = (0..200).map(|n| format!("line {n}\n")).collect::<String>();
+        let items = (0..40)
+            .map(|n| PickerItem {
+                preview: Some(PickerPreview::Text {
+                    text: text.clone(),
+                    language: None,
+                }),
+                ..dynamic_item(&n.to_string(), &format!("item {n}"))
+            })
+            .collect::<Vec<_>>();
+        let mut picker = Picker::builder().structured_items(items).build(&editor);
+        let mut buffer = RenderBuffer::new(80, 24, &Style::default());
+        picker.draw(&mut buffer).unwrap();
+        let layout = picker.layout();
+        let (list, preview) = (layout.results, layout.preview.unwrap().rect);
+
+        picker.handle_event(&mouse(MouseEventKind::ScrollDown, list.x, list.y));
+        assert_eq!(picker.selected_item().as_deref(), Some("3"));
+        picker.handle_event(&mouse(MouseEventKind::ScrollUp, list.x, list.y));
+        assert_eq!(picker.selected_item().as_deref(), Some("0"));
+
+        picker.draw(&mut buffer).unwrap();
+        // Scrolling past the top is not remembered, so the next step moves at once.
+        for _ in 0..5 {
+            picker.handle_event(&mouse(MouseEventKind::ScrollUp, preview.x, preview.y));
+        }
+        assert_eq!(picker.preview_scroll, 0);
+        picker.handle_event(&mouse(MouseEventKind::ScrollDown, preview.x, preview.y));
+        assert_eq!(picker.preview_scroll, WHEEL_ROWS);
+        for _ in 0..200 {
+            picker.handle_event(&mouse(MouseEventKind::ScrollDown, preview.x, preview.y));
+        }
+        assert_eq!(
+            picker.preview_scroll,
+            200 - isize::try_from(preview.height).unwrap()
+        );
+        assert_eq!(picker.selected_item().as_deref(), Some("0"));
     }
 
     #[test]

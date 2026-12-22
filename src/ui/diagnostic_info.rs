@@ -5,7 +5,7 @@ use crate::editor::Editor;
 use crate::ui::AnchoredView;
 use std::path::Path;
 
-use crossterm::event::{Event, KeyCode, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEventKind};
 use textwrap::Options;
 
 use crate::{
@@ -118,29 +118,31 @@ impl Component for DiagnosticInfo {
     fn handle_event(&mut self, event: &Event) -> Option<KeyAction> {
         let redraw = || Some(KeyAction::Single(Action::Refresh));
         match event {
-            Event::Key(key) => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => Some(KeyAction::Single(Action::CloseDialog)),
-                KeyCode::Up | KeyCode::Char('k') => {
+            Event::Key(key) => match (key.code, key.modifiers) {
+                (KeyCode::Esc | KeyCode::Char('q'), _) => {
+                    Some(KeyAction::Single(Action::CloseDialog))
+                }
+                (KeyCode::Up | KeyCode::Char('k'), _) => {
                     self.scroll_by(-1);
                     redraw()
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                (KeyCode::Down | KeyCode::Char('j'), _) => {
                     self.scroll_by(1);
                     redraw()
                 }
-                KeyCode::PageUp => {
+                (KeyCode::PageUp, _) | (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
                     self.scroll_by(-(self.dialog.height.max(1) as isize));
                     redraw()
                 }
-                KeyCode::PageDown => {
+                (KeyCode::PageDown, _) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
                     self.scroll_by(self.dialog.height.max(1) as isize);
                     redraw()
                 }
-                KeyCode::Home | KeyCode::Char('g') => {
+                (KeyCode::Home | KeyCode::Char('g'), _) => {
                     self.scroll = 0;
                     redraw()
                 }
-                KeyCode::End | KeyCode::Char('G') => {
+                (KeyCode::End | KeyCode::Char('G'), _) => {
                     self.scroll = self.max_scroll();
                     redraw()
                 }

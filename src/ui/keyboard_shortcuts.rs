@@ -276,6 +276,8 @@ impl KeyboardShortcuts {
             Event::Key(key) if key.code == KeyCode::Down => self.move_by(1),
             Event::Key(key) if key.code == KeyCode::PageUp => self.move_by(-page),
             Event::Key(key) if key.code == KeyCode::PageDown => self.move_by(page),
+            Event::Key(key) if key.code == KeyCode::Home => self.selected = 0,
+            Event::Key(key) if key.code == KeyCode::End => self.move_by(isize::MAX),
             Event::Key(key) if key.code == KeyCode::Enter => {
                 if self.searching {
                     self.searching = false;
@@ -295,10 +297,17 @@ impl KeyboardShortcuts {
             }
             Event::Key(key)
                 if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && key.code == KeyCode::Char('u') =>
+                    && matches!(key.code, KeyCode::Char('d' | 'u')) =>
             {
-                self.query.clear();
-                self.selected = 0;
+                if key.code == KeyCode::Char('d') {
+                    self.move_by(page);
+                } else if self.query.is_empty() {
+                    self.move_by(-page);
+                } else {
+                    // As in other prompts, Ctrl-u erases a typed query first.
+                    self.query.clear();
+                    self.selected = 0;
+                }
             }
             Event::Key(key)
                 if !key.modifiers.intersects(
@@ -649,5 +658,27 @@ mod tests {
                 .count();
             assert_eq!(markers, 1, "width {width}");
         }
+    }
+
+    #[test]
+    fn paging_keys_move_and_letters_still_search() {
+        let entries = (0..60)
+            .map(|n| ShortcutEntry::new("A", format!("k{n:02}"), format!("Action {n:02}")))
+            .collect();
+        let mut help = KeyboardShortcuts::new("Editor".into(), entries, Vec::new());
+        let ctrl = |c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        help.handle_event(&key(KeyCode::End), 80, 24);
+        assert_eq!(help.selected, help.matching().len() - 1);
+        help.handle_event(&key(KeyCode::Home), 80, 24);
+        assert_eq!(help.selected, 0);
+        help.handle_event(&ctrl('d'), 80, 24);
+        assert!(help.selected > 0);
+        help.handle_event(&ctrl('u'), 80, 24);
+        assert_eq!(help.selected, 0);
+
+        help.handle_event(&key(KeyCode::Char('g')), 80, 24);
+        assert_eq!(help.query, "g");
+        help.handle_event(&ctrl('u'), 80, 24);
+        assert_eq!(help.query, "");
     }
 }

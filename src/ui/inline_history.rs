@@ -461,6 +461,11 @@ impl Component for InlineHistoryPanel {
         Self::action(match key.code {
             KeyCode::Char('j') | KeyCode::Down => HistoryAction::Next,
             KeyCode::Char('k') | KeyCode::Up => HistoryAction::Previous,
+            // `g` already jumps to the annotated code here, so Home reaches the first row.
+            KeyCode::Home => HistoryAction::Select(0),
+            KeyCode::Char('G') | KeyCode::End => {
+                HistoryAction::Select(self.rows.len().checked_sub(1)?)
+            }
             KeyCode::Char('l') | KeyCode::Right => HistoryAction::Expand,
             KeyCode::Char('h') | KeyCode::Left => HistoryAction::Collapse,
             KeyCode::Char('w') => HistoryAction::ToggleWorkspace,
