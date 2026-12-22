@@ -188,6 +188,23 @@ impl Palette {
             Role::Epigraph => &self.epigraph,
         }
     }
+
+    /// Paints the brand roles over a dialog instead of the bare editor.
+    #[must_use]
+    pub fn on_surface(mut self, surface: &Style) -> Self {
+        for style in [
+            &mut self.mark,
+            &mut self.dot,
+            &mut self.muted,
+            &mut self.key,
+            &mut self.text,
+            &mut self.rule,
+            &mut self.epigraph,
+        ] {
+            style.bg = surface.bg;
+        }
+        self
+    }
 }
 
 const FALLBACK_RED: Color = Color::Rgb {

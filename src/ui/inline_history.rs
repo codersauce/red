@@ -11,7 +11,7 @@ pub(crate) use detail::{HistoryBlock, HistoryDetail, HistoryStatus, HistoryTone}
 pub(crate) use render_cache::HistoryRenderCache;
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     spinner_frame, ActionBar, ActionPriority, Component, UiAction, SPINNER_FRAME_INTERVAL_MS,
 };
 use crate::{
@@ -290,15 +290,7 @@ impl Component for InlineHistoryPanel {
         } else {
             self.title.clone()
         };
-        let dialog = Dialog::new(
-            Some(title),
-            0,
-            y,
-            width,
-            height,
-            BorderStyle::Single,
-            SurfaceRole::Dialog,
-        );
+        let dialog = Dialog::new(Some(title), 0, y, width, height, SurfaceRole::Dialog);
         dialog.draw(buffer, &self.theme);
         let list_width = list.width;
         let list_height = list.height;

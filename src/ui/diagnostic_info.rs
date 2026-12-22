@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     view::AnchoredViewport,
     Component,
 };
@@ -62,7 +62,7 @@ impl DiagnosticInfo {
             scroll: 0,
             lines: Vec::new(),
             theme,
-            dialog: Dialog::new(None, 0, 0, 0, 0, BorderStyle::Rounded, SurfaceRole::Dialog),
+            dialog: Dialog::new(None, 0, 0, 0, 0, SurfaceRole::Dialog),
         };
         info.reflow();
         info

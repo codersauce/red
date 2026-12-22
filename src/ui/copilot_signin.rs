@@ -18,7 +18,7 @@ use crate::{
 
 use super::{
     agent_composer::wrap_text,
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     spinner_frame, Component, SPINNER_FRAME_INTERVAL_MS,
 };
 
@@ -79,7 +79,6 @@ impl CopilotSignInDialog {
                 y,
                 width,
                 height,
-                BorderStyle::Single,
                 SurfaceRole::Dialog,
             ),
             model,

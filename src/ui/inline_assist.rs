@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     first_prompt_line, spinner_frame, wrap_text, ActionBar, ActionPriority, Component,
     OverlayLayout, PromptBuffer, UiAction, SPINNER_FRAME_INTERVAL_MS,
 };
@@ -95,7 +95,6 @@ impl InlineAssistPopup {
             y,
             width,
             height,
-            BorderStyle::Rounded,
             SurfaceRole::Dialog,
         );
         Self {

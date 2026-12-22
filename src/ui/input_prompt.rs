@@ -20,7 +20,7 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     first_prompt_line,
     prompt_buffer::PROMPT_MAX_BYTES,
     Component,
@@ -59,15 +59,7 @@ impl InputPrompt {
         let x = view.width.saturating_sub(width + 2) / 2;
         let y = view.height.saturating_sub(3) / 2;
         Self {
-            dialog: Dialog::new(
-                Some(title),
-                x,
-                y,
-                width,
-                1,
-                BorderStyle::Single,
-                SurfaceRole::Dialog,
-            ),
+            dialog: Dialog::new(Some(title), x, y, width, 1, SurfaceRole::Dialog),
             prompt,
             selected,
             masked: false,

@@ -5,7 +5,7 @@ use crossterm::event::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
+    dialog::{Dialog, SurfaceRole},
     geometry::ScreenRect,
     wrap_text, ActionBar, ActionPriority, Component, UiAction,
 };
@@ -258,7 +258,6 @@ impl Component for MessagesPanel {
             y,
             width,
             height,
-            BorderStyle::Single,
             SurfaceRole::Dialog,
         );
         dialog.draw(buffer, &self.theme);
@@ -428,7 +427,7 @@ impl Component for MessagesPanel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         color::Color,
@@ -437,7 +436,7 @@ mod tests {
         },
     };
 
-    fn message_row(
+    pub(in crate::ui) fn message_row(
         center: &mut NotificationCenter,
         summary: String,
         metadata: String,
@@ -670,6 +669,24 @@ mod tests {
             .surface_actions()
             .iter()
             .any(|action| action.id == "cancel"));
+    }
+
+    pub(in crate::ui) fn view(rows: Vec<MessageRow>) -> MessagesView {
+        MessagesView {
+            tasks: false,
+            rows,
+            selected: 0,
+            detail: "preview".into(),
+            scroll: 0,
+            query: String::new(),
+            searching: false,
+            filter: "all",
+            counts: NotificationCounts::default(),
+            can_cancel: false,
+            can_install: false,
+            confirming_install: false,
+            feedback: None,
+        }
     }
 
     #[test]

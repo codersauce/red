@@ -1,4 +1,4 @@
-//! Interior geometry and chrome for dialog and popup frames. Widgets lend their active theme at draw time.
+//! Interior geometry and the shared frame for dialogs and popups. Widgets lend their active theme at draw time.
 
 use crate::{
     theme::{Style, Theme},
@@ -13,31 +13,12 @@ pub struct Dialog {
     header_status: Option<String>,
     actions: Vec<UiAction>,
     action_inset: usize,
-    left_aligned_title: bool,
     pub x: usize,
     pub y: usize,
     pub width: usize,
     pub height: usize,
-    pub border_style: BorderStyle,
     role: SurfaceRole,
     uniform_background: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BorderStyle {
-    Single,
-    Rounded,
-}
-
-impl BorderStyle {
-    /// Returns horizontal, vertical, and the four clockwise frame-corner glyphs.
-    #[must_use]
-    pub(crate) const fn glyphs(self) -> [char; 6] {
-        match self {
-            Self::Single => ['─', '│', '┌', '┐', '└', '┘'],
-            Self::Rounded => ['─', '│', '╭', '╮', '╰', '╯'],
-        }
-    }
 }
 
 /// Selects the theme-owned styles for a shared dialog or popup surface.
@@ -47,6 +28,29 @@ pub(crate) enum SurfaceRole {
     Popup,
 }
 
+/// Paints the one frame shared by every dialog, popup, menu, and coach card.
+///
+/// `style` needs an opaque background. Interior cells are left alone.
+pub(super) fn draw_border(buffer: &mut RenderBuffer, bounds: ScreenRect, style: &Style) {
+    let ScreenRect {
+        x,
+        y,
+        width,
+        height,
+    } = bounds;
+    if width < 2 || height < 2 {
+        return;
+    }
+    let bottom = y + height - 1;
+    let edge = "─".repeat(width - 2);
+    buffer.set_text(x, y, &format!("╭{edge}╮"), style);
+    for row in y + 1..bottom {
+        buffer.set_text(x, row, "│", style);
+        buffer.set_text(x + width - 1, row, "│", style);
+    }
+    buffer.set_text(x, bottom, &format!("╰{edge}╯"), style);
+}
+
 impl Dialog {
     pub fn new(
         title: Option<String>,
@@ -54,7 +58,6 @@ impl Dialog {
         y: usize,
         width: usize,
         height: usize,
-        border_style: BorderStyle,
         role: SurfaceRole,
     ) -> Self {
         Self {
@@ -62,12 +65,10 @@ impl Dialog {
             header_status: None,
             actions: Vec::new(),
             action_inset: 0,
-            left_aligned_title: false,
             x,
             y,
             width,
             height,
-            border_style,
             role,
             uniform_background: false,
         }
@@ -92,13 +93,6 @@ impl Dialog {
             width: self.width.saturating_add(2),
             height: self.height.saturating_add(2),
         }
-    }
-
-    /// Places a modal title inside the left edge of its top border.
-    #[must_use]
-    pub(crate) const fn with_left_aligned_title(mut self) -> Self {
-        self.left_aligned_title = true;
-        self
     }
 
     pub(crate) fn title(&self) -> Option<&str> {
@@ -154,55 +148,7 @@ impl Dialog {
         // Draw the dialog box
         buffer.fill_rect(self.x, self.y, width, height, ' ', &style, theme);
 
-        // Draw the border
-        let [top, left, top_left, top_right, bottom_left, bottom_right] =
-            self.border_style.glyphs();
-        let bottom = top;
-        let right = left;
-
-        buffer.fill_rect(self.x, self.y, width, 1, top, &border_draw_style, theme);
-        buffer.fill_rect(
-            self.x,
-            self.y + height - 1,
-            width,
-            1,
-            bottom,
-            &border_draw_style,
-            theme,
-        );
-        buffer.fill_rect(self.x, self.y, 1, height, left, &border_draw_style, theme);
-        buffer.fill_rect(
-            self.x + width - 1,
-            self.y,
-            1,
-            height,
-            right,
-            &border_draw_style,
-            theme,
-        );
-
-        buffer.set_char(self.x, self.y, top_left, &border_draw_style, theme);
-        buffer.set_char(
-            self.x + width - 1,
-            self.y,
-            top_right,
-            &border_draw_style,
-            theme,
-        );
-        buffer.set_char(
-            self.x,
-            self.y + height - 1,
-            bottom_left,
-            &border_draw_style,
-            theme,
-        );
-        buffer.set_char(
-            self.x + width - 1,
-            self.y + height - 1,
-            bottom_right,
-            &border_draw_style,
-            theme,
-        );
+        draw_border(buffer, bounds, &border_draw_style);
         let inset = 1usize;
         let inner_width = self.width;
 
@@ -214,15 +160,7 @@ impl Dialog {
                 .map_or(0, |status| display_width(status).saturating_add(3));
             let title_width_limit = inner_width.saturating_sub(status_width);
             let title = truncate_display_width(&title, title_width_limit);
-            let title_width = display_width(&title);
-            let cx = if self.left_aligned_title {
-                self.x.saturating_add(inset)
-            } else {
-                self.x
-                    .saturating_add(inset)
-                    .saturating_add(inner_width.saturating_sub(title_width) / 2)
-            };
-            buffer.set_text(cx, self.y, &title, &title_style);
+            buffer.set_text(self.x.saturating_add(inset), self.y, &title, &title_style);
         }
 
         let footer_style = footer_base.with_bg(style.bg);
@@ -269,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn long_title_does_not_underflow_when_centered() {
+    fn long_title_does_not_underflow() {
         let style = Style::default();
         let theme = Theme::default();
         let mut buffer = RenderBuffer::new(10, 4, &style);
@@ -279,19 +217,18 @@ mod tests {
             0,
             3,
             1,
-            BorderStyle::Single,
             SurfaceRole::Dialog,
         );
 
         dialog.draw(&mut buffer, &theme);
 
         let header = rendered_cells(&buffer, 0, 0, 5);
-        assert_eq!(header.first(), Some(&'┌'));
-        assert_eq!(header.last(), Some(&'┐'));
+        assert_eq!(header.first(), Some(&'╭'));
+        assert_eq!(header.last(), Some(&'╮'));
     }
 
     #[test]
-    fn centered_title_and_metadata_preserve_both_corners() {
+    fn title_and_metadata_preserve_both_corners() {
         let style = Style::default();
         let theme = Theme::default();
         let mut buffer = RenderBuffer::new(16, 4, &style);
@@ -301,7 +238,6 @@ mod tests {
             0,
             10,
             1,
-            BorderStyle::Single,
             SurfaceRole::Dialog,
         );
         dialog.set_header_status(Some("12".to_string()));
@@ -309,8 +245,8 @@ mod tests {
         dialog.draw(&mut buffer, &theme);
 
         let header = rendered_cells(&buffer, 0, 0, 12);
-        assert_eq!(header.first(), Some(&'┌'));
-        assert_eq!(header.last(), Some(&'┐'));
+        assert_eq!(header.first(), Some(&'╭'));
+        assert_eq!(header.last(), Some(&'╮'));
         assert!(header.into_iter().collect::<String>().contains(" 12 "));
     }
 
@@ -319,7 +255,7 @@ mod tests {
         let style = Style::default();
         let theme = Theme::default();
         let mut buffer = RenderBuffer::new(8, 4, &style);
-        let dialog = Dialog::new(None, 1, 0, 4, 1, BorderStyle::Rounded, SurfaceRole::Dialog);
+        let dialog = Dialog::new(None, 1, 0, 4, 1, SurfaceRole::Dialog);
 
         dialog.draw(&mut buffer, &theme);
 
@@ -333,15 +269,7 @@ mod tests {
     fn themed_surface_refreshes_every_chrome_style() {
         use crate::color::Color;
 
-        let mut dialog = Dialog::new(
-            Some("A".into()),
-            0,
-            0,
-            8,
-            3,
-            BorderStyle::Single,
-            SurfaceRole::Popup,
-        );
+        let mut dialog = Dialog::new(Some("A".into()), 0, 0, 8, 3, SurfaceRole::Popup);
         dialog.set_header_status(Some("B".into()));
         let mut updated = Theme::default();
         updated.ui_style.popup.fg = Some(Color::Rgb { r: 1, g: 2, b: 3 });
@@ -368,7 +296,7 @@ mod tests {
             buffer.cells[buffer.width + 1].style.fg,
             updated.ui_style.popup.fg
         );
-        assert_eq!(fg('┌'), updated.ui_style.popup_border.fg);
+        assert_eq!(fg('╭'), updated.ui_style.popup_border.fg);
         assert_eq!(fg('A'), updated.ui_style.popup_title.fg);
         assert_eq!(fg('B'), updated.ui_style.muted.fg);
     }
@@ -378,19 +306,11 @@ mod tests {
         let style = Style::default();
         let theme = Theme::default();
         let mut buffer = RenderBuffer::new(12, 4, &style);
-        let dialog = Dialog::new(
-            Some("👋".to_string()),
-            0,
-            0,
-            8,
-            1,
-            BorderStyle::Single,
-            SurfaceRole::Dialog,
-        );
+        let dialog = Dialog::new(Some("👋".to_string()), 0, 0, 8, 1, SurfaceRole::Dialog);
 
         dialog.draw(&mut buffer, &theme);
 
-        assert_eq!(rendered_cells(&buffer, 0, 3, 4), vec![' ', '👋', ' ', ' ']);
+        assert_eq!(rendered_cells(&buffer, 0, 1, 4), vec![' ', '👋', ' ', ' ']);
     }
 
     #[test]
@@ -398,7 +318,7 @@ mod tests {
         let style = Style::default();
         let theme = Theme::default();
         let mut buffer = RenderBuffer::new(32, 5, &style);
-        let mut dialog = Dialog::new(None, 0, 0, 28, 2, BorderStyle::Single, SurfaceRole::Dialog);
+        let mut dialog = Dialog::new(None, 0, 0, 28, 2, SurfaceRole::Dialog);
         dialog.set_actions(vec![
             UiAction::new("select", "Enter", "Select"),
             UiAction::new("close", "Esc", "Close"),
@@ -411,8 +331,8 @@ mod tests {
             .collect::<String>();
         assert!(footer.contains("Enter Select"));
         assert!(footer.contains("Esc Close"));
-        assert_eq!(buffer.cells[3 * buffer.width].c, '└');
-        assert_eq!(buffer.cells[3 * buffer.width + 29].c, '┘');
+        assert_eq!(buffer.cells[3 * buffer.width].c, '╰');
+        assert_eq!(buffer.cells[3 * buffer.width + 29].c, '╯');
     }
 
     #[test]
@@ -420,16 +340,7 @@ mod tests {
         let style = Style::default();
         let theme = Theme::default();
         let mut buffer = RenderBuffer::new(40, 6, &style);
-        let mut dialog = Dialog::new(
-            Some("Themes".to_string()),
-            2,
-            1,
-            30,
-            3,
-            BorderStyle::Single,
-            SurfaceRole::Dialog,
-        )
-        .with_left_aligned_title();
+        let mut dialog = Dialog::new(Some("Themes".to_string()), 2, 1, 30, 3, SurfaceRole::Dialog);
         dialog.set_header_status(Some("133".to_string()));
 
         dialog.draw(&mut buffer, &theme);
@@ -437,8 +348,8 @@ mod tests {
         let header = rendered_cells(&buffer, 1, 2, 32)
             .into_iter()
             .collect::<String>();
-        assert!(header.starts_with("┌ Themes "), "{header:?}");
-        assert!(header.ends_with(" 133 ┐"), "{header:?}");
+        assert!(header.starts_with("╭ Themes "), "{header:?}");
+        assert!(header.ends_with(" 133 ╮"), "{header:?}");
     }
 
     #[test]
@@ -459,7 +370,7 @@ mod tests {
         theme.ui_style.dialog = style;
         theme.ui_style.muted = footer;
         let mut buffer = RenderBuffer::new(30, 5, &Style::default());
-        let mut dialog = Dialog::new(None, 0, 0, 24, 2, BorderStyle::Single, SurfaceRole::Dialog);
+        let mut dialog = Dialog::new(None, 0, 0, 24, 2, SurfaceRole::Dialog);
         dialog.set_actions(vec![UiAction::new("close", "Esc", "Close")]);
 
         dialog.draw(&mut buffer, &theme);
@@ -468,7 +379,7 @@ mod tests {
         assert!(row
             .iter()
             .all(|cell| cell.style.bg == Some(surface_background)));
-        assert_eq!(buffer.cells[3 * buffer.width].c, '└');
-        assert_eq!(buffer.cells[3 * buffer.width + 25].c, '┘');
+        assert_eq!(buffer.cells[3 * buffer.width].c, '╰');
+        assert_eq!(buffer.cells[3 * buffer.width + 25].c, '╯');
     }
 }

@@ -7,6 +7,7 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 
+use super::{dialog::draw_border, ScreenRect};
 use crate::{
     theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
     ui::RenderBuffer,
@@ -898,30 +899,21 @@ impl ActionMenu {
         let x = (buffer.width - width) / 2;
         let y = (buffer.height - height) / 2;
         let palette = SurfacePalette::new(theme, &theme.ui_style.popup);
-        for row in y..y + height {
-            buffer.set_text(x, row, &" ".repeat(width), &palette.surface);
-            buffer.set_text(x, row, "│", &palette.divider);
-            buffer.set_text(x + width - 1, row, "│", &palette.divider);
-        }
-        buffer.set_text(
+        let bounds = ScreenRect {
             x,
             y,
-            &format!("┌{}┐", "─".repeat(width - 2)),
-            &palette.divider,
-        );
-        buffer.set_text(
-            x,
-            y + height - 1,
-            &format!("└{}┘", "─".repeat(width - 2)),
-            &palette.divider,
-        );
+            width,
+            height,
+        };
+        buffer.fill_rect(x, y, width, height, ' ', &palette.surface, theme);
+        draw_border(buffer, bounds, &palette.divider);
         let title = format!(
             " Actions {}/{} ",
             selected.saturating_add(1).min(actions.len()),
             actions.len()
         );
         if display_width(&title) <= width.saturating_sub(4) {
-            buffer.set_text(x + 2, y, &title, &palette.accent);
+            buffer.set_text(x + 1, y, &title, &palette.accent);
         }
         let content_width = width.saturating_sub(4);
         let key_width = key_width.min(content_width);

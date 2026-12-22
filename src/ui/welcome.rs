@@ -16,8 +16,8 @@ use crate::{
 };
 
 use super::{
-    dialog::{BorderStyle, Dialog, SurfaceRole},
-    paint_rich_text, ActionPriority, Component, UiAction,
+    dialog::{draw_border, Dialog, SurfaceRole},
+    paint_rich_text, ActionPriority, Component, ScreenRect, UiAction,
 };
 
 const MAX_WELCOME_WIDTH: usize = 98;
@@ -70,7 +70,6 @@ impl WelcomePanel {
             y,
             width,
             height,
-            BorderStyle::Rounded,
             SurfaceRole::Dialog,
         );
 
@@ -141,7 +140,7 @@ impl WelcomePanel {
     }
 
     fn draw_brand(&self, buffer: &mut RenderBuffer, row: usize) {
-        let palette = splash::palette(&self.theme);
+        let palette = splash::palette(&self.theme).on_surface(&self.theme.ui_style.dialog);
         let mark = "red";
         let width = display_width(mark) + 2;
         let x = self.dialog.x + 1 + self.dialog.width.saturating_sub(width) / 2;
@@ -177,7 +176,7 @@ impl WelcomePanel {
         } else {
             self.theme.ui_style.dialog.clone()
         };
-        let palette = splash::palette(&self.theme);
+        let palette = splash::palette(&self.theme).on_surface(&self.theme.ui_style.dialog);
         let border = if selected {
             palette.style(Role::Key).with_bg(surface.bg)
         } else {
@@ -196,12 +195,13 @@ impl WelcomePanel {
         };
 
         buffer.fill_rect(x, y, width, 5, ' ', &surface, &self.theme);
-        buffer.set_text(x, y, &format!("╭{}╮", "─".repeat(width - 2)), &border);
-        buffer.set_text(x, y + 4, &format!("╰{}╯", "─".repeat(width - 2)), &border);
-        for row in 1..4 {
-            buffer.set_text(x, y + row, "│", &border);
-            buffer.set_text(x + width - 1, y + row, "│", &border);
-        }
+        let bounds = ScreenRect {
+            x,
+            y,
+            width,
+            height: 5,
+        };
+        draw_border(buffer, bounds, &border.with_bg(surface.bg));
         let title_style = Style {
             bold: true,
             ..surface.clone()
@@ -228,12 +228,13 @@ impl WelcomePanel {
     }
 
     fn draw_home(&self, buffer: &mut RenderBuffer) {
-        let palette = splash::palette(&self.theme);
+        let palette = splash::palette(&self.theme).on_surface(&self.theme.ui_style.dialog);
         let tall = self.dialog.height >= 17;
         let brand_row = if tall { 1 } else { 0 };
         self.draw_brand(buffer, brand_row);
         let title = Style {
             bold: true,
+            bg: self.theme.ui_style.dialog.bg,
             ..self.theme.ui_style.dialog_title.clone()
         };
         self.center(
@@ -306,9 +307,10 @@ impl WelcomePanel {
     }
 
     fn draw_release(&self, buffer: &mut RenderBuffer) {
-        let palette = splash::palette(&self.theme);
+        let palette = splash::palette(&self.theme).on_surface(&self.theme.ui_style.dialog);
         let title = Style {
             bold: true,
+            bg: self.theme.ui_style.dialog.bg,
             ..self.theme.ui_style.dialog_title.clone()
         };
         self.center(buffer, 0, "What’s new in Red", &title);
@@ -531,7 +533,6 @@ impl TutorialDemoPanel {
             y,
             width,
             height,
-            BorderStyle::Rounded,
             SurfaceRole::Dialog,
         );
         let actions = match kind {
@@ -555,7 +556,7 @@ impl TutorialDemoPanel {
 impl Component for TutorialDemoPanel {
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
         self.dialog.draw(buffer, &self.theme);
-        let palette = splash::palette(&self.theme);
+        let palette = splash::palette(&self.theme).on_surface(&self.theme.ui_style.dialog);
         let lines = match self.kind {
             TutorialDemoKind::Git => [
                 "  practice/src/prices.rs                         modified",
@@ -650,21 +651,17 @@ pub(crate) fn draw_tutorial_coach(
     let width = buffer.width.saturating_sub(4).min(96);
     let x = buffer.width.saturating_sub(width) / 2;
     let y = buffer.height.saturating_sub(COACH_HEIGHT + 2);
-    let palette = splash::palette(theme);
+    let palette = splash::palette(theme).on_surface(&theme.ui_style.dialog);
     let surface = &theme.ui_style.dialog;
     let border = &theme.ui_style.dialog_border;
     buffer.fill_rect(x, y, width, COACH_HEIGHT, ' ', surface, theme);
-    buffer.set_text(x, y, &format!("╭{}╮", "─".repeat(width - 2)), border);
-    buffer.set_text(
+    let bounds = ScreenRect {
         x,
-        y + COACH_HEIGHT - 1,
-        &format!("╰{}╯", "─".repeat(width - 2)),
-        border,
-    );
-    for row in 1..COACH_HEIGHT - 1 {
-        buffer.set_text(x, y + row, "│", border);
-        buffer.set_text(x + width - 1, y + row, "│", border);
-    }
+        y,
+        width,
+        height: COACH_HEIGHT,
+    };
+    draw_border(buffer, bounds, &border.with_bg(surface.bg));
 
     let progress = tutorial.progress();
     let heading = format!(
