@@ -8,7 +8,9 @@
 
 mod surface;
 mod vscode;
-pub(crate) use surface::{DiffPalette, SurfaceCardColors, SurfaceCardPalette, SurfacePalette};
+pub(crate) use surface::{
+    DiffPalette, SurfaceCardColors, SurfaceCardPalette, SurfacePalette, Tone,
+};
 
 pub(crate) mod layout;
 use std::collections::BTreeMap;

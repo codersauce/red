@@ -12,14 +12,15 @@ use super::{
 use crate::{
     action::{Action, KeyAction},
     keyboard::is_word_backspace,
-    notification::{MessageAction, NotificationCounts, NotificationId},
-    theme::Theme,
+    notification::{MessageAction, NotificationCounts, NotificationId, Severity},
+    theme::{SurfacePalette, Theme},
     ui::RenderBuffer,
     unicode_utils::{fit_display_width, truncate_display_width},
 };
 
 pub(crate) struct MessageRow {
     pub id: NotificationId,
+    pub severity: Severity,
     pub summary: String,
     pub metadata: String,
 }
@@ -270,6 +271,7 @@ impl Component for MessagesPanel {
                 &self.theme.ui_style.muted,
             );
         }
+        let palette = SurfacePalette::new(&self.theme, &self.theme.ui_style.picker_item);
         for (index, row) in self.view.rows.iter().enumerate().skip(first).take(visible) {
             let selected = index == self.view.selected;
             let style = if selected {
@@ -283,9 +285,24 @@ impl Component for MessagesPanel {
                 buffer.set_text(
                     x + 1,
                     row_y,
-                    &fit_display_width(&format!("{marker}{}", row.summary), list.width),
+                    &fit_display_width(
+                        &format!("{marker}{} {}", row.severity.marker(), row.summary),
+                        list.width,
+                    ),
                     style,
                 );
+                // A selection keeps its own foreground so the row stays legible.
+                if !selected {
+                    let mut tone = match row.severity {
+                        Severity::Info => &palette.info,
+                        Severity::Success => &palette.success,
+                        Severity::Warning => &palette.warning,
+                        Severity::Error => &palette.error,
+                    }
+                    .clone();
+                    tone.bg = style.bg;
+                    buffer.set_text(x + 3, row_y, row.severity.marker(), &tone);
+                }
             }
             if row_y + 1 < y + 1 + list.height {
                 buffer.set_text(
@@ -449,6 +466,7 @@ pub(super) mod tests {
             .unwrap();
         MessageRow {
             id,
+            severity: Severity::Info,
             summary,
             metadata,
         }
@@ -687,6 +705,31 @@ pub(super) mod tests {
             confirming_install: false,
             feedback: None,
         }
+    }
+
+    #[test]
+    fn severity_colors_only_unselected_markers() {
+        let theme = Theme::default();
+        let mut center = NotificationCenter::default();
+        let mut rows = vec![
+            message_row(&mut center, "first".into(), "red".into()),
+            message_row(&mut center, "second".into(), "red".into()),
+        ];
+        for row in &mut rows {
+            row.severity = Severity::Error;
+        }
+        let panel = MessagesPanel::new(view(rows), 100, 30, &theme);
+        let mut buffer = RenderBuffer::new(100, 30, &theme.style);
+        panel.draw(&mut buffer).unwrap();
+        let marker = |row: usize| {
+            let cell = &buffer.cells[(panel.layout().unwrap().list.y + row) * 100 + 4];
+            assert_eq!(cell.c, '×');
+            cell.style.clone()
+        };
+        let palette = SurfacePalette::new(&theme, &theme.ui_style.picker_item);
+        assert_eq!(marker(0).fg, theme.ui_style.picker_selected_item.fg);
+        assert_eq!(marker(2).fg, palette.error.fg);
+        assert_eq!(marker(2).bg, theme.ui_style.picker_item.bg);
     }
 
     #[test]

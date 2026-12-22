@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::{
     action::{Action, KeyAction},
     plugin_contract::dialogs::{PickerCallback, PickerHandle},
-    theme::{Style, Theme},
+    theme::{Style, SurfacePalette, Theme},
     ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
@@ -89,6 +89,7 @@ pub struct Confirmation {
     labels: Vec<String>,
     multiline: bool,
     scroll: usize,
+    destructive: bool,
     theme: Theme,
     armed_at: Option<Instant>,
 }
@@ -232,9 +233,17 @@ impl Confirmation {
             labels,
             multiline,
             scroll: 0,
+            destructive: false,
             theme: view.theme.clone(),
             armed_at: None,
         }
+    }
+
+    /// Colors the accept button as an action that loses work.
+    #[must_use]
+    pub(crate) fn destructive(mut self) -> Self {
+        self.destructive = true;
+        self
     }
 
     /// Delays arming, for tests that drive keys immediately.
@@ -414,6 +423,7 @@ impl Component for Confirmation {
             &self.theme.ui_style.picker_selected_item,
             crate::theme::SelectionForegroundPriority::Selection,
         );
+        let palette = SurfacePalette::new(&self.theme, &self.theme.ui_style.dialog);
         let button_y = self.dialog.y + self.dialog.height;
         let mut button_x = self.dialog.x
             + 1
@@ -433,6 +443,8 @@ impl Component for Confirmation {
                 &label,
                 if index == self.selected {
                     &selected
+                } else if self.destructive && index == 0 {
+                    &palette.error
                 } else {
                     &self.theme.ui_style.dialog
                 },
@@ -570,6 +582,23 @@ mod tests {
                         && matches!(event.as_ref(), PickerCallback::Selected(item) if item.id == "accept")
                 )
         ));
+    }
+
+    #[test]
+    fn destructive_confirmation_colors_only_the_action_button() {
+        let view = SurfaceView::test_terminal(80, 20);
+        let build = || {
+            Confirmation::new_callback(&view, "Overwrite?", "file.rs", PickerHandle::from_raw(1))
+        };
+        let accept_style = |confirmation: &Confirmation| {
+            let mut buffer = RenderBuffer::new(80, 20, &Style::default());
+            confirmation.draw(&mut buffer).unwrap();
+            let cell = buffer.cells.iter().find(|cell| cell.c == '[').unwrap();
+            cell.style.clone()
+        };
+        let palette = SurfacePalette::new(view.theme, &view.theme.ui_style.dialog);
+        assert_eq!(accept_style(&build()).fg, view.theme.ui_style.dialog.fg);
+        assert_eq!(accept_style(&build().destructive()).fg, palette.error.fg);
     }
 
     #[test]

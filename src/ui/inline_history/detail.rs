@@ -1,7 +1,6 @@
 //! Structured, read-only History content rendered by the existing Markdown pipeline.
 
 use crate::{
-    color::Color,
     highlighter::Highlighter,
     inline_history::HistoryView,
     theme::{Style, SurfacePalette, Theme},
@@ -43,31 +42,13 @@ impl HistoryStatus {
     }
     fn style(&self, theme: &Theme) -> Style {
         let palette = SurfacePalette::new(theme, &theme.ui_style.dialog);
-        let (key, fallback) = match self.tone {
-            HistoryTone::Muted => return palette.muted,
-            HistoryTone::Info => return palette.accent,
-            HistoryTone::Success => (
-                "gitDecoration.addedResourceForeground",
-                Color::Rgb {
-                    r: 75,
-                    g: 170,
-                    b: 95,
-                },
-            ),
-            HistoryTone::Warning => (
-                "notificationsWarningIcon.foreground",
-                Color::Rgb {
-                    r: 190,
-                    g: 140,
-                    b: 40,
-                },
-            ),
-            HistoryTone::Error => return palette.error,
-        };
-        theme.ensure_text_contrast(&Style {
-            fg: Some(theme.colors.get(key).copied().unwrap_or(fallback)),
-            ..palette.primary
-        })
+        match self.tone {
+            HistoryTone::Muted => palette.muted,
+            HistoryTone::Info => palette.info,
+            HistoryTone::Success => palette.success,
+            HistoryTone::Warning => palette.warning,
+            HistoryTone::Error => palette.error,
+        }
     }
 }
 

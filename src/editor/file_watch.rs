@@ -397,15 +397,20 @@ impl Editor {
             "{file}\n\n{visible_diff}{truncation}\n\nOverwrite replaces the disk version. Keep edits preserves both versions; use :e! to discard your edits or :w <file> to save elsewhere."
         );
         self.release_current_dialog_callbacks(runtime).await;
-        self.current_dialog = Some(Box::new(super::Confirmation::new_actions(
-            self,
-            "File changed on disk",
-            message,
-            "Overwrite",
-            "Keep edits",
-            super::Action::ForceSave,
-            super::Action::Print("Local edits kept; the file on disk was not changed".to_string()),
-        )));
+        self.current_dialog = Some(Box::new(
+            super::Confirmation::new_actions(
+                self,
+                "File changed on disk",
+                message,
+                "Overwrite",
+                "Keep edits",
+                super::Action::ForceSave,
+                super::Action::Print(
+                    "Local edits kept; the file on disk was not changed".to_string(),
+                ),
+            )
+            .destructive(),
+        ));
         true
     }
 

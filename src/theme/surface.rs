@@ -6,6 +6,92 @@ use super::{
     Style, Theme, ThemeMode, MINIMUM_SELECTION_STATE_CONTRAST, MINIMUM_SELECTION_TEXT_CONTRAST,
 };
 
+/// The meaning of a colored marker, message, or control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tone {
+    Success,
+    Warning,
+    Error,
+    Info,
+    Hint,
+}
+
+impl Tone {
+    /// Used when a theme names no color for the tone.
+    const fn fallback(self) -> Color {
+        match self {
+            Self::Success => Color::Rgb {
+                r: 75,
+                g: 170,
+                b: 95,
+            },
+            Self::Warning => Color::Rgb {
+                r: 213,
+                g: 164,
+                b: 88,
+            },
+            Self::Error => Color::Rgb {
+                r: 242,
+                g: 85,
+                b: 90,
+            },
+            Self::Info | Self::Hint => Color::Rgb {
+                r: 90,
+                g: 160,
+                b: 220,
+            },
+        }
+    }
+}
+
+impl Theme {
+    /// The theme's own color for a tone, without contrast repair.
+    pub(crate) fn tone_color(&self, tone: Tone) -> Option<Color> {
+        let keys: &[&str] = match tone {
+            Tone::Success => &[
+                "gitDecoration.addedResourceForeground",
+                "editorGutter.addedBackground",
+                "testing.iconPassed",
+                "terminal.ansiGreen",
+            ],
+            Tone::Warning => &[
+                "editorWarning.foreground",
+                "notificationsWarningIcon.foreground",
+                "list.warningForeground",
+                "terminal.ansiYellow",
+            ],
+            Tone::Error => &[
+                "editorError.foreground",
+                "notificationsErrorIcon.foreground",
+                "errorForeground",
+                "list.errorForeground",
+                "terminal.ansiRed",
+            ],
+            Tone::Info => &[
+                "editorInfo.foreground",
+                "notificationsInfoIcon.foreground",
+                "terminal.ansiBlue",
+            ],
+            Tone::Hint => &[
+                "editorHint.foreground",
+                "editorInlayHint.foreground",
+                "descriptionForeground",
+            ],
+        };
+        keys.iter()
+            .find_map(|key| self.colors.get(*key).copied())
+            .or_else(|| match tone {
+                Tone::Error => self.error_style.as_ref().and_then(|style| style.fg),
+                _ => None,
+            })
+    }
+
+    /// The theme's color for a tone, or Red's default for it.
+    pub(crate) fn tone_color_or_default(&self, tone: Tone) -> Color {
+        self.tone_color(tone).unwrap_or(tone.fallback())
+    }
+}
+
 /// Text roles whose backgrounds always belong to the surrounding surface.
 #[derive(Debug, Clone)]
 pub(crate) struct SurfacePalette {
@@ -14,7 +100,10 @@ pub(crate) struct SurfacePalette {
     pub secondary: Style,
     pub muted: Style,
     pub accent: Style,
+    pub success: Style,
+    pub warning: Style,
     pub error: Style,
+    pub info: Style,
     pub divider: Style,
 }
 
@@ -27,7 +116,10 @@ impl SurfacePalette {
             &mut palette.primary,
             &mut palette.secondary,
             &mut palette.accent,
+            &mut palette.success,
+            &mut palette.warning,
             &mut palette.error,
+            &mut palette.info,
         ] {
             style.bg = Some(background);
             style.fg = style.fg.map(|foreground| {
@@ -71,7 +163,6 @@ impl SurfacePalette {
             ],
             theme.ui_style.popup_title.fg.unwrap_or(primary),
         );
-        let error = color(&["editorError.foreground", "list.errorForeground"], primary);
         let role = |foreground, minimum, bold| Style {
             fg: Some(ensure_minimum_contrast(foreground, background, minimum)),
             bg: Some(background),
@@ -79,13 +170,23 @@ impl SurfacePalette {
             italic: false,
             underline: false,
         };
+        let tone = |tone| {
+            role(
+                theme.tone_color_or_default(tone),
+                MINIMUM_SELECTION_TEXT_CONTRAST,
+                false,
+            )
+        };
         Self {
             surface: surface.with_bg(Some(background)),
             primary: role(primary, MINIMUM_SELECTION_TEXT_CONTRAST, false),
             secondary: role(secondary, MINIMUM_SELECTION_TEXT_CONTRAST, false),
             muted: role(muted, 3.0, false),
             accent: role(accent, MINIMUM_SELECTION_TEXT_CONTRAST, true),
-            error: role(error, MINIMUM_SELECTION_TEXT_CONTRAST, false),
+            success: tone(Tone::Success),
+            warning: tone(Tone::Warning),
+            error: tone(Tone::Error),
+            info: tone(Tone::Info),
             divider: role(muted, 3.0, false),
         }
     }
@@ -296,6 +397,45 @@ fn tint(color: Color, alpha: u8) -> Color {
 mod tests {
     use super::*;
     use crate::color::contrast_ratio;
+
+    #[test]
+    fn tones_stay_distinct_and_legible_in_every_bundled_theme() {
+        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/themes")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            let theme = crate::theme::parse_vscode_theme(path.to_str().unwrap()).unwrap();
+            for surface in [&theme.ui_style.dialog, &theme.ui_style.popup] {
+                let palette = SurfacePalette::new(&theme, surface);
+                let background = palette.surface.bg.unwrap();
+                for style in [
+                    &palette.success,
+                    &palette.warning,
+                    &palette.error,
+                    &palette.info,
+                ] {
+                    let contrast = contrast_ratio(style.fg.unwrap(), background);
+                    assert!(
+                        contrast >= MINIMUM_SELECTION_TEXT_CONTRAST - 0.05,
+                        "{path:?}: {contrast}"
+                    );
+                }
+                assert_ne!(palette.error.fg, palette.success.fg, "{path:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tones_fall_back_when_a_theme_names_no_colors() {
+        let mut theme = Theme::default();
+        theme.colors.clear();
+        assert_eq!(theme.tone_color(Tone::Success), None);
+        assert_eq!(
+            theme.tone_color_or_default(Tone::Success),
+            Tone::Success.fallback()
+        );
+    }
 
     #[test]
     fn surface_cards_keep_overrides_and_text_contrast() {
