@@ -516,8 +516,12 @@ async fn helix_selections_follow_rpc_document_apply() -> Result<()> {
     h.command("RpcEdit").await?;
     h.until(|h| h.marker("started", 1).exists()).await?;
     h.release(1)?;
-    h.until(|h| h.document_screen().contains("plugin-hello"))
-        .await?;
+    // The edit is visible before the command settles, and Red refuses the next
+    // command from a plugin that is still busy.
+    h.until(|h| {
+        h.document_screen().contains("plugin-hello") && !h.core.test_rpc_command_pending("slow")
+    })
+    .await?;
     h.text("cZ").await?;
     h.key(KeyCode::Escape).await?;
     assert!(
