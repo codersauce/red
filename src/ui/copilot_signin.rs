@@ -13,16 +13,14 @@ use crate::{
     action::{Action, KeyAction},
     theme::Theme,
     ui::RenderBuffer,
-    unicode_utils::{display_width, truncate_display_width},
 };
 
 use super::{
-    agent_composer::wrap_text,
-    dialog::{Dialog, SurfaceRole},
-    spinner_frame, Component, SPINNER_FRAME_INTERVAL_MS,
+    confirmation::{choice_controls, ConfirmationLayout},
+    spinner_frame, Component, UiAction, SPINNER_FRAME_INTERVAL_MS,
 };
 
-const BUTTON_GAP: usize = 2;
+const TITLE: &str = "Sign in to GitHub Copilot";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CopilotSignInPhase {
@@ -41,7 +39,7 @@ pub(crate) struct CopilotSignInModel {
 }
 
 pub(crate) struct CopilotSignInDialog {
-    dialog: Dialog,
+    layout: ConfirmationLayout,
     model: Arc<Mutex<CopilotSignInModel>>,
     accept_selected: bool,
     spinner_started: Option<Instant>,
@@ -62,9 +60,6 @@ impl CopilotSignInDialog {
             .lock()
             .map(|model| model.clone())
             .unwrap_or_else(|_| unavailable_model());
-        let (width, height) = dialog_size(view.width, view.height, &snapshot);
-        let x = view.width.saturating_sub(width + 2) / 2;
-        let y = view.height.saturating_sub(height + 2) / 2;
         let spinner_started = model.lock().ok().and_then(|model| {
             matches!(
                 model.phase,
@@ -73,14 +68,7 @@ impl CopilotSignInDialog {
             .then(Instant::now)
         });
         Self {
-            dialog: Dialog::new(
-                Some("Sign in to GitHub Copilot".into()),
-                x,
-                y,
-                width,
-                height,
-                SurfaceRole::Dialog,
-            ),
+            layout: Self::layout(view.width, view.height, &snapshot),
             model,
             accept_selected: true,
             spinner_started,
@@ -162,19 +150,42 @@ impl CopilotSignInDialog {
         KeyAction::Multiple(vec![Action::CopilotDismissSignIn, Action::CloseDialog])
     }
 
+    fn actions(model: &CopilotSignInModel) -> Vec<UiAction> {
+        let (accept, cancel) = Self::labels(model);
+        let mut actions = vec![
+            UiAction::new("accept", "y", accept),
+            UiAction::new("dismiss", "Esc", cancel),
+        ];
+        actions.extend(choice_controls());
+        if matches!(model.phase, CopilotSignInPhase::Ready) {
+            actions.push(UiAction::new("copy", "c", "Copy code"));
+        }
+        actions
+    }
+
+    fn layout(width: usize, height: usize, model: &CopilotSignInModel) -> ConfirmationLayout {
+        ConfirmationLayout::new(
+            width,
+            height,
+            TITLE,
+            &Self::message(model, "⠋"),
+            &[],
+            &Self::actions(model),
+        )
+    }
+
     fn sync_size(&mut self) -> bool {
-        let model = self.snapshot();
-        let (width, height) = dialog_size(self.viewport_width, self.viewport_height, &model);
-        let changed = (self.dialog.width, self.dialog.height) != (width, height);
-        self.dialog.width = width;
-        self.dialog.height = height;
-        self.dialog.x = self.viewport_width.saturating_sub(width + 2) / 2;
-        self.dialog.y = self.viewport_height.saturating_sub(height + 2) / 2;
-        changed
+        let before = self.layout.dialog.bounds();
+        self.layout = Self::layout(self.viewport_width, self.viewport_height, &self.snapshot());
+        self.layout.dialog.bounds() != before
     }
 }
 
 impl Component for CopilotSignInDialog {
+    fn surface_actions(&self) -> Vec<UiAction> {
+        Self::actions(&self.snapshot())
+    }
+
     fn set_theme(&mut self, theme: &Theme) {
         self.theme = theme.clone();
     }
@@ -187,62 +198,28 @@ impl Component for CopilotSignInDialog {
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer, &self.theme);
         let model = self.snapshot();
         let spinner = self
             .spinner_started
             .map(|started| spinner_frame(started.elapsed().as_millis() as u64))
             .unwrap_or_default();
         let message = Self::message(&model, spinner);
-        for (offset, row) in wrap_text(&message, self.dialog.width)
-            .rows
-            .iter()
-            .take(self.dialog.height.saturating_sub(1))
-            .enumerate()
-        {
-            buffer.set_text(
-                self.dialog.x + 1,
-                self.dialog.y + 1 + offset,
-                &truncate_display_width(row, self.dialog.width),
-                &self.theme.ui_style.dialog,
-            );
-        }
-
-        let (accept, cancel) = Self::labels(&model);
-        let accept = format!("[ {accept} ]");
-        let cancel = format!("[ {cancel} ]");
-        let buttons_width = display_width(&accept) + BUTTON_GAP + display_width(&cancel);
-        let button_x = self.dialog.x + 1 + self.dialog.width.saturating_sub(buttons_width) / 2;
-        let button_y = self.dialog.y + self.dialog.height;
-        let selected = self.theme.selected_style(
-            &self.theme.ui_style.dialog,
-            &self.theme.ui_style.picker_selected_item,
-            crate::theme::SelectionForegroundPriority::Selection,
+        self.layout.draw(
+            buffer,
+            &self.theme,
+            &Self::actions(&model),
+            Some(usize::from(!self.accept_selected)),
+            None,
         );
-        buffer.set_text(
-            button_x,
-            button_y,
-            &accept,
-            if self.accept_selected {
-                &selected
-            } else {
-                &self.theme.ui_style.dialog
-            },
-        );
-        buffer.set_text(
-            button_x + display_width(&accept) + BUTTON_GAP,
-            button_y,
-            &cancel,
-            if self.accept_selected {
-                &self.theme.ui_style.dialog
-            } else {
-                &selected
-            },
-        );
+        self.layout.draw_body(buffer, &self.theme, &message, &[], 0);
         Ok(())
     }
 
     fn handle_event(&mut self, event: &Event) -> Option<KeyAction> {
+        if let Some(index) = self.layout.clicked(event) {
+            let key = self.surface_actions().get(index)?.event()?;
+            return self.handle_event(&key);
+        }
         let Event::Key(key) = event else {
             return None;
         };
@@ -301,32 +278,6 @@ fn unavailable_model() -> CopilotSignInModel {
     }
 }
 
-fn dialog_size(
-    viewport_width: usize,
-    viewport_height: usize,
-    model: &CopilotSignInModel,
-) -> (usize, usize) {
-    let message = CopilotSignInDialog::message(model, "⠋");
-    let (accept, cancel) = CopilotSignInDialog::labels(model);
-    let buttons_width = display_width(&format!("[ {accept} ]"))
-        + BUTTON_GAP
-        + display_width(&format!("[ {cancel} ]"));
-    let message_width = message.lines().map(display_width).max().unwrap_or_default();
-    let width = message_width
-        .max(buttons_width)
-        .min(76)
-        .min(viewport_width.saturating_sub(2))
-        .max(1);
-    let height = wrap_text(&message, width)
-        .rows
-        .len()
-        .max(1)
-        .saturating_add(1)
-        .min(viewport_height.saturating_sub(2))
-        .max(2.min(viewport_height.saturating_sub(2)));
-    (width, height)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,14 +304,14 @@ mod tests {
         let mut dialog =
             CopilotSignInDialog::new(&SurfaceView::test_terminal(80, 20), state.clone());
 
-        assert_eq!(dialog.dialog.height, 3);
+        assert_eq!(dialog.layout.body.height, 2);
 
         assert!(matches!(
             dialog.handle_event(&key(KeyCode::Enter)),
             Some(KeyAction::Single(Action::CopilotFinishSignIn(_)))
         ));
         assert_eq!(state.lock().unwrap().phase, CopilotSignInPhase::Waiting);
-        assert_eq!(dialog.dialog.height, 4);
+        assert_eq!(dialog.layout.body.height, 3);
     }
 
     #[test]
@@ -370,7 +321,7 @@ mod tests {
         let mut buffer = RenderBuffer::new(80, 20, &Style::default());
 
         dialog.draw(&mut buffer).unwrap();
-        assert_eq!(dialog.dialog.height, 4);
+        assert_eq!(dialog.layout.body.height, 3);
         let rendered = buffer
             .cells
             .iter()

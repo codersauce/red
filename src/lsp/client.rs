@@ -12,7 +12,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -200,10 +200,29 @@ fn notification_body(req: &NotificationRequest) -> Result<Vec<u8>, serde_json::E
     })
 }
 
+/// Rustup can provide rust-analyzer for a workspace without its proxy being on `PATH`.
+/// Resolve it at launch, so each workspace uses its current toolchain.
+fn launch_program(config: &LanguageServerConfig, workspace_root: &Path) -> PathBuf {
+    const RUST_ANALYZER: &str = "rust-analyzer";
+    let path = config.env.get("PATH").map(String::as_str);
+    if config.command == RUST_ANALYZER
+        && crate::utils::find_executable_with_path(RUST_ANALYZER, path).is_none()
+    {
+        if let Some(component) =
+            crate::rustup::Component::resolve(RUST_ANALYZER, workspace_root, &config.env)
+                .filter(crate::rustup::Component::present)
+        {
+            return component.path;
+        }
+    }
+    PathBuf::from(&config.command)
+}
+
 async fn spawn_lsp_process(
     config: &LanguageServerConfig,
+    workspace_root: &Path,
 ) -> Result<tokio::process::Child, LspError> {
-    let mut command = TokioCommand::new(&config.command);
+    let mut command = TokioCommand::new(launch_program(config, workspace_root));
     command
         .args(&config.args)
         .envs(&config.env)
@@ -309,7 +328,7 @@ impl RealLspClient {
         let _span = crate::perf::PerfSpan::start("lsp:start");
         let mut child = {
             let _span = crate::perf::PerfSpan::start("lsp:spawn_process");
-            spawn_lsp_process(&config).await?
+            spawn_lsp_process(&config, &workspace_root).await?
         };
         let workspace_watcher = match WorkspaceFileWatcher::new(&workspace_root, &config) {
             Ok(watcher) => Some(watcher),
@@ -4143,5 +4162,43 @@ mod test {
         let params = did_open_params("main.py", "print('hello')", "python").unwrap();
         assert_eq!(params["textDocument"]["languageId"], "python");
         assert_eq!(params["textDocument"]["text"], "print('hello')");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rust_analyzer_starts_from_the_toolchain_when_its_proxy_is_not_on_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let executable = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let host = crate::grammar::host_target();
+        std::fs::write(home.path().join("settings.toml"), "").unwrap();
+        let toolchain = home.path().join(format!("toolchains/stable-{host}/bin"));
+        executable(&toolchain.join("rustc"));
+        let proxies = home.path().join("proxies");
+        let config = |command: &str| LanguageServerConfig {
+            command: command.into(),
+            env: HashMap::from([
+                ("PATH".into(), proxies.display().to_string()),
+                ("RUSTUP_HOME".into(), home.path().display().to_string()),
+                ("RUSTUP_TOOLCHAIN".into(), "stable".into()),
+            ]),
+            ..default_language_servers()["rust"].clone()
+        };
+        let program = |command: &str| launch_program(&config(command), home.path());
+
+        // Without the component, the usual "not found" error names the command.
+        assert_eq!(program("rust-analyzer"), Path::new("rust-analyzer"));
+        executable(&toolchain.join("rust-analyzer"));
+        assert_eq!(program("rust-analyzer"), toolchain.join("rust-analyzer"));
+        assert_eq!(program("other-server"), Path::new("other-server"));
+        assert_eq!(program("/x/rust-analyzer"), Path::new("/x/rust-analyzer"));
+        // A command on PATH keeps winning.
+        executable(&proxies.join("rust-analyzer"));
+        assert_eq!(program("rust-analyzer"), Path::new("rust-analyzer"));
     }
 }

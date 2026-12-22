@@ -3,27 +3,24 @@
 use crate::ui::SurfaceSource;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
     action::{Action, KeyAction},
     plugin_contract::dialogs::{PickerCallback, PickerHandle},
-    theme::{Style, SurfacePalette, Theme},
+    theme::{Style, Theme},
     ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
 
 use super::{
-    agent_composer::wrap_text,
     dialog::{Dialog, SurfaceRole},
-    Component, PickerItem,
+    ActionBar, Component, PickerItem, ScreenRect, UiAction,
 };
 
-const BUTTON_GAP: usize = 2;
-/// Widest message shown on one line before a confirmation wraps instead.
-const COMPACT_WIDTH: usize = 60;
+use crate::text_layout::{LayoutOptions, LayoutRow, TextLayout};
 /// A choice dialog that opens unprompted ignores keys this soon after it appears, so
 /// keystrokes meant for the buffer cannot pick an option.
 const CHOICE_ARMING_DELAY: Duration = Duration::from_millis(350);
@@ -70,24 +67,210 @@ enum ConfirmationTarget {
         accept: Box<Action>,
         cancel: Box<Action>,
     },
+    Prompt(Box<[Action; 3]>),
     Choices {
-        actions: Vec<Action>,
-        hotkeys: Vec<Option<char>>,
+        choices: Vec<ConfirmationChoice>,
         /// Option taken by Esc and Ctrl-C.
         cancel: usize,
     },
 }
 
+/// Geometry shared by ordinary confirmations and stateful dialogs such as sign-in.
+/// All measurements and pointer targets are in terminal cells.
+pub(super) struct ConfirmationLayout {
+    pub dialog: Dialog,
+    pub body: ScreenRect,
+    buttons: Vec<ScreenRect>,
+    divider: Option<usize>,
+}
+
+fn wrap_message(message: &str, width: usize) -> Vec<LayoutRow> {
+    let (mut lines, _) = TextLayout::new(message, LayoutOptions::word(width.max(1))).into_parts();
+    // TextLayout reserves a caret row after an exact fit. Read-only text has no caret.
+    if lines.len() > 1
+        && !message.ends_with('\n')
+        && lines.last().is_some_and(|r| r.text.is_empty())
+    {
+        lines.pop();
+    }
+    lines
+}
+
+impl ConfirmationLayout {
+    pub fn new(
+        cols: usize,
+        rows: usize,
+        title: &str,
+        message: &str,
+        extra: &[Vec<ConfirmationSegment>],
+        actions: &[UiAction],
+    ) -> Self {
+        let bar = ActionBar::new(actions);
+        let ideal = bar
+            .wrapped_rects(usize::MAX)
+            .last()
+            .map_or(0, |r| r.x + r.width);
+        let text = message
+            .lines()
+            .map(display_width)
+            .chain(
+                extra
+                    .iter()
+                    .map(|row| row.iter().map(|segment| display_width(&segment.text)).sum()),
+            )
+            .max()
+            .unwrap_or(0);
+        let width = (text.max(ideal).max(display_width(title)) + 4)
+            .min(76)
+            .min(cols.saturating_sub(2));
+        let inset = if width >= 24 { 2 } else { 0 };
+        let content = width - 2 * inset;
+        let lines = wrap_message(message, content).len() + extra.len();
+        let mut buttons = bar.wrapped_rects(content);
+        let footer = buttons.last().map_or(0, |r| r.y + 1);
+        let available = rows.saturating_sub(2);
+        let rule = usize::from(available >= footer + 2);
+        // Leave room for surrounding context on long approval messages.
+        let padding = usize::from(lines <= 4 && available >= footer + rule + lines + 2);
+        let height = (lines + 2 * padding + rule + footer).min(available);
+        let x = cols.saturating_sub(width + 2) / 2;
+        let y = rows.saturating_sub(height + 2) / 2;
+        let body = ScreenRect {
+            x: x + 1 + inset,
+            y: y + 1 + padding,
+            width: content,
+            height: height.saturating_sub(footer + rule + 2 * padding),
+        };
+        let top = y + 1 + height.saturating_sub(footer);
+        if body.height == 0 || body.width < 6 {
+            buttons.clear();
+        }
+        for rect in &mut buttons {
+            rect.x += body.x;
+            rect.y += top;
+        }
+        Self {
+            dialog: Dialog::new(
+                Some(title.to_owned()),
+                x,
+                y,
+                width,
+                height,
+                SurfaceRole::Dialog,
+            )
+            .with_uniform_background(),
+            body,
+            buttons,
+            divider: (rule == 1).then_some(top - 1),
+        }
+    }
+
+    pub fn clicked(&self, event: &Event) -> Option<usize> {
+        let Event::Mouse(mouse) = event else {
+            return None;
+        };
+        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return None;
+        }
+        self.buttons
+            .iter()
+            .position(|rect| rect.contains(mouse.column.into(), mouse.row.into()))
+    }
+
+    pub fn draw(
+        &self,
+        buffer: &mut RenderBuffer,
+        theme: &Theme,
+        actions: &[UiAction],
+        selected: Option<usize>,
+        destructive: Option<usize>,
+    ) {
+        self.dialog.draw(buffer, theme);
+        if self.buttons.is_empty() {
+            buffer.set_text(
+                self.dialog.x + 1,
+                self.dialog.y,
+                &truncate_display_width("Resize or Esc to cancel", self.dialog.width),
+                &theme.ui_style.dialog_title,
+            );
+            return;
+        }
+        let surface = theme
+            .ui_style
+            .dialog
+            .with_concrete_bg(theme.concrete_popup_bg());
+        if let Some(y) = self.divider {
+            let edge = theme.ui_style.dialog_border.with_bg(surface.bg);
+            buffer.set_text(
+                self.dialog.x,
+                y,
+                &format!("├{}┤", "─".repeat(self.dialog.width)),
+                &edge,
+            );
+        }
+        ActionBar::new(actions).render_wrapped(
+            buffer,
+            &self.buttons,
+            theme,
+            &surface,
+            selected,
+            destructive,
+        );
+    }
+
+    pub fn draw_body(
+        &self,
+        buffer: &mut RenderBuffer,
+        theme: &Theme,
+        message: &str,
+        extra: &[Vec<ConfirmationSegment>],
+        scroll: usize,
+    ) {
+        let surface = theme
+            .ui_style
+            .dialog
+            .with_concrete_bg(theme.concrete_popup_bg());
+        let layout = wrap_message(message, self.body.width);
+        for offset in 0..self.body.height {
+            let index = scroll + offset;
+            let y = self.body.y + offset;
+            if let Some(row) = layout.get(index) {
+                buffer.set_text(
+                    self.body.x,
+                    y,
+                    &truncate_display_width(&row.text, self.body.width),
+                    &surface,
+                );
+            } else if let Some(row) = extra.get(index - layout.len()) {
+                let mut x = self.body.x;
+                for segment in row {
+                    let text =
+                        truncate_display_width(&segment.text, self.body.x + self.body.width - x);
+                    let mut style = segment.style.with_bg(surface.bg);
+                    style.fg = style.fg.or(surface.fg);
+                    buffer.set_text(x, y, &text, &style);
+                    x += display_width(&text);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn choice_controls() -> [UiAction; 2] {
+    [
+        UiAction::new("options", "Tab", "Select"),
+        UiAction::new("select", "Enter", "Confirm"),
+    ]
+}
+
 /// A confirmation surface that defaults to the safe option.
 pub struct Confirmation {
-    dialog: Dialog,
+    layout: ConfirmationLayout,
     message: String,
     rows: Vec<Vec<ConfirmationSegment>>,
     selected: usize,
     target: ConfirmationTarget,
-    /// Bracketed button labels, in display order.
-    labels: Vec<String>,
-    multiline: bool,
+    footer: Vec<UiAction>,
     scroll: usize,
     destructive: bool,
     theme: Theme,
@@ -119,18 +302,12 @@ impl Confirmation {
     ) -> Self {
         let accept_label = options.accept_label.as_deref().unwrap_or("Accept");
         let cancel_label = options.cancel_label.as_deref().unwrap_or("Cancel");
-        let message = message.into();
-        // Never clip the target of an action the user is about to approve.
-        let multiline = !options.rows.is_empty()
-            || message.contains('\n')
-            || display_width(&message) > COMPACT_WIDTH;
         Self::with_target(
             host,
             title.into(),
-            message,
-            vec![accept_label.to_string(), cancel_label.to_string()],
+            message.into(),
+            Self::yes_no(accept_label, cancel_label),
             1,
-            multiline,
             options.rows,
             ConfirmationTarget::Callback(callback_handle),
         )
@@ -150,9 +327,8 @@ impl Confirmation {
             host,
             title.into(),
             message.into(),
-            vec![accept_label.into(), cancel_label.into()],
+            Self::yes_no(accept_label, cancel_label),
             1,
-            true,
             Vec::new(),
             ConfirmationTarget::Actions {
                 accept: Box::new(accept),
@@ -176,66 +352,97 @@ impl Confirmation {
             selected < choices.len() && cancel < choices.len(),
             "choice indexes must name an option"
         );
-        let labels = choices
+        let footer = choices
             .iter()
-            .map(|choice| match choice.hotkey {
-                Some(key) => format!("{key} · {}", choice.label),
-                None => choice.label.clone(),
+            .enumerate()
+            .map(|(index, choice)| {
+                let key = if index == cancel {
+                    "Esc".into()
+                } else {
+                    choice.hotkey.map(|c| c.to_string()).unwrap_or_default()
+                };
+                UiAction::new(format!("choice-{index}"), key, &choice.label)
             })
             .collect();
-        let hotkeys = choices.iter().map(|choice| choice.hotkey).collect();
-        let actions = choices.into_iter().map(|choice| choice.action).collect();
-        let mut confirmation = Self::with_target(
+        Self::with_target(
             host,
             title.into(),
             message.into(),
-            labels,
+            footer,
             selected,
-            true,
             Vec::new(),
-            ConfirmationTarget::Choices {
-                actions,
-                hotkeys,
-                cancel,
-            },
-        );
-        confirmation.armed_at = Some(Instant::now() + CHOICE_ARMING_DELAY);
-        confirmation
+            ConfirmationTarget::Choices { choices, cancel },
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn yes_no(accept: impl Into<String>, cancel: impl Into<String>) -> Vec<UiAction> {
+        vec![
+            UiAction::new("accept", "y", accept),
+            UiAction::new("cancel", "Esc", cancel),
+        ]
+    }
+
+    /// Each key always runs its advertised action. There is no movable selection.
+    pub(crate) fn new_prompt(
+        host: &(impl SurfaceSource + ?Sized),
+        title: impl Into<String>,
+        message: impl Into<String>,
+        primary: (&str, Action),
+        cancel: (&str, Action),
+        more: (&str, Action),
+    ) -> Self {
+        let footer = vec![
+            UiAction::new("accept", "Enter", primary.0),
+            UiAction::new("cancel", "Esc", cancel.0),
+            UiAction::new("more", "Tab", more.0),
+        ];
+        Self::with_target(
+            host,
+            title.into(),
+            message.into(),
+            footer,
+            0,
+            Vec::new(),
+            ConfirmationTarget::Prompt(Box::new([primary.1, cancel.1, more.1])),
+        )
+    }
+
     fn with_target(
         host: &(impl SurfaceSource + ?Sized),
         title: String,
         message: String,
-        labels: Vec<String>,
+        mut footer: Vec<UiAction>,
         selected: usize,
-        multiline: bool,
         rows: Vec<Vec<ConfirmationSegment>>,
         target: ConfirmationTarget,
     ) -> Self {
         let view = host.surface_view();
-
-        let labels: Vec<String> = labels
-            .into_iter()
-            .map(|label| format!("[ {label} ]"))
-            .collect();
-        let (width, height) =
-            confirmation_size(view.width, view.height, &message, &labels, multiline, &rows);
-        let x = view.width.saturating_sub(width + 2) / 2;
-        let y = view.height.saturating_sub(height + 2) / 2;
+        let armed_at = matches!(
+            target,
+            ConfirmationTarget::Choices { .. } | ConfirmationTarget::Prompt(_)
+        )
+        .then(|| Instant::now() + CHOICE_ARMING_DELAY);
+        if !matches!(target, ConfirmationTarget::Prompt(_)) {
+            footer.extend(choice_controls());
+        }
         Self {
-            dialog: Dialog::new(Some(title), x, y, width, height, SurfaceRole::Dialog),
+            layout: ConfirmationLayout::new(
+                view.width,
+                view.height,
+                &title,
+                &message,
+                &rows,
+                &footer,
+            ),
             message,
             rows,
             selected,
             target,
-            labels,
-            multiline,
+            footer,
             scroll: 0,
             destructive: false,
             theme: view.theme.clone(),
-            armed_at: None,
+            armed_at,
         }
     }
 
@@ -246,7 +453,7 @@ impl Confirmation {
         self
     }
 
-    /// Delays arming, for tests that drive keys immediately.
+    /// Skip the delay in tests that drive keys immediately.
     #[cfg(test)]
     fn arm_now(&mut self) {
         self.armed_at = None;
@@ -291,77 +498,55 @@ impl Confirmation {
                     cancel.as_ref().clone()
                 },
             ]),
-            ConfirmationTarget::Choices { actions, .. } => {
+            ConfirmationTarget::Choices { choices, .. } => {
+                KeyAction::Multiple(vec![Action::CloseDialog, choices[index].action.clone()])
+            }
+            ConfirmationTarget::Prompt(actions) => {
                 KeyAction::Multiple(vec![Action::CloseDialog, actions[index].clone()])
             }
         }
     }
 
-    fn body_rows(&self) -> Vec<Vec<ConfirmationSegment>> {
-        let mut rows = if self.multiline {
-            wrap_text(&self.message, self.dialog.width)
-                .rows
-                .into_iter()
-                .map(|text| {
-                    vec![ConfirmationSegment {
-                        text,
-                        style: self.theme.ui_style.dialog.clone(),
-                    }]
-                })
-                .collect()
-        } else {
-            vec![vec![ConfirmationSegment {
-                text: truncate_display_width(&self.message, self.dialog.width),
-                style: self.theme.ui_style.dialog.clone(),
-            }]]
-        };
-        rows.extend(self.rows.clone());
-        rows
-    }
-
-    fn body_height(&self) -> usize {
-        self.dialog.height.saturating_sub(1)
-    }
-
     fn max_scroll(&self) -> usize {
-        self.body_rows().len().saturating_sub(self.body_height())
+        (wrap_message(&self.message, self.layout.body.width).len() + self.rows.len())
+            .saturating_sub(self.layout.body.height)
     }
 }
 
 impl Component for Confirmation {
     fn shortcut_context(&self) -> &str {
-        self.dialog.title().unwrap_or("Confirmation")
+        self.layout.dialog.title().unwrap_or("Confirmation")
     }
-    fn surface_actions(&self) -> Vec<super::UiAction> {
-        let mut actions = vec![
-            super::UiAction::new("select", "Enter", "Choose selected option"),
-            super::UiAction::new("cancel", "Esc", &self.labels[self.cancel_index()]),
-        ];
-        match &self.target {
-            ConfirmationTarget::Choices { hotkeys, .. } => {
-                for (index, key) in hotkeys.iter().enumerate() {
-                    if let Some(key) = key {
-                        actions.push(super::UiAction::new(
-                            format!("choice-{index}"),
-                            key.to_string(),
-                            &self.labels[index],
-                        ));
-                    }
-                }
+
+    fn surface_actions(&self) -> Vec<UiAction> {
+        let mut actions = self
+            .footer
+            .iter()
+            .filter(|a| !a.key.is_empty())
+            .cloned()
+            .collect::<Vec<_>>();
+        if !matches!(self.target, ConfirmationTarget::Prompt(_)) {
+            let cancel = self.cancel_index();
+            let alias = match &self.target {
+                ConfirmationTarget::Choices { choices, .. } => choices[cancel].hotkey,
+                _ => Some('n'),
+            };
+            if let Some(key) = alias {
+                actions.push(UiAction::new(
+                    "reject",
+                    key.to_string(),
+                    &self.footer[cancel].label,
+                ));
             }
-            _ => {
-                actions.push(super::UiAction::new("accept", "y", &self.labels[0]));
-                actions.push(super::UiAction::new("reject", "n", &self.labels[1]));
-            }
+            actions.push(
+                UiAction::new("navigate", "← / → / Shift+Tab", "Choose an option")
+                    .with_priority(super::ActionPriority::Reference),
+            );
         }
         actions.push(
-            super::UiAction::new("options", "← / → / Tab / Shift+Tab", "Choose an option")
-                .with_priority(super::ActionPriority::Reference),
-        );
-        actions.push(
-            super::UiAction::new("scroll", "↑ / ↓", "Scroll the message")
+            UiAction::new("scroll", "↑ / ↓", "Scroll the message")
                 .with_priority(super::ActionPriority::Reference)
-                .with_enabled(self.multiline),
+                .with_enabled(self.max_scroll() > 0),
         );
         actions
     }
@@ -369,7 +554,7 @@ impl Component for Confirmation {
     fn picker_handle(&self) -> Option<PickerHandle> {
         match &self.target {
             ConfirmationTarget::Callback(handle) => Some(*handle),
-            ConfirmationTarget::Actions { .. } | ConfirmationTarget::Choices { .. } => None,
+            _ => None,
         }
     }
 
@@ -378,114 +563,85 @@ impl Component for Confirmation {
     }
 
     fn resize(&mut self, viewport_width: usize, viewport_height: usize) -> bool {
-        (self.dialog.width, self.dialog.height) = confirmation_size(
+        self.layout = ConfirmationLayout::new(
             viewport_width,
             viewport_height,
+            self.shortcut_context(),
             &self.message,
-            &self.labels,
-            self.multiline,
             &self.rows,
+            &self.footer,
         );
-        self.dialog.x = viewport_width.saturating_sub(self.dialog.width + 2) / 2;
-        self.dialog.y = viewport_height.saturating_sub(self.dialog.height + 2) / 2;
         self.scroll = self.scroll.min(self.max_scroll());
         true
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        self.dialog.draw(buffer, &self.theme);
-        let rows = self.body_rows();
-        for (offset, row) in rows
-            .iter()
-            .skip(self.scroll)
-            .take(self.body_height())
-            .enumerate()
-        {
-            let mut x = self.dialog.x + 1;
-            let mut remaining = self.dialog.width;
-            for segment in row {
-                if remaining == 0 {
-                    break;
-                }
-                let text = truncate_display_width(&segment.text, remaining);
-                let width = display_width(&text);
-                let mut style = segment.style.clone();
-                style.fg = style.fg.or(self.theme.ui_style.dialog.fg);
-                style.bg = self.theme.ui_style.dialog.bg;
-                buffer.set_text(x, self.dialog.y + 1 + offset, &text, &style);
-                x = x.saturating_add(width);
-                remaining = remaining.saturating_sub(width);
-            }
-        }
-
-        let selected = self.theme.selected_style(
-            &self.theme.ui_style.dialog,
-            &self.theme.ui_style.picker_selected_item,
-            crate::theme::SelectionForegroundPriority::Selection,
+        self.layout.draw(
+            buffer,
+            &self.theme,
+            &self.footer,
+            (!matches!(self.target, ConfirmationTarget::Prompt(_))).then_some(self.selected),
+            self.destructive.then_some(0),
         );
-        let palette = SurfacePalette::new(&self.theme, &self.theme.ui_style.dialog);
-        let button_y = self.dialog.y + self.dialog.height;
-        let mut button_x = self.dialog.x
-            + 1
-            + self
-                .dialog
-                .width
-                .saturating_sub(buttons_width(&self.labels))
-                / 2;
-        for (index, label) in self.labels.iter().enumerate() {
-            let label = truncate_display_width(
-                label,
-                (self.dialog.x + 1 + self.dialog.width).saturating_sub(button_x),
-            );
-            buffer.set_text(
-                button_x,
-                button_y,
-                &label,
-                if index == self.selected {
-                    &selected
-                } else if self.destructive && index == 0 {
-                    &palette.error
-                } else {
-                    &self.theme.ui_style.dialog
-                },
-            );
-            button_x += display_width(&label) + BUTTON_GAP;
-        }
+        self.layout
+            .draw_body(buffer, &self.theme, &self.message, &self.rows, self.scroll);
         Ok(())
     }
 
     fn handle_event(&mut self, event: &Event) -> Option<KeyAction> {
-        let Event::Key(key) = event else {
-            return None;
-        };
-        let last = self.labels.len() - 1;
         let armed = self.armed_at.is_none_or(|at| Instant::now() >= at);
+        if let Some(index) = self.layout.clicked(event) {
+            if let Some(key) = self.footer[index].event() {
+                return self.handle_event(&key);
+            }
+            // Unbound choices (trust, save, allow) need deliberate confirmation.
+            if armed {
+                self.selected = index;
+            }
+            return Some(KeyAction::Single(Action::Refresh));
+        }
+        let Event::Key(key) = event else { return None };
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                 Some(self.terminal_action(self.cancel_index()))
             }
+            _ if self.layout.buttons.is_empty() => None,
+            (KeyCode::Up, _) => {
+                self.scroll = self.scroll.saturating_sub(1);
+                Some(KeyAction::Single(Action::Refresh))
+            }
+            (KeyCode::Down, _) => {
+                self.scroll = self.scroll.saturating_add(1).min(self.max_scroll());
+                Some(KeyAction::Single(Action::Refresh))
+            }
+            _ if matches!(self.target, ConfirmationTarget::Prompt(_)) => {
+                let index = self.footer.iter().position(|action| {
+                    matches!(action.event(),
+                    Some(Event::Key(binding)) if binding.code == key.code)
+                })?;
+                if !armed && key.code == KeyCode::Enter {
+                    return Some(KeyAction::Single(Action::Refresh));
+                }
+                Some(self.terminal_action(index))
+            }
             _ if !armed => Some(KeyAction::Single(Action::Refresh)),
+            (KeyCode::Enter, _) => Some(self.terminal_action(self.selected)),
             (KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Char('k'), _) => {
                 self.selected = self.selected.saturating_sub(1);
                 Some(KeyAction::Single(Action::Refresh))
             }
             (KeyCode::Right | KeyCode::Tab | KeyCode::Char('j') | KeyCode::Char('l'), _) => {
+                let last = match &self.target {
+                    ConfirmationTarget::Choices { choices, .. } => choices.len() - 1,
+                    _ => 1,
+                };
                 self.selected = (self.selected + 1).min(last);
                 Some(KeyAction::Single(Action::Refresh))
             }
-            (KeyCode::Up, _) if self.multiline => {
-                self.scroll = self.scroll.saturating_sub(1);
-                Some(KeyAction::Single(Action::Refresh))
-            }
-            (KeyCode::Down, _) if self.multiline => {
-                self.scroll = self.scroll.saturating_add(1).min(self.max_scroll());
-                Some(KeyAction::Single(Action::Refresh))
-            }
-            (KeyCode::Enter, _) => Some(self.terminal_action(self.selected)),
             (KeyCode::Char(typed), _) => match &self.target {
-                ConfirmationTarget::Choices { hotkeys, .. } => hotkeys
+                ConfirmationTarget::Choices { choices, .. } => choices
                     .iter()
-                    .position(|hotkey| *hotkey == Some(typed))
+                    .position(|choice| choice.hotkey == Some(typed))
                     .map(|index| self.terminal_action(index)),
                 _ => match typed {
                     'y' | 'Y' => Some(self.terminal_action(0)),
@@ -498,60 +654,82 @@ impl Component for Confirmation {
     }
 }
 
-fn buttons_width(labels: &[String]) -> usize {
-    labels
-        .iter()
-        .map(|label| display_width(label))
-        .sum::<usize>()
-        + BUTTON_GAP * labels.len().saturating_sub(1)
-}
-
-fn confirmation_size(
-    viewport_width: usize,
-    viewport_height: usize,
-    message: &str,
-    labels: &[String],
-    multiline: bool,
-    rows: &[Vec<ConfirmationSegment>],
-) -> (usize, usize) {
-    let buttons_width = buttons_width(labels);
-    let message_width = message.lines().map(display_width).max().unwrap_or_default();
-    let rows_width = rows
-        .iter()
-        .map(|row| row.iter().map(|segment| display_width(&segment.text)).sum())
-        .max()
-        .unwrap_or_default();
-    let desired_width = message_width.max(rows_width).max(buttons_width);
-    let max_width = if multiline { 76 } else { COMPACT_WIDTH };
-    let width = desired_width
-        .min(max_width.max(buttons_width))
-        .min(viewport_width.saturating_sub(2))
-        .max(1);
-    if !multiline {
-        return (width, 2.min(viewport_height.saturating_sub(2)));
-    }
-    let body_rows = wrap_text(message, width)
-        .rows
-        .len()
-        .max(1)
-        .saturating_add(rows.len());
-    let height = body_rows
-        .saturating_add(1)
-        .min(viewport_height.saturating_sub(2))
-        .max(2.min(viewport_height.saturating_sub(2)));
-    (width, height)
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::theme::SurfacePalette;
     use crossterm::event::{KeyEvent, KeyModifiers};
 
     use super::*;
     use crate::color::Color;
     use crate::ui::SurfaceView;
 
+    fn screen_text(buffer: &RenderBuffer) -> String {
+        buffer.cells.iter().map(|c| c.c).collect()
+    }
+
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn prompt_keeps_key_styles_hit_areas_and_bindings_together_after_resize() {
+        use crossterm::event::MouseEvent;
+        let view = SurfaceView::test_terminal(80, 20);
+        let mut prompt = Confirmation::new_prompt(
+            &view,
+            "Enable K1 language support?",
+            "Red found k1lsp.\nNothing to download.",
+            ("Use this server", Action::Print("use".into())),
+            ("Not now", Action::Print("skip".into())),
+            ("More options", Action::Print("more".into())),
+        );
+        let click = |r: ScreenRect| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: (r.x + r.width - 1) as u16,
+                row: r.y as u16,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        assert_eq!(
+            prompt.handle_event(&click(prompt.layout.buttons[0])),
+            Some(KeyAction::Single(Action::Refresh))
+        );
+        prompt.arm_now();
+        for width in [80, 32, 72] {
+            prompt.resize(width, 16);
+            let mut buffer = RenderBuffer::new(width, 16, &Style::default());
+            prompt.draw(&mut buffer).unwrap();
+            let screen = screen_text(&buffer);
+            assert!(screen.contains('├') && screen.contains('┤'));
+            assert_eq!(
+                prompt.layout.buttons[0].y == prompt.layout.buttons[2].y,
+                width > 32
+            );
+            prompt.handle_event(&key(KeyCode::Right));
+            for (index, (code, label, result)) in [
+                (KeyCode::Enter, "Enter Use this server", "use"),
+                (KeyCode::Esc, "Esc Not now", "skip"),
+                (KeyCode::Tab, "Tab More options", "more"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert!(screen.contains(label), "{screen}");
+                let bounds = prompt.layout.buttons[index];
+                let start = bounds.y * width + bounds.x;
+                let key_style = &buffer.cells[start].style;
+                let label_style = &buffer.cells[start + bounds.width - 1].style;
+                assert!(key_style.bold && !label_style.bold);
+                assert_eq!(key_style.bg, label_style.bg);
+                let expected = Some(KeyAction::Multiple(vec![
+                    Action::CloseDialog,
+                    Action::Print(result.into()),
+                ]));
+                assert_eq!(prompt.handle_event(&click(bounds)), expected);
+                assert_eq!(prompt.handle_event(&key(code)), expected);
+            }
+        }
     }
 
     #[test]
@@ -590,15 +768,33 @@ mod tests {
         let build = || {
             Confirmation::new_callback(&view, "Overwrite?", "file.rs", PickerHandle::from_raw(1))
         };
-        let accept_style = |confirmation: &Confirmation| {
+        let button_colors = |confirmation: &Confirmation| {
             let mut buffer = RenderBuffer::new(80, 20, &Style::default());
             confirmation.draw(&mut buffer).unwrap();
-            let cell = buffer.cells.iter().find(|cell| cell.c == '[').unwrap();
-            cell.style.clone()
+            let button = |index: usize| {
+                let rect = confirmation.layout.buttons[index];
+                let start = rect.y * 80 + rect.x;
+                (
+                    buffer.cells[start].style.fg,
+                    buffer.cells[start + rect.width - 1].style.fg,
+                )
+            };
+            (button(0), button(1))
         };
-        let palette = SurfacePalette::new(view.theme, &view.theme.ui_style.dialog);
-        assert_eq!(accept_style(&build()).fg, view.theme.ui_style.dialog.fg);
-        assert_eq!(accept_style(&build().destructive()).fg, palette.error.fg);
+        let surface = view
+            .theme
+            .ui_style
+            .dialog
+            .with_concrete_bg(view.theme.concrete_popup_bg());
+        let error = SurfacePalette::new(view.theme, &surface).error.fg;
+        let plain = button_colors(&build());
+        let destructive = button_colors(&build().destructive());
+        assert_ne!(plain.0, (error, error));
+        assert_eq!(destructive.0, (error, error));
+        assert_eq!(destructive.1, plain.1);
+        let mut selected = build().destructive();
+        selected.handle_event(&key(KeyCode::Left));
+        assert_ne!(button_colors(&selected).0, (error, error));
     }
 
     #[test]
@@ -684,14 +880,26 @@ mod tests {
             "navigation stops at the last option"
         );
 
+        let save = confirmation.layout.buttons[1];
+        let click = Event::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: save.x as u16,
+            row: save.y as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(
+            confirmation.handle_event(&click),
+            Some(KeyAction::Single(Action::Refresh))
+        );
+        assert_eq!(confirmation.selected, 1);
+        assert_eq!(
+            confirmation.handle_event(&key(KeyCode::Enter)),
+            chose("save")
+        );
         let mut buffer = RenderBuffer::new(80, 20, &Style::default());
         confirmation.draw(&mut buffer).unwrap();
         let screen: String = buffer.cells.iter().map(|cell| cell.c).collect();
-        for label in [
-            "[ u · Apply, keep unsaved ]",
-            "[ Apply and save ]",
-            "[ n · Don't apply ]",
-        ] {
+        for label in ["u Apply, keep unsaved", "Apply and save", "Esc Don't apply"] {
             assert!(screen.contains(label), "{label} missing");
         }
     }
@@ -702,22 +910,25 @@ mod tests {
         let confirmation = |message: &str| {
             Confirmation::new_callback(&view, "Delete?", message, PickerHandle::from_raw(1))
         };
-        let short = confirmation("feature/short-branch");
-        assert_eq!(short.dialog.height, 2);
-        assert!(short.dialog.width <= COMPACT_WIDTH);
+        assert_eq!(confirmation("feature/short-branch").layout.body.height, 1);
 
+        // Never clip the target of an action the user is about to approve.
         let target = format!("{}/the-actual-target", "nested/".repeat(14));
         let long = confirmation(&target);
         let mut buffer = RenderBuffer::new(80, 20, &Style::default());
         long.draw(&mut buffer).unwrap();
-        let shown = long
-            .body_rows()
-            .iter()
-            .flatten()
-            .map(|segment| segment.text.as_str())
+        let body = long.layout.body;
+        let shown = (body.y..body.y + body.height)
+            .map(|y| {
+                let start = y * 80 + body.x;
+                buffer.cells[start..start + body.width]
+                    .iter()
+                    .map(|cell| cell.c)
+                    .collect::<String>()
+            })
             .collect::<String>();
-        assert_eq!(shown, target);
-        assert!(long.dialog.height > 2);
+        assert_eq!(shown.replace(' ', ""), target);
+        assert!(body.height > 1);
     }
 
     #[test]
@@ -739,8 +950,8 @@ mod tests {
 
         confirmation.draw(&mut buffer).unwrap();
 
-        assert!(confirmation.dialog.height > 2);
-        assert!(confirmation.dialog.width <= 76);
+        assert!(confirmation.layout.dialog.height > 2);
+        assert!(confirmation.layout.dialog.width <= 76);
         assert_eq!(
             confirmation.handle_event(&key(KeyCode::Enter)),
             Some(KeyAction::Multiple(vec![
@@ -820,9 +1031,9 @@ mod tests {
 
         confirmation.draw(&mut buffer).unwrap();
 
-        assert_eq!(confirmation.labels[0], "[ Push ]");
-        assert_eq!(confirmation.labels[1], "[ Back ]");
-        assert!(confirmation.dialog.height > 2);
+        assert_eq!(confirmation.footer[0].label, "Push");
+        assert_eq!(confirmation.footer[1].label, "Back");
+        assert!(confirmation.layout.dialog.height > 2);
         assert!(buffer
             .cells
             .iter()

@@ -1,0 +1,62 @@
+schema_version = 2
+
+[languages.rust]
+default_profile = "analyzer"
+
+[languages.rust.profiles.analyzer]
+primary = "rust-analyzer"
+
+[languages.rust.profiles.glancer]
+primary = "rust-glancer"
+
+[tools.rust-analyzer]
+command = "rust-analyzer"
+args = ["-v"]
+method = "rustup-component"
+component = "rust-analyzer"
+scope = "project-toolchain"
+
+[tools.rust-src]
+method = "rustup-component"
+component = "rust-src"
+scope = "project-toolchain"
+
+[tools.rust-glancer]
+command = "rust-glancer"
+args = ["lsp"]
+requires = ["rust-src"]
+method = "archive"
+version = "0.5.3"
+version_scheme = "semver"
+upstream = { github = "rust-glancer/rust-glancer" }
+instructions = "Rust Glancer needs rust-src for the Rust toolchain active in the project."
+
+[tools.rust-glancer.targets.aarch64-apple-darwin]
+url = "https://github.com/rust-glancer/rust-glancer/releases/download/v0.5.3/rust-glancer-aarch64-apple-darwin.tar.gz"
+sha256 = "f78965aeed1ec2449107b8e3040546e0388edac114db1e56bafdbd9c91aeee04"
+executable = "rust-glancer"
+executable_sha256 = "94ecdb98b0c425e82b35ca14a1de7472385d60e247868c02a7d1aafb407c2d7f"
+
+[tools.rust-glancer.targets.aarch64-unknown-linux-gnu]
+url = "https://github.com/rust-glancer/rust-glancer/releases/download/v0.5.3/rust-glancer-aarch64-unknown-linux-gnu.tar.gz"
+sha256 = "f639d14ea04f6f269c6acc72635cc71d9a57e41562e6e7fc08e527d39877e9fd"
+executable = "rust-glancer"
+executable_sha256 = "0c5ebefa1ef6ec6a74a540e3c0f8b341200f291c70cd0bad2a5d7108bfea883d"
+
+[tools.rust-glancer.targets.x86_64-apple-darwin]
+url = "https://github.com/rust-glancer/rust-glancer/releases/download/v0.5.3/rust-glancer-x86_64-apple-darwin.tar.gz"
+sha256 = "b6db15cb29270af69243fe188349c14ed7bcba1cc5b3fa35aedf6e327f93a0d1"
+executable = "rust-glancer"
+executable_sha256 = "1ecbc4f31b9010ae0c7b9f6624ff90f1872c42196de77930ed71c2f979af8f69"
+
+[tools.rust-glancer.targets.x86_64-pc-windows-msvc]
+url = "https://github.com/rust-glancer/rust-glancer/releases/download/v0.5.3/rust-glancer-x86_64-pc-windows-msvc.tar.gz"
+sha256 = "10051c9e39976bdcc1c32d3aa8834b86e6152041e7fba1eda6f91fae93c940b1"
+executable = "rust-glancer.exe"
+executable_sha256 = "3f397baa4e99831df67af123796f784098cf018f2579af8de16fc0b7002dab91"
+
+[tools.rust-glancer.targets.x86_64-unknown-linux-gnu]
+url = "https://github.com/rust-glancer/rust-glancer/releases/download/v0.5.3/rust-glancer-x86_64-unknown-linux-gnu.tar.gz"
+sha256 = "9b17cbfec5143d36540339d6dfcfaf935ae4b061fa4ecdcc6188f1f0db1633d9"
+executable = "rust-glancer"
+executable_sha256 = "a96ba411a84b852e58623a4362073a9894de46ed60b9246b42afaf9b11efec99"

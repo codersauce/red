@@ -85,8 +85,10 @@ pub mod native;
 #[cfg(test)]
 mod navigation_perf_tests;
 mod notifications;
+mod pack_tools;
 mod package_actions;
 mod rust_analyzer_recovery;
+mod server_setup;
 use crate::perf;
 use crate::workspace_access::{
     agent_context_path_is_ignored, agent_context_path_is_sensitive, ensure_agent_writable_path,
@@ -364,21 +366,6 @@ async fn apply_plugin_manager_operation(
                 restart_plugins: installed.restart_required(),
             })
         }
-        "update" => {
-            let installed = manager.update(&id).await?;
-            Ok(PluginManagerOperationOutcome {
-                message: if installed.has_native_grammars {
-                    format!(
-                        "Updated {} to {}. Approve its current native grammars before loading them.",
-                        installed.name, installed.version
-                    )
-                } else {
-                    format!("Updated {} to {}.", installed.name, installed.version)
-                },
-                reload_languages: installed.has_languages && !installed.has_native_grammars,
-                restart_plugins: installed.restart_required(),
-            })
-        }
         "remove" => {
             let installed = manager
                 .installed(&id)?
@@ -564,6 +551,12 @@ fn plugin_manager_items(
     items.extend(installed_custom_items);
     items.extend(available_items);
     items.extend(unavailable_items);
+    items.push(plugin_manager_action_item(
+        "tools:builtin-rust".to_string(),
+        "Rust",
+        "Built in · Language tools",
+        "Language",
+    ));
     items.push(PickerItem {
         id: "custom-source".to_string(),
         icon: None,
@@ -658,7 +651,7 @@ fn catalog_package_action_status(package: &plugin::catalog::CatalogPackage) -> S
     let missing = package
         .requirements
         .iter()
-        .filter(|requirement| !command_available(&requirement.command))
+        .filter(|requirement| crate::utils::find_executable(&requirement.command).is_none())
         .map(|requirement| {
             format!(
                 "{} {}",
@@ -672,7 +665,7 @@ fn catalog_package_action_status(package: &plugin::catalog::CatalogPackage) -> S
         })
         .collect::<Vec<_>>();
     let readiness = if missing.is_empty() {
-        "Tools ready".to_string()
+        "No missing commands".to_string()
     } else {
         format!("Missing {}", missing.join(", "))
     };
@@ -826,22 +819,6 @@ fn installed_from_catalog(
     )
 }
 
-fn command_available(command: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|directory| {
-        let candidate = directory.join(command);
-        #[cfg(windows)]
-        let executable = candidate.is_file()
-            || ["exe", "cmd", "bat"]
-                .iter()
-                .any(|extension| candidate.with_extension(extension).is_file());
-        #[cfg(not(windows))]
-        let executable = candidate.is_file();
-        executable
-    })
-}
 const MACRO_MAX_REPLAY_DEPTH: usize = 20;
 const MACRO_MAX_REPLAY_EVENTS: usize = 10_000;
 const MIN_EDITOR_WINDOW_WIDTH: usize = 10;
@@ -1775,6 +1752,7 @@ pub struct Editor {
     /// Last successfully fetched curated package catalog used by the manager picker.
     plugin_catalog: BTreeMap<plugin::package::PluginId, plugin::catalog::CatalogPackage>,
     plugin_catalog_url: String,
+    pack_tools: pack_tools::Dialogs,
 
     /// Lazily spawned native companions owned by installed plugins.
     companion_manager: Arc<tokio::sync::Mutex<plugin::companion::CompanionManager>>,
@@ -2075,6 +2053,7 @@ pub struct Editor {
     update: update::UpdateState,
     message_browser: Option<notifications::MessageBrowser>,
     rust_analyzer_recovery: rust_analyzer_recovery::Recovery,
+    server_setup: server_setup::Hints,
     notification_presentation: notifications::NotificationPresentation,
     notification_frame_candidate: Option<notifications::NotificationExposureKey>,
     notification_exposure: Option<notifications::NotificationExposure>,
@@ -2187,7 +2166,8 @@ pub struct Editor {
 /// editor, Husk runtime, LSP client, Codex task, buffers, and render state in the server
 /// process while replaceable clients only send normalized input and paint rows.
 pub struct DetachedEditorCore {
-    editor: Editor,
+    /// Boxed because the session futures hold this owner by value at every level.
+    editor: Box<Editor>,
     client_clipboard: crate::clipboard::ClientClipboard,
     runtime: Runtime,
     render_buffer: RenderBuffer,
@@ -2245,7 +2225,7 @@ impl DetachedEditorCore {
         let serialized_render_generation = editor.render_generation;
         let serialized_width = render_buffer.width;
         Ok(Self {
-            editor,
+            editor: Box::new(editor),
             client_clipboard,
             runtime,
             render_buffer,
@@ -3371,17 +3351,6 @@ impl Editor {
         let indentation = IndentationRules::new(&loaded.config);
         let previous_routing = crate::lsp::LspManager::new(self.config.lsp.clone());
         let updated_routing = crate::lsp::LspManager::new(loaded.config.lsp.clone());
-        let changed_servers = self
-            .config
-            .lsp
-            .servers
-            .keys()
-            .chain(loaded.config.lsp.servers.keys())
-            .filter(|name| {
-                self.config.lsp.servers.get(*name) != loaded.config.lsp.servers.get(*name)
-            })
-            .cloned()
-            .collect::<HashSet<_>>();
         // A server which never started has no open document in the manager yet.
         let retry = self
             .buffer_manager
@@ -3445,11 +3414,8 @@ impl Editor {
                     .map(|document| crate::lsp::manager::client_key(&document))
                     .filter(|source| {
                         !current_sources.contains(source)
-                            || changed_servers.iter().any(|server| {
-                                source
-                                    .strip_prefix(server.as_str())
-                                    .is_some_and(|root| root.starts_with(':'))
-                            })
+                            || crate::lsp::manager::launch_config(&self.config.lsp, source)
+                                != crate::lsp::manager::launch_config(&loaded.config.lsp, source)
                     })
                     .collect::<Vec<_>>();
                 reopened.push((uri.clone(), route_changed, removed_sources));
@@ -3478,6 +3444,8 @@ impl Editor {
         self.config.languages = loaded.config.languages;
         self.config.filetypes = loaded.config.filetypes;
         self.config.package_language_ids = loaded.config.package_language_ids;
+        self.config.package_tools = loaded.config.package_tools;
+        self.server_setup = Default::default();
         self.buffer_manager.filetypes = Default::default();
         self.config.lsp = loaded.config.lsp;
         self.mark_diagnostic_cache_dirty();
@@ -3863,6 +3831,7 @@ impl Editor {
             pending_git_status: HashMap::new(),
             plugin_catalog: BTreeMap::new(),
             plugin_catalog_url: plugin::catalog::catalog_url(),
+            pack_tools: Default::default(),
             companion_manager: Arc::new(tokio::sync::Mutex::new(
                 plugin::companion::CompanionManager::new(Config::config_dir()),
             )),
@@ -3978,6 +3947,7 @@ impl Editor {
             update: update::UpdateState::default(),
             message_browser: None,
             rust_analyzer_recovery: Default::default(),
+            server_setup: Default::default(),
             notification_presentation: notifications::NotificationPresentation::default(),
             notification_frame_candidate: None,
             notification_exposure: None,
@@ -9838,6 +9808,9 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         let _span = perf::PerfSpan::start("editor:background");
+        if self.poll_pack_work().await {
+            self.render(buffer)?;
+        }
         if self.poll_rust_analyzer_install().await {
             self.render(buffer)?;
         }
@@ -14345,7 +14318,7 @@ impl Editor {
                 None
             }
             InboundMessage::StartupFailure { key, message } => {
-                self.report_issue(format!("lsp:{key}"), message.clone());
+                self.report_lsp_startup_failure(key, message);
                 None
             }
             InboundMessage::ClientFailure { source, error } => {
@@ -14468,6 +14441,12 @@ impl Editor {
             }
         }
         if let Some(action) = self.inline_completion_click(ev) {
+            return Ok(Some(action));
+        }
+        if let Some(action) = self.server_setup_click(ev) {
+            self.waiting_key_action = None;
+            self.waiting_command = None;
+            self.clear_keymap_hints();
             return Ok(Some(action));
         }
         if !self.has_term()
@@ -16011,6 +15990,18 @@ impl Editor {
             return vec![Action::SetSyntax(syntax.to_string())];
         }
 
+        if name == "LspSetup" {
+            return vec![Action::PluginManagerSelect(format!(
+                "setup:{}",
+                arguments.trim()
+            ))];
+        }
+        if matches!(name, "LspStatus" | "LspInstall" | "LspUpdate") {
+            return vec![Action::PluginManagerSelect(format!(
+                "servers:{}",
+                arguments.trim()
+            ))];
+        }
         if name == "languages" {
             return if arguments.trim() == "reload" {
                 vec![Action::ReloadLanguages]
@@ -20027,6 +20018,8 @@ impl Editor {
             | Action::PluginManagerTrustConfirmed { .. }
             | Action::PluginManagerCatalogInstall { .. }
             | Action::PluginManagerInstall(..)
+            | Action::PackageDecision(..)
+            | Action::LanguageTool(..)
             | Action::PluginManagerAction(..)
             | Action::PluginManagerFinished { .. } => {
                 *add_to_history = false;
@@ -21574,7 +21567,7 @@ impl Editor {
                     self.render(buffer)?;
                 }
                 Action::ReloadLanguages => {
-                    match self.reload_languages().await {
+                    match Box::pin(self.reload_languages()).await {
                         Ok(count) => {
                             self.set_legacy_message(Some(format!(
                                 "reloaded {count} configured language{}",
@@ -32328,9 +32321,10 @@ mod test {
         assert_eq!(items[0].id, "catalog:go-language");
         assert_eq!(items[0].label, "Go language support");
         assert!(items[0].annotation.as_deref().unwrap().contains("Official"));
-        assert_eq!(items[1].id, "custom-source");
-        assert_eq!(items[1].label, "+ Add custom source…");
-        assert!(items[1].annotation.is_none());
+        assert_eq!(items[1].id, "tools:builtin-rust");
+        assert_eq!(items[2].id, "custom-source");
+        assert_eq!(items[2].label, "+ Add custom source…");
+        assert!(items[2].annotation.is_none());
         assert!(items.iter().all(|item| item.preview.is_none()));
         assert!(items.iter().all(|item| item.detail.is_none()));
         assert!(plugin_manager_filter_score(&items[0], "gopls").is_some());
@@ -32559,7 +32553,8 @@ mod test {
             .as_deref()
             .unwrap()
             .contains("Custom v9.0.0 installed"));
-        assert_eq!(items[2].id, "custom-source");
+        assert_eq!(items[2].id, "tools:builtin-rust");
+        assert_eq!(items[3].id, "custom-source");
     }
 
     fn drain_plugin_requests() {

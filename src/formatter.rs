@@ -59,6 +59,18 @@ pub fn resolve_command(command: &str, workspace: &Path) -> Option<PathBuf> {
         return executable_candidate(&candidate);
     }
 
+    project_command(command, workspace).or_else(|| {
+        env::var_os("PATH")
+            .into_iter()
+            .flat_map(|path| env::split_paths(&path).collect::<Vec<_>>())
+            .find_map(|directory| executable_candidate(&directory.join(command)))
+    })
+}
+
+pub(crate) fn project_command(command: &str, workspace: &Path) -> Option<PathBuf> {
+    if Path::new(command).components().count() != 1 {
+        return None;
+    }
     for directory in [
         workspace.join("node_modules/.bin"),
         workspace.join(".venv/bin"),
@@ -70,10 +82,7 @@ pub fn resolve_command(command: &str, workspace: &Path) -> Option<PathBuf> {
         }
     }
 
-    env::var_os("PATH")
-        .into_iter()
-        .flat_map(|path| env::split_paths(&path).collect::<Vec<_>>())
-        .find_map(|directory| executable_candidate(&directory.join(command)))
+    None
 }
 
 fn executable_candidate(path: &Path) -> Option<PathBuf> {

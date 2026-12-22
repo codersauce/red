@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{dialog::draw_border, RowStyles, ScreenRect, ROW_PREFIX_WIDTH};
 use crate::{
-    theme::{Style, SurfacePalette, Theme},
+    theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme},
     ui::RenderBuffer,
     unicode_utils::{display_width, truncate_display_width},
 };
@@ -309,6 +309,8 @@ pub struct ActionBar<'a> {
     status: Option<&'a str>,
     context: Option<&'a str>,
     shortcut_help: bool,
+    accent_keys: bool,
+    destructive: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +329,8 @@ impl<'a> ActionBar<'a> {
             status: None,
             context: None,
             shortcut_help: true,
+            accent_keys: false,
+            destructive: false,
         }
     }
 
@@ -356,6 +360,74 @@ impl<'a> ActionBar<'a> {
     pub const fn without_shortcut_help(mut self) -> Self {
         self.shortcut_help = false;
         self
+    }
+
+    /// Confirmation footers keep every decision visible. Wrap between actions
+    /// and share the exact painted cells with pointer hit testing.
+    pub(super) fn wrapped_rects(&self, width: usize) -> Vec<super::ScreenRect> {
+        let mut x = 0;
+        let mut y = 0;
+        self.actions
+            .iter()
+            .map(|action| {
+                let size = action_width(action, false).min(width);
+                if x > 0 && x + size > width {
+                    x = 0;
+                    y += 1;
+                }
+                let rect = super::ScreenRect {
+                    x,
+                    y,
+                    width: size,
+                    height: 1,
+                };
+                x += size + 3;
+                rect
+            })
+            .collect()
+    }
+
+    pub(super) fn render_wrapped(
+        &self,
+        buffer: &mut RenderBuffer,
+        rects: &[super::ScreenRect],
+        theme: &Theme,
+        surface: &Style,
+        selected: Option<usize>,
+        destructive: Option<usize>,
+    ) {
+        let focus = theme.selected_style(
+            surface,
+            &theme.ui_style.picker_selected_item,
+            SelectionForegroundPriority::Selection,
+        );
+        for (index, (action, rect)) in self.actions.iter().zip(rects).enumerate() {
+            let mut item = action.clone();
+            if action_width(action, false) > rect.width {
+                let space = display_width(&item.key) + usize::from(!item.key.is_empty());
+                item.label = crate::unicode_utils::truncate_display_width_with_marker(
+                    &item.label,
+                    rect.width.saturating_sub(space),
+                    "…",
+                    crate::unicode_utils::TruncationSide::Right,
+                );
+            }
+            let mut bar = ActionBar::new(std::slice::from_ref(&item)).without_shortcut_help();
+            bar.accent_keys = true;
+            bar.destructive = destructive == Some(index) && selected != Some(index);
+            bar.render(
+                buffer,
+                rect.x,
+                rect.y,
+                rect.width,
+                theme,
+                if selected == Some(index) {
+                    &focus
+                } else {
+                    surface
+                },
+            );
+        }
     }
 
     /// Calculates complete action fragments for the supplied display-cell width.
@@ -646,6 +718,11 @@ impl<'a> ActionBar<'a> {
             }
             let style = match span.role {
                 ActionBarRole::Mode => palette.accent.clone(),
+                ActionBarRole::Key | ActionBarRole::Label if self.destructive => {
+                    palette.error.clone()
+                }
+                ActionBarRole::Key if self.accent_keys => palette.accent.clone(),
+                ActionBarRole::Label if self.accent_keys => palette.primary.clone(),
                 ActionBarRole::Key | ActionBarRole::Overflow => Style {
                     bold: true,
                     ..palette.secondary.clone()

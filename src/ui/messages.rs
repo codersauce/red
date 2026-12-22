@@ -38,6 +38,7 @@ pub(crate) struct MessagesView {
     pub counts: NotificationCounts,
     pub can_cancel: bool,
     pub can_install: bool,
+    pub has_pack_tools: bool,
     pub confirming_install: bool,
     pub feedback: Option<String>,
 }
@@ -218,6 +219,9 @@ impl Component for MessagesPanel {
         }
         if self.view.can_install {
             actions.insert(0, essential("install", "i", "install and retry"));
+        }
+        if self.view.has_pack_tools {
+            actions.insert(0, essential("tools", "i", "language tools"));
         }
         if self.view.can_cancel {
             actions.insert(0, essential("cancel", "Ctrl+c", "cancel command"));
@@ -429,7 +433,9 @@ impl Component for MessagesPanel {
             KeyCode::Char('f') => MessageAction::CycleFilter,
             KeyCode::Enter | KeyCode::Char('d') => MessageAction::Acknowledge,
             KeyCode::Char('D') if self.view.tasks => MessageAction::ClearInactive,
-            KeyCode::Char('i') if self.view.can_install => MessageAction::Install,
+            KeyCode::Char('i') if self.view.can_install || self.view.has_pack_tools => {
+                MessageAction::Install
+            }
             KeyCode::Char('y') => MessageAction::Copy,
             KeyCode::PageDown => MessageAction::ScrollDown,
             KeyCode::PageUp => MessageAction::ScrollUp,
@@ -505,6 +511,7 @@ pub(super) mod tests {
                 counts: NotificationCounts::default(),
                 can_cancel: false,
                 can_install: false,
+                has_pack_tools: false,
                 confirming_install: false,
                 feedback: None,
             },
@@ -613,6 +620,7 @@ pub(super) mod tests {
                 counts: NotificationCounts::default(),
                 can_cancel: false,
                 can_install: false,
+                has_pack_tools: false,
                 confirming_install: false,
                 feedback: None,
             },
@@ -661,6 +669,7 @@ pub(super) mod tests {
                 counts: NotificationCounts::default(),
                 can_cancel: false,
                 can_install: false,
+                has_pack_tools: false,
                 confirming_install: false,
                 feedback: None,
             },
@@ -698,6 +707,7 @@ pub(super) mod tests {
             counts: NotificationCounts::default(),
             can_cancel: false,
             can_install: false,
+            has_pack_tools: false,
             confirming_install: false,
             feedback: None,
         }
@@ -760,6 +770,7 @@ pub(super) mod tests {
                     counts: NotificationCounts::default(),
                     can_cancel: false,
                     can_install: false,
+                    has_pack_tools: false,
                     confirming_install: false,
                     feedback: None,
                 },

@@ -210,12 +210,64 @@ pub struct LanguageArgs {
 pub enum LanguageCommand {
     /// Explain the detected filetype and available highlighter without opening the editor.
     Detect(LanguageDetectArgs),
+    /// Inspect optional language servers and formatters, or change a selected tool.
+    Tools(LanguageToolsArgs),
     /// Approve the exact current bytes of a native grammar path or language id.
     Trust(LanguageTrustArgs),
     /// Revoke the current approval associated with a native grammar path or id.
     Untrust(LanguageTrustArgs),
     /// Check portable indentation fixtures using the effective language configuration.
     CheckIndent(LanguageIndentArgs),
+}
+
+#[derive(Debug, ClapArgs)]
+#[command(group(clap::ArgGroup::new("change").args(["install", "update", "locate", "forget", "rollback"])))]
+#[command(group(clap::ArgGroup::new("mutation").multiple(true).args(["install", "update", "locate", "forget", "rollback", "profile"])))]
+pub struct LanguageToolsArgs {
+    /// Language ID, for example k1.
+    pub language: Option<String>,
+    /// Use this file's project to inspect or save a project-specific selection.
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+    /// Select one kind of tool.
+    #[arg(long, value_parser = ["lsp", "formatter"])]
+    pub role: Option<String>,
+    /// Print a JSON array of tool reports.
+    #[arg(long)]
+    pub json: bool,
+    /// Choose an LSP profile and review its prerequisites.
+    #[arg(long, requires = "language", conflicts_with_all = ["locate", "forget", "rollback"])]
+    pub profile: Option<String>,
+    /// Select an optional prerequisite or companion. Repeat for more than one.
+    #[arg(long, requires = "profile", value_name = "ID")]
+    pub optional: Vec<String>,
+    /// Deselect all optional components of the chosen profile.
+    #[arg(long, requires = "profile", conflicts_with = "optional")]
+    pub no_optional: bool,
+    /// Query the supplier for the latest stable release.
+    #[arg(long, conflicts_with = "mutation")]
+    pub check_updates: bool,
+    /// Install an isolated copy of the version recommended by the pack.
+    #[arg(long, requires = "language")]
+    pub install: bool,
+    /// Upgrade to the version recommended by the pack.
+    #[arg(long, requires = "language")]
+    pub update: bool,
+    /// Select the newest compatible release offered by the pack.
+    #[arg(long, requires = "change", conflicts_with_all = ["locate", "forget", "rollback"])]
+    pub latest_compatible: bool,
+    /// Use an existing executable, including one outside PATH.
+    #[arg(long, value_name = "PATH", requires = "language")]
+    pub locate: Option<PathBuf>,
+    /// Remove the saved selection without deleting the executable.
+    #[arg(long, requires = "language")]
+    pub forget: bool,
+    /// Restore the previous selection.
+    #[arg(long, requires = "language")]
+    pub rollback: bool,
+    /// Authorize this tool change without prompting.
+    #[arg(long, requires = "mutation")]
+    pub yes: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -288,9 +340,12 @@ pub struct PluginInstallArgs {
     /// Override the official catalog URL for this catalog installation.
     #[arg(long, value_name = "URL", requires = "catalog")]
     pub catalog_url: Option<String>,
-    /// Explicitly approve the current verified native grammars shipped by the package.
+    /// Approve verified native grammars (default in an interactive terminal).
     #[arg(long)]
     pub trust_native_grammars: bool,
+    /// Skip native grammar approval even in an interactive terminal.
+    #[arg(long, conflicts_with = "trust_native_grammars")]
+    pub no_trust_native_grammars: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -311,6 +366,9 @@ pub struct PluginUpdateArgs {
     /// Explicitly approve the updated bytes of package-provided native grammars.
     #[arg(long)]
     pub trust_native_grammars: bool,
+    /// Skip native grammar approval even in an interactive terminal.
+    #[arg(long, conflicts_with = "trust_native_grammars")]
+    pub no_trust_native_grammars: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -585,6 +643,67 @@ mod tests {
                 command: LanguageCommand::Trust(LanguageTrustArgs { language_or_path }),
             })) if language_or_path == "css"
         ));
+    }
+
+    #[test]
+    fn tool_changes_require_a_single_explicit_action() {
+        let parse = |flags: &[&str]| {
+            Args::try_parse_from(
+                ["red", "language", "tools"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+        };
+        assert!(parse(&["--json"]).is_ok());
+        assert!(parse(&["k1", "--update", "--latest-compatible", "--yes"]).is_ok());
+        assert!(parse(&[
+            "php",
+            "--file",
+            "src/a.php",
+            "--role",
+            "formatter",
+            "--locate",
+            "/bin/tool"
+        ])
+        .is_ok());
+        assert!(parse(&["rust", "--profile", "glancer", "--yes"]).is_ok());
+        assert!(parse(&[
+            "ts",
+            "--profile",
+            "web",
+            "--optional",
+            "eslint",
+            "--optional",
+            "extra",
+            "--update",
+            "--latest-compatible"
+        ])
+        .is_ok());
+        assert!(parse(&["rust", "--profile", "off", "--no-optional"]).is_ok());
+        assert!(parse(&[
+            "rust",
+            "--profile",
+            "off",
+            "--optional",
+            "a",
+            "--no-optional"
+        ])
+        .is_err());
+        assert!(parse(&["rust", "--profile", "glancer", "--locate", "/bin/tool"]).is_err());
+        assert!(parse(&["rust", "--optional", "extra"]).is_err());
+        assert!(parse(&["--profile", "off"]).is_err());
+        assert!(parse(&["k1", "--install", "--forget"]).is_err());
+        assert!(parse(&["k1", "--yes"]).is_err());
+        assert!(parse(&["--update"]).is_err());
+        assert!(Args::try_parse_from([
+            "red",
+            "plugin",
+            "install",
+            "owner/pack",
+            "--no-trust-native-grammars",
+            "--trust-native-grammars"
+        ])
+        .is_err());
     }
 
     #[test]

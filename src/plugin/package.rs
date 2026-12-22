@@ -225,6 +225,7 @@ pub struct InstalledPlugin {
 
 /// Manifest and root from one validated, enabled and compatible installation.
 pub struct ActivePackage {
+    pub source: PluginInstallSource,
     pub root: PathBuf,
     pub manifest: PluginPackageManifest,
 }
@@ -649,6 +650,86 @@ struct PreparedInstallation {
     stage: tempfile::TempDir,
     source: PluginInstallSource,
     grammars: Vec<StagedArtifact>,
+    digests: Option<BTreeMap<String, String>>,
+}
+
+impl PreparedInstallation {
+    // Local downloads have not replaced the previous files yet. Snapshot the
+    // staged bytes and compare the final paths again during atomic approval.
+    fn capture_digests(&mut self) -> Result<&BTreeMap<String, String>> {
+        if self.digests.is_none() {
+            let root = self
+                .local_root
+                .as_deref()
+                .unwrap_or_else(|| self.stage.path());
+            let mut digests = BTreeMap::new();
+            for (id, path) in package_grammar_paths(&self.manifest, root) {
+                let staged = self.grammars.iter().find(|g| g.destination == path);
+                let digest = GrammarTrustStore::path_digest(
+                    staged.map_or(path.as_path(), |g| g.file.as_ref()),
+                )?;
+                if let Some(expected) = self.manifest.languages[&id]
+                    .grammar
+                    .as_ref()
+                    .filter(|grammar| grammar.path.is_none())
+                    .and_then(|grammar| grammar.targets.get(host_target()))
+                    .and_then(|target| target.sha256.as_ref())
+                {
+                    anyhow::ensure!(
+                        digest.eq_ignore_ascii_case(expected),
+                        "grammar checksum mismatch for `{id}`"
+                    );
+                }
+                digests.insert(id, digest);
+            }
+            self.digests = Some(digests);
+        }
+        Ok(self.digests.as_ref().expect("captured digests"))
+    }
+}
+
+/// A staged install or update. Dropping it discards the pending download.
+pub struct PackageReview {
+    prepared: PreparedInstallation,
+    previous: Option<PluginInstallRecord>,
+    pub grammar_count: usize,
+    pub changed: bool,
+    pub preserve_unapproved: bool,
+}
+
+impl PackageReview {
+    pub fn title(&self) -> String {
+        let package = &self.prepared.manifest.plugin;
+        format!("{} v{}", package.id, package.version)
+    }
+
+    pub fn source(&self) -> String {
+        match &self.prepared.source {
+            PluginInstallSource::Path { path } => path.display().to_string(),
+            PluginInstallSource::GitHub {
+                repository,
+                requested_version,
+            } => {
+                format!(
+                    "{}@{}",
+                    repository,
+                    requested_version.as_deref().unwrap_or("HEAD")
+                )
+            }
+            PluginInstallSource::Catalog { catalog_url, .. } => catalog_url.clone(),
+        }
+    }
+
+    pub fn is_update(&self) -> bool {
+        self.previous.is_some()
+    }
+
+    pub fn approval_notice(&self) -> String {
+        let count = self.grammar_count;
+        let suffix = if count == 1 { "" } else { "s" };
+        let changed = if self.changed { "updated " } else { "" };
+        format!("Approve {count} {changed}grammar{suffix}. Native code runs inside Red.")
+    }
 }
 
 impl PluginPackageManager {
@@ -719,6 +800,7 @@ impl PluginPackageManager {
             stage,
             source: PluginInstallSource::Path { path: source },
             grammars,
+            digests: None,
         })
     }
 
@@ -788,6 +870,7 @@ impl PluginPackageManager {
                 requested_version: requested_version.map(str::to_string),
             },
             grammars,
+            digests: None,
         })
     }
 
@@ -894,6 +977,7 @@ impl PluginPackageManager {
                 artifact_sha256: artifact.sha256.clone(),
             },
             grammars,
+            digests: Some(artifact.grammars.clone()),
         })
     }
 
@@ -913,16 +997,20 @@ impl PluginPackageManager {
     /// fallible operation, after loading the final installed package.
     fn activate(
         &self,
-        prepared: PreparedInstallation,
+        mut prepared: PreparedInstallation,
         trust_native_grammars: bool,
         expected: Option<PluginInstallRecord>,
     ) -> Result<InstalledPlugin> {
+        if trust_native_grammars {
+            prepared.capture_digests()?;
+        }
         let PreparedInstallation {
             local_root,
             manifest,
             stage,
             source,
             grammars,
+            digests,
         } = prepared;
         let staging = stage.path();
         // Different config roots can install the same local checkout. Hold
@@ -981,7 +1069,11 @@ impl PluginPackageManager {
                 "plugin manifest changed during installation"
             );
             if trust_native_grammars {
-                self.approve_package_grammars(&current, &plugin.package_root)?;
+                self.approve_exact(
+                    &plugin,
+                    &current,
+                    digests.as_ref().expect("captured digests"),
+                )?;
             }
             Ok(plugin)
         })
@@ -1020,12 +1112,13 @@ impl PluginPackageManager {
             })
             .map(|(plugin, manifest)| ActivePackage {
                 root: plugin.package_root,
+                source: plugin.source,
                 manifest,
             })
             .collect())
     }
 
-    fn inventory(&self) -> Result<Vec<(InstalledPlugin, PluginPackageManifest)>> {
+    pub(crate) fn inventory(&self) -> Result<Vec<(InstalledPlugin, PluginPackageManifest)>> {
         let mut plugins = Vec::new();
         let directory = self.packages_dir();
         if !directory.is_dir() {
@@ -1059,7 +1152,7 @@ impl PluginPackageManager {
         Ok(self
             .active_packages()?
             .into_iter()
-            .filter_map(|ActivePackage { root, manifest }| {
+            .filter_map(|ActivePackage { root, manifest, .. }| {
                 manifest
                     .husk_entry(&root)
                     .map(|entry| (manifest.plugin.id, entry))
@@ -1154,25 +1247,35 @@ impl PluginPackageManager {
     ) -> Result<()> {
         self.mutate(|_| {
             let (installed, manifest) = self.require_package(id)?;
-            let paths = package_grammar_paths(&manifest, &installed.package_root);
-            let current_languages = paths.keys().cloned().collect::<BTreeSet<_>>();
-            let confirmed_languages = expected_digests.keys().cloned().collect::<BTreeSet<_>>();
-            anyhow::ensure!(
-                current_languages == confirmed_languages,
-                "native grammar set for plugin `{id}` changed since confirmation"
-            );
-            let exact_paths = paths
-                .into_iter()
-                .map(|(language, path)| {
-                    let digest = expected_digests
-                        .get(&language)
-                        .expect("confirmed grammar language was checked")
-                        .clone();
-                    (path, digest)
-                })
-                .collect::<Vec<_>>();
-            GrammarTrustStore::new(&self.config_dir).trust_paths_exact(&exact_paths)
+            self.approve_exact(&installed, &manifest, expected_digests)
         })
+    }
+
+    fn approve_exact(
+        &self,
+        installed: &InstalledPlugin,
+        manifest: &PluginPackageManifest,
+        expected_digests: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let id = &installed.id;
+        let paths = package_grammar_paths(manifest, &installed.package_root);
+        let current_languages = paths.keys().cloned().collect::<BTreeSet<_>>();
+        let confirmed_languages = expected_digests.keys().cloned().collect::<BTreeSet<_>>();
+        anyhow::ensure!(
+            current_languages == confirmed_languages,
+            "native grammar set for plugin `{id}` changed since confirmation"
+        );
+        let exact_paths = paths
+            .into_iter()
+            .map(|(language, path)| {
+                let digest = expected_digests
+                    .get(&language)
+                    .expect("confirmed grammar language was checked")
+                    .clone();
+                (path, digest)
+            })
+            .collect::<Vec<_>>();
+        GrammarTrustStore::new(&self.config_dir).trust_paths_exact(&exact_paths)
     }
 
     /// Updates an installed package from its retained source.
@@ -1187,22 +1290,87 @@ impl PluginPackageManager {
         trust_native_grammars: bool,
     ) -> Result<InstalledPlugin> {
         let old = self.require_record(id)?;
-        let prepared = match &old.source {
-            PluginInstallSource::Path { path } => self.prepare_path(path).await?,
+        let prepared = self.prepare_update(&old).await?;
+        self.activate(prepared, trust_native_grammars, Some(old))
+    }
+
+    async fn prepare_update(&self, old: &PluginInstallRecord) -> Result<PreparedInstallation> {
+        match &old.source {
+            PluginInstallSource::Path { path } => self.prepare_path(path).await,
             PluginInstallSource::GitHub {
                 repository,
                 requested_version,
             } => {
                 self.prepare_github(repository, requested_version.as_deref())
-                    .await?
+                    .await
             }
             PluginInstallSource::Catalog {
                 catalog_url,
                 package,
                 ..
-            } => self.prepare_catalog(catalog_url, package).await?,
-        };
-        self.activate(prepared, trust_native_grammars, Some(old))
+            } => self.prepare_catalog(catalog_url, package).await,
+        }
+    }
+
+    pub async fn review_path(&self, path: &Path) -> Result<PackageReview> {
+        self.review(self.prepare_path(path).await?, None)
+    }
+
+    pub async fn review_github(
+        &self,
+        repository: &str,
+        version: Option<&str>,
+    ) -> Result<PackageReview> {
+        self.review(self.prepare_github(repository, version).await?, None)
+    }
+
+    pub async fn review_catalog(&self, url: &str, id: &PluginId) -> Result<PackageReview> {
+        self.review(self.prepare_catalog(url, id).await?, None)
+    }
+
+    pub async fn review_update(&self, id: &PluginId) -> Result<PackageReview> {
+        let old = self.require_record(id)?;
+        self.review(self.prepare_update(&old).await?, Some(old))
+    }
+
+    fn review(
+        &self,
+        mut prepared: PreparedInstallation,
+        previous: Option<PluginInstallRecord>,
+    ) -> Result<PackageReview> {
+        let digests = prepared.capture_digests()?;
+        let grammar_count = digests.len();
+        let mut changed = false;
+        let mut preserve_unapproved = false;
+        if let Some(old) = &previous {
+            let (_, manifest) = self.require_package(&old.id)?;
+            let store = GrammarTrustStore::new(&self.config_dir);
+            let paths = package_grammar_paths(&manifest, &old.package_root);
+            changed = !paths.keys().eq(digests.keys());
+            for (id, path) in paths {
+                if let Some(approved) = store.last_approval(&path)? {
+                    if !digests
+                        .get(&id)
+                        .is_some_and(|next| approved.eq_ignore_ascii_case(next))
+                    {
+                        changed = true;
+                    }
+                } else {
+                    preserve_unapproved = true;
+                }
+            }
+        }
+        Ok(PackageReview {
+            prepared,
+            previous,
+            grammar_count,
+            changed,
+            preserve_unapproved,
+        })
+    }
+
+    pub fn activate_review(&self, review: PackageReview, trust: bool) -> Result<InstalledPlugin> {
+        self.activate(review.prepared, trust, review.previous)
     }
 
     /// Updates every enabled installed package.
@@ -2625,6 +2793,7 @@ symbol = "tree_sitter_buildspec"
                         requested_version: None,
                     },
                     grammars: Vec::new(),
+                    digests: None,
                 },
                 true,
                 None,
@@ -2662,6 +2831,7 @@ symbol = "tree_sitter_buildspec"
                         requested_version: None,
                     },
                     grammars: Vec::new(),
+                    digests: None,
                 },
                 true,
                 None,
@@ -3081,6 +3251,63 @@ builtin = "rust"
         assert_eq!(
             python.grammar.as_ref().unwrap().builtin.as_deref(),
             Some("rust")
+        );
+    }
+
+    #[tokio::test]
+    async fn reviewed_install_rolls_back_if_any_local_grammar_changes() {
+        let config = tempfile::tempdir().unwrap();
+        let package = tempfile::tempdir().unwrap();
+        write_native_language_package(package.path(), "build-languages", b"first");
+        let path = package.path().join(PLUGIN_MANIFEST_FILE);
+        let mut manifest = fs::read_to_string(&path).unwrap();
+        manifest.push_str(
+            r#"
+[languages.helper.grammar]
+path = "grammars/helper.so"
+symbol = "tree_sitter_helper"
+"#,
+        );
+        fs::write(path, manifest).unwrap();
+        let helper = package.path().join("grammars/helper.so");
+        fs::write(&helper, b"second").unwrap();
+        let manager = PluginPackageManager::new(config.path());
+        let review = manager.review_path(package.path()).await.unwrap();
+        assert_eq!(review.grammar_count, 2);
+        fs::write(&helper, b"replaced before activation").unwrap();
+        let error = manager.activate_review(review, true).unwrap_err();
+        assert!(error.to_string().contains("changed since confirmation"));
+        assert!(manager.list().unwrap().is_empty());
+        assert!(!config.path().join("trusted-grammars.json").exists());
+    }
+
+    #[tokio::test]
+    async fn reviewed_update_preserves_previously_declined_and_revoked_approvals() {
+        let config = tempfile::tempdir().unwrap();
+        let package = tempfile::tempdir().unwrap();
+        write_native_language_package(package.path(), "build-languages", b"first");
+        let manager = PluginPackageManager::new(config.path());
+        let plugin = manager.install_path(package.path()).await.unwrap();
+        let review = manager.review_update(&plugin.id).await.unwrap();
+        assert!(review.preserve_unapproved);
+        manager.activate_review(review, true).unwrap();
+        let review = manager.review_update(&plugin.id).await.unwrap();
+        assert!(!review.preserve_unapproved);
+        assert!(!review.changed);
+        let store = GrammarTrustStore::new(config.path());
+        let grammar = package.path().join("grammars/buildspec.so");
+        fs::write(&grammar, b"new local build").unwrap();
+        let review = manager.review_update(&plugin.id).await.unwrap();
+        assert!(review.changed);
+        manager.activate_review(review, true).unwrap();
+        assert!(store.is_approved(&grammar).unwrap());
+        store.revoke_path(&grammar).unwrap();
+        assert!(
+            manager
+                .review_update(&plugin.id)
+                .await
+                .unwrap()
+                .preserve_unapproved
         );
     }
 

@@ -8,6 +8,50 @@ use crate::{
     ui::{MessageRow, MessagesPanel, MessagesView},
 };
 
+fn pack_for_message(config: &Config, record: &Notification) -> Option<(String, bool)> {
+    use crate::notification::NotificationKey;
+    if record.is_dismissed() || record.source != NotificationSource::Editor {
+        return None;
+    }
+    let NotificationKey::Text(key) = record.key.as_ref()? else {
+        return None;
+    };
+    pack_for_issue(config, key)
+}
+
+fn pack_for_issue(config: &Config, key: &str) -> Option<(String, bool)> {
+    let (kind, name) = key.split_once(':')?;
+    if kind == "lsp" && name.starts_with("rust:") {
+        return Some(("rust".into(), true));
+    }
+    let mut matches = config.package_language_ids.iter().filter(|id| {
+        let Some(spec) = config.languages.get(*id) else {
+            return false;
+        };
+        match kind {
+            "lsp" => spec.lsp.as_ref().is_some_and(|server| {
+                name.strip_prefix(server.server.as_deref().unwrap_or(id.as_str()))
+                    .is_some_and(|suffix| suffix.starts_with(':'))
+            }),
+            "formatter" => spec
+                .formatter
+                .as_ref()
+                .is_some_and(|tool| tool.name == name),
+            _ => false,
+        }
+    });
+    let id = matches.next()?;
+    // A shared formatter can have different plugins for each language.
+    Some((
+        if matches.next().is_none() {
+            id.clone()
+        } else {
+            String::new()
+        },
+        kind == "lsp",
+    ))
+}
+
 #[derive(Clone, Copy, Default)]
 enum MessageFilter {
     #[default]
@@ -194,16 +238,39 @@ impl Editor {
     /// Publish only an unresolved condition with a concrete remedy. Producers own
     /// its stable key and must resolve it when that condition no longer applies.
     pub(super) fn report_issue(&mut self, key: String, message: String) {
-        let notice = Notice::new(NotificationSource::Editor, Severity::Error, &message)
+        self.report_issue_details(key, &message, &message);
+    }
+
+    /// Keep the remedy visible in narrow terminals and the full failure in :messages.
+    pub(super) fn report_lsp_startup_failure(&mut self, server_key: &str, details: &str) {
+        if self.offer_server_hint(server_key, details) {
+            return;
+        }
+        let key = format!("lsp:{server_key}");
+        let Some((language, true)) = pack_for_issue(&self.config, &key) else {
+            self.report_issue_details(key, details, details);
+            return;
+        };
+        let command = crate::lsp::manager::launch_config(&self.config.lsp, server_key)
+            .and_then(|s| std::path::Path::new(&s.command).file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Language server");
+        let remedy = format!(":LspStatus {language}");
+        let summary = format!("{} · {command} unavailable", remedy.trim_end());
+        self.report_issue_details(key, &summary, details);
+    }
+
+    fn report_issue_details(&mut self, key: String, message: &str, details: &str) {
+        let notice = Notice::new(NotificationSource::Editor, Severity::Error, message)
             .with_key(key)
-            .with_details(&message);
+            .with_details(details);
         if let Err(error) = self.publish_notification(notice) {
             log!("could not retain issue: {error}");
-            self.notification_fallback = Some(message.clone());
+            self.notification_fallback = Some(message.to_owned());
         } else {
             self.notification_fallback = None;
         }
-        self.set_notification_message(Severity::Error, Some(message));
+        self.set_notification_message(Severity::Error, Some(message.to_owned()));
     }
 
     pub(super) fn resolve_issue(&mut self, source: &NotificationSource, key: &str) {
@@ -714,8 +781,15 @@ impl Editor {
                 detail.push_str(&format!("\n\n{}\n\ny copies the command. After a manual install, run :languages reload.", offer.command()));
             }
         }
+        let has_pack_tools = offer.is_none()
+            && browser
+                .selected
+                .and_then(|id| self.notifications.get(id))
+                .and_then(|record| pack_for_message(&self.config, record))
+                .is_some();
         let view = MessagesView {
             can_install,
+            has_pack_tools,
             confirming_install: browser.confirming_install.is_some(),
             tasks: browser.tasks,
             rows,
@@ -810,6 +884,24 @@ impl Editor {
                 browser.scroll = 0;
             }
             MessageAction::Install => {
+                if offer.is_none() {
+                    if let Some((group, lsp)) = browser
+                        .selected
+                        .and_then(|id| self.notifications.get(id))
+                        .and_then(|record| pack_for_message(&self.config, record))
+                    {
+                        let setup = browser
+                            .selected
+                            .is_some_and(|id| self.server_setup.contains(id));
+                        self.close_messages();
+                        if setup {
+                            self.setup_language_server(&group);
+                        } else {
+                            self.inspect_pack_tools(&group, lsp);
+                        }
+                        return;
+                    }
+                }
                 browser.confirming_install = offer.cloned();
                 browser.scroll = 0;
             }
@@ -901,6 +993,66 @@ mod tests {
             relative_notice_age(now - Duration::from_secs(3 * 24 * 60 * 60), now).as_deref(),
             Some("3d ago")
         );
+    }
+
+    #[test]
+    fn language_tool_actions_resolve_the_failed_pack_server() {
+        let mut editor = editor(100, 24);
+        let runtime = Runtime::new();
+        for name in ["LspStatus", "LspInstall", "LspUpdate"] {
+            assert_eq!(
+                editor.handle_command(&format!("{name} k1"), &runtime),
+                vec![Action::PluginManagerSelect("servers:k1".into())]
+            );
+        }
+        assert_eq!(
+            editor.handle_command("LspSetup k1", &runtime),
+            vec![Action::PluginManagerSelect("setup:k1".into())]
+        );
+        assert_eq!(
+            editor.handle_command("LspSetup", &runtime),
+            vec![Action::PluginManagerSelect("setup:".into())]
+        );
+        editor.config.languages.insert(
+            "k1".into(),
+            crate::config::LanguageConfig {
+                lsp: Some(crate::config::LanguageLspConfig {
+                    command: Some("k1lsp".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        editor.config.package_language_ids.insert("k1".into());
+        let mut server = editor.config.lsp.servers["rust"].clone();
+        server.command = "k1lsp".into();
+        server.env.insert("PATH".into(), String::new());
+        editor.config.lsp.servers.insert("k1".into(), server);
+        let failure = "k1 failed to start k1lsp: No such file or directory. Workspace: /project";
+        editor.report_lsp_startup_failure("k1:/project", failure);
+        assert!(editor.notifications.primary(Instant::now()).is_none());
+        assert!(editor
+            .notifications
+            .records()
+            .any(|n| n.content.details.as_deref() == Some(failure)
+                && n.content.summary.starts_with(":LspSetup k1")));
+        editor.open_messages();
+        let event = Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        let dialog = editor.current_dialog.as_mut().unwrap();
+        assert!(matches!(
+            dialog.handle_event(&event),
+            Some(KeyAction::Single(Action::MessageHistory(
+                MessageAction::Install
+            )))
+        ));
+        editor.config.package_language_ids.clear();
+        editor.refresh_message_browser();
+        assert!(editor
+            .current_dialog
+            .as_mut()
+            .unwrap()
+            .handle_event(&event)
+            .is_none());
     }
 
     #[test]

@@ -31,6 +31,32 @@ use crate::{
     undo::TextRange,
 };
 
+/// Transient tool-picker choices. They cannot authorize changes via a mapping.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolChoice {
+    Select(usize),
+    Advanced,
+    DismissSetup,
+    ChooseCandidate,
+    UseCandidate(usize),
+    ReviewMissing,
+    ProjectScope(bool),
+    Profiles,
+    Profile(usize),
+    Optional(usize),
+    ProfileMenu,
+    ReviewProfile { update: bool, latest: bool },
+    Details,
+    Check,
+    Locate,
+    Path(String),
+    Install(bool),
+    Forget,
+    Rollback,
+    Apply,
+    Back,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 /// Semantic editor operation produced by keymaps, commands, UI, or plugins.
 ///
@@ -758,18 +784,27 @@ pub enum Action {
         package: Box<CatalogPackage>,
     },
     PluginManagerTrustConsent(String),
+    #[serde(skip)]
     PluginManagerTrustConfirmed {
         package: String,
         digests: BTreeMap<String, String>,
     },
+    #[serde(skip)]
     PluginManagerCatalogInstall {
         catalog_url: String,
         package: Box<CatalogPackage>,
         trust_native_grammars: bool,
     },
     PluginManagerInstall(String),
+    /// Decisions are only accepted from the editor dialog that offered them.
+    #[serde(skip)]
+    PackageDecision(u64, Option<bool>),
+    #[serde(skip)]
+    LanguageTool(u64, ToolChoice),
     PluginManagerAction(String),
     PluginManagerFinished {
+        #[serde(default)]
+        package: Option<String>,
         message: String,
         reload_languages: bool,
         restart_plugins: bool,

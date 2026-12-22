@@ -5,7 +5,22 @@ Rust language server focused on low memory usage and reusing an index across
 editor restarts. Red supports it as an opt-in alternative; rust-analyzer remains
 the default.
 
-## Install
+## Select the built-in Glancer profile
+
+Run `:LspStatus rust` and open **Profiles and prerequisites**. Select
+**glancer** to review the server and the project's `rust-src` component
+together. You can also review the selection from the terminal.
+
+```sh
+red language tools rust --file src/main.rs --profile glancer
+```
+
+Explicit user settings take precedence. If you already launch
+`rust-glancer lsp`, Red can help with missing prerequisites and keeps your
+server options. See [language profiles](LANGUAGES.md#choose-a-language-profile)
+for project scope, upgrades and rollback.
+
+## Install manually
 
 Download the archive for your platform from the pinned
 [v0.2.0 release](https://github.com/rust-glancer/rust-glancer/releases/tag/v0.2.0),
@@ -34,9 +49,9 @@ appending a duplicate. Keep the rest of your configuration.
 
 The example uses `command = "rust-glancer"` and `args = ["lsp"]`, which starts
 the server over stdio. It keeps the server key and language ID as `rust`, so Rust
-syntax highlighting and Cargo-workspace routing continue to work. Do not add a
-second server with another name claiming the same `.rs` extension: Red selects
-the first matching server by name.
+syntax highlighting and Cargo-workspace routing continue to work. A second
+server with the same `.rs` selector under another key also attaches to the
+document. To use only Glancer, keep the existing `rust` key.
 
 This is a **user-file configuration**, not a command-only `red -c` override.
 User-file server definitions replace the complete server entry; CLI overrides

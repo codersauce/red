@@ -533,10 +533,11 @@ impl Editor {
                 }
             }
         })?;
-        self.config
-            .languages
-            .get(language)
-            .and_then(|definition| definition.formatter.as_ref())
+        crate::language_tools::effective_formatter(
+            &self.config,
+            language,
+            Some(std::path::Path::new(file)),
+        )
     }
 
     fn formatter_for_file(&self, file: &str) -> Option<LanguageFormatterConfig> {

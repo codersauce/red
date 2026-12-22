@@ -191,6 +191,7 @@ pub fn finalize_language_configuration_with_packages(
     loaded
         .config
         .apply_language_definitions(&explicit_servers, &explicit_comments)?;
+    crate::language_tools::apply(&mut loaded.config, config_dir, packages, &explicit_servers);
     if explicit_servers.contains("python") {
         // A command-only override previously received its selectors from the pack.
         if let Some(server) = loaded

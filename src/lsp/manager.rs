@@ -221,6 +221,7 @@ pub struct LspManager {
     clients: HashMap<String, RealLspClient>,
     client_poll_order: Vec<String>,
     failed_clients: HashSet<String>,
+    failed_documents: HashMap<String, String>,
     opened_documents: HashSet<String>,
     document_clients: HashMap<String, Vec<String>>,
     pending_requests: VecDeque<PendingDocumentRequest>,
@@ -316,6 +317,7 @@ impl LspManager {
             clients: HashMap::new(),
             client_poll_order: Vec::new(),
             failed_clients: HashSet::new(),
+            failed_documents: HashMap::new(),
             opened_documents: HashSet::new(),
             document_clients: HashMap::new(),
             pending_requests: VecDeque::new(),
@@ -334,7 +336,7 @@ impl LspManager {
         self.resolve_documents(file).into_iter().next()
     }
 
-    /// Resolves every server attachment for a file in stable configuration-name order.
+    /// Expands each name-ordered selector into its primary and ordered companions.
     pub fn resolve_documents(&self, file: &str) -> Vec<DocumentInfo> {
         let _span = perf::PerfSpan::start("lsp:resolve_document");
         if !self.config.enabled {
@@ -368,24 +370,50 @@ impl LspManager {
             return Vec::new();
         };
 
-        selectors
-            .iter()
-            .filter_map(|selector| {
-                let server = self.config.servers.get(&selector.server_name)?;
-                Some(DocumentInfo {
+        let mut documents = Vec::with_capacity(selectors.len());
+        for selector in selectors {
+            let Some(server) = self.config.servers.get(&selector.server_name) else {
+                continue;
+            };
+            let mut workspace_root = find_workspace_root(
+                &path,
+                server,
+                &selector.language_id,
+                &self.cargo_workspace_roots,
+            );
+            let profiles = &self.config.profile_servers;
+            // Ambiguous Cargo workspaces can resolve only by running Cargo.
+            // Honor an explicitly selected member root from offline discovery.
+            if selector.language_id == "rust"
+                && !profiles.is_empty()
+                && !profiles.contains_key(&workspace_key(&selector.server_name, &workspace_root))
+            {
+                let member = marker_workspace_root(path.parent().unwrap_or(&path), server);
+                if profiles.contains_key(&workspace_key(&selector.server_name, &member)) {
+                    workspace_root = member;
+                }
+            }
+            let names = if profiles.is_empty() {
+                None
+            } else {
+                profiles
+                    .get(&workspace_key(&selector.server_name, &workspace_root))
+                    .or_else(|| profiles.get(&selector.server_name))
+            };
+            for name in names
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(&selector.server_name))
+            {
+                documents.push(DocumentInfo {
                     path: path.clone(),
                     uri: uri.clone(),
                     language_id: selector.language_id.clone(),
-                    workspace_root: find_workspace_root(
-                        &path,
-                        server,
-                        &selector.language_id,
-                        &self.cargo_workspace_roots,
-                    ),
-                    server_name: selector.server_name.clone(),
-                })
-            })
-            .collect()
+                    workspace_root: workspace_root.clone(),
+                    server_name: name.clone(),
+                });
+            }
+        }
+        documents
     }
 
     async fn client_for_document(
@@ -398,17 +426,12 @@ impl LspManager {
         }
 
         if !self.clients.contains_key(&key) {
-            let mut config = self
-                .config
-                .servers
-                .get(&document.server_name)
-                .cloned()
-                .ok_or_else(|| {
-                    LspError::ProtocolError(format!(
-                        "missing LSP config for server {}",
-                        document.server_name
-                    ))
-                })?;
+            let mut config = launch_config(&self.config, &key).cloned().ok_or_else(|| {
+                LspError::ProtocolError(format!(
+                    "missing LSP config for server {}",
+                    document.server_name
+                ))
+            })?;
             super::workspace_settings::apply_workspace_settings(
                 &mut config,
                 &document.workspace_root,
@@ -449,17 +472,6 @@ impl LspManager {
         self.failed_clients.insert(key.clone());
         self.pending_outcomes
             .push_back((InboundMessage::StartupFailure { key, message }, None));
-    }
-
-    fn remember_document_client(&mut self, file: &str, key: String) {
-        let keys = self
-            .document_clients
-            .entry(document_route_key(file))
-            .or_default();
-        if !keys.contains(&key) {
-            keys.push(key);
-            keys.sort_unstable();
-        }
     }
 
     fn candidate_keys_for_file(&self, file: &str) -> Vec<String> {
@@ -697,11 +709,21 @@ impl LspManager {
 }
 
 pub(crate) fn client_key(document: &DocumentInfo) -> String {
-    format!(
-        "{}:{}",
-        document.server_name,
-        document.workspace_root.display()
-    )
+    workspace_key(&document.server_name, &document.workspace_root)
+}
+
+pub(crate) fn workspace_key(name: &str, root: &Path) -> String {
+    format!("{name}:{}", root.display())
+}
+
+pub(crate) fn launch_config<'a>(
+    config: &'a LspConfig,
+    key: &str,
+) -> Option<&'a LanguageServerConfig> {
+    config
+        .project_servers
+        .get(key)
+        .or_else(|| config.servers.get(client_source_from_key(key, config).0))
 }
 
 fn client_source_from_key<'a>(key: &'a str, config: &LspConfig) -> (&'a str, &'a str) {
@@ -748,7 +770,18 @@ fn find_workspace_root(
     marker_root
 }
 
-fn marker_workspace_root(start: &Path, server: &LanguageServerConfig) -> PathBuf {
+/// Resolve the common case without running Cargo during tool discovery.
+pub(crate) fn rust_tool_project(file: &Path, server: &LanguageServerConfig) -> PathBuf {
+    let start = file.parent().unwrap_or(file);
+    start
+        .ancestors()
+        .map(|p| p.join("Cargo.toml"))
+        .find(|p| p.is_file())
+        .and_then(|m| discover_cargo_workspace(&m.canonicalize().ok()?, start))
+        .unwrap_or_else(|| marker_workspace_root(start, server))
+}
+
+pub(crate) fn marker_workspace_root(start: &Path, server: &LanguageServerConfig) -> PathBuf {
     for ancestor in start.ancestors() {
         if server
             .root_markers
@@ -961,7 +994,7 @@ impl LspClient for LspManager {
             .filter(|key| {
                 disabled
                     || self.failed_clients.contains(*key)
-                    || changed.contains(client_source_from_key(key, &self.config).0)
+                    || launch_config(&self.config, key) != launch_config(&replacement.config, key)
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -978,11 +1011,11 @@ impl LspClient for LspManager {
         for (file, current_keys) in &self.document_clients {
             let previous = self.resolve_documents(file);
             let next = replacement.resolve_documents(file);
-            let next_keys = next.iter().map(client_key).collect::<HashSet<_>>();
-            let retained = current_keys
+            let next_keys = next.iter().map(client_key).collect::<Vec<_>>();
+            let retained = next_keys
                 .iter()
                 .filter(|key| {
-                    next_keys.contains(*key) && !replaced_clients.contains(*key) && !disabled
+                    current_keys.contains(*key) && !replaced_clients.contains(*key) && !disabled
                 })
                 .cloned()
                 .collect::<Vec<_>>();
@@ -1046,6 +1079,7 @@ impl LspClient for LspManager {
         }
         // Explicit language reload retries failed launches even after an in-place install.
         self.failed_clients.clear();
+        self.failed_documents.clear();
         self.pending_outcomes
             .retain(|(msg, _)| !matches!(msg, InboundMessage::StartupFailure { .. }));
         self.opened_documents.retain(|document| {
@@ -1070,12 +1104,18 @@ impl LspClient for LspManager {
 
     async fn did_open(&mut self, file: &str, contents: &str) -> Result<(), LspError> {
         let documents = self.resolve_documents(file);
+        // Rebuild the cache in route order, including retained clients on reload.
+        // Sorting client keys here can put a companion before the primary.
+        let mut keys = Vec::with_capacity(documents.len());
         let mut first_error = None;
+        let mut failed = None;
         for document in documents {
             let document_key = document_key(&document);
             let client_key = client_key(&document);
             if self.opened_documents.contains(&document_key) {
-                self.remember_document_client(file, client_key);
+                if !keys.contains(&client_key) {
+                    keys.push(client_key);
+                }
                 continue;
             }
             let result = match self.client_for_document(&document).await {
@@ -1084,19 +1124,30 @@ impl LspClient for LspManager {
                         .did_open_with_language_id(file, contents, &document.language_id)
                         .await
                 }
-                Ok(None) => continue,
+                Ok(None) => {
+                    failed.get_or_insert(client_key);
+                    continue;
+                }
                 Err(error) => Err(error),
             };
             match result {
                 Ok(()) => {
                     self.opened_documents.insert(document_key);
-                    self.remember_document_client(file, client_key);
+                    keys.push(client_key);
                 }
                 Err(error) => {
                     log!("[lsp] could not open {file} on {client_key}: {error}");
                     first_error.get_or_insert(error);
                 }
             }
+        }
+        if let Some(key) = failed.filter(|_| keys.is_empty()) {
+            self.failed_documents.insert(file.to_owned(), key);
+        } else {
+            self.failed_documents.remove(file);
+        }
+        if !keys.is_empty() {
+            self.document_clients.insert(document_route_key(file), keys);
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -1134,6 +1185,7 @@ impl LspClient for LspManager {
     }
 
     async fn did_close(&mut self, file: &str) -> Result<(), LspError> {
+        self.failed_documents.remove(file);
         self.retire_pending_requests_for_file(file);
         let keys = self
             .document_clients
@@ -1548,6 +1600,10 @@ impl LspClient for LspManager {
             .collect()
     }
 
+    fn failed_server_for_file(&self, file: &str) -> Option<&str> {
+        self.failed_documents.get(file).map(String::as_str)
+    }
+
     fn request_source_is_current(&self, source: &LspRequestSource) -> bool {
         !self.failed_clients.contains(&source.key)
             && self
@@ -1830,6 +1886,7 @@ mod tests {
                 ("rust".to_string(), server("rust", &["rs"])),
                 ("python".to_string(), server("python", &["py"])),
             ]),
+            ..Default::default()
         });
 
         let document = manager.resolve_document("example.py").unwrap();
@@ -1872,6 +1929,7 @@ mod tests {
             enabled: true,
             format_on_save: false,
             servers: HashMap::from([("rust".to_string(), server("rust", &["rs"]))]),
+            ..Default::default()
         });
 
         assert!(manager.resolve_document("README.md").is_none());
@@ -1925,6 +1983,7 @@ mod tests {
                 enabled: true,
                 format_on_save: false,
                 servers: HashMap::from([("rust".to_string(), config)]),
+                ..Default::default()
             });
 
             let core = manager
@@ -1966,6 +2025,7 @@ mod tests {
             enabled: true,
             format_on_save: false,
             servers: HashMap::from([("rust".to_string(), rust)]),
+            ..Default::default()
         });
 
         let document = manager
@@ -1984,6 +2044,7 @@ mod tests {
                 ("zeta".to_string(), server("zeta", &["rs"])),
                 ("alpha".to_string(), server("alpha", &["rs"])),
             ]),
+            ..Default::default()
         });
 
         let documents = manager.resolve_documents("example.rs");
@@ -2008,6 +2069,7 @@ mod tests {
                     ("javascriptreact", &["jsx"]),
                 ]),
             )]),
+            ..Default::default()
         });
 
         let document = manager.resolve_document("component.TSX").unwrap();
@@ -2030,6 +2092,7 @@ mod tests {
                 ("container".to_string(), filename_server),
                 ("toml".to_string(), server("toml", &["toml"])),
             ]),
+            ..Default::default()
         });
 
         let document = manager.resolve_document("Container.toml").unwrap();
@@ -2058,6 +2121,7 @@ mod tests {
                 ("alpha".to_string(), first),
                 ("toml".to_string(), server("toml", &["toml"])),
             ]),
+            ..Default::default()
         });
 
         let documents = manager.resolve_documents("Container.toml");
@@ -2078,6 +2142,7 @@ mod tests {
             enabled: true,
             format_on_save: false,
             servers: HashMap::from([("custom".to_string(), missing)]),
+            ..Default::default()
         };
         let mut manager = LspManager::new(config.clone());
         for _ in 0..2 {
@@ -2105,6 +2170,7 @@ mod tests {
             enabled: true,
             format_on_save: false,
             servers: HashMap::from([("alpha".into(), healthy.clone()), ("beta".into(), missing)]),
+            ..Default::default()
         };
         let mut manager = LspManager::new(config.clone());
         let key = client_key(&manager.resolve_document(&file).unwrap());
@@ -2137,6 +2203,7 @@ mod tests {
             enabled: true,
             format_on_save: false,
             servers: HashMap::from([("docker".to_string(), server)]),
+            ..Default::default()
         };
 
         assert!(manager.resolve_document("Dockerfile").is_none());
@@ -2155,6 +2222,7 @@ mod tests {
             enabled: true,
             format_on_save: false,
             servers: HashMap::from([("rust".to_string(), rust.clone())]),
+            ..Default::default()
         });
         let file = root.join("preserved.rs").to_string_lossy().into_owned();
         let document = manager.resolve_document(&file).unwrap();
@@ -2178,6 +2246,7 @@ mod tests {
                     ("rust".to_string(), rust),
                     ("python".to_string(), server("python", &["py"])),
                 ]),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2200,6 +2269,7 @@ mod tests {
             enabled: true,
             format_on_save: false,
             servers: HashMap::from([("toml".to_string(), toml.clone())]),
+            ..Default::default()
         });
         let file = root.join("Container.toml").to_string_lossy().into_owned();
         let document = manager.resolve_document(&file).unwrap();
@@ -2225,6 +2295,7 @@ mod tests {
                     ("toml".to_string(), toml),
                     ("container".to_string(), container),
                 ]),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2251,6 +2322,7 @@ mod tests {
             enabled: true,
             format_on_save: false,
             servers: HashMap::from([("rust".to_string(), rust.clone())]),
+            ..Default::default()
         });
         let file = root.join("replacement.rs").to_string_lossy().into_owned();
         let document = manager.resolve_document(&file).unwrap();
@@ -2274,6 +2346,7 @@ mod tests {
                 enabled: true,
                 format_on_save: false,
                 servers: HashMap::from([("rust".to_string(), replacement)]),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2294,6 +2367,7 @@ mod tests {
             enabled: true,
             format_on_save: false,
             servers: HashMap::from([(server_name.to_string(), typescript.clone())]),
+            ..Default::default()
         });
         let file = root.join("example.ts").to_string_lossy().into_owned();
         let document = manager.resolve_document(&file).unwrap();
@@ -2317,6 +2391,7 @@ mod tests {
                 enabled: true,
                 format_on_save: false,
                 servers: HashMap::from([(server_name.to_string(), replacement)]),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2339,6 +2414,7 @@ mod tests {
                     server("typescript", &["tsx"]),
                 ),
             ]),
+            ..Default::default()
         };
 
         assert_eq!(
@@ -2357,6 +2433,7 @@ mod tests {
             enabled: false,
             format_on_save: false,
             servers: HashMap::from([("rust".to_string(), server("rust", &["rs"]))]),
+            ..Default::default()
         });
 
         assert!(manager.resolve_document("src/main.rs").is_none());
@@ -2370,6 +2447,7 @@ mod tests {
             enabled: true,
             format_on_save: false,
             servers: HashMap::from([("rust".to_string(), server_config.clone())]),
+            ..Default::default()
         });
         let file = root
             .join("manager-change.rs")
@@ -2407,6 +2485,7 @@ mod tests {
                 ("alpha".to_string(), alpha.clone()),
                 ("beta".to_string(), beta.clone()),
             ]),
+            ..Default::default()
         });
         let file = root
             .join("manager-overlap.rs")
@@ -2446,6 +2525,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opening_a_document_preserves_profile_priority_and_capability_fallback() {
+        let root = std::env::current_dir().unwrap();
+        let file = root.join("profile-order.ts").to_string_lossy().into_owned();
+        let primary = "typescript".to_string();
+        let companion = "profile/typescript/lint".to_string();
+        let mut manager = LspManager::new(LspConfig {
+            profile_servers: HashMap::from([(
+                primary.clone(),
+                vec![primary.clone(), companion.clone()],
+            )]),
+            servers: HashMap::from([
+                (primary, server("typescript", &["ts"])),
+                (companion.clone(), server("typescript", &[])),
+            ]),
+            ..Default::default()
+        });
+        let documents = manager.resolve_documents(&file);
+        let mut receivers = Vec::new();
+        for doc in &documents {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            receivers.push(rx);
+            let (_tx, responses) = tokio::sync::mpsc::channel(1);
+            let mut client = RealLspClient::with_test_channels(
+                tx,
+                responses,
+                manager.config.servers[&doc.server_name].clone(),
+                root.clone(),
+            );
+            client.set_test_capabilities(
+                serde_json::from_value(serde_json::json!({
+                    "hoverProvider": true,
+                    "definitionProvider": doc.server_name == companion
+                }))
+                .unwrap(),
+            );
+            manager.clients.insert(client_key(doc), client);
+        }
+        manager.did_open(&file, "text").await.unwrap();
+        assert_eq!(
+            manager.ready_client_key(&file, "textDocument/hover", false),
+            Some(client_key(&documents[0]))
+        );
+        assert_eq!(
+            manager.ready_client_key(&file, "textDocument/definition", false),
+            Some(client_key(&documents[1]))
+        );
+    }
+
+    #[tokio::test]
     async fn document_features_route_to_the_first_capable_attachment() {
         let root = std::env::current_dir().unwrap();
         let eslint = server("typescript", &["ts"]);
@@ -2457,6 +2585,7 @@ mod tests {
                 ("eslint".to_string(), eslint.clone()),
                 ("typescript".to_string(), typescript.clone()),
             ]),
+            ..Default::default()
         });
         let file = root.join("manager-route.ts").to_string_lossy().into_owned();
         let documents = manager.resolve_documents(&file);
@@ -2558,6 +2687,7 @@ mod tests {
             enabled: true,
             format_on_save: false,
             servers: HashMap::from([("typescript".to_string(), config.clone())]),
+            ..Default::default()
         });
         let file = root.join("manager-open.ts").to_string_lossy().into_owned();
         let unopened = root
@@ -2651,6 +2781,7 @@ mod tests {
                 ("eslint".to_string(), eslint.clone()),
                 ("typescript".to_string(), typescript.clone()),
             ]),
+            ..Default::default()
         });
         let file = root
             .join("manager-versions.ts")
@@ -2703,6 +2834,7 @@ mod tests {
                 ("alpha".to_string(), alpha.clone()),
                 ("beta".to_string(), beta.clone()),
             ]),
+            ..Default::default()
         });
         let file = root
             .join("manager-code-actions.ts")
@@ -2783,6 +2915,7 @@ mod tests {
                 ("alpha".to_string(), alpha.clone()),
                 ("beta".to_string(), beta.clone()),
             ]),
+            ..Default::default()
         });
         let (alpha_request_tx, _alpha_request_rx) = tokio::sync::mpsc::channel(1);
         let (alpha_response_tx, alpha_response_rx) = tokio::sync::mpsc::channel(4);

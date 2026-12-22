@@ -336,6 +336,8 @@ pub enum UpdateMode {
 #[serde(default, deny_unknown_fields)]
 pub struct UpdateConfig {
     pub mode: UpdateMode,
+    /// Opt in to daily upstream version checks for active pack tools.
+    pub language_tools: bool,
 }
 
 /// Optional automatic theme switching preferences.
@@ -353,6 +355,14 @@ pub enum AppearanceMode {
     #[default]
     Fixed,
     Terminal,
+}
+
+/// Reviewed tool choices derived at startup and language reload only.
+/// `language_tools` fills and reads them; they live here because `Config` carries them.
+#[derive(Default, Debug, Clone)]
+pub struct EffectiveTools {
+    pub(crate) explicit: HashSet<String>,
+    pub(crate) formatters: BTreeMap<String, BTreeMap<PathBuf, LanguageFormatterConfig>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -502,6 +512,9 @@ pub struct Config {
     /// Package defaults fill gaps. Only a user selector replaces a stock rule.
     #[serde(skip)]
     pub package_language_ids: HashSet<String>,
+    /// Per-profile tool choices. Never serialized into user or package TOML.
+    #[serde(skip)]
+    pub package_tools: EffectiveTools,
     /// Language-specific templates used by Vim-style line commenting.
     #[serde(default)]
     pub commenting: CommentingConfig,
@@ -2056,7 +2069,7 @@ fn known_schema_path(path: &[String]) -> bool {
         ),
         ["agent", "env", _] => true,
         ["diagnostics", field] => matches!(*field, "gutter_signs" | "icon_style"),
-        ["updates", field] => *field == "mode",
+        ["updates", field] => matches!(*field, "mode" | "language_tools"),
         ["appearance", field] => matches!(*field, "mode" | "light_theme" | "dark_theme"),
         ["cursor", field] => matches!(
             *field,
@@ -4731,6 +4744,11 @@ groups = [["\\bif\\b", "\\belse\\b", "\\bendif\\b"]]
     fn update_mode_defaults_to_auto_and_can_be_overridden() {
         let defaults = Config::from_user_toml_with_overrides("", &[]).unwrap();
         assert_eq!(defaults.updates.mode, UpdateMode::Auto);
+        assert!(!defaults.updates.language_tools);
+        let checked =
+            Config::from_user_toml_with_overrides("[updates]\nlanguage_tools = true\n", &[])
+                .unwrap();
+        assert!(checked.updates.language_tools);
 
         let config =
             Config::from_user_toml_with_overrides("[updates]\nmode = \"notify\"\n", &[]).unwrap();

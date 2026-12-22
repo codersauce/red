@@ -148,6 +148,8 @@ show_diagnostics = true
 # remains available.
 [updates]
 mode = "auto"
+# Check pack tools daily for new releases. Never install automatically.
+language_tools = false
 
 [clipboard]
 # auto uses native desktop APIs locally and OSC 52 through SSH, Herdr, or tmux.
