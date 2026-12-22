@@ -357,6 +357,14 @@ pub enum AppearanceMode {
     Terminal,
 }
 
+/// Reviewed tool choices derived at startup and language reload only.
+/// `language_tools` fills and reads them; they live here because `Config` carries them.
+#[derive(Default, Debug, Clone)]
+pub struct EffectiveTools {
+    pub(crate) explicit: HashSet<String>,
+    pub(crate) formatters: BTreeMap<String, BTreeMap<PathBuf, LanguageFormatterConfig>>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 /// Complete effective editor configuration.
 ///
@@ -506,7 +514,7 @@ pub struct Config {
     pub package_language_ids: HashSet<String>,
     /// Per-profile tool choices. Never serialized into user or package TOML.
     #[serde(skip)]
-    pub package_tools: crate::language_tools::EffectiveTools,
+    pub package_tools: EffectiveTools,
     /// Language-specific templates used by Vim-style line commenting.
     #[serde(default)]
     pub commenting: CommentingConfig,

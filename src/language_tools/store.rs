@@ -2,7 +2,7 @@
 //! forgotten, and never replace a system, project or active executable.
 use super::{recipe::Release, Change, Tool};
 use crate::{
-    config::{Config, LanguageFormatterConfig},
+    config::{Config, EffectiveTools, LanguageFormatterConfig},
     plugin::package::{ActivePackage, PluginInstallSource},
     private_storage::{replace_contents, WorkspaceLock},
 };
@@ -158,13 +158,6 @@ impl Store {
     }
 }
 
-/// Auxiliary configuration derived at startup and language reload only.
-#[derive(Default, Debug, Clone)]
-pub struct EffectiveTools {
-    pub(super) explicit: HashSet<String>,
-    pub(super) formatters: BTreeMap<String, BTreeMap<PathBuf, LanguageFormatterConfig>>,
-}
-
 pub(super) fn scoped(key: &str, project: Option<&Path>) -> String {
     match project {
         None => key.to_owned(),
@@ -172,36 +165,32 @@ pub(super) fn scoped(key: &str, project: Option<&Path>) -> String {
     }
 }
 
-impl EffectiveTools {
-    pub(crate) fn formatter<'a>(
-        &'a self,
-        config: &'a Config,
-        id: &str,
-        file: Option<&Path>,
-    ) -> Option<&'a LanguageFormatterConfig> {
-        let original = config.languages.get(id)?.formatter.as_ref();
-        let Some(choices) = self.formatters.get(id) else {
-            return original;
-        };
-        let Some(original) = original else {
-            let template = choices.values().next()?;
-            return file
-                .and_then(|f| {
-                    choices.get(&crate::formatter::workspace_root(f, &template.root_markers))
-                })
-                .or_else(|| choices.get(Path::new("")));
-        };
-        if let Some(file) = file {
-            let root = crate::formatter::workspace_root(file, &original.root_markers);
-            if crate::formatter::project_command(&original.command, &root).is_some() {
-                return Some(original);
-            }
-            if let Some(selected) = choices.get(&root) {
-                return Some(selected);
-            }
+/// The formatter for a file: a project executable, then its reviewed choice, then the default.
+pub(crate) fn formatter<'a>(
+    config: &'a Config,
+    id: &str,
+    file: Option<&Path>,
+) -> Option<&'a LanguageFormatterConfig> {
+    let original = config.languages.get(id)?.formatter.as_ref();
+    let Some(choices) = config.package_tools.formatters.get(id) else {
+        return original;
+    };
+    let Some(original) = original else {
+        let template = choices.values().next()?;
+        return file
+            .and_then(|f| choices.get(&crate::formatter::workspace_root(f, &template.root_markers)))
+            .or_else(|| choices.get(Path::new("")));
+    };
+    if let Some(file) = file {
+        let root = crate::formatter::workspace_root(file, &original.root_markers);
+        if crate::formatter::project_command(&original.command, &root).is_some() {
+            return Some(original);
         }
-        Some(choices.get(Path::new("")).unwrap_or(original))
+        if let Some(selected) = choices.get(&root) {
+            return Some(selected);
+        }
     }
+    Some(choices.get(Path::new("")).unwrap_or(original))
 }
 
 impl Store {

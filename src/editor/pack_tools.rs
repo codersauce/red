@@ -164,7 +164,15 @@ impl Editor {
         if !task.is_finished() {
             return false;
         }
-        let result = self.pack_tools.pending.take().unwrap().await;
+        // The editor polls this every tick. Keep the language reload off its stack.
+        Box::pin(self.finish_pack_work(visible)).await
+    }
+
+    async fn finish_pack_work(&mut self, visible: bool) -> bool {
+        let Some(task) = self.pack_tools.pending.take() else {
+            return false;
+        };
+        let result = task.await;
         if visible {
             self.current_dialog = None;
         }

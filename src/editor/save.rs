@@ -533,7 +533,7 @@ impl Editor {
                 }
             }
         })?;
-        self.config.package_tools.formatter(
+        crate::language_tools::effective_formatter(
             &self.config,
             language,
             Some(std::path::Path::new(file)),

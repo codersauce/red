@@ -2166,7 +2166,8 @@ pub struct Editor {
 /// editor, Husk runtime, LSP client, Codex task, buffers, and render state in the server
 /// process while replaceable clients only send normalized input and paint rows.
 pub struct DetachedEditorCore {
-    editor: Editor,
+    /// Boxed because the session futures hold this owner by value at every level.
+    editor: Box<Editor>,
     client_clipboard: crate::clipboard::ClientClipboard,
     runtime: Runtime,
     render_buffer: RenderBuffer,
@@ -2224,7 +2225,7 @@ impl DetachedEditorCore {
         let serialized_render_generation = editor.render_generation;
         let serialized_width = render_buffer.width;
         Ok(Self {
-            editor,
+            editor: Box::new(editor),
             client_clipboard,
             runtime,
             render_buffer,
@@ -21566,7 +21567,7 @@ impl Editor {
                     self.render(buffer)?;
                 }
                 Action::ReloadLanguages => {
-                    match self.reload_languages().await {
+                    match Box::pin(self.reload_languages()).await {
                         Ok(count) => {
                             self.set_legacy_message(Some(format!(
                                 "reloaded {count} configured language{}",

@@ -66,6 +66,7 @@ pub mod plugin;
 mod plugin_contract;
 pub mod preferences;
 mod private_storage;
+mod rustup;
 mod self_check;
 pub mod session;
 mod session_ipc;

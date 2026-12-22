@@ -3,7 +3,6 @@
 mod discovery;
 pub(crate) use discovery::{setup_hint, Candidate};
 mod profiles;
-mod rustup;
 pub use profiles::Profile;
 mod recipe;
 mod store;
@@ -24,11 +23,12 @@ use crate::{
     config::{Config, FormattingProvider},
     formatter,
     plugin::package::PluginPackageManager,
-    utils,
+    utils::{self, clean},
 };
 use recipe::Recipe;
 pub(crate) use store::apply;
-pub use store::{change, check_updates, EffectiveTools};
+pub(crate) use store::formatter as effective_formatter;
+pub use store::{change, check_updates};
 use store::{Choice, Store};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,18 +89,6 @@ pub struct Tool {
     pub can_rollback: bool,
     #[serde(skip)]
     context: Box<Context>,
-}
-
-fn clean(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
 }
 
 impl Tool {
@@ -342,10 +330,8 @@ pub(crate) fn reports(
                     let Some(original) = &lang.formatter else {
                         continue;
                     };
-                    let format = config
-                        .package_tools
-                        .formatter(config, id, file.as_deref())
-                        .unwrap_or(original);
+                    let format =
+                        effective_formatter(config, id, file.as_deref()).unwrap_or(original);
                     project = file
                         .as_ref()
                         .map(|f| formatter::workspace_root(f, &format.root_markers));

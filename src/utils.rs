@@ -222,6 +222,19 @@ pub fn get_workspace_uri() -> String {
     format!("file://{}", get_workspace_path().display()).replace("\\", "/")
 }
 
+/// Replace control and bidirectional characters so untrusted text stays on one safe line.
+pub(crate) fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 #[must_use]
 pub fn find_executable(command: &str) -> Option<PathBuf> {
     find_executable_with_path(command, None)

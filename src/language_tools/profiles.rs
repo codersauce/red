@@ -8,12 +8,12 @@ pub(super) use report::{attach, builtin, builtin_snapshot};
 pub(super) use routing::apply;
 pub(super) use selection::change;
 
-use super::rustup::Component;
 use super::{clean, discovery, recipe, store, Change, Context as ToolContext, Recipe, Store, Tool};
 use crate::{
     config::{Config, LanguageFormatterConfig},
     lsp::{config::LanguageServerConfig, manager::workspace_key},
     plugin::package::ActivePackage,
+    rustup::Component,
     utils,
 };
 use anyhow::{ensure, Context, Result};

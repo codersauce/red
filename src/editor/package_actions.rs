@@ -514,7 +514,7 @@ impl Editor {
             } => {
                 let mut message = message.clone();
                 if *reload_languages {
-                    match self.reload_languages().await {
+                    match Box::pin(self.reload_languages()).await {
                         Ok(_) => message.push_str(" Language definitions reloaded."),
                         Err(error) => {
                             message.push_str(&format!(" The package was changed, but language reload failed: {error}. Fix configuration and run :languages reload."));

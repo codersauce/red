@@ -144,7 +144,7 @@ impl Editor {
             );
         } else {
             self.resolve_issue(&NotificationSource::Editor, "rustup:install");
-            match self.reload_languages().await {
+            match Box::pin(self.reload_languages()).await {
                 Ok(_) => self.set_quiet_message(Some("Installed rust-analyzer. Retrying language servers…".into())),
                 Err(error) => self.report_issue("languages".into(), format!("Installed rust-analyzer but reload failed. {error:#}. Retry :languages reload.")),
             }

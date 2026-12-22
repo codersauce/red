@@ -10,7 +10,7 @@ use std::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(super) struct Component {
+pub(crate) struct Component {
     pub name: String,
     pub toolchain: String,
     pub home: PathBuf,
@@ -161,7 +161,7 @@ impl Component {
             output.status.success() && self.present(),
             "Rustup failed for {}. {}",
             self.name,
-            super::clean(&String::from_utf8_lossy(&output.stderr))
+            crate::utils::clean(&String::from_utf8_lossy(&output.stderr))
         );
         Ok(())
     }
