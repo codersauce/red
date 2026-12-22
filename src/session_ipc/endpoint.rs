@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use tokio::net::UnixListener;
 
+#[cfg(unix)]
+use crate::private_storage::WorkspaceLock;
+
 #[derive(Debug, Clone)]
 /// Filesystem rendezvous points for one named detachable session.
 pub struct SessionPaths {
@@ -39,11 +42,15 @@ impl SessionPaths {
 #[cfg(unix)]
 /// Bound owner endpoint and its private authentication material.
 ///
-/// Dropping this value removes all rendezvous files.
+/// Dropping this value removes the socket and credentials, then releases the name.
 pub struct BoundSession {
     pub(crate) listener: UnixListener,
     pub(crate) paths: SessionPaths,
     token: String,
+    // Fields drop after `Drop::drop`, so the name stays claimed during cleanup.
+    // The lock file itself remains: removing it could let two owners lock
+    // different files of the same name.
+    _owner: WorkspaceLock,
 }
 
 #[cfg(unix)]
@@ -81,6 +88,10 @@ pub fn bind_session(directory: &Path, name: &str) -> anyhow::Result<BoundSession
     );
     std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
     let paths = SessionPaths::new(directory, name)?;
+    // The PID and token appear after the socket, so liveness alone cannot
+    // protect an owner that is still starting.
+    let owner = WorkspaceLock::try_acquire(&directory.join(format!("{name}.lock")))?
+        .ok_or_else(|| anyhow::anyhow!("detach session `{name}` is already running"))?;
     if std::fs::symlink_metadata(&paths.socket).is_ok() {
         let active = session_is_active(directory, name)?;
         anyhow::ensure!(!active, "detach session `{name}` is already running");
@@ -101,6 +112,7 @@ pub fn bind_session(directory: &Path, name: &str) -> anyhow::Result<BoundSession
         listener,
         paths,
         token,
+        _owner: owner,
     })
 }
 

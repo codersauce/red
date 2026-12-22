@@ -1040,6 +1040,24 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_second_owner_cannot_replace_incomplete_rendezvous_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let owner = bind_session(directory.path(), "writing-pid").unwrap();
+        // Reproduce the observable interval between binding and publishing the PID.
+        std::fs::remove_file(&owner.paths.pid).unwrap();
+        assert!(bind_session(directory.path(), "writing-pid").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&owner.paths.token).unwrap(),
+            owner.token()
+        );
+        assert!(UnixStream::connect(&owner.paths.socket).await.is_ok());
+        drop(owner);
+        let retry = bind_session(directory.path(), "writing-pid").unwrap();
+        assert!(UnixStream::connect(&retry.paths.socket).await.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn stale_private_files_are_recreated_without_following_symlinks() {
         use std::os::unix::fs::{symlink, PermissionsExt as _};
 
