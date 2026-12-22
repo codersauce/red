@@ -269,7 +269,7 @@ impl Component for InlineHistoryPanel {
             UiAction::new("resolve", "d", "resolve").with_priority(ActionPriority::Secondary),
             UiAction::new("forget", "D", "forget…").with_priority(ActionPriority::Secondary),
             UiAction::new("jump", "g", "jump"),
-            essential("return", "Esc", "return"),
+            essential("return", "Esc", "close"),
         ]
     }
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {

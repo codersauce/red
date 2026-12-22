@@ -21511,7 +21511,7 @@ mod tests {
                 assert!(items.is_empty());
                 assert_eq!(
                     options.status.as_deref(),
-                    Some("Waiting for language server...")
+                    Some("Waiting for language server…")
                 );
                 assert!(options.busy);
                 handle
@@ -21524,7 +21524,7 @@ mod tests {
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
             PluginRequest::UpdatePickerStatus { id, status: Some(status) }
-                if id == handle.get() && status == "Fetching references..."
+                if id == handle.get() && status == "Fetching references…"
         ));
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
@@ -21594,7 +21594,7 @@ mod tests {
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
             PluginRequest::UpdatePickerStatus { id, status: Some(status) }
-                if id == handle.get() && status == "Waiting for language server..."
+                if id == handle.get() && status == "Waiting for language server…"
         ));
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
@@ -21629,7 +21629,7 @@ mod tests {
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
             PluginRequest::UpdatePickerStatus { id, status: Some(status) }
-                if id == handle.get() && status == "Waiting for language server..."
+                if id == handle.get() && status == "Waiting for language server…"
         ));
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
@@ -21672,7 +21672,7 @@ mod tests {
             } => {
                 assert_eq!(title.as_deref(), Some("References"));
                 assert!(items.is_empty());
-                assert_eq!(options.status.as_deref(), Some("Fetching references..."));
+                assert_eq!(options.status.as_deref(), Some("Fetching references…"));
                 assert!(options.busy);
                 assert_eq!(options.item_layout, crate::ui::PickerItemLayout::LabelFirst);
                 handle

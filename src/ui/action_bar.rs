@@ -290,10 +290,14 @@ impl ActionBarLayout {
         self.spans.iter().map(|span| span.text.as_str()).collect()
     }
 
-    /// Returns the number of hidden but available surface actions.
+    /// Returns how many actions a wider bar would show. Reference actions belong only to
+    /// keyboard help, so they never count as hidden.
     #[must_use]
     pub fn hidden_count(&self) -> usize {
-        self.hidden_actions.len()
+        self.hidden_actions
+            .iter()
+            .filter(|action| action.priority != ActionPriority::Reference)
+            .count()
     }
 }
 

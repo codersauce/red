@@ -108,7 +108,7 @@ impl ThemeBrowser {
             if self.show_all {
                 "No themes found"
             } else {
-                "No matching themes · Ctrl+r shows all"
+                "No matches · Ctrl+r shows all"
             }
             .into(),
         ));
@@ -124,25 +124,26 @@ impl ThemeBrowser {
             self.picker.select_dynamic_id(preference);
         }
 
-        self.picker.native_actions = vec![UiAction::new("select", "Enter", "select")
-            .with_compact_label("")
-            .with_priority(ActionPriority::Essential)];
+        self.picker.native_actions = vec![
+            UiAction::new("select", "Enter", "select").with_priority(ActionPriority::Essential)
+        ];
         if let Some(slot) = self.slot {
             self.picker.native_actions.push(
-                UiAction::new("slot", "Tab", slot.opposite().label())
+                UiAction::new("slot", "Tab", slot.opposite().label().to_lowercase())
                     .with_description(
                         "Switch the preference being edited. Shift+Tab also switches.",
                     )
-                    .with_priority(ActionPriority::Essential),
+                    .with_priority(ActionPriority::Primary),
             );
         }
         self.picker.native_actions.extend([
-            UiAction::new("settings", "Ctrl+t", SETTINGS_TITLE)
+            UiAction::new("settings", "Ctrl+t", "light/dark themes")
+                .with_compact_label("auto")
                 .with_description("Use different light and dark themes")
                 .with_priority(if self.slot.is_some() {
                     ActionPriority::Secondary
                 } else {
-                    ActionPriority::Essential
+                    ActionPriority::Primary
                 }),
             UiAction::new(
                 "cancel",
@@ -153,7 +154,6 @@ impl ThemeBrowser {
                     "cancel"
                 },
             )
-            .with_compact_label("")
             .with_priority(ActionPriority::Essential),
         ]);
         if self.slot.is_some() {
@@ -162,9 +162,9 @@ impl ThemeBrowser {
                     "filter",
                     "Ctrl+r",
                     if self.show_all {
-                        "Matching themes"
+                        "matching themes"
                     } else {
-                        "All themes"
+                        "all themes"
                     },
                 )
                 .with_priority(ActionPriority::Secondary),

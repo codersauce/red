@@ -105,25 +105,25 @@ impl WelcomePanel {
         let actions = match self.page {
             WelcomePage::Home => {
                 let mut actions = vec![
-                    UiAction::new("select", "Enter", "Choose")
+                    UiAction::new("select", "Enter", "choose")
                         .with_priority(ActionPriority::Essential),
-                    UiAction::new("dismiss", "Esc", "Start editing")
+                    UiAction::new("dismiss", "Esc", "start editing")
                         .with_priority(ActionPriority::Essential),
-                    UiAction::new("quick", "i", "Quick tour"),
-                    UiAction::new("notes", "v", "What’s new"),
-                    UiAction::new("config", "c", "Create config")
+                    UiAction::new("quick", "i", "quick tour"),
+                    UiAction::new("notes", "v", "what’s new"),
+                    UiAction::new("config", "c", "create config")
                         .with_priority(ActionPriority::Secondary),
                 ];
                 if self.can_resume {
-                    actions.push(UiAction::new("resume", "r", "Resume tour"));
+                    actions.push(UiAction::new("resume", "r", "resume tour"));
                 }
                 actions
             }
             WelcomePage::ReleaseHighlights => vec![
-                UiAction::new("back", "Esc", "Back").with_priority(ActionPriority::Essential),
-                UiAction::new("tour", "t", "Guided tour").with_priority(ActionPriority::Essential),
-                UiAction::new("scroll", "j/k", "Scroll"),
-                UiAction::new("release", "o", "Full release notes"),
+                UiAction::new("back", "Esc", "back").with_priority(ActionPriority::Essential),
+                UiAction::new("tour", "t", "guided tour").with_priority(ActionPriority::Essential),
+                UiAction::new("scroll", "j/k", "scroll"),
+                UiAction::new("release", "o", "full release notes"),
             ],
         };
         self.dialog.set_actions(actions);
@@ -556,12 +556,12 @@ impl TutorialDemoPanel {
             SurfaceRole::Dialog,
         );
         let actions = match kind {
-            TutorialDemoKind::Git => vec![UiAction::new("continue", "Esc", "Continue")
+            TutorialDemoKind::Git => vec![UiAction::new("continue", "Esc", "continue")
                 .with_priority(ActionPriority::Essential)],
             TutorialDemoKind::Agent => vec![
-                UiAction::new("accept", "a", "Apply practice change")
+                UiAction::new("accept", "a", "apply practice change")
                     .with_priority(ActionPriority::Essential),
-                UiAction::new("reject", "r", "Skip").with_priority(ActionPriority::Essential),
+                UiAction::new("reject", "r", "skip").with_priority(ActionPriority::Essential),
             ],
         };
         dialog.set_actions(actions);

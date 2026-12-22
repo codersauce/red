@@ -211,9 +211,9 @@ end
 function M.references()
     M.begin_symbol_flow()
     local waiting = M.has_active_lsp_progress()
-    local status = "Fetching references..."
+    local status = "Fetching references…"
     if waiting then
-        status = "Waiting for language server..."
+        status = "Waiting for language server…"
     end
     local handle = red.ui.open_picker("References", red.array(), {
         placeholder = "Filter references",
@@ -253,7 +253,7 @@ function M.resume_reference_request()
     if not util.present(handle) then
         return
     end
-    red.ui.update_picker_status(handle, "Fetching references...")
+    red.ui.update_picker_status(handle, "Fetching references…")
     red.ui.update_picker_busy(handle, true)
     M.request_references()
 end
@@ -263,7 +263,7 @@ function M.wait_for_lsp_progress(handle)
     current.request = -1
     current.waiting_for_references = true
     M.save_state(current)
-    red.ui.update_picker_status(handle, "Waiting for language server...")
+    red.ui.update_picker_status(handle, "Waiting for language server…")
     red.ui.update_picker_busy(handle, true)
 end
 

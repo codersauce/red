@@ -137,17 +137,17 @@ impl LearnHub {
 
     fn actions(&self) -> Vec<UiAction> {
         let open = if !self.wide() && !self.details {
-            "View track"
+            "view track"
         } else if self.selected == 0 {
             if self.completed.iter().all(|completed| *completed) {
-                "Replay lesson"
+                "replay lesson"
             } else if self.completed.iter().any(|completed| *completed) {
-                "Continue lesson"
+                "continue lesson"
             } else {
-                "Start lesson"
+                "start lesson"
             }
         } else {
-            "Track planned"
+            "track planned"
         };
         vec![
             UiAction::new("open", "Enter", open).with_priority(ActionPriority::Essential),
@@ -155,13 +155,13 @@ impl LearnHub {
                 "close",
                 "Esc",
                 if self.details && !self.wide() {
-                    "All tracks"
+                    "all tracks"
                 } else {
-                    "Start editing"
+                    "start editing"
                 },
             )
             .with_priority(ActionPriority::Essential),
-            UiAction::new("next", "j/k", "Choose track").with_trigger("j"),
+            UiAction::new("next", "j/k", "choose track").with_trigger("j"),
         ]
     }
 

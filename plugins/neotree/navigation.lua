@@ -503,7 +503,7 @@ function M.loading_rows()
             kind = "directory",
             segments = {
                 M.segment(" ", red.array(), false),
-                M.segment("Loading...", { "gitDecoration.ignoredResourceForeground" }, false),
+                M.segment("Loading…", { "gitDecoration.ignoredResourceForeground" }, false),
             },
             right_segments = red.array(),
         },

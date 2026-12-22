@@ -159,10 +159,7 @@ async fn code_action_opens_a_loading_picker_before_the_server_responds() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(frame.contains("Code actions"), "{frame}");
-    assert!(
-        frame.contains("Fetching available code actions..."),
-        "{frame}"
-    );
+    assert!(frame.contains("Loading code actions…"), "{frame}");
     assert!(frame.contains("Loading actions..."), "{frame}");
     assert!(
         frame

@@ -53,9 +53,9 @@ use crate::{
 use super::{
     first_prompt_line,
     picker_matching::{match_path, path_match_highlights, PathCandidate},
-    spinner_frame, ActionBar, ActionPriority, Component, Dialog, IconCatalog, List, RowClicks,
-    RowStyles, ScreenRect, UiAction, QUERY_MARKER, ROW_PREFIX_WIDTH, SPINNER_FRAME_INTERVAL_MS,
-    WHEEL_ROWS,
+    spinner_frame, ActionBar, ActionPriority, Component, Dialog, IconCatalog, List, Placeholder,
+    RowClicks, RowStyles, ScreenRect, UiAction, QUERY_MARKER, ROW_PREFIX_WIDTH,
+    SPINNER_FRAME_INTERVAL_MS, WHEEL_ROWS,
 };
 
 type SelectAction = Box<dyn Fn(String) -> Action + Send>;
@@ -250,6 +250,8 @@ pub struct Picker {
     filter_highlight_action: Option<FilterHighlightAction>,
     search: String,
     empty_message: Option<String>,
+    empty_is_error: bool,
+    accept_label: &'static str,
     theme: Theme,
     live: bool,
     dynamic_items: Option<PickerItems>,
@@ -466,6 +468,8 @@ impl Picker {
             filter_highlight_action: None,
             search: String::new(),
             empty_message: None,
+            empty_is_error: false,
+            accept_label: "select",
             theme: view.surface.theme.clone(),
             live: false,
             dynamic_items: None,
@@ -529,7 +533,7 @@ impl Picker {
                     .map(PickerItems::len)
                     .unwrap_or_else(|| self.items.len());
                 let rows = item_count.clamp(4, sizing.max_rows.max(4));
-                let height = rows.saturating_add(3).min(total_height.saturating_sub(1));
+                let height = rows.saturating_add(4).min(total_height.saturating_sub(1));
                 PickerRect {
                     x: total_width.saturating_sub(width.saturating_add(2)) / 2,
                     y: total_height.saturating_sub(height.saturating_add(1)) / 2,
@@ -1024,6 +1028,27 @@ impl Picker {
 
     pub fn set_empty_message(&mut self, message: Option<String>) {
         self.empty_message = message;
+        self.empty_is_error = false;
+    }
+
+    pub(crate) fn set_empty_error(&mut self, message: impl Into<String>) {
+        self.empty_message = Some(message.into());
+        self.empty_is_error = true;
+    }
+
+    /// Names what Enter does in the footer.
+    pub(crate) fn set_accept_label(&mut self, label: &'static str) {
+        self.accept_label = label;
+    }
+
+    fn placeholder_row(&self) -> Placeholder<'_> {
+        match &self.empty_message {
+            Some(message) if self.empty_is_error => Placeholder::Error(message),
+            Some(message) => Placeholder::Info(message),
+            None if self.busy_since.is_some() => Placeholder::Info("Loading…"),
+            None if self.search.is_empty() => Placeholder::Info("No items"),
+            None => Placeholder::Info("No matches"),
+        }
     }
 
     pub fn set_status(&mut self, status: Option<String>) {
@@ -1767,12 +1792,7 @@ impl Picker {
     }
 
     fn layout(&self) -> PickerLayout {
-        let action_rows = usize::from(
-            (!self.key_actions.is_empty()
-                || !self.native_actions.is_empty()
-                || self.show_filter_reset())
-                && self.height >= 6,
-        );
+        let action_rows = usize::from(self.height >= 6);
         let action_y = (action_rows > 0).then_some(self.y + self.height.saturating_sub(1));
         let content_y = match self.input_position {
             PickerInputPosition::Top => self.y + 3,
@@ -3802,9 +3822,8 @@ impl Component for Picker {
         if !self.native_actions.is_empty() {
             return self.native_actions.clone();
         }
-        let mut actions = vec![
-            UiAction::new("select", "Enter", "select").with_priority(ActionPriority::Essential)
-        ];
+        let mut actions = vec![UiAction::new("select", "Enter", self.accept_label)
+            .with_priority(ActionPriority::Essential)];
         actions.extend(self.key_actions.iter().map(|action| {
             UiAction::new(
                 format!("custom:{}", action.action),
@@ -3817,12 +3836,11 @@ impl Component for Picker {
             actions.push(UiAction::new(
                 Self::RESET_FILTERS_ACTION,
                 Self::RESET_FILTERS_KEY,
-                "Reset filters",
+                "reset filters",
             ));
         }
-        actions.push(
-            UiAction::new("cancel", "Esc", "cancel").with_priority(ActionPriority::Essential),
-        );
+        actions
+            .push(UiAction::new("cancel", "Esc", "close").with_priority(ActionPriority::Essential));
         actions.extend(super::picker_reference_actions());
         actions
     }
@@ -4030,13 +4048,20 @@ impl Component for Picker {
             self.draw_plain_items(buffer, layout.results);
         }
         if self.list.is_empty() {
-            if let Some(message) = &self.empty_message {
-                let line = fit_display_width(message, layout.results.width.saturating_sub(2));
-                buffer.set_text(
-                    layout.results.x + 1,
-                    layout.results.y,
-                    &line,
+            let PickerRect {
+                x,
+                y,
+                width,
+                height,
+            } = layout.results;
+            if height > 0 {
+                self.placeholder_row().paint(
+                    buffer,
+                    &self.theme,
                     &self.theme.ui_style.picker_item,
+                    x,
+                    y,
+                    width,
                 );
             }
         }
@@ -4779,7 +4804,7 @@ mod tests {
             select(&mut picker),
             Some(KeyAction::Multiple(vec![
                 Action::CloseDialog,
-                Action::Picked("item-14".to_string(), None),
+                Action::Picked("item-13".to_string(), None),
             ]))
         );
     }
@@ -4952,7 +4977,7 @@ mod tests {
             select(&mut picker),
             Some(KeyAction::Multiple(vec![
                 Action::CloseDialog,
-                Action::Picked("item-14".to_string(), None),
+                Action::Picked("item-13".to_string(), None),
             ]))
         );
     }
@@ -5032,6 +5057,50 @@ mod tests {
     }
 
     #[test]
+    fn every_picker_names_enter_and_esc_at_any_width() {
+        for width in [40, 60, 100, 160] {
+            let editor = test_editor_with_theme_and_size(Theme::default(), width, 24);
+            for presentation in [PickerPresentation::Default, PickerPresentation::Compact] {
+                let mut picker = Picker::new_live_with_options(
+                    Some("Files".into()),
+                    &editor,
+                    &["one".to_string()],
+                    None,
+                    LegacyPickerOptions {
+                        initial_selection: None,
+                        presentation,
+                    },
+                );
+                picker.set_accept_label("open");
+                let mut buffer = RenderBuffer::new(width, 24, &Style::default());
+                picker.draw(&mut buffer).unwrap();
+                let footer = render_row(&buffer, picker.layout().action_y.unwrap());
+                assert!(footer.contains("Enter open"), "{width}: {footer}");
+                assert!(footer.contains("Esc close"), "{width}: {footer}");
+                assert!(!footer.contains('+'), "{width}: {footer}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_picker_says_whether_it_is_loading_empty_or_failed() {
+        let editor = test_editor();
+        let mut picker = Picker::new(Some("Files".into()), &editor, &["one".to_string()], None);
+        let first_row = |picker: &Picker| {
+            let mut buffer = RenderBuffer::new(80, 24, &Style::default());
+            picker.draw(&mut buffer).unwrap();
+            render_row(&buffer, picker.layout().results.y)
+        };
+        assert!(first_row(&picker).contains("one"));
+        picker.set_search("zzz".into());
+        assert!(first_row(&picker).contains("No matches"));
+        picker.set_busy(true);
+        assert!(first_row(&picker).contains("Loading…"));
+        picker.set_empty_error("Could not load");
+        assert!(first_row(&picker).contains("Could not load"));
+    }
+
+    #[test]
     fn picker_status_does_not_overwrite_the_query() {
         let editor = test_editor();
         let mut picker = Picker::new(
@@ -5047,8 +5116,7 @@ mod tests {
 
         picker.draw(&mut buffer).unwrap();
 
-        let separator_y = picker.y + picker.height.saturating_sub(2);
-        let prompt_y = picker.y + picker.height.saturating_sub(1);
+        let (separator_y, prompt_y) = (picker.layout().separator_y, picker.layout().query_y);
         assert!(render_row(&buffer, separator_y).contains("Searching (0/500)"));
         assert!(render_row(&buffer, prompt_y).contains("ProjectSearch"));
         assert!(!render_row(&buffer, prompt_y).contains("Searching"));
@@ -7731,7 +7799,7 @@ mod tests {
                 dynamic_item("custom", "+ Add custom source…"),
             ])
             .placeholder("Search language packs")
-            .status("2 packs · Enter open")
+            .status("2 packs")
             .content_sized(88, 14)
             .fit_content_width(56)
             .status_on_query_line()
@@ -7741,7 +7809,7 @@ mod tests {
         picker.draw(&mut buffer).unwrap();
 
         assert_eq!(picker.width, 56);
-        assert_eq!(picker.height, 7);
+        assert_eq!(picker.height, 8);
         assert!(picker.layout().preview.is_none());
         let result_row = render_row(&buffer, picker.layout().results.y);
         assert!(result_row.contains("Go language support"));
@@ -7753,7 +7821,7 @@ mod tests {
         assert!(result_row.contains("Official · v0.1.0  │"));
         assert!(render_row(&buffer, picker.layout().results.y + 2).contains("+ Add custom source…"));
         assert!(!render_row(&buffer, picker.layout().separator_y).contains("2 packs"));
-        assert!(render_row(&buffer, picker.layout().query_y).contains("2 packs · Enter open"));
+        assert!(render_row(&buffer, picker.layout().query_y).contains("2 packs"));
 
         picker.filter("go");
         assert_eq!(picker.width, 56);
@@ -8684,8 +8752,7 @@ mod tests {
         let item_cell = &buffer.cells[(picker.y + 2) * buffer.width + picker.x + 3];
         assert_eq!(item_cell.style, theme.ui_style.picker_item);
 
-        let prompt_cell = &buffer.cells
-            [(picker.y + picker.height.saturating_sub(1)) * buffer.width + picker.x + 3];
+        let prompt_cell = &buffer.cells[picker.layout().query_y * buffer.width + picker.x + 3];
         assert_eq!(prompt_cell.style, theme.ui_style.picker_prompt);
     }
 }
