@@ -37,12 +37,13 @@ pub fn run(config_dir: &Path) -> anyhow::Result<Outcome> {
     io::stdout().flush()?;
 
     if prompt_yes_no(true)? {
-        write_default_assets(config_dir)?;
+        let message = if write_default_assets(config_dir)? {
+            "✓ Created your starter config."
+        } else {
+            "✓ Kept the config that was already there."
+        };
         println!();
-        println!(
-            "  {}",
-            paint(GREEN, "✓ Created your starter config.", use_color)
-        );
+        println!("  {}", paint(GREEN, message, use_color));
         println!("  {}", paint(DIM, "Launching red…", use_color));
         println!();
         Ok(Outcome::Initialized)
@@ -63,11 +64,16 @@ pub fn run(config_dir: &Path) -> anyhow::Result<Outcome> {
 
 /// Write the starter config under `config_dir`, creating the directory if
 /// needed. Themes and plugins stay embedded until the user chooses to override
-/// them in their config directory.
-fn write_default_assets(config_dir: &Path) -> anyhow::Result<()> {
+/// them in their config directory. Returns false, leaving the file alone, if a
+/// config appeared while the user was answering the prompt.
+fn write_default_assets(config_dir: &Path) -> anyhow::Result<bool> {
     fs::create_dir_all(config_dir)?;
-    fs::write(config_dir.join("config.toml"), assets::starter_config())?;
-    Ok(())
+    let path = config_dir.join("config.toml");
+    match crate::file_io::write_new_file(&path, assets::starter_config().as_bytes()) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Writes an optional starter config without overwriting an existing user file.
@@ -207,6 +213,15 @@ mod tests {
         assert!(parsed.is_ok(), "starter config should parse: {parsed:?}");
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn starter_config_preserves_a_file_created_after_the_welcome_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "# user settings").unwrap();
+        assert!(!write_default_assets(dir.path()).unwrap());
+        assert_eq!(fs::read_to_string(path).unwrap(), "# user settings");
     }
 
     #[test]
