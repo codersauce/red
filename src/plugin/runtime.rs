@@ -19957,6 +19957,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn neotree_help_opens_a_picker_and_keeps_the_plugin_running() {
+        drain_requests();
+        let mut runtime = Runtime::new();
+        runtime.load_bundled_plugin("neotree").await.unwrap();
+
+        for _ in 0..2 {
+            runtime
+                .notify(
+                    "panel:event:neotree",
+                    serde_json::json!({ "action": "?", "row": null }),
+                )
+                .await
+                .unwrap();
+            let (handle, item) = match ACTION_DISPATCHER.recv_request() {
+                PluginRequest::OpenCallbackPicker {
+                    owner,
+                    handle,
+                    title,
+                    items,
+                    ..
+                } => {
+                    assert_eq!(owner, "neotree");
+                    assert_eq!(title.as_deref(), Some("Neo-tree keys"));
+                    (handle, items.into_iter().next().unwrap())
+                }
+                _ => panic!("expected the Neo-tree help picker"),
+            };
+            runtime
+                .notify_picker(handle, PickerCallback::Selected(item))
+                .unwrap();
+            assert!(ACTION_DISPATCHER.try_recv_request().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn neotree_emits_create_and_multi_item_delete_file_operations() {
         drain_requests();
 
