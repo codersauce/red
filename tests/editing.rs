@@ -9549,14 +9549,13 @@ async fn rust_paste_leaves_the_cursor_on_the_line_it_reindents() {
         harness.assert_cursor_at(x, to);
     }
 
-    // The column after `p` depends on Vimlet, the line doesn't.
     let mut harness = comment_harness("main.rs", SOURCE);
     harness
         .execute_action(Action::SetCursor(0, 3))
         .await
         .unwrap();
     type_normal_keys(&mut harness, "yyjjjp").await;
-    assert_eq!(harness.cursor_position().1, 7);
+    harness.assert_cursor_at(4, 7);
 }
 
 #[tokio::test]

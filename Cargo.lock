@@ -6772,9 +6772,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vimlet"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "728b23a6d9c7338b710a0a09911b37b4a645cf5ad769c9ff9f515700a77fadb2"
+checksum = "5f1f1cceb93d48c05f15a699766ca64d22a3182a579ac00c85f932e5767b1717"
 dependencies = [
  "unicode-segmentation",
  "unicode-width 0.2.1",
