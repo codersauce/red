@@ -1,36 +1,36 @@
 schema_version = 1
 version = "0.17.0"
-headline = "Revide keeps itself up to date"
-summary = "Install Revide 0.16.3 manually once. For future releases, follow download progress in the status line and restart when you’re ready. Red and Revide now share a version number."
+headline = "Blood is Red"
+summary = "Open a .blood file and start editing. Red and Revide now include highlighting and indentation for Blood, the new language from Anomaly, and use its language server when Blood is installed."
 website = "https://github.com/codersauce/red/releases/latest"
 
-x_post = """{launch}. Install Revide 0.16.3 once to get future updates in the app. Follow progress in the status line and restart on your schedule. Red and Revide now share a version number.
+x_post = """{launch}. Red and Revide now support Blood, with nothing to configure. Set up language servers from the file that needs them, and use the mouse in every picker.
 
 {url}"""
-bluesky_post = """{launch}. Install Revide 0.16.3 once to get future updates in the app. Follow progress in the status line and restart on your schedule. Red and Revide now share a version number.
+bluesky_post = """{launch}. Red and Revide now support Blood, with nothing to configure. Set up language servers from the file that needs them, and use the mouse in every picker.
 
 {url}"""
 
 [[stories]]
-id = "revide-updates"
-title = "Keep editing while Revide downloads"
-summary = "A small status line hint shows when an update is available. Click it to see release notes and download progress. Choose Restart & Update when you’re ready or let Revide install on quit."
+id = "blood"
+title = "Edit Blood without a language pack"
+summary = "Highlighting, comments and four-space indentation work as soon as you open a .blood file. With the Blood toolchain on PATH, you also get hover, go-to-definition and diagnostics from blood lsp. Blood is pre-alpha, so you can install the blood-language pack when you need a newer grammar."
 status = "new"
-pull_requests = [525]
+pull_requests = [561]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "revide-preferences"
-title = "Choose when to update"
-summary = "Open Settings → General → Software Update to choose automatic installation, downloads only, notifications or manual checks. Use :update to check now. Portable Linux copies keep using their original installation method."
+id = "language-setup"
+title = "Set up a language server from the file"
+summary = "If a language pack's server is missing, click Enable or Set up on the bottom row, or run :LspSetup. Red looks for a server you already have before it offers a download, and you review every download first."
 status = "new"
-pull_requests = [525]
+pull_requests = [537]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "revide-version"
-title = "One version for Red and Revide"
-summary = "Revide now reports the version of the Red editor it includes. Check the version in Settings or run revide --version."
+id = "picker-mouse"
+title = "Use the mouse in every picker"
+summary = "Click to select, double-click to accept and scroll the list or preview under the pointer. Every picker now shows what Enter and Esc do, even in a narrow terminal."
 status = "improved"
-pull_requests = [525]
+pull_requests = [544, 545]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
