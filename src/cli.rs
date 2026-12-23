@@ -340,7 +340,8 @@ pub struct PluginInstallArgs {
     /// Override the official catalog URL for this catalog installation.
     #[arg(long, value_name = "URL", requires = "catalog")]
     pub catalog_url: Option<String>,
-    /// Approve verified native grammars (default in an interactive terminal).
+    /// Approve native grammars without asking. Packs from the official catalog are
+    /// approved by default in an interactive terminal.
     #[arg(long)]
     pub trust_native_grammars: bool,
     /// Skip native grammar approval even in an interactive terminal.

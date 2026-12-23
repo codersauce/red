@@ -32,7 +32,8 @@ use crate::{config::LanguageConfig, grammar::GrammarTrustStore};
 
 use super::{
     catalog::{
-        is_legacy_python_pack, validate_catalog_url, CatalogArtifact, CatalogPackage, PluginCatalog,
+        is_legacy_python_pack, validate_catalog_url, CatalogArtifact, CatalogPackage,
+        PluginCatalog, DEFAULT_PLUGIN_CATALOG_URL,
     },
     registry::{
         host_api_requirement_is_supported, host_api_requirement_requires_at_least,
@@ -688,6 +689,14 @@ impl PreparedInstallation {
     }
 }
 
+/// How a command-line install treats a package's native grammars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approval {
+    Grant,
+    Skip,
+    Ask,
+}
+
 /// A staged install or update. Dropping it discards the pending download.
 pub struct PackageReview {
     prepared: PreparedInstallation,
@@ -722,6 +731,35 @@ impl PackageReview {
 
     pub fn is_update(&self) -> bool {
         self.previous.is_some()
+    }
+
+    /// Red's own catalog is reviewed, so its packs need no question. An earlier
+    /// refusal stands until the user approves explicitly.
+    pub fn approval(&self, approve: bool, skip: bool) -> Approval {
+        let official = matches!(&self.prepared.source,
+            PluginInstallSource::Catalog { catalog_url, .. }
+                if catalog_url == DEFAULT_PLUGIN_CATALOG_URL);
+        let already_approved = self.is_update() && !self.changed;
+        if self.grammar_count == 0 || skip {
+            Approval::Skip
+        } else if approve {
+            Approval::Grant
+        } else if self.preserve_unapproved {
+            Approval::Skip
+        } else if official || already_approved {
+            Approval::Grant
+        } else {
+            Approval::Ask
+        }
+    }
+
+    /// Languages whose grammar runs native code.
+    pub fn grammar_languages(&self) -> Vec<String> {
+        self.prepared
+            .digests
+            .iter()
+            .flat_map(|digests| digests.keys().cloned())
+            .collect()
     }
 
     pub fn approval_notice(&self) -> String {
@@ -3309,6 +3347,51 @@ symbol = "tree_sitter_helper"
                 .unwrap()
                 .preserve_unapproved
         );
+    }
+
+    #[tokio::test]
+    async fn only_new_native_code_from_outside_the_official_catalog_needs_an_answer() {
+        let config = tempfile::tempdir().unwrap();
+        let package = tempfile::tempdir().unwrap();
+        write_native_language_package(package.path(), "build-languages", b"first");
+        let manager = PluginPackageManager::new(config.path());
+        let mut review = manager.review_path(package.path()).await.unwrap();
+        assert_eq!(review.approval(false, false), Approval::Ask);
+        assert_eq!(review.approval(true, false), Approval::Grant);
+        assert_eq!(review.approval(false, true), Approval::Skip);
+        assert_eq!(review.grammar_languages(), ["buildspec"]);
+
+        let local = review.prepared.source.clone();
+        for (url, expected) in [
+            (DEFAULT_PLUGIN_CATALOG_URL, Approval::Grant),
+            ("https://example.com/catalog.json", Approval::Ask),
+        ] {
+            review.prepared.source = PluginInstallSource::Catalog {
+                catalog_url: url.into(),
+                package: PluginId::parse("build-languages").unwrap(),
+                version: Version::new(1, 0, 0),
+                resolved_commit: String::new(),
+                artifact_url: String::new(),
+                artifact_sha256: String::new(),
+            };
+            assert_eq!(review.approval(false, false), expected, "{url}");
+        }
+        review.prepared.source = local;
+
+        // Unchanged approved bytes need no second answer. Changed bytes do.
+        let plugin = manager.activate_review(review, true).unwrap();
+        let review = manager.review_update(&plugin.id).await.unwrap();
+        assert_eq!(review.approval(false, false), Approval::Grant);
+        let grammar = package.path().join("grammars/buildspec.so");
+        fs::write(&grammar, b"second").unwrap();
+        let review = manager.review_update(&plugin.id).await.unwrap();
+        assert_eq!(review.approval(false, false), Approval::Ask);
+        manager.activate_review(review, false).unwrap();
+        GrammarTrustStore::new(config.path())
+            .revoke_path(&grammar)
+            .unwrap();
+        let review = manager.review_update(&plugin.id).await.unwrap();
+        assert_eq!(review.approval(false, false), Approval::Skip);
     }
 
     #[tokio::test]

@@ -427,8 +427,10 @@ checks the archive's declared byte length and SHA-256 digest before extracting
 it, validates its manifest against the catalog entry, and verifies every
 bundled grammar digest. **Grammars run native code inside Red.** Install
 only from a source you trust. The default picker action and interactive
-terminal installs approve the verified grammar bytes during installation.
-Choose the option without approval to review the package first.
+terminal installs from the official catalog approve the verified grammar bytes
+during installation. For a pack from anywhere else, `red plugin install` asks
+first, and pressing Enter declines. Choose the option without approval to
+review the package first.
 
 Scripts, CI, redirected input or output, and bulk updates grant no new
 approvals by default. To approve the installed bytes explicitly, use this
@@ -603,11 +605,14 @@ red plugin install --path ./acme-languages
 red plugin install acme/red-languages
 ```
 
-Pass `--no-trust-native-grammars` to skip approval even in an interactive
-terminal. You can approve the exact installed bytes later with
+In an interactive terminal, Red asks before it approves native code from these
+sources. If you decline, the pack is installed and its native grammars stay
+inactive. Pass `--trust-native-grammars` or `--no-trust-native-grammars` to
+answer in advance. You can approve the exact installed bytes later with
 `red language trust acme` or withdraw approval with `red language untrust acme`.
 An interactive update of a single approved pack can approve changed bytes in
-the same step. A previous refusal or revocation still defaults to no approval.
+the same step, and asks again if the pack is not from the official catalog. A
+previous refusal or revocation still defaults to no approval.
 A local rebuild that changes a grammar invalidates its approval. A package
 cannot grant itself permission to load native code.
 
