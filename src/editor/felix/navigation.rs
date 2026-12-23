@@ -219,6 +219,10 @@ impl Editor {
                         .send_request_for_file(&file, method, params, false)
                         .await
                     {
+                        // Zero means that no server was asked, so nothing will answer.
+                        Ok(0) => self.set_routine_warning(Some(
+                            "no language server is available for this file".to_string(),
+                        )),
                         Ok(id) => {
                             if let Some(owner) = self.felix_owner() {
                                 self.felix.definition_owners.insert(id, owner);

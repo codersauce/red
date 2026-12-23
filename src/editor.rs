@@ -20275,7 +20275,15 @@ impl Editor {
                             .lsp
                             .goto_definition(&file, position.character, position.line)
                             .await?;
-                        self.pending_definition_requests.insert(request_id);
+                        // Zero means that no server was asked, so nothing will answer.
+                        if request_id > 0 {
+                            self.pending_definition_requests.insert(request_id);
+                        } else {
+                            self.set_routine_warning(Some(
+                                "no language server is available for this file".to_string(),
+                            ));
+                            self.draw_commandline(buffer);
+                        }
                     } else {
                         self.set_routine_warning(Some("No definition found".to_string()));
                         self.draw_commandline(buffer);
@@ -36528,6 +36536,44 @@ builtin = "rust"
             .await
             .unwrap();
         assert_eq!(editor.buffer_line(), 2);
+    }
+
+    #[tokio::test]
+    async fn jumps_still_work_after_go_to_definition_without_a_language_server() {
+        let mut config = Config::default();
+        config.lsp.servers.clear();
+        let mut editor = Editor::with_size(
+            Box::new(crate::lsp::LspManager::new(config.lsp.clone())),
+            /*width*/ 80,
+            /*height*/ 24,
+            config,
+            Theme::default(),
+            vec![Buffer::new(
+                Some("notes.txt".to_string()),
+                "zero\none\ntwo\n".to_string(),
+            )],
+        )
+        .unwrap();
+        editor.test_disable_terminal_output();
+        let mut frame = RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
+        let mut runtime = Runtime::new();
+
+        for action in [Action::GoToDefinition, Action::MoveToBottom] {
+            editor
+                .execute(&action, &mut frame, &mut runtime)
+                .await
+                .unwrap();
+        }
+        let bottom = editor.buffer_line();
+        assert!(bottom > 0);
+
+        for (action, line) in [(Action::JumpBack, 0), (Action::JumpForward, bottom)] {
+            editor
+                .execute(&action, &mut frame, &mut runtime)
+                .await
+                .unwrap();
+            assert_eq!(editor.buffer_line(), line, "{action:?}");
+        }
     }
 
     #[tokio::test]
