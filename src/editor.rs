@@ -1401,6 +1401,24 @@ impl Editor {
         plugin_storage_value_for_workspace(&self.preferences, plugin, key, &get_workspace_path())
     }
 
+    /// The value stays available and is written with the next save that works.
+    fn save_plugin_storage_value(&mut self, plugin: &str, key: &str, value: Value) {
+        const ISSUE: &str = "plugin-storage";
+        let key = self.scoped_plugin_storage_key(plugin, key);
+        match self.preferences.set_plugin_storage(plugin, &key, value) {
+            Ok(()) => self.resolve_issue(&NotificationSource::Editor, ISSUE),
+            Err(error) => {
+                log!("could not save data of plugin {plugin}: {error}");
+                self.report_issue(
+                    ISSUE.into(),
+                    format!(
+                        "Could not save data of plugin {plugin}: {error}. Check the free disk space and the permissions of Red's preferences.json."
+                    ),
+                );
+            }
+        }
+    }
+
     fn delete_plugin_storage_value(&mut self, plugin: &str, key: &str) -> anyhow::Result<()> {
         let scoped_key = self.scoped_plugin_storage_key(plugin, key);
         if plugin == "session_restore"
@@ -10905,8 +10923,7 @@ impl Editor {
                     if let Some(slot) = self.project_search_filter_slot(&plugin, &key) {
                         slot.save(value);
                     } else {
-                        let key = self.scoped_plugin_storage_key(&plugin, &key);
-                        self.preferences.set_plugin_storage(&plugin, &key, value)?;
+                        self.save_plugin_storage_value(&plugin, &key, value);
                     }
                 }
                 PluginRequest::GetEditorState { request_id } => {
@@ -32575,6 +32592,47 @@ mod test {
 
     fn drain_plugin_requests() {
         while ACTION_DISPATCHER.try_recv_request().is_some() {}
+    }
+
+    #[tokio::test]
+    async fn plugin_data_that_cannot_be_saved_is_reported_and_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("preferences.json");
+        let set = |value: i32| PluginRequest::SetPluginStorage {
+            plugin: "counter".to_string(),
+            key: "number".to_string(),
+            value: json!(value),
+        };
+        drain_plugin_requests();
+        let mut editor = test_editor(100, 12);
+        editor.preferences = PreferencesStore::load(&path);
+        let mut core = DetachedEditorCore::new(editor).await.unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        ACTION_DISPATCHER.send_request(set(41));
+        core.tick().await.unwrap();
+
+        assert!(core
+            .editor
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("Could not save data of plugin counter")));
+        assert_eq!(
+            core.editor.plugin_storage_value("counter", "number"),
+            Some(&json!(41))
+        );
+
+        std::fs::remove_dir(&path).unwrap();
+        ACTION_DISPATCHER.send_request(set(42));
+        core.tick().await.unwrap();
+
+        assert!(!core
+            .editor
+            .notifications
+            .records()
+            .any(|record| !record.is_dismissed()));
+        let saved = PreferencesStore::load(&path).plugin_storage_snapshot();
+        assert_eq!(saved.values().collect::<Vec<_>>(), [&json!(42)]);
     }
 
     #[tokio::test]
