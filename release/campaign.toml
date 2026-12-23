@@ -1,5 +1,5 @@
 schema_version = 1
-version = "0.16.3"
+version = "0.17.0"
 headline = "Revide keeps itself up to date"
 summary = "Install Revide 0.16.3 manually once. For future releases, follow download progress in the status line and restart when you’re ready. Red and Revide now share a version number."
 website = "https://github.com/codersauce/red/releases/latest"
