@@ -4984,6 +4984,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "libloading",
+ "memchr",
  "minisign-verify",
  "mlua",
  "mmdflux",

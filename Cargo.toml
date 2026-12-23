@@ -110,6 +110,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 json_comments = "0.2.2"
 lazy_static = "1.5.0"
 libloading = "0.8.9"
+memchr = "2.7"
 minisign-verify = "0.3.0"
 nix = { version = "0.28.0", features = ["fs", "process", "signal"] }
 notify = "8.2.0"
