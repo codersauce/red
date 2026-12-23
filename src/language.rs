@@ -7,11 +7,15 @@ use std::path::Path;
 
 pub use crate::grammar::{host_target, GrammarTrustStore};
 use crate::{
-    config::{Config, ConfigDiagnosticSeverity, LoadedConfig, PYTHON_EXTENSIONS},
+    config::{Config, ConfigDiagnosticSeverity, LoadedConfig, BLOOD_EXTENSIONS, PYTHON_EXTENSIONS},
     highlighter::LanguageRegistry,
     lsp::config::document,
     plugin::package::{ActivePackage, PluginPackageManager, PluginPackageManifest},
 };
+
+/// Built-in servers that Red attaches only when their command is installed.
+const OPTIONAL_SERVERS: [(&str, &[&str]); 2] =
+    [("python", PYTHON_EXTENSIONS), ("blood", BLOOD_EXTENSIONS)];
 
 /// Use the same assembly path for initial startup, language reload and the CLI.
 pub fn registry(config: &Config, config_dir: &Path) -> Result<LanguageRegistry> {
@@ -110,12 +114,13 @@ pub fn finalize_language_configuration_with_packages(
             continue;
         };
         // A language-local server override inherits the bundled file selectors.
-        if id == "python"
-            && definition.lsp.is_some()
-            && definition.extensions.is_empty()
-            && definition.filenames.is_empty()
-        {
-            definition.extensions = PYTHON_EXTENSIONS.iter().map(ToString::to_string).collect();
+        if let Some((_, extensions)) = OPTIONAL_SERVERS.iter().find(|(name, _)| *name == id) {
+            if definition.lsp.is_some()
+                && definition.extensions.is_empty()
+                && definition.filenames.is_empty()
+            {
+                definition.extensions = extensions.iter().map(ToString::to_string).collect();
+            }
         }
         let semantic_error = definition
             .comment
@@ -192,55 +197,55 @@ pub fn finalize_language_configuration_with_packages(
         .config
         .apply_language_definitions(&explicit_servers, &explicit_comments)?;
     crate::language_tools::apply(&mut loaded.config, config_dir, packages, &explicit_servers);
-    if explicit_servers.contains("python") {
-        // A command-only override previously received its selectors from the pack.
-        if let Some(server) = loaded
-            .config
-            .lsp
-            .servers
-            .get_mut("python")
-            .filter(|server| server.documents().is_empty())
-        {
-            server.documents.push(document("python", PYTHON_EXTENSIONS));
+    for (id, extensions) in OPTIONAL_SERVERS {
+        if explicit_servers.contains(id) {
+            // A command-only override inherits the bundled file selectors.
+            if let Some(server) = loaded
+                .config
+                .lsp
+                .servers
+                .get_mut(id)
+                .filter(|server| server.documents().is_empty())
+            {
+                server.documents.push(document(id, extensions));
+            }
+        } else {
+            resolve_optional_server(&mut loaded.config, id);
         }
-    } else {
-        resolve_optional_pyright(&mut loaded.config);
     }
     Ok(())
 }
 
-/// Only the bundled Pyright route is optional. Keep explicit commands intact so
-/// users can diagnose a missing custom server, and don't double-attach Pyright.
-fn resolve_optional_pyright(config: &mut Config) {
-    if config.languages.iter().any(|(id, language)| {
+/// Only the bundled route is optional. Keep explicit commands intact so users
+/// can diagnose a missing custom server, and don't attach two servers.
+fn resolve_optional_server(config: &mut Config, id: &str) {
+    if config.languages.iter().any(|(language_id, language)| {
         language.lsp.as_ref().is_some_and(|lsp| {
-            lsp.command.is_some() && lsp.server.as_deref().unwrap_or(id) == "python"
+            lsp.command.is_some() && lsp.server.as_deref().unwrap_or(language_id) == id
         })
     }) {
         return;
     }
     let servers = &mut config.lsp.servers;
-    let Some(mut pyright) = servers.remove("python") else {
+    let Some(mut bundled) = servers.remove(id) else {
         return;
     };
-    if servers.values().any(|server| {
-        server
-            .documents()
-            .iter()
-            .any(|doc| doc.language_id == "python")
-    }) {
+    if servers
+        .values()
+        .any(|server| server.documents().iter().any(|doc| doc.language_id == id))
+    {
         return;
     }
-    if let Some(path) = crate::utils::find_executable(&pyright.command) {
-        pyright.command = path.to_string_lossy().into_owned();
-        servers.insert("python".into(), pyright);
+    if let Some(path) = crate::utils::find_executable(&bundled.command) {
+        bundled.command = path.to_string_lossy().into_owned();
+        servers.insert(id.into(), bundled);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lsp::LspManager;
+    use crate::{lsp::LspManager, plugin::package::PluginInstallSource};
 
     #[test]
     fn only_an_available_pyright_is_attached_to_bundled_python_files() {
@@ -294,6 +299,73 @@ mod tests {
             assert_eq!(routes.len(), 1, "{source}");
             assert_eq!(routes[0].server_name, expected);
         }
+    }
+
+    #[test]
+    fn blood_works_without_setup_and_attaches_only_an_available_server() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        for (command, available) in [
+            (directory.path().join("missing-blood"), false),
+            (std::env::current_exe().unwrap(), true),
+        ] {
+            let mut loaded = Config::load_user_toml("", &path, &[]).unwrap();
+            loaded.config.lsp.servers.get_mut("blood").unwrap().command =
+                command.to_str().unwrap().into();
+            finalize_language_configuration(&mut loaded, directory.path()).unwrap();
+            assert!(loaded.is_clean());
+            assert_eq!(loaded.config.commenting.languages["blood"], "// %s");
+            let routes = LspManager::new(loaded.config.lsp).resolve_documents("main.blood");
+            assert_eq!(routes.len(), usize::from(available));
+        }
+
+        let mut loaded =
+            Config::load_user_toml("[languages.blood.lsp]\ncommand = 'custom'", &path, &[])
+                .unwrap();
+        finalize_language_configuration(&mut loaded, directory.path()).unwrap();
+        assert!(loaded.is_clean());
+        let routes = LspManager::new(loaded.config.lsp).resolve_documents("package.blood");
+        assert_eq!(routes.len(), 1);
+    }
+
+    #[test]
+    fn an_installed_blood_pack_replaces_the_built_in_grammar() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest: PluginPackageManifest = toml::from_str(
+            r#"
+[plugin]
+id = "blood-language"
+name = "Blood language support"
+version = "9.0.0"
+red_api = "*"
+[languages.blood]
+extensions = ["blood"]
+[languages.blood.grammar]
+builtin = "rust"
+[languages.blood.lsp]
+command = "pack-blood"
+"#,
+        )
+        .unwrap();
+        let mut loaded =
+            Config::load_user_toml("", &directory.path().join("config.toml"), &[]).unwrap();
+        let package = ActivePackage {
+            root: directory.path().into(),
+            manifest,
+            source: PluginInstallSource::Path {
+                path: directory.path().into(),
+            },
+        };
+        finalize_language_configuration_with_packages(&mut loaded, directory.path(), &[package])
+            .unwrap();
+        assert!(loaded.is_clean(), "{:?}", loaded.diagnostics);
+        assert_eq!(loaded.config.lsp.servers["blood"].command, "pack-blood");
+        let registry = registry(&loaded.config, directory.path()).unwrap();
+        let (pack, _) = registry.indentation_language("blood").unwrap();
+        let (rust, _) = LanguageRegistry::bundled()
+            .indentation_language("rust")
+            .unwrap();
+        assert_eq!(pack, rust);
     }
 
     #[test]

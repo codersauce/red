@@ -27,6 +27,8 @@ contents:
     dst: /usr/share/doc/red-editor/helix-MPL-2.0.txt
   - src: ./neovim.txt
     dst: /usr/share/doc/red-editor/neovim.txt
+  - src: ./tree-sitter-blood-MIT.txt
+    dst: /usr/share/doc/red-editor/tree-sitter-blood-MIT.txt
 overrides:
   deb:
     depends:

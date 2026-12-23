@@ -23,7 +23,7 @@ use tree_sitter_language::LanguageFn;
 pub use crate::utils::normalized_extension;
 
 use crate::{
-    config::{LanguageConfig, LanguageGrammarConfig, PYTHON_EXTENSIONS},
+    config::{LanguageConfig, LanguageGrammarConfig, BLOOD_EXTENSIONS, PYTHON_EXTENSIONS},
     grammar::GrammarTrustStore,
     theme::{Style, Theme},
     utils::expand_user_path,
@@ -558,6 +558,7 @@ fn bundled_indent_query(id: &str) -> Option<&'static str> {
         "toml" => Some(include_str!("queries/indents/toml.scm")),
         "powershell" => Some(include_str!("queries/indents/powershell.scm")),
         "python" => Some(include_str!("queries/indents/python.scm")),
+        "blood" => Some(include_str!("queries/indents/blood.scm")),
         "bash" => Some(include_str!("queries/indents/bash.scm")),
         "fish" => Some(include_str!("queries/indents/fish.scm")),
         "lua" => Some(include_str!("queries/indents/lua.scm")),
@@ -569,6 +570,7 @@ fn bundled_indent_query(id: &str) -> Option<&'static str> {
 
 fn package_textobject_fallback(id: &str) -> Option<&'static str> {
     Some(match id {
+        "blood" => include_str!("queries/textobjects/blood.scm"),
         "c" => include_str!("queries/textobjects/c.scm"),
         "c-sharp" | "c_sharp" => include_str!("queries/textobjects/c-sharp.scm"),
         "cpp" => include_str!("queries/textobjects/cpp.scm"),
@@ -912,6 +914,8 @@ const PYTHON_HIGHLIGHT_QUERIES: &[&str] = &[
     include_str!("queries/highlights/python.scm"),
 ];
 
+const BLOOD_HIGHLIGHT_QUERIES: &[&str] = &[include_str!("queries/highlights/blood.scm")];
+
 const LANGUAGE_NAMES: &[(&str, &str)] = &[
     ("rs", "rust"),
     ("rust", "rust"),
@@ -929,6 +933,7 @@ const LANGUAGE_NAMES: &[(&str, &str)] = &[
     ("yml", "yaml"),
     ("md", "markdown"),
     ("markdown", "markdown"),
+    ("blood", "blood"),
     ("bash", "bash"),
     ("sh", "bash"),
     ("shell", "bash"),
@@ -1758,6 +1763,7 @@ fn bundled_highlight_definition(definition: &RuntimeLanguageDefinition, language
         "fish" => &[tree_sitter_fish::HIGHLIGHTS_QUERY][..],
         "powershell" => &[tree_sitter_powershell::HIGHLIGHTS_QUERY][..],
         "python" => PYTHON_HIGHLIGHT_QUERIES,
+        "blood" => BLOOD_HIGHLIGHT_QUERIES,
         "lua" => &[tree_sitter_lua::HIGHLIGHTS_QUERY][..],
         "html" => &[tree_sitter_html::HIGHLIGHTS_QUERY][..],
         _ => return false,
@@ -2610,6 +2616,16 @@ fn language_definitions() -> Vec<BundledLanguageDefinition> {
             language: Some(|| tree_sitter_python::LANGUAGE.into()),
             highlight_queries: PYTHON_HIGHLIGHT_QUERIES,
             textobject_queries: &[include_str!("queries/textobjects/python.scm")],
+            injection_query: None,
+            specialized: None,
+        },
+        BundledLanguageDefinition {
+            id: "blood",
+            extensions: BLOOD_EXTENSIONS,
+            filenames: &[],
+            language: Some(|| red_tree_sitter_blood::LANGUAGE.into()),
+            highlight_queries: BLOOD_HIGHLIGHT_QUERIES,
+            textobject_queries: &[include_str!("queries/textobjects/blood.scm")],
             injection_query: None,
             specialized: None,
         },
@@ -5659,6 +5675,7 @@ mod tests {
             ("json", r#"{"value": true}"#),
             ("toml", "value = true\n"),
             ("python", "def main():\n    return True\n"),
+            ("blood", "pub fn ready() -> bool { true }\n"),
             ("yaml", "value: true\n"),
             ("bash", "if [ -f Cargo.toml ]; then\n  echo yes\nfi\n"),
             (
@@ -5822,6 +5839,7 @@ mod tests {
             highlighter.language_ids(),
             vec![
                 "bash",
+                "blood",
                 "cfg",
                 "conf",
                 "confini",
@@ -5893,6 +5911,38 @@ mod tests {
                 .iter()
                 .any(|s| s.start == start && s.end == start + token.len()));
         }
+    }
+
+    #[test]
+    fn blood_highlights_sources_manifests_and_markdown_fences() {
+        let theme = theme_with_scopes(&["keyword", "string", "function", "comment", "constructor"]);
+        let mut highlighter = Highlighter::new(&theme).unwrap();
+        for file in ["main.blood", "package.blood", "workspace.blood"] {
+            assert_eq!(highlighter.language_id_for_file(Some(file)), Some("blood"));
+        }
+        let source = "// colors\nfn color() -> str {\n    \"red\"\n}\n\ntest \"blood is red\" {\n    let blood = color()\n    assert blood == \"red\"\n}\n";
+        let styles = highlighter
+            .highlight_for_file(Some("main.blood"), source)
+            .unwrap();
+        for token in [
+            "// colors",
+            "fn",
+            "color",
+            "test",
+            "\"blood is red\"",
+            "let",
+            "assert",
+        ] {
+            assert_token_highlighted(&styles, source, token);
+        }
+        let manifest = "Package {\n    name: \"hello\"\n}\n";
+        let styles = highlighter
+            .highlight_for_file(Some("package.blood"), manifest)
+            .unwrap();
+        assert_token_highlighted(&styles, manifest, "\"hello\"");
+        let markdown = "~~~blood\nfn one() -> u64 { 1 }\n~~~\n";
+        let styles = highlighter.highlight("markdown", markdown).unwrap();
+        assert_token_highlighted(&styles, markdown, "fn");
     }
 
     #[test]

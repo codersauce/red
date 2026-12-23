@@ -24,11 +24,11 @@ pub use crate::action::{KeyAction, Keys};
 use crate::assets;
 pub use crate::clipboard::ClipboardConfig;
 pub use crate::editing_model::EditingModel;
-pub(crate) use crate::lsp::config::PYTHON_EXTENSIONS;
 pub use crate::lsp::config::{
     default_language_servers, rust_analyzer_initialization_options, LanguageDocumentConfig,
     LanguageServerConfig, LspConfig,
 };
+pub(crate) use crate::lsp::config::{BLOOD_EXTENSIONS, PYTHON_EXTENSIONS};
 pub use crate::theme::layout::{
     PickerIconStyle, PickerIconsConfig, StatuslineConfig, StatuslineSection,
 };
@@ -813,6 +813,7 @@ fn default_comment_templates() -> HashMap<String, String> {
         ("markdown", "<!-- %s -->"),
         ("powershell", "# %s"),
         ("python", "# %s"),
+        ("blood", "// %s"),
         ("rust", "// %s"),
         ("scss", "/* %s */"),
         ("sql", "-- %s"),

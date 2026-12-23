@@ -6181,7 +6181,7 @@ impl Editor {
             let use_document_prefix = self
                 .highlighter
                 .requires_document_prefix(language_id.as_deref())
-                || (matches!(language_id.as_deref(), Some("fish" | "python"))
+                || (matches!(language_id.as_deref(), Some("blood" | "fish" | "python"))
                     && buffer.line_range_byte_len(0, viewport_end) <= MAX_HIGHLIGHT_SLICE_BYTES);
             let mut parse_start = if use_document_prefix {
                 0

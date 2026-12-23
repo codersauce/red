@@ -1,0 +1,16 @@
+[package]
+name = "red-tree-sitter-blood"
+version = "0.1.0"
+edition = "2021"
+description = "Anomaly's Blood grammar, compiled into Red"
+license = "MIT"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+tree-sitter-language = "0.1.7"
+
+[build-dependencies]
+cc = "1"

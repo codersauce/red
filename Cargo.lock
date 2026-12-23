@@ -4995,6 +4995,7 @@ dependencies = [
  "pulldown-cmark",
  "rayon",
  "red-filetype",
+ "red-tree-sitter-blood",
  "red-workspace-search",
  "regex",
  "reqwest",
@@ -5062,6 +5063,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "red-tree-sitter-blood"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
 ]
 
 [[package]]

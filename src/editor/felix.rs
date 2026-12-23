@@ -1589,6 +1589,7 @@ impl Editor {
         {
             language.tokens = match id.as_str() {
                 "rust" => &["///", "//!", "//"],
+                "blood" => &["///", "//"],
                 "javascript" | "typescript" | "jsx" | "tsx" => &["//"],
                 "bash" | "sh" | "fish" | "toml" | "yaml" | "python" | "py" | "powershell" => &["#"],
                 "lua" => &["--"],

@@ -1,4 +1,9 @@
 [
+  {"name":"blood nested match arms","language":"blood","source":"fn label(n: i64) -> str {\n    match n {\n\n    }\n}","line":2,"expected":8},
+  {"name":"blood align else with if","language":"blood","source":"fn label(n: i64) -> str {\n    if n < 12 {\n        \"morning\"\n    } else {\n        \"later\"\n    }\n}","line":3,"expected":4},
+  {"name":"blood balanced effect clauses before function body","language":"blood","source":"pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n\n}","line":1,"expected":4},
+  {"name":"blood ignore braces in raw strings and line comments","language":"blood","source":"test \"braces\" {\n    let text = r#\"{\"# // {\n\n}","line":2,"expected":4},
+  {"name":"blood package manifest fields","language":"blood","source":"Package {\n\n}","line":1,"expected":4},
   {"name":"python suite","language":"python","source":"def f():\n\n","line":1,"expected":4},
   {"name":"python nested suite","language":"python","source":"def f():\n    if ready:\n\n","line":2,"expected":8},
   {"name":"javascript block","language":"javascript","source":"function f() {\n  if (ready) {\n\n  }\n}","line":2,"expected":4,"width":2},
