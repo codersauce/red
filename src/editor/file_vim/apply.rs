@@ -328,7 +328,15 @@ impl Editor {
                 );
                 self.replace_range(range, &edit.inserted);
             }
+            let mut pos = self.current_buffer().byte_idx_to_position(cursor.0);
             if paste {
+                // Vimlet's cursor counts the pasted indentation, which reindenting can change.
+                let indentation = |editor: &Self, line| {
+                    editor.current_buffer().get(line).map_or(0, |text| {
+                        Self::leading_indentation_text(&text).chars().count()
+                    })
+                };
+                let before = pos.map(|pos| indentation(self, pos.line));
                 if let [edit] = edits.as_slice() {
                     if edit.inserted.contains('\n') {
                         let first = self
@@ -339,8 +347,15 @@ impl Editor {
                         self.reindent_pasted_lines(first, &edit.inserted);
                     }
                 }
+                if let Some((pos, before)) = pos.as_mut().zip(before) {
+                    let after = indentation(self, pos.line);
+                    pos.character = if pos.character < before {
+                        pos.character.min(after)
+                    } else {
+                        pos.character - before + after
+                    };
+                }
             }
-            let pos = self.current_buffer().byte_idx_to_position(cursor.0);
             if *transaction == Transaction::End {
                 self.execute(&Action::EnterMode(Mode::Normal), buffer, runtime)
                     .await?;

@@ -9516,6 +9516,50 @@ async fn rust_visual_line_paste_reindents_multiline_code() {
 }
 
 #[tokio::test]
+async fn rust_paste_leaves_the_cursor_on_the_line_it_reindents() {
+    const SOURCE: &str = concat!(
+        "fn update() {\n",
+        "    if ready() {\n",
+        "        if again() {\n",
+        "            go();\n",
+        "        }\n",
+        "    }\n",
+        "    x();\n",
+        "    y();\n",
+        "}\n",
+    );
+    // Copy a line and paste it over one with less or more indentation.
+    for (from, to, x) in [(3, 6, 4), (6, 3, 12)] {
+        let mut harness = comment_harness("main.rs", SOURCE);
+        harness
+            .execute_action(Action::SetCursor(0, from))
+            .await
+            .unwrap();
+        type_normal_keys(&mut harness, "yy").await;
+        harness
+            .execute_action(Action::SetCursor(0, to))
+            .await
+            .unwrap();
+        type_normal_keys(&mut harness, "Vp").await;
+
+        let mut lines = SOURCE.lines().collect::<Vec<_>>();
+        let pasted = format!("{}{}", " ".repeat(x), lines[from].trim());
+        lines[to] = &pasted;
+        harness.assert_buffer_contents(&(lines.join("\n") + "\n"));
+        harness.assert_cursor_at(x, to);
+    }
+
+    // The column after `p` depends on Vimlet, the line doesn't.
+    let mut harness = comment_harness("main.rs", SOURCE);
+    harness
+        .execute_action(Action::SetCursor(0, 3))
+        .await
+        .unwrap();
+    type_normal_keys(&mut harness, "yyjjjp").await;
+    assert_eq!(harness.cursor_position().1, 7);
+}
+
+#[tokio::test]
 async fn rust_paste_rebases_existing_clipboard_indentation() {
     let original = "impl Recap {\n    fn update(&mut self) {\n        existing();\n    }\n}\n";
     let clipboard = "    if ready() {\n        update();\n    }\n";
