@@ -5007,7 +5007,8 @@ impl PanelManager {
         let content_height = placement
             .height
             .saturating_sub(panel.composer_height(placement.height, placement.width))
-            .saturating_sub(panel.status_height());
+            .saturating_sub(panel.status_height())
+            .saturating_sub(panel.action_footer_height());
         let screen_row = y.saturating_sub(placement.y);
         if screen_row < title_rows
             || screen_row >= content_height
@@ -5769,13 +5770,16 @@ impl PanelManager {
                 panel.blur_scrollback();
                 "composer_focus"
             } else {
-                panel.focus_scrollback(placement.width);
-                let title_rows = text_panel_header_rows(&panel.config)
-                    .saturating_add(panel.picker_header_rows(placement.height));
+                // Focusing can add or remove the row of shortcuts. The click was
+                // aimed at the rows as they are on the screen now.
                 let content_height = placement
                     .height
                     .saturating_sub(composer_height)
-                    .saturating_sub(panel.status_height());
+                    .saturating_sub(panel.status_height())
+                    .saturating_sub(panel.action_footer_height());
+                panel.focus_scrollback(placement.width);
+                let title_rows = text_panel_header_rows(&panel.config)
+                    .saturating_add(panel.picker_header_rows(placement.height));
                 let screen_row = y.saturating_sub(placement.y);
                 if screen_row >= title_rows && screen_row < content_height {
                     let layout = panel.layout(placement.width);
@@ -5879,7 +5883,8 @@ impl PanelManager {
         let content_height = placement
             .height
             .saturating_sub(panel.composer_height(placement.height, placement.width))
-            .saturating_sub(panel.status_height());
+            .saturating_sub(panel.status_height())
+            .saturating_sub(panel.action_footer_height());
         if content_height <= title_rows {
             return false;
         }
@@ -11239,6 +11244,70 @@ mod tests {
         assert!(manager
             .action_shortcut_event(&UiAction::new("", "r", "").event().unwrap())
             .is_none());
+    }
+
+    #[test]
+    fn clicks_hit_their_row_while_shortcuts_fill_the_last_one() {
+        const WIDTH: usize = 80;
+        const HEIGHT: usize = 12;
+        let mut manager = PanelManager::default();
+        manager.create_text_panel(
+            "preview".into(),
+            PanelConfig {
+                side: PanelSide::Right,
+                width: 40,
+                title: Some("Preview".into()),
+                header_actions: vec![TextPanelHeaderAction {
+                    id: "run".into(),
+                    key: "r".into(),
+                    label: "run".into(),
+                    enabled: true,
+                    show_in_header: false,
+                    ..TextPanelHeaderAction::default()
+                }],
+                ..PanelConfig::default()
+            },
+        );
+        manager.update_text_panel(
+            "preview",
+            vec![TextPanelBlock {
+                id: "text".into(),
+                kind: TextPanelBlockKind::Agent,
+                format: TextPanelBlockFormat::Plain,
+                text: (0..40).map(|n| format!("line{n:02}\n")).collect(),
+            }],
+            HEIGHT,
+            WIDTH,
+        );
+        // The first click finds the panel without shortcuts, the others with them.
+        for click in 0..3 {
+            let mut buffer = RenderBuffer::new(WIDTH, HEIGHT, &Style::default());
+            manager.render(&mut buffer, &Theme::default());
+            let rows = (0..HEIGHT)
+                .map(|y| row_text(&buffer, y))
+                .collect::<Vec<_>>();
+            let footer = rows.iter().any(|row| row.contains("r run"));
+            assert_eq!(footer, click > 0, "{rows:#?}");
+            let (y, shown) = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(y, row)| Some((y, &row[row.find("line")?..][..6])))
+                .next_back()
+                .unwrap();
+            let x = rows[y].find("line").unwrap() + 1;
+            assert!(manager
+                .focus_panel_at_position(x, y, WIDTH, HEIGHT)
+                .is_some());
+            let panel = manager.text_panels.get_mut("preview").unwrap();
+            let layout = panel.layout(40);
+            let row = layout.position(panel.scrollback.cursor).unwrap().0;
+            let hit = layout.rendered[row]
+                .spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>();
+            assert!(hit.contains(shown), "clicked {shown}, hit {hit}");
+        }
     }
 
     #[test]
