@@ -6207,10 +6207,14 @@ impl Editor {
             };
             // Starting inside a multiline string can turn its closing quote into an
             // opening quote. Keep the prefix when it fits the parse budget.
-            let use_document_prefix = self
+            let keep_parser_context = self
                 .highlighter
                 .requires_document_prefix(language_id.as_deref())
                 || (matches!(language_id.as_deref(), Some("fish" | "python"))
+                    && buffer.line_range_byte_len(0, viewport_end) <= MAX_HIGHLIGHT_SLICE_BYTES);
+            // The tmux lexer also carries quoted strings and comments across lines.
+            let use_document_prefix = keep_parser_context
+                || (language_id.as_deref() == Some("tmux")
                     && buffer.line_range_byte_len(0, viewport_end) <= MAX_HIGHLIGHT_SLICE_BYTES);
             let mut parse_start = if use_document_prefix {
                 0

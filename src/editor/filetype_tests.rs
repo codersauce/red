@@ -155,3 +155,21 @@ async fn a_late_result_cannot_reclassify_a_renamed_or_edited_buffer() {
     e.current_buffer_mut().file = Some("demo.ts".into());
     assert_eq!(e.filetype_label(0).as_deref(), Some("typescript"));
 }
+
+#[test]
+fn tmux_viewport_keeps_continued_strings_and_refreshes_after_edits() {
+    let text = format!(
+        "set -g status-left \"\\\n{}end\"\n",
+        "set-option \\\n".repeat(50)
+    );
+    let mut e = editor(".tmux.conf", &text);
+    assert_eq!(
+        e.highlight_language_id_for_buffer_index(0).as_deref(),
+        Some("tmux")
+    );
+    let before = e.viewport_highlight_spans(0, 40, 1).unwrap();
+    assert_eq!(before[0].style, e.theme.get_style("string").unwrap());
+    e.current_buffer_mut().insert_str(0, 39, "\"");
+    let after = e.viewport_highlight_spans(0, 40, 1).unwrap();
+    assert_eq!(after[0].style, e.theme.get_style("keyword").unwrap());
+}
