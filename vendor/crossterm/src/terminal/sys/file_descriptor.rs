@@ -70,20 +70,88 @@ impl AsRawFd for FileDesc {
     }
 }
 
-/// Creates a file descriptor pointing to the standard input or `/dev/tty`.
+/// Creates a file descriptor pointing to the standard input or the terminal.
 pub fn tty_fd() -> io::Result<FileDesc> {
-    let (fd, close_on_drop) = if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
-        (libc::STDIN_FILENO, false)
-    } else {
-        (
-            fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/tty")?
-                .into_raw_fd(),
-            true,
-        )
-    };
+    if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
+        return Ok(FileDesc::new(libc::STDIN_FILENO, false));
+    }
+    // kqueue refuses to watch `/dev/tty`, but accepts the device behind it.
+    #[cfg(target_os = "macos")]
+    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        if let Some(Ok(tty)) = terminal_device(fd).map(open_terminal) {
+            return Ok(tty);
+        }
+    }
+    open_terminal("/dev/tty")
+}
 
-    Ok(FileDesc::new(fd, close_on_drop))
+fn open_terminal(path: impl AsRef<std::path::Path>) -> io::Result<FileDesc> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(path)?;
+    Ok(FileDesc::new(file.into_raw_fd(), true))
+}
+
+/// The device of the terminal that a file descriptor is connected to.
+#[cfg(target_os = "macos")]
+fn terminal_device(fd: RawFd) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut name = [0; libc::PATH_MAX as usize];
+    if unsafe { libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) } != 0 {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    Some(std::ffi::OsStr::from_bytes(name.to_bytes()).into())
+}
+
+#[cfg(all(
+    test,
+    target_os = "macos",
+    feature = "events",
+    not(feature = "use-dev-tty")
+))]
+mod tests {
+    use super::*;
+    use crate::event::source::{unix::UnixInternalEventSource, EventSource};
+
+    #[test]
+    fn red_reads_keys_from_the_device_of_another_terminal() {
+        let (mut ours, mut theirs) = (0, 0);
+        let null = std::ptr::null_mut::<libc::c_void>();
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut ours,
+                    &mut theirs,
+                    null.cast(),
+                    null.cast(),
+                    null.cast(),
+                )
+            },
+            0
+        );
+        let (ours, theirs) = (FileDesc::new(ours, true), FileDesc::new(theirs, true));
+        unsafe {
+            let mut mode = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(theirs.raw_fd(), &mut mode), 0);
+            libc::cfmakeraw(&mut mode);
+            assert_eq!(libc::tcsetattr(theirs.raw_fd(), libc::TCSANOW, &mode), 0);
+        }
+
+        let device = terminal_device(theirs.raw_fd()).unwrap();
+        assert_ne!(device, std::path::Path::new("/dev/tty"));
+        let input = open_terminal(device).unwrap();
+        let mut source = UnixInternalEventSource::from_file_descriptor(input).unwrap();
+        assert_eq!(
+            unsafe { libc::write(ours.raw_fd(), b"a".as_ptr().cast(), 1) },
+            1
+        );
+        let event = source
+            .try_read(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        assert!(format!("{event:?}").contains("Char('a')"), "{event:?}");
+    }
 }

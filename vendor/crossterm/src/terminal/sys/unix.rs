@@ -148,7 +148,7 @@ fn read_supports_keyboard_enhancement_raw() -> io::Result<bool> {
     // ESC [ c          Query primary device attributes.
     const QUERY: &[u8] = b"\x1B[?u\x1B[c";
 
-    let result = File::open("/dev/tty").and_then(|mut file| {
+    let result = File::options().write(true).open("/dev/tty").and_then(|mut file| {
         file.write_all(QUERY)?;
         file.flush()
     });
