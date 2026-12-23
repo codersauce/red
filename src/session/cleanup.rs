@@ -107,10 +107,16 @@ fn delete_if_finished(
     }
     // The latest snapshot goes last, so an interrupted deletion never leaves
     // an older one with work that has been saved since.
-    for name in [PREVIOUS, LATEST, SNAPSHOT_LOCK, EDITOR_LOCK] {
+    for name in [PREVIOUS, LATEST] {
         directory.remove_if_exists(name)?;
     }
-    drop((_snapshot, _editor, directory));
+    // Windows can't delete a file that is still locked. Without its snapshots,
+    // nobody can resume the session any more, so the claims can go first.
+    drop((_snapshot, _editor));
+    for name in [SNAPSHOT_LOCK, EDITOR_LOCK] {
+        directory.remove_if_exists(name)?;
+    }
+    drop(directory);
     // This removes only an empty folder.
     fs::remove_dir(&store.directory)?;
     Ok(true)
