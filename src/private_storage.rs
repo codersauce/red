@@ -10,6 +10,7 @@ use std::{
     path::Path,
 };
 
+#[derive(Debug)]
 pub(crate) struct WorkspaceLock(File);
 
 impl Drop for WorkspaceLock {

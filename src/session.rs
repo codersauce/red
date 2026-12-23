@@ -5,7 +5,10 @@ use std::{
     fs::{self, File},
     io::{self, Write as _},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 #[cfg(not(unix))]
@@ -24,6 +27,7 @@ use crate::{
     agent_conversation::AgentConversationSnapshot,
     editing::Content,
     plugin::PanelManagerSnapshot,
+    private_storage::WorkspaceLock,
     undo::{TextPosition, UndoHistory},
     window::WindowManagerSnapshot,
 };
@@ -313,6 +317,9 @@ pub struct RecoveryDivergence {
 pub struct SessionStore {
     directory: PathBuf,
     namespace_root: Option<PathBuf>,
+    /// Set for a running editor, which owns its directory from its first write
+    /// or resume until the last clone drops. Other writers claim one rotation.
+    editor_claim: Option<Arc<Mutex<Option<WorkspaceLock>>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,6 +337,7 @@ impl SessionStore {
         Self {
             directory: directory.into(),
             namespace_root: None,
+            editor_claim: None,
         }
     }
 
@@ -357,7 +365,57 @@ impl SessionStore {
         Ok(Self {
             directory: directory.join(owner),
             namespace_root: Some(directory.to_path_buf()),
+            editor_claim: None,
         })
+    }
+
+    /// Keeps other editors out of this store while the returned store is alive.
+    #[must_use]
+    pub fn for_editor(mut self) -> Self {
+        self.editor_claim = Some(Arc::default());
+        self
+    }
+
+    /// Claims and loads the preferred snapshot that no running editor owns.
+    ///
+    /// When the preferred session is open elsewhere, only unsaved work is
+    /// offered instead. An unrelated clean session would be a surprise.
+    pub fn resume_for_editor(
+        directory: impl AsRef<Path>,
+    ) -> anyhow::Result<(Self, SessionSnapshot)> {
+        let directory = directory.as_ref();
+        let mut open_elsewhere = Vec::new();
+        loop {
+            let found = Self::load_latest_except(directory, &open_elsewhere);
+            if !open_elsewhere.is_empty()
+                && !found
+                    .as_ref()
+                    .is_ok_and(|(_, snapshot)| has_unsaved_work(snapshot))
+            {
+                anyhow::bail!(
+                    "this session is already open in another Red window; close that window before resuming it"
+                );
+            }
+            let store = found?.0.for_editor();
+            if store.claim_for_editor(&SnapshotWriteDirectory::open(&store)?)? {
+                // The previous owner may have written once more before it let go.
+                let snapshot = store.load()?;
+                return Ok((store, snapshot));
+            }
+            open_elsewhere.push(store.directory);
+        }
+    }
+
+    /// Returns false when another editor owns this store.
+    fn claim_for_editor(&self, directory: &SnapshotWriteDirectory) -> io::Result<bool> {
+        let Some(claim) = &self.editor_claim else {
+            return Ok(true);
+        };
+        let mut claim = claim.lock().unwrap_or_else(|poison| poison.into_inner());
+        if claim.is_none() {
+            *claim = WorkspaceLock::try_claim(directory.create("editor.lock", Creation::Lock)?)?;
+        }
+        Ok(claim.is_some())
     }
 
     /// Loads the preferred recoverable snapshot from the root and owner stores.
@@ -372,7 +430,13 @@ impl SessionStore {
     pub fn load_latest_with_store(
         directory: impl AsRef<Path>,
     ) -> anyhow::Result<(Self, SessionSnapshot)> {
-        let directory = directory.as_ref();
+        Self::load_latest_except(directory.as_ref(), &[])
+    }
+
+    fn load_latest_except(
+        directory: &Path,
+        excluded: &[PathBuf],
+    ) -> anyhow::Result<(Self, SessionSnapshot)> {
         if let Ok(metadata) = fs::symlink_metadata(directory) {
             anyhow::ensure!(
                 !metadata.file_type().is_symlink(),
@@ -395,6 +459,7 @@ impl SessionStore {
                         stores.push(Self {
                             directory: entry.path(),
                             namespace_root: Some(directory.to_path_buf()),
+                            editor_claim: None,
                         });
                     }
                 }
@@ -403,12 +468,14 @@ impl SessionStore {
             Err(error) => return Err(error.into()),
         }
 
+        stores.retain(|store| !excluded.contains(&store.directory));
+
         let mut latest = None;
         let mut last_error = None;
         for store in stores {
             match store.load() {
                 Ok(snapshot) => {
-                    let recoverable = snapshot.buffers.iter().any(|buffer| buffer.dirty);
+                    let recoverable = has_unsaved_work(&snapshot);
                     let newer = latest.as_ref().is_none_or(
                         |(_, current, current_recoverable): &(Self, SessionSnapshot, bool)| {
                             (recoverable, snapshot.saved_at_ms, snapshot.generation)
@@ -512,8 +579,12 @@ impl SessionStore {
         after_directory_open: impl FnOnce(),
     ) -> anyhow::Result<()> {
         let directory = SnapshotWriteDirectory::open(self)?;
+        anyhow::ensure!(
+            self.claim_for_editor(&directory)?,
+            "another Red window owns this recovery session"
+        );
         let claim = directory.create(".snapshot.lock", Creation::Lock)?;
-        let _lock = crate::private_storage::WorkspaceLock::try_claim(claim)?
+        let _lock = WorkspaceLock::try_claim(claim)?
             .ok_or_else(|| anyhow::anyhow!("session snapshot is being updated, try again"))?;
         after_directory_open();
         let selected =
@@ -563,6 +634,10 @@ impl SessionStore {
         }
         result
     }
+}
+
+fn has_unsaved_work(snapshot: &SessionSnapshot) -> bool {
+    snapshot.buffers.iter().any(|buffer| buffer.dirty)
 }
 
 enum Creation {
@@ -3289,6 +3364,55 @@ mod tests {
             "newer"
         );
         assert_ne!(first.latest_path(), second.latest_path());
+    }
+
+    #[test]
+    fn a_running_editor_keeps_others_out_of_its_recovery_session() {
+        let root = tempfile::tempdir().unwrap();
+        let editor = SessionStore::for_owner(root.path(), "editor-one")
+            .unwrap()
+            .for_editor();
+        editor.write(&mut snapshot("live")).unwrap();
+        // The claim holds between writes, not only while one is in progress.
+        let error = SessionStore::resume_for_editor(root.path()).unwrap_err();
+        assert!(error.to_string().contains("already open"), "{error}");
+        let intruder = SessionStore::for_owner(root.path(), "editor-one")
+            .unwrap()
+            .for_editor();
+        assert!(intruder.write(&mut snapshot("intruder")).is_err());
+        assert_eq!(editor.load().unwrap().buffers[0].contents, "live");
+
+        drop(editor);
+        let (resumed, mut work) = SessionStore::resume_for_editor(root.path()).unwrap();
+        assert!(SessionStore::resume_for_editor(root.path()).is_err());
+        work.buffers[0].contents = "resumed".into();
+        resumed.write(&mut work).unwrap();
+        // A background writer's clone keeps the claim until it finishes.
+        let writer = resumed.clone();
+        drop(resumed);
+        assert!(SessionStore::resume_for_editor(root.path()).is_err());
+        drop(writer);
+        let (_, work) = SessionStore::resume_for_editor(root.path()).unwrap();
+        assert_eq!(work.buffers[0].contents, "resumed");
+    }
+
+    #[test]
+    fn resume_skips_an_open_session_only_for_other_unsaved_work() {
+        let root = tempfile::tempdir().unwrap();
+        let store = |owner| SessionStore::for_owner(root.path(), owner).unwrap();
+        let mut old = snapshot("crashed");
+        (old.saved_at_ms, old.buffers[0].dirty) = (1, false);
+        store("editor-old").write(&mut old).unwrap();
+        let open = store("editor-open").for_editor();
+        let mut live = snapshot("live");
+        (live.saved_at_ms, live.buffers[0].dirty) = (2, true);
+        open.write(&mut live).unwrap();
+
+        assert!(SessionStore::resume_for_editor(root.path()).is_err());
+        old.buffers[0].dirty = true;
+        store("editor-old").write(&mut old).unwrap();
+        let (_, work) = SessionStore::resume_for_editor(root.path()).unwrap();
+        assert_eq!(work.buffers[0].contents, "crashed");
     }
 
     #[test]
