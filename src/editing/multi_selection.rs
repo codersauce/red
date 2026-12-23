@@ -300,10 +300,7 @@ fn keyword_grapheme(text: &str) -> bool {
 }
 
 fn is_line_ending(character: char) -> bool {
-    matches!(
-        character,
-        '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
-    )
+    matches!(character, '\n' | '\r')
 }
 
 #[cfg(test)]

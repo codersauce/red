@@ -39,7 +39,12 @@ impl Content {
         }
     }
 
-    pub fn linewise(text: String) -> Self {
+    /// Whole lines, so the text always ends with a line break. The last line of
+    /// a file may come without one.
+    pub fn linewise(mut text: String) -> Self {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
         Self {
             kind: ContentKind::Linewise,
             text,

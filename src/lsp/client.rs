@@ -26,7 +26,10 @@ use serde_json::{json, Map, Value};
 use tokio::{
     io::{AsyncBufRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
     process::{ChildStdin, Command as TokioCommand},
-    sync::mpsc::{self, error::TryRecvError},
+    sync::mpsc::{
+        self,
+        error::{TryRecvError, TrySendError},
+    },
 };
 
 use super::config::LanguageServerConfig;
@@ -49,6 +52,8 @@ pub(crate) const MAX_PENDING_LSP_MESSAGES: usize = 512;
 pub(crate) const MAX_PENDING_LSP_BYTES: usize = 16 * 1024 * 1024;
 const DOCUMENT_DIFF_BLOCK_BYTES: usize = 32;
 const SHUTDOWN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a server with a full backlog may take to read one more message.
+const STALLED_SERVER_GRACE: Duration = Duration::from_secs(1);
 #[cfg(windows)]
 const PROCESS_EXIT_GRACE: Duration = Duration::from_millis(100);
 #[cfg(not(windows))]
@@ -238,6 +243,8 @@ struct LspProcessMonitor {
     stderr_closed: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     failure_reported: bool,
+    /// Set when the server stops reading, for the next poll to report.
+    stalled: Option<LspError>,
     workspace_watcher: Option<WorkspaceFileWatcher>,
 }
 
@@ -467,6 +474,7 @@ impl RealLspClient {
                 stderr_closed,
                 stderr_tail,
                 failure_reported: false,
+                stalled: None,
                 workspace_watcher,
             }),
             config,
@@ -712,6 +720,12 @@ impl RealLspClient {
             self.failure_reason = Some(reason.into());
         }
         self.initialize_id = None;
+        // A request in the backlog of a running server is already pending.
+        let pending_responses = &self.pending_responses;
+        self.pending_messages.retain(|message| {
+            !matches!(message, OutboundMessage::Request(request)
+                if pending_responses.contains_key(&request.id))
+        });
         self.failed_pending_requests.extend(
             self.pending_responses
                 .drain()
@@ -731,8 +745,19 @@ impl RealLspClient {
         self.pending_diagnostics.clear();
     }
 
+    /// Gives up on every request without a response, for a client that is about
+    /// to be dropped. Their owners may be waiting, for example to save a file.
+    pub(crate) fn abandon_requests(&mut self) -> Vec<(i64, String)> {
+        self.fail_server("the language server was replaced");
+        std::mem::take(&mut self.failed_pending_requests)
+    }
+
     fn poll_process_failure(&mut self) -> Option<LspError> {
         let monitor = self.process_monitor.as_mut()?;
+        if let Some(error) = monitor.stalled.take() {
+            monitor.failure_reported = true;
+            return Some(error);
+        }
         if monitor.failure_reported {
             return None;
         }
@@ -802,6 +827,94 @@ impl RealLspClient {
         self.pending_message_bytes = total;
         self.pending_messages.push(message);
         Ok(())
+    }
+
+    /// Hands a message to the writer task without waiting for a server that has
+    /// stopped reading. While the writer is behind, messages wait in
+    /// `pending_messages`, which otherwise only holds them before initialization.
+    async fn deliver(&mut self, message: OutboundMessage) -> Result<(), LspError> {
+        self.flush_backlog();
+        let message = if self.initialized && !self.pending_messages.is_empty() {
+            message
+        } else {
+            match self.request_tx.try_send(message) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(message)) => message,
+                Err(TrySendError::Closed(message)) => {
+                    return Err(mpsc::error::SendError(message).into())
+                }
+            }
+        };
+        let bytes = outbound_message_size(&message);
+        if self.initialized && self.backlog_is_full(bytes) {
+            // A burst can outrun a healthy server, so let it catch up once.
+            let has_room = tokio::time::timeout(STALLED_SERVER_GRACE, self.request_tx.reserve())
+                .await
+                .is_ok_and(|permit| permit.is_ok());
+            if has_room {
+                self.flush_backlog();
+            }
+        }
+        if !self.initialized || self.backlog_is_full(bytes) {
+            self.report_stalled_server();
+            return Ok(());
+        }
+        self.pending_message_bytes = self.pending_message_bytes.saturating_add(bytes);
+        self.pending_messages.push(message);
+        Ok(())
+    }
+
+    fn backlog_is_full(&self, bytes: usize) -> bool {
+        self.pending_messages.len() >= MAX_PENDING_LSP_MESSAGES
+            || (!self.pending_messages.is_empty()
+                && self.pending_message_bytes.saturating_add(bytes) > MAX_PENDING_LSP_BYTES)
+    }
+
+    /// Moves as much of the backlog to the writer task as it has room for.
+    fn flush_backlog(&mut self) {
+        if !self.initialized || self.pending_messages.is_empty() {
+            return;
+        }
+        let mut waiting = std::mem::take(&mut self.pending_messages).into_iter();
+        while waiting.len() > 0 {
+            let Ok(permit) = self.request_tx.try_reserve() else {
+                break;
+            };
+            if let Some(message) = waiting.next() {
+                self.pending_message_bytes = self
+                    .pending_message_bytes
+                    .saturating_sub(outbound_message_size(&message));
+                permit.send(message);
+            }
+        }
+        self.pending_messages = waiting.collect();
+    }
+
+    /// A request that timed out in the backlog has its answer already.
+    fn drop_from_backlog(&mut self, id: i64) {
+        let waiting = self.pending_messages.iter().position(
+            |message| matches!(message, OutboundMessage::Request(request) if request.id == id),
+        );
+        if let Some(index) = waiting {
+            let message = self.pending_messages.remove(index);
+            self.pending_message_bytes = self
+                .pending_message_bytes
+                .saturating_sub(outbound_message_size(&message));
+        }
+    }
+
+    fn report_stalled_server(&mut self) {
+        if self.initialize_failed {
+            return;
+        }
+        let error = LspError::ServerError(format!(
+            "{} stopped reading messages",
+            lsp_command_display(&self.config)
+        ));
+        self.fail_server(error.to_string());
+        if let Some(monitor) = self.process_monitor.as_mut() {
+            monitor.stalled = Some(error);
+        }
     }
 
     fn can_request_diagnostics(&self) -> bool {
@@ -1051,7 +1164,7 @@ impl RealLspClient {
         }
 
         self.pending_responses.insert(id, request);
-        self.request_tx.send(message).await?;
+        self.deliver(message).await?;
         log!("[lsp] sent prepared request: id={id} method={method}");
         Ok(id)
     }
@@ -1107,8 +1220,7 @@ impl LspClient for RealLspClient {
             return Ok(());
         }
 
-        self.request_tx.send(msg).await?;
-        Ok(())
+        self.deliver(msg).await
     }
 
     async fn request_completion(
@@ -1185,6 +1297,7 @@ impl LspClient for RealLspClient {
                 Some(method),
             )));
         }
+        self.flush_backlog();
         self.publish_workspace_file_changes().await?;
         // Send the debounced diagnostics request once the document has been
         // quiet long enough. This is polled every editor tick.
@@ -1213,6 +1326,7 @@ impl LspClient for RealLspClient {
 
         for id in timed_out {
             if let Some(request) = self.pending_responses.remove(&id) {
+                self.drop_from_backlog(id);
                 let elapsed = now.duration_since(request.timestamp);
                 if request.method == "initialize" {
                     let error = LspError::RequestTimeout(elapsed);
@@ -1277,6 +1391,8 @@ impl LspClient for RealLspClient {
                                     );
                                 }
 
+                                let pending = std::mem::take(&mut self.pending_messages);
+                                self.pending_message_bytes = 0;
                                 self.send_notification("initialized", json!({}), true)
                                     .await?;
                                 // self.send_notification(
@@ -1287,11 +1403,8 @@ impl LspClient for RealLspClient {
                                 // .await?;
                                 self.initialized = true;
 
-                                log!(
-                                    "[lsp] sending {} pending messages",
-                                    self.pending_messages.len()
-                                );
-                                for mut msg in self.pending_messages.drain(..) {
+                                log!("[lsp] sending {} pending messages", pending.len());
+                                for mut msg in pending {
                                     if let OutboundMessage::Notification(notification) = &mut msg {
                                         if notification.method == "textDocument/didSave"
                                             && !prepare_did_save(
@@ -1306,9 +1419,8 @@ impl LspClient for RealLspClient {
                                         request.timestamp = Instant::now();
                                         self.pending_responses.insert(request.id, request.clone());
                                     }
-                                    self.request_tx.send(msg).await?;
+                                    self.deliver(msg).await?;
                                 }
-                                self.pending_message_bytes = 0;
                             }
 
                             let method = req.method.clone();
@@ -1352,26 +1464,24 @@ impl LspClient for RealLspClient {
                     InboundMessage::ServerRequest(request)
                         if request.method == "window/workDoneProgress/create" =>
                     {
-                        self.request_tx
-                            .send(OutboundMessage::Response(ServerResponse {
-                                id: request.id.clone(),
-                                result: Some(Value::Null),
-                                error: None,
-                            }))
-                            .await?;
+                        self.deliver(OutboundMessage::Response(ServerResponse {
+                            id: request.id.clone(),
+                            result: Some(Value::Null),
+                            error: None,
+                        }))
+                        .await?;
                         return Ok(None);
                     }
                     InboundMessage::ServerRequest(request)
                         if request.method == "workspace/diagnostic/refresh" =>
                     {
                         self.schedule_workspace_diagnostics();
-                        self.request_tx
-                            .send(OutboundMessage::Response(ServerResponse {
-                                id: request.id.clone(),
-                                result: Some(Value::Null),
-                                error: None,
-                            }))
-                            .await?;
+                        self.deliver(OutboundMessage::Response(ServerResponse {
+                            id: request.id.clone(),
+                            result: Some(Value::Null),
+                            error: None,
+                        }))
+                        .await?;
                         return Ok(None);
                     }
                     InboundMessage::ServerRequest(request)
@@ -1406,28 +1516,26 @@ impl LspClient for RealLspClient {
                                     .unwrap_or(Value::Null)
                             })
                             .collect::<Vec<_>>();
-                        self.request_tx
-                            .send(OutboundMessage::Response(ServerResponse {
-                                id: request.id.clone(),
-                                result: Some(Value::Array(values)),
-                                error: None,
-                            }))
-                            .await?;
+                        self.deliver(OutboundMessage::Response(ServerResponse {
+                            id: request.id.clone(),
+                            result: Some(Value::Array(values)),
+                            error: None,
+                        }))
+                        .await?;
                         return Ok(None);
                     }
                     InboundMessage::ServerRequest(request)
                         if request.method != "workspace/applyEdit" =>
                     {
-                        self.request_tx
-                            .send(OutboundMessage::Response(ServerResponse {
-                                id: request.id.clone(),
-                                result: None,
-                                error: Some(json!({
-                                    "code": -32601,
-                                    "message": format!("unsupported LSP request: {}", request.method),
-                                })),
-                            }))
-                            .await?;
+                        self.deliver(OutboundMessage::Response(ServerResponse {
+                            id: request.id.clone(),
+                            result: None,
+                            error: Some(json!({
+                                "code": -32601,
+                                "message": format!("unsupported LSP request: {}", request.method),
+                            })),
+                        }))
+                        .await?;
                         return Ok(None);
                     }
                     _ => {}
@@ -1758,16 +1866,15 @@ impl LspClient for RealLspClient {
         applied: bool,
         failure_reason: Option<&str>,
     ) -> Result<(), LspError> {
-        self.request_tx
-            .send(OutboundMessage::Response(ServerResponse {
-                id: request.id.clone(),
-                result: Some(json!({
-                    "applied": applied,
-                    "failureReason": failure_reason,
-                })),
-                error: None,
-            }))
-            .await?;
+        self.deliver(OutboundMessage::Response(ServerResponse {
+            id: request.id.clone(),
+            result: Some(json!({
+                "applied": applied,
+                "failureReason": failure_reason,
+            })),
+            error: None,
+        }))
+        .await?;
         Ok(())
     }
 
@@ -1813,6 +1920,10 @@ impl LspClient for RealLspClient {
         let shutdown_id = self
             .send_request("shutdown", serde_json::Value::Null, true)
             .await?;
+        if self.initialize_failed {
+            // It no longer reads, so there is no point in waiting for an answer.
+            return self.shutdown().await;
+        }
         let response = tokio::time::timeout(SHUTDOWN_RESPONSE_TIMEOUT, async {
             loop {
                 let Some(message) = self.response_rx.recv().await else {
@@ -2087,6 +2198,135 @@ mod test {
 
         client.did_close("/tmp/unavailable.hk").await.unwrap();
         client.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn running_shell_server(script: &str) -> RealLspClient {
+        let mut config = default_language_servers().remove("rust").unwrap();
+        config.command = "/bin/sh".to_string();
+        config.args = vec!["-c".to_string(), script.to_string()];
+        let root = tempfile::tempdir().unwrap();
+        let mut client = RealLspClient::start(config, root.path().to_path_buf())
+            .await
+            .unwrap();
+        client.initialized = true;
+        client
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_stops_reading_does_not_block_the_editor() {
+        let mut client = running_shell_server("exec sleep 60").await;
+        let text = "x".repeat(4096);
+
+        let (request, failure) = tokio::time::timeout(Duration::from_secs(20), async {
+            let request = client
+                .send_request("textDocument/hover", json!({}), false)
+                .await
+                .unwrap();
+            for _ in 0..2_000 {
+                client
+                    .did_change("/tmp/stuck.rs", text.clone())
+                    .await
+                    .unwrap();
+            }
+            let mut request_failures = Vec::new();
+            loop {
+                match client.recv_response().await.unwrap() {
+                    Some((InboundMessage::RequestError { id, .. }, _)) => request_failures.push(id),
+                    Some((InboundMessage::ProcessingError(error), _)) => {
+                        assert_eq!(request_failures, [request]);
+                        break (request, error.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("a stuck server must not block its caller");
+        assert!(
+            failure.contains("sleep 60 stopped reading messages"),
+            "{failure}"
+        );
+        assert!(!client.owns_request(request));
+        assert_eq!(client.server_status_for_file("/tmp/stuck.rs"), "failed");
+        assert!(client.recv_response().await.unwrap().is_none());
+
+        tokio::time::timeout(Duration::from_secs(5), client.shutdown())
+            .await
+            .expect("a stuck server must not block quitting")
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_that_times_out_in_the_backlog_fails_once() {
+        let mut client = running_shell_server("exec sleep 60").await;
+        client
+            .pending_messages
+            .push(OutboundMessage::Notification(NotificationRequest {
+                method: "test".to_string(),
+                params: json!({}),
+            }));
+        // Without room for the writer, the request stays behind the notification.
+        let writer = client.request_tx.clone();
+        let _room = writer.reserve_many(writer.capacity()).await.unwrap();
+        let id = client
+            .send_request("textDocument/hover", json!({}), false)
+            .await
+            .unwrap();
+        assert_eq!(client.pending_messages.len(), 2);
+        client.pending_responses.get_mut(&id).unwrap().timestamp -= REQUEST_TIMEOUT * 2;
+        assert!(matches!(
+            client.recv_response().await.unwrap(),
+            Some((InboundMessage::RequestError { id: failed, .. }, _)) if failed == id
+        ));
+        client.fail_server("stuck");
+        assert!(client.failed_pending_requests.is_empty());
+        client.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stuck_server_with_a_full_queue_can_be_shut_down() {
+        let mut client = running_shell_server("exec sleep 60").await;
+        let text = "x".repeat(4096);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for _ in 0..600 {
+                client
+                    .did_change("/tmp/stuck.rs", text.clone())
+                    .await
+                    .unwrap();
+            }
+            client.shutdown().await.unwrap();
+        })
+        .await
+        .expect("a stuck server must not block quitting");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_burst_does_not_fail_a_server_that_keeps_reading() {
+        let mut client = running_shell_server("cat > /dev/null; exit 0").await;
+        let text = "x".repeat(4096);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for _ in 0..5_000 {
+                client
+                    .did_change("/tmp/busy.rs", text.clone())
+                    .await
+                    .unwrap();
+            }
+            while !client.pending_messages.is_empty() {
+                assert!(client.recv_response().await.unwrap().is_none());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(client.server_status_for_file("/tmp/busy.rs"), "ready");
+        assert_eq!(client.pending_message_bytes, 0);
+        client.child.as_mut().unwrap().start_kill().unwrap();
+        client.child.as_mut().unwrap().wait().await.unwrap();
     }
 
     #[cfg(unix)]

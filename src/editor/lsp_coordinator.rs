@@ -100,7 +100,7 @@ impl LspCoordinator {
     ) {
         // Ropey recognizes more line separators than the existing LSP codec.
         // Cache eligibility by revision, and retain the legacy full-text path
-        // for lone CR and Unicode separators. Canonical ranges cannot split CRLF.
+        // for a lone CR, which ends a line in LSP only. Canonical ranges cannot split CRLF.
         let standard_before = self
             .standard_line_revisions
             .get(&id)
@@ -201,7 +201,6 @@ fn standard_lsp_lines(chars: impl Iterator<Item = char>) -> bool {
     while let Some(ch) = chars.next() {
         match ch {
             '\r' if chars.next() != Some('\n') => return false,
-            '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}' => return false,
             _ => {}
         }
     }
@@ -269,18 +268,22 @@ mod tests {
     }
 
     #[test]
-    fn unusual_line_separators_keep_the_full_text_fallback() {
+    fn only_a_lone_carriage_return_keeps_the_full_text_fallback() {
         use crate::{
             lsp::Range,
             undo::{TextPosition, TextRange},
         };
-        for source in ["one\rtwo", "one\u{2028}two", "one\u{0085}two"] {
+        for (source, incremental) in [
+            ("one\rtwo", false),
+            ("one\u{2028}two", true),
+            ("one\u{0085}two", true),
+        ] {
             let mut buffer = Buffer::new(Some("fixture.rs".into()), source.into());
             let id = buffer.id();
             let mut coordinator = LspCoordinator::with_buffers(std::slice::from_ref(&buffer));
             let before = buffer.contents_snapshot();
             let revision = buffer.revision();
-            let position = TextPosition::new(1, 0);
+            let position = TextPosition::new(0, 0);
             let start = buffer.position_to_lsp(position);
             buffer.replace_range_raw(TextRange::insertion(position), "x");
             coordinator.record_edit(
@@ -291,9 +294,9 @@ mod tests {
                 Range { start, end: start },
                 "x",
             );
-            assert!(coordinator
-                .pending_change(id, buffer.revision(), buffer.contents_snapshot())
-                .is_none());
+            let change =
+                coordinator.pending_change(id, buffer.revision(), buffer.contents_snapshot());
+            assert_eq!(change.is_some(), incremental, "{source:?}");
         }
     }
 

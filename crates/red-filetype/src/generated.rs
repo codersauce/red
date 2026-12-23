@@ -1019,7 +1019,7 @@ pub(super) fn extension(key: &str) -> Option<Action> {
         "class" => Check(Class),
         "sgml" | "sgm" => Check(Sgml),
         "t" => Or(&[Nroff, Perl], "tads"),
-        "bak" | "dpkg-bak" | "dpkg-dist" | "dpkg-old" | "dpkg-new" | "in" | "new" | "old" | "orig" | "pacsave" | "pacnew" | "rpmsave" | "rmpnew" => StripExtension,
+        "bak" | "dpkg-bak" | "dpkg-dist" | "dpkg-old" | "dpkg-new" | "in" | "new" | "old" | "orig" | "pacsave" | "pacnew" | "rpmsave" | "rpmnew" => StripExtension,
         _ => return None,
     })
 }
@@ -1838,7 +1838,7 @@ pub(super) static TEXT: &[(i8, i8, Pattern, &str)] = &[
     (1, 1, mixed!("(?i)^ *proc[nd] *$", ""), "sicad"),
     (1, 1, Prefix("****  Purify"), "purifylog"),
     (1, 1, mixed!("<\\?\\s*xml.*\\?>", "xml"), "xml"),
-    (1, 1, mixed!("\\\\<DTD\\\\s\\\\+XHTML\\\\s", ""), "xhtml"),
+    (1, 1, mixed!("\\bDTD\\s+XHTML\\s", ""), "xhtml"),
     (1, 1, mixed!("(?i)<!DOCTYPE\\s+html\\b", ""), "html"),
     (1, 1, Prefix("%PDF-"), "pdf"),
     (1, 1, mixed!("^[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]: [0-9A-Fa-f][0-9A-Fa-f] ?[0-9A-Fa-f][0-9A-Fa-f] ?[0-9A-Fa-f][0-9A-Fa-f] ?[0-9A-Fa-f][0-9A-Fa-f] ", ": "), "xxd"),

@@ -7,6 +7,8 @@ mod targets;
 
 pub(super) use targets::syntax_target;
 
+use crate::editing::RopeText;
+
 use super::{Action, Editor, Mode, RenderBuffer, Runtime, TabStops};
 use vimlet::{
     Binding, ByteOffset, Command, DocumentVersion, DocumentView, EditTarget, EditingState,
@@ -74,7 +76,7 @@ impl Editor {
 
     fn file_view<'a>(
         &self,
-        rope: &'a ropey::Rope,
+        rope: &'a RopeText,
         geometry: &'a dyn vimlet::Geometry,
     ) -> DocumentView<'a> {
         let mut view = DocumentView::new(rope, self.file_version(), self.file_cursor_byte());
@@ -279,7 +281,7 @@ impl Editor {
         // Native insert and mode hooks dispatch nested actions. They share the open Red
         // transaction, while this invocation retains the outstanding Vimlet operation.
         let mut vim = std::mem::take(&mut self.file_vim);
-        let rope = self.current_buffer().contents_snapshot();
+        let rope = RopeText(self.current_buffer().contents_snapshot());
         let geometry = FileGeometry(self.active_tab_stops().clone());
         let view = self.file_view(&rope, &geometry);
         let literal = vim.state.pending_character_motion();
@@ -332,7 +334,7 @@ impl Editor {
             // each new revision, then use the ordinary file edit transaction.
             if let OperationKind::Host { command, count } = op.kind {
                 if command.id == number::ADJUST_NUMBER {
-                    let rope = self.current_buffer().contents_snapshot();
+                    let rope = RopeText(self.current_buffer().contents_snapshot());
                     let geometry = FileGeometry(self.active_tab_stops().clone());
                     let view = self.file_view(&rope, &geometry);
                     op.kind = vim.number_change.expect("number command").edit(view, count);
@@ -369,7 +371,7 @@ impl Editor {
                 .await?
             };
             let accepted = outcome != HostOutcome::Rejected;
-            let rope = self.current_buffer().contents_snapshot();
+            let rope = RopeText(self.current_buffer().contents_snapshot());
             let geometry = FileGeometry(self.active_tab_stops().clone());
             let view = self.file_view(&rope, &geometry);
             let result = HostResult {

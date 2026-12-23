@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -19,7 +20,7 @@ use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt as _, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex,
+    sync::{watch, Mutex},
     time::timeout,
 };
 
@@ -67,10 +68,25 @@ struct CompanionProcess {
     next_request_id: u64,
 }
 
+/// One plugin's companion. A call keeps `process` locked until it is answered.
+struct Companion {
+    process: Mutex<Option<CompanionProcess>>,
+    stopped: watch::Sender<bool>,
+}
+
+impl Companion {
+    /// Waits until a stopped call has let go of the process, then ends it.
+    async fn close(&self) {
+        if let Some(process) = self.process.lock().await.take() {
+            let _ = process.stop().await;
+        }
+    }
+}
+
 /// Owns lazily spawned companion children for one editor instance.
 pub struct CompanionManager {
     packages: PluginPackageManager,
-    processes: HashMap<PluginId, CompanionProcess>,
+    companions: std::sync::Mutex<HashMap<PluginId, Arc<Companion>>>,
 }
 
 impl CompanionManager {
@@ -79,37 +95,93 @@ impl CompanionManager {
     pub fn new(config_dir: impl Into<PathBuf>) -> Self {
         Self {
             packages: PluginPackageManager::new(config_dir),
-            processes: HashMap::new(),
+            companions: std::sync::Mutex::default(),
         }
     }
 
+    fn companions(&self) -> std::sync::MutexGuard<'_, HashMap<PluginId, Arc<Companion>>> {
+        self.companions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn companion(&self, owner: &PluginId) -> Arc<Companion> {
+        Arc::clone(self.companions().entry(owner.clone()).or_insert_with(|| {
+            Arc::new(Companion {
+                process: Mutex::new(None),
+                stopped: watch::Sender::new(false),
+            })
+        }))
+    }
+
+    /// Ends every call of one plugin. Later calls start a new companion.
+    fn retire(&self, owner: &PluginId) -> Option<Arc<Companion>> {
+        let companion = self.companions().remove(owner)?;
+        companion.stopped.send_replace(true);
+        Some(companion)
+    }
+
     /// Calls one companion method and waits for its matching bounded response.
-    pub async fn call(
-        &mut self,
+    ///
+    /// The call belongs to the plugin's companion as soon as this returns, so a
+    /// [`Self::stop`] that follows also ends a call nobody has polled yet.
+    pub fn call(
+        self: &Arc<Self>,
         owner: &str,
-        method: &str,
+        method: String,
         params: Value,
         timeout_duration: Option<Duration>,
-    ) -> Result<CompanionCallResult> {
-        anyhow::ensure!(!method.trim().is_empty(), "companion method is empty");
-        let owner = PluginId::parse(owner)?;
-        if method == "$cancel" {
-            self.stop(&owner).await?;
-            return Ok(CompanionCallResult {
-                result: serde_json::json!({ "cancelled": true }),
-                progress: Vec::new(),
-            });
-        }
-        if let Some(process) = self.processes.get_mut(&owner) {
-            if process.child.try_wait()?.is_some() {
-                self.processes.remove(&owner);
+    ) -> impl Future<Output = Result<CompanionCallResult>> + Send + 'static {
+        let owner = PluginId::parse(owner);
+        let companion = match &owner {
+            Ok(owner) if method == "$cancel" => self.retire(owner),
+            Ok(owner) => Some(self.companion(owner)),
+            Err(_) => None,
+        };
+        let manager = Arc::clone(self);
+        async move {
+            let owner = owner?;
+            anyhow::ensure!(!method.trim().is_empty(), "companion method is empty");
+            if method == "$cancel" {
+                if let Some(companion) = companion {
+                    companion.close().await;
+                }
+                return Ok(CompanionCallResult {
+                    result: serde_json::json!({ "cancelled": true }),
+                    progress: Vec::new(),
+                });
+            }
+            let companion = companion.context("companion is not available")?;
+            let mut stopped = companion.stopped.subscribe();
+            tokio::select! {
+                biased;
+                _ = stopped.wait_for(|stopped| *stopped) => {
+                    anyhow::bail!("the companion of `{owner}` was stopped")
+                }
+                result = manager.exchange(&companion, &owner, &method, &params, timeout_duration) => result,
             }
         }
-        let request_id = self.processes.get(&owner).map_or(1, |p| p.next_request_id);
+    }
+
+    async fn exchange(
+        &self,
+        companion: &Companion,
+        owner: &PluginId,
+        method: &str,
+        params: &Value,
+        timeout_duration: Option<Duration>,
+    ) -> Result<CompanionCallResult> {
+        let mut current = companion.process.lock().await;
+        if let Some(process) = current.as_mut() {
+            if process.child.try_wait()?.is_some() {
+                *current = None;
+            }
+        }
+        let request_id = current.as_ref().map_or(1, |p| p.next_request_id);
         let frame = crate::framing::json_line(&CompanionRequest {
             id: request_id,
             method,
-            params: &params,
+            params,
         })?;
         anyhow::ensure!(
             frame.len() <= MAX_FRAME_BYTES + 1,
@@ -118,9 +190,9 @@ impl CompanionManager {
         // The request owns its stream until it receives a terminal response.
         // Cancellation drops the child (kill_on_drop), so a later request
         // cannot consume an earlier request's progress or terminal frame.
-        let mut process = match self.processes.remove(&owner) {
+        let mut process = match current.take() {
             Some(process) => process,
-            None => self.spawn(&owner).await?,
+            None => self.spawn(owner).await?,
         };
         process.next_request_id = request_id.saturating_add(1);
         let duration = timeout_duration.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT);
@@ -144,17 +216,29 @@ impl CompanionManager {
             }
         };
         if response.reusable {
-            self.processes.insert(owner, process);
+            *current = Some(process);
         }
         response.result
     }
 
-    /// Stops all children owned by this editor instance.
-    pub async fn shutdown(&mut self) {
-        let owners = self.processes.keys().cloned().collect::<Vec<_>>();
-        for owner in owners {
-            let _ = self.stop(&owner).await;
+    /// Stops the companion of a plugin that was unloaded or replaced.
+    pub fn stop(&self, owner: &str) {
+        let companion = PluginId::parse(owner)
+            .ok()
+            .and_then(|owner| self.retire(&owner));
+        if let Some(companion) = companion {
+            tokio::spawn(async move { companion.close().await });
         }
+    }
+
+    /// Stops all children owned by this editor instance.
+    pub async fn shutdown(&self) {
+        let owners = self.companions().keys().cloned().collect::<Vec<_>>();
+        let companions = owners.iter().filter_map(|owner| self.retire(owner));
+        futures::future::join_all(companions.map(|companion| async move {
+            companion.close().await;
+        }))
+        .await;
     }
 
     async fn spawn(&self, owner: &PluginId) -> Result<CompanionProcess> {
@@ -188,13 +272,6 @@ impl CompanionManager {
                 )
             })?;
         CompanionProcess::new(child)
-    }
-
-    async fn stop(&mut self, owner: &PluginId) -> Result<()> {
-        let Some(process) = self.processes.remove(owner) else {
-            return Ok(());
-        };
-        process.stop().await
     }
 }
 
@@ -321,22 +398,97 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    fn process(script: &str) -> CompanionProcess {
+        let child = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        CompanionProcess::new(child).unwrap()
+    }
+
+    #[cfg(unix)]
+    async fn insert(manager: &CompanionManager, owner: &PluginId, process: CompanionProcess) {
+        *manager.companion(owner).process.lock().await = Some(process);
+    }
+
+    #[cfg(unix)]
+    async fn is_running(manager: &CompanionManager, owner: &PluginId) -> bool {
+        manager.companion(owner).process.lock().await.is_some()
+    }
+
+    #[cfg(unix)]
+    async fn wait_until_gone(pid: i32) {
+        timeout(Duration::from_secs(5), async {
+            while nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the companion must not outlive its plugin");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_companion_that_hangs_can_be_stopped_during_a_call() {
+        let dir = tempfile::tempdir().unwrap();
+        for how in ["shutdown", "stop", "$cancel"] {
+            let manager = Arc::new(CompanionManager::new(dir.path()));
+            let hanging = PluginId::parse("hanging").unwrap();
+            let other = PluginId::parse("other").unwrap();
+            let companion = process("exec sleep 60");
+            let pid = i32::try_from(companion.child.id().unwrap()).unwrap();
+            insert(&manager, &hanging, companion).await;
+            let answer = r#"read request; echo '{"id":1,"result":1}'; read next"#;
+            insert(&manager, &other, process(answer)).await;
+
+            let call = tokio::spawn(manager.call("hanging", "wait".into(), Value::Null, None));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            timeout(Duration::from_secs(10), async {
+                // Companions of other plugins don't have to wait for it.
+                manager
+                    .call("other", "answer".into(), Value::Null, None)
+                    .await
+                    .unwrap();
+                match how {
+                    "shutdown" => manager.shutdown().await,
+                    "stop" => manager.stop("hanging"),
+                    _ => {
+                        manager
+                            .call("hanging", how.into(), Value::Null, None)
+                            .await
+                            .unwrap();
+                    }
+                }
+                let error = call.await.unwrap().unwrap_err();
+                assert!(error.to_string().contains("was stopped"), "{error}");
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{how} must not wait for the companion"));
+            wait_until_gone(pid).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_companion_ends_a_call_that_has_not_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(CompanionManager::new(dir.path()));
+        let call = manager.call("test", "late".into(), Value::Null, None);
+        manager.stop("test");
+        let error = call.await.unwrap_err();
+        assert!(error.to_string().contains("was stopped"), "{error}");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn only_terminal_responses_allow_companion_reuse() {
         let dir = tempfile::tempdir().unwrap();
-        let mut manager = CompanionManager::new(dir.path());
+        let manager = Arc::new(CompanionManager::new(dir.path()));
         let owner = PluginId::parse("test").unwrap();
-        let process = |script: &str| {
-            let child = Command::new("sh")
-                .args(["-c", script])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
-            CompanionProcess::new(child).unwrap()
-        };
         let script = format!(
             r#"read -r request
             echo '{{"id":1,"error":{{"message":"unavailable"}}}}'
@@ -348,42 +500,42 @@ mod tests {
             echo '{{"id":3,"result":3}}'
         "#
         );
-        manager.processes.insert(owner.clone(), process(&script));
+        insert(&manager, &owner, process(&script)).await;
         let err = manager
-            .call("test", "first", Value::Null, None)
+            .call("test", "first".to_string(), Value::Null, None)
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "companion_error: unavailable");
         let result = manager
-            .call("test", "second", Value::Null, None)
+            .call("test", "second".to_string(), Value::Null, None)
             .await
             .unwrap();
         assert_eq!(result.progress, vec![Value::from(1)]);
         assert_eq!(result.result, 2);
         let err = manager
-            .call("test", "third", Value::Null, None)
+            .call("test", "third".to_string(), Value::Null, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("exceeds"), "{err}");
-        assert!(manager.processes.is_empty());
+        assert!(!is_running(&manager, &owner).await);
 
-        manager.processes.insert(
-            owner.clone(),
+        insert(
+            &manager,
+            &owner,
             process(r#"read request; printf '{"id":1,"result":4}'"#),
-        );
+        )
+        .await;
         let final_reply = manager
-            .call("test", "last", Value::Null, None)
+            .call("test", "last".to_string(), Value::Null, None)
             .await
             .unwrap();
         assert_eq!(final_reply.result, 4);
-        assert!(manager.processes.is_empty());
+        assert!(!is_running(&manager, &owner).await);
 
-        manager
-            .processes
-            .insert(owner, process("read request; read next"));
-        let call = manager.call("test", "cancel", Value::Null, None);
+        insert(&manager, &owner, process("read request; read next")).await;
+        let call = manager.call("test", "cancel".to_string(), Value::Null, None);
         assert!(timeout(Duration::from_millis(20), call).await.is_err());
-        assert!(manager.processes.is_empty());
+        assert!(!is_running(&manager, &owner).await);
     }
 
     #[test]
@@ -398,7 +550,7 @@ mod tests {
         let config = tempfile::tempdir().unwrap();
         let manager = CompanionManager::new(config.path());
 
-        assert!(manager.processes.is_empty());
+        assert!(manager.companions().is_empty());
         assert!(!config.path().join("plugin-data").exists());
     }
 }

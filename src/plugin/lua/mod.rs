@@ -8,6 +8,7 @@ mod fixture;
 use command::Command;
 pub(super) use fixture::Services;
 mod check;
+mod pattern;
 mod resources;
 pub(super) use resources::{event_handlers, Owners};
 mod source;
@@ -114,15 +115,16 @@ fn limited_state(heap_limit: usize, turn_limit: usize) -> Result<(Lua, Arc<Atomi
     )?;
     lua.set_memory_limit(heap_limit)?;
     let instructions = Arc::new(AtomicUsize::new(0));
-    let counter = instructions.clone();
+    let budget = pattern::Budget {
+        used: instructions.clone(),
+        limit: turn_limit,
+    };
+    pattern::install(&lua, budget.clone(), heap_limit)?;
     lua.set_global_hook(
         HookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
         move |_, _| {
-            if counter.fetch_add(HOOK_INTERVAL as usize, Ordering::Relaxed) >= turn_limit {
-                Err(mlua::Error::runtime("Lua instruction budget exhausted"))
-            } else {
-                Ok(VmState::Continue)
-            }
+            budget.charge(HOOK_INTERVAL as usize)?;
+            Ok(VmState::Continue)
         },
     )?;
     Ok((lua, instructions))
@@ -767,7 +769,7 @@ impl Runtime {
             if let Err(e) = old.deactivate(name, host) {
                 host.log(&format!("{name} teardown: {e}"));
             }
-            host.process_manager.shutdown_plugin(name);
+            host.stop_processes(name);
         }
         host.commit_reload();
         Ok(())

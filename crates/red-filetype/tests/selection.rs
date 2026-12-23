@@ -259,3 +259,27 @@ fn backup_retries_and_shell_directives_preserve_neovim_precedence() {
         Some("sh")
     );
 }
+
+#[test]
+fn a_new_rpm_configuration_file_has_the_type_of_the_original() {
+    let detector = Detector::default();
+    let detect = |path| detector.detect(Some(path), "").filetype;
+    assert_eq!(detect("/etc/app.toml.rpmnew").as_deref(), Some("toml"));
+    assert_eq!(
+        detect("/etc/app.toml.rpmnew"),
+        detect("/etc/app.toml.rpmsave")
+    );
+}
+
+#[test]
+fn xhtml_without_an_extension_is_not_plain_html() {
+    let detector = Detector::default();
+    for (dtd, expected) in [
+        ("-//W3C//DTD XHTML 1.0 Transitional//EN", "xhtml"),
+        ("-//W3C//DTD HTML 4.01//EN", "html"),
+    ] {
+        let text = format!("<!DOCTYPE html PUBLIC \"{dtd}\">\n");
+        let found = detector.detect(Some("page"), &text);
+        assert_eq!(found.filetype.as_deref(), Some(expected), "{dtd}");
+    }
+}

@@ -294,7 +294,10 @@ fn parse_csi_keyboard_enhancement_flags(buffer: &[u8]) -> io::Result<Option<Inte
         return Ok(None);
     }
 
-    let bits = buffer[3];
+    let bits: u8 = std::str::from_utf8(&buffer[3..buffer.len() - 1])
+        .ok()
+        .and_then(|bits| bits.parse().ok())
+        .ok_or_else(could_not_parse_event_error)?;
     let mut flags = KeyboardEnhancementFlags::empty();
 
     if bits & 1 != 0 {
@@ -1581,6 +1584,42 @@ mod tests {
                 )
             ))),
         );
+    }
+
+    #[test]
+    fn red_caps_lock_and_num_lock_are_told_apart() {
+        for (key, caps_lock, num_lock) in [
+            (&b"\x1B[97;65u"[..], true, false),
+            (&b"\x1B[97;129u"[..], false, true),
+            (&b"\x1B[97;193u"[..], true, true),
+        ] {
+            let Some(InternalEvent::Event(Event::Key(event))) =
+                parse_csi_u_encoded_key_code(key).unwrap()
+            else {
+                panic!("not a key");
+            };
+            assert_eq!(event.state.contains(KeyEventState::CAPS_LOCK), caps_lock);
+            assert_eq!(event.state.contains(KeyEventState::NUM_LOCK), num_lock);
+        }
+    }
+
+    #[test]
+    fn red_keyboard_flags_are_read_as_a_whole_number() {
+        for (reply, bits) in [
+            (&b"\x1B[?0u"[..], 0),
+            (&b"\x1B[?1u"[..], 1),
+            (&b"\x1B[?15u"[..], 15),
+            // The highest flag has no name here yet.
+            (&b"\x1B[?31u"[..], 15),
+        ] {
+            assert_eq!(
+                parse_csi_keyboard_enhancement_flags(reply).unwrap(),
+                Some(InternalEvent::KeyboardEnhancementFlags(
+                    KeyboardEnhancementFlags::from_bits_truncate(bits)
+                ))
+            );
+        }
+        assert!(parse_csi_keyboard_enhancement_flags(b"\x1B[?1;2u").is_err());
     }
 
     #[test]

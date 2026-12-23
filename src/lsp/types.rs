@@ -347,7 +347,7 @@ pub struct ServerCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_document_sync: Option<TextDocumentSyncCapability>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub selection_range_provider: Option<bool>,
+    pub selection_range_provider: Option<SelectionRangeProviderCapability>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hover_provider: Option<HoverProviderCapability>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -389,7 +389,7 @@ pub struct ServerCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceServerCapabilities>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub call_hierarchy_provider: Option<bool>,
+    pub call_hierarchy_provider: Option<CallHierarchyProviderCapability>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub semantic_tokens_provider: Option<SemanticTokensOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -524,6 +524,8 @@ pub type WorkspaceSymbolOptions = WorkDoneProgressOptions;
 pub type DocumentFormattingOptions = WorkDoneProgressOptions;
 pub type DocumentRangeFormattingOptions = WorkDoneProgressOptions;
 pub type FoldingRangeOptions = WorkDoneProgressOptions;
+pub type SelectionRangeOptions = WorkDoneProgressOptions;
+pub type CallHierarchyOptions = WorkDoneProgressOptions;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1884,6 +1886,20 @@ pub enum FoldingRangeProviderCapability {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
+pub enum SelectionRangeProviderCapability {
+    Simple(bool),
+    Options(SelectionRangeOptions),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CallHierarchyProviderCapability {
+    Simple(bool),
+    Options(CallHierarchyOptions),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
 pub enum ChangeNotificationsCapability {
     Simple(bool),
     String(String),
@@ -1915,8 +1931,16 @@ pub struct SemanticTokensLegend {
 #[serde(rename_all = "camelCase")]
 pub struct SemanticTokensOptions {
     pub legend: SemanticTokensLegend,
-    pub range: Option<bool>,
+    pub range: Option<SemanticTokensRangeCapability>,
     pub full: Option<SemanticTokensFullCapability>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SemanticTokensRangeCapability {
+    Bool(bool),
+    /// The protocol defines an object without any fields.
+    Options(Value),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Builder)]

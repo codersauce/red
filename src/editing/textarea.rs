@@ -753,7 +753,7 @@ mod tests {
                     |index| crate::unicode_utils::grapheme_len(&contents[..byte + index]),
                 );
                 use vimlet::TextSource;
-                let rope = area.buffer.contents_snapshot();
+                let rope = crate::editing::RopeText(area.buffer.contents_snapshot());
                 let index_at = |target| super::vim::index_from(&rope, (0, 0), target);
                 assert_eq!(area.cursor_byte.0, byte);
                 assert_eq!(area.cursor(), bounded, "{sample:?} at cursor {cursor}");

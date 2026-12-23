@@ -96,6 +96,9 @@ pub fn parse_rgb(s: &str) -> anyhow::Result<Color> {
     }
 
     let hex = s.trim_start_matches('#');
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        anyhow::bail!("Invalid hex string: {}", s);
+    }
     let expanded;
     let hex = if hex.len() == 3 || hex.len() == 4 {
         expanded = hex.chars().flat_map(|c| [c, c]).collect::<String>();
@@ -396,6 +399,14 @@ mod test {
         assert!(parse_rgb("#12").is_err());
         assert!(parse_rgb("#gg0011").is_err());
         assert!(parse_rgb("unrecognized").is_err());
+    }
+
+    #[test]
+    fn a_color_with_other_letters_is_invalid() {
+        for color in ["#1éé1", "#€€", "#é", "#12€45", "#1234€8", "#+1+2+3"] {
+            let error = parse_rgb(color).unwrap_err().to_string();
+            assert!(error.contains(color), "{color}: {error}");
+        }
     }
 
     #[test]

@@ -51,6 +51,14 @@ fn metadata(dialect: &Dialect) -> Value {
     }
 }
 
+/// Probes where Neovim has a mistake that Red's generator corrects: the
+/// misspelled `.rmpnew`, and an XHTML signature that is escaped twice.
+const CORRECTED: [(&str, &str); 3] = [
+    ("file.rs.rmpnew", ""),
+    ("<!DOCTYPE x PUBLIC \"-//W3C//DTD XHTML 1.0//EN\">", "xhtml"),
+    (r"\<DTD\s\XHTML\s", ""),
+];
+
 fn verify(input: &str, count: usize) {
     let mut failures = Vec::new();
     assert_eq!(input.lines().count(), count);
@@ -90,6 +98,12 @@ fn verify(input: &str, count: usize) {
         let mut expected = case.neovim.clone();
         if expected.is_empty() {
             expected.push(case.ft.clone());
+        }
+        if let Some((_, corrected)) = CORRECTED
+            .iter()
+            .find(|(probe, _)| [case.path.as_str(), case.text.as_str()].contains(probe))
+        {
+            expected = vec![corrected.to_string()];
         }
         let found = detector.resolve(Some(&name), case.text.as_str().into(), Input::Local(&case));
         let actual = found.filetype.as_deref().unwrap_or("");

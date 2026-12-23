@@ -1401,6 +1401,24 @@ impl Editor {
         plugin_storage_value_for_workspace(&self.preferences, plugin, key, &get_workspace_path())
     }
 
+    /// The value stays available and is written with the next save that works.
+    fn save_plugin_storage_value(&mut self, plugin: &str, key: &str, value: Value) {
+        const ISSUE: &str = "plugin-storage";
+        let key = self.scoped_plugin_storage_key(plugin, key);
+        match self.preferences.set_plugin_storage(plugin, &key, value) {
+            Ok(()) => self.resolve_issue(&NotificationSource::Editor, ISSUE),
+            Err(error) => {
+                log!("could not save data of plugin {plugin}: {error}");
+                self.report_issue(
+                    ISSUE.into(),
+                    format!(
+                        "Could not save data of plugin {plugin}: {error}. Check the free disk space and the permissions of Red's preferences.json."
+                    ),
+                );
+            }
+        }
+    }
+
     fn delete_plugin_storage_value(&mut self, plugin: &str, key: &str) -> anyhow::Result<()> {
         let scoped_key = self.scoped_plugin_storage_key(plugin, key);
         if plugin == "session_restore"
@@ -1653,6 +1671,11 @@ struct StatuslineGitCache {
     branch: Option<String>,
     changes: Option<StatuslineGitChanges>,
     changes_loaded: bool,
+    changes_root: Option<PathBuf>,
+    pending_changes: Option<(
+        PendingGitStatus,
+        tokio::sync::oneshot::Receiver<Option<StatuslineGitChanges>>,
+    )>,
     refreshed_at: Option<Instant>,
 }
 
@@ -1664,6 +1687,7 @@ struct StatuslineGitChanges {
 }
 
 /// Dropping a request (including on editor shutdown) stops its Git subprocess.
+#[derive(Debug)]
 struct PendingGitStatus(tokio::task::JoinHandle<()>);
 
 impl Drop for PendingGitStatus {
@@ -1755,7 +1779,7 @@ pub struct Editor {
     pack_tools: pack_tools::Dialogs,
 
     /// Lazily spawned native companions owned by installed plugins.
-    companion_manager: Arc<tokio::sync::Mutex<plugin::companion::CompanionManager>>,
+    companion_manager: Arc<plugin::companion::CompanionManager>,
 
     terminal_appearance: Option<crate::theme::ThemeMode>,
     committed_theme: String,
@@ -3832,8 +3856,8 @@ impl Editor {
             plugin_catalog: BTreeMap::new(),
             plugin_catalog_url: plugin::catalog::catalog_url(),
             pack_tools: Default::default(),
-            companion_manager: Arc::new(tokio::sync::Mutex::new(
-                plugin::companion::CompanionManager::new(Config::config_dir()),
+            companion_manager: Arc::new(plugin::companion::CompanionManager::new(
+                Config::config_dir(),
             )),
             highlighter,
             syntax_textobjects,
@@ -9682,7 +9706,7 @@ impl Editor {
         }
         drop(deactivate);
         let companions = perf::PerfSpan::start("shutdown:companions");
-        self.companion_manager.lock().await.shutdown().await;
+        self.companion_manager.shutdown().await;
         drop(companions);
         let _agent = perf::PerfSpan::start("shutdown:agent_wait");
         if let Some(exit) = agent_exit {
@@ -9823,6 +9847,9 @@ impl Editor {
         }
         if self.poll_markdown_images() || resumed_workspace || detected {
             self.force_full_redraw = true;
+            self.render(buffer)?;
+        }
+        if self.poll_statusline_git_changes() {
             self.render(buffer)?;
         }
         self.plugin_registry.poll_rpc_lifecycle(runtime).await;
@@ -10905,8 +10932,7 @@ impl Editor {
                     if let Some(slot) = self.project_search_filter_slot(&plugin, &key) {
                         slot.save(value);
                     } else {
-                        let key = self.scoped_plugin_storage_key(&plugin, &key);
-                        self.preferences.set_plugin_storage(&plugin, &key, value)?;
+                        self.save_plugin_storage_value(&plugin, &key, value);
                     }
                 }
                 PluginRequest::GetEditorState { request_id } => {
@@ -11675,15 +11701,10 @@ impl Editor {
                     request_id,
                 } => {
                     let timeout = timeout_ms.map(Duration::from_millis);
-                    let companion_manager = Arc::clone(&self.companion_manager);
+                    let call = self.companion_manager.call(&owner, method, params, timeout);
                     let mut callback_runtime = runtime.clone();
                     tokio::spawn(async move {
-                        let payload = match companion_manager
-                            .lock()
-                            .await
-                            .call(&owner, &method, params, timeout)
-                            .await
-                        {
+                        let payload = match call.await {
                             Ok(response) => json!({
                                 "ok": true,
                                 "result": response.result,
@@ -11709,6 +11730,7 @@ impl Editor {
                         }
                     });
                 }
+                PluginRequest::CompanionStop { owner } => self.companion_manager.stop(&owner),
                 PluginRequest::DocumentSnapshot { path, request_id } => {
                     let payload =
                         Self::plugin_document_snapshot(&self.buffer_manager, path.as_deref())
@@ -16876,7 +16898,7 @@ impl Editor {
         }
     }
 
-    fn flush_command_history(&self) {
+    fn flush_command_history(&mut self) {
         let _history = perf::PerfSpan::start("command:history_flush");
         if let Err(error) = self.preferences.save() {
             log!("failed to save command history: {error}");
@@ -20262,7 +20284,15 @@ impl Editor {
                             .lsp
                             .goto_definition(&file, position.character, position.line)
                             .await?;
-                        self.pending_definition_requests.insert(request_id);
+                        // Zero means that no server was asked, so nothing will answer.
+                        if request_id > 0 {
+                            self.pending_definition_requests.insert(request_id);
+                        } else {
+                            self.set_routine_warning(Some(
+                                "no language server is available for this file".to_string(),
+                            ));
+                            self.draw_commandline(buffer);
+                        }
                     } else {
                         self.set_routine_warning(Some("No definition found".to_string()));
                         self.draw_commandline(buffer);
@@ -32578,6 +32608,47 @@ mod test {
     }
 
     #[tokio::test]
+    async fn plugin_data_that_cannot_be_saved_is_reported_and_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("preferences.json");
+        let set = |value: i32| PluginRequest::SetPluginStorage {
+            plugin: "counter".to_string(),
+            key: "number".to_string(),
+            value: json!(value),
+        };
+        drain_plugin_requests();
+        let mut editor = test_editor(100, 12);
+        editor.preferences = PreferencesStore::load(&path);
+        let mut core = DetachedEditorCore::new(editor).await.unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        ACTION_DISPATCHER.send_request(set(41));
+        core.tick().await.unwrap();
+
+        assert!(core
+            .editor
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("Could not save data of plugin counter")));
+        assert_eq!(
+            core.editor.plugin_storage_value("counter", "number"),
+            Some(&json!(41))
+        );
+
+        std::fs::remove_dir(&path).unwrap();
+        ACTION_DISPATCHER.send_request(set(42));
+        core.tick().await.unwrap();
+
+        assert!(!core
+            .editor
+            .notifications
+            .records()
+            .any(|record| !record.is_dismissed()));
+        let saved = PreferencesStore::load(&path).plugin_storage_snapshot();
+        assert_eq!(saved.values().collect::<Vec<_>>(), [&json!(42)]);
+    }
+
+    #[tokio::test]
     async fn dropped_plugin_result_is_reported_as_a_plugin_warning() {
         drain_plugin_requests();
         let mut core = DetachedEditorCore::new(test_editor(100, 12)).await.unwrap();
@@ -36462,6 +36533,121 @@ red.command {{
             .await
             .unwrap();
         assert_eq!(editor.buffer_line(), 2);
+    }
+
+    /// Types plain characters into a file, after running `first`.
+    async fn text_after(contents: &str, first: &[Action], keys: &str) -> String {
+        let mut config: Config = toml::from_str(include_str!("../default_config.toml")).unwrap();
+        config.lsp.servers.clear();
+        config.clipboard.enabled = false;
+        let mut editor = Editor::with_size(
+            Box::new(crate::lsp::LspManager::new(config.lsp.clone())),
+            /*width*/ 80,
+            /*height*/ 24,
+            config,
+            Theme::default(),
+            vec![Buffer::new(
+                Some("notes.txt".to_string()),
+                contents.to_string(),
+            )],
+        )
+        .unwrap();
+        editor.test_disable_terminal_output();
+        let mut frame = RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
+        let mut runtime = Runtime::new();
+        for action in first {
+            editor
+                .execute(action, &mut frame, &mut runtime)
+                .await
+                .unwrap();
+        }
+        for key in keys.chars() {
+            editor
+                .process_editor_event(
+                    Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE)),
+                    &mut frame,
+                    &mut runtime,
+                    EventRenderMode::Immediate,
+                )
+                .await
+                .unwrap();
+        }
+        editor.current_buffer().contents()
+    }
+
+    #[tokio::test]
+    async fn only_a_line_feed_ends_a_line() {
+        for separator in ["\u{b}", "\u{c}", "\r", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let contents = format!("one{separator}two\nthree\nfour\n");
+            assert_eq!(
+                text_after(&contents, &[], "jdd").await,
+                format!("one{separator}two\nfour\n"),
+                "{separator:?}"
+            );
+            assert_eq!(
+                text_after(&contents, &[], "dd").await,
+                "three\nfour\n",
+                "{separator:?}"
+            );
+            assert_eq!(
+                text_after(&contents, &[], "$x").await,
+                format!("one{separator}tw\nthree\nfour\n"),
+                "{separator:?}"
+            );
+        }
+        assert_eq!(
+            text_after("one\r\ntwo\r\nthree\r\n", &[], "jdd").await,
+            "one\r\nthree\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_copied_at_the_end_of_a_file_is_pasted_whole() {
+        for copy in [Action::YankCurrentLine, Action::YankCurrentLines(1)] {
+            for contents in ["one\ntwo", "one\ntwo\n"] {
+                let first = [Action::MoveDown, copy.clone()];
+                let pasted = text_after(contents, &first, "p").await;
+                assert_eq!(pasted.trim_end(), "one\ntwo\ntwo", "{copy:?} {contents:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn jumps_still_work_after_go_to_definition_without_a_language_server() {
+        let mut config = Config::default();
+        config.lsp.servers.clear();
+        let mut editor = Editor::with_size(
+            Box::new(crate::lsp::LspManager::new(config.lsp.clone())),
+            /*width*/ 80,
+            /*height*/ 24,
+            config,
+            Theme::default(),
+            vec![Buffer::new(
+                Some("notes.txt".to_string()),
+                "zero\none\ntwo\n".to_string(),
+            )],
+        )
+        .unwrap();
+        editor.test_disable_terminal_output();
+        let mut frame = RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
+        let mut runtime = Runtime::new();
+
+        for action in [Action::GoToDefinition, Action::MoveToBottom] {
+            editor
+                .execute(&action, &mut frame, &mut runtime)
+                .await
+                .unwrap();
+        }
+        let bottom = editor.buffer_line();
+        assert!(bottom > 0);
+
+        for (action, line) in [(Action::JumpBack, 0), (Action::JumpForward, bottom)] {
+            editor
+                .execute(&action, &mut frame, &mut runtime)
+                .await
+                .unwrap();
+            assert_eq!(editor.buffer_line(), line, "{action:?}");
+        }
     }
 
     #[tokio::test]

@@ -94,7 +94,7 @@ impl Editor {
             else {
                 return Ok(HostOutcome::Rejected);
             };
-            let rope = self.current_buffer().contents_snapshot();
+            let rope = crate::editing::RopeText(self.current_buffer().contents_snapshot());
             let cursor = self.file_cursor_byte();
             let resolver = vimlet::MotionResolver::new(&rope, cursor);
             let target = rope.char_to_byte(mark.char_index.min(rope.len_chars()));

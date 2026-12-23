@@ -4308,6 +4308,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn navigation_to_a_definition_without_a_server_leaves_nothing_pending() {
+        let (mut editor, _, _) = fixture_editor("abc\n");
+        chars(&mut editor, "gd").await;
+        assert!(editor.pending_definition_requests.is_empty());
+        assert!(editor.felix.definition_owners.is_empty());
+        assert!(editor
+            .last_error
+            .as_deref()
+            .is_some_and(|text| text.contains("no language server is available")));
+    }
+
+    #[tokio::test]
     async fn navigation_stale_lsp_destinations_are_discarded_and_multiple_hits_open_a_picker() {
         let (mut editor, _, _) = fixture_editor("abc\n");
         let method = "textDocument/implementation";

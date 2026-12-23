@@ -202,7 +202,8 @@ the last working generation active. Successful replacement invalidates
 continuations and releases owned resources. `:plugin-status` shows failures.
 
 Installed plugins run in the editor process with a 64 MiB Lua heap per VM
-and an instruction hook for each turn. Red provides tables, strings, math,
+and an instruction limit for each turn, which includes the work done by
+`string.find`, `match`, `gmatch` and `gsub`. Red provides tables, strings, math,
 UTF-8 and selected base functions. Use Red APIs for files and processes.
 Native modules, unrestricted I/O, debug and bytecode loaders are excluded.
 VM instructions and native host work have different costs. Install code from

@@ -33,13 +33,14 @@ use super::{
     client::{
         outbound_message_size, MAX_PENDING_LSP_BYTES, MAX_PENDING_LSP_MESSAGES, REQUEST_TIMEOUT,
     },
-    file_path, file_uri, CodeActionProviderCapability, DeclarationProviderCapability,
-    DefinitionProviderCapability, DocumentFormattingProviderCapability,
-    DocumentHighlightProviderCapability, DocumentRangeFormattingProviderCapability,
-    DocumentSymbolProviderCapability, FoldingRangeProviderCapability, HoverProviderCapability,
-    ImplementationProviderCapability, InboundMessage, InlayHintProviderCapability, LspClient,
-    LspError, LspRequestSource, OutboundMessage, ParsedNotification, RealLspClient,
-    ReferencesProviderCapability, RenameProviderCapability, Request, ServerCapabilities,
+    file_path, file_uri, CallHierarchyProviderCapability, CodeActionProviderCapability,
+    DeclarationProviderCapability, DefinitionProviderCapability,
+    DocumentFormattingProviderCapability, DocumentHighlightProviderCapability,
+    DocumentRangeFormattingProviderCapability, DocumentSymbolProviderCapability,
+    FoldingRangeProviderCapability, HoverProviderCapability, ImplementationProviderCapability,
+    InboundMessage, InlayHintProviderCapability, LspClient, LspError, LspRequestSource,
+    OutboundMessage, ParsedNotification, RealLspClient, ReferencesProviderCapability,
+    RenameProviderCapability, Request, SelectionRangeProviderCapability, ServerCapabilities,
     ServerRequest, TypeDefinitionProviderCapability, WorkspaceSymbolProviderCapability,
 };
 
@@ -153,7 +154,10 @@ fn supports_method(capabilities: &ServerCapabilities, method: &str) -> bool {
             capabilities.folding_range_provider.as_ref(),
             FoldingRangeProviderCapability
         ),
-        "textDocument/prepareCallHierarchy" => capabilities.call_hierarchy_provider == Some(true),
+        "textDocument/prepareCallHierarchy" => provider_enabled!(
+            capabilities.call_hierarchy_provider.as_ref(),
+            CallHierarchyProviderCapability
+        ),
         "textDocument/semanticTokens/full" => capabilities
             .semantic_tokens_provider
             .as_ref()
@@ -164,7 +168,10 @@ fn supports_method(capabilities: &ServerCapabilities, method: &str) -> bool {
             InlayHintProviderCapability
         ),
         "textDocument/diagnostic" => capabilities.diagnostic_provider.is_some(),
-        "textDocument/selectionRange" => capabilities.selection_range_provider == Some(true),
+        "textDocument/selectionRange" => provider_enabled!(
+            capabilities.selection_range_provider.as_ref(),
+            SelectionRangeProviderCapability
+        ),
         "textDocument/codeLens" => capabilities.code_lens_provider.is_some(),
         "textDocument/onTypeFormatting" => {
             capabilities.document_on_type_formatting_provider.is_some()
@@ -1075,6 +1082,17 @@ impl LspClient for LspManager {
                 if let Err(error) = client.shutdown().await {
                     log!("[lsp] could not shut down replaced client {key}: {error}");
                 }
+                for (id, method) in client.abandon_requests() {
+                    self.pending_outcomes.push_back((
+                        InboundMessage::RequestError {
+                            id,
+                            error: LspError::ProtocolError(
+                                "the language server was reloaded before it answered".to_string(),
+                            ),
+                        },
+                        Some(method),
+                    ));
+                }
             }
         }
         // Explicit language reload retries failed launches even after an in-place install.
@@ -1878,6 +1896,45 @@ mod tests {
     }
 
     #[test]
+    fn a_feature_may_be_described_by_an_object() {
+        let methods = [
+            ("callHierarchyProvider", "textDocument/prepareCallHierarchy"),
+            ("selectionRangeProvider", "textDocument/selectionRange"),
+        ];
+        for (provider, method) in methods {
+            for (value, supported) in [
+                (serde_json::json!(true), true),
+                (serde_json::json!({}), true),
+                (
+                    serde_json::json!({ "workDoneProgress": true, "id": "one" }),
+                    true,
+                ),
+                (serde_json::json!(false), false),
+            ] {
+                let mut capabilities = serde_json::json!({});
+                capabilities[provider] = value.clone();
+                let capabilities: ServerCapabilities =
+                    serde_json::from_value(capabilities).expect("the server is usable");
+                assert_eq!(
+                    supports_method(&capabilities, method),
+                    supported,
+                    "{provider}: {value}"
+                );
+            }
+        }
+        let tokens = serde_json::json!({ "semanticTokensProvider": {
+            "legend": { "tokenTypes": [], "tokenModifiers": [] },
+            "range": {},
+            "full": { "delta": true }
+        }});
+        let capabilities: ServerCapabilities = serde_json::from_value(tokens).unwrap();
+        assert!(supports_method(
+            &capabilities,
+            "textDocument/semanticTokens/full"
+        ));
+    }
+
+    #[test]
     fn resolves_configured_language_by_extension() {
         let manager = LspManager::new(LspConfig {
             enabled: true,
@@ -2400,6 +2457,52 @@ mod tests {
         assert!(!manager.clients.contains_key(&key));
         assert!(!manager.document_clients.contains_key(&file));
         assert!(!manager.opened_documents.contains(&document_key(&document)));
+    }
+
+    #[tokio::test]
+    async fn reconfigure_reports_the_requests_a_replaced_server_left_unanswered() {
+        let root = std::env::current_dir().unwrap();
+        let rust = server("rust", &["rs"]);
+        let config = |server: LanguageServerConfig| LspConfig {
+            enabled: true,
+            format_on_save: false,
+            servers: HashMap::from([("rust".to_string(), server)]),
+            ..Default::default()
+        };
+        let mut manager = LspManager::new(config(rust.clone()));
+        let file = root.join("saving.rs").to_string_lossy().into_owned();
+        let key = client_key(&manager.resolve_document(&file).unwrap());
+        let (request_tx, _requests) = tokio::sync::mpsc::channel(8);
+        let (response_tx, response_rx) = tokio::sync::mpsc::channel(1);
+        drop(response_tx);
+        let mut client =
+            RealLspClient::with_test_channels(request_tx, response_rx, rust.clone(), root);
+        let id = client
+            .send_request("textDocument/formatting", serde_json::json!({}), false)
+            .await
+            .unwrap();
+        manager.clients.insert(key.clone(), client);
+        manager.document_clients.insert(file, vec![key]);
+
+        let mut replacement = rust;
+        replacement.command = "replacement-server".to_string();
+        manager.reconfigure(config(replacement)).await.unwrap();
+
+        let outcome = manager.recv_response().await.unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                Some((
+                    InboundMessage::RequestError {
+                        id: failed,
+                        error: LspError::ProtocolError(_),
+                    },
+                    Some(method),
+                )) if *failed == id && method == "textDocument/formatting"
+            ),
+            "{outcome:?}"
+        );
+        assert!(manager.recv_response().await.unwrap().is_none());
     }
 
     #[test]

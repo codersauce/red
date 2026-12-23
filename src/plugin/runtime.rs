@@ -146,6 +146,8 @@ struct RedHost {
     composer_ids: Sequence,
     dispatcher: Arc<Dispatcher<PluginRequest, PluginResponse>>,
     process_manager: ProcessManager,
+    /// Plugins that have called their companion, which runs in the editor.
+    companion_owners: HashSet<String>,
     pending_timeouts: Vec<PendingTimeout>,
     next_timeout_at: Option<Instant>,
     snapshots: HashMap<String, Value>,
@@ -733,6 +735,7 @@ impl RedHost {
             generation: None,
             fixture: None,
             process_manager: ProcessManager::new(process_permissions),
+            companion_owners: HashSet::new(),
             pending_timeouts: Vec::new(),
             next_timeout_at: None,
             snapshots: HashMap::new(),
@@ -953,6 +956,20 @@ impl RedHost {
             PolicyPhase::Active => &mut self.policy,
             PolicyPhase::Replacement => self.staged_policy.as_mut().unwrap_or(&mut self.policy),
             PolicyPhase::Teardown => self.teardown_policy.as_mut().unwrap_or(&mut self.policy),
+        }
+    }
+
+    /// Stops the processes of a plugin that was unloaded or replaced.
+    fn stop_processes(&mut self, plugin: &str) {
+        self.process_manager.shutdown_plugin(plugin);
+        self.stop_companion(plugin);
+    }
+
+    fn stop_companion(&mut self, plugin: &str) {
+        if self.companion_owners.contains(plugin) {
+            self.send_request(PluginRequest::CompanionStop {
+                owner: plugin.to_string(),
+            });
         }
     }
 
@@ -2638,6 +2655,9 @@ impl RedHost {
             }
             other => anyhow::bail!("unsupported Red host request: {other}"),
         };
+        if let PluginRequest::CompanionCall { owner, .. } = &request {
+            self.companion_owners.insert(owner.clone());
+        }
         self.send_request(request);
         Ok(())
     }
@@ -3878,7 +3898,7 @@ impl Runtime {
             .remove(name)
             .map_or(Ok(()), |mut vm| vm.deactivate(name, host));
         host.remove_plugin(name);
-        host.process_manager.shutdown_plugin(name);
+        host.stop_processes(name);
         result
     }
 
@@ -4343,7 +4363,7 @@ impl Runtime {
             if let Err(error) = vm.deactivate(&name, host) {
                 first_error.get_or_insert(error);
             }
-            host.process_manager.shutdown_plugin(&name);
+            host.stop_processes(&name);
         }
         host.clear_policy();
         first_error.map_or(Ok(()), Err)

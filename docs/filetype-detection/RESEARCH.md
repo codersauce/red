@@ -77,8 +77,8 @@ A handler can decline so the search continues.
   [suffix list](https://github.com/neovim/neovim/blob/v0.12.6/runtime/lua/vim/filetype.lua#L1531-L1549)
   includes `.bak`, `.dpkg-bak`, `.dpkg-dist`, `.dpkg-old`, `.dpkg-new`, `.new`,
   `.old`, `.orig`, `.pacsave`, `.pacnew`, `.rpmsave` and `.rmpnew` as spelled
-  upstream. There are separate rules for `.in` and trailing tildes.
-  `configure.in` wins by exact name.
+  upstream. Red uses the correct `.rpmnew`. There are separate rules for `.in`
+  and trailing tildes. `configure.in` wins by exact name.
 
 ### Decisions that need file contents or context
 

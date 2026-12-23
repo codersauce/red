@@ -2,6 +2,7 @@
 
 use crate::{
     buffer::Buffer,
+    editing::RopeText,
     undo::{TextPosition, TextRange},
 };
 pub use vimlet::{CharacterMotion, TextObjectKind, TextObjectScope};
@@ -57,7 +58,7 @@ impl<'buffer> MotionResolver<'buffer> {
         count: u16,
         operator: vimlet::Operator,
     ) -> Option<(TextRange, bool)> {
-        let rope = self.buffer.contents_snapshot();
+        let rope = RopeText(self.buffer.contents_snapshot());
         let resolver = vimlet::MotionResolver::new(
             &rope,
             vimlet::ByteOffset(self.buffer.position_to_byte_idx(self.cursor)),
@@ -90,7 +91,7 @@ impl<'buffer> MotionResolver<'buffer> {
             (true, false) => PreviousStart,
             (true, true) => PreviousEnd,
         };
-        let rope = self.buffer.contents_snapshot();
+        let rope = RopeText(self.buffer.contents_snapshot());
         let cursor = vimlet::ByteOffset(self.buffer.position_to_byte_idx(self.cursor));
         let resolver = vimlet::MotionResolver::new(&rope, cursor);
         let target = resolver.resolve(word_motion(destination, big_word), usize::from(count))?;
@@ -113,7 +114,7 @@ impl<'buffer> MotionResolver<'buffer> {
     }
 
     fn boundary_target(&self, motion: vimlet::Motion, count: u16) -> Option<TextPosition> {
-        let rope = self.buffer.contents_snapshot();
+        let rope = RopeText(self.buffer.contents_snapshot());
         let resolver = vimlet::MotionResolver::new(
             &rope,
             vimlet::ByteOffset(self.buffer.position_to_byte_idx(self.cursor)),
@@ -197,7 +198,7 @@ impl<'buffer> MotionResolver<'buffer> {
         kind: TextObjectKind,
         count: u16,
     ) -> Option<TextRange> {
-        let rope = self.buffer.contents_snapshot();
+        let rope = RopeText(self.buffer.contents_snapshot());
         let resolver = vimlet::MotionResolver::new(
             &rope,
             vimlet::ByteOffset(self.buffer.position_to_byte_idx(self.cursor)),

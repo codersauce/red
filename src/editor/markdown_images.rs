@@ -551,6 +551,7 @@ impl ImageRuntime {
         revision: u64,
         contents: &str,
         base: &Path,
+        mode: MarkdownImagesMode,
     ) {
         if contents.len() > MAX_DOCUMENT_BYTES {
             if self.parsed.remove(&id).is_some() {
@@ -587,8 +588,10 @@ impl ImageRuntime {
         for path in locals {
             self.ensure_local(&path);
         }
-        for url in remotes {
-            self.ensure_remote(url);
+        if mode != MarkdownImagesMode::Off {
+            for url in remotes {
+                self.ensure_remote(url);
+            }
         }
     }
 
@@ -1019,7 +1022,8 @@ impl ImageRuntime {
             ImageSource::Remote(url) => match self.remote.get(url) {
                 Some(RemoteSlot::Ready(image)) => (Some(image.clone()), None),
                 Some(RemoteSlot::Failed(note)) => (None, Some(note.clone())),
-                Some(RemoteSlot::Loading) | None => (None, Some("loading".to_string())),
+                Some(RemoteSlot::Loading) => (None, Some("loading".to_string())),
+                None => (None, None),
             },
         }
     }
@@ -2632,7 +2636,13 @@ impl super::Editor {
             .map(Path::to_path_buf)
             .unwrap_or_else(crate::utils::get_workspace_path);
         let mut runtime = self.markdown_images.borrow_mut();
-        runtime.sync_document(buffer.id(), buffer.revision(), &buffer.contents(), &base);
+        runtime.sync_document(
+            buffer.id(),
+            buffer.revision(),
+            &buffer.contents(),
+            &base,
+            self.config.markdown_images,
+        );
         let reveal = self.markdown_image_source_reveal(window);
         let layout = runtime.layout_for(
             buffer.id(),
@@ -3095,7 +3105,13 @@ mod tests {
         let mut runtime = ImageRuntime::new();
         let id = BufferId::from_test_id(11);
         let source = "<img src=\"./missing.png\" alt=\"pic\" width=\"200\">\nnext\n";
-        runtime.sync_document(id, 1, source, Path::new("/tmp"));
+        runtime.sync_document(
+            id,
+            1,
+            source,
+            Path::new("/tmp"),
+            MarkdownImagesMode::Halfblocks,
+        );
         let hidden = runtime.layout_for(id, 80, 16, None, MarkdownImagesMode::Halfblocks);
         let span = hidden.rendered(0).unwrap()[0].image.unwrap();
         assert!(span.placeholder);
@@ -3192,7 +3208,13 @@ mod tests {
         let mut runtime = ImageRuntime::new();
         let id = BufferId::from_test_id(7);
         let source = "![alt](./missing.png)\nnext\n";
-        runtime.sync_document(id, 1, source, Path::new("/tmp"));
+        runtime.sync_document(
+            id,
+            1,
+            source,
+            Path::new("/tmp"),
+            MarkdownImagesMode::Halfblocks,
+        );
         let hidden = runtime.layout_for(id, 40, 8, None, MarkdownImagesMode::Halfblocks);
         assert!(!hidden.rendered(0).unwrap().is_empty());
         assert!(hidden
@@ -3613,6 +3635,56 @@ mod tests {
         let screen = frame_text(&frame);
         assert!(screen.contains("![alt](missing.png)"), "{screen}");
         assert!(!screen.contains("[image:"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn images_that_are_off_are_not_downloaded() {
+        use crate::{
+            buffer::Buffer,
+            config::Config,
+            editor::render_buffer::RenderBuffer,
+            theme::{Style, Theme},
+        };
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.png", server.local_addr().unwrap());
+        for (mode, downloads) in [
+            (MarkdownImagesMode::Off, false),
+            (MarkdownImagesMode::Halfblocks, true),
+        ] {
+            let mut config: Config =
+                toml::from_str(include_str!("../../default_config.toml")).unwrap();
+            config.lsp.servers.clear();
+            config.clipboard.enabled = false;
+            config.markdown_images = mode;
+            let mut editor = crate::editor::Editor::with_size(
+                Box::new(crate::lsp::LspManager::new(config.lsp.clone())),
+                80,
+                12,
+                config,
+                Theme::default(),
+                vec![Buffer::new(
+                    Some("/tmp/notes.md".into()),
+                    format!("hello\n![alt]({url})\n"),
+                )],
+            )
+            .unwrap();
+            editor.test_disable_terminal_output();
+
+            let mut frame = RenderBuffer::new(80, 12, &Style::default());
+            editor.render(&mut frame).unwrap();
+            let screen = frame_text(&frame);
+            assert_eq!(
+                !editor.markdown_images.borrow().inflight.is_empty(),
+                downloads,
+                "{mode:?}: {screen}"
+            );
+            assert_eq!(
+                screen.contains(&format!("[image: alt ({url})]")),
+                !downloads,
+                "{screen}"
+            );
+        }
     }
 
     #[test]

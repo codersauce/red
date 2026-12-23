@@ -155,6 +155,7 @@ pub async fn prepare_configured_editor(
         editor.enable_update_checks(Config::path("cache/updates"));
     }
     editor.set_session_store(session_store);
+    crate::session::cleanup::start(session_root);
 
     Ok(editor)
 }

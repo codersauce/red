@@ -20,6 +20,12 @@ Windows-only tests also exercise modified Enter through native console records.
 The keyboard-capability query now bounds its optional device-attributes drain
 and propagates reader errors, so an incomplete terminal reply cannot hang startup.
 
+The keyboard fixes give Caps Lock and Num Lock their own state bits, read the
+keyboard flags in a terminal's reply as a whole number, and open `/dev/tty` for
+writing before sending the query to it. On macOS, input falls back to the real
+terminal device when stdin isn't a terminal, because kqueue cannot watch
+`/dev/tty`. Tests for local changes start with `red_`.
+
 Remove the Cargo override when a registry release provides equivalent decoding
 and passes Red's terminal-key compatibility tests. Crossterm 0.29.0 was checked
 and still lacked this decoding case when this patch was introduced.

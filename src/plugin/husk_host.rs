@@ -163,10 +163,11 @@ pub(super) fn activate(
                 );
                 calls.invoke(host, &import, vec![state])?;
             }
+            host.begin_reload_teardown(name);
             if let Some(callback) = deactivate {
-                host.begin_reload_teardown(name);
                 previous.invoke(host, &callback, vec![])?;
             }
+            host.stop_companion(name);
             Ok(())
         })
     } else {

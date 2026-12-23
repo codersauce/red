@@ -26,10 +26,7 @@ pub enum Navigation {
 }
 
 fn empty_line(text: RopeSlice<'_>, line: usize) -> bool {
-    matches!(
-        text.line(line).chars().next(),
-        Some('\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}')
-    )
+    matches!(text.line(line).chars().next(), Some('\n' | '\r'))
 }
 
 pub(super) fn paragraph(

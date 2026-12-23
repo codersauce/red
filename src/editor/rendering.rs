@@ -15,7 +15,6 @@ use std::{
     ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
-    process::Command,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -51,7 +50,7 @@ use super::{
     display_layout::{DisplayLayout, InlineCommentContent, LineSegment},
     inline_comments::InlineCommentConnector,
     render_buffer::Change,
-    Editor, Mode, Point, Rect, RenderBuffer, StatuslineGitChanges, StyleCursor,
+    Editor, Mode, PendingGitStatus, Point, Rect, RenderBuffer, StatuslineGitChanges, StyleCursor,
     GUTTER_SIGN_COLUMN_WIDTH, MAX_HIGHLIGHT_SLICE_BYTES,
 };
 
@@ -799,12 +798,17 @@ fn git_repository_root(search_dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-fn git_changes_from_status(repository_root: &Path) -> Option<StatuslineGitChanges> {
-    let output = Command::new("git")
+async fn git_changes_from_status(repository_root: PathBuf) -> Option<StatuslineGitChanges> {
+    let mut command = tokio::process::Command::new("git");
+    command
         .arg("-C")
         .arg(repository_root)
         .args(["status", "--porcelain=v1", "--untracked-files=normal"])
-        .output()
+        // Nobody asked for this run, so it must not lock out the user's own.
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(std::process::Stdio::null());
+    let output = super::git_status_output(command, Duration::from_secs(30))
+        .await
         .ok()?;
     output
         .status
@@ -4431,16 +4435,55 @@ impl Editor {
             .as_deref()
             .and_then(git_branch_from_head)
             .map(|branch| compact_git_branch(&branch));
-        let changes = load_changes
-            .then(|| repository_root.as_deref().and_then(git_changes_from_status))
-            .flatten();
+        self.refresh_statusline_git_changes(repository_root.as_deref().filter(|_| load_changes));
         self.statusline_git_cache.search_dir = Some(search_dir);
         self.statusline_git_cache.search_directory_identity = search_directory_identity;
         self.statusline_git_cache.repository_root = repository_root;
         self.statusline_git_cache.branch = branch;
-        self.statusline_git_cache.changes = changes;
         self.statusline_git_cache.changes_loaded = load_changes;
         self.statusline_git_cache.refreshed_at = Some(now);
+    }
+
+    /// Counts the changes in the background, however long that takes. The last
+    /// counts for the same repository stay on the screen meanwhile.
+    fn refresh_statusline_git_changes(&mut self, repository_root: Option<&Path>) {
+        let cache = &mut self.statusline_git_cache;
+        if cache.changes_root.as_deref() != repository_root {
+            cache.changes_root = repository_root.map(Path::to_path_buf);
+            cache.changes = None;
+            cache.pending_changes = None;
+        }
+        let (Some(root), Ok(runtime)) = (repository_root, tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        if cache.pending_changes.is_some() {
+            return;
+        }
+        let root = root.to_path_buf();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let task = runtime.spawn(async move {
+            let _ = sender.send(git_changes_from_status(root).await);
+        });
+        cache.pending_changes = Some((PendingGitStatus(task), receiver));
+    }
+
+    /// Whether new counts have arrived that the status line doesn't show yet.
+    pub(super) fn poll_statusline_git_changes(&mut self) -> bool {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let cache = &mut self.statusline_git_cache;
+        let Some((_, receiver)) = cache.pending_changes.as_mut() else {
+            return false;
+        };
+        let changes = match receiver.try_recv() {
+            Ok(changes) => changes,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Closed) => None,
+        };
+        cache.pending_changes = None;
+        // A slow count is as fresh as its end, or showing it would start the next.
+        cache.refreshed_at = Some(Instant::now());
+        std::mem::replace(&mut cache.changes, changes) != changes
     }
 
     /// Runs an uncached production Git refresh for reproducible performance fixtures.
@@ -4923,6 +4966,7 @@ mod tests {
         theme::Theme,
         ui::CompletionUI,
     };
+    use std::process::Command;
 
     fn rendering_test_editor(source: Buffer) -> Editor {
         let config = Config::default();
@@ -6512,6 +6556,71 @@ mod tests {
                     "NORMAL > zeta.md"
                 }
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_slow_git_status_does_not_hold_up_the_screen() {
+        use std::os::unix::fs::PermissionsExt;
+        const WIDTH: usize = 80;
+        const HEIGHT: usize = 5;
+
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path().canonicalize().unwrap();
+        let hook = directory.join(".git/slow");
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "core.fsmonitor", hook.to_str().unwrap()],
+        ] {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(&directory)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        fs::write(&hook, "#!/bin/sh\nsleep 2\nexit 1\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let filename = directory.join("new.md");
+        fs::write(&filename, "new").unwrap();
+
+        let mut config = Config::default();
+        config.lsp.servers.clear();
+        config.statusline.left = vec![StatuslineSection::GitChanges];
+        config.statusline.right.clear();
+        let mut editor = Editor::with_size(
+            Box::new(LspManager::new(config.lsp.clone())),
+            WIDTH,
+            HEIGHT,
+            config,
+            statusline_test_theme(),
+            vec![Buffer::new(
+                Some(filename.to_string_lossy().into_owned()),
+                "new".to_string(),
+            )],
+        )
+        .unwrap();
+        editor.test_disable_terminal_output();
+
+        let started = Instant::now();
+        rendered_statusline(&mut editor, WIDTH, HEIGHT);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the screen waited {:?}",
+            started.elapsed()
+        );
+
+        let mut frame = RenderBuffer::new(WIDTH, HEIGHT, &Style::default());
+        let mut runtime = crate::plugin::Runtime::new();
+        while !editor.test_statusline_row().contains("+1") {
+            assert!(started.elapsed() < Duration::from_secs(10), "no changes");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            editor
+                .service_background(&mut frame, &mut runtime)
+                .await
+                .unwrap();
         }
     }
 

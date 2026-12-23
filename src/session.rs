@@ -18,6 +18,7 @@ use std::path::Component;
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod cleanup;
 mod generation;
 use generation::{LATEST, PREVIOUS};
 mod workspace;
@@ -2116,7 +2117,7 @@ mod tests {
     #[cfg(unix)]
     use std::io::Read as _;
 
-    fn snapshot(contents: &str) -> SessionSnapshot {
+    pub(super) fn snapshot(contents: &str) -> SessionSnapshot {
         SessionSnapshot {
             version: SESSION_SCHEMA_VERSION,
             generation: 0,

@@ -19,7 +19,11 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    plugin_contract::PanelSide, tutorial::TutorialProgress, utils::git_checkout_root, LOGGER,
+    plugin_contract::PanelSide,
+    private_storage::{replace_contents, WorkspaceLock},
+    tutorial::TutorialProgress,
+    utils::git_checkout_root,
+    LOGGER,
 };
 
 const COMMAND_HISTORY_LIMIT: usize = 100;
@@ -133,6 +137,126 @@ pub struct Preferences {
     tutorial_progress: Option<TutorialProgress>,
 }
 
+impl Preferences {
+    /// Applies the changes made since `base` to what the file contains now.
+    fn merged_into(&self, base: &Self, mut current: Self) -> Self {
+        // Without `..`, a new field cannot be forgotten here.
+        let Self {
+            command_history,
+            native_codex_workspaces,
+            search_history,
+            picker_history,
+            plugin_storage,
+            last_seen_version,
+            panel_layouts,
+            copilot_setup_hint_seen,
+            learn_completed_lessons,
+            welcome_completed,
+            tutorial_progress,
+        } = self;
+        merge_history(
+            command_history,
+            &base.command_history,
+            &mut current.command_history,
+            COMMAND_HISTORY_LIMIT,
+        );
+        merge_history(
+            search_history,
+            &base.search_history,
+            &mut current.search_history,
+            SEARCH_HISTORY_LIMIT,
+        );
+        for (key, history) in picker_history {
+            let base = base.picker_history.get(key).map_or(&[][..], Vec::as_slice);
+            if history != base {
+                let current = current.picker_history.entry(key.clone()).or_default();
+                merge_history(history, base, current, PICKER_HISTORY_LIMIT);
+            }
+        }
+        for key in base.picker_history.keys() {
+            if !picker_history.contains_key(key) {
+                current.picker_history.remove(key);
+            }
+        }
+        merge_map(
+            plugin_storage,
+            &base.plugin_storage,
+            &mut current.plugin_storage,
+        );
+        let none = HashMap::new();
+        for workspace in panel_layouts.keys().chain(base.panel_layouts.keys()) {
+            let ours = panel_layouts.get(workspace).unwrap_or(&none);
+            let base = base.panel_layouts.get(workspace).unwrap_or(&none);
+            if ours != base {
+                let layouts = current.panel_layouts.entry(workspace.clone()).or_default();
+                merge_map(ours, base, layouts);
+                if layouts.is_empty() {
+                    current.panel_layouts.remove(workspace);
+                }
+            }
+        }
+        merge_set(
+            native_codex_workspaces,
+            &base.native_codex_workspaces,
+            &mut current.native_codex_workspaces,
+        );
+        merge_set(
+            learn_completed_lessons,
+            &base.learn_completed_lessons,
+            &mut current.learn_completed_lessons,
+        );
+        if *last_seen_version != base.last_seen_version {
+            current.last_seen_version.clone_from(last_seen_version);
+        }
+        if *tutorial_progress != base.tutorial_progress {
+            current.tutorial_progress.clone_from(tutorial_progress);
+        }
+        current.copilot_setup_hint_seen |= *copilot_setup_hint_seen;
+        current.welcome_completed |= *welcome_completed;
+        current
+    }
+}
+
+/// Appends the entries of `ours` that were added since `base`. A full history
+/// drops its oldest entries, so `ours` starts with some end of `base`.
+fn merge_history(ours: &[String], base: &[String], current: &mut Vec<String>, limit: usize) {
+    let known = (0..=ours.len().min(base.len()))
+        .rev()
+        .find(|known| base.ends_with(&ours[..*known]))
+        .unwrap_or(0);
+    for entry in &ours[known..] {
+        if current.last() != Some(entry) {
+            current.push(entry.clone());
+        }
+    }
+    current.drain(..current.len().saturating_sub(limit));
+}
+
+fn merge_map<V: Clone + PartialEq>(
+    ours: &HashMap<String, V>,
+    base: &HashMap<String, V>,
+    current: &mut HashMap<String, V>,
+) {
+    for (key, value) in ours {
+        if base.get(key) != Some(value) {
+            current.insert(key.clone(), value.clone());
+        }
+    }
+    for key in base.keys() {
+        if !ours.contains_key(key) {
+            current.remove(key);
+        }
+    }
+}
+
+fn merge_set<T: Clone + PartialEq>(ours: &[T], base: &[T], current: &mut Vec<T>) {
+    for entry in ours {
+        if !base.contains(entry) && !current.contains(entry) {
+            current.push(entry.clone());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 /// Workspace-scoped layout chosen for one stable plugin panel.
 pub struct PanelLayoutPreference {
@@ -159,6 +283,9 @@ impl PanelLayoutPreference {
 pub struct PreferencesStore {
     path: Option<PathBuf>,
     preferences: Preferences,
+    /// This window's preferences when it last read or wrote the file. The
+    /// difference to `preferences` is what the next save adds to the file.
+    saved: Preferences,
     plugin_storage_dirty: bool,
     memory_picker_filters: MemoryPickerFilters,
 }
@@ -169,6 +296,7 @@ impl PreferencesStore {
         Self {
             path: None,
             preferences: Preferences::default(),
+            saved: Preferences::default(),
             plugin_storage_dirty: false,
             memory_picker_filters: MemoryPickerFilters::default(),
         }
@@ -229,6 +357,7 @@ impl PreferencesStore {
 
         let mut store = Self {
             path: Some(path),
+            saved: preferences.clone(),
             preferences,
             plugin_storage_dirty: false,
             memory_picker_filters: MemoryPickerFilters::default(),
@@ -450,9 +579,15 @@ impl PreferencesStore {
         panel_id: &str,
         layout: PanelLayoutPreference,
     ) -> anyhow::Result<()> {
+        let workspace = workspace_key(workspace);
+        // Even the same layout counts as a change, since another window may have
+        // saved a different one.
+        if let Some(saved) = self.saved.panel_layouts.get_mut(&workspace) {
+            saved.remove(panel_id);
+        }
         self.preferences
             .panel_layouts
-            .entry(workspace_key(workspace))
+            .entry(workspace)
             .or_default()
             .insert(panel_id.to_string(), layout);
         self.save()
@@ -510,6 +645,9 @@ impl PreferencesStore {
         if !self.plugin_storage_dirty
             && self.preferences.plugin_storage.get(&storage_key) == Some(&value)
         {
+            // Another window may have saved something else in the meantime, so
+            // this counts as a change when the next save merges the file.
+            self.saved.plugin_storage.remove(&storage_key);
             return Ok(());
         }
 
@@ -524,13 +662,15 @@ impl PreferencesStore {
         plugin: &str,
         key: &str,
     ) -> anyhow::Result<bool> {
-        let removed = self
-            .preferences
-            .plugin_storage
-            .remove(&plugin_storage_key(plugin, key))
-            .is_some();
+        let storage_key = plugin_storage_key(plugin, key);
+        let value = self.preferences.plugin_storage.remove(&storage_key);
+        let removed = value.is_some();
         if !removed && !self.plugin_storage_dirty {
             return Ok(false);
+        }
+        // The merge only removes what this window knows from the file.
+        if let Some(value) = value {
+            self.saved.plugin_storage.insert(storage_key, value);
         }
         self.plugin_storage_dirty = true;
         self.save_plugin_storage()?;
@@ -584,8 +724,9 @@ impl PreferencesStore {
 
     /// Persists owner-only JSON for filesystem-backed stores.
     ///
-    /// In-memory stores treat saving as a successful no-op.
-    pub fn save(&self) -> anyhow::Result<()> {
+    /// Other windows share the file, so only this window's own changes are
+    /// applied to it. In-memory stores treat saving as a successful no-op.
+    pub fn save(&mut self) -> anyhow::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -594,8 +735,32 @@ impl PreferencesStore {
             fs::create_dir_all(parent)?;
         }
 
-        let contents = serde_json::to_string_pretty(&self.preferences)?;
+        // Some file systems have no locks. Saving still works there, but two
+        // windows that save at the same moment can miss each other's changes.
+        let _lock = WorkspaceLock::acquire(&path.with_file_name(".preferences.lock"))
+            .inspect_err(|error| {
+                log_if_configured(&format!("could not lock preferences: {error}"));
+            })
+            .ok();
+        let merged = match read_preferences(path).map(|text| serde_json::from_str(&text)) {
+            Ok(Ok(current)) => self.preferences.merged_into(&self.saved, current),
+            // Damaged preferences load as empty ones and get replaced.
+            Ok(Err(_)) => self.preferences.clone(),
+            Err(error)
+                if error.downcast_ref::<io::Error>().is_some_and(|error| {
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    )
+                }) =>
+            {
+                self.preferences.clone()
+            }
+            Err(error) => return Err(error),
+        };
+        let contents = serde_json::to_string_pretty(&merged)?;
         write_preferences(path, contents.as_bytes())?;
+        self.saved = self.preferences.clone();
         Ok(())
     }
 
@@ -724,34 +889,19 @@ fn read_preferences(path: &Path) -> anyhow::Result<String> {
     Ok(fs::read_to_string(path)?)
 }
 
-#[cfg(unix)]
+/// Replaces the file only once its new contents are complete, so a crash or a
+/// full disk leaves the previous preferences in place.
 fn write_preferences(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    use std::{
-        io::Write as _,
-        os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
-    };
-
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)?;
-    anyhow::ensure!(
-        file.metadata()?.is_file(),
-        "preferences path {} is not a regular file",
-        path.display()
-    );
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.set_len(0)?;
-    file.write_all(contents)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_preferences(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    Ok(fs::write(path, contents)?)
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_file(),
+            "preferences path {} is not a regular file",
+            path.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(replace_contents(path, contents)?)
 }
 
 fn log_if_configured(message: &str) {
@@ -1423,6 +1573,164 @@ mod tests {
             0o600
         );
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_never_empties_the_previous_file() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let mut store = PreferencesStore::load(&path);
+        store.record_command("first").unwrap();
+        let previous = fs::File::open(&path).unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+
+        store.record_command("second").unwrap();
+
+        // A write in place would have to empty this file first.
+        assert_ne!(
+            previous.metadata().unwrap().ino(),
+            fs::metadata(&path).unwrap().ino()
+        );
+        assert_eq!(io::read_to_string(previous).unwrap(), contents);
+        assert_eq!(
+            PreferencesStore::load(&path).command_history(),
+            ["first", "second"]
+        );
+    }
+
+    #[test]
+    fn a_value_that_is_set_again_replaces_another_windows_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let workspace = Path::new("/workspace");
+        let layout = |size| PanelLayoutPreference {
+            side: PanelSide::Left,
+            vertical_size: Some(size),
+            horizontal_size: None,
+        };
+        let one = serde_json::json!(1);
+        let mut first = PreferencesStore::load(&path);
+        let mut second = PreferencesStore::load(&path);
+        for (window, number) in [(&mut first, 1), (&mut second, 2)] {
+            window
+                .set_plugin_storage("notes", "number", serde_json::json!(number))
+                .unwrap();
+            window
+                .set_panel_layout(workspace, "git", layout(number))
+                .unwrap();
+        }
+
+        first
+            .set_plugin_storage("notes", "number", one.clone())
+            .unwrap();
+        first.set_panel_layout(workspace, "git", layout(1)).unwrap();
+        let file = PreferencesStore::load(&path);
+        assert_eq!(file.plugin_storage("notes", "number"), Some(&one));
+        assert_eq!(file.panel_layout(workspace, "git"), Some(&layout(1)));
+
+        // Setting it again doesn't get in the way of removing it.
+        first.set_plugin_storage("notes", "number", one).unwrap();
+        first.remove_plugin_storage("notes", "number").unwrap();
+        let file = PreferencesStore::load(&path);
+        assert_eq!(file.plugin_storage("notes", "number"), None);
+    }
+
+    #[test]
+    fn preferences_that_are_not_text_get_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        fs::write(&path, b"{\"search_history\": [\"\xff\"]}").unwrap();
+        let mut store = PreferencesStore::load(&path);
+        store.record_search("one").unwrap();
+        assert_eq!(PreferencesStore::load(&path).search_history(), ["one"]);
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let workspace = Path::new("/workspace");
+        let layout = PanelLayoutPreference {
+            side: PanelSide::Left,
+            vertical_size: Some(30),
+            horizontal_size: None,
+        };
+        let mut setup = PreferencesStore::load(&path);
+        setup.record_search("zero").unwrap();
+        setup
+            .set_plugin_storage("notes", "removed", serde_json::json!(0))
+            .unwrap();
+        setup.set_panel_layout(workspace, "git", layout).unwrap();
+
+        let mut first = PreferencesStore::load(&path);
+        let mut second = PreferencesStore::load(&path);
+        first.record_search("one").unwrap();
+        second.record_search("two").unwrap();
+        second
+            .set_plugin_storage("notes", "second", serde_json::json!(2))
+            .unwrap();
+        second.remove_plugin_storage("notes", "removed").unwrap();
+        second.set_panel_layout(workspace, "tree", layout).unwrap();
+        second.trust_native_codex("/workspace".into()).unwrap();
+        second.set_last_seen_version("9.9.9").unwrap();
+        second.record_picker_query("files", "src").unwrap();
+        first
+            .set_plugin_storage("notes", "first", serde_json::json!(1))
+            .unwrap();
+        first.remove_panel_layout(workspace, "git").unwrap();
+        first.record_picker_query("files", "tests").unwrap();
+        first.record_search("three").unwrap();
+
+        let saved = PreferencesStore::load(&path);
+        assert_eq!(saved.search_history(), ["zero", "one", "two", "three"]);
+        assert_eq!(saved.picker_history("files"), ["src", "tests"]);
+        assert_eq!(
+            saved.plugin_storage("notes", "first"),
+            Some(&serde_json::json!(1))
+        );
+        assert_eq!(
+            saved.plugin_storage("notes", "second"),
+            Some(&serde_json::json!(2))
+        );
+        assert_eq!(saved.plugin_storage("notes", "removed"), None);
+        assert_eq!(saved.panel_layout(workspace, "tree"), Some(&layout));
+        assert_eq!(saved.panel_layout(workspace, "git"), None);
+        assert!(saved.trusts_native_codex(workspace));
+        assert_eq!(saved.last_seen_version(), Some("9.9.9"));
+        // A window keeps showing its own history.
+        assert_eq!(first.search_history(), ["zero", "one", "three"]);
+    }
+
+    #[test]
+    fn concurrent_saves_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        std::thread::scope(|scope| {
+            for window in 0..4 {
+                let path = &path;
+                scope.spawn(move || {
+                    let mut store = PreferencesStore::load(path);
+                    for value in 0..10 {
+                        store
+                            .set_plugin_storage(
+                                &format!("window-{window}"),
+                                &value.to_string(),
+                                value.into(),
+                            )
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            PreferencesStore::load(&path)
+                .plugin_storage_snapshot()
+                .len(),
+            40
+        );
     }
 
     #[cfg(unix)]

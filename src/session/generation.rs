@@ -63,6 +63,11 @@ pub(super) fn select(
     }
 }
 
+/// Reads one snapshot for recovery, without falling back to another.
+pub(super) fn read(file: File) -> io::Result<SessionSnapshot> {
+    decode(file, Access::Recover)
+}
+
 fn ensure_supported(version: u64, access: Access) -> io::Result<()> {
     if version > u64::from(SESSION_SCHEMA_VERSION) {
         let kind = match access {

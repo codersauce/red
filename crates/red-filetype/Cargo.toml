@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 regex = "1"
-ropey = "1.6"
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

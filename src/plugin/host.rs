@@ -599,6 +599,10 @@ named_requests! {
             timeout_ms: Option<u64>,
             request_id: RequestId,
         },
+        /// The plugin was unloaded or replaced, so its companion has to stop.
+        CompanionStop {
+            owner: String,
+        },
         DocumentSnapshot {
             path: Option<String>,
             request_id: RequestId,
