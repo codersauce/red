@@ -2,14 +2,13 @@
 
 use super::{normalize_newlines, TextArea, TextAreaOutcome};
 use crate::{
-    editing::{plain_line, reflow_text, Mode},
+    editing::{plain_line, reflow_text, Mode, RopeText},
     keyboard::is_word_backspace,
     text_layout::{LayoutOptions, TextLayout},
     undo::{CursorSnapshot, TextRange},
     unicode_utils::delete_last_word,
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ropey::Rope;
 use vimlet::{
     Action, AppliedEdit, Binding, BindingContext, ByteOffset, Command, DocumentVersion,
     DocumentView, HistoryCommand, HostOperation, HostOutcome, HostResult, Input, Key,
@@ -84,7 +83,7 @@ impl TextArea {
         }
     }
 
-    fn view<'a>(&self, rope: &'a Rope, geometry: &'a TerminalGeometry) -> DocumentView<'a> {
+    fn view<'a>(&self, rope: &'a RopeText, geometry: &'a TerminalGeometry) -> DocumentView<'a> {
         DocumentView {
             geometry,
             selection: self.selection,
@@ -118,7 +117,7 @@ impl TextArea {
                         }
                     }
                     key = Some(input.key.clone());
-                    let rope = self.buffer.contents_snapshot();
+                    let rope = RopeText(self.buffer.contents_snapshot());
                     let view = self.view(&rope, &geometry);
                     self.session.handle(&mut self.engine, input, view)
                 }
@@ -179,7 +178,7 @@ impl TextArea {
         outcome: HostOutcome,
         geometry: &TerminalGeometry,
     ) -> Step {
-        let rope = self.buffer.contents_snapshot();
+        let rope = RopeText(self.buffer.contents_snapshot());
         let view = self.view(&rope, geometry);
         let result = HostResult {
             operation: op.id,
@@ -202,7 +201,7 @@ impl TextArea {
         if !op.is_current(self.version()) {
             return HostOutcome::Rejected;
         }
-        let rope = self.buffer.contents_snapshot();
+        let rope = RopeText(self.buffer.contents_snapshot());
         let geometry = TerminalGeometry {
             tabstop: layout.tab_width,
         };
@@ -371,7 +370,7 @@ impl TextArea {
 
     fn apply_edits(
         &mut self,
-        rope: &Rope,
+        rope: &RopeText,
         replacements: &[Replacement],
         cursor: ByteOffset,
         selection: Option<Selection>,
@@ -442,7 +441,7 @@ impl TextArea {
                 .apply_transactional_replacement(TextRange::new(start, end), &edit.inserted)
                 .is_some();
         }
-        let updated = self.buffer.contents_snapshot();
+        let updated = RopeText(self.buffer.contents_snapshot());
         let cursor = if matches!(transaction, Transaction::Atomic | Transaction::End) {
             ByteOffset(MotionResolver::new(&updated, cursor).normal_cursor(cursor.0))
         } else {
@@ -462,7 +461,7 @@ impl TextArea {
 
     fn place(
         &mut self,
-        rope: &Rope,
+        rope: &RopeText,
         reference: (usize, usize),
         cursor: ByteOffset,
         selection: Option<Selection>,
@@ -573,7 +572,11 @@ impl TextArea {
     }
 }
 
-pub(super) fn index_from(rope: &Rope, (mut byte, index): (usize, usize), target: usize) -> usize {
+pub(super) fn index_from(
+    rope: &RopeText,
+    (mut byte, index): (usize, usize),
+    target: usize,
+) -> usize {
     if rope.len_bytes() == rope.len_chars() {
         return if target >= byte {
             index + (target - byte)

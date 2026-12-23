@@ -36588,6 +36588,32 @@ builtin = "rust"
     }
 
     #[tokio::test]
+    async fn only_a_line_feed_ends_a_line() {
+        for separator in ["\u{b}", "\u{c}", "\r", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let contents = format!("one{separator}two\nthree\nfour\n");
+            assert_eq!(
+                text_after(&contents, &[], "jdd").await,
+                format!("one{separator}two\nfour\n"),
+                "{separator:?}"
+            );
+            assert_eq!(
+                text_after(&contents, &[], "dd").await,
+                "three\nfour\n",
+                "{separator:?}"
+            );
+            assert_eq!(
+                text_after(&contents, &[], "$x").await,
+                format!("one{separator}tw\nthree\nfour\n"),
+                "{separator:?}"
+            );
+        }
+        assert_eq!(
+            text_after("one\r\ntwo\r\nthree\r\n", &[], "jdd").await,
+            "one\r\nthree\r\n"
+        );
+    }
+
+    #[tokio::test]
     async fn a_line_copied_at_the_end_of_a_file_is_pasted_whole() {
         for copy in [Action::YankCurrentLine, Action::YankCurrentLines(1)] {
             for contents in ["one\ntwo", "one\ntwo\n"] {

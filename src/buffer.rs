@@ -543,7 +543,6 @@ impl Buffer {
     /// Finds every regex match and converts byte offsets into line and scalar coordinates.
     pub fn regex_matches(&self, regex: &Regex) -> Vec<SearchMatch> {
         let contents = self.contents();
-        let bytes = contents.as_bytes();
         let mut previous_byte = 0;
         let mut x = 0;
         let mut y = 0;
@@ -556,11 +555,9 @@ impl Buffer {
                 previous_byte = byte;
                 return (x, y);
             }
-            for (offset, character) in contents[previous_byte..byte].char_indices() {
+            for character in contents[previous_byte..byte].chars() {
                 match character {
-                    '\r' if bytes.get(previous_byte + offset + 1) == Some(&b'\n') => x += 1,
-                    '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}'
-                    | '\u{2029}' => {
+                    '\n' => {
                         x = 0;
                         y += 1;
                     }

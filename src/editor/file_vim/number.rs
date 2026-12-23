@@ -39,7 +39,7 @@ impl Editor {
         }
         let before = self.file_version();
         let visual = if self.is_visual() {
-            let rope = self.current_buffer().contents_snapshot();
+            let rope = crate::editing::RopeText(self.current_buffer().contents_snapshot());
             let geometry = FileGeometry(self.active_tab_stops().clone());
             let view = self.file_view(&rope, &geometry);
             view.selection

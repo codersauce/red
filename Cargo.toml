@@ -120,7 +120,7 @@ pulldown-cmark = "0.13"
 rayon = "1.12.0"
 regex = "1.11.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-ropey = "1.6.1"
+ropey = { version = "1.6.1", default-features = false, features = ["simd"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 serde = { version = "1.0.196", features = ["derive"] }
 serde_json = "1.0.113"
@@ -159,7 +159,7 @@ unicode-width = "0.2"
 uuid = { version = "1.12.0", features = ["v4", "v5"] }
 clap_complete = "4.6.9"
 mmdflux = { version = "=2.6.1", default-features = false }
-vimlet = { version = "0.2.1", features = ["ropey"] }
+vimlet = "0.2.1"
 
 [dev-dependencies]
 proc-macro2 = "1"

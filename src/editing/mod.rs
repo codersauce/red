@@ -27,8 +27,10 @@ pub enum Mode {
 }
 
 mod register;
+mod rope_text;
 pub use register::Content;
 pub(crate) use register::ContentKind;
+pub(crate) use rope_text::RopeText;
 mod line_hunks;
 mod motion;
 mod multi_selection;

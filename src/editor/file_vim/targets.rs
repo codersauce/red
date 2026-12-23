@@ -13,7 +13,7 @@ pub(in crate::editor) fn syntax_target(prefix: u8, key: char) -> EditTarget {
 
 impl Editor {
     pub(super) fn file_block_target(&self, selection: vimlet::Selection) -> HostOutcome {
-        let rope = self.current_buffer().contents_snapshot();
+        let rope = crate::editing::RopeText(self.current_buffer().contents_snapshot());
         let geometry = FileGeometry(self.active_tab_stops().clone());
         let resolver = vimlet::MotionResolver::from_view(self.file_view(&rope, &geometry));
         HostOutcome::Target(resolver.block_range(selection))
@@ -62,7 +62,7 @@ impl Editor {
             } else {
                 HostOutcome::Rejected
             };
-            let rope = self.current_buffer().contents_snapshot();
+            let rope = crate::editing::RopeText(self.current_buffer().contents_snapshot());
             let geometry = FileGeometry(self.active_tab_stops().clone());
             let view = self.file_view(&rope, &geometry);
             let result = HostResult {
@@ -117,7 +117,7 @@ impl Editor {
                 }
             }
         }
-        let rope = self.current_buffer().contents_snapshot();
+        let rope = crate::editing::RopeText(self.current_buffer().contents_snapshot());
         let Some(range) = vimlet::MotionResolver::new(&rope, ByteOffset(cursor))
             .exclusive_range(ByteOffset(target))
         else {

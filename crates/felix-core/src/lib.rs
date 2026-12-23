@@ -373,12 +373,7 @@ pub fn detect_indent(text: RopeSlice<'_>) -> Option<String> {
             .chars()
             .skip(leading)
             .find(|&c| !helix_whitespace(c))
-            .is_some_and(|c| {
-                matches!(
-                    c,
-                    '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-                )
-            });
+            .is_some_and(|c| matches!(c, '\n' | '\r'));
         if leading > 256 || blank {
             continue;
         }

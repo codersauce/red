@@ -6730,7 +6730,6 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "728b23a6d9c7338b710a0a09911b37b4a645cf5ad769c9ff9f515700a77fadb2"
 dependencies = [
- "ropey",
  "unicode-segmentation",
  "unicode-width 0.2.1",
 ]
