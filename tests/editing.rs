@@ -10310,15 +10310,14 @@ async fn focused_panel_allows_explicitly_global_plugin_commands() {
     assert!(harness.editor.test_focus_panel("tree"));
     let mut runtime = Runtime::new();
     runtime
-        .load_plugin(
+        .load_plugin_at(
             "navigation",
+            "init.lua",
             r#"
-                pub fn activate() {
-                    red::add_command("NeoTree", noop, Json { scope: "global" });
-                    red::add_command("LspDocumentSymbols", noop);
-                }
-                fn noop() {}
-            "#,
+local red = require("red")
+red.command { name = "NeoTree", scope = "global", run = function() end }
+red.command { name = "LspDocumentSymbols", run = function() end }
+"#,
         )
         .await
         .unwrap();
@@ -10476,15 +10475,14 @@ async fn focused_agent_panel_keeps_global_leader_until_the_composer_is_focused()
     assert!(harness.editor.test_focus_panel("agent"));
     let mut runtime = Runtime::new();
     runtime
-        .load_plugin(
+        .load_plugin_at(
             "agent",
+            "init.lua",
             r#"
-                pub fn activate() {
-                    red::add_command("Agent", noop, Json { scope: "global" });
-                    red::add_command("AgentToggle", noop, Json { scope: "global" });
-                }
-                fn noop() {}
-            "#,
+local red = require("red")
+red.command { name = "Agent", scope = "global", run = function() end }
+red.command { name = "AgentToggle", scope = "global", run = function() end }
+"#,
         )
         .await
         .unwrap();

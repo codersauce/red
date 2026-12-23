@@ -3092,8 +3092,8 @@ mod tests {
     }
 
     #[test]
-    fn pending_husk_command_takes_precedence_over_pending_rpc() {
-        let root = tempfile_dir("pending-rpc-husk-collision");
+    fn pending_lua_command_takes_precedence_over_pending_rpc() {
+        let root = tempfile_dir("pending-rpc-lua-collision");
         let manifest = root.join(PLUGIN_MANIFEST_FILE);
         fs::write(
             &manifest,
@@ -3114,21 +3114,21 @@ mod tests {
             "#,
         )
         .unwrap();
-        let husk = root.join("lazy.hk");
-        fs::write(&husk, "pub fn activate() {}\n").unwrap();
+        let lua = root.join("lazy.lua");
+        fs::write(&lua, "").unwrap();
         fs::write(
             root.join("package.json"),
-            r#"{"name":"lazy-husk","activation_events":["onCommand:RpcHello"]}"#,
+            r#"{"name":"lazy-lua","activation_events":["onCommand:RpcHello"]}"#,
         )
         .unwrap();
         let mut registry = PluginRegistry::new();
         registry.add("pending-rpc", manifest.to_str().unwrap());
-        registry.add("z-lazy-husk", husk.to_str().unwrap());
+        registry.add("z-lazy-lua", lua.to_str().unwrap());
 
         assert!(registry.registered_commands(&Runtime::new()).is_empty());
         assert_eq!(
             registry.pending_command_plugin("RpcHello"),
-            Some(("z-lazy-husk".to_string(), husk.display().to_string()))
+            Some(("z-lazy-lua".to_string(), lua.display().to_string()))
         );
     }
 
@@ -3207,11 +3207,11 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     #[tokio::test]
     async fn pending_plugin_count_tracks_activation_quarantine_and_lazy_events() {
         let eager_directory = tempfile_dir("pending-count-eager");
-        let eager = eager_directory.join("plugin.hk");
-        fs::write(&eager, "pub fn activate() {}\n").unwrap();
+        let eager = eager_directory.join("plugin.lua");
+        fs::write(&eager, "").unwrap();
         let invalid_directory = tempfile_dir("pending-count-invalid");
-        let invalid = invalid_directory.join("plugin.hk");
-        fs::write(&invalid, "pub fn activate() {}\n").unwrap();
+        let invalid = invalid_directory.join("plugin.lua");
+        fs::write(&invalid, "").unwrap();
         fs::write(invalid_directory.join("package.json"), "invalid metadata").unwrap();
         let lazy = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/example-plugin/index.lua");
 
@@ -3249,8 +3249,7 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     #[tokio::test]
     async fn reports_missing_plugin_path() {
         let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("red-missing-plugin.hk");
-        let expected_error = fs::read_to_string(&missing).unwrap_err().to_string();
+        let missing = dir.path().join("red-missing-plugin.lua");
         let mut registry = PluginRegistry::new();
         registry.add("missing", missing.to_str().unwrap());
         let mut runtime = Runtime::new();
@@ -3259,7 +3258,7 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
         assert!(matches!(
             registry.statuses().get("missing"),
             Some(PluginStatus::Quarantined { stage, diagnostic, .. })
-                if stage == "source" && diagnostic.contains(&expected_error)
+                if stage == "source" && diagnostic.contains("red-missing-plugin.lua")
         ));
     }
 
@@ -3290,10 +3289,10 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
             "#,
         )
         .unwrap();
-        let working = dir.join("working.hk");
-        fs::write(&working, "pub fn activate() {}").unwrap();
-        let broken = dir.join("broken.hk");
-        fs::write(&broken, "pub fn activate( {").unwrap();
+        let working = dir.join("working.lua");
+        fs::write(&working, "").unwrap();
+        let broken = dir.join("broken.lua");
+        fs::write(&broken, "local =").unwrap();
         let mut registry = PluginRegistry::new();
         registry.add("working", working.to_str().unwrap());
         registry.add("lazy", manifest.to_str().unwrap());
@@ -3315,11 +3314,11 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
         );
         assert!(matches!(
             &rows[2].status,
-            PluginStatus::Quarantined { diagnostic, .. } if diagnostic.contains("HUSK-P0001")
+            PluginStatus::Quarantined { diagnostic, .. } if diagnostic.contains("broken.lua")
         ));
         assert_eq!(rows[0].path, plugin_display_path(working.to_str().unwrap()));
 
-        registry.add_disabled("off", "/plugins/off.hk");
+        registry.add_disabled("off", "/plugins/off.lua");
         let rows = registry.status_rows();
         assert_eq!(
             rows.last().map(|row| (row.name.as_str(), row.state)),
@@ -3347,11 +3346,11 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     }
 
     #[tokio::test]
-    async fn executes_husk_command() {
+    async fn executes_plugin_command() {
         drain_requests();
 
-        let dir = tempfile_dir("husk-command");
-        let plugin = dir.join("plugin.hk");
+        let dir = tempfile_dir("command");
+        let plugin = dir.join("plugin.lua");
         let manifest = dir.join(PLUGIN_MANIFEST_FILE);
         fs::write(
             &manifest,
@@ -3375,12 +3374,9 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
         fs::write(
             &plugin,
             r#"
-                pub fn activate() {
-                    red::add_command("Hello", hello);
-                }
-
-                fn hello() {
-                    red::execute("Print", "hello from registry");
+                require("red").command {
+                    name = "Hello",
+                    run = function(ctx) ctx.ui.message("hello from registry") end,
                 }
             "#,
         )
@@ -3410,77 +3406,59 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     }
 
     #[tokio::test]
-    async fn lazily_activates_external_package_with_nested_husk_manifest() {
+    async fn lazily_activates_an_external_package_with_its_latest_modules() {
         drain_requests();
 
-        let root = tempfile_dir("external-husk-package");
-        let husk_root = root.join("husk");
-        fs::create_dir_all(husk_root.join("src")).unwrap();
+        let root = tempfile_dir("external-package");
         fs::write(
             root.join(PLUGIN_MANIFEST_FILE),
-            r#"
+            format!(
+                r#"
                 schema_version = 1
 
                 [plugin]
-                id = "external-husk-package"
-                name = "External Husk Package"
+                id = "external-package"
+                name = "External Package"
                 version = "0.1.0"
-                red_api = "^0.6.0"
-                husk_manifest = "husk/Husk.toml"
+                red_api = "^{RED_HOST_API_VERSION}"
+                entry = "main.lua"
 
                 [activation]
                 commands = ["ExternalHello"]
-            "#,
+            "#
+            ),
         )
         .unwrap();
+        let entry = root.join("main.lua");
         fs::write(
-            husk_root.join("Husk.toml"),
+            &entry,
             r#"
-                schema_version = 1
-
-                [package]
-                name = "external-husk-package"
-                version = "0.1.0"
-                entry = "src/main.hk"
-            "#,
-        )
-        .unwrap();
-        fs::write(
-            husk_root.join("src/main.hk"),
-            r#"
-                pub fn activate() {
-                    red::add_command("ExternalHello", hello);
-                }
-
-                fn hello() {
-                    red::execute("Print", "hello from external package");
+                local greeting = require("greeting")
+                require("red").command {
+                    name = "ExternalHello",
+                    run = function(ctx) ctx.ui.message(greeting) end,
                 }
             "#,
         )
         .unwrap();
+        let module = root.join("greeting.lua");
+        fs::write(&module, "return 'original greeting'").unwrap();
 
         let mut registry = PluginRegistry::new();
-        registry.add(
-            "external-husk-package",
-            husk_root.join("Husk.toml").to_str().unwrap(),
-        );
+        registry.add("external-package", entry.to_str().unwrap());
         let mut runtime = Runtime::new();
 
         registry.initialize(&mut runtime).await.unwrap();
         assert_eq!(
-            registry.statuses().get("external-husk-package"),
+            registry.statuses().get("external-package"),
             Some(&PluginStatus::Pending)
         );
 
-        let source = husk_root.join("src/main.hk");
-        let updated = fs::read_to_string(&source)
-            .unwrap()
-            .replace("hello from external package", "revised greeting");
-        fs::write(source, updated).unwrap();
+        fs::write(&module, "return 'revised greeting'").unwrap();
         registry.last_hot_reload_poll = Instant::now() - Duration::from_millis(300);
         registry.poll_hot_reload(&mut runtime).await;
         assert_eq!(
-            registry.statuses().get("external-husk-package"),
+            registry.statuses().get("external-package"),
             Some(&PluginStatus::Pending)
         );
         registry
@@ -3489,7 +3467,7 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
             .unwrap();
 
         assert_eq!(
-            registry.statuses().get("external-husk-package"),
+            registry.statuses().get("external-package"),
             Some(&PluginStatus::Active)
         );
         assert!(matches!(
@@ -3501,17 +3479,14 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
 
     #[tokio::test]
     async fn plugin_command_errors_do_not_escape_registry() {
-        let dir = tempfile_dir("husk-command-error");
-        let plugin = dir.join("plugin.hk");
+        let dir = tempfile_dir("command-error");
+        let plugin = dir.join("plugin.lua");
         fs::write(
             &plugin,
             r#"
-                pub fn activate() {
-                    red::add_command("Fail", fail);
-                }
-
-                fn fail() {
-                    red::execute(1);
+                require("red").command {
+                    name = "Fail",
+                    run = function() error("plugin failed") end,
                 }
             "#,
         )
@@ -3536,12 +3511,14 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     #[tokio::test]
     async fn runtime_failure_quarantines_active_transitive_dependents() {
         let dependency_dir = tempfile_dir("runtime-failure-dependency");
-        let dependency = dependency_dir.join("plugin.hk");
+        let dependency = dependency_dir.join("plugin.lua");
         fs::write(
             &dependency,
             r#"
-                pub fn activate() { red::add_command("DependencyFail", fail); }
-                fn fail() { red::execute(1); }
+                require("red").command {
+                    name = "DependencyFail",
+                    run = function() error("plugin failed") end,
+                }
             "#,
         )
         .unwrap();
@@ -3551,20 +3528,22 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
         )
         .unwrap();
         let middle_dir = tempfile_dir("runtime-failure-middle");
-        let middle = middle_dir.join("plugin.hk");
-        fs::write(&middle, "pub fn activate() {}").unwrap();
+        let middle = middle_dir.join("plugin.lua");
+        fs::write(&middle, "").unwrap();
         fs::write(
             middle_dir.join("package.json"),
             r#"{"name":"middle","version":"1.0.0","dependencies":{"dependency":"^1.0.0"}}"#,
         )
         .unwrap();
         let dependent_dir = tempfile_dir("runtime-failure-dependent");
-        let dependent = dependent_dir.join("plugin.hk");
+        let dependent = dependent_dir.join("plugin.lua");
         fs::write(
             &dependent,
             r#"
-                pub fn activate() { red::add_command("DependentCommand", run); }
-                fn run() { red::execute("Print", "dependent active"); }
+                require("red").command {
+                    name = "DependentCommand",
+                    run = function(ctx) ctx.ui.message("dependent active") end,
+                }
             "#,
         )
         .unwrap();
@@ -3609,18 +3588,12 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
 
     #[tokio::test]
     async fn plugin_notify_errors_do_not_escape_registry() {
-        let dir = tempfile_dir("husk-notify-error");
-        let plugin = dir.join("plugin.hk");
+        let dir = tempfile_dir("notify-error");
+        let plugin = dir.join("plugin.lua");
         fs::write(
             &plugin,
             r#"
-                pub fn activate() {
-                    red::on("editor:ready", fail);
-                }
-
-                fn fail(event: Json) {
-                    red::execute(1);
-                }
+                require("red").on("editor:ready", function() error("plugin failed") end)
             "#,
         )
         .unwrap();
@@ -3642,12 +3615,11 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
 
     #[tokio::test]
     async fn targeted_plugin_notification_quarantines_only_the_failing_owner() {
-        let dir = tempfile_dir("husk-targeted-notify-error");
-        let owner = dir.join("owner.hk");
-        let observer = dir.join("observer.hk");
+        let dir = tempfile_dir("targeted-notify-error");
+        let owner = dir.join("owner.lua");
+        let observer = dir.join("observer.lua");
         let source = r#"
-            pub fn activate() { red::on("composer:submitted:802", fail); }
-            fn fail(prompt: Json) { red::execute(1); }
+            require("red").on("composer:submitted:802", function() error("plugin failed") end)
         "#;
         fs::write(&owner, source).unwrap();
         fs::write(&observer, source).unwrap();
@@ -3681,24 +3653,31 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     async fn failed_request_callback_quarantines_only_its_owner_and_runs_teardown() {
         drain_requests();
         let owner_dir = tempfile_dir("request-owner");
-        let owner = owner_dir.join("plugin.hk");
+        let owner = owner_dir.join("plugin.lua");
         fs::write(
             &owner,
             r#"
-                pub fn activate() { red::add_command("OwnerAsk", ask); }
-                fn ask() { red::request("GetConfig", loaded, "cwd"); }
-                fn loaded(payload: Json) { red::execute("Print", 1 / 0); }
-                fn deactivate() { red::execute("AgentCloseSession", "session-1"); }
+                local red = require("red")
+                red.command {
+                    name = "OwnerAsk",
+                    run = function(ctx)
+                        ctx.config.read("cwd")
+                        error("plugin failed")
+                    end,
+                }
+                red.lifecycle("deactivate", function(ctx) ctx.agent.close_session("session-1") end)
             "#,
         )
         .unwrap();
         let observer_dir = tempfile_dir("request-observer");
-        let observer = observer_dir.join("plugin.hk");
+        let observer = observer_dir.join("plugin.lua");
         fs::write(
             &observer,
             r#"
-                pub fn activate() { red::add_command("Observer", run); }
-                fn run() { red::execute("Print", "observer active"); }
+                require("red").command {
+                    name = "Observer",
+                    run = function(ctx) ctx.ui.message("observer active") end,
+                }
             "#,
         )
         .unwrap();
@@ -3729,7 +3708,7 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
         assert!(matches!(
             registry.statuses().get("owner"),
             Some(PluginStatus::Quarantined { stage, diagnostic, .. })
-                if stage == "runtime" && diagnostic.contains("integer division by zero")
+                if stage == "runtime" && diagnostic.contains("plugin failed")
         ));
         assert_eq!(
             registry.statuses().get("observer"),
@@ -3747,7 +3726,7 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
             ACTION_DISPATCHER.recv_request(),
             PluginRequest::Action(Action::PrintWarning(message))
                 if message.starts_with("`OwnerAsk` is unavailable because plugin `owner` was stopped: ")
-                    && message.contains("integer division by zero")
+                    && message.contains("plugin failed")
         ));
         registry.execute(&mut runtime, "Observer").await.unwrap();
         assert!(matches!(
@@ -3761,30 +3740,27 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     async fn quarantine_notice_names_the_dialogs_its_plugin_left_open() {
         drain_requests();
         let dir = tempfile_dir("quarantine-dialogs");
-        let plugin = dir.join("plugin.hk");
+        let plugin = dir.join("plugin.lua");
         fs::write(
             &plugin,
             r#"
-                pub fn activate() {
-                    red::add_command("OpenChoices", choices);
-                    red::add_command("OpenPrompt", prompt);
-                    red::add_command("Crash", crash);
+                local red = require("red")
+                local function ignore() end
+                red.command {
+                    name = "OpenChoices",
+                    run = function(ctx)
+                        ctx.ui.picker { title = "Items", items = ctx.array(), cancelled = ignore }
+                    end,
                 }
-                fn choices() {
-                    red::execute("OpenPicker", "Items", [], PickerOptions {}, PickerHandlers {
-                        cancelled: cancelled,
-                    });
+                red.command {
+                    name = "OpenPrompt",
+                    run = function(ctx)
+                        ctx.ui.open_composer("Prompt", "", ctx.array(), {
+                            submitted = ignore, cancelled = ignore,
+                        })
+                    end,
                 }
-                fn prompt() {
-                    red::execute("OpenComposer", "Prompt", "", [], ComposerHandlers {
-                        submitted: submitted,
-                        cancelled: composer_cancelled,
-                    });
-                }
-                fn crash() { red::execute("Print", 1 / 0); }
-                fn cancelled(event: PickerCancelled) {}
-                fn submitted(prompt: String) {}
-                fn composer_cancelled(event: ComposerCancelled) {}
+                red.command { name = "Crash", run = function() error("plugin failed") end }
             "#,
         )
         .unwrap();
@@ -3805,6 +3781,15 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
         };
         registry.execute(&mut runtime, "Crash").await.unwrap();
 
+        // Its open dialogs close before the notice names them.
+        assert!(matches!(
+            ACTION_DISPATCHER.recv_request(),
+            PluginRequest::ClosePicker { id } if id == picker.get()
+        ));
+        assert!(matches!(
+            ACTION_DISPATCHER.recv_request(),
+            PluginRequest::CloseComposer(handle) if handle == composer
+        ));
         match ACTION_DISPATCHER.recv_request() {
             PluginRequest::PluginQuarantined {
                 plugin,
@@ -3816,7 +3801,7 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
             } => {
                 assert_eq!(plugin, "dialogs");
                 assert_eq!(stage, "runtime");
-                assert!(diagnostic.contains("integer division by zero"));
+                assert!(diagnostic.contains("plugin failed"));
                 assert_eq!(pickers, vec![picker]);
                 assert_eq!(composers, vec![composer]);
             }
@@ -3848,8 +3833,8 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     async fn metadata_quarantine_from_registration_is_reported_once_at_startup() {
         drain_requests();
         let dir = tempfile_dir("quarantine-metadata");
-        let plugin = dir.join("plugin.hk");
-        fs::write(&plugin, "pub fn activate() {}\n").unwrap();
+        let plugin = dir.join("plugin.lua");
+        fs::write(&plugin, "").unwrap();
         fs::write(dir.join("package.json"), "invalid metadata").unwrap();
         let mut registry = PluginRegistry::new();
         registry.add("invalid", plugin.to_str().unwrap());
@@ -3871,8 +3856,8 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     async fn lazy_command_keeps_explaining_its_failed_activation() {
         drain_requests();
         let dir = tempfile_dir("quarantine-lazy");
-        let plugin = dir.join("plugin.hk");
-        fs::write(&plugin, "pub fn activate( {").unwrap();
+        let plugin = dir.join("plugin.lua");
+        fs::write(&plugin, "local =").unwrap();
         fs::write(
             dir.join("package.json"),
             r#"{"name":"lazy","activation_events":["onCommand:LazyHello"]}"#,
@@ -3905,15 +3890,17 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     async fn quarantined_commands_keep_their_registered_scope() {
         drain_requests();
         let dir = tempfile_dir("quarantine-scope");
-        let plugin = dir.join("plugin.hk");
+        let plugin = dir.join("plugin.lua");
         fs::write(
             &plugin,
             r#"
-                #[red::command(name = "GlobalCrash", scope = "global")]
-                fn global_crash() { red::execute("Print", 1 / 0); }
-
-                #[red::command(name = "EditorOnly")]
-                fn editor_only() {}
+                local red = require("red")
+                red.command {
+                    name = "GlobalCrash",
+                    scope = "global",
+                    run = function() error("plugin failed") end,
+                }
+                red.command { name = "EditorOnly", run = function() end }
             "#,
         )
         .unwrap();
@@ -3945,14 +3932,16 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     async fn bad_plugin_is_quarantined_while_unrelated_plugin_starts() {
         drain_requests();
         let dir = tempfile_dir("isolated-load");
-        let bad = dir.join("bad.hk");
-        let good = dir.join("good.hk");
-        fs::write(&bad, "fn activate( {").unwrap();
+        let bad = dir.join("bad.lua");
+        let good = dir.join("good.lua");
+        fs::write(&bad, "local =").unwrap();
         fs::write(
             &good,
             r#"
-                pub fn activate() { red::add_command("StillWorks", run); }
-                fn run() { red::execute("Print", "isolated"); }
+                require("red").command {
+                    name = "StillWorks",
+                    run = function(ctx) ctx.ui.message("isolated") end,
+                }
             "#,
         )
         .unwrap();
@@ -3981,11 +3970,13 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
         let directory = tempfile_dir("parallel-startup-order");
         let mut registry = PluginRegistry::new();
         for name in ["zeta", "alpha", "broken", "middle", "omega"] {
-            let path = directory.join(format!("{name}.hk"));
+            let path = directory.join(format!("{name}.lua"));
             let source = if name == "broken" {
-                "fn activate( {".to_string()
+                "local =".to_string()
             } else {
-                format!("pub fn activate() {{ red::execute(\"Print\", \"{name}\"); }}")
+                format!(
+                    r#"require("red").lifecycle("activate", function(ctx) ctx.ui.message("{name}") end)"#
+                )
             };
             fs::write(&path, source).unwrap();
             registry.add(name, path.to_str().unwrap());
@@ -4017,8 +4008,8 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     #[tokio::test]
     async fn incompatible_api_version_is_quarantined_before_activation() {
         let dir = tempfile_dir("api-version");
-        let plugin = dir.join("plugin.hk");
-        fs::write(&plugin, "pub fn activate() {}").unwrap();
+        let plugin = dir.join("plugin.lua");
+        fs::write(&plugin, "").unwrap();
         fs::write(
             dir.join("package.json"),
             r#"{"name":"future","red_api_version":">=1.0.0"}"#,
@@ -4086,9 +4077,9 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     #[tokio::test]
     async fn malformed_metadata_is_quarantined_before_activation() {
         let dir = tempfile_dir("invalid-metadata");
-        let plugin = dir.join("plugin.hk");
-        fs::write(&plugin, "pub fn activate() {}").unwrap();
-        fs::write(dir.join("package.json"), "pub fn activate() {}").unwrap();
+        let plugin = dir.join("plugin.lua");
+        fs::write(&plugin, "").unwrap();
+        fs::write(dir.join("package.json"), "").unwrap();
         let mut registry = PluginRegistry::new();
         registry.add("broken", plugin.to_str().unwrap());
         let mut runtime = Runtime::new();
@@ -4105,16 +4096,16 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     #[tokio::test]
     async fn invalid_dependency_requirement_is_quarantined() {
         let dependency_dir = tempfile_dir("dependency-valid");
-        let dependency = dependency_dir.join("plugin.hk");
-        fs::write(&dependency, "pub fn activate() {}").unwrap();
+        let dependency = dependency_dir.join("plugin.lua");
+        fs::write(&dependency, "").unwrap();
         fs::write(
             dependency_dir.join("package.json"),
             r#"{"name":"dependency","version":"1.2.3"}"#,
         )
         .unwrap();
         let dependent_dir = tempfile_dir("dependency-invalid-requirement");
-        let dependent = dependent_dir.join("plugin.hk");
-        fs::write(&dependent, "pub fn activate() {}").unwrap();
+        let dependent = dependent_dir.join("plugin.lua");
+        fs::write(&dependent, "").unwrap();
         fs::write(
             dependent_dir.join("package.json"),
             r#"{"name":"dependent","dependencies":{"dependency":"definitely-not-semver"}}"#,
@@ -4176,22 +4167,26 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
     async fn duplicate_commands_have_deterministic_plugin_name_precedence() {
         drain_requests();
         let first_dir = tempfile_dir("duplicate-a");
-        let first = first_dir.join("plugin.hk");
+        let first = first_dir.join("plugin.lua");
         fs::write(
             &first,
             r#"
-                pub fn activate() { red::add_command("Shared", run); }
-                fn run() { red::execute("Print", "first"); }
+                require("red").command {
+                    name = "Shared",
+                    run = function(ctx) ctx.ui.message("first") end,
+                }
             "#,
         )
         .unwrap();
         let second_dir = tempfile_dir("duplicate-z");
-        let second = second_dir.join("plugin.hk");
+        let second = second_dir.join("plugin.lua");
         fs::write(
             &second,
             r#"
-                pub fn activate() { red::add_command("Shared", run); }
-                fn run() { red::execute("Print", "second"); }
+                require("red").command {
+                    name = "Shared",
+                    run = function(ctx) ctx.ui.message("second") end,
+                }
             "#,
         )
         .unwrap();
@@ -4250,35 +4245,20 @@ command="bin/tool"
     }
 
     #[tokio::test]
-    async fn single_file_husk_install_activates_and_reloads() {
-        assert_husk_lifecycle(false).await;
+    async fn installed_plugin_and_module_changes_activate_on_reload() {
+        for packaged in [false, true] {
+            assert_installed_lifecycle(packaged).await;
+        }
     }
 
-    #[tokio::test]
-    async fn packaged_module_changes_activate_on_reload() {
-        assert_husk_lifecycle(true).await;
-    }
-
-    async fn assert_husk_lifecycle(packaged: bool) {
+    async fn assert_installed_lifecycle(packaged: bool) {
         let config = tempfile::tempdir().unwrap();
         let package = tempfile::tempdir().unwrap();
         let root = package.path();
-        let entry = if packaged {
-            fs::write(
-                root.join("Husk.toml"),
-                r#"
-[package]
-name="lifecycle"
-version="0.1.0"
-entry="main.hk"
-"#,
-            )
-            .unwrap();
-            fs::write(root.join("main.hk"), "mod commands; pub fn activate() {}").unwrap();
-            r#"husk_manifest = "Husk.toml""#
-        } else {
-            r#"entry = "commands.hk""#
-        };
+        if packaged {
+            fs::write(root.join("main.lua"), r#"require("commands")"#).unwrap();
+        }
+        let entry = if packaged { "main.lua" } else { "commands.lua" };
         fs::write(
             root.join(PLUGIN_MANIFEST_FILE),
             format!(
@@ -4288,23 +4268,25 @@ id="lifecycle"
 name="Lifecycle"
 red_api="^{RED_HOST_API_VERSION}"
 version="0.1.0"
-{entry}
+entry="{entry}"
 "#
             ),
         )
         .unwrap();
-        let commands = root.join("commands.hk");
+        let commands = root.join("commands.lua");
         let write = |name| {
             fs::write(
                 &commands,
-                format!(r#"#[red::command(name = "{name}", title = "Test")] pub fn run() {{}}"#),
+                format!(
+                    r#"require("red").command {{ name = "{name}", run = function() end }} return true"#
+                ),
             )
             .unwrap()
         };
         write("Original");
         let manager = crate::plugin::package::PluginPackageManager::new(config.path());
         manager.install_path(root).await.unwrap();
-        let (id, path) = manager.enabled_husk_plugins().unwrap().pop().unwrap();
+        let (id, path) = manager.enabled_script_plugins().unwrap().pop().unwrap();
         let mut registry = crate::plugin::PluginRegistry::new();
         registry.add(id.as_str(), path.to_str().unwrap());
         let mut runtime = Runtime::new();
@@ -4314,7 +4296,7 @@ version="0.1.0"
         write("Updated");
         poll(&mut registry, &mut runtime).await;
         assert_eq!(runtime.registered_commands()[0].name, "Updated");
-        fs::write(&commands, "fn invalid(").unwrap();
+        fs::write(&commands, "local =").unwrap();
         poll(&mut registry, &mut runtime).await;
         assert_eq!(runtime.registered_commands()[0].name, "Updated");
         assert!(matches!(
@@ -4326,11 +4308,11 @@ version="0.1.0"
         assert_eq!(runtime.registered_commands()[0].name, "Repaired");
         if packaged {
             // A failed lookup must keep the missing source in the watch set.
-            fs::write(root.join("main.hk"), "mod missing; pub fn activate() {}").unwrap();
+            fs::write(root.join("main.lua"), r#"require("missing")"#).unwrap();
             poll(&mut registry, &mut runtime).await;
             assert_eq!(runtime.registered_commands()[0].name, "Repaired");
             write("Discovered");
-            fs::rename(&commands, root.join("missing.hk")).unwrap();
+            fs::rename(&commands, root.join("missing.lua")).unwrap();
             poll(&mut registry, &mut runtime).await;
             assert_eq!(runtime.registered_commands()[0].name, "Discovered");
         }
@@ -4340,12 +4322,14 @@ version="0.1.0"
     async fn broken_hot_reload_keeps_the_previous_plugin_active() {
         drain_requests();
         let dir = tempfile_dir("transactional-reload");
-        let plugin = dir.join("plugin.hk");
+        let plugin = dir.join("plugin.lua");
         fs::write(
             &plugin,
             r#"
-                pub fn activate() { red::add_command("Reloaded", run); }
-                fn run() { red::execute("Print", "old"); }
+                require("red").command {
+                    name = "Reloaded",
+                    run = function(ctx) ctx.ui.message("old") end,
+                }
             "#,
         )
         .unwrap();
@@ -4354,7 +4338,7 @@ version="0.1.0"
         let mut runtime = Runtime::new();
         registry.initialize(&mut runtime).await.unwrap();
 
-        fs::write(&plugin, "fn activate( {").unwrap();
+        fs::write(&plugin, "local =").unwrap();
         registry.reload(&mut runtime).await.unwrap();
         assert!(matches!(
             registry.statuses().get("reload"),
@@ -4371,13 +4355,15 @@ version="0.1.0"
     async fn reload_revalidates_api_metadata_and_recovers_a_fixed_quarantined_plugin() {
         drain_requests();
         let dir = tempfile_dir("reload-api-metadata");
-        let plugin = dir.join("plugin.hk");
+        let plugin = dir.join("plugin.lua");
         let metadata = dir.join("package.json");
         fs::write(
             &plugin,
             r#"
-                pub fn activate() { red::add_command("FutureCommand", run); }
-                fn run() { red::execute("Print", "recovered"); }
+                require("red").command {
+                    name = "FutureCommand",
+                    run = function(ctx) ctx.ui.message("recovered") end,
+                }
             "#,
         )
         .unwrap();
@@ -4421,21 +4407,23 @@ version="0.1.0"
     async fn reload_revalidates_dependency_versions_in_dependency_order_and_recovers() {
         drain_requests();
         let dependency_dir = tempfile_dir("reload-dependency");
-        let dependency = dependency_dir.join("plugin.hk");
+        let dependency = dependency_dir.join("plugin.lua");
         let dependency_metadata = dependency_dir.join("package.json");
-        fs::write(&dependency, "pub fn activate() {}").unwrap();
+        fs::write(&dependency, "").unwrap();
         fs::write(
             &dependency_metadata,
             r#"{"name":"dependency","version":"1.2.0"}"#,
         )
         .unwrap();
         let dependent_dir = tempfile_dir("reload-dependent");
-        let dependent = dependent_dir.join("plugin.hk");
+        let dependent = dependent_dir.join("plugin.lua");
         fs::write(
             &dependent,
             r#"
-                pub fn activate() { red::add_command("DependentCommand", run); }
-                fn run() { red::execute("Print", "dependent active"); }
+                require("red").command {
+                    name = "DependentCommand",
+                    run = function(ctx) ctx.ui.message("dependent active") end,
+                }
             "#,
         )
         .unwrap();
@@ -4468,10 +4456,13 @@ version="0.1.0"
         );
         assert!(matches!(
             registry.statuses().get("dependent"),
-            Some(PluginStatus::Quarantined { stage, diagnostic, .. })
-                if stage == "dependency" && diagnostic.contains("does not satisfy")
+            Some(PluginStatus::ActiveWithReloadError { diagnostic, .. })
+                if diagnostic.contains("does not satisfy")
         ));
-        assert_eq!(runtime.command_plugin("DependentCommand"), None);
+        assert_eq!(
+            runtime.command_plugin("DependentCommand").as_deref(),
+            Some("dependent")
+        );
 
         fs::write(
             &dependency_metadata,
@@ -4494,21 +4485,23 @@ version="0.1.0"
     async fn metadata_is_rolled_back_when_an_active_plugins_source_reload_fails() {
         drain_requests();
         let dependency_dir = tempfile_dir("metadata-rollback-dependency");
-        let dependency = dependency_dir.join("plugin.hk");
+        let dependency = dependency_dir.join("plugin.lua");
         let dependency_metadata = dependency_dir.join("package.json");
-        fs::write(&dependency, "pub fn activate() {}").unwrap();
+        fs::write(&dependency, "").unwrap();
         fs::write(
             &dependency_metadata,
             r#"{"name":"dependency","version":"1.2.0"}"#,
         )
         .unwrap();
         let dependent_dir = tempfile_dir("metadata-rollback-dependent");
-        let dependent = dependent_dir.join("plugin.hk");
+        let dependent = dependent_dir.join("plugin.lua");
         fs::write(
             &dependent,
             r#"
-                pub fn activate() { red::add_command("DependentCommand", run); }
-                fn run() { red::execute("Print", "dependent active"); }
+                require("red").command {
+                    name = "DependentCommand",
+                    run = function(ctx) ctx.ui.message("dependent active") end,
+                }
             "#,
         )
         .unwrap();
@@ -4522,7 +4515,7 @@ version="0.1.0"
         registry.add("dependency", dependency.to_str().unwrap());
         let mut runtime = Runtime::new();
         registry.initialize(&mut runtime).await.unwrap();
-        fs::write(&dependency, "fn activate( {").unwrap();
+        fs::write(&dependency, "local =").unwrap();
         fs::write(
             &dependency_metadata,
             r#"{"name":"dependency","version":"2.0.0"}"#,
@@ -4559,25 +4552,27 @@ version="0.1.0"
     async fn hot_reload_revalidates_and_recovers_transitive_dependents() {
         drain_requests();
         let leaf_dir = tempfile_dir("hot-reload-leaf");
-        let leaf = leaf_dir.join("plugin.hk");
+        let leaf = leaf_dir.join("plugin.lua");
         let leaf_metadata = leaf_dir.join("package.json");
-        fs::write(&leaf, "pub fn activate() {}").unwrap();
+        fs::write(&leaf, "").unwrap();
         fs::write(&leaf_metadata, r#"{"name":"leaf","version":"1.2.0"}"#).unwrap();
         let middle_dir = tempfile_dir("hot-reload-middle");
-        let middle = middle_dir.join("plugin.hk");
-        fs::write(&middle, "pub fn activate() {}").unwrap();
+        let middle = middle_dir.join("plugin.lua");
+        fs::write(&middle, "").unwrap();
         fs::write(
             middle_dir.join("package.json"),
             r#"{"name":"middle","version":"1.0.0","dependencies":{"leaf":"^1.0.0"}}"#,
         )
         .unwrap();
         let root_dir = tempfile_dir("hot-reload-root");
-        let root = root_dir.join("plugin.hk");
+        let root = root_dir.join("plugin.lua");
         fs::write(
             &root,
             r#"
-                pub fn activate() { red::add_command("RootCommand", run); }
-                fn run() { red::execute("Print", "root active"); }
+                require("red").command {
+                    name = "RootCommand",
+                    run = function(ctx) ctx.ui.message("root active") end,
+                }
             "#,
         )
         .unwrap();
@@ -4605,17 +4600,15 @@ version="0.1.0"
         assert_eq!(registry.statuses().get("leaf"), Some(&PluginStatus::Active));
         assert!(matches!(
             registry.statuses().get("middle"),
-            Some(PluginStatus::Quarantined { stage, diagnostic, .. })
-                if stage == "dependency" && diagnostic.contains("does not satisfy")
+            Some(PluginStatus::ActiveWithReloadError { diagnostic, .. })
+                if diagnostic.contains("does not satisfy")
         ));
-        assert!(matches!(
-            registry.statuses().get("root"),
-            Some(PluginStatus::Quarantined { stage, diagnostic, .. })
-                if stage == "dependency" && diagnostic.contains("not active")
-        ));
-        assert_eq!(runtime.command_plugin("RootCommand"), None);
-        expect_quarantine_notice("middle");
-        expect_quarantine_notice("root");
+        // The middle plugin keeps running, so its own dependent is unaffected.
+        assert_eq!(registry.statuses().get("root"), Some(&PluginStatus::Active));
+        assert_eq!(
+            runtime.command_plugin("RootCommand").as_deref(),
+            Some("root")
+        );
 
         fs::write(&leaf_metadata, r#"{"name":"leaf","version":"1.4.0"}"#).unwrap();
         registry.inputs.remove("leaf");
@@ -4636,16 +4629,18 @@ version="0.1.0"
     }
 
     #[tokio::test]
-    async fn metadata_only_hot_reload_quarantines_incompatible_active_plugin() {
+    async fn metadata_only_hot_reload_keeps_the_active_plugin_and_reports_incompatibility() {
         drain_requests();
         let dir = tempfile_dir("reload-metadata-only");
-        let plugin = dir.join("plugin.hk");
+        let plugin = dir.join("plugin.lua");
         let metadata = dir.join("package.json");
         fs::write(
             &plugin,
             r#"
-                pub fn activate() { red::add_command("MetadataCommand", run); }
-                fn run() { red::execute("Print", "active"); }
+                require("red").command {
+                    name = "MetadataCommand",
+                    run = function(ctx) ctx.ui.message("active") end,
+                }
             "#,
         )
         .unwrap();
@@ -4672,20 +4667,26 @@ version="0.1.0"
 
         assert!(matches!(
             registry.statuses().get("metadata"),
-            Some(PluginStatus::Quarantined { stage, .. }) if stage == "version"
+            Some(PluginStatus::ActiveWithReloadError { diagnostic, .. })
+                if diagnostic.contains("docs/PLUGIN_API.md")
         ));
-        assert_eq!(runtime.command_plugin("MetadataCommand"), None);
+        assert_eq!(
+            runtime.command_plugin("MetadataCommand").as_deref(),
+            Some("metadata")
+        );
     }
 
     #[tokio::test]
     async fn quarantined_plugin_with_a_missing_dependency_cannot_reactivate_on_reload() {
         let dir = tempfile_dir("reload-missing-dependency");
-        let plugin = dir.join("plugin.hk");
+        let plugin = dir.join("plugin.lua");
         fs::write(
             &plugin,
             r#"
-                pub fn activate() { red::add_command("MissingDependencyCommand", run); }
-                fn run() { red::execute("Print", "must not run"); }
+                require("red").command {
+                    name = "MissingDependencyCommand",
+                    run = function(ctx) ctx.ui.message("must not run") end,
+                }
             "#,
         )
         .unwrap();

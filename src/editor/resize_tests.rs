@@ -250,20 +250,23 @@ async fn plugin_queries_follow_focus_and_cursor_without_redraw() {
         .refresh_plugin_snapshots(&mut runtime, true, true, true)
         .unwrap();
     runtime
-        .load_plugin(
+        .load_plugin_at(
             "probe",
+            "init.lua",
             r#"
-        pub fn activate() { red::add_command("ProbeViews", probe); }
-        fn probe() {
-            let w = red::windows().windows[0];
-            let viewport = red::viewport_layout();
-            let info = red::editor_info();
-            let synced = w.active && w.id == viewport.window_id &&
-                w.cursor.x == info.cx && w.cursor.x == viewport.cursor.x &&
-                w.cursor.y == info.buffers[0].line && w.cursor.y == viewport.cursor.y;
-            red::execute("Print", if synced { "true" } else { "false" });
-        }
-    "#,
+require("red").command {
+    name = "ProbeViews",
+    run = function(ctx)
+        local w = ctx.snapshot.windows().windows[1]
+        local viewport = ctx.snapshot.viewport()
+        local info = ctx.snapshot.info()
+        local synced = w.active and w.id == viewport.window_id
+            and w.cursor.x == info.cx and w.cursor.x == viewport.cursor.x
+            and w.cursor.y == info.buffers[1].line and w.cursor.y == viewport.cursor.y
+        ctx.ui.message(tostring(synced))
+    end,
+}
+"#,
         )
         .await
         .unwrap();
@@ -468,13 +471,12 @@ async fn resize_experience_duplicate_size_does_not_repaint() {
 #[tokio::test]
 async fn resize_experience_publishes_plugin_effects_in_one_frame() {
     let directory = tempfile::tempdir().unwrap();
-    let plugin_path = directory.path().join("resize-probe.hk");
+    let plugin_path = directory.path().join("resize-probe.lua");
     std::fs::write(
         &plugin_path,
         r#"
-        pub fn activate() { red::on("editor:resize", resized); }
-        fn resized(event: Json) { red::execute("Print", "resize observed"); }
-    "#,
+require("red").on("editor:resize", function(ctx) ctx.ui.message("resize observed") end)
+"#,
     )
     .unwrap();
     let (mut editor, mut buffer) = resize_editor(80, 24);

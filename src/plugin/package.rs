@@ -1182,17 +1182,17 @@ impl PluginPackageManager {
         Ok(plugins)
     }
 
-    /// Returns enabled Husk entrypoints for editor startup.
+    /// Returns the script entrypoint of each enabled package.
     ///
     /// This only reads manifests and installation records. It never launches a
     /// companion, accesses Git, or performs a network request.
-    pub fn enabled_husk_plugins(&self) -> Result<Vec<(PluginId, PathBuf)>> {
+    pub fn enabled_script_plugins(&self) -> Result<Vec<(PluginId, PathBuf)>> {
         Ok(self
             .active_packages()?
             .into_iter()
             .filter_map(|ActivePackage { root, manifest, .. }| {
                 manifest
-                    .husk_entry(&root)
+                    .script_entry(&root)
                     .map(|entry| (manifest.plugin.id, entry))
             })
             .collect())
@@ -2295,6 +2295,34 @@ id = "{id}"
 name = "Test plugin"
 version = "{version}"
 red_api = "^{RED_HOST_API_VERSION}"
+entry = "src/main.lua"
+
+[activation]
+commands = ["Test"]
+"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/main.lua"),
+            r#"require("red").command { name = "Test", run = function() end }"#,
+        )
+        .unwrap();
+    }
+
+    fn write_husk_package(root: &Path, id: &str, version: &str) {
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join(PLUGIN_MANIFEST_FILE),
+            format!(
+                r#"
+schema_version = 1
+
+[plugin]
+id = "{id}"
+name = "Test plugin"
+version = "{version}"
+red_api = "^{RED_HOST_API_VERSION}"
 husk_manifest = "Husk.toml"
 
 [activation]
@@ -2479,7 +2507,7 @@ symbol = "tree_sitter_buildspec"
     #[test]
     fn package_manifest_accepts_supported_prior_host_api() {
         let package = tempfile::tempdir().unwrap();
-        write_package(package.path(), "compatible-package", "1.0.0");
+        write_husk_package(package.path(), "compatible-package", "1.0.0");
         fs::write(
             package.path().join("src/main.hk"),
             r#"
@@ -2522,7 +2550,7 @@ symbol = "tree_sitter_buildspec"
             ),
         ] {
             let package = tempfile::tempdir().unwrap();
-            write_package(package.path(), &format!("{label}-arguments"), "1.0.0");
+            write_husk_package(package.path(), &format!("{label}-arguments"), "1.0.0");
             fs::write(package.path().join("src/main.hk"), source).unwrap();
             PluginPackageManifest::load(package.path()).unwrap();
             let path = package.path().join(PLUGIN_MANIFEST_FILE);
@@ -2569,7 +2597,7 @@ symbol = "tree_sitter_buildspec"
             ),
         ] {
             let package = tempfile::tempdir().unwrap();
-            write_package(package.path(), &format!("{label}-scope"), "1.0.0");
+            write_husk_package(package.path(), &format!("{label}-scope"), "1.0.0");
             fs::write(package.path().join("src/main.hk"), plugin_source).unwrap();
             let manifest_path = package.path().join(PLUGIN_MANIFEST_FILE);
             let source = fs::read_to_string(&manifest_path)
@@ -2590,7 +2618,7 @@ symbol = "tree_sitter_buildspec"
     #[test]
     fn package_manifest_accepts_current_api_command_scope() {
         let package = tempfile::tempdir().unwrap();
-        write_package(package.path(), "current-scope", "1.0.0");
+        write_husk_package(package.path(), "current-scope", "1.0.0");
         fs::write(
             package.path().join("src/main.hk"),
             r#"
@@ -3516,7 +3544,7 @@ root_markers = ["Acmefile", ".git"]
         write_package(directory.path(), "test", "1.0.0");
         let source = fs::read_to_string(directory.path().join(PLUGIN_MANIFEST_FILE))
             .unwrap()
-            .replace("Husk.toml", "../Husk.toml");
+            .replace("src/main.lua", "../main.lua");
         fs::write(directory.path().join(PLUGIN_MANIFEST_FILE), source).unwrap();
 
         assert!(PluginPackageManifest::load(directory.path())

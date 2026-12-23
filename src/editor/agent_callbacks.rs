@@ -153,21 +153,26 @@ mod tests {
     async fn callback_fixture() -> (tempfile::TempDir, Editor, Runtime) {
         while ACTION_DISPATCHER.try_recv_request().is_some() {}
         let plugin_root = tempfile::tempdir().unwrap();
-        let plugin_path = plugin_root.path().join("model-preview.hk");
+        let plugin_path = plugin_root.path().join("model-preview.lua");
         std::fs::write(&plugin_path, r#"
-            pub fn activate() {
-                red::add_command("PreviewModel", preview);
-                red::on("agent:session_lost", lost);
-                red::add_command("DraftCommit", draft);
-            }
-            fn preview() { red::request("AgentReadDefaultModel", loaded); }
-            fn loaded(result: Json) { red::execute("Print", "preview:" + red::string(result.error, "")); }
-            fn draft() { red::request("GenerateCommitMessage", drafted, ".", Json {
-                branch: "main", staged_diff:"diff", recent_commits:""
-            }); }
-            fn drafted(result:Json) { red::execute("Print", "draft:" + red::string(result.message, "missing") + ":" + red::string(result.error, "")); }
-            fn lost(event: Json) { red::execute("Print", "unexpected conversation loss"); }
-        "#).unwrap();
+local red = require("red")
+red.command {
+    name = "PreviewModel",
+    run = function(ctx)
+        ctx.agent.read_default_model(function(result) ctx.ui.message("preview:" .. result.error) end)
+    end,
+}
+red.command {
+    name = "DraftCommit",
+    run = function(ctx)
+        local context = { branch = "main", staged_diff = "diff", recent_commits = "" }
+        ctx.agent.generate_commit_message(".", context, function(result)
+            ctx.ui.message("draft:" .. (result.message or "missing") .. ":" .. (result.error or ""))
+        end)
+    end,
+}
+red.on("agent:session_lost", function(ctx) ctx.ui.message("unexpected conversation loss") end)
+"#).unwrap();
         let config = Config::default();
         let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
         let mut editor = Editor::with_size(
