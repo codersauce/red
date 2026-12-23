@@ -2934,6 +2934,12 @@ impl Picker {
         let Some(language) = language else {
             return Arc::from([]);
         };
+        // A tmux string or comment can continue from above the visible rows.
+        let start = if language == "tmux" && end <= MAX_PREVIEW_HIGHLIGHT_BYTES {
+            0
+        } else {
+            start
+        };
         let source = &text[start..end];
         if let Some(cached) = self.preview_highlight_cache.borrow().as_ref() {
             if cached.language == language
@@ -7207,6 +7213,37 @@ mod tests {
         assert!(spans
             .iter()
             .all(|span| span.end <= super::MAX_PREVIEW_HIGHLIGHT_BYTES));
+    }
+
+    #[test]
+    fn tmux_location_preview_styles_continued_strings_after_scrolling() {
+        let theme = crate::theme::parse_vscode_theme("themes/red-light.json").unwrap();
+        let string = theme.get_style("string").unwrap();
+        let editor = test_editor_with_theme_and_size(theme, 120, 24);
+        let picker = Picker::new(None, &editor, &[], None);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("tmux.conf");
+        let text = "set -g status-left 'first \\\nset-option'\n";
+        std::fs::write(&path, text).unwrap();
+        let path = path.to_str().unwrap().to_owned();
+        let location = picker.location_preview(&path, Some(1), 0, 1);
+        assert_eq!(location.language.as_deref(), Some("tmux"));
+        let preview = PickerPreview::Location {
+            path,
+            line: Some(1),
+            column: None,
+            matches: vec![],
+        };
+        let lines = super::preview_lines(&location.text, 1, 1);
+        let spans = picker.preview_highlight_spans(
+            &preview,
+            &location.text,
+            &lines,
+            location.language.as_deref(),
+        );
+        assert!(spans
+            .iter()
+            .any(|span| span.start == lines[0].start && span.style == string));
     }
 
     #[test]

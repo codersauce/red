@@ -38,6 +38,7 @@ Run `red language detect PATH` for your installed providers.
 | sql | — | sql-language |
 | svelte | — | svelte-language |
 | swift | — | swift-language |
+| tmux | tmux | — |
 | toml | toml | — |
 | typescript | typescript | — |
 | typescriptreact | tsx | — |
@@ -48,7 +49,7 @@ Run `red language detect PATH` for your installed providers.
 
 ## Recognized without a bundled renderer or a catalog match
 
-These 831 names can still select editing settings and custom grammar
+These 830 names can still select editing settings and custom grammar
 definitions. The list excludes arbitrary preference and callback results.
 Installed packages, alias overrides and new catalog entries can change coverage.
 
@@ -121,7 +122,7 @@ supercollider, superhtml, surface, svg, svn, sway, swayconfig, swiftgyb, swig,
 syndaout, sysctl, sysml, systemd, systemverilog, tablegen, tads, tags, tak, takcmp,
 takout, tal, taskdata, taskedit, tcl, tcsh, teal, templ, template, tera, teraterm,
 terminfo, terraform, terraform-vars, tex, texinfo, texmf, text, tf, thrift, tiasm,
-tidy, tiger, tilde, tiltfile, tla, tli, tmux, tpp, trace32, trasys, treetop, trig,
+tidy, tiger, tilde, tiltfile, tla, tli, tpp, trace32, trasys, treetop, trig,
 trustees, tsalt, tsscl, tssgm, tssop, tsv, turtle, tutor, twig, typescript.glimmer,
 typespec, typst, uc, uci, udevconf, udevperm, udevrules, uil, ungrammar, unison,
 updatedb, upstart, upstreamdat, upstreaminstalllog, upstreamlog, urlshortcut, usd,

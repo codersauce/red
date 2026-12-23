@@ -7,6 +7,11 @@ comment templates, indentation rules, formatters and language servers.
 
 ## Check a filetype
 
+Red includes tmux highlighting for `.tmux.conf` and `tmux.conf`. Use
+`:syntax tmux` for a config with a different name. The rules follow
+[Neovim 0.12.6](https://github.com/neovim/neovim/blob/v0.12.6/runtime/syntax/tmux.vim).
+Numbered colors use the xterm RGB palette. Other tokens use your Red theme.
+
 Open `:syntax` to see the automatic choice, how Red made it and the available
 highlighter. Use `:syntax conf` to force configuration highlighting for the
 current buffer, `:syntax off` to disable highlighting or `:syntax auto` to

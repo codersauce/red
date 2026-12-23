@@ -93,6 +93,7 @@ pub(crate) use query::{replacement_edit, validate_indent_query};
 mod configuration;
 mod markdown_inline;
 mod markdown_lists;
+mod tmux;
 
 #[derive(Clone, Copy)]
 struct BundledLanguageDefinition {
@@ -111,6 +112,7 @@ enum SpecializedHighlighter {
     Husk,
     GitCommit,
     Configuration,
+    Tmux,
     Ini,
     Diff,
 }
@@ -849,6 +851,7 @@ pub struct Highlighter {
     husk_styles: HuskStyles,
     git_commit_styles: GitCommitStyles,
     config_styles: configuration::Styles,
+    tmux_styles: tmux::Styles,
 }
 
 struct HuskStyles {
@@ -1002,6 +1005,7 @@ impl Highlighter {
             husk_styles: HuskStyles::new(theme),
             git_commit_styles: GitCommitStyles::new(theme),
             config_styles: configuration::Styles::new(theme),
+            tmux_styles: tmux::Styles::new(theme),
         })
     }
 
@@ -1471,6 +1475,7 @@ impl Highlighter {
         if let Some(specialized) = definition.specialized {
             return Ok(match specialized {
                 SpecializedHighlighter::Husk => highlight_husk(code, &self.husk_styles),
+                SpecializedHighlighter::Tmux => self.tmux_styles.highlight(code),
                 SpecializedHighlighter::Configuration => self.config_styles.highlight(code, false),
                 SpecializedHighlighter::Ini => self.config_styles.highlight(code, true),
                 SpecializedHighlighter::Diff => highlight_diff(code, &self.git_commit_styles),
@@ -2649,6 +2654,7 @@ fn language_definitions() -> Vec<BundledLanguageDefinition> {
             injection_query: None,
             specialized: None,
         },
+        line_syntax("tmux", &[], SpecializedHighlighter::Tmux),
         line_syntax("conf", &[], SpecializedHighlighter::Configuration),
         line_syntax("cfg", &["cfg"], SpecializedHighlighter::Ini),
         line_syntax("dosini", &["ini"], SpecializedHighlighter::Ini),
@@ -5859,6 +5865,7 @@ mod tests {
                 "powershell",
                 "python",
                 "rust",
+                "tmux",
                 "toml",
                 "tsx",
                 "typescript",
