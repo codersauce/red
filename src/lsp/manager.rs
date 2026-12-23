@@ -33,13 +33,14 @@ use super::{
     client::{
         outbound_message_size, MAX_PENDING_LSP_BYTES, MAX_PENDING_LSP_MESSAGES, REQUEST_TIMEOUT,
     },
-    file_path, file_uri, CodeActionProviderCapability, DeclarationProviderCapability,
-    DefinitionProviderCapability, DocumentFormattingProviderCapability,
-    DocumentHighlightProviderCapability, DocumentRangeFormattingProviderCapability,
-    DocumentSymbolProviderCapability, FoldingRangeProviderCapability, HoverProviderCapability,
-    ImplementationProviderCapability, InboundMessage, InlayHintProviderCapability, LspClient,
-    LspError, LspRequestSource, OutboundMessage, ParsedNotification, RealLspClient,
-    ReferencesProviderCapability, RenameProviderCapability, Request, ServerCapabilities,
+    file_path, file_uri, CallHierarchyProviderCapability, CodeActionProviderCapability,
+    DeclarationProviderCapability, DefinitionProviderCapability,
+    DocumentFormattingProviderCapability, DocumentHighlightProviderCapability,
+    DocumentRangeFormattingProviderCapability, DocumentSymbolProviderCapability,
+    FoldingRangeProviderCapability, HoverProviderCapability, ImplementationProviderCapability,
+    InboundMessage, InlayHintProviderCapability, LspClient, LspError, LspRequestSource,
+    OutboundMessage, ParsedNotification, RealLspClient, ReferencesProviderCapability,
+    RenameProviderCapability, Request, SelectionRangeProviderCapability, ServerCapabilities,
     ServerRequest, TypeDefinitionProviderCapability, WorkspaceSymbolProviderCapability,
 };
 
@@ -153,7 +154,10 @@ fn supports_method(capabilities: &ServerCapabilities, method: &str) -> bool {
             capabilities.folding_range_provider.as_ref(),
             FoldingRangeProviderCapability
         ),
-        "textDocument/prepareCallHierarchy" => capabilities.call_hierarchy_provider == Some(true),
+        "textDocument/prepareCallHierarchy" => provider_enabled!(
+            capabilities.call_hierarchy_provider.as_ref(),
+            CallHierarchyProviderCapability
+        ),
         "textDocument/semanticTokens/full" => capabilities
             .semantic_tokens_provider
             .as_ref()
@@ -164,7 +168,10 @@ fn supports_method(capabilities: &ServerCapabilities, method: &str) -> bool {
             InlayHintProviderCapability
         ),
         "textDocument/diagnostic" => capabilities.diagnostic_provider.is_some(),
-        "textDocument/selectionRange" => capabilities.selection_range_provider == Some(true),
+        "textDocument/selectionRange" => provider_enabled!(
+            capabilities.selection_range_provider.as_ref(),
+            SelectionRangeProviderCapability
+        ),
         "textDocument/codeLens" => capabilities.code_lens_provider.is_some(),
         "textDocument/onTypeFormatting" => {
             capabilities.document_on_type_formatting_provider.is_some()
@@ -1886,6 +1893,45 @@ mod tests {
 
         assert!(complete_shutdowns(shutdowns).await.is_err());
         assert!(completed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_feature_may_be_described_by_an_object() {
+        let methods = [
+            ("callHierarchyProvider", "textDocument/prepareCallHierarchy"),
+            ("selectionRangeProvider", "textDocument/selectionRange"),
+        ];
+        for (provider, method) in methods {
+            for (value, supported) in [
+                (serde_json::json!(true), true),
+                (serde_json::json!({}), true),
+                (
+                    serde_json::json!({ "workDoneProgress": true, "id": "one" }),
+                    true,
+                ),
+                (serde_json::json!(false), false),
+            ] {
+                let mut capabilities = serde_json::json!({});
+                capabilities[provider] = value.clone();
+                let capabilities: ServerCapabilities =
+                    serde_json::from_value(capabilities).expect("the server is usable");
+                assert_eq!(
+                    supports_method(&capabilities, method),
+                    supported,
+                    "{provider}: {value}"
+                );
+            }
+        }
+        let tokens = serde_json::json!({ "semanticTokensProvider": {
+            "legend": { "tokenTypes": [], "tokenModifiers": [] },
+            "range": {},
+            "full": { "delta": true }
+        }});
+        let capabilities: ServerCapabilities = serde_json::from_value(tokens).unwrap();
+        assert!(supports_method(
+            &capabilities,
+            "textDocument/semanticTokens/full"
+        ));
     }
 
     #[test]
