@@ -1,6 +1,6 @@
 # Plugin compatibility
 
-Red host API version `0.23.0` is defined by
+Red host API version `0.24.0` is defined by
 [`src/plugin/host_api.json`](../src/plugin/host_api.json). That file is the canonical,
 machine-readable list of execute actions, request actions, signatures, and introduction
 versions. Runtime dispatch and the bundled-plugin corpus are checked against it in tests.
@@ -24,11 +24,15 @@ required/optional arity (`HUSK-A0002`) and obvious literal argument types
 annotations use `HUSK-A0004`. `--no-typecheck` is an unsupported development
 escape hatch; compatibility guarantees do not apply while it is enabled.
 
-Host API `0.23.0` retains the complete `0.4.0`, `0.6.0`, `0.7.0`,
+Host API `0.24.0` retains the complete `0.4.0`, `0.6.0`, `0.7.0`,
 `0.8.0`, `0.9.0`,
 `0.10.0`, `0.11.0`, `0.12.0`, `0.14.0`, `0.16.0`, `0.17.0`, `0.18.0`, `0.19.0`,
-`0.20.0`, `0.21.0`, and `0.22.0` contracts, so existing packages that declare those minors
+`0.20.0`, `0.21.0`, `0.22.0`, and `0.23.0` contracts, so existing packages that declare those minors
 continue to load. Packages using the theme browser action should target `"red_api_version": "^0.23.0"`.
+
+## Host API 0.24.0
+
+Plugins can mark a confirmation as [destructive](#destructive-confirmations).
 
 ## Host API 0.23.0
 
@@ -39,7 +43,7 @@ Agent plugins can now read `session_id` when a conversation is restored and
 `update.activity` and `update.phase` during a turn. See
 [Agent event fields](#agent-event-fields) for compatibility with earlier hosts.
 
-This pending release adds the [theme browser](#theme-browser) and [Lua packages](#lua-plugins), along with explicit
+This release added the [theme browser](#theme-browser) and [Lua packages](#lua-plugins), along with explicit
 [native Husk plugin profiles](EXTERNAL_PLUGINS.md#husk-language-profile).
 A native plugin can use `HostValue {}` to create a dictionary for arbitrary
 host data. A script-defined record keeps its nominal identity.
@@ -397,6 +401,23 @@ the first visible line of an existing overlay. The host owns frame timing and re
 plugins only toggle busy state and replace the overlay content when work completes.
 
 These additions were introduced in host API `0.9.0`.
+
+## Destructive confirmations
+
+Set `destructive = true` in the `OpenConfirm` options when accepting loses work or data.
+Red draws the accept button in the theme's error color. The keys and the default choice
+stay the same. In Lua, `ui.confirm` accepts the same field:
+
+```lua
+local agreed = ctx.ui.confirm {
+  title = "Delete draft",
+  message = "This cannot be undone.",
+  destructive = true,
+}
+```
+
+Introduced in host API `0.24.0`. Earlier hosts reject the field in `OpenConfirm` options,
+so a package that uses it needs `red_api = "^0.24.0"`.
 
 ## Declarative plugin authoring
 

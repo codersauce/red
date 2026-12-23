@@ -233,7 +233,7 @@ function M.run_row_action(row, action)
         args = { "restore", "--staged", "--", data.path }
     else
         args = { "restore", "--worktree", "--", data.path }
-        M.confirm_git("Discard change", data.path, args)
+        M.confirm_git("Discard change", data.path, args, true)
         return
     end
     local process_id =
@@ -355,7 +355,8 @@ function M.run_detail_action(event)
         M.open_action_confirmation(
             "Discard changes",
             util.text(line.data.path) .. "\nThis cannot be undone by Red.",
-            M.reset_confirmed
+            M.reset_confirmed,
+            true
         )
     elseif normalized == "s" then
         M.apply_hunk("stage", selected)
@@ -373,10 +374,10 @@ function M.patch_for_dashboard_range(patch, start_index, end_index)
     return util.text(git_patch.dashboard_range(patch, start_index, end_index), "")
 end
 
-function M.confirm_git(title, impact, args)
+function M.confirm_git(title, impact, args, destructive)
     red.state.confirm_mode = "git"
     red.state.confirm_args = args
-    M.open_confirmation(title, impact)
+    M.open_confirmation(title, impact, destructive)
 end
 
 return M

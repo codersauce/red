@@ -357,7 +357,7 @@ function M.branch_item_selected(kind, value)
     elseif kind == "branches-checkout" then
         M.run_simple_git { "switch", value }
     elseif kind == "branches-delete" then
-        M.confirm_git("Delete branch", value, { "branch", "-d", value })
+        M.confirm_git("Delete branch", value, { "branch", "-d", value }, true)
     elseif kind == "branches-merge" then
         M.run_simple_git { "merge", "--no-edit", value }
     elseif kind == "branches-rebase" then
@@ -380,7 +380,7 @@ function M.tag_item_selected(kind, value)
             M.capture_git("tags-push", { "for-each-ref", "--format=%(refname:short)", "refs/tags" })
         end
     elseif kind == "tags-delete" then
-        M.confirm_git("Delete tag", value, { "tag", "-d", value })
+        M.confirm_git("Delete tag", value, { "tag", "-d", value }, true)
     elseif kind == "tags-push" then
         if value == "All tags" then
             M.run_simple_git { "push", "--tags" }
@@ -404,7 +404,7 @@ function M.stash_item_selected(kind, value)
         local ref = util.split(value, "\t")[1]
         local action = util.text(red.state.stash_action, "apply")
         if action == "drop" then
-            M.confirm_git("Drop stash", value, { "stash", action, ref })
+            M.confirm_git("Drop stash", value, { "stash", action, ref }, true)
         else
             M.run_simple_git { "stash", action, ref }
         end
@@ -463,7 +463,7 @@ function M.worktree_item_selected(kind, value)
             M.open_prompt("worktree-move-destination", "Move worktree to", value)
         elseif action ~= "" then
             if action == "remove" then
-                M.confirm_git("Remove worktree", value, { "worktree", action, value })
+                M.confirm_git("Remove worktree", value, { "worktree", action, value }, true)
             else
                 M.run_simple_git { "worktree", action, value }
             end
@@ -475,7 +475,7 @@ function M.reset_mode_selected(value)
     local args =
         { "reset", "--" .. red.text.lower(value), util.text(red.state.reset_target, "HEAD~1") }
     if value == "Hard" then
-        M.confirm_git("Hard reset", "Working tree and index changes will be discarded.", args)
+        M.confirm_git("Hard reset", "Working tree and index changes will be discarded.", args, true)
     else
         M.run_simple_git(args)
     end

@@ -6,7 +6,7 @@ function M.confirm_operation(operation, action)
     red.state.confirm_mode = "operation"
     red.state.confirm_operation = operation
     red.state.confirm_action = action
-    M.open_confirmation("Abort " .. operation, "Discard the operation's in-progress state.")
+    M.open_confirmation("Abort " .. operation, "Discard the operation's in-progress state.", true)
 end
 
 function M.confirm_commit(mode, message)
@@ -17,17 +17,18 @@ function M.confirm_commit(mode, message)
 end
 
 -- The title names the action, so it also labels the button that performs it.
-function M.open_action_confirmation(title, impact, selected)
+-- Pass destructive when the action loses work, a ref or a worktree.
+function M.open_action_confirmation(title, impact, selected, destructive)
     red.ui.open_confirm(
         title,
         impact,
         { selected = selected },
-        { accept_label = title, cancel_label = "Cancel" }
+        { accept_label = title, cancel_label = "Cancel", destructive = destructive == true }
     )
 end
 
-function M.open_confirmation(title, impact)
-    M.open_action_confirmation(title, impact, M.confirmation_selected)
+function M.open_confirmation(title, impact, destructive)
+    M.open_action_confirmation(title, impact, M.confirmation_selected, destructive)
 end
 
 function M.confirmation_selected(item)

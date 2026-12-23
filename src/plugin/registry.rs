@@ -293,6 +293,7 @@ pub(crate) const SUPPORTED_HOST_API_VERSIONS: &[&str] = &[
     "0.20.0",
     "0.21.0",
     "0.22.0",
+    "0.23.0",
     RED_HOST_API_VERSION,
 ];
 
@@ -4069,6 +4070,9 @@ require('red').command{name='Hello',run=function(ctx) ctx.ui.message(msg) end}"#
         check_api_compatibility(&metadata).unwrap();
 
         metadata.red_api_version = Some("^0.24.0".to_string());
+        check_api_compatibility(&metadata).unwrap();
+
+        metadata.red_api_version = Some("^0.25.0".to_string());
         assert!(check_api_compatibility(&metadata).is_err());
 
         metadata.red_api_version = Some("^0.5.0".to_string());

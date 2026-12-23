@@ -17475,6 +17475,7 @@ mod tests {
             {
                 assert_eq!(title, "Amend commit");
                 assert_eq!(options.accept_label.as_deref(), Some("Amend commit"));
+                assert!(!options.destructive);
                 break handle;
             }
         };
@@ -17975,6 +17976,7 @@ mod tests {
                 assert_eq!(title, "Discard changes");
                 assert!(message.contains("tracked.rs"));
                 assert_eq!(options.accept_label.as_deref(), Some("Discard changes"));
+                assert!(options.destructive);
                 break handle;
             }
         };
@@ -20278,6 +20280,7 @@ mod tests {
                 );
                 assert!(options.rows.is_empty());
                 assert!(options.accept_label.is_none());
+                assert!(options.destructive);
                 handle
             }
             _ => panic!("expected Neo-tree delete confirmation"),
