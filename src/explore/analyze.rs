@@ -212,7 +212,7 @@ pub fn analyze(registry: &LanguageRegistry, language_id: &str, source: &str) -> 
     let Some(tree) = parser.parse(source, None) else {
         return Analysis::empty("tree-sitter parse failed");
     };
-    let line_starts: Vec<_> = husk_ast::source::line_starts(source).collect();
+    let line_starts: Vec<_> = crate::text_position::line_starts(source).collect();
     let mut raw_functions = Vec::new();
     let mut calls = Vec::new();
     let mut definitions = Vec::new();

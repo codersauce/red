@@ -11,8 +11,8 @@
 
 use std::{collections::HashMap, path::Path};
 
+use crate::text_position::{utf16_byte_ranges, PositionError};
 use crate::unicode_utils::edits::{CoincidentInsertions, Replacement, ResolvedTextEdits};
-use husk_ast::source::{utf16_byte_ranges, PositionError};
 use path_absolutize::Absolutize;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -139,13 +139,13 @@ pub fn file_uri(path: impl AsRef<Path>) -> Result<String, LspError> {
     } else {
         path.absolutize()?
     };
-    husk_ast::source::uri::encode(&path).ok_or_else(|| {
+    super::uri::encode(&path).ok_or_else(|| {
         LspError::ProtocolError("UNC paths are not supported as LSP document URIs".into())
     })
 }
 
 pub fn file_path(uri: &str) -> Result<String, LspError> {
-    use husk_ast::source::uri::{decode, DecodeError};
+    use super::uri::{decode, DecodeError};
     decode(uri).map_err(|error| {
         let message = match error {
             DecodeError::Scheme => "unsupported LSP document URI",
@@ -320,7 +320,7 @@ pub(super) fn prepare_text_edits<'a>(
 
 pub fn text_edit_char_range(contents: &str, range: &Range) -> Result<(usize, usize), LspError> {
     let offset = |p: Position| {
-        husk_ast::source::utf16_byte_offset(contents, p.line, p.character)
+        crate::text_position::utf16_byte_offset(contents, p.line, p.character)
             .map_err(|err| position_error(p, err))
     };
     let start = offset(range.start)?;

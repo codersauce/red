@@ -5,8 +5,8 @@ pub(crate) mod presentation;
 pub(crate) mod tool_error;
 
 use crate::agent_backend::ids::{SessionId, TurnId};
+use crate::text_position::{utf16_byte_ranges, PositionError};
 use crate::unicode_utils::edits::{CoincidentInsertions, Replacement, ResolvedTextEdits};
-use husk_ast::source::{utf16_byte_ranges, PositionError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
@@ -877,7 +877,7 @@ fn excerpt(text: &str) -> String {
 
 /// Convert a zero-based UTF-16 position to a byte offset and reject split surrogates.
 pub fn utf16_byte_offset(contents: &str, position: EditorPosition) -> anyhow::Result<usize> {
-    husk_ast::source::utf16_byte_offset(contents, position.line, position.character)
+    crate::text_position::utf16_byte_offset(contents, position.line, position.character)
         .map_err(position_error)
 }
 

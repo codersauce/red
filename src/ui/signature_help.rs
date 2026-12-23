@@ -1,6 +1,6 @@
 //! Compact, non-interactive signature help. All coordinates are terminal cells.
 
-use husk_ast::source::utf16_boundary;
+use crate::text_position::utf16_boundary;
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;

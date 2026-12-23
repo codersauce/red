@@ -18,10 +18,10 @@ use std::{
     process::Stdio,
 };
 
+use crate::publication::{self, Publication};
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
 use husk::{PackageLimits, ResolvedPackage};
-use husk_package::publication::{self, Publication};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]

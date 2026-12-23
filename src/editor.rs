@@ -13147,7 +13147,7 @@ impl Editor {
 
         let line = self.current_buffer().get(request_line)?;
         let line = line.trim_end_matches(['\r', '\n']);
-        let request = husk_ast::source::utf16_boundary(line, request_character).ok()?;
+        let request = crate::text_position::utf16_boundary(line, request_character).ok()?;
         let scalar = self.grapheme_to_char_on_line(self.window().cx, self.buffer_line());
         let current = line
             .char_indices()
