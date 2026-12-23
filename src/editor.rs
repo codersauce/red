@@ -1671,6 +1671,11 @@ struct StatuslineGitCache {
     branch: Option<String>,
     changes: Option<StatuslineGitChanges>,
     changes_loaded: bool,
+    changes_root: Option<PathBuf>,
+    pending_changes: Option<(
+        PendingGitStatus,
+        tokio::sync::oneshot::Receiver<Option<StatuslineGitChanges>>,
+    )>,
     refreshed_at: Option<Instant>,
 }
 
@@ -1682,6 +1687,7 @@ struct StatuslineGitChanges {
 }
 
 /// Dropping a request (including on editor shutdown) stops its Git subprocess.
+#[derive(Debug)]
 struct PendingGitStatus(tokio::task::JoinHandle<()>);
 
 impl Drop for PendingGitStatus {
@@ -9841,6 +9847,9 @@ impl Editor {
         }
         if self.poll_markdown_images() || resumed_workspace || detected {
             self.force_full_redraw = true;
+            self.render(buffer)?;
+        }
+        if self.poll_statusline_git_changes() {
             self.render(buffer)?;
         }
         self.plugin_registry.poll_rpc_lifecycle(runtime).await;
