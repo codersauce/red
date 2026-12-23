@@ -716,6 +716,47 @@ mod tests {
         assert_eq!(expand_braces("x{a..e..2}").unwrap(), ["xa", "xc", "xe"]);
     }
 
+    /// The trash location comes from the environment, so this runs in a process
+    /// of its own.
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    #[test]
+    fn a_damaged_record_in_the_trash_does_not_stop_a_restore() {
+        const DIRECTORY: &str = "RED_TEST_TRASH_DIRECTORY";
+        let Some(directory) = std::env::var_os(DIRECTORY) else {
+            let directory = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["a_damaged_record_in_the_trash", "--nocapture"])
+                .env(DIRECTORY, directory.path())
+                .env("XDG_DATA_HOME", directory.path().join("data"))
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            return;
+        };
+        let directory = PathBuf::from(directory).canonicalize().unwrap();
+        let root = directory.join("work");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "content").unwrap();
+        let operation = json!({ "paths": ["a.txt"] });
+        let removed = remove(&root, &operation, true, &[]).unwrap();
+        assert_eq!(removed.payload["ok"], true);
+        assert!(!root.join("a.txt").exists());
+        fs::write(
+            directory.join("data/Trash/info/damaged.trashinfo"),
+            "[Trash Info]\nPath=/somewhere/else\nnonsense\n\n",
+        )
+        .unwrap();
+
+        restore_paths(&root, &operation).unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "content");
+    }
+
     #[test]
     fn removal_reports_only_completed_paths_after_failure() {
         let dir = tempfile::tempdir().unwrap();
