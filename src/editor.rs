@@ -36547,6 +36547,57 @@ builtin = "rust"
         assert_eq!(editor.buffer_line(), 2);
     }
 
+    /// Types plain characters into a file, after running `first`.
+    async fn text_after(contents: &str, first: &[Action], keys: &str) -> String {
+        let mut config: Config = toml::from_str(include_str!("../default_config.toml")).unwrap();
+        config.lsp.servers.clear();
+        config.clipboard.enabled = false;
+        let mut editor = Editor::with_size(
+            Box::new(crate::lsp::LspManager::new(config.lsp.clone())),
+            /*width*/ 80,
+            /*height*/ 24,
+            config,
+            Theme::default(),
+            vec![Buffer::new(
+                Some("notes.txt".to_string()),
+                contents.to_string(),
+            )],
+        )
+        .unwrap();
+        editor.test_disable_terminal_output();
+        let mut frame = RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
+        let mut runtime = Runtime::new();
+        for action in first {
+            editor
+                .execute(action, &mut frame, &mut runtime)
+                .await
+                .unwrap();
+        }
+        for key in keys.chars() {
+            editor
+                .process_editor_event(
+                    Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE)),
+                    &mut frame,
+                    &mut runtime,
+                    EventRenderMode::Immediate,
+                )
+                .await
+                .unwrap();
+        }
+        editor.current_buffer().contents()
+    }
+
+    #[tokio::test]
+    async fn a_line_copied_at_the_end_of_a_file_is_pasted_whole() {
+        for copy in [Action::YankCurrentLine, Action::YankCurrentLines(1)] {
+            for contents in ["one\ntwo", "one\ntwo\n"] {
+                let first = [Action::MoveDown, copy.clone()];
+                let pasted = text_after(contents, &first, "p").await;
+                assert_eq!(pasted.trim_end(), "one\ntwo\ntwo", "{copy:?} {contents:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn jumps_still_work_after_go_to_definition_without_a_language_server() {
         let mut config = Config::default();
