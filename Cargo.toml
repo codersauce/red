@@ -43,7 +43,7 @@ members = [
     "crates/husk-wasm",
 ]
 resolver = "2"
-exclude = ["vendor/crossterm", "vendor/tree-sitter-blood"]
+exclude = ["vendor/crossterm", "vendor/tree-sitter-blood", "vendor/tree-sitter-kujo"]
 
 [patch.crates-io]
 # Crossterm 0.27 with xterm keyboard compatibility and terminal appearance reports.
@@ -139,6 +139,7 @@ tree-sitter = "0.25"
 tree-sitter-language = "0.1.7"
 tree-sitter-bash = "0.25.1"
 red-tree-sitter-blood = { path = "vendor/tree-sitter-blood" }
+red-tree-sitter-kujo = { path = "vendor/tree-sitter-kujo" }
 tree-sitter-fish = "3.6.0"
 tree-sitter-html = "0.23.2"
 tree-sitter-javascript = "0.25.0"

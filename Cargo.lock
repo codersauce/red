@@ -4996,6 +4996,7 @@ dependencies = [
  "rayon",
  "red-filetype",
  "red-tree-sitter-blood",
+ "red-tree-sitter-kujo",
  "red-workspace-search",
  "regex",
  "reqwest",
@@ -5067,6 +5068,14 @@ dependencies = [
 
 [[package]]
 name = "red-tree-sitter-blood"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "red-tree-sitter-kujo"
 version = "0.1.0"
 dependencies = [
  "cc",
