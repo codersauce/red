@@ -264,3 +264,35 @@ fn published_symbols_have_unique_working_bindings() {
         }
     }
 }
+
+#[tokio::test]
+async fn unloading_or_reloading_a_plugin_stops_its_companion() {
+    const SOURCE: &str = r#"
+        local red = require("red")
+        red.command { name = "Ask", title = "Ask", description = "Asks.",
+            run = function(ctx, args) red.process.companion("ask", {}) end }
+    "#;
+    let mut runtime = Runtime::new();
+    runtime.load_lua_at("quiet", "quiet.lua", PICKER).unwrap();
+    runtime.unload_plugin("quiet").unwrap();
+    assert!(runtime.try_recv_request().is_none());
+
+    for reload in [true, false] {
+        runtime.load_lua_at("asking", "ask.lua", SOURCE).unwrap();
+        while runtime.try_recv_request().is_some() {}
+        runtime.execute_command("Ask").await.unwrap();
+        assert!(matches!(
+            runtime.try_recv_request(),
+            Some(PluginRequest::CompanionCall { owner, .. }) if owner == "asking"
+        ));
+        if reload {
+            runtime.load_lua_at("asking", "ask.lua", SOURCE).unwrap();
+        } else {
+            runtime.unload_plugin("asking").unwrap();
+        }
+        assert!(matches!(
+            runtime.try_recv_request(),
+            Some(PluginRequest::CompanionStop { owner }) if owner == "asking"
+        ));
+    }
+}

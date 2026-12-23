@@ -1773,7 +1773,7 @@ pub struct Editor {
     pack_tools: pack_tools::Dialogs,
 
     /// Lazily spawned native companions owned by installed plugins.
-    companion_manager: Arc<tokio::sync::Mutex<plugin::companion::CompanionManager>>,
+    companion_manager: Arc<plugin::companion::CompanionManager>,
 
     terminal_appearance: Option<crate::theme::ThemeMode>,
     committed_theme: String,
@@ -3850,8 +3850,8 @@ impl Editor {
             plugin_catalog: BTreeMap::new(),
             plugin_catalog_url: plugin::catalog::catalog_url(),
             pack_tools: Default::default(),
-            companion_manager: Arc::new(tokio::sync::Mutex::new(
-                plugin::companion::CompanionManager::new(Config::config_dir()),
+            companion_manager: Arc::new(plugin::companion::CompanionManager::new(
+                Config::config_dir(),
             )),
             highlighter,
             syntax_textobjects,
@@ -9700,7 +9700,7 @@ impl Editor {
         }
         drop(deactivate);
         let companions = perf::PerfSpan::start("shutdown:companions");
-        self.companion_manager.lock().await.shutdown().await;
+        self.companion_manager.shutdown().await;
         drop(companions);
         let _agent = perf::PerfSpan::start("shutdown:agent_wait");
         if let Some(exit) = agent_exit {
@@ -11692,15 +11692,10 @@ impl Editor {
                     request_id,
                 } => {
                     let timeout = timeout_ms.map(Duration::from_millis);
-                    let companion_manager = Arc::clone(&self.companion_manager);
+                    let call = self.companion_manager.call(&owner, method, params, timeout);
                     let mut callback_runtime = runtime.clone();
                     tokio::spawn(async move {
-                        let payload = match companion_manager
-                            .lock()
-                            .await
-                            .call(&owner, &method, params, timeout)
-                            .await
-                        {
+                        let payload = match call.await {
                             Ok(response) => json!({
                                 "ok": true,
                                 "result": response.result,
@@ -11726,6 +11721,7 @@ impl Editor {
                         }
                     });
                 }
+                PluginRequest::CompanionStop { owner } => self.companion_manager.stop(&owner),
                 PluginRequest::DocumentSnapshot { path, request_id } => {
                     let payload =
                         Self::plugin_document_snapshot(&self.buffer_manager, path.as_deref())

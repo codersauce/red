@@ -767,7 +767,7 @@ impl Runtime {
             if let Err(e) = old.deactivate(name, host) {
                 host.log(&format!("{name} teardown: {e}"));
             }
-            host.process_manager.shutdown_plugin(name);
+            host.stop_processes(name);
         }
         host.commit_reload();
         Ok(())
