@@ -367,6 +367,6 @@ pub fn sdk_path() -> Result<PathBuf> {
     let digest = format!("{:x}", Sha256::digest(src.as_bytes()));
     let path = super::config_dir().join("sdk/lua").join(&digest[..16]);
     std::fs::create_dir_all(&path)?;
-    husk_package::publication::write_generated_file(&path.join("red.lua"), src.as_bytes())?;
+    crate::publication::write_generated_file(&path.join("red.lua"), src.as_bytes())?;
     Ok(path)
 }

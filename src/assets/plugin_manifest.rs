@@ -168,7 +168,7 @@ fn portable(path: &Path) -> Result<Option<String>> {
         Ok(id) => id.to_string(),
         Err(_) => format!(
             "script-{}",
-            &husk_package::publication::hex_digest(name.as_bytes())[..12]
+            &crate::publication::hex_digest(name.as_bytes())[..12]
         ),
     };
     let version = semver::Version::parse(json["version"].as_str().unwrap_or("0.0.0"))?;
@@ -195,7 +195,7 @@ pub(super) fn eject(
     contents: &str,
     force: bool,
 ) -> Result<()> {
-    use husk_package::publication;
+    use crate::publication;
     let manifest = match &asset.path {
         Some(path) => portable(path)?,
         None => bundled_plugin_specifier(&asset.file)

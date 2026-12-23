@@ -18,7 +18,11 @@ mod editor;
 
 /// A reader waits for the path before parsing the payload. Publish both together.
 fn publish_marker(path: impl AsRef<std::path::Path>, contents: impl AsRef<[u8]>) -> Result<()> {
-    husk_package::publication::write_generated_file(path.as_ref(), contents.as_ref())
+    let path = path.as_ref();
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().expect("marker directory"))?;
+    staged.write_all(contents.as_ref())?;
+    staged.persist(path)?;
+    Ok(())
 }
 
 const FIXTURE_MODE: &str = "RED_RPC_FIXTURE_MODE";

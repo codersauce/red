@@ -41,6 +41,7 @@ pub(crate) mod config;
 pub mod edit;
 pub mod manager;
 pub mod types;
+mod uri;
 pub mod workspace_edit;
 mod workspace_settings;
 mod workspace_watch;

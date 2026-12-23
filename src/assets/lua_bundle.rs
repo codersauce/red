@@ -48,7 +48,7 @@ pub(super) fn eject_lua(source: &ResolvedRuntimeAsset, target: &Path, force: boo
     let files = files
         .into_iter()
         .chain([(entry, source.read_to_string()?.into_bytes())]);
-    use husk_package::publication;
+    use crate::publication;
 
     fs::create_dir_all(directory)?;
     publication::transaction(directory, |tx| {

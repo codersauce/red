@@ -3474,7 +3474,7 @@ fn preview_lines(text: &str, start_line: usize, max_lines: usize) -> Vec<Preview
 }
 
 fn preview_line_starts(text: &str) -> Vec<usize> {
-    husk_ast::source::line_starts(text)
+    crate::text_position::line_starts(text)
         .filter(|&offset| offset < text.len())
         .collect()
 }
