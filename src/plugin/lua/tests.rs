@@ -58,6 +58,49 @@ async fn coroutine_picker_selects_original_buffer_or_cancels_and_drops_stale_res
     }
 }
 
+#[tokio::test]
+async fn confirm_marks_the_dialog_destructive_only_when_asked() {
+    let mut runtime = Runtime::new();
+    runtime
+        .load_lua_at(
+            "example",
+            "confirm.lua",
+            r#"
+            local red = require("red")
+            for name, destructive in pairs { Delete = true, Send = false } do
+                red.command {
+                    name = name,
+                    title = name,
+                    run = function(ctx)
+                        local agreed = ctx.ui.confirm {
+                            title = name, message = "Continue?", destructive = destructive,
+                        }
+                        red.ui.message(tostring(agreed))
+                    end,
+                }
+            end
+            "#,
+        )
+        .unwrap();
+    for (command, expected) in [("Delete", true), ("Send", false)] {
+        runtime.execute_command(command).await.unwrap();
+        let Some(PluginRequest::OpenCallbackConfirmation {
+            handle, options, ..
+        }) = runtime.try_recv_request()
+        else {
+            panic!("expected confirmation")
+        };
+        assert_eq!(options.destructive, expected, "{command}");
+        runtime
+            .notify_picker(handle, PickerCallback::Cancelled)
+            .unwrap();
+        assert!(matches!(
+            runtime.try_recv_request(),
+            Some(PluginRequest::Action(crate::editor::Action::Print(text))) if text == "false"
+        ));
+    }
+}
+
 #[test]
 fn limits_apply_to_initialization_and_resumed_threads() {
     for (src, reason) in [

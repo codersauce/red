@@ -183,7 +183,9 @@ local function finish()
     end
 
     function red.ui.confirm(options)
-        local choice = yield("confirm", "OpenConfirm", options.title, options.message)
+        -- The host reads dialog options after the handler slot, which stays empty here.
+        local dialog = { destructive = options.destructive == true }
+        local choice = yield("confirm", "OpenConfirm", options.title, options.message, nil, dialog)
         return choice ~= nil
     end
 

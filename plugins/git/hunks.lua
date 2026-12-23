@@ -134,7 +134,12 @@ function M.hunk_cursor_loaded(cursor)
     end
     red.state.hunk_patch = selected
     if action == "reset" then
-        M.open_action_confirmation("Reset hunk", "This cannot be undone by Red.", M.reset_confirmed)
+        M.open_action_confirmation(
+            "Reset hunk",
+            "This cannot be undone by Red.",
+            M.reset_confirmed,
+            true
+        )
     else
         M.apply_hunk(action, selected)
     end

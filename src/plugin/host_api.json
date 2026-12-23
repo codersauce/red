@@ -1,5 +1,5 @@
 {
-  "version": "0.23.0",
+  "version": "0.24.0",
   "calls": [
     { "name": "PublishIssue", "lua": "ui.publish_issue", "description": "Publish an issue with a stable key and a user-facing remedy.", "kind": "execute", "signature": "(key: String, message: String, remedy: String)", "introduced": "0.21.0" },
     { "name": "ResolveIssue", "lua": "ui.resolve_issue", "description": "Clear the issue with this key.", "kind": "execute", "signature": "(key: String)", "introduced": "0.21.0" },
@@ -220,7 +220,7 @@
     {"name": "buffers.list", "params": "", "returns": "RedBuffer[]", "phase": "await", "description": "List open buffers in recency order, with stable IDs and saved positions."},
     {"name": "ui.pick", "params": "items:T[], options?:RedPickOptions", "returns": "T", "phase": "await", "description": "Select a typed item or cancel with Escape. The label option names a display field. Filtering preserves the original value."},
     {"name": "ui.input", "params": "options:table", "returns": "string", "phase": "await", "description": "Ask for a line of text with title and initial text. Escape returns nil."},
-    {"name": "ui.confirm", "params": "options:table", "returns": "boolean", "phase": "await", "description": "Ask for confirmation with title and message. Cancel returns false."},
+    {"name": "ui.confirm", "params": "options:table", "returns": "boolean", "phase": "await", "description": "Ask for confirmation with title and message. Set destructive when accepting loses work. Cancel returns false."},
     {"name": "config.get", "params": "key:string", "returns": "any", "phase": "await", "description": "Read the value of a configuration key."},
     {"name": "storage.get", "params": "key:string", "returns": "any", "phase": "await", "description": "Read a saved value in this plugin's storage namespace."},
     {"name": "time.debounce", "params": "key:string, delay_ms:integer, run:fun(ctx: Red)", "returns": "nil", "phase": "handler", "description": "Run once after the last event with this key."},

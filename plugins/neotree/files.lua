@@ -164,7 +164,8 @@ function M.confirm_removal(kind, paths)
     red.ui.open_confirm(
         "Confirm " .. kind,
         impact,
-        { selected = M.removal_confirmed, cancelled = M.removal_cancelled }
+        { selected = M.removal_confirmed, cancelled = M.removal_cancelled },
+        { destructive = kind == "delete" }
     )
 end
 

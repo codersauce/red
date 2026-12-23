@@ -31,6 +31,8 @@ pub struct ConfirmationOptions {
     pub accept_label: Option<String>,
     pub cancel_label: Option<String>,
     pub rows: Vec<Vec<ConfirmationSegment>>,
+    /// Colors the accept button as an action that loses work.
+    pub destructive: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -302,7 +304,7 @@ impl Confirmation {
     ) -> Self {
         let accept_label = options.accept_label.as_deref().unwrap_or("Accept");
         let cancel_label = options.cancel_label.as_deref().unwrap_or("Cancel");
-        Self::with_target(
+        let mut confirmation = Self::with_target(
             host,
             title.into(),
             message.into(),
@@ -310,7 +312,9 @@ impl Confirmation {
             1,
             options.rows,
             ConfirmationTarget::Callback(callback_handle),
-        )
+        );
+        confirmation.destructive = options.destructive;
+        confirmation
     }
 
     /// Creates an editor-owned, multiline confirmation with explicit terminal actions.
@@ -792,6 +796,15 @@ mod tests {
         assert_ne!(plain.0, (error, error));
         assert_eq!(destructive.0, (error, error));
         assert_eq!(destructive.1, plain.1);
+        let options = serde_json::from_str(r#"{"destructive":true}"#).unwrap();
+        let from_plugin = Confirmation::new_callback_with_options(
+            &view,
+            "Overwrite?",
+            "file.rs",
+            PickerHandle::from_raw(1),
+            options,
+        );
+        assert_eq!(button_colors(&from_plugin), destructive);
         let mut selected = build().destructive();
         selected.handle_event(&key(KeyCode::Left));
         assert_ne!(button_colors(&selected).0, (error, error));
@@ -1025,6 +1038,7 @@ mod tests {
                         style: Style::default(),
                     },
                 ]],
+                destructive: false,
             },
         );
         let mut buffer = RenderBuffer::new(80, 20, &Style::default());
