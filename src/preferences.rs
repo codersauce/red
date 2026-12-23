@@ -19,7 +19,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    plugin_contract::PanelSide, tutorial::TutorialProgress, utils::git_checkout_root, LOGGER,
+    plugin_contract::PanelSide, private_storage::replace_contents, tutorial::TutorialProgress,
+    utils::git_checkout_root, LOGGER,
 };
 
 const COMMAND_HISTORY_LIMIT: usize = 100;
@@ -724,34 +725,19 @@ fn read_preferences(path: &Path) -> anyhow::Result<String> {
     Ok(fs::read_to_string(path)?)
 }
 
-#[cfg(unix)]
+/// Replaces the file only once its new contents are complete, so a crash or a
+/// full disk leaves the previous preferences in place.
 fn write_preferences(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    use std::{
-        io::Write as _,
-        os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
-    };
-
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)?;
-    anyhow::ensure!(
-        file.metadata()?.is_file(),
-        "preferences path {} is not a regular file",
-        path.display()
-    );
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.set_len(0)?;
-    file.write_all(contents)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_preferences(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    Ok(fs::write(path, contents)?)
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_file(),
+            "preferences path {} is not a regular file",
+            path.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(replace_contents(path, contents)?)
 }
 
 fn log_if_configured(message: &str) {
@@ -1423,6 +1409,32 @@ mod tests {
             0o600
         );
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_never_empties_the_previous_file() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let mut store = PreferencesStore::load(&path);
+        store.record_command("first").unwrap();
+        let previous = fs::File::open(&path).unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+
+        store.record_command("second").unwrap();
+
+        // A write in place would have to empty this file first.
+        assert_ne!(
+            previous.metadata().unwrap().ino(),
+            fs::metadata(&path).unwrap().ino()
+        );
+        assert_eq!(io::read_to_string(previous).unwrap(), contents);
+        assert_eq!(
+            PreferencesStore::load(&path).command_history(),
+            ["first", "second"]
+        );
     }
 
     #[cfg(unix)]
