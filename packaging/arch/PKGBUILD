@@ -27,8 +27,10 @@ package() {
   for notice in fff-MIT.txt lua-MIT.txt mlua-MIT.txt helix-MPL-2.0.txt; do
     install -Dm644 "$srcdir/$notice" "$pkgdir/usr/share/licenses/$pkgname/$notice"
   done
-  # Release archives predating built-in filetype detection omit this notice.
-  if [[ -f "$srcdir/neovim.txt" ]]; then
-    install -Dm644 "$srcdir/neovim.txt" "$pkgdir/usr/share/licenses/$pkgname/neovim.txt"
-  fi
+  # Older release archives omit these notices.
+  for notice in neovim.txt tree-sitter-blood-MIT.txt; do
+    if [[ -f "$srcdir/$notice" ]]; then
+      install -Dm644 "$srcdir/$notice" "$pkgdir/usr/share/licenses/$pkgname/$notice"
+    fi
+  done
 }

@@ -30,6 +30,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
   postInstall = ''
     install -Dm644 licenses/neovim.txt "$out/share/doc/red-editor/neovim.txt"
+    install -Dm644 licenses/tree-sitter-blood-MIT.txt "$out/share/doc/red-editor/tree-sitter-blood-MIT.txt"
     mv "$out/bin/red" "$out/bin/red-editor"
     wrapProgram "$out/bin/red-editor" \
       --suffix PATH : ${lib.makeBinPath [ gitMinimal ]}

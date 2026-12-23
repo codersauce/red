@@ -243,8 +243,8 @@ Use `[signature_help]` in `config.toml` to set `auto_trigger = false`, adjust
 help is disabled.
 
 Husk's first-party server is included and starts for `.hk` and `.husk` files.
-Built-in defaults also cover Rust, Fish, Python, TypeScript/JavaScript, Markdown,
-JSON, TOML, YAML, and Lua. Install those external servers separately and make them
+Built-in defaults also cover Rust, Fish, Python, Blood, TypeScript/JavaScript,
+Markdown, JSON, TOML, YAML, and Lua. Install those external servers separately and make them
 available on `PATH`. Servers start only after a matching file is opened.
 See the [Husk language-server guide](HUSK_LSP.md) for its complete feature and
 external-crate contract.
@@ -253,6 +253,10 @@ Open a `.py`, `.pyw`, or `.pyi` file to use Python highlighting, indentation,
 comments, and syntax-aware motions. Red also recognizes Python shebangs.
 See [Python support](LANGUAGES.md#python) to configure Black or retire an
 existing language pack.
+
+Open a `.blood` file to use Blood highlighting, indentation and comments. With
+the `blood` toolchain on `PATH`, Red also starts `blood lsp`. See
+[Blood support](LANGUAGES.md#blood).
 
 Completion combines two sources. Matching words from all open buffers provide
 fast text completion even when no language server is installed. When a server

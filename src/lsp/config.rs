@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 
 pub(crate) const PYTHON_EXTENSIONS: &[&str] = &["py", "pyw", "pyi"];
+pub(crate) const BLOOD_EXTENSIONS: &[&str] = &["blood"];
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -222,6 +223,15 @@ pub fn default_language_servers() -> HashMap<String, LanguageServerConfig> {
                     "uv.lock",
                     ".git",
                 ],
+            ),
+        ),
+        (
+            "blood".to_string(),
+            server(
+                "blood",
+                &["lsp"],
+                &[document("blood", BLOOD_EXTENSIONS)],
+                &["workspace.blood", "package.blood"],
             ),
         ),
         (

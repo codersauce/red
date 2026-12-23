@@ -140,6 +140,25 @@ first. You can then run `red plugin remove python-language` and `:languages relo
 Keep the pack installed if older Red versions share your configuration.
 Custom language packs and explicit settings still take precedence.
 
+## Blood
+
+Red includes highlighting, `//` comments, four-space indentation and
+syntax-aware selections for `.blood` files, including `package.blood` and
+`workspace.blood`. Open a file to use them. You don't need a language pack
+or a grammar approval.
+
+For hover, go-to-definition and diagnostics, install the
+[Blood toolchain](https://blood-lang.org/) and put `blood` on your `PATH`.
+Red starts `blood lsp` when you open a Blood file. If you install Blood while
+Red is running, restart Red so that it sees the new `PATH`. To use a different
+server, set `[languages.blood.lsp]`.
+
+Blood is pre-alpha and its syntax changes between releases. The
+`blood-language` pack can carry a newer grammar than your copy of Red. When
+that pack is installed, Red uses its grammar, queries and server settings
+instead of the built-in ones. Run `red plugin remove blood-language` to go
+back.
+
 ## Configure tabs and indentation
 
 Set options in `~/.config/red/config.toml`. Place global settings before any
@@ -358,7 +377,7 @@ startup.
 ## Navigate syntax-aware text objects
 
 Red bundles structural Tree-sitter queries for Rust, Markdown, JavaScript, JSX,
-TypeScript, TSX, JSON, TOML, YAML, Bash, Fish, PowerShell, Python, Lua, and HTML. Available
+TypeScript, TSX, JSON, TOML, YAML, Bash, Fish, PowerShell, Python, Blood, Lua, and HTML. Available
 objects depend on the language's query: not every language defines calls,
 functions, classes, comments, and parameters.
 

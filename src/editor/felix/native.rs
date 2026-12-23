@@ -285,7 +285,7 @@ pub(super) fn comment_tokens(language: Option<&str>) -> CommentTokens {
         "html" | "vue" | "markdown" => (None, &[("<!--", "-->")]),
         "php" => (Some("//"), &[("/**", "*/"), ("/*", "*/")]),
         "lua" => (Some("--"), &[("--[[", "--]]")]),
-        "zig" => (Some("//"), &[]),
+        "zig" | "blood" => (Some("//"), &[]),
         "powershell" => (Some("#"), &[("<#", "#>")]),
         _ => (None, &[]),
     }

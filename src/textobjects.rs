@@ -910,6 +910,7 @@ mod tests {
             "fish",
             "powershell",
             "python",
+            "blood",
             "lua",
             "html",
         ] {
@@ -1186,6 +1187,59 @@ mod tests {
                 buffer.text_in_range(selection.range).trim().lines().next(),
                 Some(expected)
             );
+        }
+    }
+
+    #[test]
+    fn blood_selects_functions_tests_parameters_and_calls() {
+        let buffer = Buffer::new(
+            Some("main.blood".into()),
+            "fn greet(name: str) -> str {\n    name\n}\ntest \"greets\" {\n    greet(\"Red\")\n}\n"
+                .into(),
+        );
+        let mut service = SyntaxTextObjectService::new(Arc::new(LanguageRegistry::bundled()));
+        for (line, column, kind, scope, expected) in [
+            (
+                1,
+                4,
+                SyntaxObjectKind::Function,
+                TextObjectScope::Inner,
+                "name",
+            ),
+            (
+                4,
+                0,
+                SyntaxObjectKind::Function,
+                TextObjectScope::Around,
+                "test \"greets\" {",
+            ),
+            (
+                0,
+                10,
+                SyntaxObjectKind::Parameter,
+                TextObjectScope::Inner,
+                "name: str",
+            ),
+            (
+                4,
+                5,
+                SyntaxObjectKind::Call,
+                TextObjectScope::Around,
+                "greet(\"Red\")",
+            ),
+        ] {
+            let selection = service
+                .select(
+                    &buffer,
+                    "blood",
+                    TextPosition::new(line, column),
+                    kind,
+                    scope,
+                )
+                .unwrap()
+                .unwrap();
+            let text = buffer.text_in_range(selection.range);
+            assert_eq!(text.trim().lines().next(), Some(expected));
         }
     }
 

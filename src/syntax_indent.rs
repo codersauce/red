@@ -594,7 +594,7 @@ mod tests {
         let source = include_str!("../tests/fixtures/indent/bundled.json");
         assert_eq!(
             check_fixture_text(source, Arc::new(LanguageRegistry::bundled())).unwrap(),
-            20
+            25
         );
     }
 
@@ -611,6 +611,7 @@ mod tests {
             "toml",
             "powershell",
             "python",
+            "blood",
             "bash",
             "fish",
             "lua",

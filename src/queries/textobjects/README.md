@@ -19,3 +19,4 @@ bundled fallbacks without reinstalling. Explicit package or user text-object
 queries always take precedence, and incompatible fallbacks leave highlighting
 and language-server routing available. `powershell.scm` is maintained directly
 by Red because the pinned upstream revision does not supply PowerShell objects.
+`blood.scm` is maintained by Red for the same reason.
