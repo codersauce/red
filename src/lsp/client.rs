@@ -745,6 +745,13 @@ impl RealLspClient {
         self.pending_diagnostics.clear();
     }
 
+    /// Gives up on every request without a response, for a client that is about
+    /// to be dropped. Their owners may be waiting, for example to save a file.
+    pub(crate) fn abandon_requests(&mut self) -> Vec<(i64, String)> {
+        self.fail_server("the language server was replaced");
+        std::mem::take(&mut self.failed_pending_requests)
+    }
+
     fn poll_process_failure(&mut self) -> Option<LspError> {
         let monitor = self.process_monitor.as_mut()?;
         if let Some(error) = monitor.stalled.take() {

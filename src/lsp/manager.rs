@@ -1075,6 +1075,17 @@ impl LspClient for LspManager {
                 if let Err(error) = client.shutdown().await {
                     log!("[lsp] could not shut down replaced client {key}: {error}");
                 }
+                for (id, method) in client.abandon_requests() {
+                    self.pending_outcomes.push_back((
+                        InboundMessage::RequestError {
+                            id,
+                            error: LspError::ProtocolError(
+                                "the language server was reloaded before it answered".to_string(),
+                            ),
+                        },
+                        Some(method),
+                    ));
+                }
             }
         }
         // Explicit language reload retries failed launches even after an in-place install.
@@ -2400,6 +2411,52 @@ mod tests {
         assert!(!manager.clients.contains_key(&key));
         assert!(!manager.document_clients.contains_key(&file));
         assert!(!manager.opened_documents.contains(&document_key(&document)));
+    }
+
+    #[tokio::test]
+    async fn reconfigure_reports_the_requests_a_replaced_server_left_unanswered() {
+        let root = std::env::current_dir().unwrap();
+        let rust = server("rust", &["rs"]);
+        let config = |server: LanguageServerConfig| LspConfig {
+            enabled: true,
+            format_on_save: false,
+            servers: HashMap::from([("rust".to_string(), server)]),
+            ..Default::default()
+        };
+        let mut manager = LspManager::new(config(rust.clone()));
+        let file = root.join("saving.rs").to_string_lossy().into_owned();
+        let key = client_key(&manager.resolve_document(&file).unwrap());
+        let (request_tx, _requests) = tokio::sync::mpsc::channel(8);
+        let (response_tx, response_rx) = tokio::sync::mpsc::channel(1);
+        drop(response_tx);
+        let mut client =
+            RealLspClient::with_test_channels(request_tx, response_rx, rust.clone(), root);
+        let id = client
+            .send_request("textDocument/formatting", serde_json::json!({}), false)
+            .await
+            .unwrap();
+        manager.clients.insert(key.clone(), client);
+        manager.document_clients.insert(file, vec![key]);
+
+        let mut replacement = rust;
+        replacement.command = "replacement-server".to_string();
+        manager.reconfigure(config(replacement)).await.unwrap();
+
+        let outcome = manager.recv_response().await.unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                Some((
+                    InboundMessage::RequestError {
+                        id: failed,
+                        error: LspError::ProtocolError(_),
+                    },
+                    Some(method),
+                )) if *failed == id && method == "textDocument/formatting"
+            ),
+            "{outcome:?}"
+        );
+        assert!(manager.recv_response().await.unwrap().is_none());
     }
 
     #[test]
