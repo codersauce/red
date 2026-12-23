@@ -16876,7 +16876,7 @@ impl Editor {
         }
     }
 
-    fn flush_command_history(&self) {
+    fn flush_command_history(&mut self) {
         let _history = perf::PerfSpan::start("command:history_flush");
         if let Err(error) = self.preferences.save() {
             log!("failed to save command history: {error}");
