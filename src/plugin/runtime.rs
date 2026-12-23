@@ -4926,8 +4926,14 @@ mod tests {
     async fn first_plugin_activation_does_not_clone_an_unused_teardown_policy() {
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin("existing", "pub fn activate() {}")
-            .await
+            .load_lua_at(
+                "existing",
+                "init.lua",
+                r#"
+local red = require("red")
+red.command { name = "Existing", run = function(ctx)  end }
+"#,
+            )
             .unwrap();
         let mut inner = runtime.inner.lock().unwrap();
 
@@ -4935,9 +4941,9 @@ mod tests {
 
         assert!(inner.host.staged_policy.is_some());
         assert!(inner.host.teardown_policy.is_none());
-        assert!(inner.host.policy.payload_schemas.contains_key("existing"));
+        assert!(inner.host.policy.commands.contains_key("Existing"));
         inner.host.rollback_reload();
-        assert!(inner.host.policy.payload_schemas.contains_key("existing"));
+        assert!(inner.host.policy.commands.contains_key("Existing"));
     }
 
     #[tokio::test]
@@ -4945,27 +4951,18 @@ mod tests {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "scratch_owner",
+                "init.lua",
                 r#"
-                    struct ScratchCommands { syntax: String, submit: String, cancel: String }
-                    pub fn activate() {
-                        red::request(
-                            "OpenScratchBuffer",
-                            opened,
-                            "[Prompt].txt",
-                            "draft",
-                            ScratchCommands {
-                                syntax: "gitcommit",
-                                submit: "SubmitPrompt",
-                                cancel: "CancelPrompt"
-                            }
-                        );
-                    }
-                    fn opened(event: Json) {}
-                "#,
+local red = require("red")
+red.lifecycle("activate", function(ctx)
+    ctx.buffers.scratch("[Prompt].txt", "draft", {
+        syntax = "gitcommit", submit = "SubmitPrompt", cancel = "CancelPrompt",
+    }, function() end)
+end)
+"#,
             )
-            .await
             .unwrap();
 
         match ACTION_DISPATCHER.recv_request() {
@@ -4992,23 +4989,23 @@ mod tests {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "preview_owner",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::request("OpenReadonlySplit", opened, Json {
-                            key: "before:src/main.rs",
-                            name: "[Git before] src/main.rs@HEAD",
-                            text: "fn main() {}\n",
-                            line: 2,
-                            syntax: "src/main.rs",
-                            side: "before"
-                        });
-                    }
-                    fn opened(event: Json) {}
-                "#,
+local red = require("red")
+red.lifecycle("activate", function(ctx)
+    ctx.buffers.readonly_split({
+        key = "before:src/main.rs",
+        name = "[Git before] src/main.rs@HEAD",
+        text = "fn main() {}\n",
+        line = 2,
+        syntax = "src/main.rs",
+        side = "before",
+    }, function() end)
+end)
+"#,
             )
-            .await
             .unwrap();
 
         match ACTION_DISPATCHER.recv_request() {
@@ -5033,23 +5030,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn husk_can_replace_text_panel_composer_history() {
+    async fn plugins_can_replace_text_panel_composer_history() {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "history_owner",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::execute(
-                            "SetTextPanelComposerHistory",
-                            "agent",
-                            ["newest", "older"]
-                        );
-                    }
-                "#,
+local red = require("red")
+red.lifecycle("activate", function(ctx)
+    ctx.ui.set_text_panel_composer_history("agent", { "newest", "older" })
+end)
+"#,
             )
-            .await
             .unwrap();
 
         match ACTION_DISPATCHER.recv_request() {
@@ -5999,19 +5993,28 @@ mod tests {
     async fn plugins_can_publish_a_native_tree_without_neotree() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime.load_plugin("outline", r#"
-            #[red::command(name = "Outline")]
-            fn outline() {
-                red::execute("UpdateTreePanel", "outline", TreePanelSpec {
-                    root: PanelRow { id: "symbols", kind: "directory", segments: [PanelSegment {text: "Symbols"}] },
-                    children: [TreePanelChildren {
-                        parent: "symbols",
-                        rows: [PanelRow { id: "fn:main", kind: "file", segments: [PanelSegment {text: "main"}] }],
-                    }],
-                    expanded: ["symbols"],
-                });
-            }
-        "#).await.unwrap();
+        runtime
+            .load_lua_at(
+                "outline",
+                "init.lua",
+                r#"
+local red = require("red")
+red.command {
+    name = "Outline",
+    run = function(ctx)
+        ctx.ui.update_tree_panel("outline", {
+            root = { id = "symbols", kind = "directory", segments = { { text = "Symbols" } } },
+            children = { {
+                parent = "symbols",
+                rows = { { id = "fn:main", kind = "file", segments = { { text = "main" } } } },
+            } },
+            expanded = { "symbols" },
+        })
+    end,
+}
+"#,
+            )
+            .unwrap();
         runtime.execute_command("Outline").await.unwrap();
         let PluginRequest::UpdateTreePanel { id, model } = ACTION_DISPATCHER.recv_request() else {
             panic!("expected a native tree update");
@@ -6458,26 +6461,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn executes_husk_command_through_host() {
+    async fn executes_plugin_command_through_host() {
         drain_requests();
 
         let source = r#"
-            pub fn activate() {
-                red::add_command("Hello", hello);
-            }
-
-            fn hello() {
-                red::execute("Print", "hello from husk");
-            }
-        "#;
+local red = require("red")
+red.command { name = "Hello", run = function(ctx) ctx.ui.message("hello from plugin") end }
+"#;
         let mut runtime = Runtime::new();
 
-        runtime.load_plugin("test", source).await.unwrap();
+        runtime.load_lua_at("test", "init.lua", source).unwrap();
         runtime.execute_command("Hello").await.unwrap();
 
         match ACTION_DISPATCHER.recv_request() {
             PluginRequest::Action(Action::Print(message)) => {
-                assert_eq!(message, "hello from husk");
+                assert_eq!(message, "hello from plugin");
             }
             _ => panic!("unexpected plugin request"),
         }
@@ -6514,22 +6512,23 @@ mod tests {
     #[tokio::test]
     async fn registered_commands_include_owner_and_discovery_metadata() {
         let source = r#"
-            pub fn activate() {
-                red::add_command("ProjectSearch", search, Json {
-                    title: "Search project",
-                    category: "Search",
-                    aliases: ["ripgrep"],
-                    scope: "global",
-                });
-                red::add_command("BufferPicker", buffers);
-            }
-
-            fn search() {}
-            fn buffers() {}
-        "#;
+local red = require("red")
+local function run() end
+red.command {
+    name = "ProjectSearch",
+    title = "Search project",
+    category = "Search",
+    aliases = { "ripgrep" },
+    scope = "global",
+    run = run,
+}
+red.command { name = "BufferPicker", run = run }
+"#;
         let mut runtime = Runtime::new();
 
-        runtime.load_plugin("navigation", source).await.unwrap();
+        runtime
+            .load_lua_at("navigation", "init.lua", source)
+            .unwrap();
 
         let commands = runtime.registered_commands();
         assert_eq!(
@@ -6559,26 +6558,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn command_arguments_dispatch_typed_payloads_and_keep_legacy_commands() {
+    async fn command_arguments_dispatch_invocations_and_keep_plain_commands() {
         drain_requests();
         let mut runtime = Runtime::new();
-        runtime.load_plugin("command_arguments", r#"
-            #[red::command(name = "Service", arguments = true,
-                completions = [["enable", "disable"], ["local", "workspace"]], scope = "global")]
-            fn service(command: CommandInvocation) {
-                red::execute("Print", format("{}|{}|{}", command.name, command.args.len(), command.raw_args));
-            }
-            fn imperative(command: CommandInvocation) {
-                red::execute("Print", command.args[0]);
-            }
-            fn legacy() { red::execute("Print", "legacy"); }
-            pub fn activate() {
-                red::add_command("Imperative", imperative,
-                    Json { arguments: true, completions: [["status"]] });
-                red::add_command("Legacy", legacy);
-                red::add_command("Service exact", legacy);
-            }
-        "#).await.unwrap();
+        runtime
+            .load_lua_at(
+                "command_arguments",
+                "init.lua",
+                r#"
+local red = require("red")
+red.command {
+    name = "Service",
+    arguments = true,
+    completions = { { "enable", "disable" }, { "local", "workspace" } },
+    scope = "global",
+    run = function(ctx, command)
+        ctx.ui.message(command.name .. "|" .. #command.args .. "|" .. command.raw_args)
+    end,
+}
+red.command {
+    name = "Status",
+    arguments = true,
+    completions = { { "status" } },
+    run = function(ctx, command) ctx.ui.message(command.args[1]) end,
+}
+red.command { name = "Plain", run = function(ctx) ctx.ui.message("plain") end }
+"#,
+            )
+            .unwrap();
         let commands = runtime.registered_commands();
         let service = commands
             .iter()
@@ -6599,9 +6606,8 @@ mod tests {
                 "Service  enable   workspace",
                 "Service|2|enable   workspace",
             ),
-            ("Imperative status", "status"),
-            ("Legacy", "legacy"),
-            ("Service exact", "legacy"),
+            ("Status status", "status"),
+            ("Plain", "plain"),
         ] {
             runtime.execute_command(input).await.unwrap();
             assert!(
@@ -6610,26 +6616,27 @@ mod tests {
                 "{input}"
             );
         }
-        assert!(runtime.execute_command("Legacy extra").await.is_err());
-        assert!(runtime.command_plugin("Legacy extra").is_none());
-        assert!(runtime.command_plugin("Legacy").is_some());
+        assert!(runtime.execute_command("Plain extra").await.is_err());
+        assert!(runtime.command_plugin("Plain extra").is_none());
+        assert!(runtime.command_plugin("Plain").is_some());
     }
 
     #[tokio::test]
     async fn command_arguments_reject_invalid_metadata_before_activation() {
         for source in [
-            r#"#[red::command(name = "Bad", arguments = true)] fn bad() {}"#,
-            r#"#[red::command(name = "Bad", completions = [["one"]])] fn bad() {}"#,
-            r#"#[red::command(name = "Bad", arguments = true, completions = [["two words"]])] fn bad(command: CommandInvocation) {}"#,
-            r#"pub fn activate() { red::add_command("Bad", bad, Json { arguments: true }); } fn bad() {}"#,
-            r#"pub fn activate() { red::add_command("Bad", bad, Json { arguments: true, completions: [[""]] }); } fn bad(command: CommandInvocation) {}"#,
-            r#"#[red::command(name = "Bad", arguments = true)] fn bad(value: i32) {}"#,
-        ] {
+            r#"name = "Bad", completions = { { "one" } }"#,
+            r#"name = "Bad", arguments = true, completions = { { "two words" } }"#,
+            r#"name = "Bad", arguments = true, completions = { { "" } }"#,
+            r#"name = "Bad", args = { value = "unknown" }"#,
+            r#"name = "Two words""#,
+            r#"title = "Missing name""#,
+        ]
+        .map(|spec| format!(r#"require("red").command {{ {spec}, run = function() end }}"#))
+        {
             let mut runtime = Runtime::new();
             assert!(
                 runtime
-                    .load_plugin("invalid_command_arguments", source)
-                    .await
+                    .load_lua_at("invalid_command_arguments", "init.lua", &source)
                     .is_err(),
                 "{source}"
             );
@@ -6638,33 +6645,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn annotated_commands_and_events_register_before_activation() {
+    async fn declared_commands_and_events_carry_metadata_and_run() {
         drain_requests();
         let source = r#"
-            pub fn activate() {
-                red::state_set("ready", true);
-            }
-
-            #[red::command(
-                name = "OpenSymbols",
-                title = "Open symbols",
-                category = "LSP",
-                description = "Browse document symbols",
-                aliases = ["outline", "symbols"],
-                scope = "global",
-            )]
-            fn open() {
-                red::execute("Print", "command");
-            }
-
-            #[red::on("editor:changed")]
-            #[red::on("timeout:callback")]
-            fn changed(event: Json) {
-                red::execute("Print", "event");
-            }
-        "#;
+local red = require("red")
+red.command {
+    name = "OpenSymbols",
+    title = "Open symbols",
+    category = "LSP",
+    description = "Browse document symbols",
+    aliases = { "outline", "symbols" },
+    scope = "global",
+    run = function(ctx) ctx.ui.message("command") end,
+}
+local function changed(ctx) ctx.ui.message("event") end
+red.on("editor:changed", changed)
+red.on("timeout:callback", changed)
+"#;
         let mut runtime = Runtime::new();
-        runtime.load_plugin("annotated", source).await.unwrap();
+        runtime
+            .load_lua_at("annotated", "init.lua", source)
+            .unwrap();
 
         assert_eq!(
             runtime.command_plugin("OpenSymbols").as_deref(),
@@ -6708,50 +6709,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn typed_state_configuration_lifecycle_and_hidden_commands_work_together() {
+    async fn state_configuration_lifecycle_and_hidden_commands_work_together() {
         drain_requests();
         let source = r#"
-            struct PluginState { count: i32 }
-
-            #[red::state]
-            fn initial_state() -> PluginState {
-                return PluginState { count: 1 };
-            }
-
-            #[red::lifecycle("activate")]
-            fn initialize() {
-                let state: PluginState = red::state();
-                state.count = 2;
-                red::state_set(state);
-                red::state_set("legacy", 5);
-            }
-
-            #[red::config("plugin_config")]
-            fn configured(event: Json) {
-                let state: PluginState = red::state();
-                red::state_patch(PluginState {
-                    count: state.count + event.value.increment,
-                });
-            }
-
-            #[red::command(name = "Internal", visible = false)]
-            fn inspect() {
-                let state: PluginState = red::state();
-                red::execute("Print", state.count + ":" + red::state("legacy"));
-            }
-
-            #[red::lifecycle("before_exit")]
-            fn capture(snapshot: Json) {
-                red::execute("Print", snapshot.label);
-            }
-
-            #[red::lifecycle("deactivate")]
-            fn shutdown() {
-                red::execute("Print", "shutdown");
-            }
-        "#;
+local red = require("red")
+red.lifecycle("activate", function(ctx)
+    ctx.state.count = 2
+    ctx.state.other = 5
+end)
+red.configure("plugin_config", function(ctx, event)
+    ctx.state.count = ctx.state.count + event.value.increment
+end)
+red.command {
+    name = "Internal",
+    visible = false,
+    run = function(ctx) ctx.ui.message(ctx.state.count .. ":" .. ctx.state.other) end,
+}
+red.lifecycle("before_exit", function(ctx, snapshot) ctx.ui.message(snapshot.label) end)
+red.lifecycle("deactivate", function(ctx) ctx.ui.message("shutdown") end)
+"#;
         let mut runtime = Runtime::new();
-        runtime.load_plugin("typed", source).await.unwrap();
+        runtime.load_lua_at("typed", "init.lua", source).unwrap();
 
         let request_id = match ACTION_DISPATCHER.recv_request() {
             PluginRequest::GetConfig { request_id, key } => {
@@ -7376,35 +7354,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn annotated_lifecycle_state_migration_preserves_reload_order() {
+    async fn lifecycle_state_migration_preserves_reload_order() {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "migration",
+                "init.lua",
                 r#"
-                    #[red::lifecycle("state_export")]
-                    fn save() -> Json { return "preserved"; }
-
-                    #[red::lifecycle("deactivate")]
-                    fn stop() { red::execute("Print", "old teardown"); }
-                "#,
+local red = require("red")
+red.lifecycle("state_export", function() return "preserved" end)
+red.lifecycle("deactivate", function(ctx) ctx.ui.message("old teardown") end)
+"#,
             )
-            .await
             .unwrap();
 
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "migration",
+                "init.lua",
                 r#"
-                    #[red::lifecycle("activate")]
-                    fn start() { red::execute("Print", "new activation"); }
-
-                    #[red::lifecycle("state_import")]
-                    fn restore(saved: Json) { red::execute("Print", saved); }
-                "#,
+local red = require("red")
+red.lifecycle("activate", function(ctx) ctx.ui.message("new activation") end)
+red.lifecycle("state_import", function(ctx, saved) ctx.ui.message(saved) end)
+"#,
             )
-            .await
             .unwrap();
 
         let messages = (0..3)
@@ -7417,35 +7391,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn annotated_command_collisions_preserve_the_existing_owner() {
+    async fn command_collisions_preserve_the_existing_owner() {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "first",
+                "init.lua",
                 r#"
-                    #[red::command(name = "Shared")]
-                    fn shared() { red::execute("Print", "first"); }
-                "#,
+local red = require("red")
+red.command { name = "Shared", run = function(ctx) ctx.ui.message("first") end }
+"#,
             )
-            .await
             .unwrap();
         let error = runtime
-            .load_plugin(
+            .load_lua_at(
                 "second",
+                "init.lua",
                 r#"
-                    #[red::command(name = "Shared")]
-                    fn shared() { red::execute("Print", "second"); }
-                    pub fn activate() { red::execute("Print", "leaked"); }
-                "#,
+local red = require("red")
+red.command { name = "Shared", run = function(ctx) ctx.ui.message("second") end }
+red.lifecycle("activate", function(ctx) ctx.ui.message("leaked") end)
+"#,
             )
-            .await
             .unwrap_err()
             .to_string();
-        assert!(
-            error.contains("already registered by plugin `first`"),
-            "{error}"
-        );
+        assert!(error.contains("already registered by first"), "{error}");
         assert!(ACTION_DISPATCHER.try_recv_request().is_none());
         assert_eq!(runtime.command_plugin("Shared").as_deref(), Some("first"));
         runtime.execute_command("Shared").await.unwrap();
@@ -7456,45 +7427,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_annotated_reload_preserves_previous_commands_and_events() {
+    async fn failed_reload_preserves_previous_commands_and_events() {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "annotated-reload",
+                "init.lua",
                 r#"
-                    struct StableEvent { label: Option<String> }
-                    #[red::command(name = "Stable")]
-                    fn stable() { red::execute("Print", "stable"); }
-                    #[red::on("editor:changed")]
-                    fn changed(event: StableEvent) {
-                        if let Some(label) = event.label {
-                            red::execute("Print", label);
-                        }
-                    }
-                "#,
+local red = require("red")
+red.command { name = "Stable", run = function(ctx) ctx.ui.message("stable") end }
+red.on("editor:changed", function(ctx, event) ctx.ui.message(event.label) end)
+"#,
             )
-            .await
             .unwrap();
 
         let error = runtime
-            .load_plugin(
+            .load_lua_at(
                 "annotated-reload",
+                "init.lua",
                 r#"
-                    struct ReplacementEvent { count: Option<i32> }
-                    #[red::command(name = "Leaked")]
-                    fn leaked() { red::execute("Print", "replacement"); }
-                    #[red::on("editor:changed")]
-                    fn changed(event: ReplacementEvent) {
-                        red::execute("Print", "replacement event");
-                    }
-                    pub fn activate() { red::execute("Print", 1 / 0); }
-                "#,
+local red = require("red")
+red.command { name = "Leaked", run = function(ctx) ctx.ui.message("replacement") end }
+red.on("editor:changed", function(ctx) ctx.ui.message("replacement event") end)
+red.lifecycle("activate", function() error("plugin failed") end)
+"#,
             )
-            .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("integer division by zero"), "{error}");
+        assert!(error.contains("plugin failed"), "{error}");
         assert!(ACTION_DISPATCHER.try_recv_request().is_none());
         assert_eq!(runtime.command_plugin("Leaked"), None);
         runtime.execute_command("Stable").await.unwrap();
@@ -7669,24 +7630,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn husk_can_drive_the_native_agent_bridge() {
+    async fn plugins_can_drive_the_native_agent_bridge() {
         drain_requests();
 
         let source = r#"
-            pub fn activate() {
-                red::add_command("AgentStart", start);
-                red::add_command("AgentAsk", ask);
-                red::add_command("AgentStop", stop);
-                red::add_command("AgentClose", close);
-            }
-
-            fn start() { red::execute("AgentNewSession", "/workspace"); }
-            fn ask() { red::execute("AgentPrompt", "session-1", "hello"); }
-            fn stop() { red::execute("AgentCancel", "session-1"); }
-            fn close() { red::execute("AgentCloseSession", "session-1"); }
-        "#;
+local red = require("red")
+red.command { name = "AgentStart", run = function(ctx) ctx.agent.new_session("/workspace") end }
+red.command { name = "AgentAsk", run = function(ctx) ctx.agent.prompt("session-1", "hello") end }
+red.command { name = "AgentStop", run = function(ctx) ctx.agent.cancel("session-1") end }
+red.command { name = "AgentClose", run = function(ctx) ctx.agent.close_session("session-1") end }
+"#;
         let mut runtime = Runtime::new();
-        runtime.load_plugin("test", source).await.unwrap();
+        runtime.load_lua_at("test", "init.lua", source).unwrap();
 
         runtime.execute_command("AgentStart").await.unwrap();
         core_settle(&mut runtime).await;
@@ -10525,21 +10480,20 @@ mod tests {
     async fn host_accepts_explicit_agent_context_and_exposes_context_requests() {
         drain_requests();
         let source = r#"
-            pub fn activate() {
-                red::add_command("Ask", ask);
-                red::add_command("Context", context);
-            }
-            fn ask() {
-                red::execute("AgentPromptWithContext", "session-1", "explain", Json {
-                    uri: "file:///workspace/main.rs",
-                    text: "fn main() {}",
-                });
-            }
-            fn context() { red::request("GetAgentContext", loaded); }
-            fn loaded(result: Json) {}
-        "#;
+local red = require("red")
+red.command {
+    name = "Ask",
+    run = function(ctx)
+        ctx.agent.prompt_with_context("session-1", "explain", {
+            uri = "file:///workspace/main.rs",
+            text = "fn main() {}",
+        })
+    end,
+}
+red.command { name = "Context", run = function(ctx) ctx.agent.context() end }
+"#;
         let mut runtime = Runtime::new();
-        runtime.load_plugin("test", source).await.unwrap();
+        runtime.load_lua_at("test", "init.lua", source).unwrap();
 
         runtime.execute_command("Ask").await.unwrap();
         assert!(matches!(
@@ -11787,34 +11741,30 @@ mod tests {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "owner",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::add_command("OpenComposer", open);
-                        red::on("composer:submitted:919", submitted);
-                    }
-                    fn open() {
-                        red::execute("OpenAgentComposer", "Private prompt", 919, "draft", ["recent"]);
-                    }
-                    fn submitted(prompt: Json) {
-                        red::execute("Print", "owner:" + red::string(prompt, ""));
-                    }
-                "#,
+local red = require("red")
+red.command {
+    name = "OpenComposer",
+    run = function(ctx)
+        ctx.ui.open_agent_composer("Private prompt", 919, "draft", { "recent" })
+    end,
+}
+red.on("composer:submitted:919", function(ctx, prompt) ctx.ui.message("owner:" .. prompt) end)
+"#,
             )
-            .await
             .unwrap();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "observer",
+                "init.lua",
                 r#"
-                    pub fn activate() { red::on("composer:submitted:919", submitted); }
-                    fn submitted(prompt: Json) {
-                        red::execute("Print", "observer:" + red::string(prompt, ""));
-                    }
-                "#,
+local red = require("red")
+red.on("composer:submitted:919", function(ctx, prompt) ctx.ui.message("observer:" .. prompt) end)
+"#,
             )
-            .await
             .unwrap();
 
         runtime.execute_command("OpenComposer").await.unwrap();
@@ -13107,27 +13057,29 @@ mod tests {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "stateful",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::state_set("value", "preserved");
-                    }
-                    fn state_export() -> Json { return red::state("value"); }
-                "#,
+local red = require("red")
+red.lifecycle("activate", function(ctx) ctx.state.value = "preserved" end)
+red.lifecycle("state_export", function(ctx) return ctx.state.value end)
+"#,
             )
-            .await
             .unwrap();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "stateful",
+                "init.lua",
                 r#"
-                    pub fn activate() { red::add_command("Migrated", show); }
-                    fn state_import(saved: Json) { red::state_set("value", saved); }
-                    fn show() { red::execute("Print", red::string(red::state("value"), "missing")); }
-                "#,
+local red = require("red")
+red.lifecycle("state_import", function(ctx, saved) ctx.state.value = saved end)
+red.command {
+    name = "Migrated",
+    run = function(ctx) ctx.ui.message(ctx.state.value or "missing") end,
+}
+"#,
             )
-            .await
             .unwrap();
 
         runtime.execute_command("Migrated").await.unwrap();
@@ -13142,25 +13094,26 @@ mod tests {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "reload",
+                "init.lua",
                 r#"
-            pub fn activate(){}
-            fn deactivate(){red::request("GetConfig",old,"cwd");}
-            fn old(value:Json){}
-        "#,
+local red = require("red")
+red.lifecycle("deactivate", function(ctx) ctx.config.read("cwd", function() end) end)
+"#,
             )
-            .await
             .unwrap();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "reload",
+                "init.lua",
                 r#"
-            pub fn activate(){red::request("GetConfig",new_callback,"cwd");}
-            fn new_callback(value:Json){red::execute("Print","new generation");}
-        "#,
+local red = require("red")
+red.lifecycle("activate", function(ctx)
+    ctx.config.read("cwd", function() ctx.ui.message("new generation") end)
+end)
+"#,
             )
-            .await
             .unwrap();
         let next = || match ACTION_DISPATCHER.try_recv_request().unwrap() {
             PluginRequest::GetConfig { request_id, .. } => request_id,
@@ -13186,34 +13139,30 @@ mod tests {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "reload-order",
+                "init.lua",
                 r#"
-                    pub fn activate() { red::state_set("value", "preserved"); }
-                    fn state_export() -> Json { return red::state("value"); }
-                    fn deactivate() { red::execute("ClosePanel", "shared-panel"); }
-                "#,
+local red = require("red")
+red.lifecycle("activate", function(ctx) ctx.state.value = "preserved" end)
+red.lifecycle("state_export", function(ctx) return ctx.state.value end)
+red.lifecycle("deactivate", function(ctx) ctx.ui.close_panel("shared-panel") end)
+"#,
             )
-            .await
             .unwrap();
 
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "reload-order",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::execute("CreatePanel", "shared-panel", PanelConfig {
-                            side: "right",
-                            width: 32,
-                            title: "Replacement",
-                        });
-                    }
-                    fn state_import(saved: Json) {
-                        red::execute("Print", "import:" + red::string(saved, "missing"));
-                    }
-                "#,
+local red = require("red")
+red.lifecycle("activate", function(ctx)
+    ctx.ui.create_panel("shared-panel", { side = "right", width = 32, title = "Replacement" })
+end)
+red.lifecycle("state_import", function(ctx, saved) ctx.ui.message("import:" .. saved) end)
+"#,
             )
-            .await
             .unwrap();
 
         assert!(matches!(
@@ -13233,50 +13182,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_teardown_discards_replacement_effects_and_keeps_the_previous_plugin() {
+    async fn failed_teardown_does_not_block_the_replacement() {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "reload-teardown-error",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::state_set("value", "stable");
-                        red::add_command("Stable", run);
-                    }
-                    fn run() { red::execute("Print", red::string(red::state("value"), "missing")); }
-                    fn deactivate() {
-                        red::state_set("value", "teardown-mutated");
-                        red::execute("ClosePanel", "shared-panel");
-                        red::execute("Print", 1 / 0);
-                    }
-                "#,
+local red = require("red")
+red.lifecycle("activate", function(ctx) ctx.state.value = "stable" end)
+red.command { name = "Stable", run = function(ctx) ctx.ui.message(ctx.state.value) end }
+red.lifecycle("deactivate", function() error("plugin failed") end)
+"#,
             )
-            .await
             .unwrap();
 
-        let error = runtime
-            .load_plugin(
+        runtime
+            .load_lua_at(
                 "reload-teardown-error",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::execute("CreatePanel", "shared-panel", PanelConfig {
-                            side: "right",
-                            width: 32,
-                        });
-                    }
-                "#,
+local red = require("red")
+red.command { name = "Replaced", run = function(ctx) ctx.ui.message("replaced") end }
+"#,
             )
-            .await
-            .unwrap_err()
-            .to_string();
+            .unwrap();
 
-        assert!(error.contains("integer division by zero"));
         assert!(ACTION_DISPATCHER.try_recv_request().is_none());
-        runtime.execute_command("Stable").await.unwrap();
+        assert_eq!(runtime.command_plugin("Stable"), None);
+        runtime.execute_command("Replaced").await.unwrap();
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
-            PluginRequest::Action(Action::Print(message)) if message == "stable"
+            PluginRequest::Action(Action::Print(message)) if message == "replaced"
         ));
     }
 
@@ -13285,32 +13223,27 @@ mod tests {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "reload-export-error",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::state_set("value", "stable");
-                        red::add_command("Stable", run);
-                    }
-                    fn run() { red::execute("Print", red::string(red::state("value"), "missing")); }
-                    fn state_export() -> Json {
-                        red::state_set("value", "export-mutated");
-                        red::execute("ClosePanel", "shared-panel");
-                        red::execute("Print", 1 / 0);
-                        return red::state("value");
-                    }
-                "#,
+local red = require("red")
+red.lifecycle("activate", function(ctx) ctx.state.value = "stable" end)
+red.command { name = "Stable", run = function(ctx) ctx.ui.message(ctx.state.value) end }
+red.lifecycle("state_export", function(ctx)
+    ctx.ui.close_panel("shared-panel")
+    error("plugin failed")
+end)
+"#,
             )
-            .await
             .unwrap();
 
         let error = runtime
-            .load_plugin("reload-export-error", "pub fn activate() {}")
-            .await
+            .load_lua_at("reload-export-error", "init.lua", "")
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("integer division by zero"));
+        assert!(error.contains("plugin failed"));
         assert!(ACTION_DISPATCHER.try_recv_request().is_none());
         runtime.execute_command("Stable").await.unwrap();
         assert!(matches!(
@@ -13326,25 +13259,24 @@ mod tests {
         let timeout_count = runtime.pending_timeout_count();
 
         let error = runtime
-            .load_plugin(
+            .load_lua_at(
                 "initial-activation-error",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::add_command("Leaked", run);
-                        red::execute("Print", "must not leak");
-                        red::request("GetConfig", loaded, "cwd");
-                        red::execute("SetTimeout", 0);
-                        red::execute("Print", 1 / 0);
-                    }
-                    fn run() {}
-                    fn loaded(event: Json) {}
-                "#,
+local red = require("red")
+red.command { name = "Leaked", run = function(ctx)  end }
+red.lifecycle("activate", function(ctx)
+    ctx.ui.message("must not leak")
+    ctx.config.read("cwd", function() end)
+    ctx.time.set_timeout(0)
+    error("plugin failed")
+end)
+"#,
             )
-            .await
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("integer division by zero"));
+        assert!(error.contains("plugin failed"));
         assert_eq!(runtime.command_plugin("Leaked"), None);
         assert!(ACTION_DISPATCHER.try_recv_request().is_none());
         assert_eq!(runtime.pending_timeout_count(), timeout_count);
@@ -13356,33 +13288,33 @@ mod tests {
         let mut runtime = Runtime::new();
         let timeout_count = runtime.pending_timeout_count();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "transactional",
+                "init.lua",
                 r#"
-                    pub fn activate() { red::add_command("Stable", run); }
-                    fn run() { red::execute("Print", "stable"); }
-                "#,
+local red = require("red")
+red.command { name = "Stable", run = function(ctx) ctx.ui.message("stable") end }
+"#,
             )
-            .await
             .unwrap();
 
         let error = runtime
-            .load_plugin(
+            .load_lua_at(
                 "transactional",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::execute("Print", "must not leak");
-                        red::request("GetConfig", loaded, "cwd");
-                        red::execute("SetTimeout", 0);
-                        red::execute("Print", 1 / 0);
-                    }
-                    fn loaded(event: Json) {}
-                "#,
+local red = require("red")
+red.lifecycle("activate", function(ctx)
+    ctx.ui.message("must not leak")
+    ctx.config.read("cwd", function() end)
+    ctx.time.set_timeout(0)
+    error("plugin failed")
+end)
+"#,
             )
-            .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("integer division by zero"));
+        assert!(error.contains("plugin failed"));
         assert!(ACTION_DISPATCHER.try_recv_request().is_none());
         assert_eq!(runtime.pending_timeout_count(), timeout_count);
 
@@ -13405,23 +13337,19 @@ mod tests {
             },
         )]));
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "transactional-process",
+                "init.lua",
                 r#"
-                    pub fn activate() { red::add_command("Start", start); }
-                    fn start() {
-                        let id = red::execute("SpawnProcess", Process {
-                            command: "/bin/sleep",
-                            args: ["30"],
-                        });
-                        red::state_set("process_id", id);
-                    }
-                    fn deactivate() {
-                        red::execute("KillProcess", red::state("process_id"));
-                    }
-                "#,
+local red = require("red")
+red.command {
+    name = "Start",
+    run = function(ctx)
+        ctx.state.process = ctx.process.spawn { command = "/bin/sleep", args = { "30" } }
+    end,
+}
+"#,
             )
-            .await
             .unwrap();
         runtime.execute_command("Start").await.unwrap();
         assert_eq!(
@@ -13436,12 +13364,18 @@ mod tests {
         );
 
         let error = runtime
-            .load_plugin("transactional-process", "pub fn activate() {}")
-            .await
+            .load_lua_at(
+                "transactional-process",
+                "init.lua",
+                r#"
+local red = require("red")
+red.lifecycle("activate", function() error("plugin failed") end)
+"#,
+            )
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("KillProcess is not allowed"));
+        assert!(error.contains("plugin failed"));
         assert_eq!(
             runtime
                 .inner
@@ -13466,23 +13400,23 @@ mod tests {
             },
         )]));
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "quarantined-process",
+                "init.lua",
                 r#"
-                    pub fn activate() { red::add_command("Start", start); }
-                    fn start() {
-                        red::execute("SpawnProcess", Process {
-                            command: "/bin/sleep",
-                            args: ["30"],
-                        });
-                    }
-                    fn deactivate() {
-                        red::execute("AgentCloseSession", "session-1");
-                        red::execute("Print", 1 / 0);
-                    }
-                "#,
+local red = require("red")
+red.command {
+    name = "Start",
+    run = function(ctx)
+        ctx.state.process = ctx.process.spawn { command = "/bin/sleep", args = { "30" } }
+    end,
+}
+red.lifecycle("deactivate", function(ctx)
+    ctx.agent.close_session("session-1")
+    error("plugin failed")
+end)
+"#,
             )
-            .await
             .unwrap();
         runtime.execute_command("Start").await.unwrap();
         assert_eq!(
@@ -13501,7 +13435,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("integer division by zero"));
+        assert!(error.contains("plugin failed"));
         assert_eq!(runtime.command_plugin("Start"), None);
         assert_eq!(
             runtime
@@ -13521,23 +13455,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn husk_can_request_correlated_buffer_text() {
+    async fn plugins_can_request_correlated_buffer_text() {
         drain_requests();
 
         let source = r#"
-            pub fn activate() {
-                red::add_command("Read", read);
-            }
-
-            fn loaded(event: Json) {}
-
-            fn read() {
-                red::request("GetBufferText", loaded, 2, 7);
-            }
-        "#;
+local red = require("red")
+red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
+"#;
         let mut runtime = Runtime::new();
 
-        runtime.load_plugin("test", source).await.unwrap();
+        runtime.load_lua_at("test", "init.lua", source).unwrap();
         runtime.execute_command("Read").await.unwrap();
 
         match ACTION_DISPATCHER.recv_request() {
@@ -13592,7 +13519,7 @@ mod tests {
         fs::write(&policy, manifest).unwrap();
         let manager = PluginPackageManager::new(directory.path().join("config"));
         manager.install_path(&script).await.unwrap();
-        let (id, path) = manager.enabled_husk_plugins().unwrap().pop().unwrap();
+        let (id, path) = manager.enabled_script_plugins().unwrap().pop().unwrap();
         let mut registry = PluginRegistry::new();
         registry.add(id.as_str(), path.to_str().unwrap());
         let mut runtime = Runtime::new();
@@ -19749,7 +19676,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn neotree_search_virtualizes_deep_results_without_husk_rendering() {
+    async fn neotree_search_virtualizes_deep_results_natively() {
         drain_requests();
         let root = tempfile::tempdir().unwrap();
         for index in 0..80 {
@@ -20943,29 +20870,27 @@ mod tests {
         let source = |command: &str, prefix: &str| {
             format!(
                 r#"
-                    pub fn activate() {{ red::add_command("{command}", open); }}
-                    fn open() {{
-                        red::execute("OpenPicker", "Items", [
-                            PickerItem {{ id: "one", label: "One", data: Json {{}} }},
-                        ], PickerOptions {{}}, PickerHandlers {{
-                            selected: selected,
-                        }});
-                    }}
-                    fn selected(item: PickerItem) {{
-                        red::execute("Print", "{prefix}:" + item.id);
-                    }}
-                "#
+local red = require("red")
+red.command {{
+    name = "{command}",
+    run = function(ctx)
+        ctx.ui.picker {{
+            title = "Items",
+            items = {{ {{ id = "one", label = "One" }} }},
+            selected = function(item) ctx.ui.message("{prefix}:" .. item.id) end,
+        }}
+    end,
+}}
+"#
             )
         };
 
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin("first", &source("FirstPicker", "first"))
-            .await
+            .load_lua_at("first", "init.lua", &source("FirstPicker", "first"))
             .unwrap();
         runtime
-            .load_plugin("second", &source("SecondPicker", "second"))
-            .await
+            .load_lua_at("second", "init.lua", &source("SecondPicker", "second"))
             .unwrap();
 
         runtime.execute_command("FirstPicker").await.unwrap();
@@ -21007,21 +20932,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn callback_composers_are_typed_one_shot_and_cleaned_up() {
+    async fn callback_composers_are_one_shot_and_cleaned_up() {
         drain_requests();
         let source = r#"
-            pub fn activate() { red::add_command("ScopedComposer", open); }
-            fn open() {
-                red::execute("OpenComposer", "Prompt", "draft", ["recent"], ComposerHandlers {
-                    submitted: submitted,
-                    cancelled: cancelled,
-                });
-            }
-            fn submitted(prompt: String) { red::execute("Print", "submitted:" + prompt); }
-            fn cancelled(event: ComposerCancelled) { red::execute("Print", "cancelled"); }
-        "#;
+local red = require("red")
+red.command {
+    name = "ScopedComposer",
+    run = function(ctx)
+        ctx.ui.open_composer("Prompt", "draft", { "recent" }, {
+            submitted = function(prompt) ctx.ui.message("submitted:" .. prompt) end,
+            cancelled = function() ctx.ui.message("cancelled") end,
+        })
+    end,
+}
+"#;
         let mut runtime = Runtime::new();
-        runtime.load_plugin("owner", source).await.unwrap();
+        runtime.load_lua_at("owner", "init.lua", source).unwrap();
 
         runtime.execute_command("ScopedComposer").await.unwrap();
         let submitted_handle = match ACTION_DISPATCHER.recv_request() {
@@ -21115,16 +21041,21 @@ mod tests {
     #[tokio::test]
     async fn a_retained_picker_closure_survives_only_a_failed_reload() {
         let source = r#"
-            pub fn activate(){
-                let label="original";
-                red::add_command("Pick", || {
-                    red::execute("OpenPicker","Items",[PickerItem { id:"row",label:"Row",data:Json {} }],
-                        PickerOptions {}, PickerHandlers{cancelled: |event:PickerCancelled| { red::execute("Print",label); }});
-                });
-            }
-        "#;
+local red = require("red")
+local label = "original"
+red.command {
+    name = "Pick",
+    run = function(ctx)
+        ctx.ui.picker {
+            title = "Items",
+            items = { { id = "row", label = "Row" } },
+            cancelled = function() ctx.ui.message(label) end,
+        }
+    end,
+}
+"#;
         let mut runtime = Runtime::new();
-        runtime.load_plugin("owner", source).await.unwrap();
+        runtime.load_lua_at("owner", "init.lua", source).unwrap();
         for succeeds in [false, true] {
             runtime.execute_command("Pick").await.unwrap();
             let Some(PluginRequest::OpenCallbackPicker { handle, .. }) = runtime.try_recv_request()
@@ -21134,12 +21065,25 @@ mod tests {
             let replacement = if succeeds {
                 source
             } else {
-                r#"pub fn activate(){red::execute("Print","partial");let fail=1/0;}"#
+                r#"
+require("red").lifecycle("activate", function(ctx)
+    ctx.ui.message("partial")
+    error("plugin failed")
+end)
+"#
             };
             assert_eq!(
-                runtime.load_plugin("owner", replacement).await.is_ok(),
+                runtime
+                    .load_lua_at("owner", "init.lua", replacement)
+                    .is_ok(),
                 succeeds
             );
+            if succeeds {
+                assert!(matches!(
+                    runtime.try_recv_request(),
+                    Some(PluginRequest::ClosePicker { id }) if id == handle.get()
+                ));
+            }
             assert!(runtime.try_recv_request().is_none());
             assert_eq!(
                 runtime
@@ -21159,18 +21103,20 @@ mod tests {
     async fn callback_picker_handles_from_an_old_plugin_generation_are_stale() {
         drain_requests();
         let source = r#"
-            pub fn activate() { red::add_command("OpenGenerationPicker", open); }
-            fn open() {
-                red::execute("OpenPicker", "Items", [
-                    PickerItem { id: "one", label: "One", data: Json {} },
-                ], PickerOptions {}, PickerHandlers { cancelled: cancelled });
-            }
-            fn cancelled(event: PickerCancelled) {
-                red::execute("Print", "cancelled");
-            }
-        "#;
+local red = require("red")
+red.command {
+    name = "OpenGenerationPicker",
+    run = function(ctx)
+        ctx.ui.picker {
+            title = "Items",
+            items = { { id = "one", label = "One" } },
+            cancelled = function() ctx.ui.message("cancelled") end,
+        }
+    end,
+}
+"#;
         let mut runtime = Runtime::new();
-        runtime.load_plugin("owner", source).await.unwrap();
+        runtime.load_lua_at("owner", "init.lua", source).unwrap();
         runtime
             .execute_command("OpenGenerationPicker")
             .await
@@ -21180,7 +21126,11 @@ mod tests {
             _ => panic!("expected callback picker"),
         };
 
-        runtime.load_plugin("owner", source).await.unwrap();
+        runtime.load_lua_at("owner", "init.lua", source).unwrap();
+        assert!(matches!(
+            ACTION_DISPATCHER.recv_request(),
+            PluginRequest::ClosePicker { id } if id == stale_handle.get()
+        ));
         assert!(!runtime
             .notify_picker(stale_handle, PickerCallback::Cancelled)
             .unwrap());
@@ -21192,21 +21142,24 @@ mod tests {
         drain_requests();
         let mut runtime = Runtime::new();
         let error = runtime
-            .load_plugin(
+            .load_lua_at(
                 "invalid-picker",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::execute("OpenPicker", "Items", [
-                            PickerItem { id: "one", label: "One", data: Json {} },
-                        ], PickerOptions {}, PickerHandlers { selected: "not a callback" });
-                    }
-                "#,
+local red = require("red")
+red.lifecycle("activate", function(ctx)
+    ctx.ui.picker {
+        title = "Items",
+        items = { { id = "one", label = "One" } },
+        selected = "not a callback",
+    }
+end)
+"#,
             )
-            .await
             .unwrap_err()
             .to_string();
 
-        assert!(error.contains("handler `selected` must be a function callback"));
+        assert!(error.contains("to function"));
         assert!(ACTION_DISPATCHER.try_recv_request().is_none());
     }
 
@@ -21215,19 +21168,23 @@ mod tests {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "failing-picker",
+                "init.lua",
                 r#"
-                    pub fn activate() { red::add_command("FailingPicker", open); }
-                    fn open() {
-                        red::execute("OpenPicker", "Items", [
-                            PickerItem { id: "one", label: "One", data: Json {} },
-                        ], PickerOptions {}, PickerHandlers { selected: selected });
-                    }
-                    fn selected(item: PickerItem) { let value = 1 / 0; }
-                "#,
+local red = require("red")
+red.command {
+    name = "FailingPicker",
+    run = function(ctx)
+        ctx.ui.picker {
+            title = "Items",
+            items = { { id = "one", label = "One" } },
+            selected = function() error("plugin failed") end,
+        }
+    end,
+}
+"#,
             )
-            .await
             .unwrap();
         runtime.execute_command("FailingPicker").await.unwrap();
         let (handle, item) = match ACTION_DISPATCHER.recv_request() {
@@ -22012,19 +21969,21 @@ mod tests {
         drain_requests();
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_lua_at(
                 "reader",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::add_command("ReadAll", read_all);
-                        red::add_command("Ping", ping);
-                    }
-                    fn read_all() { red::request("GetBufferText", loaded); }
-                    fn loaded(payload: Json) { red::execute("Print", "loaded"); }
-                    fn ping() { red::execute("Print", "pong"); }
-                "#,
+local red = require("red")
+red.command {
+    name = "ReadAll",
+    run = function(ctx)
+        local text, err = ctx.buffers.text()
+        ctx.ui.message(text and "loaded" or err.code)
+    end,
+}
+red.command { name = "Ping", run = function(ctx) ctx.ui.message("pong") end }
+"#,
             )
-            .await
             .unwrap();
         runtime.execute_command("ReadAll").await.unwrap();
         let request_id = match ACTION_DISPATCHER.recv_request() {
@@ -22052,6 +22011,11 @@ mod tests {
             }
             _ => panic!("expected the dropped result to be reported"),
         }
+        // The waiting command resumes with an error it can handle.
+        assert!(matches!(
+            ACTION_DISPATCHER.recv_request(),
+            PluginRequest::Action(Action::Print(message)) if message == "result_too_large"
+        ));
         assert!(ACTION_DISPATCHER.try_recv_request().is_none());
         assert_eq!(runtime.request_plugin(request_id), None);
 

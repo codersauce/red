@@ -811,17 +811,17 @@ mod tests {
         let mut h = Harness::new("value\n");
         while ACTION_DISPATCHER.try_recv_request().is_some() {}
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("observer.hk");
-        std::fs::write(&path, r#"
-            pub fn activate() {
-                red::on("mode:changed", mode_changed);
-                red::on("buffer:changed", buffer_changed);
-                red::on("test:barrier", barrier);
-            }
-            fn mode_changed(event: Json) { red::execute("Print", "mode:" + red::string(event.to, "")); }
-            fn buffer_changed(event: Json) { red::execute("Print", "buffer"); }
-            fn barrier(event: Json) { red::execute("Print", "barrier"); }
-        "#).unwrap();
+        let path = directory.path().join("observer.lua");
+        std::fs::write(
+            &path,
+            r#"
+local red = require("red")
+red.on("mode:changed", function(ctx, event) ctx.ui.message("mode:" .. event.to) end)
+red.on("buffer:changed", function(ctx, event) ctx.ui.message("buffer") end)
+red.on("test:barrier", function(ctx, event) ctx.ui.message("barrier") end)
+"#,
+        )
+        .unwrap();
         h.editor
             .plugin_registry
             .add("observer", path.to_str().unwrap());

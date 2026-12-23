@@ -34575,15 +34575,18 @@ builtin = "rust"
         let mut buffer = RenderBuffer::new(80, 12, &Style::default());
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_plugin_at(
                 "argument_completion",
+                "init.lua",
                 r#"
-            #[red::command(name = "Service", arguments = true,
-                completions = [["enable", "disable"], ["local", "workspace"]])]
-            fn service(command: CommandInvocation) {
-                red::execute("Print", format("received: {}", command.raw_args));
-            }
-        "#,
+local red = require("red")
+red.command {
+    name = "Service",
+    arguments = true,
+    completions = { { "enable", "disable" }, { "local", "workspace" } },
+    run = function(ctx, command) ctx.ui.message("received: " .. command.raw_args) end,
+}
+"#,
             )
             .await
             .unwrap();
@@ -34626,17 +34629,14 @@ builtin = "rust"
             RenderBuffer::new(/*width*/ 80, /*height*/ 10, &Style::default());
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_plugin_at(
                 "command_completion",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::add_command("Agent", agent);
-                        red::add_command("AgentInspect", inspect);
-                    }
-
-                    fn agent() {}
-                    fn inspect() {}
-                "#,
+local red = require("red")
+red.command { name = "Agent", run = function() end }
+red.command { name = "AgentInspect", run = function() end }
+"#,
             )
             .await
             .unwrap();
@@ -34685,22 +34685,20 @@ builtin = "rust"
             RenderBuffer::new(/*width*/ 80, /*height*/ 10, &Style::default());
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_plugin_at(
                 "colon_commands",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::add_command("ExampleCommand", example);
-                        red::add_command("wrap", shadow_builtin);
-                    }
-
-                    fn example() {
-                        red::execute("Print", "hello from colon plugin");
-                    }
-
-                    fn shadow_builtin() {
-                        red::execute("Print", "plugin shadowed built-in");
-                    }
-                "#,
+local red = require("red")
+red.command {
+    name = "ExampleCommand",
+    run = function(ctx) ctx.ui.message("hello from colon plugin") end,
+}
+red.command {
+    name = "wrap",
+    run = function(ctx) ctx.ui.message("plugin shadowed built-in") end,
+}
+"#,
             )
             .await
             .unwrap();
@@ -35309,22 +35307,20 @@ builtin = "rust"
             RenderBuffer::new(/*width*/ 140, /*height*/ 16, &Style::default());
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_plugin_at(
                 "project_search",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::add_command("ProjectSearch", search, Json {
-                            title: "Search project",
-                            category: "Search",
-                            description: "Find text across the workspace",
-                            aliases: ["ripgrep"],
-                        });
-                    }
-
-                    fn search() {
-                        red::execute("Print", "project search ran");
-                    }
-                "#,
+local red = require("red")
+red.command {
+    name = "ProjectSearch",
+    title = "Search project",
+    category = "Search",
+    description = "Find text across the workspace",
+    aliases = { "ripgrep" },
+    run = function(ctx) ctx.ui.message("project search ran") end,
+}
+"#,
             )
             .await
             .unwrap();
@@ -35604,27 +35600,19 @@ builtin = "rust"
             editor.test_disable_terminal_output();
             let mut buffer = RenderBuffer::new(40, 8, &Style::default());
             let mut runtime = Runtime::new();
-            let request = range.map_or_else(
-                || "red::request(\"GetBufferText\", loaded);".to_string(),
-                |(start, end)| format!("red::request(\"GetBufferText\", loaded, {start}, {end});"),
-            );
+            let range = range.map_or_else(String::new, |(start, end)| format!("{start}, {end}"));
             runtime
-                .load_plugin(
+                .load_plugin_at(
                     "buffer_reader",
+                    "init.lua",
                     &format!(
                         r#"
-                            pub fn activate() {{
-                                red::add_command("Read", read);
-                            }}
-
-                            fn loaded(event: Json) {{
-                                red::execute("Print", red::string(event.text, "missing"));
-                            }}
-
-                            fn read() {{
-                                {request}
-                            }}
-                        "#
+local red = require("red")
+red.command {{
+    name = "Read",
+    run = function(ctx) ctx.ui.message(ctx.buffers.text({range}).text) end,
+}}
+"#
                     ),
                 )
                 .await
@@ -36624,24 +36612,16 @@ builtin = "rust"
             RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_plugin_at(
                 "progress-recorder",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::state_set("trace", "");
-                        red::on("lsp:progress", progress);
-                    }
-
-                    fn progress(event: Json) {
-                        let trace = red::string(red::state("trace"), "")
-                            + red::string(event.value.kind, "")
-                            + ":"
-                            + red::string(event.value.message, "")
-                            + ",";
-                        red::state_set("trace", trace);
-                        red::execute("Print", trace);
-                    }
-                "#,
+local trace = ""
+require("red").on("lsp:progress", function(ctx, event)
+    trace = trace .. event.value.kind .. ":" .. event.value.message .. ","
+    ctx.ui.message(trace)
+end)
+"#,
             )
             .await
             .unwrap();
@@ -36724,34 +36704,18 @@ builtin = "rust"
     async fn finished_agent_task_drains_all_buffered_events_before_session_loss() {
         drain_plugin_requests();
         let plugin_root = tempfile::tempdir().unwrap();
-        let plugin = plugin_root.path().join("agent-event-recorder.hk");
+        let plugin = plugin_root.path().join("agent-event-recorder.lua");
         std::fs::write(
             &plugin,
             r#"
-                pub fn activate() {
-                    red::state_set("trace", "");
-                    red::on("agent:update", update);
-                    red::on("agent:completed", completed);
-                    red::on("agent:session_lost", lost);
-                }
-
-                fn update(event: Json) {
-                    red::state_set("trace", red::string(red::state("trace"), "") + red::string(event.text, "") + ",");
-                }
-
-                fn completed(event: Json) {
-                    red::state_set("trace", red::string(red::state("trace"), "") + "completed,");
-                }
-
-                fn lost(event: Json) {
-                    red::execute(
-                        "Print",
-                        red::string(red::state("trace"), "")
-                            + "lost:"
-                            + red::string(event.message, "missing failure detail")
-                    );
-                }
-            "#,
+local red = require("red")
+local trace = ""
+red.on("agent:update", function(ctx, event) trace = trace .. event.text .. "," end)
+red.on("agent:completed", function() trace = trace .. "completed," end)
+red.on("agent:session_lost", function(ctx, event)
+    ctx.ui.message(trace .. "lost:" .. event.message)
+end)
+"#,
         )
         .unwrap();
         let mut editor = test_editor(/*width*/ 80, /*height*/ 24);
@@ -37238,13 +37202,12 @@ builtin = "rust"
     async fn detached_resize_notifies_plugins_through_the_native_event_path() {
         drain_plugin_requests();
         let plugin_path =
-            std::env::temp_dir().join(format!("red-detached-resize-{}.hk", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("red-detached-resize-{}.lua", uuid::Uuid::new_v4()));
         std::fs::write(
             &plugin_path,
             r#"
-                pub fn activate() { red::on("editor:resize", resized); }
-                fn resized(event: Json) { red::execute("Print", "resize observed"); }
-            "#,
+require("red").on("editor:resize", function(ctx) ctx.ui.message("resize observed") end)
+"#,
         )
         .unwrap();
         let mut editor = test_editor(80, 24);
@@ -38509,33 +38472,16 @@ builtin = "rust"
     async fn install_event_recorder(editor: &mut Editor, runtime: &mut Runtime) {
         drain_plugin_requests();
         let plugin_path =
-            std::env::temp_dir().join(format!("red-event-recorder-{}.hk", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("red-event-recorder-{}.lua", uuid::Uuid::new_v4()));
         std::fs::write(
             &plugin_path,
             r#"
-                pub fn activate() {
-                    red::on("cursor:moved", cursor_moved);
-                    red::on("mode:changed", mode_changed);
-                    red::on("search:highlighted", search_highlighted);
-                    red::on("search:cleared", search_cleared);
-                }
-
-                fn cursor_moved(event: Json) {
-                    red::execute("RecordCursorMoved", event);
-                }
-
-                fn mode_changed(event: Json) {
-                    red::execute("RecordModeChanged", event);
-                }
-
-                fn search_highlighted(event: Json) {
-                    red::execute("RecordSearchHighlighted", event);
-                }
-
-                fn search_cleared(event: Json) {
-                    red::execute("RecordSearchCleared", event);
-                }
-            "#,
+local red = require("red")
+red.on("cursor:moved", function(ctx, event) ctx.editor.record_cursor_moved(event) end)
+red.on("mode:changed", function(ctx, event) ctx.editor.record_mode_changed(event) end)
+red.on("search:highlighted", function(ctx, event) ctx.editor.record_search_highlighted(event) end)
+red.on("search:cleared", function(ctx, event) ctx.editor.record_search_cleared(event) end)
+"#,
         )
         .unwrap();
 
@@ -38549,35 +38495,17 @@ builtin = "rust"
     async fn install_window_event_recorder(editor: &mut Editor, runtime: &mut Runtime) {
         drain_plugin_requests();
         let plugin_path = std::env::temp_dir().join(format!(
-            "red-window-event-recorder-{}.hk",
+            "red-window-event-recorder-{}.lua",
             uuid::Uuid::new_v4()
         ));
         std::fs::write(
             &plugin_path,
             r#"
-                pub fn activate() {
-                    red::on("window:layout_changed", layout_changed);
-                    red::on("window:closed", window_closed);
-                    red::on("window:focused", window_focused);
-                    red::on("window:buffer_changed", buffer_changed);
-                }
-
-                fn layout_changed(event: Json) {
-                    red::execute("Print", "window:layout_changed");
-                }
-
-                fn window_closed(event: Json) {
-                    red::execute("Print", "window:closed");
-                }
-
-                fn window_focused(event: Json) {
-                    red::execute("Print", "window:focused");
-                }
-
-                fn buffer_changed(event: Json) {
-                    red::execute("Print", "window:buffer_changed");
-                }
-            "#,
+local red = require("red")
+for _, name in ipairs { "layout_changed", "closed", "focused", "buffer_changed" } do
+    red.on("window:" .. name, function(ctx) ctx.ui.message("window:" .. name) end)
+end
+"#,
         )
         .unwrap();
 
@@ -38592,18 +38520,14 @@ builtin = "rust"
     async fn install_theme_probe(editor: &mut Editor, runtime: &mut Runtime) {
         drain_plugin_requests();
         let plugin_path =
-            std::env::temp_dir().join(format!("red-theme-probe-{}.hk", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("red-theme-probe-{}.lua", uuid::Uuid::new_v4()));
         std::fs::write(
             &plugin_path,
             r#"
-                pub fn activate() {
-                    red::on("theme:changed", theme_changed);
-                }
-
-                fn theme_changed(event: Json) {
-                    red::execute("Print", red::editor_info().theme.name);
-                }
-            "#,
+require("red").on("theme:changed", function(ctx)
+    ctx.ui.message(ctx.snapshot.info().theme.name)
+end)
+"#,
         )
         .unwrap();
 
@@ -39746,20 +39670,14 @@ builtin = "rust"
         let mut editor = test_editor(/*width*/ 80, /*height*/ 24);
         let mut runtime = Runtime::new();
         let plugin_path = std::env::temp_dir().join(format!(
-            "red-buffer-change-recorder-{}.hk",
+            "red-buffer-change-recorder-{}.lua",
             uuid::Uuid::new_v4()
         ));
         std::fs::write(
             &plugin_path,
             r#"
-                pub fn activate() {
-                    red::on("buffer:changed", buffer_changed);
-                }
-
-                fn buffer_changed(_event: Json) {
-                    red::execute("Print", "changed");
-                }
-            "#,
+require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
+"#,
         )
         .unwrap();
         editor.plugin_registry.add(
@@ -49715,29 +49633,26 @@ while True:
             RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
         let mut runtime = Runtime::new();
         runtime
-            .load_plugin(
+            .load_plugin_at(
                 "navigation",
+                "init.lua",
                 r#"
-                    pub fn activate() {
-                        red::state_set("open", false);
-                        red::add_command("NeoTree", toggle, Json { scope: "global" });
-                    }
-
-                    fn toggle() {
-                        if red::bool(red::state("open"), false) {
-                            red::execute("ClosePanel", "neotree");
-                            red::execute("FocusEditor");
-                            red::state_set("open", false);
-                        } else {
-                            red::execute("CreatePanel", "neotree", PanelConfig {
-                                side: "left",
-                                width: 20,
-                            });
-                            red::execute("FocusPanel", "neotree");
-                            red::state_set("open", true);
-                        }
-                    }
-                "#,
+local open = false
+require("red").command {
+    name = "NeoTree",
+    scope = "global",
+    run = function(ctx)
+        if open then
+            ctx.ui.close_panel("neotree")
+            ctx.ui.focus_editor()
+        else
+            ctx.ui.create_panel("neotree", { side = "left", width = 20 })
+            ctx.ui.focus_panel("neotree")
+        end
+        open = not open
+    end,
+}
+"#,
             )
             .await
             .unwrap();
@@ -49851,8 +49766,6 @@ while True:
     async fn focused_panel_resolves_nested_lazy_commands_before_exposing_prefixes() {
         drain_plugin_requests();
         let root = tempfile::tempdir().unwrap();
-        let husk_root = root.path().join("husk");
-        std::fs::create_dir_all(husk_root.join("src")).unwrap();
         std::fs::write(
             root.path().join("red-plugin.toml"),
             r#"
@@ -49862,44 +49775,34 @@ while True:
                 id = "lazy-panel-commands"
                 name = "Lazy Panel Commands"
                 version = "0.1.0"
-                red_api = "^0.7.0"
-                husk_manifest = "husk/Husk.toml"
+                red_api = "^0.23.0"
+                entry = "main.lua"
 
                 [activation]
                 commands = ["LazyGlobal", "LazyContextual"]
             "#,
         )
         .unwrap();
+        let entry = root.path().join("main.lua");
         std::fs::write(
-            husk_root.join("Husk.toml"),
+            &entry,
             r#"
-                schema_version = 1
-
-                [package]
-                name = "lazy-panel-commands"
-                version = "0.1.0"
-                entry = "src/main.hk"
-            "#,
-        )
-        .unwrap();
-        std::fs::write(
-            husk_root.join("src/main.hk"),
-            r#"
-                pub fn activate() {
-                    red::add_command("LazyGlobal", run_global, Json { scope: "global" });
-                    red::add_command("LazyContextual", run_contextual);
-                    red::on("panel:event:tree", panel_event);
-                }
-
-                fn run_global() { red::execute("Print", "global command"); }
-                fn run_contextual() { red::execute("Print", "contextual command"); }
-
-                fn panel_event(event: Json) {
-                    if event.action == "Ctrl-t" {
-                        red::execute("Print", "panel fallback");
-                    }
-                }
-            "#,
+local red = require("red")
+red.command {
+    name = "LazyGlobal",
+    scope = "global",
+    run = function(ctx) ctx.ui.message("global command") end,
+}
+red.command {
+    name = "LazyContextual",
+    run = function(ctx) ctx.ui.message("contextual command") end,
+}
+red.on("panel:event:tree", function(ctx, event)
+    if event.action == "Ctrl-t" then
+        ctx.ui.message("panel fallback")
+    end
+end)
+"#,
         )
         .unwrap();
 
@@ -49927,10 +49830,9 @@ while True:
             },
         );
         assert!(editor.test_focus_panel("tree"));
-        editor.plugin_registry.add(
-            "lazy-panel-commands",
-            husk_root.join("Husk.toml").to_str().unwrap(),
-        );
+        editor
+            .plugin_registry
+            .add("lazy-panel-commands", entry.to_str().unwrap());
         let mut runtime = Runtime::new();
         editor
             .plugin_registry
