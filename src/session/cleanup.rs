@@ -211,7 +211,8 @@ mod tests {
         assert_eq!(sessions.delete_old(0), 0);
         assert!(store.load().is_ok());
 
-        drop(store);
+        // Windows doesn't remove a folder that is still open.
+        drop((store, directory));
         assert_eq!(sessions.delete_old(0), 1);
         assert!(!sessions.has(&open));
     }
