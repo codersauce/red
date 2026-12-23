@@ -15328,6 +15328,7 @@ impl Editor {
             | Action::FilePicker
             | Action::CommandPalette
             | Action::KeyboardShortcuts
+            | Action::SearchKeyboardShortcuts(_)
             | Action::OpenLatestInlineCompletion
             | Action::OpenStatuslineManager
             | Action::OpenDiagnosticsPicker
@@ -15807,6 +15808,14 @@ impl Editor {
 
         if matches!(cmd, "keys" | "keyboard-shortcuts" | "help" | "h") {
             return vec![Action::KeyboardShortcuts];
+        }
+        if let Some(topic) = cmd.strip_prefix("help ").or_else(|| cmd.strip_prefix("h ")) {
+            let topic = topic.trim();
+            return vec![if topic.is_empty() {
+                Action::KeyboardShortcuts
+            } else {
+                Action::SearchKeyboardShortcuts(topic.to_string())
+            }];
         }
         if matches!(cmd, "commands" | "command-palette") {
             return vec![Action::CommandPalette];
@@ -21280,6 +21289,13 @@ impl Editor {
                 }
                 Action::KeyboardShortcuts => {
                     self.open_keyboard_shortcuts(Some(runtime), None);
+                    self.render(buffer)?;
+                }
+                Action::SearchKeyboardShortcuts(topic) => {
+                    self.open_keyboard_shortcuts(Some(runtime), None);
+                    if let Some(help) = &mut self.keyboard_shortcuts {
+                        help.search_all(topic);
+                    }
                     self.render(buffer)?;
                 }
                 Action::CommandPalette => {
@@ -35495,6 +35511,46 @@ builtin = "rust"
             assert!(editor.keyboard_shortcuts.is_none());
             assert_eq!(editor.current_buffer().contents(), original);
         }
+    }
+
+    #[tokio::test]
+    async fn help_topic_searches_every_shortcut() {
+        drain_plugin_requests();
+        let mut editor = test_editor(/*width*/ 100, /*height*/ 24);
+        let mut buffer = RenderBuffer::new(100, 24, &Style::default());
+        let mut runtime = Runtime::new();
+        // An insert-mode binding is outside the current context, so only the
+        // search across all shortcuts can find it.
+        editor
+            .config
+            .keys
+            .insert
+            .insert("Ctrl-q".to_string(), KeyAction::Single(Action::CloseWindow));
+
+        for command in ["h close window", "help   close window "] {
+            enter_colon_command(&mut editor, &mut buffer, &mut runtime, command).await;
+            let screen = render_text_rows(&buffer).join("\n");
+            assert!(screen.contains("[All Red keys]"), "{screen}");
+            assert!(screen.contains("/ close window "), "{screen}");
+            assert!(screen.contains("Close window"), "{screen}");
+            assert!(editor.last_error.is_none());
+            editor.keyboard_shortcuts = None;
+        }
+
+        // With no match the search box is ready to edit.
+        enter_colon_command(&mut editor, &mut buffer, &mut runtime, "h zzzz").await;
+        let screen = render_text_rows(&buffer).join("\n");
+        assert!(screen.contains("/ zzzz▏"), "{screen}");
+        assert!(editor.last_error.is_none());
+
+        // Only a space starts a topic.
+        editor.keyboard_shortcuts = None;
+        enter_colon_command(&mut editor, &mut buffer, &mut runtime, "helpful").await;
+        assert!(editor.keyboard_shortcuts.is_none());
+        assert_eq!(
+            editor.last_error.as_deref(),
+            Some("unknown command \"helpful\"")
+        );
     }
 
     #[tokio::test]

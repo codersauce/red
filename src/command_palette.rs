@@ -1647,6 +1647,7 @@ fn key_action_label(action: &KeyAction) -> Option<String> {
 fn action_label(action: &Action) -> String {
     match action {
         Action::KeyboardShortcuts => "Keyboard shortcuts".to_string(),
+        Action::SearchKeyboardShortcuts(topic) => format!("Keyboard shortcuts for {topic}"),
         Action::CommandPalette => "All commands".to_string(),
         Action::OpenMessages => "Messages".to_string(),
         Action::OpenLatestInlineCompletion => "Last inline completion".to_string(),
@@ -2026,11 +2027,11 @@ mod tests {
             .iter()
             .find(|entry| entry.id == "editor.keyboard_shortcuts")
             .unwrap();
-        let completions = colon_completion_names(&[]);
+        let completions = colon_completion_names(&[], EditingModel::default());
         for alias in ["help", "h"] {
             assert!(help.aliases.contains(&format!(":{alias}")));
             assert!(completions.iter().any(|name| name == alias));
-            assert!(colon_name_is_builtin(alias));
+            assert!(colon_name_is_builtin(alias, EditingModel::default()));
         }
 
         let format = entries

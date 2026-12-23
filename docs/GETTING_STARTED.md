@@ -333,7 +333,8 @@ Press `F1` or click **F1 shortcuts** in an action strip to open keyboard help
 without closing the current pane or dialog. `Tab` switches between the current
 context and all Red keys; `/` searches by action or binding. `Esc` returns to
 exactly where you were. The **Keyboard shortcuts** command, `:keys`, `:help`, and
-`:h` open the same explorer. User keymap overrides are reflected in the list.
+`:h` open the same explorer. Add a topic to search every Red shortcut: `:h split`
+lists the ones that mention "split". User keymap overrides are reflected in the list.
 
 The command palette includes descriptions, effective keymaps, and accepted
 `:Command` invocations. Pause after a configured prefix such as `Space`,

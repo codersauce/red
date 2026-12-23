@@ -147,6 +147,25 @@ impl KeyboardShortcuts {
         }
     }
 
+    /// Searches every Red shortcut. The search box keeps focus only when nothing
+    /// matches, so the user can correct the text or browse the results at once.
+    pub fn search_all(&mut self, topic: &str) {
+        self.all_selected = true;
+        self.query.clear();
+        self.insert_query(topic);
+        self.searching = self.matching().is_empty();
+    }
+
+    fn insert_query(&mut self, text: &str) {
+        for c in text.chars().filter(|c| !c.is_control()) {
+            if self.query.len() >= 4096 {
+                break;
+            }
+            self.query.push(c);
+        }
+        self.selected = 0;
+    }
+
     fn matching(&self) -> Vec<&ShortcutEntry> {
         let words = self
             .query
@@ -332,13 +351,7 @@ impl KeyboardShortcuts {
             }
             Event::Paste(text) => {
                 self.searching = true;
-                for c in text.chars().filter(|c| !c.is_control()) {
-                    if self.query.len() >= 4096 {
-                        break;
-                    }
-                    self.query.push(c);
-                }
-                self.selected = 0;
+                self.insert_query(text);
             }
             Event::Mouse(mouse) => {
                 let rect = Self::rect(width, height);

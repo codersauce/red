@@ -566,6 +566,8 @@ pub enum Action {
     CommandPalette,
     /// Opens contextual, searchable keyboard help without replacing the active surface.
     KeyboardShortcuts,
+    /// Opens keyboard help on every Red shortcut that matches the text.
+    SearchKeyboardShortcuts(String),
     OpenSyntaxPicker,
     ThemeBrowser(ThemeBrowserAction),
     SetSyntax(String),
