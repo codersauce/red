@@ -1,7 +1,7 @@
 //! Human and machine interfaces for pack tools. Inspection is offline by default.
 
 use std::{
-    io::{self, IsTerminal as _, Write as _},
+    io::{self, BufRead, IsTerminal as _, Write as _},
     path::Path,
 };
 
@@ -10,7 +10,7 @@ use red::{
     cli::LanguageToolsArgs,
     config::Config,
     language_tools::{self, Change, Tool},
-    plugin::package::{InstalledPlugin, PackageReview, PluginPackageManager},
+    plugin::package::{Approval, InstalledPlugin, PackageReview, PluginPackageManager},
 };
 
 pub(super) fn interactive() -> bool {
@@ -26,25 +26,54 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
+/// Only `y` or `yes` agrees. Enter and end of input decline.
+fn confirm(question: &str, input: &mut impl BufRead) -> io::Result<bool> {
+    eprint!("{question} [y/N] ");
+    io::stderr().flush()?;
+    let mut reply = String::new();
+    input.read_line(&mut reply)?;
+    let reply = reply.trim();
+    Ok(reply.eq_ignore_ascii_case("y") || reply.eq_ignore_ascii_case("yes"))
+}
+
 pub(super) fn activate(
     manager: &PluginPackageManager,
     review: PackageReview,
     approve: bool,
     skip: bool,
 ) -> anyhow::Result<InstalledPlugin> {
-    let trust = review.grammar_count > 0 && !skip && (approve || !review.preserve_unapproved);
+    let mut trust = false;
+    let mut declined = Vec::new();
     if review.grammar_count > 0 {
         eprintln!("{} from {}", review.title(), review.source().escape_debug());
-        if trust {
-            eprintln!(
-                "{} Use --no-trust-native-grammars to skip approval.",
-                review.approval_notice()
-            );
-        } else {
-            eprintln!("No new native grammar approvals.");
+        match review.approval(approve, skip) {
+            Approval::Grant => {
+                trust = true;
+                eprintln!(
+                    "{} Use --no-trust-native-grammars to skip approval.",
+                    review.approval_notice()
+                );
+            }
+            Approval::Skip => eprintln!("No new native grammar approvals."),
+            Approval::Ask => {
+                eprintln!(
+                    "{}\nThis pack is not from Red's official catalog. Approve only code you trust: it can do anything your user account can.",
+                    review.approval_notice()
+                );
+                trust = confirm("Approve its native code?", &mut io::stdin().lock())?;
+                if !trust {
+                    declined = review.grammar_languages();
+                }
+            }
         }
     }
     let installed = manager.activate_review(review, trust)?;
+    if !declined.is_empty() {
+        eprintln!("Native code left inactive. To approve it later, run:");
+        for language in declined {
+            eprintln!("  red language trust {}", printable(&language));
+        }
+    }
     if installed.has_languages && installed.enabled {
         // Tool discovery must not turn a successful package install into a failure.
         match inspect(&[], None) {
@@ -156,11 +185,10 @@ pub(super) async fn run(args: &LanguageToolsArgs, overrides: &[String]) -> anyho
                 interactive(),
                 "Review the change and pass --yes for non-interactive use"
             );
-            eprint!("Apply this change? [y/N] ");
-            io::stderr().flush()?;
-            let mut reply = String::new();
-            io::stdin().read_line(&mut reply)?;
-            anyhow::ensure!(reply.trim().eq_ignore_ascii_case("y"), "Cancelled");
+            anyhow::ensure!(
+                confirm("Apply this change?", &mut io::stdin().lock())?,
+                "Cancelled"
+            );
         }
         tokio::select! {
             result = language_tools::change(tool, action) => result?,
@@ -215,4 +243,19 @@ pub(super) async fn run(args: &LanguageToolsArgs, overrides: &[String]) -> anyho
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::confirm;
+
+    #[test]
+    fn only_an_explicit_yes_confirms() {
+        for reply in ["y\n", "Y\n", " yes \r\n"] {
+            assert!(confirm("Continue?", &mut reply.as_bytes()).unwrap());
+        }
+        for reply in ["", "\n", "n\n", "yep\n", "sure\n"] {
+            assert!(!confirm("Continue?", &mut reply.as_bytes()).unwrap());
+        }
+    }
 }
