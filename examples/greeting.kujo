@@ -1,0 +1,12 @@
+// Print a greeting for each editor.
+func greet(editor) {
+    return "Hello, " + editor
+}
+
+let editors := [
+    "Red",
+    "Revide"
+]
+for editor in editors {
+    print(greet(editor))
+}

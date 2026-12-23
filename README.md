@@ -202,7 +202,7 @@ The current release includes:
 - Normal, Insert, Visual, Visual Line, Visual Block, and Command modes with
   expanding Vim motion and editing compatibility
 - optional [Helix editing](#helix-editing), built in and off by default
-- tree-sitter highlighting for Rust, Python, Blood, Markdown, JavaScript, TypeScript/TSX,
+- tree-sitter highlighting for Rust, Kujo, Python, Blood, Markdown, JavaScript, TypeScript/TSX,
   JSON, TOML, YAML, HTML, Bash, Fish, PowerShell, Lua, and Husk
 - a first-party Husk language server plus built-in LSP defaults for Rust,
   Python, Blood, Fish, TypeScript/JavaScript, Markdown, JSON, TOML, YAML, and Lua

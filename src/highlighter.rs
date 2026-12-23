@@ -559,6 +559,7 @@ fn bundled_indent_query(id: &str) -> Option<&'static str> {
         "powershell" => Some(include_str!("queries/indents/powershell.scm")),
         "python" => Some(include_str!("queries/indents/python.scm")),
         "blood" => Some(include_str!("queries/indents/blood.scm")),
+        "kujo" => Some(include_str!("queries/indents/kujo.scm")),
         "bash" => Some(include_str!("queries/indents/bash.scm")),
         "fish" => Some(include_str!("queries/indents/fish.scm")),
         "lua" => Some(include_str!("queries/indents/lua.scm")),
@@ -915,6 +916,7 @@ const PYTHON_HIGHLIGHT_QUERIES: &[&str] = &[
 ];
 
 const BLOOD_HIGHLIGHT_QUERIES: &[&str] = &[include_str!("queries/highlights/blood.scm")];
+const KUJO_HIGHLIGHT_QUERIES: &[&str] = &[include_str!("queries/highlights/kujo.scm")];
 
 const LANGUAGE_NAMES: &[(&str, &str)] = &[
     ("rs", "rust"),
@@ -934,6 +936,7 @@ const LANGUAGE_NAMES: &[(&str, &str)] = &[
     ("md", "markdown"),
     ("markdown", "markdown"),
     ("blood", "blood"),
+    ("kujo", "kujo"),
     ("bash", "bash"),
     ("sh", "bash"),
     ("shell", "bash"),
@@ -1764,6 +1767,7 @@ fn bundled_highlight_definition(definition: &RuntimeLanguageDefinition, language
         "powershell" => &[tree_sitter_powershell::HIGHLIGHTS_QUERY][..],
         "python" => PYTHON_HIGHLIGHT_QUERIES,
         "blood" => BLOOD_HIGHLIGHT_QUERIES,
+        "kujo" => KUJO_HIGHLIGHT_QUERIES,
         "lua" => &[tree_sitter_lua::HIGHLIGHTS_QUERY][..],
         "html" => &[tree_sitter_html::HIGHLIGHTS_QUERY][..],
         _ => return false,
@@ -2626,6 +2630,16 @@ fn language_definitions() -> Vec<BundledLanguageDefinition> {
             language: Some(|| red_tree_sitter_blood::LANGUAGE.into()),
             highlight_queries: BLOOD_HIGHLIGHT_QUERIES,
             textobject_queries: &[include_str!("queries/textobjects/blood.scm")],
+            injection_query: None,
+            specialized: None,
+        },
+        BundledLanguageDefinition {
+            id: "kujo",
+            extensions: &["kujo"],
+            filenames: &[],
+            language: Some(|| red_tree_sitter_kujo::LANGUAGE.into()),
+            highlight_queries: KUJO_HIGHLIGHT_QUERIES,
+            textobject_queries: &[],
             injection_query: None,
             specialized: None,
         },
@@ -5676,6 +5690,7 @@ mod tests {
             ("toml", "value = true\n"),
             ("python", "def main():\n    return True\n"),
             ("blood", "pub fn ready() -> bool { true }\n"),
+            ("kujo", "let value := true\n"),
             ("yaml", "value: true\n"),
             ("bash", "if [ -f Cargo.toml ]; then\n  echo yes\nfi\n"),
             (
@@ -5854,6 +5869,7 @@ mod tests {
                 "json",
                 "jsonc",
                 "jsx",
+                "kujo",
                 "lua",
                 "markdown",
                 "powershell",
@@ -5911,6 +5927,22 @@ mod tests {
                 .iter()
                 .any(|s| s.start == start && s.end == start + token.len()));
         }
+    }
+
+    #[test]
+    fn kujo_highlights_files_and_markdown_fences() {
+        let theme = theme_with_scopes(&["keyword", "string", "function", "comment"]);
+        let mut highlighter = Highlighter::new(&theme).unwrap();
+        let file = Some("greeting.kujo");
+        assert_eq!(highlighter.language_id_for_file(file), Some("kujo"));
+        let source = include_str!("../examples/greeting.kujo");
+        let styles = highlighter.highlight_for_file(file, source).unwrap();
+        for token in ["// Print", "func", "greet", "return", "\"Red\"", "let"] {
+            assert_token_highlighted(&styles, source, token);
+        }
+        let markdown = "~~~kujo\nlet value := true\n~~~\n";
+        let styles = highlighter.highlight("markdown", markdown).unwrap();
+        assert_token_highlighted(&styles, markdown, "let");
     }
 
     #[test]

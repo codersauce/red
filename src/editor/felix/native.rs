@@ -279,7 +279,7 @@ pub(super) fn comment_tokens(language: Option<&str>) -> CommentTokens {
         "toml" | "fish" | "python" | "ruby" | "bash" | "yaml" | "make" | "dockerfile" | "sh"
         | "py" | "gitcommit" => (Some("#"), &[]),
         "c" | "cpp" | "c-sharp" | "go" | "javascript" | "jsx" | "typescript" | "tsx" | "svelte"
-        | "kotlin" | "swift" | "java" | "husk" => (Some("//"), &[("/*", "*/")]),
+        | "kotlin" | "swift" | "java" | "husk" | "kujo" => (Some("//"), &[("/*", "*/")]),
         "css" => (None, &[("/*", "*/")]),
         "sql" => (Some("--"), &[("/*", "*/")]),
         "html" | "vue" | "markdown" => (None, &[("<!--", "-->")]),

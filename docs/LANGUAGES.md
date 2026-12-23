@@ -159,6 +159,15 @@ that pack is installed, Red uses its grammar, queries and server settings
 instead of the built-in ones. Run `red plugin remove blood-language` to go
 back.
 
+## Kujo
+
+Open a `.kujo` file to use syntax highlighting, four-space indentation and
+`//` line comments. Try `red examples/greeting.kujo` from the repository
+root. Red also highlights fenced Markdown blocks tagged `kujo`.
+
+Red bundles the [Kujo grammar](../vendor/tree-sitter-kujo/README.md).
+Editing works without a separate parser installation or a Kujo runtime.
+
 ## Configure tabs and indentation
 
 Set options in `~/.config/red/config.toml`. Place global settings before any

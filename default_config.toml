@@ -404,6 +404,7 @@ continue_on_open_line = true
 [commenting.languages]
 bash = "# %s"
 blood = "// %s"
+kujo = "// %s"
 conf = "# %s"
 confini = "# %s"
 dosini = "; %s"

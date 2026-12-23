@@ -36,6 +36,7 @@ impl IndentationRules {
             ("fish", 4),
             ("python", 4),
             ("blood", 4),
+            ("kujo", 4),
         ]);
         let mut configured = HashMap::new();
         let mut languages = config.languages.iter().collect::<Vec<_>>();

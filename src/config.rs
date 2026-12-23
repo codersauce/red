@@ -814,6 +814,7 @@ fn default_comment_templates() -> HashMap<String, String> {
         ("powershell", "# %s"),
         ("python", "# %s"),
         ("blood", "// %s"),
+        ("kujo", "// %s"),
         ("rust", "// %s"),
         ("scss", "/* %s */"),
         ("sql", "-- %s"),
