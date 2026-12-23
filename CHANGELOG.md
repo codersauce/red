@@ -2,6 +2,76 @@
 
 All notable changes to Red are documented in this file.
 
+## [0.17.0](https://github.com/codersauce/red/compare/v0.16.3...v0.17.0)
+
+### Features
+
+- **languages:** Bundle Blood support in Red ([#561](https://github.com/codersauce/red/issues/561)) ([a53a236](https://github.com/codersauce/red/commit/a53a2362ee95df389c0da6e283aa4a98e0d4a276))
+- **commands:** Add :help and :h with topic search ([#560](https://github.com/codersauce/red/issues/560)) ([c4e2a0e](https://github.com/codersauce/red/commit/c4e2a0e34cb65184f15ec1e6a2604261d5acf054))
+- **plugins:** Ask before approving native code from outside the catalog ([#558](https://github.com/codersauce/red/issues/558)) ([ec516f8](https://github.com/codersauce/red/commit/ec516f8d5b57db916f0bbb2ecfc8f4183009ff87))
+- **plugins:** Color destructive confirmations red ([#559](https://github.com/codersauce/red/issues/559)) ([0edd55d](https://github.com/codersauce/red/commit/0edd55db05197d7b13e4c62eeaa543542983d908))
+- **languages:** Set up language servers and formatters from packs ([#537](https://github.com/codersauce/red/issues/537)) ([9aeaae7](https://github.com/codersauce/red/commit/9aeaae7ec56f4afdb9bc85aa72d62e83cf48cf95))
+- **ui:** Keep Enter and Esc visible in every footer ([#545](https://github.com/codersauce/red/issues/545)) ([cae2e65](https://github.com/codersauce/red/commit/cae2e65027e1fb7e71ba353e0f7fd89b9a56979f))
+- **ui:** Use the same mouse and paging keys everywhere ([#544](https://github.com/codersauce/red/issues/544)) ([684227a](https://github.com/codersauce/red/commit/684227aeb172baca71466f758228265fd5418b03))
+- **ui:** Share one selected row across lists ([#543](https://github.com/codersauce/red/issues/543)) ([a5b8e0e](https://github.com/codersauce/red/commit/a5b8e0e3b65d9cfe779f39b90395bdb8f9d565ff))
+- **ui:** Give success, warning, error, and info one color source ([#542](https://github.com/codersauce/red/issues/542)) ([493ceeb](https://github.com/codersauce/red/commit/493ceeb934c571d83646427db44b6cf36a199b74))
+- **ui:** Draw every dialog and popup with one frame ([#541](https://github.com/codersauce/red/issues/541)) ([8b08167](https://github.com/codersauce/red/commit/8b0816721cffaf850add4a35c2cb1cfcc58c8eae))
+- **git:** Use native dialogs for prompts and confirmations ([#540](https://github.com/codersauce/red/issues/540)) ([3790148](https://github.com/codersauce/red/commit/379014885cc7a8441d70a32a903dade30eb7a297))
+- **release:** Offer Woodblock DMGs alongside Revide Mac ZIPs ([#532](https://github.com/codersauce/red/issues/532)) ([705bf1b](https://github.com/codersauce/red/commit/705bf1bd203f49d99aeedd9468bad19a1ffa54bd))
+- **revide:** Offer unsynchronized presentation for one launch ([06af8ac](https://github.com/codersauce/red/commit/06af8ac7f60cf22931fb96d1f5314910f86d79e4))
+
+### Bug Fixes
+
+- **onboarding:** Keep a config created during the welcome prompt ([#556](https://github.com/codersauce/red/issues/556)) ([ac987c6](https://github.com/codersauce/red/commit/ac987c64690a56cfbc8cb6ad188c40844eb53a3a))
+- **session:** Keep a second editor out of a running session ([#555](https://github.com/codersauce/red/issues/555)) ([66d2f84](https://github.com/codersauce/red/commit/66d2f84fa1f966062665cd1c8199ed9726539699))
+- **agent:** Reject agent edits whose range holds different text ([#478](https://github.com/codersauce/red/issues/478)) ([8d4f5bb](https://github.com/codersauce/red/commit/8d4f5bb0a05c16494cd1f8001247fc011853cbb8))
+- **neotree:** Keep the plugin running when opening key help ([#539](https://github.com/codersauce/red/issues/539)) ([6305312](https://github.com/codersauce/red/commit/63053129845153065b88d6e3515197d2a8fdb9bb))
+- **security:** Update Wasmtime to 48.0.12 ([#538](https://github.com/codersauce/red/issues/538)) ([03f2c26](https://github.com/codersauce/red/commit/03f2c266359bce6323ef15250781d6ad8a5051d0))
+- **neotree:** Load expanded folders when restoring the tree ([#531](https://github.com/codersauce/red/issues/531)) ([7a6e707](https://github.com/codersauce/red/commit/7a6e707e72c9b5ebd6d8bef0f61f6fae7fc9aafc))
+- **revide:** Keep editor focus stable for early keyboard dispatch ([ccf0ff7](https://github.com/codersauce/red/commit/ccf0ff7b92e58b053e3fd6fe784e10bcf75d646d))
+- **packaging:** Update Scoop and Arch packages to v0.16.3 ([#527](https://github.com/codersauce/red/issues/527)) ([d6baca2](https://github.com/codersauce/red/commit/d6baca2dcc5f369b2a16502e67c69dcdc1a24a10))
+
+### Performance
+
+- **revide:** Reduce allocations and redraws while typing ([#530](https://github.com/codersauce/red/issues/530)) ([b50527b](https://github.com/codersauce/red/commit/b50527b72fb340b60c25276bc29c887fc504c9fd))
+- **lsp:** Speed up breadcrumbs and size queued document text accurately ([#529](https://github.com/codersauce/red/issues/529)) ([9887f40](https://github.com/codersauce/red/commit/9887f406e619eaad4c4599b5841a01e524690364))
+- **revide:** Reduce typing latency and scrolling overdraw ([#528](https://github.com/codersauce/red/issues/528)) ([a5993d1](https://github.com/codersauce/red/commit/a5993d19f14512a53d13c4b1a9833dc3556827d5))
+- **revide:** Avoid filling the grid under an opaque scrolling pane ([49565a2](https://github.com/codersauce/red/commit/49565a20eed100f93f86d1af9e3fc8d40679ab91))
+- **revide:** Skip repeated opaque fills in the scrolling layer ([4be790b](https://github.com/codersauce/red/commit/4be790b403dcadcc3abd49ca79ac64075ed8b326))
+- **revide:** Route plain Linux keys after input method enablement ([cd9f807](https://github.com/codersauce/red/commit/cd9f8078bd44f58b6cdac93a273c221acbe587b2))
+- **revide:** Reuse static line shapes and accessible text measurements ([912643c](https://github.com/codersauce/red/commit/912643c9595926979abbaca53fa241d4b5117f5a))
+- **plugins:** Skip disk scans on unsaved edits and duplicate guide queries ([676cd73](https://github.com/codersauce/red/commit/676cd735fa544c6f1e81454f55746957fbaba94b))
+- **editor:** Share unchanged viewport rows and adjacent edit snapshots ([3fed1ff](https://github.com/codersauce/red/commit/3fed1ff20e4c401326b29e28087c06685d62e257))
+- **lsp:** Skip document discovery when no client can be ready ([2dab9c9](https://github.com/codersauce/red/commit/2dab9c918a875235565d1fbebef72fb3b506804d))
+- **revide:** Yield stale animation frames published before key dispatch ([79248c5](https://github.com/codersauce/red/commit/79248c5d805a2abb4679828208499be0ff44bc93))
+- **revide:** Reuse ASCII glyph layouts within each paint ([23bb14e](https://github.com/codersauce/red/commit/23bb14e9b965f06c2f49c54add7bbfa60946c743))
+- **revide:** Let pending keys preempt stale animation draws ([141cabb](https://github.com/codersauce/red/commit/141cabbf8fe964742da1ba4a614e342bef89478d))
+- **revide:** Coalesce redraws across queued character input ([d5c681a](https://github.com/codersauce/red/commit/d5c681a42f460e204a3d977a62a187f105151aed))
+- **revide:** Pace scroll and cursor animation on a shared deadline ([ae0d648](https://github.com/codersauce/red/commit/ae0d64804c8d4813f7a49c24c36a1502801da71f))
+- **revide:** Dispatch plain keys early and coalesce unread frame wakes ([86932c1](https://github.com/codersauce/red/commit/86932c1745ee08077ba2664214a78eaad55e69a8))
+- **revide:** Skip ink hidden by the scrolling viewport ([89c90a2](https://github.com/codersauce/red/commit/89c90a209be70ea2188c6e0e37b764fbfe6ce68b))
+- **revide:** Baseline native latency and compare Rust frontends ([99cb7aa](https://github.com/codersauce/red/commit/99cb7aae299c64d040112a5ee72cb3b55a3a54e7))
+
+### Documentation
+
+- **revide:** Measure display variability and Linux and Windows performance ([65e28a8](https://github.com/codersauce/red/commit/65e28a8cdb7951dfe67b6338a95e1515ad414642))
+- **revide:** Record the 16.7 ms typing trials and repeatability gap ([a975069](https://github.com/codersauce/red/commit/a975069e984214cdeecd3424b6f463153cf50cff))
+- **revide:** Compare timer and display link scheduling with VSync ([694ac12](https://github.com/codersauce/red/commit/694ac12fa50d54c6dae269b7d38e17624b90db24))
+- **revide:** Record Metal timing and animation scheduling results ([d9e4820](https://github.com/codersauce/red/commit/d9e48202730a49f8f4d328e9f54a41f5257e6f04))
+
+### Testing
+
+- **plugins:** Wait for the RPC edit to finish before the next command ([#554](https://github.com/codersauce/red/issues/554)) ([5da5f2e](https://github.com/codersauce/red/commit/5da5f2e1e198b32cf39fd60a1d605699901e8971))
+- **plugins:** Expect the bundled Git refresh regression test ([9b57917](https://github.com/codersauce/red/commit/9b579172ff73a8bf2bde4475da572237279082b3))
+- **revide:** Compare status icons at matching pixel coordinates ([120ff1e](https://github.com/codersauce/red/commit/120ff1ef5cab0c64f07d96e32fb297d1bb67691a))
+- **revide:** Separate display configurations and report typing stages ([3966f18](https://github.com/codersauce/red/commit/3966f180353482f82511550eb9307ea90197d521))
+- **revide:** Measure fixed-cadence typing against a 16.7 ms budget ([3ed689b](https://github.com/codersauce/red/commit/3ed689b9a9233a600c0830e429c5dd8ed34c08d3))
+- **revide:** Measure motion cadence and outstanding presentations at dispatch ([d8fc916](https://github.com/codersauce/red/commit/d8fc91621fa2940d9d0361decb12b4a20d84766b))
+- **revide:** Measure Metal completion and fixed-cadence input separately ([6d372ad](https://github.com/codersauce/red/commit/6d372ad83741241f84f8c455c6929eff87c4bb58))
+- **revide:** Compare drawable waits and stale frames across runs ([ba3ba12](https://github.com/codersauce/red/commit/ba3ba12e9d704c5e825da66662b7cd54037746b1))
+- **revide:** Report keyboard routing and burst redraws ([11df969](https://github.com/codersauce/red/commit/11df969e6c62b167b631d917ba8507d2fe71e785))
+- **revide:** Measure actual input routes and announce foreground runs ([fc7a5a7](https://github.com/codersauce/red/commit/fc7a5a7a47185de3b0d82b2401c5838a5d33823b))
+
 ## [0.16.3](https://github.com/codersauce/red/compare/v0.16.2...v0.16.3)
 
 ### Features
