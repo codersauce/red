@@ -7,14 +7,18 @@
 //! while the Agent pane has the keyboard, and leaves the user's file, viewport and focus
 //! alone.
 
-use super::*;
+use super::{
+    watch_effects::{
+        glide, is_error_line, sparks, step, tint, typed, Ink, FAILURE, GREEN, RED, STEPS,
+    },
+    *,
+};
 use crate::{
     agent_backend::types::{CommandEvent, CommandOutcome},
     agent_tools::presentation::label,
     embedded_terminal::{self, ExitStatus, ScreenOptions, TerminalColors, TerminalSession},
     unicode_utils::{fit_display_width, truncate_display_width},
 };
-use std::ops::Range;
 
 /// Shorter commands stay in Activity, so listing files does not move the view.
 const REVEAL_AFTER: Duration = Duration::from_millis(300);
@@ -22,11 +26,7 @@ const REVEAL_AFTER: Duration = Duration::from_millis(300);
 const DWELL: Duration = Duration::from_millis(2500);
 /// Output is painted at most this often.
 const OUTPUT_FRAME: Duration = Duration::from_millis(33);
-pub(super) const STEP: Duration = Duration::from_millis(55);
-/// Steps in every effect, as in the edit preview.
-pub(super) const STEPS: u8 = 10;
 const BREATH: Duration = Duration::from_millis(900);
-const TYPING: Duration = Duration::from_millis(400);
 /// Output kept for a command nobody has looked at yet.
 const PENDING_LIMIT: usize = 1024 * 1024;
 const COMMANDS_KEPT: usize = 8;
@@ -35,9 +35,6 @@ const FAILURES_KEPT: usize = 64;
 const HEADER_ROWS: usize = 2;
 /// The marker and a space left of the output.
 const MARGIN: usize = 2;
-
-const GREEN: (u8, u8, u8) = (54, 192, 127);
-const RED: (u8, u8, u8) = (212, 82, 80);
 
 /// Where a new terminal shows up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,11 +100,19 @@ struct Command {
     broken: bool,
     size: (usize, usize),
     colors: TerminalColors,
-    ink: Vec<(Range<usize>, Instant)>,
+    ink: Ink,
     /// Rows of error lines, once the command failed and its output was drawn.
     errors: Option<Vec<usize>>,
     error: usize,
     painted: Option<(Look, Instant)>,
+}
+
+/// What the window of a command needs for its effects.
+pub(super) struct Ending<'a> {
+    pub line: &'a str,
+    pub at: Option<Instant>,
+    pub failed: bool,
+    pub party: Option<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -135,10 +140,6 @@ struct Look {
     party: Option<u8>,
 }
 
-fn step(since: Duration) -> u8 {
-    (since.as_millis() / STEP.as_millis()).min(u128::from(STEPS)) as u8
-}
-
 pub(super) fn seconds(elapsed: Duration, finished: bool) -> String {
     let total = elapsed.as_secs();
     match total {
@@ -146,35 +147,6 @@ pub(super) fn seconds(elapsed: Duration, finished: bool) -> String {
         0..=59 => format!("{total}s"),
         _ => format!("{}m {:02}s", total / 60, total % 60),
     }
-}
-
-/// Lines worth pointing at in the output of a failed command.
-fn is_error_line(line: &str) -> bool {
-    let line = line.trim_start().to_lowercase();
-    [
-        "error:",
-        "error[",
-        "fatal:",
-        "panic:",
-        "traceback (most recent",
-        "--- fail",
-        "fail:",
-        "fail ",
-        "failed ",
-        "failed:",
-        "assertionerror",
-        "npm err",
-        "✗",
-        "✘",
-        "✕",
-        "×",
-    ]
-    .iter()
-    .any(|start| line.starts_with(start))
-        || [" panicked at ", ": error:", ": error ", ": fatal error"]
-            .iter()
-            .any(|part| line.contains(part))
-        || line.trim_end().ends_with("... failed")
 }
 
 impl Command {
@@ -291,46 +263,33 @@ impl Command {
             _ => (self.marker_from.unwrap_or(target), self.revealed),
         };
         let age = since.map_or(STEPS, |at| step(now.saturating_duration_since(at)));
-        if still || age >= 8 || from == target {
-            return (target, None);
-        }
-        // Ease out: most of the way goes by at the start.
-        let left = usize::from(8 - age);
-        let distance = from.abs_diff(target) * left * left / 64;
-        let (row, behind) = if from < target {
-            (target - distance, (target - distance).checked_sub(1))
-        } else {
-            (target + distance, Some(target + distance + 1))
-        };
-        (row, behind.filter(|_| distance > 0))
+        glide(from, target, if still { STEPS } else { age })
     }
 
     fn look(&self, now: Instant, still: bool) -> Look {
         let length = self.line.chars().count();
-        // It types itself while it is already running, never to delay it.
         let typed = match self.revealed {
-            Some(at) if !still && self.is_running() => {
-                let spent = now.saturating_duration_since(at);
-                length * spent.min(TYPING).as_millis() as usize / TYPING.as_millis() as usize
-            }
+            Some(at) if !still && self.is_running() => typed(length, at, now),
             _ => length,
         };
         let (marker, trail) = self.marker(now, still);
-        let ink = self.ink.iter().map(|(_, at)| fresh(now, *at)).max();
-        let party = self.end.filter(|end| {
-            !still && end.failures > 0 && end.outcome == Some(CommandOutcome::Passed)
-        });
         Look {
             mark: self.mark(now, still),
             status: self.status(now),
             typed,
             marker,
             trail,
-            ink: ink.unwrap_or(0),
-            party: party
-                .map(|end| step(now.saturating_duration_since(end.at)))
-                .filter(|step| *step < STEPS),
+            ink: self.ink.strength(now),
+            party: self.party(now, still),
         }
+    }
+
+    /// Step of the effect for a failure that turned into a pass.
+    fn party(&self, now: Instant, still: bool) -> Option<u8> {
+        let end = self.end.filter(|end| {
+            !still && end.failures > 0 && end.outcome == Some(CommandOutcome::Passed)
+        })?;
+        Some(step(now.saturating_duration_since(end.at))).filter(|step| *step < STEPS)
     }
 
     /// Brings the screen up to date with its size, colors and output.
@@ -365,7 +324,7 @@ impl Command {
             self.ink.clear();
             self.errors = None;
         }
-        self.ink.retain(|(_, at)| fresh(now, *at) > 0);
+        self.ink.dry(now);
         self.dirty = false;
         if !self.pending.is_empty() {
             let before = screen.position().cursor.0;
@@ -387,17 +346,13 @@ impl Command {
 
     /// Marks the rows written since the cursor was on row `before`.
     fn wet_ink(&mut self, before: usize, now: Instant, still: bool) {
-        let Some(screen) = &self.screen else {
-            return;
-        };
-        let (row, column) = screen.position().cursor;
-        let new = before..row + usize::from(column > 0);
-        let recent: usize = self.ink.iter().map(|(rows, _)| rows.len()).sum();
-        if still || recent + new.len() > self.size.1 {
-            // A flood has no fresh lines, only motion.
-            self.ink.clear();
-        } else if !new.is_empty() {
-            self.ink.push((new, now));
+        match &self.screen {
+            Some(_) if still => self.ink.clear(),
+            Some(screen) => {
+                let cursor = screen.position().cursor;
+                self.ink.wet(before, cursor, self.size.1, now);
+            }
+            None => {}
         }
     }
 
@@ -423,11 +378,6 @@ impl Command {
             self.show_error();
         }
     }
-}
-
-/// Steps left before output that arrived at `at` stops standing out.
-fn fresh(now: Instant, at: Instant) -> u8 {
-    STEPS - step(now.saturating_duration_since(at))
 }
 
 impl Watch {
@@ -516,7 +466,7 @@ impl Watch {
             broken: false,
             size: (0, 0),
             colors: TerminalColors::default(),
-            ink: Vec::new(),
+            ink: Ink::default(),
             errors: None,
             error: 0,
             painted: None,
@@ -643,6 +593,17 @@ impl Watch {
     ) -> Option<(&'static str, String)> {
         let command = self.find(key)?;
         Some((command.mark(now, still), command.status(now)))
+    }
+
+    /// The command line, and how it ended if it did.
+    pub fn ending(&self, key: &CommandKey, now: Instant, still: bool) -> Option<Ending<'_>> {
+        let command = self.find(key)?;
+        Some(Ending {
+            line: &command.line,
+            at: command.end.map(|end| end.at),
+            failed: command.has_failed(),
+            party: command.party(now, still),
+        })
     }
 
     /// Output that a window has already read.
@@ -1020,10 +981,15 @@ impl Editor {
         let look = command.look(now, still);
 
         buffer.fill_rect(left, top, width, height, ' ', &base, theme);
-        let tint = |buffer: &mut RenderBuffer, row: usize, (r, g, b): (u8, u8, u8), a: u8| {
-            for column in left..left + width {
-                buffer.set_bg(column, top + row, &Color::Rgba { r, g, b, a }, theme);
-            }
+        let tint = |buffer: &mut RenderBuffer, row: usize, color, strength| {
+            tint(
+                buffer,
+                left..left + width,
+                top + row,
+                color,
+                strength,
+                theme,
+            );
         };
 
         // Title: how it is going, and what can be done about it.
@@ -1049,17 +1015,11 @@ impl Editor {
         let title_width = display_width(&title);
         buffer.set_text(left, top, &fit_display_width(&title, width), &accent);
         if command.has_failed() {
-            tint(buffer, 0, RED, 44);
+            tint(buffer, 0, RED, FAILURE);
         }
         if let Some(party) = look.party {
-            // Sparks drift apart over the free end of the title.
-            for spark in 0..6 {
-                let column = title_width + 2 + spark * 5 + usize::from(party) * (spark + 1) / 4;
-                let glyph = ["·", "✧", "✦", "✧", "·"][(usize::from(party) + spark) % 5];
-                if column < width {
-                    buffer.set_text(left + column, top, glyph, &accent);
-                }
-            }
+            let free = left + title_width.min(width)..left + width;
+            sparks(buffer, free, top, party, &accent);
             tint(buffer, 0, GREEN, (STEPS - party) * 9);
         }
 
@@ -1095,9 +1055,8 @@ impl Editor {
             first = screen.position().top;
         }
         let on_screen = |row: usize| row.checked_sub(first).filter(|row| *row < rows);
-        for (fresh_rows, at) in &command.ink {
-            let strength = fresh(now, *at) * 5;
-            for row in fresh_rows.clone().filter_map(on_screen) {
+        for (row, strength) in command.ink.rows(now) {
+            if let Some(row) = on_screen(row) {
                 tint(buffer, HEADER_ROWS + row, GREEN, strength);
             }
         }
@@ -1108,7 +1067,7 @@ impl Editor {
             .copied()
             .filter_map(on_screen)
         {
-            tint(buffer, HEADER_ROWS + row, RED, 44);
+            tint(buffer, HEADER_ROWS + row, RED, FAILURE);
         }
         if let Some(row) = look.trail.filter(|row| (1..height).contains(row)) {
             buffer.set_text(left, top + row, "·", &accent);

@@ -16,6 +16,7 @@ use super::{
     render_buffer::RenderBuffer,
     shared_terminals::{Job, Share},
     terminal_control::{Control, Title},
+    watch_effects::{is_error_line, Ink},
     Action, Editor, FocusTarget, GoToLinePosition, HighlightSpan, Mode,
 };
 use crate::{
@@ -108,6 +109,9 @@ pub(super) struct TerminalPane {
     frozen: Option<Frozen>,
     exit: Option<Exit>,
     last_output: Option<Instant>,
+    pub(super) ink: Ink,
+    /// Rows of error lines, once the agent's command failed.
+    pub(super) errors: Option<Vec<usize>>,
 }
 
 struct Frozen {
@@ -152,7 +156,22 @@ impl TerminalPane {
             frozen: None,
             exit: None,
             last_output: None,
+            ink: Ink::default(),
+            errors: None,
         }
+    }
+
+    pub(super) fn started(&self) -> Instant {
+        self.started
+    }
+
+    /// The first row on screen with an error line.
+    pub(super) fn error_in_sight(&self) -> Option<usize> {
+        let errors = self.errors.as_ref().filter(|_| self.frozen.is_none())?;
+        let top = self.session.position().top;
+        let height = usize::from(self.session.size().1);
+        let mut rows = errors.iter().filter_map(|row| row.checked_sub(top));
+        rows.find(|row| *row < height)
     }
 
     pub(super) fn feed(&mut self, text: &str) {
@@ -193,6 +212,8 @@ impl TerminalPane {
         self.ending = None;
         self.last_output = None;
         self.answering = false;
+        self.ink.clear();
+        self.errors = None;
     }
 
     pub(super) fn buffer_id(&self) -> BufferId {
@@ -1193,16 +1214,29 @@ impl Editor {
         let mut clipboard = None;
         let mut names = Vec::new();
         let mut changed = Vec::new();
+        let now = Instant::now();
+        let still = self.config.agent.reduced_motion;
         for pane in &mut self.terminals.panes {
             pane.answering &= here == Some(pane.buffer_id);
             pane.session
                 .set_focused(focused == Some(pane.buffer_id) && pane.frozen.is_none());
+            // What the user types is no news to them.
+            let shines = pane.owned && !still && pane.frozen.is_none() && !pane.user_has_control();
+            let before = shines.then(|| pane.session.position().cursor.0);
             let pumped = pane.session.pump();
             if pumped.title_changed || pumped.exited.is_some() && pane.owned {
                 names.push(pane.buffer_id);
             }
             if pumped.changed {
-                pane.last_output = Some(Instant::now());
+                pane.last_output = Some(now);
+                match before {
+                    Some(before) => {
+                        let cursor = pane.session.position().cursor;
+                        let height = pane.session.size().1.into();
+                        pane.ink.wet(before, cursor, height, now);
+                    }
+                    None => pane.ink.clear(),
+                }
                 if pane.frozen.is_none() {
                     changed.push(pane.buffer_id);
                 }
@@ -1223,6 +1257,14 @@ impl Editor {
         }
         if let Some(text) = clipboard {
             self.write_system_clipboard(&text);
+        }
+        for pane in &mut self.terminals.panes {
+            let key = pane.agent.as_ref().filter(|_| pane.owned);
+            let ending = key.and_then(|key| self.agent_watch.ending(key, now, still));
+            if pane.errors.is_none() && ending.is_some_and(|ending| ending.failed) {
+                let rows = pane.session.rows_where(is_error_line);
+                pane.errors = Some(rows.unwrap_or_default());
+            }
         }
         for id in names {
             self.name_terminal(id);
@@ -1410,7 +1452,13 @@ impl Editor {
             pane.colors = colors;
         }
         let clamp = |size: usize| u16::try_from(size).unwrap_or(u16::MAX);
+        let size = pane.session.size();
         pane.session.resize(clamp(cols), clamp(rows));
+        if pane.session.size() != size {
+            // Wrapping moved every row.
+            pane.ink.clear();
+            pane.errors = None;
+        }
         pane.cursor = pane.session.draw(|x, y, text, style| {
             if x < width && y < height {
                 let style = Style {
@@ -1439,6 +1487,7 @@ impl Editor {
                 (cursor.x, cursor.y) = (x, y);
             }
         }
+        self.render_agent_glow(screen, window);
         true
     }
 

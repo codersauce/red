@@ -726,8 +726,9 @@ yank. `i` follows the output again.
 
 The title mark pulses with output, new lines arrive tinted, and the diamond
 moves to the first error it recognizes. A command that failed and then passes
-gets a few sparks and its number of tries. `reduced_motion` keeps the facts
-without these effects. The preview can hold up to 1 MiB of a command's output
+gets a few sparks and its number of tries. The splits of agent terminals do the
+same, with the command below the title when there is room. `reduced_motion` keeps
+the facts without these effects. The preview can hold up to 1 MiB of a command's output
 before you look at it and never saves it to a session.
 
 #### Commands in Red's terminals

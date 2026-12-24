@@ -4,15 +4,15 @@
 //! see everything on the screen. A title above the terminal always says who has control.
 
 use super::{
-    agent_watch::{CommandKey, Place, STEP, STEPS},
+    agent_watch::{CommandKey, Place},
     render_buffer::RenderBuffer,
     terminal_windows::TerminalPane,
+    watch_effects::{glide, sparks, step, tint, typed, FAILURE, GREEN, RED, STEPS},
     Action, Editor, FocusTarget,
 };
 use crate::{
     agent_tools::terminal::TerminalAccess,
     buffer::BufferId,
-    color::Color,
     config::KeyAction,
     plugin::Runtime,
     theme::Style,
@@ -24,7 +24,8 @@ use std::{ops::Range, time::Instant};
 
 /// Below this a title would leave too little of the terminal.
 const MIN_HEIGHT: usize = 5;
-const YOURS: (u8, u8, u8) = (54, 192, 127);
+/// Below this there is no room for the command under the title.
+const MIN_HEIGHT_WITH_COMMAND: usize = 8;
 
 /// Who the keys of an agent's terminal go to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,21 @@ pub(super) struct Title {
     others: Vec<(CommandKey, &'static str)>,
     /// Step of the mark on its way to whoever has control now.
     slide: Option<u8>,
+    glow: Glow,
+}
+
+/// What moves or shines in the window of an agent's terminal, besides the title's marks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Glow {
+    /// The command, and how many of its characters are typed.
+    command: Option<(String, usize)>,
+    /// Rows below the command of the marker, and of the dot behind it.
+    marker: usize,
+    trail: Option<usize>,
+    /// Steps left for the freshest output.
+    ink: u8,
+    failed: bool,
+    party: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,24 +199,54 @@ impl Title {
 }
 
 impl Editor {
-    /// Rows above a terminal that say who has control of it.
+    /// Rows above a terminal that say who has control of it and what runs.
     pub(super) fn agent_title_height(&self, window: &Window) -> usize {
-        let is_shown = window.inner_height() >= MIN_HEIGHT
-            && self
-                .window_terminal(window)
-                .and_then(|id| self.terminals.pane(id))
-                .is_some_and(|pane| pane.owned || pane.share.is_some());
-        usize::from(is_shown)
+        let pane = self
+            .window_terminal(window)
+            .and_then(|id| self.terminals.pane(id));
+        let Some(pane) = pane.filter(|pane| pane.owned || pane.share.is_some()) else {
+            return 0;
+        };
+        // The user's shell has a prompt of its own.
+        let has_command = pane.owned
+            && window.inner_height() >= MIN_HEIGHT_WITH_COMMAND
+            && !(pane.agent.as_ref()).is_some_and(|key| self.agent_terminals.is_yours(key));
+        usize::from(window.inner_height() >= MIN_HEIGHT) + usize::from(has_command)
+    }
+
+    fn agent_glow(&self, pane: &TerminalPane, key: &CommandKey, now: Instant) -> Glow {
+        let still = self.config.agent.reduced_motion;
+        let ending = self.agent_watch.ending(key, now, still);
+        let ended = ending.as_ref().and_then(|ending| ending.at);
+        let line = (ending.as_ref()).map_or(pane.label.as_str(), |ending| ending.line);
+        let length = line.chars().count();
+        let shown = if still || ending.is_none() || ended.is_some() {
+            length
+        } else {
+            typed(length, pane.started(), now)
+        };
+        // It leaves for the first error in sight when the command fails.
+        let target = pane.error_in_sight().map_or(0, |row| row + 1);
+        let age = match ended {
+            Some(at) if !still => step(now.saturating_duration_since(at)),
+            _ => STEPS,
+        };
+        let (marker, trail) = glide(0, target, age);
+        Glow {
+            command: Some((line.to_string(), shown)),
+            marker,
+            trail,
+            ink: pane.ink.strength(now),
+            failed: ending.as_ref().is_some_and(|ending| ending.failed),
+            party: ending.and_then(|ending| ending.party),
+        }
     }
 
     fn agent_title(&self, id: BufferId, now: Instant) -> Option<Title> {
         let pane = self.terminals.pane(id)?;
         let still = self.config.agent.reduced_motion;
         let since = pane.handoff.map(|at| now.saturating_duration_since(at));
-        let step = since
-            .map(|since| since.as_millis() / STEP.as_millis())
-            .and_then(|step| u8::try_from(step).ok())
-            .filter(|step| *step < STEPS && !still);
+        let step = since.map(step).filter(|step| *step < STEPS && !still);
         if pane.share.is_some() {
             let control = self.terminal_control(pane)?;
             let is_agents = control == Control::Agent;
@@ -216,6 +262,7 @@ impl Editor {
                 address: None,
                 others: Vec::new(),
                 slide,
+                glow: Glow::default(),
             });
         }
         if !pane.owned {
@@ -248,6 +295,7 @@ impl Editor {
             address: self.agent_terminals.address(key).map(str::to_string),
             others,
             slide,
+            glow: self.agent_glow(pane, key, now),
         })
     }
 
@@ -299,15 +347,53 @@ impl Editor {
             ..accent.clone()
         };
         let (text, buttons) = title.layout(&self.terminal_prefix().0, width);
-        buffer.fill_rect(left, row, width, 1, ' ', &base, &self.theme);
+        let height = self.agent_title_height(window);
+        buffer.fill_rect(left, row, width, height, ' ', &base, &self.theme);
         buffer.set_text(left, row, &text, &accent);
+        let all = left..left + width;
+        let glow = &title.glow;
+        if let Some(party) = glow.party {
+            let taken = buttons.iter().map(|button| button.columns.start).min();
+            let free = left + display_width(&text)..left + taken.unwrap_or(width);
+            sparks(buffer, free, row, party, &accent);
+            tint(
+                buffer,
+                all.clone(),
+                row,
+                GREEN,
+                (STEPS - party) * 9,
+                &self.theme,
+            );
+        } else if glow.failed && title.control != Control::User {
+            tint(buffer, all.clone(), row, RED, FAILURE, &self.theme);
+        }
+        if let Some((line, shown)) = glow.command.as_ref().filter(|_| height > 1) {
+            let mut command: String = line.chars().take(*shown).collect();
+            let typing = *shown < line.chars().count();
+            command = truncate_display_width(&command, width.saturating_sub(5));
+            if typing {
+                command.push('▌');
+            }
+            let bold = Style {
+                bold: true,
+                ..base.clone()
+            };
+            buffer.set_text(left + 2, row + 1, "$", &self.theme.gutter_style);
+            buffer.set_text(left + 4, row + 1, &command, &bold);
+            if let Some(party) = glow.party {
+                tint(
+                    buffer,
+                    all.clone(),
+                    row + 1,
+                    GREEN,
+                    (STEPS - party) * 5,
+                    &self.theme,
+                );
+            }
+        }
         let is_yours = title.control == Control::User;
         if is_yours {
-            let (r, g, b) = YOURS;
-            for column in left..left + width {
-                let tint = Color::Rgba { r, g, b, a: 44 };
-                buffer.set_bg(column, row, &tint, &self.theme);
-            }
+            tint(buffer, all, row, GREEN, FAILURE, &self.theme);
             if title.slide.is_none() && width > 2 {
                 buffer.set_text(left + width - 2, row, "◆", &accent);
             }
@@ -345,13 +431,54 @@ impl Editor {
         }
     }
 
+    /// Paints what stands out in the output of an agent's terminal, once it is drawn.
+    pub(super) fn render_agent_glow(&self, buffer: &mut RenderBuffer, window: &Window) {
+        let height = self.agent_title_height(window);
+        let pane = self
+            .window_terminal(window)
+            .and_then(|id| self.terminals.pane(id));
+        let Some((pane, title)) = pane.and_then(|pane| Some((pane, pane.painted_title.as_ref()?)))
+        else {
+            return;
+        };
+        if !pane.owned || height == 0 {
+            return;
+        }
+        let (left, top) = (window.position.x, window.position.y);
+        let rows = window.inner_height().saturating_sub(height);
+        let first = pane.session.position().top;
+        let on_screen = |row: usize| row.checked_sub(first).filter(|row| *row < rows);
+        let columns = left..left + window.inner_width();
+        let fresh = pane.ink.rows(Instant::now());
+        let fresh = fresh.map(|(row, strength)| (row, GREEN, strength));
+        let errors = pane.errors.iter().flatten().map(|row| (*row, RED, FAILURE));
+        for (row, color, strength) in fresh.chain(errors) {
+            if let Some(row) = on_screen(row) {
+                let row = top + height + row;
+                tint(buffer, columns.clone(), row, color, strength, &self.theme);
+            }
+        }
+        if height < 2 {
+            return;
+        }
+        let mut accent = self.theme.ui_style.popup_title.clone();
+        accent.bold = true;
+        let glow = &title.glow;
+        for (row, part) in [(glow.trail, "·"), (Some(glow.marker), "◆")] {
+            if let Some(row) = row.filter(|row| *row <= rows) {
+                buffer.set_text(left, top + 1 + row, part, &accent);
+            }
+        }
+    }
+
     /// Handles the pointer on a title. `None` if it is somewhere else.
     pub(super) fn agent_title_mouse(
         &mut self,
         window: &Window,
         mouse: &MouseEvent,
     ) -> Option<Option<KeyAction>> {
-        if self.agent_title_height(window) == 0 || usize::from(mouse.row) != window.position.y {
+        let row = usize::from(mouse.row).checked_sub(window.position.y)?;
+        if row >= self.agent_title_height(window) {
             return None;
         }
         if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
@@ -364,7 +491,7 @@ impl Editor {
         self.focus_target(&FocusTarget::Window(window.id));
         let hit = buttons
             .into_iter()
-            .find(|button| button.columns.contains(&column));
+            .find(|button| row == 0 && button.columns.contains(&column));
         let action = match hit.map(|button| button.press) {
             Some(Press::Control) => Action::ToggleTerminalControl,
             Some(Press::Open(address)) => Action::OpenExternalUrl(address),
@@ -646,6 +773,7 @@ mod tests {
             address: None,
             others: Vec::new(),
             slide: None,
+            glow: Glow::default(),
         }
     }
 

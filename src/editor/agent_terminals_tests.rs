@@ -587,6 +587,100 @@ fn terminals_started_together_each_get_a_split() {
     assert!(!h.editor.reveal_agent_command_at(h.now));
 }
 
+/// The rows of the last window at `now`, and the background of each.
+fn split_rows(h: &mut Harness, now: Instant) -> Vec<(String, Option<crate::color::Color>)> {
+    let mut screen = RenderBuffer::new(130, 60, &Style::default());
+    h.editor.render(&mut screen).unwrap();
+    let window = h.editor.window_manager.windows().pop().unwrap().clone();
+    h.editor.render_agent_title_at(&mut screen, &window, now);
+    h.editor.render_agent_glow(&mut screen, &window);
+    let (left, top) = (window.position.x, window.position.y);
+    (top..top + window.inner_height())
+        .map(|row| {
+            let cells = &screen.cells[row * 130 + left..row * 130 + left + window.inner_width()];
+            let text: String = cells.iter().map(|cell| cell.c).collect();
+            (text.trim_end().to_string(), cells[60].style.bg)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_split_types_its_command_and_points_at_the_first_error() {
+    let mut h = follow(60);
+    let mut screen = RenderBuffer::new(130, 60, &Style::default());
+    let (_reply, process) = watch(&mut h, "tests");
+    let opened = Instant::now();
+    let rows = split_rows(&mut h, opened);
+    assert!(rows[1].0.starts_with("◆ $"), "{}", rows[1].0);
+    assert!(rows[1].0.ends_with('▌'), "{}", rows[1].0);
+    let rows = split_rows(&mut h, opened + Duration::from_secs(1));
+    assert_eq!(rows[1].0, "◆ $ run tests");
+    assert_eq!(rows[2].0, " from tests");
+    let plain = rows[2].1;
+
+    // New lines stand out for a moment.
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    print(&process, "building\r\nerror: no luck\r\nmore\r\n");
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    let rows = split_rows(&mut h, opened + Duration::from_secs(1));
+    assert_eq!(rows[4].0, " error: no luck");
+    assert_eq!(rows[2].1, plain);
+    assert_ne!(rows[4].1, plain);
+
+    exit(process, 1);
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    h.wait(1);
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    let ended = h.now;
+    // The marker leaves the command for the error.
+    let rows = split_rows(&mut h, ended);
+    assert!(rows[1].0.starts_with("◆ $"), "{}", rows[1].0);
+    let rows = split_rows(&mut h, ended + Duration::from_secs(1));
+    assert!(
+        rows[0].0.contains("Failed with exit code 1"),
+        "{}",
+        rows[0].0
+    );
+    assert_eq!(rows[1].0, "  $ run tests");
+    assert_eq!(rows[4].0, "◆error: no luck");
+    assert_ne!(rows[4].1, plain);
+    assert_eq!(rows[3].1, plain);
+
+    // The next one that passes is worth a few sparks.
+    let (_reply, process) = watch(&mut h, "tests");
+    exit(process, 0);
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    h.wait(1);
+    let ended = h.now;
+    let rows = split_rows(&mut h, ended + Duration::from_millis(150));
+    assert!(rows[0].0.contains("Passed on try 2"), "{}", rows[0].0);
+    assert!(
+        rows[0].0.matches(['✧', '✦', '·']).count() > 4,
+        "{}",
+        rows[0].0
+    );
+    let rows = split_rows(&mut h, ended + Duration::from_secs(1));
+    assert_eq!(rows[1].0, "◆ $ run tests");
+    assert_eq!(rows[0].1, plain);
+}
+
+#[tokio::test]
+async fn reduced_motion_keeps_a_split_still() {
+    let mut h = follow(60);
+    let mut screen = RenderBuffer::new(130, 60, &Style::default());
+    h.editor.config.agent.reduced_motion = true;
+    let (_reply, process) = watch(&mut h, "tests");
+    let now = Instant::now();
+    assert_eq!(split_rows(&mut h, now)[1].0, "◆ $ run tests");
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    print(&process, "building\r\n");
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    let rows = split_rows(&mut h, now);
+    assert_eq!(rows[3].0, " building");
+    assert_eq!(rows[3].1, rows[5].1);
+}
+
 #[tokio::test]
 async fn the_preview_never_covers_a_terminal_and_a_closed_one_stays_closed() {
     let mut h = follow(60);

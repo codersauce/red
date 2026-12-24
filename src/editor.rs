@@ -119,6 +119,7 @@ mod text_panel_copy;
 mod theme_browser;
 mod transcript_navigation;
 mod update;
+mod watch_effects;
 mod workspace_search;
 mod workspace_session;
 
