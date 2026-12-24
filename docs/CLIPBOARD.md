@@ -62,6 +62,15 @@ to fit frame limits, preserving the existing plugin write limit. OSC 52 retains
 its smaller terminal-specific limit. IPC protocol version 5 requires restarting
 older detached owners before attaching the updated frontend.
 
+## Clipboard registers
+
+In Vim mode, `"+` selects the system clipboard for the next yank, delete, change or
+paste, for example `"+yy` or `"+p`. They work when `sync_on_yank` and `sync_on_paste`
+are off, but need `clipboard.enabled`. `"*` selects the primary selection, or the
+system clipboard on platforms without one. If delivery fails, Red reports it and keeps
+the text in its own register. With a write-only route such as OSC 52, `"+p` pastes the
+last text that Red sent.
+
 ## Helix registers
 
 In a Helix document window, `"+` selects the system clipboard and `"*` selects

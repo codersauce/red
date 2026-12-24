@@ -3675,6 +3675,7 @@ impl Editor {
     fn is_waiting_for_key_sequence(&self) -> bool {
         self.waiting_key_action.is_some()
             || self.file_vim.pending()
+            || self.file_vim.register_pending()
             || self.pending_mark_action.is_some()
             || self.repeater.is_some()
     }
@@ -12427,6 +12428,7 @@ impl Editor {
         let pending_input = !self.is_normal()
             || self.waiting_key_action.is_some()
             || self.file_vim.pending()
+            || self.file_vim.register_pending()
             || self.pending_mark_action.is_some()
             || self.repeater.is_some()
             || self.transaction_active();
@@ -12445,6 +12447,7 @@ impl Editor {
             self.file_vim
                 .session
                 .record_host_change(file_vim::REPEAT_HOST_CHANGE);
+            self.file_vim.forget_repeat_register();
             self.last_semantic_change = Some(if let Some(mut recipe) = change.repeat_recipe {
                 recipe.steps.extend(
                     change
@@ -14591,11 +14594,19 @@ impl Editor {
         }
 
         Ok(match self.mode {
-            Mode::Normal => self.handle_normal_event(ev),
+            Mode::Normal => {
+                let action = self.handle_normal_event(ev);
+                self.settle_register_prefix(ev, action.as_ref());
+                action
+            }
             Mode::Insert => self.handle_insert_event(ev)?,
             Mode::Command => self.handle_command_event(ev, runtime),
             Mode::Search => self.handle_search_event(ev),
-            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => self.handle_visual_event(ev),
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
+                let action = self.handle_visual_event(ev);
+                self.settle_register_prefix(ev, action.as_ref());
+                action
+            }
         })
     }
 
@@ -17046,6 +17057,9 @@ impl Editor {
     }
 
     fn handle_visual_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
+        if let Some(action) = self.register_prefix_input(ev) {
+            return Some(action);
+        }
         if let Some(input) = self.file_prefix_input(ev) {
             return Some(input);
         }
@@ -17180,6 +17194,9 @@ impl Editor {
     }
 
     fn handle_normal_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
+        if let Some(action) = self.register_prefix_input(ev) {
+            return Some(action);
+        }
         if let (Some(directory), Event::Key(event)) = (&self.current_buffer().directory, ev) {
             if matches!(event.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 let action = match (event.code, event.modifiers) {
@@ -23428,7 +23445,11 @@ impl Editor {
     }
 
     fn import_macro_register(&mut self, name: char, content: &Content) {
-        if name.is_ascii_alphanumeric() {
+        // Only characterwise text can be the notation of a macro.
+        if name == '-' || name.is_ascii_alphanumeric() && content.kind != ContentKind::Charwise {
+            let register = file_vim::vim_register(content);
+            self.file_vim.session.registers_mut().set(name, register);
+        } else if name.is_ascii_alphanumeric() {
             if let Ok(events) = Self::macro_events_from_notation(&content.text) {
                 let keys = events.iter().filter_map(Self::file_macro_key).collect();
                 self.file_vim

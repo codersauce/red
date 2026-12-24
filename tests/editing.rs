@@ -13985,3 +13985,389 @@ async fn function_swaps_preserve_scope_multiline_ranges_and_jump_history() {
     type_normal_keys(&mut harness, "u").await;
     harness.assert_buffer_contents(original);
 }
+
+async fn type_register_keys(harness: &mut EditorHarness, keys: &str) {
+    for key in keys.chars() {
+        let event = match key {
+            '\u{16}' => KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            '\u{1b}' => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            '\r' => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            key => KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+        };
+        harness.execute_event(Event::Key(event)).await.unwrap();
+    }
+}
+
+/// The default configuration without clipboard sync, so `p` pastes the unnamed register.
+fn register_config() -> Config {
+    let mut config = default_key_config();
+    config.clipboard.sync_on_yank = false;
+    config.clipboard.sync_on_paste = false;
+    config
+}
+
+fn register_harness(content: &str) -> EditorHarness {
+    EditorHarness::with_config(Buffer::new(None, content.into()), register_config())
+}
+
+#[tokio::test]
+async fn a_register_prefix_never_edits_the_file_by_itself() {
+    let mut harness = register_harness("untouched\nother\n");
+    for key in ["\"", "a", "y", "y"] {
+        assert!(harness.is_normal());
+        type_register_keys(&mut harness, key).await;
+        harness.assert_buffer_contents("untouched\nother\n");
+        assert!(harness.is_normal() && !harness.is_dirty(), "after {key:?}");
+    }
+    assert!(!harness.is_waiting_for_key_sequence());
+
+    // Another yank does not replace the text in the register.
+    type_register_keys(&mut harness, "jyy\"ap").await;
+    harness.assert_buffer_contents("untouched\nother\nuntouched\n");
+    // The prefix is used up.
+    type_register_keys(&mut harness, "p").await;
+    harness.assert_buffer_contents("untouched\nother\nuntouched\nother\n");
+
+    // Moving the mouse does not disturb the prefix, but a click cancels it.
+    let mouse = |kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 10,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let mut harness = register_harness("one\ntwo\n");
+    type_register_keys(&mut harness, "\"a").await;
+    harness
+        .execute_event(mouse(MouseEventKind::Moved))
+        .await
+        .unwrap();
+    type_register_keys(&mut harness, "yy\"b").await;
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        harness.execute_event(mouse(kind)).await.unwrap();
+    }
+    assert!(!harness.is_waiting_for_key_sequence());
+    type_register_keys(&mut harness, "yy\"ap\"bp").await;
+    harness.assert_buffer_contents("one\ntwo\none\n");
+
+    for keys in [
+        "\"\u{1b}",
+        "\"a\u{1b}",
+        "3\"a\u{1b}",
+        "\"!",
+        "\"%p",
+        "\"zp",
+        "\"_p",
+    ] {
+        let mut harness = register_harness("untouched\n");
+        type_register_keys(&mut harness, keys).await;
+        harness.assert_buffer_contents("untouched\n");
+        assert!(harness.is_normal() && !harness.is_dirty(), "after {keys:?}");
+        assert!(!harness.is_waiting_for_key_sequence(), "after {keys:?}");
+    }
+}
+
+/// The results are those of Neovim 0.12 for the same keys.
+#[tokio::test]
+async fn selected_registers_match_neovim() {
+    for (original, keys, expected, cursor) in [
+        (
+            "one two\ntwo\nthree\n",
+            "\"ayyjp",
+            "one two\ntwo\none two\nthree\n",
+            (0, 2),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "yyj\"ayyk\"ap",
+            "one two\ntwo\ntwo\nthree\n",
+            (0, 1),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "yyj\"add\"0p",
+            "one two\nthree\none two\n",
+            (0, 2),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "\"addp",
+            "two\none two\nthree\n",
+            (0, 1),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "dd\"adw\"1P",
+            "one two\n\nthree\n",
+            (0, 0),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "x\"adwp",
+            "tne wo\ntwo\nthree\n",
+            (3, 0),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "\"add\"1p",
+            "two\none two\nthree\n",
+            (0, 1),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "\"aywj\"Ayy\"ap",
+            "one two\ntwo\none \ntwo\nthree\n",
+            (0, 2),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "\"ayyj\"Ayw\"ap",
+            "one two\ntwo\none two\ntwo\nthree\n",
+            (0, 2),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "\"ayyj\"Ayyp",
+            "one two\ntwo\none two\ntwo\nthree\n",
+            (0, 2),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "yyj\"_ddp",
+            "one two\nthree\none two\n",
+            (0, 2),
+        ),
+        ("a\nb\nc\nd\n", "dddd\"1p..", "c\nb\na\nd\n", (0, 2)),
+        ("a b c d\n", "\"adw.\"ap", "cb  d\n", (2, 0)),
+        ("one two\nx\n", "\"ayiwwviw\"apP", "one ontwoe\nx\n", (8, 0)),
+        (
+            "one two\ntwo\nthree\n",
+            "\"a2yyG\"a2p",
+            "one two\ntwo\nthree\none two\ntwo\none two\ntwo\n",
+            (0, 3),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "yy\"a\u{1b}p",
+            "one two\none two\ntwo\nthree\n",
+            (0, 1),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "yy\"\u{1b}p",
+            "one two\none two\ntwo\nthree\n",
+            (0, 1),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "yy\"ajp",
+            "one two\ntwo\none two\nthree\n",
+            (0, 2),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "\"acwxx\u{1b}w.\"\"P",
+            "xx xtwox\ntwo\nthree\n",
+            (6, 0),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "\"ad/two\r\"ap",
+            "tone wo\ntwo\nthree\n",
+            (4, 0),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "v\"aywP",
+            "one otwo\ntwo\nthree\n",
+            (4, 0),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "\u{16}jl\"ay$\"ap",
+            "one twoon\ntwo    tw\nthree\n",
+            (7, 0),
+        ),
+        (
+            "one two\ntwo\nthree\n",
+            "qaxq\"ap",
+            "nxe two\ntwo\nthree\n",
+            (1, 0),
+        ),
+        ("xp\nabc\nabc\n", "\"ayej@a", "xp\nbac\nabc\n", (1, 1)),
+        ("a b c d\n", "\"addup", "a b c d\na b c d\n", (0, 1)),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "\"aCx\u{1b}\"ap",
+            "xone two\ntwo x\nthree\nfour\n",
+            (7, 0),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "\"accx\u{1b}\"ap",
+            "x\none two\ntwo x\nthree\nfour\n",
+            (0, 1),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "wviw\"zpP",
+            "onetwo \ntwo x\nthree\nfour\n",
+            (5, 0),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "Vj\"zpP",
+            "one two\ntwo x\nthree\nfour\n",
+            (0, 0),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "2\"a3\"byy\"bp",
+            "one two\none two\ntwo x\nthree\nfour\ntwo x\nthree\nfour\n",
+            (0, 1),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "\"a\"\"yyp",
+            "one two\none two\ntwo x\nthree\nfour\n",
+            (0, 1),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "xx\"b.\"bP",
+            "e two\ntwo x\nthree\nfour\n",
+            (0, 0),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "\"bxx\"c.\"bP",
+            "o two\ntwo x\nthree\nfour\n",
+            (0, 0),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "\"addj\"add\"1pu.",
+            "two x\nfour\none two\n",
+            (0, 2),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "\"_x\"_xP",
+            "e two\ntwo x\nthree\nfour\n",
+            (0, 0),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "\"5yyj\"5p",
+            "one two\ntwo x\none two\nthree\nfour\n",
+            (0, 2),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "v\"ayv\"ax\"ap",
+            "noe two\ntwo x\nthree\nfour\n",
+            (1, 0),
+        ),
+    ] {
+        let mut harness = register_harness(original);
+        type_register_keys(&mut harness, keys).await;
+        assert_eq!(harness.buffer_contents(), expected, "{keys:?}");
+        assert_eq!(harness.cursor_position(), cursor, "{keys:?}");
+    }
+}
+
+#[tokio::test]
+async fn clipboard_registers_work_without_clipboard_sync() {
+    let config = |enabled| {
+        let mut config = register_config();
+        config.clipboard.enabled = enabled;
+        config
+    };
+    let clipboard = MemoryClipboardProvider::default();
+    let text = clipboard.shared_text();
+    let mut harness =
+        EditorHarness::with_config(Buffer::new(None, "one two\nthree\n".into()), config(true));
+    harness.editor.test_set_clipboard(Box::new(clipboard));
+
+    type_register_keys(&mut harness, "yw").await;
+    assert_eq!(*text.lock().unwrap(), None);
+    type_register_keys(&mut harness, "\"+yy").await;
+    assert_eq!(text.lock().unwrap().as_deref(), Some("one two\n"));
+    type_register_keys(&mut harness, "jyy\"+p").await;
+    harness.assert_buffer_contents("one two\nthree\none two\n");
+    *text.lock().unwrap() = Some("outside".into());
+    type_register_keys(&mut harness, "\"+P").await;
+    harness.assert_buffer_contents("one two\nthree\noutsideone two\n");
+    // The primary selection is a separate register.
+    type_register_keys(&mut harness, "gg0\"*yw\"*P").await;
+    harness.assert_buffer_contents("one one two\nthree\noutsideone two\n");
+    assert_eq!(text.lock().unwrap().as_deref(), Some("outside"));
+
+    let mut harness =
+        EditorHarness::with_config(Buffer::new(None, "one\ntwo\n".into()), config(false));
+    type_register_keys(&mut harness, "\"+p").await;
+    assert_eq!(harness.last_error(), Some("the clipboard is disabled"));
+    harness.assert_buffer_contents("one\ntwo\n");
+}
+
+#[tokio::test]
+async fn a_failed_clipboard_register_reports_the_error_and_keeps_the_text() {
+    struct Broken;
+    impl red::clipboard::ClipboardProvider for Broken {
+        fn get_text(&mut self) -> anyhow::Result<Option<String>> {
+            anyhow::bail!("no display")
+        }
+        fn set_text(&mut self, _text: &str) -> anyhow::Result<()> {
+            anyhow::bail!("no display")
+        }
+    }
+    let mut harness =
+        EditorHarness::with_config(Buffer::new(None, "one\ntwo\n".into()), register_config());
+    harness.editor.test_set_clipboard(Box::new(Broken));
+
+    type_register_keys(&mut harness, "\"+dd").await;
+    assert_eq!(
+        harness.last_error(),
+        Some("clipboard write failed: no display")
+    );
+    type_register_keys(&mut harness, "\"+p").await;
+    assert_eq!(
+        harness.last_error(),
+        Some("clipboard read failed: no display")
+    );
+    harness.assert_buffer_contents("two\n");
+    type_register_keys(&mut harness, "P").await;
+    harness.assert_buffer_contents("one\ntwo\n");
+}
+
+#[tokio::test]
+async fn selected_registers_work_in_macros_and_survive_a_restart() {
+    let mut harness = register_harness("one\ntwo\nthree\n");
+    type_register_keys(&mut harness, "qb\"ayyj\"apq").await;
+    harness.assert_buffer_contents("one\ntwo\none\nthree\n");
+    type_register_keys(&mut harness, "k@b").await;
+    harness.assert_buffer_contents("one\ntwo\none\ntwo\nthree\n");
+
+    let snapshot = harness.editor.test_session_snapshot();
+    let mut restored = register_harness("one\ntwo\none\ntwo\nthree\n");
+    restored.editor.restore_session_snapshot(&snapshot).unwrap();
+    type_register_keys(&mut restored, "gg\"Ayy\"aP").await;
+    restored.assert_buffer_contents("two\none\none\ntwo\none\ntwo\nthree\n");
+}
+
+#[tokio::test]
+async fn a_mapping_of_the_quote_key_replaces_the_register_prefix() {
+    let mut config = default_key_config();
+    config
+        .keys
+        .normal
+        .insert("\"".into(), KeyAction::Single(Action::MoveDown));
+    let mut harness = EditorHarness::with_config(Buffer::new(None, "one\ntwo\n".into()), config);
+    type_register_keys(&mut harness, "\"").await;
+    assert_eq!(harness.cursor_position(), (0, 1));
+    assert!(!harness.is_waiting_for_key_sequence());
+}

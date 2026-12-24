@@ -3,6 +3,9 @@
 mod apply;
 mod bindings;
 mod number;
+mod registers;
+pub(super) use registers::vim_register;
+use registers::RegisterUse;
 mod targets;
 
 pub(super) use targets::syntax_target;
@@ -27,6 +30,8 @@ pub(super) struct FileVim {
     pub(super) search: Option<HostOperation>,
     last_search: Option<String>,
     register_revision: u64,
+    register: Option<registers::SelectedRegister>,
+    last_change: registers::LastChange,
     number_change: Option<number::NumberChange>,
 }
 
@@ -40,6 +45,7 @@ impl FileVim {
     }
 
     pub(super) fn cancel_pending(&mut self) {
+        self.forget_register();
         if self.pending() {
             self.session
                 .lifecycle(&mut self.state, vimlet::Lifecycle::CancelPending);
@@ -288,30 +294,43 @@ impl Editor {
             self.set_legacy_message(Some("Directory buffers are read-only".into()));
             return Ok(());
         }
-        let paste = matches!(
+        let mut paste = matches!(
             input.binding,
             Binding::Command(Command {
                 action: vimlet::Action::Paste { .. },
                 ..
             })
         );
-        if paste {
+        let command = registers::CommandUse::new(
+            &input,
+            self.file_vim.inserting(),
+            self.current_buffer().revision(),
+        );
+        match self.begin_register_use(&command).await {
+            RegisterUse::Ready => {}
+            RegisterUse::Empty => {
+                paste = false;
+                input.binding = Binding::Command(Command::new(
+                    vimlet::Action::Operate {
+                        operator: Operator::Delete,
+                        target: EditTarget::Selection,
+                    },
+                    0,
+                ));
+            }
+            RegisterUse::Cancel => return Ok(()),
+        }
+        if paste && !self.file_vim.register_pending() {
             self.refresh_default_register_from_system_clipboard().await;
             if let Some(content) = self.registers.get(&super::DEFAULT_REGISTER) {
-                let (text, shape) = match content.kind {
-                    super::ContentKind::Linewise => (content.text.as_str(), Shape::Line),
-                    super::ContentKind::Charwise => (content.text.as_str(), Shape::Character),
-                    super::ContentKind::Blockwise => (
-                        content.text.strip_suffix('\n').unwrap_or(&content.text),
-                        Shape::Block { width: 1 },
-                    ),
-                };
+                let register = vim_register(content);
                 let bank = self.file_vim.session.registers_mut();
                 if !bank.get('"').is_some_and(|r| {
-                    r.text() == text
-                        && std::mem::discriminant(&r.shape()) == std::mem::discriminant(&shape)
+                    r.text() == register.text()
+                        && std::mem::discriminant(&r.shape())
+                            == std::mem::discriminant(&register.shape())
                 }) {
-                    bank.set('"', vimlet::Register::from_text(text, shape));
+                    bank.set('"', register);
                     self.file_vim.register_revision = bank.unnamed_revision();
                 }
             } else {
@@ -357,6 +376,7 @@ impl Editor {
             vim.session
                 .lifecycle(&mut vim.state, vimlet::Lifecycle::LeaveMode);
         }
+        self.end_register_use(&mut vim, command);
         self.file_vim = vim;
         result
     }
@@ -436,18 +456,7 @@ impl Editor {
                 }
             }
             if accepted && vim.register_revision != vim.session.registers().unnamed_revision() {
-                vim.register_revision = vim.session.registers().unnamed_revision();
-                for (name, register) in vim
-                    .session
-                    .registers()
-                    .iter()
-                    .filter(|(name, _)| name.is_ascii_digit() || *name == '-')
-                {
-                    self.registers.insert(name, red_register(register));
-                }
-                if let Some(register) = vim.session.registers().get('"') {
-                    self.set_default_register(red_register(register));
-                }
+                self.store_vim_registers(vim).await;
             }
             if self.clipboard_notice.is_some() {
                 self.render(buffer)?;

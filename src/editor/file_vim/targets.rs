@@ -35,6 +35,7 @@ impl Editor {
                 self.file_vim
                     .session
                     .lifecycle(&mut self.file_vim.state, vimlet::Lifecycle::CancelPending);
+                self.file_vim.forget_register();
                 self.set_legacy_message(Some("buffer changed during operator search".to_owned()));
                 self.render(buffer)?;
                 return Ok(());
@@ -73,11 +74,14 @@ impl Editor {
                 cursor: view.cursor,
                 outcome,
             };
+            let command =
+                super::registers::CommandUse::searched_operator(self.current_buffer().revision());
             let mut vim = std::mem::take(&mut self.file_vim);
             let step = vim.session.resume(&mut vim.state, result, view);
             let result = self
                 .finish_file_steps(&mut vim, step, None, buffer, runtime)
                 .await;
+            self.end_register_use(&mut vim, command);
             self.file_vim = vim;
             result?;
             self.render(buffer)
