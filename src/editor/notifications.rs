@@ -273,6 +273,17 @@ impl Editor {
         self.set_notification_message(Severity::Error, Some(message.to_owned()));
     }
 
+    /// Says how to open what the last owner of this detached session didn't save.
+    pub(crate) fn report_unsaved_detached_work(&mut self) {
+        let message = "`red --resume` opens the unsaved work of the last session.";
+        let notice = Notice::new(NotificationSource::Editor, Severity::Warning, message)
+            .with_key("session:unsaved");
+        if let Err(error) = self.publish_notification(notice) {
+            log!("could not retain the resume notice: {error}");
+            self.notification_fallback = Some(message.to_owned());
+        }
+    }
+
     pub(super) fn resolve_issue(&mut self, source: &NotificationSource, key: &str) {
         let key = crate::notification::NotificationKey::from(key);
         let ids: Vec<_> = self

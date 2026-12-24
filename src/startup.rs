@@ -86,15 +86,10 @@ pub async fn prepare_configured_editor(
         None
     };
     loaded.config.startup_session_resumed |= workspace_snapshot.is_some();
-    let session_store = match (&args.core_session, resumed_store) {
-        (Some(session), _) => {
-            SessionStore::for_owner(&session_root, &format!("detached-{session}"))?.for_editor()
-        }
-        (None, Some(store)) => store,
-        (None, None) => {
-            SessionStore::for_owner(&session_root, &format!("editor-{}", uuid::Uuid::new_v4()))?
-                .for_editor()
-        }
+    let (session_store, left_unsaved_work) = match (&args.core_session, resumed_store) {
+        (Some(session), _) => SessionStore::for_detached_owner(&session_root, session)?,
+        (None, Some(store)) => (store, false),
+        (None, None) => (SessionStore::for_new_editor(&session_root)?, false),
     };
 
     let lsp = Box::new(LspManager::new(loaded.config.lsp.clone())) as Box<dyn LspClient>;
@@ -155,6 +150,9 @@ pub async fn prepare_configured_editor(
         editor.enable_update_checks(Config::path("cache/updates"));
     }
     editor.set_session_store(session_store);
+    if left_unsaved_work {
+        editor.report_unsaved_detached_work();
+    }
     crate::session::cleanup::start(session_root);
 
     Ok(editor)
