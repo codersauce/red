@@ -18013,7 +18013,8 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             .notify_picker(handle, PickerCallback::Selected(accept))
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while fs::read_to_string(&file).unwrap() != "one\ntwo\nthree\n" {
+        // Git replaces the file, so for a moment there may be none to read.
+        while fs::read_to_string(&file).ok().as_deref() != Some("one\ntwo\nthree\n") {
             pump_process_events(&mut runtime).await.unwrap();
             drain_requests();
             assert!(

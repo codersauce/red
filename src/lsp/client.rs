@@ -233,7 +233,9 @@ async fn spawn_lsp_process(
         .envs(&config.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // Closed input is not enough: a server may ignore it until the handshake ends.
+        .kill_on_drop(true);
 
     Ok(command.spawn()?)
 }
@@ -3006,6 +3008,47 @@ mod test {
             Some(json!({ "applied": false, "failureReason": "buffer changed" }))
         );
         assert!(response.error.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_a_client_during_the_handshake_ends_its_server() {
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("pid");
+        // Like some servers before the handshake ends, this one ignores closed input.
+        let mut config = default_language_servers().remove("rust").unwrap();
+        config.command = "sh".to_string();
+        config.args = [
+            "-c",
+            "echo $$ > \"$0.new\"; mv \"$0.new\" \"$0\"; exec sleep 60",
+        ]
+        .map(String::from)
+        .to_vec();
+        config.args.push(pid_file.to_string_lossy().into_owned());
+
+        let mut client = RealLspClient::start(config, root.path().to_path_buf())
+            .await
+            .unwrap();
+        client.initialize().await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pid_file.exists() {
+            assert!(Instant::now() < deadline, "the server did not start");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let pid = nix::unistd::Pid::from_raw(pid.trim().parse().unwrap());
+        assert!(nix::sys::signal::kill(pid, None).is_ok());
+
+        drop(client);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while nix::sys::signal::kill(pid, None).is_ok() {
+            if Instant::now() >= deadline {
+                _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+                panic!("the server is still running");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[tokio::test]
