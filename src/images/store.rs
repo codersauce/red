@@ -201,9 +201,9 @@ impl ImageStore {
             }
             ImageSource::Url(_) => return,
         };
-        // Jobs keep counting through a change, so a job for the old file
-        // can't answer for the new one.
-        let job = self.entries.get(source).map_or(0, |entry| entry.job);
+        // A change counts as a job of its own. Otherwise a job for the old file
+        // could still answer when the new one can't be shown and starts none.
+        let job = self.entries.get(source).map_or(0, |entry| entry.job + 1);
         let mut entry = Entry::new(version);
         entry.job = job;
         entry.checked = self.frame;
@@ -699,6 +699,29 @@ mod tests {
         assert!(!store.finish(old));
         store.finish_loading();
         assert_eq!(store.paint(&source).unwrap().width, 40);
+    }
+
+    #[test]
+    fn a_file_that_goes_bad_while_it_loads_does_not_show_its_old_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        let source = ImageSource::File(path.clone());
+        let mut store = ImageStore::new();
+        for (damage, reason) in [(None, "not found"), (Some("damaged"), UNSUPPORTED)] {
+            std::fs::write(&path, png(10, 10, 1)).unwrap();
+            store.begin_frame();
+            assert!(store.paint(&source).is_none());
+            let old = store.outcomes.1.recv().unwrap();
+            match damage {
+                Some(text) => std::fs::write(&path, text).unwrap(),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            store.begin_frame();
+            assert!(store.paint(&source).is_none());
+            assert!(!store.finish(old));
+            assert_eq!(failure(&store, &source).as_deref(), Some(reason));
+            assert_eq!(store.size(&source), None);
+        }
     }
 
     #[test]
