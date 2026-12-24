@@ -426,6 +426,9 @@ output. Hold `Shift` to do either when a program uses the mouse itself.
 `:q` hides a terminal and leaves its program running. `:bd!` ends it. Red asks for
 `:q!` before quitting while a terminal is running something.
 
+The statusline shows a name such as `@shell`. Use it in a message to
+[share the terminal with an agent](AGENT_WORKFLOW.md#share-your-own-terminal).
+
 ```toml
 [terminal]
 prefix = "Ctrl-w"        # the one key a terminal keeps

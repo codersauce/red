@@ -192,7 +192,8 @@ impl Settings {
             "Red could not check it against your Codex rules."
         } else if approval == Some("untrusted") {
             "Codex is set to ask before commands."
-        } else if looks_destructive(script) && !(approval == Some("never") && self.is_unconfined())
+        } else if tools::looks_destructive(script)
+            && !(approval == Some("never") && self.is_unconfined())
         {
             "It can delete files or run as another user."
         } else {
@@ -257,22 +258,6 @@ fn plain_commands(script: &str) -> Option<Vec<Vec<String>>> {
             shlex::split(part).filter(|words| words.first().is_some_and(|word| !word.contains('=')))
         })
         .collect()
-}
-
-/// Codex asks before `rm -f` and what `sudo` runs. This errs on the side of asking.
-fn looks_destructive(script: &str) -> bool {
-    let words: Vec<_> = script
-        .split(|c: char| c.is_whitespace() || ";&|(){}<>$`\"'\\".contains(c))
-        .filter(|word| !word.is_empty())
-        .map(|word| word.rsplit('/').next().unwrap_or(word))
-        .collect();
-    words.iter().enumerate().any(|(at, word)| match *word {
-        "sudo" | "doas" => true,
-        "rm" => words[at + 1..]
-            .iter()
-            .any(|flag| *flag == "--force" || flag.starts_with('-') && flag.contains(['f', 'F'])),
-        _ => false,
-    })
 }
 
 fn shell_command(script: &str) -> Vec<String> {
@@ -353,7 +338,10 @@ impl Gate {
             )
         };
         if let EditorToolCall::RunInTerminal {
-            command, directory, ..
+            command,
+            terminal,
+            directory,
+            ..
         } = &call
         {
             tools::check_command(command)?;
@@ -366,12 +354,18 @@ impl Gate {
                 Decision::Run => {}
                 Decision::Refuse(reason) => anyhow::bail!(reason),
                 Decision::Ask(reason) => {
-                    let sandbox = if self.settings.is_unconfined() {
+                    let own = terminal
+                        .as_deref()
+                        .filter(|name| name.starts_with(tools::OWN));
+                    let sandbox = if own.is_some() || self.settings.is_unconfined() {
                         "without a sandbox"
                     } else {
                         "in Codex's sandbox"
                     };
-                    let place = tools::place(directory.as_deref());
+                    let place = match own {
+                        Some(name) => format!("in your terminal {name:?}"),
+                        None => tools::place(directory.as_deref()),
+                    };
                     let message = format!(
                         "Let Codex run this once in a terminal you can watch?\n{reason} It runs {place}, {sandbox}."
                     );
@@ -535,6 +529,6 @@ pub(super) async fn ended(
     let _ = process.exit.send(ExitStatus { code });
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "terminal_tests.rs"]
 mod tests;

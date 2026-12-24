@@ -269,6 +269,12 @@ pub enum Action {
         id: uuid::Uuid,
         accept: bool,
     },
+    /// Only the live confirmation dialog can share a terminal of the user's.
+    #[serde(skip)]
+    AgentTerminalAccess {
+        id: uuid::Uuid,
+        access: Option<crate::agent_tools::terminal::TerminalAccess>,
+    },
     RepeatLastChange,
     PlayMacro(char),
     SetMark(char),

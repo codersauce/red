@@ -24,6 +24,7 @@ mod agent_follow;
 mod agent_terminals;
 mod agent_trust;
 mod agent_watch;
+mod shared_terminals;
 use agent_edit_decision::{AgentEditAnswer, AgentWrite};
 mod agent_lsp;
 mod save;
@@ -1750,6 +1751,7 @@ pub struct Editor {
     agent_follow: agent_follow::Follow,
     agent_watch: agent_watch::Watch,
     agent_terminals: agent_terminals::AgentTerminals,
+    shared_terminals: shared_terminals::SharedTerminals,
     pending_native_start: Option<agent_trust::PendingStart>,
     /// Last key or paste, so unprompted questions wait for a pause in typing.
     last_user_input_at: Option<Instant>,
@@ -3846,6 +3848,7 @@ impl Editor {
             agent_follow: Default::default(),
             agent_watch: Default::default(),
             agent_terminals: Default::default(),
+            shared_terminals: Default::default(),
             pending_native_start: None,
             last_user_input_at: None,
             edit_previews: Default::default(),
@@ -9268,7 +9271,9 @@ impl Editor {
             EditorToolCall::ApproveNative { .. } => anyhow::bail!("approval requires a dialog"),
             EditorToolCall::RunInTerminal { .. }
             | EditorToolCall::ReadTerminal { .. }
-            | EditorToolCall::StopTerminal { .. } => {
+            | EditorToolCall::StopTerminal { .. }
+            | EditorToolCall::ListTerminals {}
+            | EditorToolCall::RequestTerminal { .. } => {
                 anyhow::bail!("terminal tools have their own dispatcher")
             }
             EditorToolCall::GetEditorState {} => Ok(self.agent_editor_state()),
@@ -10276,7 +10281,8 @@ impl Editor {
                         .as_str()
                         .unwrap_or("red-buffer://active")
                         .to_string();
-                    let context = context["text"].as_str().unwrap_or_default().to_string();
+                    let mut context = context["text"].as_str().unwrap_or_default().to_string();
+                    context.push_str(&self.share_mentioned_terminals(&session_id));
                     needs_render |= self
                         .dispatch_agent_prompt(runtime, session_id, text, Some((uri, context)))
                         .await?;
@@ -19689,6 +19695,11 @@ impl Editor {
             Action::AgentNativeApproval { id, accept } => {
                 *add_to_history = false;
                 self.answer_native_approval(*id, *accept);
+            }
+            Action::AgentTerminalAccess { id, access } => {
+                *add_to_history = false;
+                self.answer_terminal_request(*id, *access);
+                self.render(buffer)?;
             }
             Action::AgentUnsavedEditChoice(choice) => {
                 *add_to_history = false;

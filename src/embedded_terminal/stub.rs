@@ -51,6 +51,33 @@ impl TerminalSession {
     pub fn return_control(&mut self) {
         match *self {}
     }
+    pub fn set_read_only(&mut self, _: bool) {
+        match *self {}
+    }
+    pub fn has_marks(&self) -> bool {
+        match *self {}
+    }
+    pub fn was_typed_in(&self) -> bool {
+        match *self {}
+    }
+    pub fn enter_command(&mut self, _: &str) {
+        match *self {}
+    }
+    pub fn submit_command(&mut self) -> anyhow::Result<()> {
+        match *self {}
+    }
+    pub fn interrupt(&mut self) {
+        match *self {}
+    }
+    pub fn commands_done(&self) -> (u64, Option<u32>) {
+        match *self {}
+    }
+    pub fn text_since(&self, _: (usize, usize)) -> anyhow::Result<String> {
+        match *self {}
+    }
+    pub fn directory(&self) -> Option<std::path::PathBuf> {
+        match *self {}
+    }
     pub fn is_read_only(&self) -> bool {
         match *self {}
     }

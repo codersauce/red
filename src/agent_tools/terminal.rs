@@ -5,7 +5,19 @@
 
 use std::{ffi::OsStr, path::Path, time::Duration};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+/// What the user lets an agent do with a terminal of their own.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalAccess {
+    Read,
+    Run,
+}
+
+/// Starts the names of the user's own terminals, which an agent cannot choose.
+pub(crate) const OWN: char = '@';
 
 /// How long a command may keep the agent waiting before it goes on in the background.
 pub(crate) const RUN_WAIT: Duration = Duration::from_secs(30);
@@ -18,7 +30,14 @@ const MAX_COMMAND_BYTES: usize = 16 * 1024;
 const MAX_NAME: usize = 20;
 
 pub(crate) fn is_tool(name: &str) -> bool {
-    matches!(name, "run_in_terminal" | "read_terminal" | "stop_terminal")
+    matches!(
+        name,
+        "run_in_terminal"
+            | "read_terminal"
+            | "stop_terminal"
+            | "list_terminals"
+            | "request_terminal"
+    )
 }
 
 pub(crate) fn wait(seconds: Option<u64>, default: Duration) -> Duration {
@@ -53,6 +72,45 @@ pub(crate) fn check_name(name: &str) -> anyhow::Result<&str> {
         "a terminal name has up to {MAX_NAME} letters, digits and dashes"
     );
     Ok(name)
+}
+
+/// Refuses what a shell with a user at it could take for something else.
+pub(crate) fn check_typed_command(command: &str) -> anyhow::Result<()> {
+    check_command(command)?;
+    anyhow::ensure!(
+        !command.contains(['\n', '\t']),
+        "the user's shell takes one line without tabs at a time"
+    );
+    // Many shells replace these with an earlier command, even inside double quotes.
+    let mut characters = command.chars().peekable();
+    while let Some(c) = characters.next() {
+        let recalls = c == '!'
+            && characters.peek().is_some_and(|next| {
+                !next.is_whitespace() && !matches!(next, '=' | '(' | '"' | '\'')
+            });
+        anyhow::ensure!(
+            !recalls,
+            "`!` can stand for an earlier command in the user's shell; write it another way"
+        );
+    }
+    Ok(())
+}
+
+/// Whether to ask before a command that can delete files or run as another user. This
+/// errs on the side of asking.
+pub(crate) fn looks_destructive(script: &str) -> bool {
+    let words: Vec<_> = script
+        .split(|c: char| c.is_whitespace() || ";&|(){}<>$`\"'\\".contains(c))
+        .filter(|word| !word.is_empty())
+        .map(|word| word.rsplit('/').next().unwrap_or(word))
+        .collect();
+    words.iter().enumerate().any(|(at, word)| match *word {
+        "sudo" | "doas" => true,
+        "rm" => words[at + 1..]
+            .iter()
+            .any(|flag| *flag == "--force" || flag.starts_with('-') && flag.contains(['f', 'F'])),
+        _ => false,
+    })
 }
 
 /// Where a command runs, for the user. The directory comes from the agent, so it is quoted.
@@ -119,6 +177,21 @@ pub(crate) fn definitions() -> Vec<Value> {
             json!({"terminal": {"type": "string"}}),
             vec!["terminal"],
         ),
+        (
+            "list_terminals",
+            "List your terminals and the ones the user has open. The user's own have names that start with @, such as @shell. You see their folder and whether they are busy, but not what is in them. Use this only when the user refers to a terminal of theirs.",
+            json!({}),
+            vec![],
+        ),
+        (
+            "request_terminal",
+            "Ask the user to share a terminal of their own. Use it only when they mean that terminal, as in \"look at my shell\" or \"take over my terminal\". With access read you may use read_terminal on it. With access run you may also use run_in_terminal with its name: the command runs in their shell, as them and without a sandbox, one line at a time and only while the shell waits at its prompt. They can take it back at any time. If they decline, go on without it.",
+            json!({
+                "terminal": {"type": "string", "description": "Name from list_terminals, such as @shell."},
+                "access": {"type": "string", "enum": ["read", "run"]}
+            }),
+            vec!["terminal", "access"],
+        ),
     ];
     tools
         .into_iter()
@@ -150,7 +223,8 @@ mod tests {
             assert!(is_tool(name));
             let mut arguments = json!({});
             for required in tool["inputSchema"]["required"].as_array().unwrap() {
-                arguments[required.as_str().unwrap()] = json!("x");
+                let value = if required == "access" { "read" } else { "x" };
+                arguments[required.as_str().unwrap()] = json!(value);
             }
             EditorToolCall::parse(name, arguments.clone()).unwrap();
             arguments["sandbox"] = json!("off");
@@ -166,6 +240,16 @@ mod tests {
                 check_name(name.trim_matches(' ')).is_err() || name == "a\n",
                 "{name:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_shell_with_a_user_at_it_takes_plain_lines_only() {
+        for command in ["make test", "[ a != b ]", "echo 'hi!'", "! true"] {
+            check_typed_command(command).unwrap();
+        }
+        for command in ["a\nb", "a\tb", "echo \"!!\"", "!make", ""] {
+            assert!(check_typed_command(command).is_err(), "{command:?}");
         }
     }
 

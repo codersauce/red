@@ -14,6 +14,7 @@ use std::{
 use super::{
     agent_watch::CommandKey,
     render_buffer::RenderBuffer,
+    shared_terminals::{Job, Share},
     terminal_control::{Control, Title},
     Action, Editor, FocusTarget, GoToLinePosition, HighlightSpan, Mode,
 };
@@ -84,6 +85,11 @@ pub(super) struct TerminalPane {
     /// The user came to answer a question, so returning control takes them back.
     pub(super) answering: bool,
     pub(super) painted_title: Option<Title>,
+    /// What the agent calls a terminal of the user's, after an `@`.
+    handle: String,
+    /// The conversation the user shares it with.
+    pub(super) share: Option<Share>,
+    pub(super) job: Option<Job>,
     /// Says how the command ended, in place of its exit code.
     ending: Option<String>,
     pub(super) session: TerminalSession,
@@ -127,6 +133,9 @@ impl TerminalPane {
             handoff: None,
             answering: false,
             painted_title: None,
+            handle: String::new(),
+            share: None,
+            job: None,
             ending: None,
             session,
             command,
@@ -184,6 +193,18 @@ impl TerminalPane {
         self.buffer_id
     }
 
+    pub(super) fn name(&self) -> String {
+        format!("@{}", self.handle)
+    }
+
+    pub(super) fn is_shell(&self) -> bool {
+        self.command.is_none()
+    }
+
+    pub(super) fn folder(&self) -> Option<std::path::PathBuf> {
+        self.session.directory()
+    }
+
     /// Makes this a terminal of the user's own.
     pub(super) fn disown(&mut self) {
         self.agent = None;
@@ -208,6 +229,52 @@ impl TerminalManager {
         self.panes
             .iter_mut()
             .find(|pane| pane.agent.as_ref() == Some(key))
+    }
+
+    /// Terminals an agent may use or has a command in, ended ones included.
+    pub(super) fn shared_terminals(&self) -> impl Iterator<Item = &TerminalPane> {
+        let is_shared = |pane: &&TerminalPane| pane.share.is_some() || pane.job.is_some();
+        self.panes.iter().filter(is_shared)
+    }
+
+    /// The user's own terminals, the one used last at the end.
+    pub(super) fn own_terminals(&self) -> impl Iterator<Item = &TerminalPane> {
+        let is_open = |pane: &&TerminalPane| pane.agent.is_none() && pane.exit.is_none();
+        self.panes.iter().filter(is_open)
+    }
+
+    pub(super) fn own_terminal(&self, handle: &str) -> Option<BufferId> {
+        let mut own = self.own_terminals();
+        own.find(|pane| pane.handle.eq_ignore_ascii_case(handle))
+            .map(|pane| pane.buffer_id)
+    }
+
+    pub(super) fn latest_own(&self) -> Option<BufferId> {
+        self.own_terminals().last().map(|pane| pane.buffer_id)
+    }
+
+    /// Names a terminal of the user's after what runs in it: `shell`, `shell-2`, `npm`.
+    pub(super) fn give_handle(&mut self, id: BufferId) {
+        let Some(pane) = self.pane(id) else {
+            return;
+        };
+        let program = pane.command.as_deref().and_then(|line| {
+            let word = line.split_whitespace().next()?;
+            let word = word.rsplit('/').next()?;
+            let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+            let word: String = word.chars().filter(|c| is_plain(*c)).take(16).collect();
+            (!word.is_empty()).then_some(word)
+        });
+        let base = program.unwrap_or_else(|| "shell".to_string());
+        let handle = std::iter::once(base.clone())
+            .chain((2..).map(|number| format!("{base}-{number}")))
+            .find(|handle| {
+                let same = |pane: &TerminalPane| pane.buffer_id != id && pane.handle == *handle;
+                !self.panes.iter().any(same)
+            });
+        if let (Some(pane), Some(handle)) = (self.pane_mut(id), handle) {
+            pane.handle = handle;
+        }
     }
 
     pub(super) fn has_agent_pane(&self, key: &CommandKey) -> bool {
@@ -361,6 +428,9 @@ impl Editor {
     fn explain_read_only(&mut self) {
         let (prefix, _) = self.terminal_prefix();
         let message = match self.active_terminal_control() {
+            Some(Control::Agent) if self.active_shared_terminal().is_some() => {
+                format!("The agent has your shell · {prefix} Enter takes it back")
+            }
             Some(Control::Idle) => {
                 format!("Nothing runs here · {prefix} Enter opens your shell in it")
             }
@@ -698,6 +768,8 @@ impl Editor {
                 self.terminals.panes.push(TerminalPane::new(
                     buffer_id, session, command, label, colors,
                 ));
+                self.terminals.give_handle(buffer_id);
+                self.name_terminal(buffer_id);
                 self.terminals.return_to = origin;
                 if parse_prefix(&self.config.terminal.prefix).is_none() {
                     self.set_routine_warning(Some(format!(
@@ -1091,7 +1163,8 @@ impl Editor {
             self.name_terminal(id);
             self.terminals.frame_owed = true;
         }
-        self.terminals.frame_owed |= self.agent_titles_changed(Instant::now());
+        self.terminals.frame_owed |=
+            self.agent_titles_changed(Instant::now()) || self.is_typing_in_terminal();
         self.terminals.frame_owed |= changed
             .into_iter()
             .any(|id| self.terminal_window(id).is_some());
@@ -1258,6 +1331,7 @@ impl Editor {
                 (cols.min(width), rows.min(height))
             });
         let colors = self.terminal_colors();
+        let still = self.config.agent.reduced_motion;
         let base = self.theme.style.clone();
         let blank = " ".repeat(window.inner_width());
         for y in top..top + height {
@@ -1282,6 +1356,24 @@ impl Editor {
                 screen.set_text(left + x, top + y, text, &style);
             }
         });
+        // The agent's line is at the prompt already. Uncover it letter by letter.
+        if let Some(((row, column), shown)) = pane.typing(Instant::now(), still) {
+            let position = pane.session.position();
+            let place = |at: usize| (row + at / cols, at % cols);
+            let end = position.cursor.0 * cols + position.cursor.1;
+            let first = column + shown;
+            for at in first..end.saturating_sub(row * cols).max(first) {
+                let (row, x) = place(at);
+                let y = row.checked_sub(position.top).filter(|y| *y < height);
+                if let Some(y) = y.filter(|_| x < width) {
+                    screen.set_text(left + x, top + y, " ", &base);
+                }
+            }
+            let (row, x) = place(first);
+            if let (Some(cursor), Some(y)) = (&mut pane.cursor, row.checked_sub(position.top)) {
+                (cursor.x, cursor.y) = (x, y);
+            }
+        }
         true
     }
 

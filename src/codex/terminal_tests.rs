@@ -210,10 +210,10 @@ fn deleting_by_force_and_sudo_are_found_anywhere() {
         "bash -c 'rm -f x'",
         "sudo ls",
     ] {
-        assert!(looks_destructive(script), "{script}");
+        assert!(tools::looks_destructive(script), "{script}");
     }
     for script in ["rm x", "cargo rm serde", "farm -f", "ls -f", "rm -r x"] {
-        assert!(!looks_destructive(script), "{script}");
+        assert!(!tools::looks_destructive(script), "{script}");
     }
 }
 

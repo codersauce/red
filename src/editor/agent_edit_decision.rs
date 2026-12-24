@@ -10,11 +10,15 @@
 //! ignores keys for a moment after it opens, and only "keep unsaved" is on Enter.
 
 use super::*;
-use crate::ui::{Confirmation, ConfirmationChoice};
+use crate::{
+    agent_tools::terminal::TerminalAccess,
+    ui::{Confirmation, ConfirmationChoice},
+};
 
 /// Input pause before the question may interrupt the user.
 const TYPING_PAUSE: Duration = Duration::from_millis(700);
 
+pub(super) const APPROVAL_TITLE: &str = "Agent approval";
 const BUFFER_CHANGED: &str = "the buffer awaiting approval was closed or renamed";
 
 #[derive(Clone, Copy)]
@@ -93,8 +97,28 @@ impl Editor {
         }
     }
 
+    pub(super) fn answer_terminal_request(
+        &mut self,
+        id: uuid::Uuid,
+        access: Option<TerminalAccess>,
+    ) {
+        let held = &mut self.agent_edit_decisions.approval;
+        let Some((_, tool)) = held.take_if(|(current, _)| *current == id) else {
+            return;
+        };
+        let EditorToolCall::RequestTerminal { terminal, .. } = &tool.request.call else {
+            return;
+        };
+        let is_live = self
+            .agent_manager
+            .tool_is_live(&tool.request, &tool.response);
+        let access = access.filter(|_| is_live);
+        let session = tool.request.session_id.as_str();
+        let answer = self.answer_own_terminal(session, terminal, access);
+        let _ = tool.response.send(answer);
+    }
+
     fn service_native_approval(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        const TITLE: &str = "Agent approval";
         let Some((id, tool)) = self.agent_edit_decisions.approval.as_ref() else {
             return Ok(());
         };
@@ -102,11 +126,17 @@ impl Editor {
             .agent_manager
             .tool_is_live(&tool.request, &tool.response)
         {
-            self.answer_native_approval(*id, false);
+            let id = *id;
+            if matches!(tool.request.call, EditorToolCall::RequestTerminal { .. }) {
+                // Nobody waits for the answer, so it is not one to remember.
+                self.agent_edit_decisions.approval = None;
+            } else {
+                self.answer_native_approval(id, false);
+            }
             if self
                 .current_dialog
                 .as_ref()
-                .is_some_and(|d| d.shortcut_context() == TITLE)
+                .is_some_and(|d| d.shortcut_context() == APPROVAL_TITLE)
             {
                 self.current_dialog = None;
                 self.render(buffer)?;
@@ -119,6 +149,17 @@ impl Editor {
                 .is_some_and(|at| at.elapsed() < TYPING_PAUSE)
         {
             return Ok(());
+        }
+        if let EditorToolCall::RequestTerminal { terminal, access } = &tool.request.call {
+            match self.own_terminal_dialog(*id, terminal, *access) {
+                Some(dialog) => self.current_dialog = Some(Box::new(dialog)),
+                // The user closed it before the question came up.
+                None => {
+                    let id = *id;
+                    self.answer_terminal_request(id, None);
+                }
+            }
+            return self.render(buffer);
         }
         let EditorToolCall::ApproveNative {
             message,
@@ -144,7 +185,7 @@ impl Editor {
         let action = |accept| Action::AgentNativeApproval { id: *id, accept };
         let dialog = Confirmation::new_choices(
             self,
-            TITLE,
+            APPROVAL_TITLE,
             message,
             vec![
                 ConfirmationChoice::new("Decline", Some('n'), action(false)),

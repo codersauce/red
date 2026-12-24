@@ -10,6 +10,7 @@ use super::{
     Action, Editor, FocusTarget,
 };
 use crate::{
+    agent_tools::terminal::TerminalAccess,
     buffer::BufferId,
     color::Color,
     config::KeyAction,
@@ -32,6 +33,8 @@ pub(super) enum Control {
     User,
     /// Nothing runs in it.
     Idle,
+    /// A terminal of the user's that the agent may read.
+    Read,
 }
 
 /// Everything the title shows. It is painted again only when this changes.
@@ -43,6 +46,8 @@ pub(super) struct Title {
     control: Control,
     /// The user answered a question here, and the key takes them back.
     answered: bool,
+    /// The user's own terminal, shared.
+    own: bool,
     /// Address of the server that runs here.
     address: Option<String>,
     /// The conversation's other terminals, each with a sign for how it is doing.
@@ -72,7 +77,16 @@ impl Title {
             Control::Agent => (
                 format!(" {mark} Agent has control"),
                 format!(" {mark} {name} · Agent has control"),
-                "Take control",
+                if self.own {
+                    "Take back"
+                } else {
+                    "Take control"
+                },
+            ),
+            Control::Read => (
+                " The agent can read this".to_string(),
+                format!(" {name} · The agent can read this"),
+                "Stop sharing",
             ),
             Control::User => (
                 " You have control".to_string(),
@@ -91,7 +105,11 @@ impl Title {
         } else {
             who.clone()
         };
-        let full = format!("{seen} · {}", self.status);
+        let full = if self.status.is_empty() {
+            seen.clone()
+        } else {
+            format!("{seen} · {}", self.status)
+        };
         let long = format!(" {label} · {prefix} Enter ");
         let short = format!(" {label} ");
         let mut links = Vec::new();
@@ -171,13 +189,38 @@ impl Editor {
             && self
                 .window_terminal(window)
                 .and_then(|id| self.terminals.pane(id))
-                .is_some_and(|pane| pane.owned);
+                .is_some_and(|pane| pane.owned || pane.share.is_some());
         usize::from(is_shown)
     }
 
     fn agent_title(&self, id: BufferId, now: Instant) -> Option<Title> {
-        let pane = self.terminals.pane(id).filter(|pane| pane.owned)?;
+        let pane = self.terminals.pane(id)?;
         let still = self.config.agent.reduced_motion;
+        let since = pane.handoff.map(|at| now.saturating_duration_since(at));
+        let step = since
+            .map(|since| since.as_millis() / STEP.as_millis())
+            .and_then(|step| u8::try_from(step).ok())
+            .filter(|step| *step < STEPS && !still);
+        if pane.share.is_some() {
+            let control = self.terminal_control(pane)?;
+            let is_agents = control == Control::Agent;
+            let (mark, status) = pane.job_status(now);
+            let slide = step.filter(|_| is_agents);
+            return Some(Title {
+                name: pane.name(),
+                mark: if slide.is_some() { " " } else { mark },
+                status: if is_agents { status } else { String::new() },
+                control,
+                own: true,
+                answered: false,
+                address: None,
+                others: Vec::new(),
+                slide,
+            });
+        }
+        if !pane.owned {
+            return None;
+        }
         let (mark, status) = self
             .agent_watch
             .title(pane.agent.as_ref()?, now, still)
@@ -194,17 +237,14 @@ impl Editor {
                 (other, sign)
             })
             .collect();
-        let since = pane.handoff.map(|at| now.saturating_duration_since(at));
-        let slide = since
-            .map(|since| since.as_millis() / STEP.as_millis())
-            .and_then(|step| u8::try_from(step).ok())
-            .filter(|step| *step < STEPS && !still && control != Control::Idle);
+        let slide = step.filter(|_| control != Control::Idle);
         Some(Title {
             mark: if slide.is_some() { " " } else { mark },
             name: key.id.clone(),
             status,
             control,
             answered: pane.answering && control != Control::User,
+            own: false,
             address: self.agent_terminals.address(key).map(str::to_string),
             others,
             slide,
@@ -343,7 +383,19 @@ impl Editor {
         self.terminal_control(self.terminals.pane(id)?)
     }
 
+    /// A terminal of the user's in the active window that an agent may use.
+    pub(super) fn active_shared_terminal(&self) -> Option<BufferId> {
+        let id = self.window_terminal(self.window())?;
+        self.terminals.pane(id)?.share.as_ref().map(|_| id)
+    }
+
     fn terminal_control(&self, pane: &TerminalPane) -> Option<Control> {
+        if let Some(share) = &pane.share {
+            return Some(match share.access {
+                TerminalAccess::Run => Control::Agent,
+                TerminalAccess::Read => Control::Read,
+            });
+        }
         let key = pane.agent.as_ref().filter(|_| pane.owned)?;
         if pane.exit_status().is_some() {
             // After its conversation, a terminal only shows what is left.
@@ -407,14 +459,29 @@ impl Editor {
         screen: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
+        if let Some(id) = self.active_shared_terminal() {
+            self.resume_terminal(screen, runtime).await?;
+            self.take_own_terminal_back(id);
+            return self.render(screen);
+        }
         let control = self.active_terminal_control();
         if control != Some(Control::User) && self.finish_answering() {
             return self.render(screen);
         }
         match control {
-            None => self.set_legacy_message(Some(
-                "Only the agent's terminals can change hands".to_string(),
-            )),
+            None => {
+                let own = self.window_terminal(self.window());
+                let own = own.and_then(|id| self.terminals.pane(id));
+                let own = own.filter(|pane| pane.agent.is_none());
+                let message = match own {
+                    Some(pane) => format!(
+                        "This terminal is yours · mention {} to share it with the agent",
+                        pane.name()
+                    ),
+                    None => "Only terminals can change hands".to_string(),
+                };
+                self.set_legacy_message(Some(message));
+            }
             Some(control @ (Control::Agent | Control::Idle)) => {
                 // Control is for typing, so follow the program again.
                 self.resume_terminal(screen, runtime).await?;
@@ -424,7 +491,7 @@ impl Editor {
                     self.take_terminal_control(false);
                 }
             }
-            Some(Control::User) => self.return_terminal_control(),
+            Some(Control::User | Control::Read) => self.return_terminal_control(),
         }
         self.render(screen)
     }
@@ -535,9 +602,22 @@ impl Editor {
                 let line = truncate_display_width(&pane.label, 24);
                 super::terminal_windows::terminal_name(&format!("{} · {line}", key.id))
             }
-            _ if title.is_empty() => super::terminal_windows::terminal_name(&pane.label),
-            _ => super::terminal_windows::terminal_name(title),
+            _ => {
+                let shown = if title.is_empty() { &pane.label } else { title };
+                format!(
+                    "{} {}",
+                    super::terminal_windows::terminal_name(shown),
+                    pane.name()
+                )
+            }
         };
+        match &pane.share {
+            Some(share) if share.access == TerminalAccess::Run => {
+                name.push_str(" · Agent has control");
+            }
+            Some(_) => name.push_str(" · Agent can read"),
+            None => {}
+        }
         if pane.owned && pane.exit_status().is_none() {
             name.push_str(if pane.user_has_control() {
                 " · You have control"
@@ -562,6 +642,7 @@ mod tests {
             status: "Running · 12s".to_string(),
             control,
             answered: false,
+            own: false,
             address: None,
             others: Vec::new(),
             slide: None,

@@ -26,14 +26,14 @@ const DEFAULT_NAME: &str = "main";
 /// Starts and ends the line that Red puts below a command that ended.
 const RULE: &str = "──";
 /// Quiet time after which text left of the cursor counts as a question.
-const ASKS_AFTER: Duration = Duration::from_secs(2);
+pub(super) const ASKS_AFTER: Duration = Duration::from_secs(2);
 /// Quiet time after which a server has printed where it can be reached.
 const ADDRESS_AFTER: Duration = Duration::from_millis(300);
 /// How long `stop_terminal` waits for the last output.
 const STOP_WAIT: Duration = Duration::from_secs(5);
 const OUTPUT_BYTES: usize = 24 * 1024;
 /// Lines kept from the start of a long result, where the first error often is.
-const HEAD_LINES: usize = 40;
+pub(super) const HEAD_LINES: usize = 40;
 const UNSAVED_FILES: usize = 20;
 /// Size of a terminal nobody has looked at yet.
 const UNSEEN_SIZE: (usize, usize) = (100, 30);
@@ -80,12 +80,12 @@ struct Ended {
 }
 
 /// A tool call that has not been answered.
-struct Waiter {
-    reply: EditorToolReply,
-    until: Instant,
-    lines: usize,
+pub(super) struct Waiter {
+    pub(super) reply: EditorToolReply,
+    pub(super) until: Instant,
+    pub(super) lines: usize,
     /// It started the command, so it also learns what the command could not see.
-    first: bool,
+    pub(super) first: bool,
 }
 
 impl Run {
@@ -146,6 +146,26 @@ impl AgentTerminals {
     pub(super) fn directory(&self, key: &CommandKey) -> Option<PathBuf> {
         let run = self.runs.iter().find(|run| run.key == *key)?;
         Some(run.directory.clone())
+    }
+
+    /// The terminals of a conversation, for the agent.
+    pub(super) fn list(&self, session: &str, now: Instant) -> Vec<Value> {
+        let mine = self.runs.iter().filter(|run| run.key.session == session);
+        mine.map(|run| {
+            let status = match &run.end {
+                Some(_) => "idle",
+                None if run.yours => "the user works in it",
+                None => "busy",
+            };
+            let since = now.saturating_duration_since(run.started);
+            json!({
+                "terminal": run.key.id,
+                "status": status,
+                "last_command": run.line,
+                "started_seconds_ago": since.as_secs(),
+            })
+        })
+        .collect()
     }
 
     pub(super) fn is_yours(&self, key: &CommandKey) -> bool {
@@ -211,7 +231,7 @@ impl AgentTerminals {
 }
 
 /// Whether text a program stopped after reads like a question.
-fn is_question(text: &str) -> bool {
+pub(super) fn is_question(text: &str) -> bool {
     let text = text.trim_end().to_lowercase();
     let is_interpreter = text.ends_with('>') && text.len() <= 12;
     // As in "package name: (red)", unlike a count or a percentage.
@@ -239,7 +259,7 @@ fn is_question(text: &str) -> bool {
 
 /// The end of `text`, after a few lines from its start if `head` allows them.
 /// Returns whether anything is missing.
-fn clip(text: &str, lines: usize, head: usize) -> (String, bool) {
+pub(super) fn clip(text: &str, lines: usize, head: usize) -> (String, bool) {
     let text = text.trim_end();
     let all: Vec<_> = text.lines().collect();
     if all.len() <= lines && text.len() <= OUTPUT_BYTES {
@@ -324,6 +344,13 @@ impl Editor {
     }
 
     pub(super) fn dispatch_agent_terminal_at(&mut self, tool: PendingEditorTool, now: Instant) {
+        if Self::is_about_own_terminal(&tool.request.call)
+            && self
+                .agent_manager
+                .tool_is_live(&tool.request, &tool.response)
+        {
+            return self.dispatch_own_terminal(tool, now);
+        }
         let PendingEditorTool { request, response } = tool;
         if !self.agent_manager.tool_is_live(&request, &response) {
             let _ = response.send(Err("inactive agent turn".to_string()));
@@ -636,6 +663,7 @@ impl Editor {
     }
 
     pub(super) fn service_agent_terminals_at(&mut self, now: Instant) {
+        self.service_shared_terminals_at(now);
         let keys: Vec<_> = self
             .agent_terminals
             .runs
@@ -740,6 +768,7 @@ impl Editor {
             // What the user runs there is theirs, like any terminal they opened.
             pane.disown();
             let id = pane.buffer_id();
+            self.terminals.give_handle(id);
             self.name_terminal(id);
         }
     }
@@ -956,6 +985,6 @@ impl Editor {
     }
 }
 
-#[cfg(all(test, feature = "terminal"))]
+#[cfg(all(test, unix, feature = "terminal"))]
 #[path = "agent_terminals_tests.rs"]
-mod tests;
+pub(super) mod tests;

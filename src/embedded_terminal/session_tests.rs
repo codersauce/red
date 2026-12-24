@@ -561,3 +561,92 @@ fn a_screen_can_pass_from_one_program_elsewhere_to_the_next() {
         assert!(!session.is_busy());
     }
 }
+
+#[test]
+fn a_shell_says_when_a_command_ends_even_in_pieces() {
+    let mut marks = ShellMarks::default();
+    marks.read(b"\x1b[0m$ ");
+    assert!(!marks.seen);
+    marks.read(b"out\x1b]133;D;7\x07\x1b]133;A\x07$ ");
+    assert_eq!((marks.ended, marks.last_code), (1, Some(7)));
+    assert!(marks.seen);
+    for piece in [
+        &b"x\x1b[0m\x1b]13"[..],
+        b"3;D;1",
+        b"30;aid=4\x1b",
+        b"\\more",
+    ] {
+        marks.read(piece);
+    }
+    assert_eq!((marks.ended, marks.last_code), (2, Some(130)));
+    marks.read(b"\x1b]133;D\x1b\\");
+    assert_eq!((marks.ended, marks.last_code), (3, None));
+    marks.read(&[&b"\x1b]133;D"[..], &[b'x'; 100]].concat());
+    marks.read(b"plain");
+    assert_eq!(marks.ended, 3);
+    assert!(marks.rest.is_empty());
+}
+
+/// Every shell on this computer takes a command as written and runs only that.
+#[test]
+fn a_command_typed_for_the_user_runs_in_their_shell() {
+    let folder = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    // Away from the user's own configuration and history.
+    let home = tempfile::tempdir().unwrap();
+    let run = home.path().join("run");
+    for shell in ["sh", "bash", "zsh", "fish"] {
+        let places = ["/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"];
+        let found = places.map(|place| std::path::Path::new(place).join(shell));
+        let Some(program) = found.iter().find(|program| program.exists()) else {
+            continue;
+        };
+        std::fs::write(home.path().join(".zshrc"), "").unwrap();
+        let script = format!(
+            "#!/bin/sh\nexport HOME='{0}' ZDOTDIR='{0}'\nunset XDG_CONFIG_HOME XDG_DATA_HOME HISTFILE\nexec '{1}'\n",
+            home.path().display(),
+            program.display()
+        );
+        std::fs::write(&run, script).unwrap();
+        std::fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let mut session = TerminalSession::spawn(SpawnOptions {
+            shell: run.to_string_lossy().into_owned(),
+            command: None,
+            cwd: folder.clone(),
+            for_agent: false,
+            screen: ScreenOptions {
+                cols: 60,
+                rows: 12,
+                scrollback_lines: 100,
+                colors: TerminalColors::default(),
+            },
+        })
+        .unwrap();
+        let at_prompt =
+            |session: &mut TerminalSession| !session.is_busy() && session.position().cursor.1 > 0;
+        wait(&mut session, at_prompt);
+        std::thread::sleep(Duration::from_millis(300));
+        session.pump();
+        assert_eq!(session.directory().as_deref(), Some(&*folder), "{shell}");
+        session.set_read_only(true);
+        session.send_key(&press(KeyCode::Char('x'), KeyModifiers::NONE));
+
+        let line = r#"echo "it's $((40 + 2))" && printf '%s\n' "a  b""#;
+        let line = if shell.ends_with("fish") {
+            r#"echo "it's "(math 40 + 2) && printf '%s\n' "a  b""#
+        } else {
+            line
+        };
+        let from = session.position().cursor;
+        session.enter_command(line);
+        wait(&mut session, |session| {
+            session.text_since(from).unwrap() == line
+        });
+        session.submit_command().unwrap();
+        wait(&mut session, |session| {
+            session.output().unwrap().contains("\na  b")
+        });
+        let output = session.output().unwrap();
+        assert!(output.contains("it's 42\na  b"), "{shell}: {output}");
+    }
+}

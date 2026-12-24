@@ -5,7 +5,7 @@
 
 use crate::agent_tools::{
     dispatch::{dispatch_turn_tool, ToolContext},
-    terminal::{check_command, declined, place},
+    terminal::{check_command, declined, looks_destructive, place, OWN},
     EditorToolCall, EditorToolHost,
 };
 use anyhow::Result;
@@ -17,7 +17,7 @@ use std::{
 use tokio::sync::Mutex;
 
 pub(super) const AVAILABLE: bool = crate::embedded_terminal::AVAILABLE && !cfg!(windows);
-pub(super) const GUIDANCE: &str = " Run builds, tests, linters, scripts and dev servers with run_in_terminal: the user watches it live. Name the terminal after its job and use it again. Red asks them once for each exact command line and directory, so repeat the same line instead of varying it, and use Bash for quick lookups.";
+pub(super) const GUIDANCE: &str = " Run builds, tests, linters, scripts and dev servers with run_in_terminal: the user watches it live. Name the terminal after its job and use it again. Red asks them once for each exact command line and directory, so repeat the same line instead of varying it, and use Bash for quick lookups. When the user refers to a terminal of their own, as in @shell or \"my shell\", use list_terminals and request_terminal.";
 const DIRECTORIES_AND_COMMANDS: usize = 1024;
 
 /// Commands the user agreed to in one conversation, with their directory.
@@ -55,6 +55,30 @@ pub(super) async fn call(
             call,
         )
     };
+    if let EditorToolCall::RunInTerminal {
+        command,
+        terminal: Some(name),
+        ..
+    } = &call
+    {
+        // The user handed this shell over, which covers all but what can do harm.
+        if name.starts_with(OWN) {
+            check_command(command)?;
+            if looks_destructive(command) {
+                let question = EditorToolCall::ApproveNative {
+                    message: format!(
+                        "Let Claude Code run this once?\nIt can delete files or run as another user. It runs in your terminal {name:?}, without a sandbox."
+                    ),
+                    command: Some(command.clone()),
+                    lasting: false,
+                };
+                if dispatch(question).await?["approved"] != true {
+                    return Ok(declined());
+                }
+            }
+            return dispatch(call).await;
+        }
+    }
     if let EditorToolCall::RunInTerminal {
         command, directory, ..
     } = &call

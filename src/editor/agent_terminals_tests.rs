@@ -13,21 +13,21 @@ use crate::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
 
-const SESSION: &str = "chat";
+pub(in crate::editor) const SESSION: &str = "chat";
 
-type Reply = oneshot::Receiver<Result<Value, String>>;
+pub(in crate::editor) type Reply = oneshot::Receiver<Result<Value, String>>;
 
-struct Harness {
-    editor: Editor,
-    script: Script,
+pub(in crate::editor) struct Harness {
+    pub(in crate::editor) editor: Editor,
+    pub(in crate::editor) script: Script,
     turn: TurnId,
-    cancelled: Arc<AtomicBool>,
+    pub(in crate::editor) cancelled: Arc<AtomicBool>,
     root: tempfile::TempDir,
-    now: Instant,
+    pub(in crate::editor) now: Instant,
 }
 
 impl Harness {
-    fn new() -> Self {
+    pub(in crate::editor) fn new() -> Self {
         let mut config: Config = toml::from_str(include_str!("../../default_config.toml")).unwrap();
         config.lsp.servers.clear();
         config.clipboard.enabled = false;
@@ -56,7 +56,12 @@ impl Harness {
         }
     }
 
-    fn call_from(&mut self, session: &str, name: &str, arguments: Value) -> Reply {
+    pub(in crate::editor) fn call_from(
+        &mut self,
+        session: &str,
+        name: &str,
+        arguments: Value,
+    ) -> Reply {
         let (sender, reply) = oneshot::channel();
         let request = EditorToolRequest {
             session_id: SessionId::from_raw(session.to_string()),
@@ -69,7 +74,7 @@ impl Harness {
         reply
     }
 
-    fn call(&mut self, name: &str, arguments: Value) -> Reply {
+    pub(in crate::editor) fn call(&mut self, name: &str, arguments: Value) -> Reply {
         self.call_from(SESSION, name, arguments)
     }
 
@@ -79,7 +84,7 @@ impl Harness {
         (reply, process)
     }
 
-    fn wait(&mut self, ms: u64) {
+    pub(in crate::editor) fn wait(&mut self, ms: u64) {
         self.now += Duration::from_millis(ms);
         self.editor.service_agent_terminals_at(self.now);
     }
@@ -97,7 +102,7 @@ fn exit(process: ScriptedProcess, code: u32) {
     process.process.exit.send(ExitStatus { code }).unwrap();
 }
 
-fn answer(reply: &mut Reply) -> Value {
+pub(in crate::editor) fn answer(reply: &mut Reply) -> Value {
     reply.try_recv().expect("no answer yet").unwrap()
 }
 

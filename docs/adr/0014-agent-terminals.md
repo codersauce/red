@@ -9,7 +9,7 @@
 
 ## Decision
 
-An agent gets three tools. `run_in_terminal` starts a command and returns when it ends, asks a question, or has run for 30 seconds. `read_terminal` and `stop_terminal` work on terminals the same conversation started. There is no tool for typing.
+An agent gets three tools for terminals of its own. `run_in_terminal` starts a command and returns when it ends, asks a question, or has run for 30 seconds. `read_terminal` and `stop_terminal` work on terminals the same conversation started. There is no tool for typing.
 
 The editor owns the terminal, so the agent reads the text the user sees. The backend owns the process and decides whether it may start.
 
@@ -45,6 +45,20 @@ Red cleans up after each command, because a crash can leave the cursor hidden, t
 
 A terminal is busy while a command runs or the user has their shell in it. The agent then waits or uses another name. A conversation has at most four, and a new name takes over the one idle the longest.
 
+### The user's own terminals
+
+Two more tools reach the user's terminals. `list_terminals` gives names, folders and whether they are busy, and nothing they show. `request_terminal` asks the user for one. A mention such as `@shell` in the user's message grants reading without a question, because the user typed it.
+
+Running commands always takes a question, with declining as the default, because the shell is the user's: no sandbox, their credentials and whatever state they left in it. The question never shows the agent's own words, which could mislead. A declined terminal cannot be asked for again before the user's next message.
+
+The agent still has no way to type. Red puts one line at an idle prompt as a paste, so the shell neither completes nor expands it, and presses Enter only when the screen shows exactly that line. Line breaks, tabs and history references such as `!!` are refused, because a shell could turn them into something else. The user's keys stay out meanwhile, so both never edit one line.
+
+Codex's rules apply to these commands as to any other. Handing the shell over stands in for Claude Code's approval of each command. In both, commands that can delete files or run as another user ask again.
+
+The end of a command comes from the shell's own marks (OSC 133). Without them Red waits until the shell has the terminal again and is quiet, and says that the exit code is unknown. Red does not install anything in the user's shell to get them.
+
+Taking the terminal back is one key, does not stop what runs, and leaves reading. The same key again ends that.
+
 ### Lifetime
 
 Stopping a turn stops the command it waits for, unless the user has control. Other commands keep running between turns, are listed in the statusline message, and hold back quitting. They end with the conversation.
@@ -53,7 +67,7 @@ Stopping a turn stops the command it waits for, unless the user has control. Oth
 
 Eight commands run at once per editor. A result has at most 2,000 lines, with its start and end kept. The tools are absent without the `terminal` feature, in editor-only sessions, in inline assist, in commit messages and on Windows.
 
-Whatever a program prints is visible to the agent, including text the user typed that the program echoed.
+Whatever a program prints is visible to the agent, including text the user typed that the program echoed. Sharing a terminal of the user's shows its earlier output too.
 
 ## Alternatives
 

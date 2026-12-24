@@ -5,6 +5,7 @@
 
 use std::{
     io::{Read, Write},
+    path::PathBuf,
     sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
     time::{Duration, Instant},
 };
@@ -43,6 +44,7 @@ const QUEUED_CHUNKS: usize = 16;
 const MAX_RENDER_HOLD: Duration = Duration::from_millis(200);
 /// A background job can keep the PTY open after the shell exits.
 const EXIT_DRAIN: Duration = Duration::from_millis(100);
+#[cfg(unix)]
 const HANGUP_GRACE: Duration = Duration::from_millis(500);
 
 /// Turns off what a program that ended, or crashed, may have left on: margins, origin and
@@ -166,6 +168,57 @@ pub struct TerminalSession {
     dirty: bool,
     exited: Option<(ExitStatus, Instant)>,
     exit_reported: bool,
+    marks: ShellMarks,
+    /// The user typed since the prompt was last known to be clear.
+    was_typed_in: bool,
+}
+
+/// What a shell says about its commands with OSC 133.
+#[derive(Default)]
+struct ShellMarks {
+    /// The shell also reports ends, once it has reported a prompt.
+    seen: bool,
+    ended: u64,
+    last_code: Option<u32>,
+    /// The end of the output so far, where a mark can be cut in two.
+    rest: Vec<u8>,
+}
+
+impl ShellMarks {
+    fn read(&mut self, bytes: &[u8]) {
+        const END: &[u8] = b"\x1b]133;D";
+        self.rest.extend_from_slice(bytes);
+        let mut from = 0;
+        while let Some(at) = self.rest[from..].iter().position(|byte| *byte == 0x1b) {
+            let mark = &self.rest[from + at..];
+            self.seen |= mark.starts_with(b"\x1b]133;A") || mark.starts_with(END);
+            let Some(code) = mark.strip_prefix(END) else {
+                if END.starts_with(mark) {
+                    from += at;
+                    break;
+                }
+                from += at + 1;
+                continue;
+            };
+            let end = code.iter().position(|byte| matches!(byte, 0x07 | 0x1b));
+            let Some(end) = end.filter(|end| *end <= 64) else {
+                // An unfinished mark waits for more, unless it is no mark at all.
+                from += at + if code.len() > 64 { 1 } else { 0 };
+                if code.len() > 64 {
+                    continue;
+                }
+                break;
+            };
+            self.ended += 1;
+            self.last_code = std::str::from_utf8(&code[..end])
+                .ok()
+                .and_then(|code| code.strip_prefix(';')?.split(';').next()?.parse().ok());
+            from += at + END.len() + end;
+        }
+        let keeps = self.rest[from..].first() == Some(&0x1b);
+        self.rest
+            .drain(..if keeps { from } else { self.rest.len() });
+    }
 }
 
 impl std::fmt::Debug for TerminalSession {
@@ -217,6 +270,8 @@ impl TerminalSession {
             dirty: true,
             exited: None,
             exit_reported: false,
+            marks: ShellMarks::default(),
+            was_typed_in: false,
         };
         session.set_colors(&options.colors);
         Ok(session)
@@ -458,6 +513,102 @@ impl TerminalSession {
         )
     }
 
+    /// Keeps the user's keys out while the agent has their shell.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    /// Whether the user may have left something at the prompt. Even after Enter, a shell
+    /// can still wait for the end of a quote.
+    pub fn was_typed_in(&self) -> bool {
+        self.was_typed_in
+    }
+
+    /// Puts a command at the prompt without running it, as if pasted, so that the shell
+    /// neither completes nor expands it.
+    pub fn enter_command(&mut self, line: &str) {
+        let bytes = if self.mode(Mode::BRACKETED_PASTE) {
+            format!("\x1b[200~{line}\x1b[201~")
+        } else {
+            line.to_string()
+        };
+        Process::send(self.process.as_ref(), bytes.into_bytes());
+    }
+
+    /// Runs what [`Self::enter_command`] put at the prompt. Its output begins here.
+    pub fn submit_command(&mut self) -> anyhow::Result<()> {
+        let terminal = &self.engine.get().terminal;
+        let at = Point::Active(PointCoordinate {
+            x: 0,
+            y: u32::from(terminal.cursor_y()?),
+        });
+        let start = terminal.track_grid_ref(at)?;
+        self.engine.get_mut().chapter = Some(start);
+        Process::send(self.process.as_ref(), b"\r".to_vec());
+        Ok(())
+    }
+
+    /// Presses Ctrl-C, which also clears a prompt and leaves its text in sight.
+    pub fn interrupt(&mut self) {
+        self.was_typed_in = false;
+        Process::send(self.process.as_ref(), vec![0x03]);
+    }
+
+    /// Whether the shell marks its prompts and commands.
+    pub fn has_marks(&self) -> bool {
+        self.marks.seen
+    }
+
+    /// Commands the shell has reported as done, and the exit code of the last one.
+    pub fn commands_done(&self) -> (u64, Option<u32>) {
+        (self.marks.ended, self.marks.last_code)
+    }
+
+    /// Text between a position and the cursor, without the breaks of wrapped rows.
+    pub fn text_since(&self, from: (usize, usize)) -> anyhow::Result<String> {
+        let terminal = &self.engine.get().terminal;
+        let to = self.position().cursor;
+        let mut text = String::new();
+        for row in from.0..=to.0 {
+            if row > from.0 && !self.continues_line(row)? {
+                text.push('\n');
+            }
+            let start = if row == from.0 { from.1 } else { 0 };
+            let end = if row == to.0 {
+                to.1
+            } else {
+                usize::from(self.size.0)
+            };
+            for x in start..end {
+                let point = Point::Screen(PointCoordinate {
+                    x: u16::try_from(x)?,
+                    y: u32::try_from(row)?,
+                });
+                let mut cell = ['\0'; 8];
+                let cell_ref = terminal.grid_ref(point)?;
+                let length = cell_ref.graphemes(&mut cell)?;
+                if length > 0 {
+                    text.extend(&cell[..length]);
+                } else if !matches!(
+                    cell_ref.cell()?.wide()?,
+                    ghostty_vt::screen::CellWide::SpacerTail
+                        | ghostty_vt::screen::CellWide::SpacerHead
+                ) {
+                    text.push(' ');
+                }
+            }
+        }
+        Ok(text)
+    }
+
+    /// Folder the program is in now, where the system tells.
+    pub fn directory(&self) -> Option<PathBuf> {
+        match &self.process.as_ref()?.host {
+            Host::Pty { pid, .. } => working_directory((*pid)?),
+            Host::Remote(_) => None,
+        }
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
@@ -498,6 +649,15 @@ impl TerminalSession {
             };
             match process.output.try_recv() {
                 Ok(bytes) => {
+                    if matches!(
+                        process.host,
+                        Host::Pty {
+                            interactive: true,
+                            ..
+                        }
+                    ) {
+                        self.marks.read(&bytes);
+                    }
                     self.engine.get_mut().terminal.vt_write(&bytes);
                     self.dirty = true;
                     self.apply_events(&mut pumped);
@@ -595,6 +755,8 @@ impl TerminalSession {
         if let (Some(foreground), Some(pid)) = (master.process_group_leader(), *pid) {
             return i64::from(foreground) != i64::from(pid);
         }
+        #[cfg(not(unix))]
+        let _ = (master, pid);
         true
     }
 
@@ -713,6 +875,7 @@ impl TerminalSession {
             engine.terminal.scroll_viewport(ScrollViewport::Bottom);
             self.dirty = true;
         }
+        self.was_typed_in = true;
         self.send(bytes);
     }
 
@@ -1049,6 +1212,44 @@ impl Drop for TerminalSession {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+#[cfg(target_os = "macos")]
+fn working_directory(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: all-zero bytes are a valid value of this plain C struct.
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info);
+    // SAFETY: the pointer and the size describe `info`, which outlives the call.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            i32::try_from(pid).ok()?,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut info).cast(),
+            size as i32,
+        )
+    };
+    if usize::try_from(read).ok()? != size {
+        return None;
+    }
+    let path = info.pvi_cdir.vip_path.as_flattened();
+    let bytes: Vec<u8> = path
+        .iter()
+        .take_while(|byte| **byte != 0)
+        .map(|byte| *byte as u8)
+        .collect();
+    (!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
+}
+
+#[cfg(target_os = "linux")]
+fn working_directory(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn working_directory(_: u32) -> Option<PathBuf> {
+    None
 }
 
 /// Ends the child the way closing a terminal does, then insists.

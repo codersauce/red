@@ -765,12 +765,36 @@ Open the terminal with Alt-t. Its title says who has control:
 
 The title has the same action as a button, lists the other terminals and links
 to a server's local address. Click one to open it. When nothing runs, taking
-control opens your own shell there, and returning control closes it. While you have control, the agent
-cannot stop the terminal, but it can see everything on it. Use a terminal of
-your own for anything it should not see.
+control opens your own shell there, and returning control closes it. While you
+have control, the agent cannot stop the terminal, but it can see everything on
+it. Use a terminal of your own for anything it should not see.
 
 When a command asks a question, its title says **Needs you**. Alt-t then opens
 it with you in control, and Ctrl-w Enter takes you back to where you were.
+
+#### Share your own terminal
+
+Your terminals have names such as `@shell` and `@shell-2`, shown in the
+statusline. An agent can list their names, their folders and whether they are
+busy. It sees nothing else until you share one:
+
+- Mention it, as in "why did this fail in @shell?", and the agent can read that
+  terminal, earlier output included. `@terminal` means the one you used last.
+- Say it in words, as in "take over my shell". The agent then asks, and you
+  choose **Decline**, **Let it read** or **Hand over**. After you decline, it
+  cannot ask for that terminal again before your next message.
+
+After **Hand over** the agent runs commands in your shell: as you, with your
+folder and variables, and without a sandbox. It runs one line at a time, only
+while the shell waits at its prompt. It cannot type an answer to a program. Your
+Codex rules still apply, and Red still asks before a command such as `rm -f` or
+`sudo`. Text you left at the prompt is cancelled but stays in sight.
+
+Your keys stay out while the agent has control. Ctrl-w Enter takes the terminal
+back, and what runs in it goes on. The agent can still read it until you press
+Ctrl-w Enter again. Sharing also ends with the conversation. Fish and other
+shells that mark their commands tell the agent the exit code. With the rest it
+has to judge by the output.
 
 **Changes** above a reply lists editor writes and their save status at the
 time of the edit. Select a file to open its first changed line or the heading

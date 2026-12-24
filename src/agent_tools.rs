@@ -247,6 +247,13 @@ pub enum EditorToolCall {
     },
     /// Stop a command this conversation started.
     StopTerminal { terminal: String },
+    /// Name the conversation's terminals and the user's own, without what they show.
+    ListTerminals {},
+    /// Ask the user to share a terminal of their own.
+    RequestTerminal {
+        terminal: String,
+        access: terminal::TerminalAccess,
+    },
     /// Read installed Lua SDK help, recipes or workflow guidance.
     PluginHelp { query: String },
     /// Validate a workspace Lua package in a disposable worker.
@@ -417,7 +424,10 @@ impl EditorToolCall {
     pub fn may_wait_for_user(&self) -> bool {
         matches!(
             self,
-            Self::ApproveNative { .. } | Self::WriteFile { .. } | Self::ApplyEdits { .. }
+            Self::ApproveNative { .. }
+                | Self::WriteFile { .. }
+                | Self::ApplyEdits { .. }
+                | Self::RequestTerminal { .. }
         )
     }
 
@@ -425,7 +435,11 @@ impl EditorToolCall {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            Self::RunInTerminal { .. } | Self::ReadTerminal { .. } | Self::StopTerminal { .. }
+            Self::RunInTerminal { .. }
+                | Self::ReadTerminal { .. }
+                | Self::StopTerminal { .. }
+                | Self::ListTerminals {}
+                | Self::RequestTerminal { .. }
         )
     }
 
@@ -462,6 +476,10 @@ impl EditorToolCall {
             }
             Self::ReadTerminal { .. } => "Reading a terminal".to_string(),
             Self::StopTerminal { .. } => "Stopping a command".to_string(),
+            Self::ListTerminals {} => "Listing terminals".to_string(),
+            Self::RequestTerminal { terminal, .. } => {
+                format!("Asking for {}", presentation::label(terminal, 24))
+            }
             Self::LspStatus { path } => format!("Inspecting language server for {path}"),
             Self::LspDiagnostics { .. } => "Reading language-server diagnostics".to_string(),
             Self::LspPrepareRename { path, .. } => format!("Checking rename in {path}"),

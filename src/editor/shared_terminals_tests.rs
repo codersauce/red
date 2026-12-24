@@ -1,0 +1,392 @@
+use super::{
+    super::{
+        agent_terminals::tests::{answer, Harness, Reply, SESSION},
+        terminal_control::Control,
+    },
+    *,
+};
+
+const WIDTH: usize = 130;
+
+/// An editor with a real shell of the user's, and an agent that knows nothing of it.
+struct Shell {
+    h: Harness,
+    screen: RenderBuffer,
+    runtime: Runtime,
+    id: BufferId,
+}
+
+impl Shell {
+    async fn new() -> Self {
+        let mut h = Harness::new();
+        // Quiet and the same everywhere: no startup files, no history.
+        h.editor.config.terminal.shell = Some("/bin/sh".to_string());
+        let mut screen = RenderBuffer::new(WIDTH, 24, &Style::default());
+        h.editor.open_terminal(None, &mut screen).await.unwrap();
+        let id = h.editor.current_buffer().id();
+        let mut shell = Self {
+            h,
+            screen,
+            runtime: Runtime::new(),
+            id,
+        };
+        shell
+            .until(|s| s.pane().is_idle() && s.pane().session.position().cursor.1 > 0)
+            .await;
+        shell
+    }
+
+    fn pane(&mut self) -> &mut TerminalPane {
+        self.h.editor.terminals.pane_mut(self.id).unwrap()
+    }
+
+    /// Lets real time pass until something is so.
+    async fn until(&mut self, done: impl Fn(&mut Self) -> bool) {
+        for _ in 0..1000 {
+            self.h.now = Instant::now();
+            self.h
+                .editor
+                .service_terminals(&mut self.screen)
+                .await
+                .unwrap();
+            self.h.wait(0);
+            if done(self) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out: {}", self.text());
+    }
+
+    async fn reply(&mut self, mut reply: Reply) -> Result<Value, String> {
+        for _ in 0..1000 {
+            if let Ok(result) = reply.try_recv() {
+                return result;
+            }
+            self.h.now = Instant::now();
+            self.h
+                .editor
+                .service_terminals(&mut self.screen)
+                .await
+                .unwrap();
+            self.h.wait(0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("no answer: {}", self.text());
+    }
+
+    fn text(&mut self) -> String {
+        self.pane().session.transcript().unwrap().text
+    }
+
+    fn run(&mut self, command: &str) -> Reply {
+        let call = json!({"command": command, "terminal": "@shell"});
+        self.h.call("run_in_terminal", call)
+    }
+
+    fn read(&mut self) -> Reply {
+        self.h.call("read_terminal", json!({"terminal": "@shell"}))
+    }
+
+    fn request(&mut self, access: &str) -> Reply {
+        let call = json!({"terminal": "@shell", "access": access});
+        self.h.call("request_terminal", call)
+    }
+
+    fn drawn(&mut self) -> String {
+        self.h.editor.render(&mut self.screen).unwrap();
+        let rows = self.screen.cells.chunks(WIDTH);
+        rows.map(|row| row.iter().map(|cell| cell.c).collect::<String>() + "\n")
+            .collect()
+    }
+
+    fn hand_over(&mut self) {
+        self.h
+            .editor
+            .share_terminal(self.id, SESSION, TerminalAccess::Run)
+            .unwrap();
+    }
+
+    async fn take_back(&mut self) {
+        self.h
+            .editor
+            .change_terminal_control(&mut self.screen, &mut self.runtime)
+            .await
+            .unwrap();
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            let code = if c == '\n' {
+                KeyCode::Enter
+            } else {
+                KeyCode::Char(c)
+            };
+            let key = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            self.h.editor.terminal_key_event(&key);
+        }
+    }
+}
+
+#[test]
+fn a_mention_is_a_word_after_an_at_sign() {
+    let found: Vec<_> =
+        mentions("look at @shell, (@npm-2) and @Shell. me@shell a.@b @ @- @shell/tools").collect();
+    assert_eq!(found, ["shell", "npm-2", "Shell"]);
+}
+
+#[tokio::test]
+async fn an_agent_sees_a_name_and_a_folder_until_the_user_agrees() {
+    let mut s = Shell::new().await;
+    s.type_text("echo sesame\n");
+    s.until(|s| s.text().contains("\nsesame") && s.pane().is_idle())
+        .await;
+
+    let mut list = s.h.call("list_terminals", json!({}));
+    let list = answer(&mut list);
+    let own = &list["the_users"][0];
+    assert_eq!(
+        (&own["terminal"], &own["access"]),
+        (&json!("@shell"), &json!("none"))
+    );
+    assert_eq!(own["status"], "idle");
+    assert!(own["folder"]
+        .as_str()
+        .is_some_and(|folder| !folder.is_empty()));
+    assert!(!list.to_string().contains("sesame"));
+    for mut refused in [s.read(), s.run("ls")] {
+        let error = refused.try_recv().unwrap().unwrap_err();
+        assert!(error.contains("request_terminal"), "{error}");
+    }
+
+    // The question names the terminal, and Enter or Esc declines.
+    let mut asked = s.request("run");
+    assert!(asked.try_recv().is_err());
+    s.h.editor.last_user_input_at = None;
+    s.h.editor
+        .service_agent_edit_decision(&mut s.screen)
+        .unwrap();
+    let drawn = s.drawn();
+    for part in [
+        "use your terminal @shell?",
+        "Decline",
+        "Let it read",
+        "Hand over",
+        "without a sandbox",
+    ] {
+        assert!(drawn.contains(part), "{part}: {drawn}");
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let dialog = s.h.editor.current_dialog.as_mut().unwrap();
+    let Some(KeyAction::Multiple(actions)) = dialog.handle_event(&enter) else {
+        panic!("Enter did nothing");
+    };
+    let Some(Action::AgentTerminalAccess { id, access: None }) = actions.last() else {
+        panic!("{actions:?}");
+    };
+    s.h.editor.current_dialog = None;
+    s.h.editor.answer_terminal_request(*id, None);
+    assert_eq!(answer(&mut asked)["declined"], true);
+    assert!(s.read().try_recv().unwrap().is_err());
+
+    // It cannot ask again before the user's next message.
+    let mut again = s.request("read");
+    assert_eq!(answer(&mut again)["declined"], true);
+    assert!(!s.h.editor.agent_edit_decisions.is_waiting());
+    s.h.editor.note_terminal_mentions("go on");
+    let mut again = s.request("read");
+    assert!(again.try_recv().is_err());
+    assert!(s.h.editor.agent_edit_decisions.is_waiting());
+}
+
+#[tokio::test]
+async fn a_mention_lets_the_agent_read_and_no_more() {
+    let mut s = Shell::new().await;
+    s.type_text("echo look\n");
+    s.until(|s| s.text().contains("\nlook") && s.pane().is_idle())
+        .await;
+    s.h.editor
+        .note_terminal_mentions("what went wrong in @shell?");
+    let note = s.h.editor.share_mentioned_terminals(SESSION);
+    assert!(note.contains("@shell") && note.contains("\nlook"), "{note}");
+    let message = s.h.editor.last_error.clone().unwrap_or_default();
+    assert_eq!(message, "Codex can read @shell");
+    assert!(s.h.editor.share_mentioned_terminals(SESSION).is_empty());
+    let mut read = s.read();
+    assert!(answer(&mut read)["output"]
+        .as_str()
+        .unwrap()
+        .contains("look"));
+    assert!(s.run("ls").try_recv().unwrap().is_err());
+    assert!(s.drawn().contains("@shell · The agent can read this"));
+    // It is still the user's to type in.
+    s.type_text("echo mine\n");
+    s.until(|s| s.text().contains("\nmine")).await;
+
+    s.take_back().await;
+    assert!(s.read().try_recv().unwrap().is_err());
+    assert!(!s.drawn().contains("The agent can read"));
+}
+
+#[tokio::test]
+async fn a_shell_handed_over_runs_whole_lines_until_it_is_taken_back() {
+    let mut s = Shell::new().await;
+    s.type_text("half a tho");
+    s.until(|s| s.text().contains("half a tho")).await;
+    s.hand_over();
+    assert_eq!(s.h.editor.active_terminal_control(), Some(Control::Agent));
+    // The user's keys stay out, and say why.
+    s.type_text("ught\n");
+    let message = s.h.editor.last_error.clone().unwrap_or_default();
+    assert!(message.contains("Ctrl-w Enter takes it back"), "{message}");
+
+    let reply = s.run("cd / && pwd && echo \"it's done\"");
+    // The line uncovers itself before it runs.
+    s.until(|s| {
+        matches!(
+            s.pane().job.as_ref().map(|job| job.step),
+            Some(Step::Typed(..))
+        )
+    })
+    .await;
+    s.until(|s| s.text().contains("it's done\"")).await;
+    let first = s.drawn();
+    assert!(!first.contains("it's done"), "{first}");
+    let report = s.reply(reply).await.unwrap();
+    assert_eq!(report["terminal"], "@shell");
+    assert_eq!(report["folder"], "/");
+    assert!(
+        report["output"]
+            .as_str()
+            .unwrap()
+            .contains("\n/\nit's done\n"),
+        "{report}"
+    );
+    assert!(
+        report.get("note").is_some(),
+        "sh does not tell its exit codes"
+    );
+    // The draft was never run, and is still in sight.
+    assert!(s.text().contains("half a tho") && !s.text().contains("ught"));
+
+    // One at a time, and taking it back does not stop what runs.
+    let reply = s.run("printf 'go? '; read -r x; echo \"got $x\"");
+    s.until(|s| s.text().contains("\ngo? ")).await;
+    let mut busy = s.run("ls");
+    assert!(busy.try_recv().unwrap().unwrap_err().contains("busy"));
+    s.take_back().await;
+    let report = s.reply(reply).await.unwrap();
+    assert_eq!(report["user_has_control"], true);
+    s.type_text("on\n");
+    s.until(|s| s.text().contains("\ngot on")).await;
+    assert!(s.run("ls").try_recv().unwrap().is_err());
+    let read = s.read();
+    let report = s.reply(read).await.unwrap();
+    assert!(report["output"].as_str().unwrap().contains("got on"));
+}
+
+#[tokio::test]
+async fn nothing_runs_if_the_prompt_does_not_show_the_line() {
+    let mut s = Shell::new().await;
+    s.type_text("stty -echo\n");
+    s.until(|s| s.pane().is_idle() && s.text().contains("stty"))
+        .await;
+    std::thread::sleep(Duration::from_millis(100));
+    s.hand_over();
+    let reply = s.run("echo unseen > /dev/null; echo ran");
+    let error = s.reply(reply).await.unwrap_err();
+    assert!(error.contains("nothing ran"), "{error}");
+    std::thread::sleep(Duration::from_millis(100));
+    s.until(|_| true).await;
+    assert!(!s.text().contains("ran\n"));
+    for command in ["a\nb", "echo !!"] {
+        assert!(s.run(command).try_recv().unwrap().is_err(), "{command}");
+    }
+}
+
+#[tokio::test]
+async fn sharing_ends_with_the_conversation_and_is_for_one_at_a_time() {
+    let mut s = Shell::new().await;
+    s.hand_over();
+    let other =
+        s.h.editor
+            .share_terminal(s.id, "other", TerminalAccess::Read);
+    assert!(other.is_err());
+    s.h.script.lose("gone");
+    while s.h.editor.agent_manager.agents_mut().poll().is_some() {}
+    s.h.wait(1);
+    assert!(s.pane().share.is_none());
+    s.type_text("echo free\n");
+    s.until(|s| s.text().contains("\nfree")).await;
+}
+
+#[tokio::test]
+async fn every_terminal_of_the_users_has_a_name_to_mention() {
+    let mut s = Shell::new().await;
+    for command in [None, Some("/bin/cat -u"), Some("cat")] {
+        let command = command.map(str::to_string);
+        s.h.editor
+            .open_terminal(command, &mut s.screen)
+            .await
+            .unwrap();
+    }
+    let names: Vec<_> =
+        s.h.editor
+            .terminals
+            .own_terminals()
+            .map(TerminalPane::name)
+            .collect();
+    assert_eq!(names, ["@shell", "@shell-2", "@cat", "@cat-2"]);
+    let name = s.h.editor.current_buffer().name().to_string();
+    assert!(name.contains("@cat-2"), "{name}");
+}
+
+#[tokio::test]
+async fn an_unfinished_quote_is_not_an_idle_prompt() {
+    let mut s = Shell::new().await;
+    s.type_text("echo \"rm -rf /tmp/\n");
+    s.until(|s| s.text().contains("\n>")).await;
+    s.hand_over();
+    let reply = s.run("echo \"alone\"");
+    let report = s.reply(reply).await.unwrap();
+    assert!(!report["output"].as_str().unwrap().contains("rm -rf"));
+    assert!(s.text().contains("\nalone\n"), "{}", s.text());
+}
+
+#[tokio::test]
+async fn a_question_of_the_shell_itself_is_for_the_user() {
+    let mut s = Shell::new().await;
+    s.hand_over();
+    let reply = s.run("printf 'Which color? '; read -r x; echo \"got $x\"");
+    let report = s.reply(reply).await.unwrap();
+    assert_eq!(report["waiting_for_input"], true, "{report}");
+    let mut busy = s.run("echo sneaky");
+    assert!(busy.try_recv().unwrap().unwrap_err().contains("busy"));
+    s.take_back().await;
+    s.type_text("teal\n");
+    s.until(|s| s.text().contains("\ngot teal")).await;
+}
+
+#[tokio::test]
+async fn a_shell_that_ends_answers_the_agent() {
+    let mut s = Shell::new().await;
+    s.hand_over();
+    let mut reply = s.run("exit");
+    // Its window closes with it, as after any `exit`.
+    let mut result = None;
+    for _ in 0..1000 {
+        s.h.now = Instant::now();
+        s.h.editor.service_terminals(&mut s.screen).await.unwrap();
+        s.h.wait(0);
+        result = reply.try_recv().ok();
+        if result.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let error = result.unwrap().unwrap_err();
+    assert!(error.contains("the user's"), "{error}");
+    let mut list = s.h.call("list_terminals", json!({}));
+    assert_eq!(answer(&mut list)["the_users"], json!([]));
+}
