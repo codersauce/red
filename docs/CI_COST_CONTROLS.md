@@ -22,17 +22,46 @@ The workspace integration tests build both `red` and `red-fff-parity`.
 The keyboard and search checks reuse those binaries. Keep the integration
 targets in the workspace test command when changing CI or Runner Sizing.
 
+## Who uses WarpBuild
+
+The repository variable `WARP_USERS` is a JSON list of GitHub logins, for example
+`["octocat"]`. A pull request uses WarpBuild only if its branch is in this
+repository and its author is in the list. Forks, bots and all other authors use
+GitHub's runners. Who pushes to the branch or adds a label doesn't matter.
+
+Pushes, scheduled runs and manual runs use WarpBuild while the list isn't empty.
+Set the variable to `[]` or delete it to move everything back to GitHub's runners.
+Runner Sizing is the exception, because it compares WarpBuild's runners.
+
+GitHub's expressions can't share this rule between workflows, so each job that
+can use WarpBuild repeats it. `tests/test_ci_policy.py` evaluates the expressions
+in the workflow files. Add a job there when it gets a WarpBuild runner.
+
+These Apple Silicon jobs follow the rule along with the test suite:
+
+- Plugin Check: JSON-RPC workbench and packaged Lua SDK
+- Installers: Unix fixture and latest release
+- Performance: navigation replay
+- Nix package
+
+They only check results, not how fast the Mac is. Rust Test Performance stays on
+GitHub's runners because its result is the time it measures. Intel Macs stay there
+too, and so do the release and Revide workflows.
+
+`warp-macos-latest-arm64-6x` runs macOS 15, while GitHub's `macos-latest` can be
+newer. Jobs that name macOS 15 use the versioned label `warp-macos-15-arm64-6x`.
+
 ## Fast CI for an active review
 
-Apply the `ci-fast` label to a same-repository PR to start a replacement CI
-run immediately. Later pushes keep the faster runners until the label is
+Apply the `ci-fast` label to a PR that can use WarpBuild (see above) to start a
+replacement CI run immediately. Later pushes keep the faster runners until the label is
 removed. Removing it changes the next run and leaves the current run alone.
 Adding the label late repeats completed CI jobs, so apply it early when possible.
 
 Planning, workflow lint, formatting, changelog and the gate use WarpBuild
 Linux 2x. Clippy, runtime self-check and documentation use Linux 8x.
 The test matrix, required checks and secondary workflows stay the same.
-Forks use standard GitHub runners. Other labels leave the active run alone
+For other PRs the label does nothing. Other labels leave the active run alone
 and must never report a skipped check named `CI Gate`.
 
 On a `release/v*` PR, `ci-fast` also cross-compiles the Intel macOS binary
