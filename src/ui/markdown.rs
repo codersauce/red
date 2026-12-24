@@ -13,7 +13,7 @@ use super::text_link::{
 use crate::{
     highlighter::Highlighter,
     highlighter::StyleInfo,
-    mermaid::{self, MermaidDrawing},
+    mermaid::{self, Budget, MermaidDrawing},
     theme::{DiffPalette, Style, Theme},
     unicode_utils::display_width,
 };
@@ -198,6 +198,7 @@ struct MarkdownRenderer<'a> {
     quote_depth: usize,
     code: Option<(String, String)>,
     mermaid: MermaidDrawing,
+    budget: Option<&'a Budget>,
     /// The current code block has its closing fence.
     code_closed: bool,
     diagrams: usize,
@@ -224,6 +225,7 @@ impl<'a> MarkdownRenderer<'a> {
             quote_depth: 0,
             code: None,
             mermaid: MermaidDrawing::Off,
+            budget: None,
             code_closed: false,
             diagrams: 0,
             code_block_chrome,
@@ -540,7 +542,9 @@ impl<'a> MarkdownRenderer<'a> {
         }
         self.diagrams += 1;
         let width = self.width.saturating_sub(spans_width(prefix));
-        let diagram = mermaid::Source::new(code)?.text(width, ascii).ok()?;
+        let diagram = mermaid::Source::new(code)?
+            .text(width, ascii, self.budget?)
+            .ok()?;
         let source: Arc<str> = code.trim_end_matches('\n').into();
         let rows = diagram.lines.iter().map(|text| {
             let mut spans = prefix.to_vec();
@@ -742,17 +746,20 @@ pub(crate) fn render_markdown_lines(text: &str, width: usize) -> Vec<RenderedTex
     render_markdown_lines_with_highlighter(text, width, None)
 }
 
-/// Markdown of a conversation, with complete Mermaid blocks as diagrams.
+/// Markdown of a conversation, with complete Mermaid blocks as diagrams. All messages of
+/// one layout share the budget.
 pub(crate) fn render_conversation_markdown_lines(
     text: &str,
     width: usize,
     mermaid: MermaidDrawing,
+    budget: &Budget,
 ) -> Vec<RenderedTextLine> {
     if width == 0 || text.is_empty() {
         return Vec::new();
     }
     let mut renderer = MarkdownRenderer::new(width, None, CodeBlockChrome::Framed);
     renderer.mermaid = mermaid;
+    renderer.budget = Some(budget);
     renderer.render(text)
 }
 
@@ -1942,12 +1949,14 @@ mod tests {
         assert_fits(&lines, 44);
     }
 
+    fn conversation(text: &str, width: usize, mermaid: MermaidDrawing) -> Vec<RenderedTextLine> {
+        render_conversation_markdown_lines(text, width, mermaid, &Budget::default())
+    }
+
     #[test]
     fn a_conversation_draws_only_complete_mermaid_blocks() {
         let open = "Look:\n\n```mermaid\nflowchart TD\n  A[Start] --> B[End]\n";
-        let draw = |text: &str, width| {
-            render_conversation_markdown_lines(text, width, MermaidDrawing::Unicode)
-        };
+        let draw = |text: &str, width| conversation(text, width, MermaidDrawing::Unicode);
         for partial in [open.to_string(), format!("{open}``")] {
             let output = plain(&draw(&partial, 40)).join("\n");
             assert!(output.contains("flowchart TD"), "{output}");
@@ -1975,10 +1984,10 @@ mod tests {
         for width in 1..30 {
             assert_fits(&draw(&complete, width), width);
         }
-        let ascii = render_conversation_markdown_lines(&complete, 40, MermaidDrawing::Ascii);
+        let ascii = conversation(&complete, 40, MermaidDrawing::Ascii);
         assert!(plain(&ascii).join("\n").contains("| Start |"));
         for source in [
-            render_conversation_markdown_lines(&complete, 40, MermaidDrawing::Off),
+            conversation(&complete, 40, MermaidDrawing::Off),
             render_markdown_lines(&complete, 40),
             draw("```mermaid\nnot a diagram\n```", 40),
         ] {

@@ -36,7 +36,7 @@ use crate::{
     buffer::BufferId,
     color::{blend_color, Color},
     highlighter::{Highlighter, StyleInfo},
-    mermaid::MermaidDrawing,
+    mermaid::{Budget, MermaidDrawing},
     text_layout::{LayoutOptions, TextLayout},
     theme::{
         SelectionForegroundPriority, Style, SurfaceCardColors, SurfaceCardPalette, SurfacePalette,
@@ -1821,6 +1821,7 @@ impl TextPanel {
         let mut lines: Vec<RenderedTextLine> = Vec::new();
         let mut prompt_cards = Vec::new();
         let mut searchable_rows = Vec::new();
+        let budget = Budget::default();
         for (block_index, block) in self.blocks.iter().enumerate() {
             let block_start = lines.len();
             if matches!(
@@ -1855,7 +1856,7 @@ impl TextPanel {
                         wrap_plain_text(&block.text, content_width, text_style)
                     }
                     TextPanelBlockFormat::Markdown => {
-                        self.markdown_lines(&block.text, content_width)
+                        self.markdown_lines(&block.text, content_width, &budget)
                     }
                     TextPanelBlockFormat::Code(_) => render_code_lines(
                         &block.text,
@@ -1928,7 +1929,9 @@ impl TextPanel {
                 } else {
                     match &block.format {
                         TextPanelBlockFormat::Plain => wrap_plain_text(&block.text, width, style),
-                        TextPanelBlockFormat::Markdown => self.markdown_lines(&block.text, width),
+                        TextPanelBlockFormat::Markdown => {
+                            self.markdown_lines(&block.text, width, &budget)
+                        }
                         TextPanelBlockFormat::Code(_) => render_code_lines(
                             &block.text,
                             width,
@@ -2290,8 +2293,8 @@ impl TextPanelLayout {
 }
 
 impl TextPanel {
-    fn markdown_lines(&self, text: &str, width: usize) -> Vec<RenderedTextLine> {
-        render_conversation_markdown_lines(text, width, self.mermaid)
+    fn markdown_lines(&self, text: &str, width: usize, budget: &Budget) -> Vec<RenderedTextLine> {
+        render_conversation_markdown_lines(text, width, self.mermaid, budget)
     }
 
     fn set_mermaid(&mut self, mermaid: MermaidDrawing) {

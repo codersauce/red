@@ -2,7 +2,7 @@
 
 use super::{BlockRole, BlockRow, BlockSpan, BlockSpec};
 use crate::{
-    mermaid::{self, Part, Source, TextDiagram, MAX_DIAGRAMS},
+    mermaid::{self, Budget, Part, Source, TextDiagram, MAX_DIAGRAMS},
     unicode_utils::{display_width, truncate_display_width},
 };
 
@@ -63,11 +63,11 @@ pub(super) fn find_blocks(text: &str) -> Vec<BlockSpec> {
     blocks
 }
 
-pub(super) fn render(region: &Region, width: usize, ascii: bool) -> Vec<BlockRow> {
+pub(super) fn render(region: &Region, width: usize, ascii: bool, budget: &Budget) -> Vec<BlockRow> {
     if width == 0 {
         return Vec::new();
     }
-    match region.source.text(width, ascii) {
+    match region.source.text(width, ascii, budget) {
         Ok(diagram) => diagram_rows(&diagram, width, ascii),
         Err(message) => failure_rows(region, &message, width),
     }
@@ -190,7 +190,7 @@ mod tests {
     #[test]
     fn parse_error_keeps_the_fence_and_a_muted_line() {
         let body = "not a diagram at all\n";
-        let rows = render(&region(body), 60, false);
+        let rows = render(&region(body), 60, false, &Budget::default());
         let text = joined(&rows);
         assert!(text.contains("```mermaid"), "{text}");
         assert!(text.contains("not a diagram at all"), "{text}");
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn diagrams_fit_the_window_or_become_a_list() {
         let body = "flowchart LR\n    A[AlphaStart] --> B[BetaMiddle] --> C[GammaEnd]\n";
-        let wide = render(&region(body), 80, false);
+        let wide = render(&region(body), 80, false, &Budget::default());
         assert_eq!(
             joined(&wide),
             "\
@@ -217,9 +217,9 @@ mod tests {
             .iter()
             .any(|span| span.role == BlockRole::Edge));
 
-        let turned = joined(&render(&region(body), 20, false));
+        let turned = joined(&render(&region(body), 20, false, &Budget::default()));
         assert!(turned.contains('▼'), "{turned}");
-        let listed = render(&region(body), 12, false);
+        let listed = render(&region(body), 12, false, &Budget::default());
         assert!(
             joined(&listed).contains("→ wider than"),
             "{}",
@@ -229,7 +229,7 @@ mod tests {
         for line in turned.lines().chain(joined(&listed).lines()) {
             assert!(display_width(line) <= 20, "{line}");
         }
-        let ascii = joined(&render(&region(body), 80, true));
+        let ascii = joined(&render(&region(body), 80, true, &Budget::default()));
         assert!(ascii.contains("| AlphaStart |"), "{ascii}");
         assert!(ascii.is_ascii(), "{ascii}");
     }

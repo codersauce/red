@@ -3,7 +3,12 @@
 //! [`Source`] checks the size of a diagram and [`Source::text`] draws it, so that
 //! another kind of drawing can start from the same checked source.
 
-use std::{cell::RefCell, collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use merman::{
     ascii::{
@@ -21,9 +26,14 @@ const MAX_LINES: usize = 128;
 /// The most diagrams that one document or message draws.
 pub(crate) const MAX_DIAGRAMS: usize = 64;
 const MIN_WIDTH: usize = 4;
-/// merman also limits its work, grid and output, with the same result on every
-/// machine. This only catches what those limits miss.
-const TIME_LIMIT: Duration = Duration::from_millis(500);
+const OUT_OF_TIME: &str = "drawing takes too long";
+/// What one [`Budget`] allows. Common diagrams take a few milliseconds, and merman's own
+/// limits stop the largest ones after roughly 60 ms.
+const LAYOUT_TIME: Duration = if cfg!(test) {
+    Duration::from_secs(20) // Debug builds on a busy machine must draw the same.
+} else {
+    Duration::from_millis(200)
+};
 /// More than a long conversation holds. With fewer, each change to a streaming reply
 /// could lay out every diagram again.
 const CACHE_ENTRIES: usize = 512;
@@ -56,6 +66,18 @@ pub(crate) enum Part {
     Arrow,
 }
 
+/// The time that one layout of a whole document or conversation may spend on drawing.
+/// Diagrams from the cache are free. What no longer fits stays as source, and the next
+/// layout continues there.
+#[derive(Debug)]
+pub(crate) struct Budget(Cell<Duration>);
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self(Cell::new(LAYOUT_TIME))
+    }
+}
+
 struct Cached {
     source: Arc<str>,
     width: usize,
@@ -80,7 +102,12 @@ impl Source {
     }
 
     /// Draws the diagram, or says in one line why it can't.
-    pub(crate) fn text(&self, width: usize, ascii: bool) -> Result<Arc<TextDiagram>, String> {
+    pub(crate) fn text(
+        &self,
+        width: usize,
+        ascii: bool,
+        budget: &Budget,
+    ) -> Result<Arc<TextDiagram>, String> {
         CACHE.with_borrow_mut(|cache| {
             if let Some(index) = cache.iter().position(|entry| {
                 entry.width == width && entry.ascii == ascii && entry.source == self.0
@@ -90,7 +117,21 @@ impl Source {
                 cache.push_back(entry);
                 return result;
             }
-            let result = draw(&self.0, width, ascii).map(Arc::new);
+            let limit = budget.0.get();
+            if limit.is_zero() {
+                return Err(OUT_OF_TIME.into());
+            }
+            let started = Instant::now();
+            let mut result = draw(&self.0, width, ascii, limit).map(Arc::new);
+            let left = limit.saturating_sub(started.elapsed());
+            budget.0.set(left);
+            if left.is_zero() && result.is_err() {
+                result = Err(OUT_OF_TIME.into());
+                // Only a diagram that had all the time is too slow by itself.
+                if limit < LAYOUT_TIME {
+                    return result;
+                }
+            }
             if cache.len() == CACHE_ENTRIES {
                 cache.pop_front();
             }
@@ -105,14 +146,14 @@ impl Source {
     }
 }
 
-fn draw(body: &str, width: usize, ascii: bool) -> Result<TextDiagram, String> {
+fn draw(body: &str, width: usize, ascii: bool, limit: Duration) -> Result<TextDiagram, String> {
     if body.trim().is_empty() {
         return Err("empty diagram".into());
     }
     if width < MIN_WIDTH {
         return Err("window is too narrow".into());
     }
-    let control = OperationControl::new().with_deadline(TIME_LIMIT);
+    let control = OperationControl::new().with_deadline(limit);
     let mut output = layout(body, width, ascii, &control)?;
     if output.outcome == AsciiOutputOutcome::Fallback {
         // Top-down often fits where left-to-right doesn't.
@@ -284,7 +325,9 @@ mod tests {
     use super::*;
 
     fn text(body: &str, width: usize) -> Result<Arc<TextDiagram>, String> {
-        Source::new(body).unwrap().text(width, false)
+        Source::new(body)
+            .unwrap()
+            .text(width, false, &Budget::default())
     }
 
     fn drawn(body: &str, width: usize) -> String {
@@ -414,10 +457,29 @@ mod tests {
 
     #[test]
     fn a_diagram_is_laid_out_once_per_width() {
-        let source = Source::new("flowchart TD\nCached-->Twice").unwrap();
-        let first = source.text(40, false).unwrap();
-        assert!(Arc::ptr_eq(&first, &source.text(40, false).unwrap()));
-        assert!(!Arc::ptr_eq(&first, &source.text(41, false).unwrap()));
+        let body = "flowchart TD\nCached-->Twice";
+        let first = text(body, 40).unwrap();
+        assert!(Arc::ptr_eq(&first, &text(body, 40).unwrap()));
+        assert!(!Arc::ptr_eq(&first, &text(body, 41).unwrap()));
+    }
+
+    #[test]
+    fn diagrams_share_one_time_budget_and_continue_in_the_next_layout() {
+        let source = Source::new("flowchart TD\nBudget-->Spent").unwrap();
+        let budget = Budget::default();
+        source.text(40, false, &budget).unwrap();
+        let left = budget.0.get();
+        assert!(left < LAYOUT_TIME);
+        source.text(40, false, &budget).unwrap();
+        assert_eq!(budget.0.get(), left, "a cached diagram is free");
+
+        for almost_nothing in [Duration::ZERO, Duration::from_nanos(1)] {
+            let spent = Budget(Cell::new(almost_nothing));
+            assert_eq!(source.text(41, false, &spent).unwrap_err(), OUT_OF_TIME);
+            assert!(spent.0.get().is_zero());
+            assert!(source.text(40, false, &spent).is_ok());
+        }
+        assert!(source.text(41, false, &Budget::default()).is_ok());
     }
 
     #[test]

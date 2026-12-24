@@ -450,11 +450,15 @@ mod tests {
     }
 
     #[test]
-    fn a_leading_virama_joins_the_next_letter() {
+    fn a_virama_joins_the_next_letter_whatever_comes_before() {
         // GB9c since Unicode 18. Deleting the letters before a virama leaves this text.
         let rope = Rope::from_str("\u{94d}ते दु");
         assert_eq!(boundary(rope.slice(..), 0, true), 3);
         assert_eq!(boundary(rope.slice(..), 3, false), 0);
+        // The same rule keeps the first syllable of the Bengali word for "app" together.
+        let rope = Rope::from_str("অ্যাপ");
+        assert_eq!(boundary(rope.slice(..), 0, true), 4);
+        assert_eq!(boundary(rope.slice(..), 4, false), 0);
     }
 
     #[test]

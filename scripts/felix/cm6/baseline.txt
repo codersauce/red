@@ -7,8 +7,9 @@
 # - Devanagari conjuncts (scripts#*): unicode-segmentation 1.12 steps back
 #   past whole conjuncts, so some Helix selections start at the word start.
 #   Red corrects those boundaries.
-#   scripts#4611 deletes up to a virama with no letter before it. Red joins it
-#   to the next letter, as Unicode 18 does (GB9c); Helix uses the older rule.
+#   In scripts#4611 the text starts with a virama after a deletion. Red joins
+#   it to the next letter, as Unicode 18 does whatever comes before (GB9c);
+#   Helix uses the older rule, which needs a consonant before it.
 # - Insert-mode Ctrl-C leaves Insert in Red; Helix inserts `c`.
 # - Language suites (md:*, code:*): the oracle builds only the grammars of
 #   the case languages, so Helix sees Markdown code fences and inline text

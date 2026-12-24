@@ -262,6 +262,10 @@ Red lays out at most 64 Mermaid diagrams per document. Diagrams above 8 KiB
 or 128 lines, and diagrams with too many crossing connections, stay as
 source. Examples inside a larger code fence also stay literal.
 
+Drawing never holds up the editor for more than about 0.2 seconds at a time.
+If a file or conversation needs longer, the remaining diagrams stay as source
+until the next change to the text or the window.
+
 `:markdown-mermaid` toggles diagrams in the current split. Set
 `markdown_mermaid = false` to keep every fence as source.
 
