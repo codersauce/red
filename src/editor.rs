@@ -18775,6 +18775,8 @@ impl Editor {
                 let down = matches!(action, Action::ScrollLineDown(_));
                 let lines = if *count == 0 { 1 } else { usize::from(*count) };
                 self.scroll_view_lines(down, lines);
+                #[cfg(feature = "helix")]
+                self.felix_follow_scroll();
                 self.render_motion_frame(buffer)?;
             }
             Action::EnterSearch(direction) => {
@@ -20711,6 +20713,8 @@ impl Editor {
                     let scroll_lines = self.config.mouse_scroll_lines.unwrap_or(3);
                     if self.active_has_expanded_markdown() {
                         self.scroll_markdown_viewport(false, scroll_lines);
+                        #[cfg(feature = "helix")]
+                        self.felix_follow_scroll();
                         self.render_motion_frame(buffer)?;
                     } else {
                         let old_vtop = self.window().vtop;
@@ -20729,6 +20733,8 @@ impl Editor {
                                 self.window().cy.saturating_add(scrolled_lines).min(max_cy);
                             self.window_mut().skipcol = 0;
                             self.clamp_cursor_to_scrolled_viewport();
+                            #[cfg(feature = "helix")]
+                            self.felix_follow_scroll();
                             self.render_motion_frame(buffer)?;
                         }
                     }
@@ -20737,6 +20743,8 @@ impl Editor {
                     let scroll_lines = self.config.mouse_scroll_lines.unwrap_or(3);
                     if self.active_has_expanded_markdown() {
                         self.scroll_markdown_viewport(true, scroll_lines);
+                        #[cfg(feature = "helix")]
+                        self.felix_follow_scroll();
                         self.render_motion_frame(buffer)?;
                     } else {
                         let viewport_height = self.vheight().max(1);
@@ -20769,6 +20777,8 @@ impl Editor {
                                 .max(scrolloff);
                             self.window_mut().skipcol = 0;
                             self.clamp_cursor_to_scrolled_viewport();
+                            #[cfg(feature = "helix")]
+                            self.felix_follow_scroll();
                             self.render_motion_frame(buffer)?;
                         }
                     }
