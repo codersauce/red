@@ -52,6 +52,7 @@ function M.initial_state()
         commit_mode = "",
         commit_snapshot = red.json.null,
         commit_buffer = -1,
+        commit_buffer_id = -1,
         commit_retry_text = "",
         commit_process = "",
         commit_error = "",

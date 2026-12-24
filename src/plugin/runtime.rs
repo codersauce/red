@@ -1391,7 +1391,10 @@ impl RedHost {
                     .and_then(value_to_u64)
                     .and_then(|index| usize::try_from(index).ok())
                     .ok_or_else(|| anyhow::anyhow!("CloseScratchBuffer requires a buffer index"))?;
-                self.send_request(PluginRequest::CloseScratchBuffer { buffer_index });
+                self.send_request(PluginRequest::CloseScratchBuffer {
+                    plugin: plugin.to_string(),
+                    buffer_index,
+                });
             }
             "SetStorage" => {
                 let key = args
@@ -2408,6 +2411,7 @@ impl RedHost {
                     .unwrap_or(serde_json::Value::Null);
                 PluginRequest::OpenScratchBuffer {
                     request_id,
+                    plugin: plugin.to_string(),
                     name: args.first().map(value_to_string).unwrap_or_default(),
                     text: args.get(1).map(value_to_string).unwrap_or_default(),
                     syntax: commands
@@ -4701,7 +4705,7 @@ fn validate_plugin_source(name: &str, path: &str, source: &str) -> anyhow::Resul
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::json;
     use std::{
         path::{Path, PathBuf},
@@ -5657,7 +5661,7 @@ end)
         }
     }
 
-    async fn load_git_runtime(root: &Path) -> Runtime {
+    pub(crate) async fn load_git_runtime(root: &Path) -> Runtime {
         load_git_runtime_source(root, include_str!("../../plugins/git.lua"), "git").await
     }
 
@@ -16954,6 +16958,23 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
         );
     }
 
+    /// Answers the next request for editor information with one active buffer.
+    #[cfg(not(windows))]
+    async fn resolve_active_buffer(runtime: &mut Runtime, id: u64) {
+        let request_id = loop {
+            if let PluginRequest::EditorInfo(request_id) = ACTION_DISPATCHER.recv_request() {
+                break request_id;
+            }
+        };
+        runtime
+            .resolve_request(
+                request_id,
+                serde_json::json!({ "buffers": [{ "id": id, "active": true }] }),
+            )
+            .await
+            .unwrap();
+    }
+
     #[cfg(not(windows))]
     #[tokio::test]
     async fn git_generated_commit_reports_failure_retry_and_success() {
@@ -17165,6 +17186,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
                     syntax,
                     submit_command,
                     cancel_command,
+                    ..
                 } = request
                 {
                     scratch = Some((
@@ -17200,6 +17222,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             .resolve_request(scratch_request, serde_json::json!({ "buffer_index": 7 }))
             .await
             .unwrap();
+        resolve_active_buffer(&mut runtime, 70).await;
 
         let hook = root.join(".git/hooks/pre-commit");
         fs::write(
@@ -17234,6 +17257,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             )
             .await
             .unwrap();
+        resolve_active_buffer(&mut runtime, 70).await;
 
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut failure_reported = false;
@@ -17245,7 +17269,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             pump_process_events(&mut runtime).await.unwrap();
             while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
                 match request {
-                    PluginRequest::CloseScratchBuffer { buffer_index } => {
+                    PluginRequest::CloseScratchBuffer { buffer_index, .. } => {
                         assert_eq!(buffer_index, 7);
                     }
                     PluginRequest::RestoreEditorState { request_id, .. } => {
@@ -17337,6 +17361,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             .resolve_request(retry_scratch, serde_json::json!({ "buffer_index": 8 }))
             .await
             .unwrap();
+        resolve_active_buffer(&mut runtime, 80).await;
         fs::remove_file(hook).unwrap();
 
         runtime.execute_command("GitSubmitMessage").await.unwrap();
@@ -17354,6 +17379,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             )
             .await
             .unwrap();
+        resolve_active_buffer(&mut runtime, 80).await;
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut restored = false;
@@ -17363,7 +17389,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             let mut success = false;
             while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
                 match request {
-                    PluginRequest::CloseScratchBuffer { buffer_index } => {
+                    PluginRequest::CloseScratchBuffer { buffer_index, .. } => {
                         assert_eq!(buffer_index, 8);
                     }
                     PluginRequest::RestoreEditorState { request_id, .. } => {
