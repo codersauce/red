@@ -405,7 +405,8 @@ and never traverses `.git` metadata. It runs in the background without requiring
 
 ## Terminal windows
 
-Terminals are included in builds made with `cargo build --features terminal`.
+Release downloads include terminals. To build them from source, use
+`cargo build --features terminal`. That needs Zig 0.17, except on macOS.
 
 `Ctrl-w t` opens a shell in a window, and jumps between it and where you were
 from then on. In Helix mode the key is `Ctrl-w T`. `:terminal {command}` runs one command and keeps its output.
