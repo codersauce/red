@@ -46,6 +46,7 @@ mod spinner;
 mod statusline_layout;
 #[cfg(test)]
 mod surface_tests;
+mod unavailable;
 mod view;
 pub(crate) use view::AnchoredView;
 pub use view::{PickerSource, PickerView, SurfaceSource, SurfaceView};
@@ -115,6 +116,7 @@ pub(crate) use text_link::{
     annotation_link_destination, parse_source_location, TextPanelFileLocation, TextPanelLink,
     TextPanelLinkTarget,
 };
+pub(crate) use unavailable::UnavailableNotice;
 pub(crate) use welcome::draw_tutorial_coach;
 pub use welcome::{TutorialDemoKind, TutorialDemoPanel, WelcomePanel};
 pub use whats_new::WhatsNewPanel;

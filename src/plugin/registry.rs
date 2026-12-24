@@ -360,6 +360,17 @@ pub enum PluginStatus {
     },
 }
 
+/// Whether a plugin command reached a plugin.
+pub(crate) enum CommandExecution {
+    /// An active plugin ran the command, even if its callback then failed.
+    Ran,
+    /// No active plugin provides the command.
+    Unavailable {
+        /// Why the plugin that provided the command was stopped, if one did.
+        stopped: Option<String>,
+    },
+}
+
 impl Default for PluginRegistry {
     fn default() -> Self {
         Self::new()
@@ -1520,10 +1531,30 @@ impl PluginRegistry {
 
     /// Executes a plugin command and quarantines its owner on callback failure.
     pub async fn execute(&mut self, runtime: &mut Runtime, command: &str) -> anyhow::Result<()> {
+        if let CommandExecution::Unavailable { stopped } =
+            self.execute_if_available(runtime, command).await?
+        {
+            let warning = stopped.unwrap_or_else(|| format!("unknown plugin command `{command}`"));
+            runtime.send_request(PluginRequest::Action(Action::PrintWarning(warning)));
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::execute`], but leaves it to the caller to report a command that no plugin
+    /// provides.
+    pub(crate) async fn execute_if_available(
+        &mut self,
+        runtime: &mut Runtime,
+        command: &str,
+    ) -> anyhow::Result<CommandExecution> {
         Box::pin(self.execute_inner(runtime, command)).await
     }
 
-    async fn execute_inner(&mut self, runtime: &mut Runtime, command: &str) -> anyhow::Result<()> {
+    async fn execute_inner(
+        &mut self,
+        runtime: &mut Runtime,
+        command: &str,
+    ) -> anyhow::Result<CommandExecution> {
         let pending = self
             .pending_command_plugin(command)
             .or_else(|| self.pending_command_plugin(crate::command::split_invocation(command).0));
@@ -1536,7 +1567,7 @@ impl PluginRegistry {
         if let Some((owner, name, raw_args)) = self.resolve_rpc_command(runtime, command) {
             self.execute_rpc_command(runtime, owner, name, raw_args)
                 .await;
-            return Ok(());
+            return Ok(CommandExecution::Ran);
         }
         let owner = runtime.command_plugin(command);
         let Some(owner) = owner else {
@@ -1544,18 +1575,16 @@ impl PluginRegistry {
                 self.quarantined_command(command)
                     .map(|quarantined| quarantined.plugin.clone())
             });
-            let warning = quarantined
-                .and_then(|plugin| self.quarantine_explanation(command, &plugin))
-                .unwrap_or_else(|| format!("unknown plugin command `{command}`"));
-            runtime.send_request(PluginRequest::Action(Action::PrintWarning(warning)));
-            return Ok(());
+            let stopped =
+                quarantined.and_then(|plugin| self.quarantine_explanation(command, &plugin));
+            return Ok(CommandExecution::Unavailable { stopped });
         };
         if let Err(error) = runtime.execute_command(command).await {
             crate::log!("Plugin command `{command}` failed: {error:?}");
             let path = self.plugin_path(&owner);
             self.quarantine(runtime, &owner, &path, "runtime", error.to_string());
         }
-        Ok(())
+        Ok(CommandExecution::Ran)
     }
 
     async fn execute_rpc_command(

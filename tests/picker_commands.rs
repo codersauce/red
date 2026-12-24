@@ -1,4 +1,5 @@
-//! Keys typed right after a picker command belong to the picker, even before it has results.
+//! Keys typed right after a picker command belong to the picker, even before it has results and
+//! when it cannot open at all.
 
 mod common;
 
@@ -7,7 +8,9 @@ use std::path::PathBuf;
 use common::RecordingLsp;
 use red::{
     buffer::Buffer,
-    config::Config,
+    config::{
+        Config, ConfigDiagnostic, ConfigDiagnosticSeverity, ConfigDiagnosticSource, ConfigRecovery,
+    },
     editor::{DetachedEditorCore, Editor},
     headless::{InputEvent, KeyCode, KeyKind, KeyModifier},
     theme::Theme,
@@ -24,7 +27,7 @@ struct Session {
 }
 
 impl Session {
-    async fn new(plugins: &[&str]) -> Self {
+    async fn new(plugins: &[&str], prepare: impl FnOnce(&mut Editor)) -> Self {
         let mut config: Config = toml::from_str(include_str!("../default_config.toml")).unwrap();
         let (enabled, disabled) = std::mem::take(&mut config.plugins)
             .into_iter()
@@ -43,7 +46,7 @@ impl Session {
             Some(path.to_string_lossy().into_owned()),
             SOURCE.to_string(),
         );
-        let editor = Editor::test_with_size(
+        let mut editor = Editor::test_with_size(
             Box::new(lsp.clone()),
             100,
             24,
@@ -52,6 +55,7 @@ impl Session {
             vec![buffer],
         )
         .unwrap();
+        prepare(&mut editor);
         Self {
             core: DetachedEditorCore::new(editor).await.unwrap(),
             lsp,
@@ -124,7 +128,7 @@ fn symbols() -> Value {
 
 #[tokio::test]
 async fn keys_typed_before_document_symbols_arrive_filter_the_picker() {
-    let mut session = Session::new(&["lsp_symbols"]).await;
+    let mut session = Session::new(&["lsp_symbols"], |_| {}).await;
 
     session
         .key(KeyCode::Character('t'), vec![KeyModifier::Control])
@@ -148,7 +152,7 @@ async fn keys_typed_before_document_symbols_arrive_filter_the_picker() {
 
 #[tokio::test]
 async fn document_symbols_from_the_command_line_take_the_next_keys() {
-    let mut session = Session::new(&["lsp_symbols"]).await;
+    let mut session = Session::new(&["lsp_symbols"], |_| {}).await;
 
     session.keys(":LspDocumentSymbols\rinner").await;
     session.reply(symbols()).await;
@@ -168,7 +172,7 @@ async fn unanswered_document_symbols_leave_the_document_alone() {
         (Some(json!([])), "No document symbols found"),
         (None, "Document symbols unavailable"),
     ] {
-        let mut session = Session::new(&["lsp_symbols"]).await;
+        let mut session = Session::new(&["lsp_symbols"], |_| {}).await;
         session.keys(":LspDocumentSymbols\rdd").await;
         match reply {
             Some(result) => session.lsp.reply_to_last(result),
@@ -184,7 +188,7 @@ async fn unanswered_document_symbols_leave_the_document_alone() {
 
 #[tokio::test]
 async fn document_symbols_that_arrive_after_escape_are_ignored() {
-    let mut session = Session::new(&["lsp_symbols"]).await;
+    let mut session = Session::new(&["lsp_symbols"], |_| {}).await;
 
     session.keys(":LspDocumentSymbols\rdd\u{1b}").await;
     assert!(!session.screen().contains("Document Symbols"));
@@ -192,5 +196,57 @@ async fn document_symbols_that_arrive_after_escape_are_ignored() {
 
     let screen = session.screen();
     assert!(!screen.contains("Document Symbols"), "{screen}");
+    session.assert_untouched().await;
+}
+
+#[tokio::test]
+async fn a_picker_shortcut_without_its_plugin_keeps_the_filter_out_of_the_document() {
+    for (keys, command) in [(" t", "ThemeBrowser"), (" b", "BufferPicker")] {
+        let mut session = Session::new(&[], |_| {}).await;
+
+        session.keys(keys).await;
+        session.keys("dd").await;
+        let paste = InputEvent::Paste {
+            text: "pasted".to_string(),
+        };
+        session.core.input(paste).await.unwrap();
+        let screen = session.screen();
+        let reason = format!("`{command}` is unavailable.");
+        assert!(screen.contains(&reason), "{screen}");
+        assert!(screen.contains("`buffer_picker`"), "{screen}");
+
+        session.keys("\u{1b}").await;
+        let screen = session.screen();
+        assert!(!screen.contains("Command unavailable"), "{screen}");
+        session.assert_untouched().await;
+
+        // Escape returns the keys to the editor.
+        session.keys("dd").await;
+        assert_eq!(session.saved().await, SOURCE.split_once('\n').unwrap().1);
+    }
+}
+
+#[tokio::test]
+async fn a_picker_shortcut_after_a_configuration_error_names_the_configuration() {
+    let mut session = Session::new(&[], |editor| {
+        let diagnostic = ConfigDiagnostic {
+            severity: ConfigDiagnosticSeverity::Error,
+            code: "CFG001".to_string(),
+            source: ConfigDiagnosticSource::UserFile("config.toml".into()),
+            span: None,
+            line: None,
+            column: None,
+            path: "<document>".to_string(),
+            message: "invalid TOML".to_string(),
+            fallback: "started with the embedded profile".to_string(),
+        };
+        editor.set_config_diagnostics(vec![diagnostic], ConfigRecovery::WholeFileFallback);
+    })
+    .await;
+
+    session.keys("\u{1b} tbroken").await;
+    let screen = session.screen();
+    assert!(screen.contains("configuration has an error"), "{screen}");
+    session.keys("\u{1b}").await;
     session.assert_untouched().await;
 }

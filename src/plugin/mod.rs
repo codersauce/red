@@ -58,7 +58,8 @@ pub use panel::{
     TextPanelSessionSnapshot, TextPanelSnapshotFocus, TextPanelStatus,
 };
 pub(crate) use registry::{
-    quarantine_reason, PluginSessionState, PluginStatusRow, RpcCommandToken, RpcHost,
+    quarantine_reason, CommandExecution, PluginSessionState, PluginStatusRow, RpcCommandToken,
+    RpcHost,
 };
 pub use registry::{PluginRegistry, PluginStatus, RED_HOST_API_VERSION};
 pub use runtime::{

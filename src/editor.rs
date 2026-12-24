@@ -220,7 +220,7 @@ use crate::{
         Notice, NotificationCenter, NotificationError, NotificationId, NotificationSource,
         NotificationTime, Severity,
     },
-    plugin::{self, PluginRegistry, RequestId, Runtime},
+    plugin::{self, CommandExecution, PluginRegistry, RequestId, Runtime},
     preferences::{PanelLayoutPreference, PickerFilterKind, PickerFilterSlot, PreferencesStore},
     session::{
         capture_session_disk_fingerprint, detect_disk_divergence, read_session_disk_contents,
@@ -239,8 +239,8 @@ use crate::{
         CopilotSignInModel, CopilotSignInPhase, DiagnosticInfo, FilePicker, HoverInfo,
         HoverInfoFormat, InlineAssistPopup, InlineAssistPopupState, InputPrompt, OverlayLayout,
         Picker, PickerItem, PickerItemLayout, PickerOptions, PickerPreview, PickerUpdate,
-        ScreenRect, StatuslineLayoutPanel, TutorialDemoKind, TutorialDemoPanel, WelcomePanel,
-        WhatsNewPanel,
+        ScreenRect, StatuslineLayoutPanel, TutorialDemoKind, TutorialDemoPanel, UnavailableNotice,
+        WelcomePanel, WhatsNewPanel,
     },
     undo::{
         AnchorAffinity, AppliedTextEdit, CursorSnapshot, EditOrigin, HistoryDirection, RevertEdit,
@@ -25351,9 +25351,9 @@ impl Editor {
             .plugin_registry
             .quarantined_command_warning(runtime, command)
         {
-            self.set_routine_foreground_message(Severity::Warning, warning);
-            self.draw_commandline(render_buffer);
-            return Ok(());
+            return self
+                .show_unavailable_command(render_buffer, runtime, warning)
+                .await;
         }
         let document = self.current_buffer().id();
         match self
@@ -25375,7 +25375,19 @@ impl Editor {
                 }
                 self.rpc_commands.started(token);
             }
-            Ok(None) => return self.plugin_registry.execute(runtime, command).await,
+            Ok(None) => {
+                let execution = self
+                    .plugin_registry
+                    .execute_if_available(runtime, command)
+                    .await?;
+                if let CommandExecution::Unavailable { stopped } = execution {
+                    let reason =
+                        stopped.unwrap_or_else(|| self.missing_plugin_command_reason(command));
+                    return self
+                        .show_unavailable_command(render_buffer, runtime, reason)
+                        .await;
+                }
+            }
             // A refusal answers this keypress, so it must replace the foreground
             // "is starting" notice instead of queuing behind it until it expires.
             Err(error) => {
@@ -25384,6 +25396,41 @@ impl Editor {
             }
         }
         Ok(())
+    }
+
+    /// Explains a key binding whose command no plugin provides.
+    fn missing_plugin_command_reason(&self, command: &str) -> String {
+        let name = crate::command::split_invocation(command).0;
+        let mut disabled: Vec<_> = self.config.disabled_plugin_paths.keys().collect();
+        disabled.sort_unstable();
+        let cause = if self.config.plugins.is_empty() && !self.config_diagnostics.is_empty() {
+            "Red started without plugins because the configuration has an error; \
+             run :config-diagnostics to see it."
+                .to_string()
+        } else if disabled.is_empty() {
+            "No loaded plugin provides it.".to_string()
+        } else {
+            let disabled: Vec<_> = disabled.iter().map(|name| format!("`{name}`")).collect();
+            format!(
+                "No loaded plugin provides it. Disabled in the configuration: {}.",
+                disabled.join(", ")
+            )
+        };
+        format!("`{name}` is unavailable. {cause}")
+    }
+
+    /// Reports a command that cannot run and keeps the keys typed for its interface out of the
+    /// document until the notice is closed.
+    async fn show_unavailable_command(
+        &mut self,
+        render_buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+        reason: String,
+    ) -> anyhow::Result<()> {
+        self.set_routine_foreground_message(Severity::Warning, reason.clone());
+        self.release_current_dialog_callbacks(runtime).await;
+        self.current_dialog = Some(Box::new(UnavailableNotice::new(self, reason)));
+        self.render(render_buffer)
     }
 
     async fn service_rpc_host_requests(
