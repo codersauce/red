@@ -28,11 +28,12 @@ on:
         default: false
 
 concurrency:
-  # Other label events must never replace the PR's active validation.
+  # Label events that change no runner must never replace the PR's active validation.
   group: >-
     ${{ github.workflow }}-${{ github.event_name }}-${{
       github.event.action == 'labeled' && (github.event.label.name != 'ci-fast' ||
-      github.event.pull_request.head.repo.full_name != github.repository)
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      !contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login))
       && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
@@ -50,10 +51,12 @@ jobs:
     name: Plan validation
     if: &validate >-
       github.event.action != 'labeled' ||
-      (github.event.label.name == 'ci-fast' && github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event.label.name == 'ci-fast' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login))
     runs-on: &light >-
-      ${{ github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
+      ${{ github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
           contains(github.event.pull_request.labels.*.name, 'ci-fast') &&
           'warp-ubuntu-latest-x64-2x' || 'ubuntu-latest' }}
     outputs:
@@ -118,13 +121,13 @@ jobs:
     name: Test Suite (${{ matrix.name }}, stable)
     needs: plan
     if: needs.plan.outputs.mode != 'docs'
+    # WarpBuild runs PRs from this repository whose author is in WARP_USERS, and
+    # other events while the list isn't empty. Everyone else gets GitHub's runners.
     runs-on: >-
-      ${{
-        (
-          github.event_name != 'pull_request' ||
-          github.event.pull_request.head.repo.full_name == github.repository
-        ) && matrix.warp || matrix.standard
-      }}
+      ${{ (github.event_name != 'pull_request' && fromJSON(vars.WARP_USERS || '[]')[0] ||
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login)) &&
+          matrix.warp || matrix.standard }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -163,8 +166,8 @@ jobs:
     needs: plan
     if: github.event_name != 'push' && needs.plan.outputs.mode != 'docs'
     runs-on: &heavy >-
-      ${{ github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
+      ${{ github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
           contains(github.event.pull_request.labels.*.name, 'ci-fast') &&
           'warp-ubuntu-latest-x64-8x' || 'ubuntu-latest' }}
     steps:
@@ -314,17 +317,17 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
           - os: >-
-              ${{ (inputs.fast_intel ||
-                   (github.event_name == 'pull_request' &&
-                    github.event.pull_request.head.repo.full_name == github.repository &&
-                    contains(github.event.pull_request.labels.*.name, 'ci-fast'))) &&
+              ${{ (inputs.fast_intel && fromJSON(vars.WARP_USERS || '[]')[0] ||
+                   github.event.pull_request.head.repo.full_name == github.repository &&
+                   contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
+                   contains(github.event.pull_request.labels.*.name, 'ci-fast')) &&
                   'warp-macos-15-arm64-12x' || 'macos-15-intel' }}
             target: x86_64-apple-darwin
           - os: >-
-              ${{ (inputs.fast_windows ||
-                   (github.event_name == 'pull_request' &&
-                    github.event.pull_request.head.repo.full_name == github.repository &&
-                    contains(github.event.pull_request.labels.*.name, 'ci-fast'))) &&
+              ${{ (inputs.fast_windows && fromJSON(vars.WARP_USERS || '[]')[0] ||
+                   github.event.pull_request.head.repo.full_name == github.repository &&
+                   contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
+                   contains(github.event.pull_request.labels.*.name, 'ci-fast')) &&
                   'warp-windows-latest-x64-32x' || 'windows-latest' }}
             target: x86_64-pc-windows-msvc
     steps:

@@ -31,7 +31,13 @@ jobs:
           ${{ fromJSON(github.event_name == 'pull_request'
             && '["ubuntu-24.04"]'
             || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]') }}
-    runs-on: ${{ matrix.runner }}
+    # The same rule as for the test suite in ci.yml.
+    runs-on: >-
+      ${{ matrix.runner == 'macos-15' &&
+          (github.event_name != 'pull_request' && fromJSON(vars.WARP_USERS || '[]')[0] ||
+           github.event.pull_request.head.repo.full_name == github.repository &&
+           contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login)) &&
+          'warp-macos-15-arm64-6x' || matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3

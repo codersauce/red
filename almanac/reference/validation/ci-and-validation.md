@@ -117,8 +117,11 @@ operating system; release builds use separate target-specific caches [@ci].
 | `docs` | Builds workspace API documentation, discovers packages with runnable Rust examples before doctesting them without default features, and validates Markdown links [@ci]. |
 
 The paid test job uses the `warp` runner labels from the selected matrix for
-internal pull requests, pushes, and manual runs, but falls back to the
-`standard` GitHub-hosted labels when a pull request comes from a fork [@ci].
+pull requests from this repository whose author is in the repository variable
+`WARP_USERS`, and for pushes, scheduled runs, and manual runs while that list is
+not empty. Everything else, including forks and bots, uses the `standard`
+GitHub-hosted labels [@ci]. The Apple Silicon jobs of Plugin Check, Installers,
+Performance, and Nix package follow the same rule [@ci-cost-controls].
 The current paid runner labels are `warp-ubuntu-latest-x64-8x`,
 `warp-macos-latest-arm64-6x`, and `warp-windows-latest-x64-32x`; the standard
 fallback labels are `ubuntu-latest`, `macos-latest`, and `windows-latest`
