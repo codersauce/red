@@ -2,8 +2,10 @@
 //!
 //! The agent's own shell only reports output, which Red draws in a terminal screen that
 //! has no program behind it. Commands from [`super::agent_terminals`] have a terminal of
-//! their own, which this borrows a view of. Like the edit preview, this borrows the active window while the Agent pane has
-//! the keyboard and leaves the user's file, viewport and focus alone.
+//! their own. Those get a split beside the user's file, and this borrows a view of one
+//! only while it has no window. Like the edit preview, this borrows a window with a file
+//! while the Agent pane has the keyboard, and leaves the user's file, viewport and focus
+//! alone.
 
 use super::*;
 use crate::{
@@ -36,6 +38,19 @@ const MARGIN: usize = 2;
 
 const GREEN: (u8, u8, u8) = (54, 192, 127);
 const RED: (u8, u8, u8) = (212, 82, 80);
+
+/// Where a new terminal shows up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    /// In the active window.
+    Here,
+    /// In a split below the active window.
+    Below,
+    /// In a split with the agent's other terminals, or below the file.
+    Split,
+    /// The same, but the focus stays where it is.
+    Behind,
+}
 
 /// Identifies a command by conversation and provider id.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -889,14 +904,56 @@ impl Editor {
         self.poll_agent_watch_at(Instant::now())
     }
 
-    fn poll_agent_watch_at(&mut self, now: Instant) -> bool {
+    /// Shows a command once it is worth watching. One in a terminal of the agent's own
+    /// gets a split, without moving the focus. Returns whether the layout changed.
+    pub(super) fn reveal_agent_command(&mut self) -> bool {
+        self.reveal_agent_command_at(Instant::now())
+    }
+
+    pub(super) fn reveal_agent_command_at(&mut self, now: Instant) -> bool {
         if self.agent_watch.commands.is_empty() {
             return false;
         }
         // A command that waits for an approval is not running yet.
         let held = self.current_dialog.is_some() || self.agent_edit_decisions.is_waiting();
-        if self.config.agent.follow_tool_calls && !held {
-            self.agent_watch.reveal_due(now);
+        if !self.config.agent.follow_tool_calls || held {
+            return false;
+        }
+        let mut opened = false;
+        // Several can start at once, and each gets its own.
+        while self.is_following_agent() && self.terminal_split().is_some() {
+            let placed = |key: &CommandKey| self.agent_terminals.was_placed(key);
+            let next = self.agent_watch.commands.iter_mut().find(|command| {
+                command.owned
+                    && command.screen.is_some()
+                    && command.is_running()
+                    && now.saturating_duration_since(command.started) >= REVEAL_AFTER
+                    && !placed(&command.key)
+            });
+            let Some(command) = next else {
+                break;
+            };
+            command.passed_over = true;
+            let key = command.key.clone();
+            if self.agent_watch.shown.as_ref() == Some(&key) {
+                self.agent_watch.shown = None;
+            }
+            self.open_command(key.clone(), Place::Behind);
+            if !self.terminals.has_agent_pane(&key) {
+                break;
+            }
+            opened = true;
+        }
+        self.agent_watch.reveal_due(now);
+        opened
+    }
+
+    fn poll_agent_watch_at(&mut self, now: Instant) -> bool {
+        if self.agent_watch.commands.is_empty() {
+            return false;
+        }
+        if self.reveal_agent_command_at(now) {
+            return true;
         }
         if self.agent_watch.is_showing()
             && !self.agent_manager.has_active_sessions()
@@ -1117,7 +1174,9 @@ impl Editor {
                 self.set_quiet_message(Some("The agent has not run a command yet".to_string()));
                 return true;
             };
-            if self.focus_agent_terminal(&key) {
+            // One in a terminal of its own opens right away.
+            if self.agent_watch.has_screen(&key) || self.terminals.has_agent_pane(&key) {
+                self.show_agent_terminal(&key);
                 return true;
             }
             self.agent_watch.reveal(key, Instant::now());
@@ -1142,12 +1201,12 @@ impl Editor {
 
     fn open_watched_command(&mut self) {
         if let Some(key) = self.agent_watch.shown.take() {
-            self.open_command(key, /*here*/ false);
+            self.open_command(key, Place::Split);
         }
     }
 
-    /// Opens a window on a command, or shows it in the active one if `here`.
-    pub(super) fn open_command(&mut self, key: CommandKey, here: bool) {
+    /// Opens a window on a command.
+    pub(super) fn open_command(&mut self, key: CommandKey, place: Place) {
         let options = ScreenOptions {
             cols: 80,
             rows: 24,
@@ -1175,7 +1234,7 @@ impl Editor {
             (exit_status(command.outcome()), message)
         });
         let colors = command.colors.clone();
-        match self.open_agent_terminal(key.clone(), line, session, colors, here) {
+        match self.open_agent_terminal(key.clone(), line, session, colors, place) {
             // The window owns the screen now, so the preview has nothing left to show.
             Ok(()) => {
                 let owned = self.agent_watch.commands[at].owned;
@@ -1195,7 +1254,7 @@ impl Editor {
             }
             Err(session) => {
                 self.agent_watch.commands[at].screen = Some(*session);
-                if !here {
+                if place != Place::Here {
                     self.agent_watch.shown = Some(key);
                 }
             }

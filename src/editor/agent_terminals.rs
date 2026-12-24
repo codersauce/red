@@ -42,6 +42,8 @@ const UNSEEN_SIZE: (usize, usize) = (100, 30);
 pub(super) struct AgentTerminals {
     /// The latest command of each terminal, in the order the terminals were opened.
     runs: Vec<Run>,
+    /// Terminals that had a window. One the user closed does not open by itself again.
+    placed: Vec<CommandKey>,
     /// A screen on its way to the preview.
     fresh: Option<(TerminalSession, TerminalColors)>,
 }
@@ -109,6 +111,19 @@ impl AgentTerminals {
 
     pub(super) fn has(&self, key: &CommandKey) -> bool {
         self.runs.iter().any(|run| run.key == *key)
+    }
+
+    pub(super) fn note_placed(&mut self, key: &CommandKey) {
+        let runs = &self.runs;
+        self.placed
+            .retain(|key| runs.iter().any(|run| run.key == *key));
+        if self.has(key) && !self.was_placed(key) {
+            self.placed.push(key.clone());
+        }
+    }
+
+    pub(super) fn was_placed(&self, key: &CommandKey) -> bool {
+        self.placed.contains(key)
     }
 
     fn running(&self) -> impl DoubleEndedIterator<Item = &Run> {

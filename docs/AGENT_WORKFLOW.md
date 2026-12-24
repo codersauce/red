@@ -747,14 +747,21 @@ The agent names its terminals after their job, such as `tests` or `server`, and
 uses them again. Each command starts on a clean page, with the earlier ones
 above it when you scroll up, and a line below it says how it ended. It is a
 shell of its own, so variables and `cd` do not carry over. A conversation keeps
-up to four terminals and reuses the one idle longest. Closing a window keeps
-its terminal.
+up to four terminals and reuses the one idle longest.
+
+With Follow on and the Agent pane in use, each new terminal opens in a split of
+its own once its command has run for a moment. The first goes below your file and
+the next ones share that space, so your file keeps its size. The focus stays in
+the Agent pane. Closing a window keeps its terminal. It does not open by itself
+again: later commands show in the preview, over your file, until you press Alt-t.
+The preview also stands in when there is no room for a split. Follow never covers
+a terminal.
 
 A long command keeps running while the agent works. Stopping the turn stops the
 command it waits for. Servers left running are listed when the turn ends, and
 Red asks before quitting over them.
 
-Open the terminal with Alt-t. Its title says who has control:
+Go to the latest terminal with Alt-t. Its title says who has control:
 
 | Key in the terminal | Action |
 | --- | --- |

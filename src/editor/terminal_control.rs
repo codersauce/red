@@ -4,7 +4,7 @@
 //! see everything on the screen. A title above the terminal always says who has control.
 
 use super::{
-    agent_watch::{CommandKey, STEP, STEPS},
+    agent_watch::{CommandKey, Place, STEP, STEPS},
     render_buffer::RenderBuffer,
     terminal_windows::TerminalPane,
     Action, Editor, FocusTarget,
@@ -424,7 +424,7 @@ impl Editor {
                     self.select_buffer(index);
                 }
             }
-            None => self.open_command(key.clone(), /*here*/ true),
+            None => self.open_command(key.clone(), Place::Here),
         }
     }
 

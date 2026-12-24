@@ -259,18 +259,33 @@ impl Editor {
             && self.agent_preview().is_some()
     }
 
-    /// The active window, when Follow may borrow it.
+    /// Whether the user watches the agent, so Follow may use the windows.
+    pub(super) fn is_following_agent(&self) -> bool {
+        self.config.agent.follow_tool_calls
+            && self.panel_manager.focused_panel_id() == Some("agent-conversation")
+            && self.current_dialog.is_none()
+            && !self.workspace_manager.is_active()
+    }
+
+    /// The window Follow may borrow: the active one, or else the largest with a file. It
+    /// never covers a terminal.
     pub(super) fn agent_preview_window(&self) -> Option<crate::window::Window> {
-        if !self.config.agent.follow_tool_calls
-            || self.panel_manager.focused_panel_id() != Some("agent-conversation")
-            || self.current_dialog.is_some()
-            || self.workspace_manager.is_active()
-        {
+        if !self.is_following_agent() {
             return None;
         }
-        let w = self.window_manager.active_window()?;
-        (self.window_manager.is_presented(w.id) && w.inner_width() >= 25 && w.inner_height() >= 4)
-            .then(|| w.clone())
+        let fits = |w: &&crate::window::Window| {
+            self.window_manager.is_presented(w.id)
+                && w.inner_width() >= 25
+                && w.inner_height() >= 4
+                && self.window_terminal(w).is_none()
+        };
+        let active = self.window_manager.active_window().filter(fits);
+        active
+            .or_else(|| {
+                let windows = self.window_manager.windows().into_iter();
+                windows.filter(fits).max_by_key(|w| w.size.0 * w.size.1)
+            })
+            .cloned()
     }
 
     pub(super) fn agent_preview(&self) -> Option<(crate::window::Window, &Target)> {

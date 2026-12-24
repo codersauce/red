@@ -1412,8 +1412,43 @@ impl WindowManager {
     }
 
     fn split_active(&mut self, new_buffer_index: usize, axis: DividerAxis) -> Option<()> {
+        let active = self.active_window_id;
+        self.split_leaf(active, new_buffer_index, axis)?;
+        self.set_active(active + 1);
+        crate::log!(
+            "Split {axis:?}, active window {} with buffer {new_buffer_index}",
+            self.active_window_id
+        );
+        Some(())
+    }
+
+    /// Splits the window at a tree-order index, side by side if `beside`, and leaves the
+    /// active window active. The new window follows it in tree order.
+    pub fn split_behind(
+        &mut self,
+        index: usize,
+        new_buffer_index: usize,
+        beside: bool,
+    ) -> Option<()> {
+        let axis = if beside {
+            DividerAxis::Vertical
+        } else {
+            DividerAxis::Horizontal
+        };
+        let active = self.active_window_id;
+        self.split_leaf(index, new_buffer_index, axis)?;
+        self.set_active(active + usize::from(index < active));
+        Some(())
+    }
+
+    fn split_leaf(
+        &mut self,
+        index: usize,
+        new_buffer_index: usize,
+        axis: DividerAxis,
+    ) -> Option<()> {
         let (origin, size) = self.layout_geometry()?;
-        let leaf = Self::leaf_mut(&mut self.root, &mut 0, self.active_window_id)?;
+        let leaf = Self::leaf_mut(&mut self.root, &mut 0, index)?;
         let Split::Window(window) = leaf else {
             return None;
         };
@@ -1442,11 +1477,6 @@ impl WindowManager {
             },
         };
         self.root.layout(origin, size);
-        self.set_active(self.active_window_id + 1);
-        crate::log!(
-            "Split {axis:?}, active window {} with buffer {new_buffer_index}",
-            self.active_window_id
-        );
         Some(())
     }
 

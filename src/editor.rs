@@ -10062,7 +10062,9 @@ impl Editor {
         let overlay_animation_changed = self.overlay_manager.poll_animation();
         let inline_activity_changed = self.poll_inline_activity_animation(Instant::now());
         let inline_notice_changed = self.poll_inline_completion_notice(Instant::now());
+        let agent_terminal_opened = self.reveal_agent_command();
         let full_animation_changed = self.poll_agent_preview()
+            || agent_terminal_opened
             || signature_help_changed
             || inline_notice_changed
             || completion_changed

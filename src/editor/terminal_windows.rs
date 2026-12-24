@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::{
-    agent_watch::CommandKey,
+    agent_watch::{CommandKey, Place},
     render_buffer::RenderBuffer,
     shared_terminals::{Job, Share},
     terminal_control::{Control, Title},
@@ -59,6 +59,12 @@ const ANSI_THEME_KEYS: [&str; 16] = [
     "terminal.ansiBrightCyan",
     "terminal.ansiBrightWhite",
 ];
+
+/// The least a split leaves each terminal, with its title.
+const MIN_COLUMNS: usize = 60;
+const MIN_ROWS: usize = 7;
+/// The least a file keeps when a terminal opens below it.
+const MIN_FILE_ROWS: usize = 8;
 
 #[derive(Default)]
 pub(super) struct TerminalManager {
@@ -745,7 +751,7 @@ impl Editor {
                 .map_or(shell.clone(), |name| name.to_string_lossy().into_owned())
         });
         let origin = self.current_focus_target();
-        let Some(buffer_id) = self.show_new_terminal(&label, /*here*/ false) else {
+        let Some(buffer_id) = self.show_new_terminal(&label, Place::Below) else {
             return self.render(screen);
         };
 
@@ -790,25 +796,83 @@ impl Editor {
         self.render(screen)
     }
 
-    /// Shows a new terminal buffer in the active window if `here`, or else below it, and
-    /// focuses it.
-    fn show_new_terminal(&mut self, label: &str, here: bool) -> Option<BufferId> {
+    /// Where another agent terminal goes: the window to split and whether side by side.
+    /// The agent's terminals share their space before they take more from a file, and the
+    /// user's own keep theirs.
+    pub(super) fn terminal_split(&self) -> Option<(usize, bool)> {
+        let largest = |of_agent: bool| {
+            (0..self.window_manager.window_count())
+                .filter_map(|at| Some((at, self.window_manager.window_at_index(at)?)))
+                .filter(|(_, window)| self.window_manager.is_presented(window.id))
+                .filter(|(_, window)| match self.window_terminal(window) {
+                    Some(id) => {
+                        let pane = self.terminals.pane(id);
+                        of_agent && pane.is_some_and(|pane| pane.agent.is_some())
+                    }
+                    None => !of_agent,
+                })
+                .max_by_key(|(_, window)| window.size.0 * window.size.1)
+        };
+        let shared = largest(true).and_then(|(at, window)| {
+            let beside = window.size.0 >= 2 * MIN_COLUMNS;
+            (beside || window.size.1 >= 2 * MIN_ROWS).then_some((at, beside))
+        });
+        shared.or_else(|| {
+            let (at, window) = largest(false)?;
+            (window.size.1 >= MIN_FILE_ROWS + MIN_ROWS).then_some((at, false))
+        })
+    }
+
+    /// Gives a terminal of the agent a split, or one below the active window if there is
+    /// no good place. Keeps the focus where it is if `behind`.
+    fn split_for_agent(&mut self, index: usize, behind: bool) -> bool {
+        let Some((at, beside)) = self.terminal_split() else {
+            return !behind && self.update_window_layout(|w| w.split_horizontal(index));
+        };
+        if !self.update_window_layout(|windows| windows.split_behind(at, index, beside)) {
+            return false;
+        }
+        // The smaller window scrolls to keep the cursor in sight.
+        let top = self
+            .window_manager
+            .window_at_index(at)
+            .map_or(0, |window| self.window_content_top(window));
+        if let Some(window) = self.window_manager.windows_mut().into_iter().nth(at) {
+            window.fit_height(window.inner_height().saturating_sub(top));
+        }
+        if !behind {
+            self.set_active_window(at + 1);
+        }
+        true
+    }
+
+    /// Shows a new terminal buffer. Focuses it unless it opens behind.
+    fn show_new_terminal(&mut self, label: &str, place: Place) -> Option<BufferId> {
         let mut buffer = Buffer::readonly_text(terminal_name(label), String::new());
         buffer.terminal = true;
         buffer.set_syntax_selection(SyntaxSelection::Off);
         let buffer_id = buffer.id();
         self.buffer_manager.push_buffer(buffer);
         let index = self.buffer_manager.len() - 1;
-        self.panel_manager.focus_editor();
-        if here {
-            self.select_buffer(index);
-            return Some(buffer_id);
+        if place != Place::Behind {
+            self.panel_manager.focus_editor();
         }
-        if self.update_window_layout(|windows| windows.split_horizontal(index)) {
+        let is_shown = match place {
+            Place::Here => {
+                self.select_buffer(index);
+                true
+            }
+            Place::Below => self.update_window_layout(|w| w.split_horizontal(index)),
+            Place::Split => self.split_for_agent(index, /*behind*/ false),
+            Place::Behind => self.split_for_agent(index, /*behind*/ true),
+        };
+        if is_shown {
             return Some(buffer_id);
         }
         self.buffer_manager.pop_buffer();
-        self.set_legacy_message(Some("No room for a terminal window".to_string()));
+        if place != Place::Behind {
+            self.set_legacy_message(Some("No room for a terminal window".to_string()));
+        }
         None
     }
 
@@ -825,10 +889,10 @@ impl Editor {
         label: String,
         session: TerminalSession,
         colors: TerminalColors,
-        here: bool,
+        place: Place,
     ) -> Result<(), Box<TerminalSession>> {
         let origin = self.current_focus_target();
-        let Some(buffer_id) = self.show_new_terminal(&label, here) else {
+        let Some(buffer_id) = self.show_new_terminal(&label, place) else {
             if let Some(origin) = origin {
                 self.focus_target(&origin);
             }
@@ -836,10 +900,11 @@ impl Editor {
         };
         let mut pane = TerminalPane::new(buffer_id, session, Some(label.clone()), label, colors);
         pane.owned = self.agent_terminals.has(&key);
+        self.agent_terminals.note_placed(&key);
         pane.agent = Some(key);
         self.terminals.panes.push(pane);
         self.name_terminal(buffer_id);
-        if !here {
+        if place == Place::Split {
             self.terminals.return_to = origin;
         }
         Ok(())
@@ -856,7 +921,7 @@ impl Editor {
             self.focus_target(&FocusTarget::Window(window.id));
         } else if !self
             .preview_buffer_index(id)
-            .is_some_and(|index| self.update_window_layout(|w| w.split_horizontal(index)))
+            .is_some_and(|index| self.split_for_agent(index, /*behind*/ false))
         {
             self.set_legacy_message(Some("No room for a terminal window".to_string()));
         }

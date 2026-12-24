@@ -45,6 +45,10 @@ Red cleans up after each command, because a crash can leave the cursor hidden, t
 
 A terminal is busy while a command runs or the user has their shell in it. The agent then waits or uses another name. A conversation has at most four, and a new name takes over the one idle the longest.
 
+### Windows
+
+A new terminal opens in a split of its own, because a preview painted over a window hid the file or another terminal and then changed the layout when the user wanted to type. The split opens without the focus, only while the user follows the agent from its pane, and only once the command has run for a moment. The agent's terminals divide their own space before they take more from a file, and never take it from the user's own terminals. A terminal the user closed does not open by itself again.
+
 ### The user's own terminals
 
 Two more tools reach the user's terminals. `list_terminals` gives names, folders and whether they are busy, and nothing they show. `request_terminal` asks the user for one. A mention such as `@shell` in the user's message grants reading without a question, because the user typed it.

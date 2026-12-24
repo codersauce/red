@@ -464,6 +464,167 @@ async fn one_window_goes_through_the_terminals_and_closing_it_keeps_them() {
     assert!(h.editor.agent_watch.has_screen(&key));
 }
 
+/// Follows the agent from its pane, beside a file with the cursor on its last line.
+fn follow(rows: u16) -> Harness {
+    use crate::plugin::{PanelConfig, PanelSide, TextPanelComposerConfig};
+    let mut h = Harness::new();
+    let mut screen = RenderBuffer::new(130, 24, &Style::default());
+    h.editor.config.agent.follow_tool_calls = true;
+    h.editor.test_create_text_panel(
+        "agent-conversation",
+        PanelConfig {
+            side: PanelSide::Left,
+            width: 40,
+            composer: Some(TextPanelComposerConfig {
+                placeholder: String::new(),
+                rows: 3,
+            }),
+            ..Default::default()
+        },
+    );
+    h.editor.resize_terminal_surface(130, rows, &mut screen);
+    let text: String = (0..80).map(|line| format!("line {line}\n")).collect();
+    let index = h
+        .editor
+        .add_test_buffer(Buffer::new(Some("long.txt".into()), text));
+    h.editor.window_mut().vtop = 10;
+    h.editor.window_mut().cy = usize::from(rows) - 6;
+    assert_eq!(h.editor.window().buffer_index, index);
+    h.editor
+        .test_focus_text_panel_composer("agent-conversation");
+    h
+}
+
+/// Starts a command in a terminal and waits until it is worth watching.
+fn watch(h: &mut Harness, name: &str) -> (Reply, ScriptedProcess) {
+    let call = json!({"command": format!("run {name}"), "terminal": name});
+    let reply = h.call("run_in_terminal", call);
+    h.cancelled = Arc::new(AtomicBool::new(false));
+    let process = h.script.take_process().unwrap();
+    print(&process, &format!("from {name}\r\n"));
+    assert!(!h.editor.reveal_agent_command_at(h.now), "too early");
+    h.wait(300);
+    h.editor.reveal_agent_command_at(h.now);
+    (reply, process)
+}
+
+/// The names of the terminals on screen, in tree order, with a dot for a file.
+fn on_screen(h: &Harness) -> Vec<String> {
+    let windows = h.editor.window_manager.windows().into_iter();
+    windows
+        .map(|window| {
+            let id = h.editor.window_terminal(window);
+            let pane = id.and_then(|id| h.editor.terminals.pane(id));
+            pane.and_then(|pane| pane.agent.as_ref())
+                .map_or(".".to_string(), |key| key.id.clone())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn each_new_terminal_gets_a_split_and_taking_control_moves_nothing() {
+    let mut h = follow(60);
+    let mut screen = RenderBuffer::new(130, 60, &Style::default());
+    let mut runtime = Runtime::new();
+    let file = h.editor.window().clone();
+    let line = file.vtop + file.cy;
+    let _tests = watch(&mut h, "tests");
+    assert_eq!(on_screen(&h), [".", "tests"]);
+    let _repl = watch(&mut h, "repl");
+    assert_eq!(on_screen(&h), [".", "tests", "repl"]);
+
+    // The user is where they were: in the Agent pane, with the same line in their file.
+    let editor = &h.editor;
+    assert_eq!(
+        editor.panel_manager.focused_panel_id(),
+        Some("agent-conversation")
+    );
+    let window = editor.window();
+    assert_eq!(
+        (window.id, window.buffer_index),
+        (file.id, file.buffer_index)
+    );
+    assert_eq!(window.vtop + window.cy, line);
+    assert!(window.cy < window.inner_height());
+    // The file is not made smaller for the second one.
+    assert_eq!(window.size.1, editor.window_manager.windows()[0].size.1);
+    assert!(window.size.1 >= 28, "{}", window.size.1);
+    h.editor.render(&mut screen).unwrap();
+    let shown: String = screen.cells.iter().map(|cell| cell.c).collect();
+    for text in ["from tests", "from repl", &format!("line {line}")] {
+        assert!(shown.contains(text), "{text}");
+    }
+
+    let places = |h: &Harness| -> Vec<_> {
+        let windows = h.editor.window_manager.windows().into_iter();
+        windows.map(|w| (w.id, w.position, w.size)).collect()
+    };
+    let before = places(&h);
+    h.editor.handle_watch_key(KeyCode::Char('t'));
+    h.editor
+        .change_terminal_control(&mut screen, &mut runtime)
+        .await
+        .unwrap();
+    assert_eq!(h.editor.active_terminal_control(), Some(Control::User));
+    assert_eq!(places(&h), before);
+}
+
+#[test]
+fn terminals_started_together_each_get_a_split() {
+    let mut h = follow(60);
+    for name in ["one", "two"] {
+        let call = json!({"command": "sleep 50", "terminal": name});
+        drop(h.call("run_in_terminal", call));
+        h.cancelled = Arc::new(AtomicBool::new(false));
+    }
+    for run in &mut h.editor.agent_terminals.runs {
+        run.waiters.clear();
+    }
+    h.now += Duration::from_millis(300);
+    assert!(h.editor.reveal_agent_command_at(h.now));
+    assert_eq!(on_screen(&h), [".", "one", "two"]);
+    assert!(h.editor.agent_watch_window().is_none());
+    assert!(!h.editor.reveal_agent_command_at(h.now));
+}
+
+#[tokio::test]
+async fn the_preview_never_covers_a_terminal_and_a_closed_one_stays_closed() {
+    let mut h = follow(60);
+    let mut screen = RenderBuffer::new(130, 60, &Style::default());
+    let file = h.editor.window().id;
+    let (_reply, process) = watch(&mut h, "tests");
+    h.editor.handle_watch_key(KeyCode::Char('t'));
+    assert!(h.editor.current_buffer().terminal);
+    h.editor
+        .test_focus_text_panel_composer("agent-conversation");
+    assert_eq!(h.editor.agent_preview_window().unwrap().id, file);
+
+    finish(&mut h, process, 0);
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    h.wait(1);
+    assert!(h.editor.update_window_layout(WindowManager::close_window));
+    assert_eq!(on_screen(&h), ["."]);
+    let _again = watch(&mut h, "tests");
+    assert_eq!(on_screen(&h), ["."]);
+    assert_eq!(h.editor.agent_watch_window().unwrap().id, file);
+    // The shortcut brings it back.
+    h.editor.handle_watch_key(KeyCode::Char('t'));
+    assert_eq!(on_screen(&h), [".", "tests"]);
+}
+
+#[tokio::test]
+async fn without_room_or_follow_no_split_opens_by_itself() {
+    let mut h = follow(14);
+    let _tests = watch(&mut h, "tests");
+    assert_eq!(on_screen(&h), ["."]);
+    assert!(h.editor.agent_watch_window().is_some());
+
+    let mut h = follow(60);
+    h.editor.config.agent.follow_tool_calls = false;
+    let _tests = watch(&mut h, "tests");
+    assert_eq!(on_screen(&h), ["."]);
+}
+
 /// An idle terminal is a place to work for the user, and the agent gets it back.
 #[cfg(unix)]
 #[tokio::test]
