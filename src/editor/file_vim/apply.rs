@@ -307,7 +307,7 @@ impl Editor {
             if self.file_version().revision == op.expected.revision {
                 edits.clear();
             } else {
-                let matches = edits.as_slice().first().is_some_and(|edit| {
+                let matches = edits.first().is_some_and(|edit| {
                     edits.len() == 1
                         && self.file_version().revision == op.expected.revision + 1
                         && self.file_cursor_byte() == cursor
