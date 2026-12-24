@@ -118,6 +118,18 @@ struct SourceGlyph {
     style: CellStyle,
 }
 
+impl SourceGlyph {
+    /// Source bytes of a part of `text`, or all of them where the source spells the
+    /// text differently, as an entity does.
+    fn source_bytes(&self, part: Range<usize>) -> Range<usize> {
+        if self.bytes.len() == self.text.len() {
+            self.bytes.start + part.start..self.bytes.start + part.end
+        } else {
+            self.bytes.clone()
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Cell {
     bytes: Range<usize>,
@@ -757,26 +769,38 @@ fn merge_cell_graphemes(cell: &mut Cell) {
         .iter()
         .map(|glyph| glyph.text.as_str())
         .collect::<String>();
-    let mut source_index = 0;
-    let mut source_offset = 0;
+    let mut first = 0;
+    let mut first_offset = 0;
     let mut merged = Vec::new();
     for (offset, grapheme) in text.grapheme_indices(true) {
-        let first = &cell.glyphs[source_index];
-        let mut bytes = first.bytes.clone();
-        let mut style = first.style;
-        while source_index < cell.glyphs.len() && source_offset < offset + grapheme.len() {
-            let glyph = &cell.glyphs[source_index];
-            bytes.end = glyph.bytes.end;
+        let end = offset + grapheme.len();
+        while first_offset + cell.glyphs[first].text.len() <= offset {
+            first_offset += cell.glyphs[first].text.len();
+            first += 1;
+        }
+        // Joining pieces can also regroup them, so one piece can belong to several
+        // graphemes: the letters A and BC of split flags become AB and C.
+        let mut bytes: Option<Range<usize>> = None;
+        let mut style = cell.glyphs[first].style;
+        let mut piece_offset = first_offset;
+        for glyph in &cell.glyphs[first..] {
+            if piece_offset >= end {
+                break;
+            }
+            let piece_end = piece_offset + glyph.text.len();
+            let part = glyph.source_bytes(
+                offset.saturating_sub(piece_offset)..end.min(piece_end) - piece_offset,
+            );
+            bytes = Some(bytes.map_or(part.start, |bytes| bytes.start)..part.end);
             style.bold |= glyph.style.bold;
             style.italic |= glyph.style.italic;
             style.code |= glyph.style.code;
             style.link |= glyph.style.link;
-            source_offset += glyph.text.len();
-            source_index += 1;
+            piece_offset = piece_end;
         }
         merged.push(SourceGlyph {
             text: grapheme.to_string(),
-            bytes,
+            bytes: bytes.unwrap_or_default(),
             style,
         });
     }
@@ -1439,6 +1463,24 @@ mod tests {
         let rendered = plain(&layout.lines[&2].rows[0]);
         assert!(rendered.contains("a\u{301}"), "{rendered}");
         assert!(rendered.contains("👩\u{200d}💻"), "{rendered}");
+    }
+
+    #[test]
+    fn regroups_flag_letters_split_by_inline_markup() {
+        // The code span holds one flag, but next to the letter before it the
+        // letters pair up differently, so that flag belongs to two graphemes.
+        let source = "🇦`🇧🇨`|\n-|\n";
+        let layout =
+            MarkdownTables::parse(source).layout(30, &4.into(), true, false, EditingModel::Vim);
+        let row = &layout.lines[&0].rows[0];
+        assert_eq!(plain(row), "│ 🇦🇧🇨 │");
+
+        let source = "A | B\n--- | ---\n🇦**🇧🇨**🇩x | 🇦*🇧🇨*`🇩🇪`\n";
+        let layout =
+            MarkdownTables::parse(source).layout(30, &4.into(), true, false, EditingModel::Vim);
+        let rendered = plain(&layout.lines[&2].rows[0]);
+        assert!(rendered.contains("🇦🇧🇨🇩x"), "{rendered}");
+        assert!(rendered.contains("🇦🇧🇨🇩🇪"), "{rendered}");
     }
 
     #[tokio::test]
