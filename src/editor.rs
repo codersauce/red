@@ -20570,6 +20570,7 @@ impl Editor {
                     self.position_at_line(*y, GoToLinePosition::Center);
                     self.window_mut().cx = std::cmp::min(*x, self.line_length().saturating_sub(1));
                     self.check_bounds();
+                    self.refresh_cursor_goal();
                     #[cfg(feature = "helix")]
                     self.sync_felix_host_jump();
                     self.render(buffer)?;
@@ -49404,6 +49405,59 @@ while True:
             .await
             .unwrap();
         assert_eq!((editor.window().cx, editor.window().cy), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn following_a_hover_link_draws_the_cursor_on_the_character_that_x_deletes() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("sample.txt");
+        let source = "name foo\n  bar();\nfinal\n";
+        std::fs::write(&file, source).unwrap();
+        let mut harness = RenderedCursorHarness::new(source, (0, 0));
+        *harness.editor.current_buffer_mut() =
+            Buffer::new(Some(file.to_string_lossy().into_owned()), source.into());
+        harness.editor.render(&mut harness.buffer).unwrap();
+        for _ in 0..5 {
+            harness.press_char('l').await;
+        }
+        harness.editor.track_hover(42);
+        let target = json!({
+            "uri": crate::lsp::file_uri(&file).unwrap(),
+            "range": {
+                "start": {"line": 1, "character": 2},
+                "end": {"line": 1, "character": 5},
+            },
+        });
+        let show = harness.editor.hover_action(&ResponseMessage {
+            id: 42,
+            request: None,
+            result: json!({"contents": "Docs", "actions": [{"title": "Go to ", "commands": [
+                {"command": "rust-analyzer.gotoLocation", "title": "bar", "arguments": [target]},
+            ]}]}),
+        });
+        assert!(matches!(show, Some(Action::ShowDialog)));
+
+        // The focused card hides the editor cursor.
+        harness
+            .editor
+            .process_editor_event(
+                Event::Key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT)),
+                &mut harness.buffer,
+                &mut harness.runtime,
+                EventRenderMode::Immediate,
+            )
+            .await
+            .unwrap();
+        harness
+            .press(KeyCode::Enter, KeyModifiers::NONE, "following the link")
+            .await;
+
+        harness.assert_cursor((2, 1), "following the link");
+        harness.press_char('x').await;
+        assert_eq!(
+            harness.editor.current_buffer().contents(),
+            "name foo\n  ar();\nfinal\n"
+        );
     }
 
     #[tokio::test]
