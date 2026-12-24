@@ -10,20 +10,11 @@ import subprocess
 from pathlib import Path
 
 
-UBUNTU = {
-    "name": "ubuntu-latest",
-    "standard": "ubuntu-latest",
-    "warp": "warp-ubuntu-latest-x64-8x",
-}
-MACOS = {
-    "name": "macos-latest",
-    "standard": "macos-latest",
-    "warp": "warp-macos-latest-arm64-6x",
-}
-WINDOWS = {
-    "name": "windows-latest",
-    "standard": "windows-latest",
-    "warp": "warp-windows-latest-x64-32x",
+# GitHub's runner of each platform, which also names the check, and WarpBuild's.
+RUNNERS = {
+    "ubuntu-latest": "warp-ubuntu-latest-x64-8x",
+    "macos-latest": "warp-macos-latest-arm64-6x",
+    "windows-latest": "warp-windows-latest-x64-32x",
 }
 
 
@@ -59,16 +50,42 @@ def select_mode(event: str, changed_paths: list[str], manual_scope: str) -> str:
     raise ValueError(f"unsupported event: {event}")
 
 
-def matrix_for(mode: str) -> dict[str, list[dict[str, str]]]:
+def warpbuild_platforms(
+    event: str, *, users: list[str], person: str, in_repository: bool
+) -> set[str]:
+    """Return the platforms whose tests run on WarpBuild instead of GitHub.
+
+    The other workflows repeat this rule for their own jobs, because an expression
+    can't call a script. See docs/CI_COST_CONTROLS.md.
+    """
+    listed = person.lower() in (user.lower() for user in users)
+    if event == "pull_request" and listed and in_repository:
+        return set(RUNNERS)
+    if event == "workflow_dispatch" and listed:
+        return set(RUNNERS)
+    # Nobody waits for these runs, but GitHub often has no Mac.
+    if event == "push" and users:
+        return {"ubuntu-latest", "macos-latest"}
+    if event == "schedule" and users:
+        return {"macos-latest"}
+    return set()
+
+
+def matrix_for(mode: str, warpbuild: set[str]) -> dict[str, list[dict[str, str]]]:
     if mode == "full":
-        return {"include": [UBUNTU, MACOS, WINDOWS]}
-    if mode == "smoke":
-        return {"include": [UBUNTU]}
-    if mode == "docs":
-        # The test job is skipped for this mode, but a valid matrix keeps the
+        platforms = list(RUNNERS)
+    elif mode in ("smoke", "docs"):
+        # The test job is skipped for `docs`, but a valid matrix keeps the
         # workflow expression well-formed before the job-level condition runs.
-        return {"include": [UBUNTU]}
-    raise ValueError(f"unsupported validation mode: {mode}")
+        platforms = ["ubuntu-latest"]
+    else:
+        raise ValueError(f"unsupported validation mode: {mode}")
+    return {
+        "include": [
+            {"name": name, "runner": RUNNERS[name] if name in warpbuild else name}
+            for name in platforms
+        ]
+    }
 
 
 def write_outputs(path: Path, *, mode: str, matrix: dict[str, object]) -> None:
@@ -98,7 +115,13 @@ def main() -> int:
         changed_paths = args.changed_paths.read_text(encoding="utf-8").splitlines()
 
     mode = select_mode(args.event, changed_paths, args.manual_scope)
-    matrix = matrix_for(mode)
+    warpbuild = warpbuild_platforms(
+        args.event,
+        users=json.loads(os.environ.get("WARP_USERS") or "[]"),
+        person=os.environ.get("PERSON", ""),
+        in_repository=os.environ.get("HEAD_REPOSITORY") == os.environ.get("GITHUB_REPOSITORY"),
+    )
+    matrix = matrix_for(mode, warpbuild)
     if args.github_output is not None:
         write_outputs(args.github_output, mode=mode, matrix=matrix)
     else:

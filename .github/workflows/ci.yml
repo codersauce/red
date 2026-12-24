@@ -79,6 +79,9 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.sha }}
           MANUAL_SCOPE: ${{ inputs.validation_scope || 'full' }}
+          WARP_USERS: ${{ vars.WARP_USERS || '[]' }}
+          PERSON: ${{ github.event.pull_request.user.login || github.actor }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
         run: >-
           python3 scripts/ci_matrix.py
           --event "$GITHUB_EVENT_NAME"
@@ -121,13 +124,7 @@ jobs:
     name: Test Suite (${{ matrix.name }}, stable)
     needs: plan
     if: needs.plan.outputs.mode != 'docs'
-    # WarpBuild runs PRs from this repository whose author is in WARP_USERS, and
-    # other events while the list isn't empty. Everyone else gets GitHub's runners.
-    runs-on: >-
-      ${{ (github.event_name != 'pull_request' && fromJSON(vars.WARP_USERS || '[]')[0] ||
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login)) &&
-          matrix.warp || matrix.standard }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -146,6 +143,10 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: validation-${{ runner.os }}
+          # GitHub hashes cache paths. Use relative "target" on Windows, so that PRs on
+          # WarpBuild's C: can use the cache that nightly runs save from GitHub's D:.
+          cache-targets: ${{ runner.os != 'Windows' }}
+          cache-directories: ${{ runner.os == 'Windows' && 'target' || '' }}
 
       - name: Run tests
         run: cargo test --locked --workspace --exclude 'husk*' --all-targets --all-features --verbose
@@ -160,6 +161,11 @@ jobs:
       - name: Test terminal keyboard protocol
         if: runner.os != 'Windows'
         run: python3 scripts/test_keyboard_protocol.py
+
+      - name: Keep only dependencies in the Windows cache
+        # The cache action does this itself for other systems' target folders.
+        if: runner.os == 'Windows' && github.ref == 'refs/heads/main'
+        run: cargo clean --workspace
 
   clippy:
     name: Clippy
@@ -317,14 +323,14 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
           - os: >-
-              ${{ (inputs.fast_intel && fromJSON(vars.WARP_USERS || '[]')[0] ||
+              ${{ (inputs.fast_intel && contains(fromJSON(vars.WARP_USERS || '[]'), github.actor) ||
                    github.event.pull_request.head.repo.full_name == github.repository &&
                    contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
                    contains(github.event.pull_request.labels.*.name, 'ci-fast')) &&
                   'warp-macos-15-arm64-12x' || 'macos-15-intel' }}
             target: x86_64-apple-darwin
           - os: >-
-              ${{ (inputs.fast_windows && fromJSON(vars.WARP_USERS || '[]')[0] ||
+              ${{ (inputs.fast_windows && contains(fromJSON(vars.WARP_USERS || '[]'), github.actor) ||
                    github.event.pull_request.head.repo.full_name == github.repository &&
                    contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
                    contains(github.event.pull_request.labels.*.name, 'ci-fast')) &&

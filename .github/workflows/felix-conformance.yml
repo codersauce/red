@@ -57,7 +57,13 @@ env:
 
 jobs:
   compare:
-    runs-on: ubuntu-24.04
+    # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
+    runs-on: &runner >-
+      ${{ (contains(fromJSON('["push","schedule"]'), github.event_name) && fromJSON(vars.WARP_USERS || '[]')[0] ||
+           contains(fromJSON(vars.WARP_USERS || '[]'),
+             github.event_name == 'workflow_dispatch' && github.actor ||
+             github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login)) &&
+          'warp-ubuntu-latest-x64-8x' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -186,7 +192,7 @@ jobs:
     # add the other seeds and the markdown and code suites, for the languages Red
     # has grammars for. scripts/felix/cm6/baseline.txt lists known differences.
     # Without cached Helix results, running Helix on every suite takes over an hour.
-    runs-on: ubuntu-24.04
+    runs-on: *runner
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4

@@ -1,13 +1,15 @@
 import json
+import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 from scripts.check_plugin_api import check as check_api
 from scripts.ci_gate import ALWAYS_REQUIRED, gate_errors
-from scripts.ci_matrix import matrix_for, paths_between, select_mode
+from scripts.ci_matrix import RUNNERS, matrix_for, paths_between, select_mode, warpbuild_platforms
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -48,6 +50,7 @@ def evaluate(expression: str, context: dict[str, object]) -> object:
     functions = {
         "lookup": lookup,
         "contains": contains,
+        "startsWith": lambda text, prefix: (text or "").lower().startswith(prefix.lower()),
         "fromJSON": lambda text: JsonList(json.loads(text)),
     }
     return eval(" ".join(source.split()), {"__builtins__": {}}, functions)
@@ -59,6 +62,7 @@ def event(
     author: str = "listed",
     repository: str = REPOSITORY,
     labels: tuple[str, ...] = (),
+    actor: str = "listed",
     users: str | None = '["listed","also-listed"]',
     inputs: dict[str, bool] | None = None,
 ) -> dict[str, object]:
@@ -70,36 +74,41 @@ def event(
             "labels": [{"name": label} for label in labels],
         }
     return {
-        "github": {"event_name": name, "repository": REPOSITORY, "event": payload},
+        "github": {
+            "event_name": name,
+            "repository": REPOSITORY,
+            "actor": actor,
+            "event": payload,
+        },
         "vars": {} if users is None else {"WARP_USERS": users},
         "inputs": inputs or {},
     }
 
 
+FAST = {"fast_intel": True, "fast_windows": True}
+# Runs that never use WarpBuild.
 OUTSIDERS = {
     "unlisted author": event(author="someone", labels=("ci-fast",)),
     "fork of a listed author": event(repository="listed/red", labels=("ci-fast",)),
     "fork": event(author="someone", repository="someone/red", labels=("ci-fast",)),
     "deleted fork": event(repository=None, labels=("ci-fast",)),
     "bot": event(author="dependabot[bot]", labels=("ci-fast",)),
+    "manual run by someone else": event("workflow_dispatch", actor="someone", inputs=FAST),
     **{
-        f"{name} with {users!r}": event(
-            name,
-            users=users,
-            labels=("ci-fast",),
-            inputs={"fast_intel": True, "fast_windows": True},
-        )
+        f"{name} with {users!r}": event(name, users=users, labels=("ci-fast",), inputs=FAST)
         for name in ("pull_request", "push", "schedule", "workflow_dispatch")
         for users in (None, "", "[]")
     },
 }
-INSIDERS = {
+# Runs for a person in the list.
+PEOPLE = {
     "listed author": event(),
     "listed author in other case": event(author="Also-Listed"),
-    "push": event("push"),
-    "schedule": event("schedule"),
+    "someone else pushes to a listed author's PR": event(actor="someone"),
     "manual run": event("workflow_dispatch"),
 }
+PUSH = {"push": event("push"), "push by someone else": event("push", actor="someone")}
+SCHEDULE = {"schedule": event("schedule", actor="someone")}
 
 
 def runner(workflow: str, job: str, context: dict[str, object], **matrix: str) -> object:
@@ -116,17 +125,13 @@ def runner(workflow: str, job: str, context: dict[str, object], **matrix: str) -
 class CiMatrixTest(unittest.TestCase):
     def test_internal_pull_requests_keep_the_cross_platform_matrix(self) -> None:
         self.assertEqual(select_mode("pull_request", ["src/main.rs"], "full"), "full")
-        matrix = matrix_for("full")["include"]
-        self.assertEqual(
-            [entry["name"] for entry in matrix],
-            ["ubuntu-latest", "macos-latest", "windows-latest"],
-        )
-        self.assertEqual(
-            next(entry for entry in matrix if entry["name"] == "macos-latest")[
-                "warp"
-            ],
-            "warp-macos-latest-arm64-6x",
-        )
+        for warpbuild, runners in [(set(), list(RUNNERS)), (set(RUNNERS), list(RUNNERS.values()))]:
+            matrix = matrix_for("full", warpbuild)["include"]
+            self.assertEqual(
+                [entry["name"] for entry in matrix],
+                ["ubuntu-latest", "macos-latest", "windows-latest"],
+            )
+            self.assertEqual([entry["runner"] for entry in matrix], runners)
 
     def test_documentation_only_pull_requests_skip_paid_tests(self) -> None:
         self.assertEqual(
@@ -168,14 +173,8 @@ class CiMatrixTest(unittest.TestCase):
     def test_pushes_use_one_linux_smoke_runner(self) -> None:
         self.assertEqual(select_mode("push", [], "full"), "smoke")
         self.assertEqual(
-            matrix_for("smoke")["include"],
-            [
-                {
-                    "name": "ubuntu-latest",
-                    "standard": "ubuntu-latest",
-                    "warp": "warp-ubuntu-latest-x64-8x",
-                }
-            ],
+            matrix_for("smoke", {"ubuntu-latest"})["include"],
+            [{"name": "ubuntu-latest", "runner": "warp-ubuntu-latest-x64-8x"}],
         )
 
     def test_manual_dispatch_honors_the_requested_scope(self) -> None:
@@ -184,39 +183,128 @@ class CiMatrixTest(unittest.TestCase):
 
 
 class RunnerPolicyTest(unittest.TestCase):
-    MACS = [
-        ("plugin-check.yml", "rpc-json-workbench", "os", "macos-latest"),
-        ("plugin-check.yml", "lua-author-tools", "os", "macos-latest"),
-        ("installers.yml", "unix-fixture", "os", "macos-latest"),
-        ("installers.yml", "release-smoke", "os", "macos-15"),
-        ("performance.yml", "navigation", "os", "macos-latest"),
-        ("nix-package.yml", "build", "runner", "macos-15"),
+    LINUX = "warp-ubuntu-latest-x64-8x"
+    # Workflow, job, matrix key, GitHub's runner, WarpBuild's runner, and whether pushes
+    # and scheduled runs use it too.
+    JOBS = [
+        ("plugin-check.yml", "rpc-json-workbench", "os", "macos-latest", None, True),
+        ("plugin-check.yml", "lua-author-tools", "os", "macos-latest", None, True),
+        ("plugin-check.yml", "bundled-plugins", "os", "ubuntu-latest", LINUX, False),
+        ("installers.yml", "unix-fixture", "os", "macos-latest", None, True),
+        ("installers.yml", "release-smoke", "os", "macos-15", None, True),
+        ("performance.yml", "navigation", "os", "macos-latest", None, True),
+        ("performance.yml", "navigation", "os", "ubuntu-latest", LINUX, False),
+        ("nix-package.yml", "build", "runner", "macos-15", None, True),
+        ("felix-conformance.yml", "compare", "os", "ubuntu-24.04", LINUX, True),
+        ("felix-conformance.yml", "cm6-cases", "os", "ubuntu-24.04", LINUX, True),
     ]
 
-    def test_test_suite_uses_warpbuild_only_for_listed_users(self) -> None:
-        matrix = {"warp": "warp-runner", "standard": "github-runner"}
-        for contexts, expected in [(INSIDERS, "warp-runner"), (OUTSIDERS, "github-runner")]:
+    def test_test_suite_runners_depend_on_event_and_person(self) -> None:
+        everything = set(RUNNERS)
+        for contexts, expected in [
+            (PEOPLE, everything),
+            (PUSH, {"ubuntu-latest", "macos-latest"}),
+            (SCHEDULE, {"macos-latest"}),
+            (OUTSIDERS, set()),
+        ]:
             for name, context in contexts.items():
                 with self.subTest(name):
-                    self.assertEqual(runner("ci.yml", "test", context, **matrix), expected)
+                    github = context["github"]
+                    pull = github["event"].get("pull_request", {})
+                    head = pull.get("head", {}).get("repo", {}).get("full_name")
+                    self.assertEqual(
+                        warpbuild_platforms(
+                            github["event_name"],
+                            users=json.loads(context["vars"].get("WARP_USERS") or "[]"),
+                            person=pull.get("user", {}).get("login") or github["actor"],
+                            in_repository=head == REPOSITORY,
+                        ),
+                        expected,
+                    )
 
-    def test_apple_silicon_jobs_follow_the_same_rule(self) -> None:
-        for workflow, job, key, system in self.MACS:
-            warp = f"warp-{system}-arm64-6x"
-            for contexts, expected in [(INSIDERS, warp), (OUTSIDERS, system)]:
+    def test_plan_passes_the_runners_to_the_test_suite(self) -> None:
+        workflow = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        suite = workflow.split("\n  test:\n", 1)[1].split("\n  clippy:\n", 1)[0]
+        self.assertIn("runs-on: ${{ matrix.runner }}\n", suite)
+        with tempfile.TemporaryDirectory() as directory:
+            for name, context, windows in [
+                ("listed author", event(), RUNNERS["windows-latest"]),
+                ("fork", event(repository="listed/red"), "windows-latest"),
+                ("no list", event(users=None), "windows-latest"),
+                ("manual run", event("workflow_dispatch"), RUNNERS["windows-latest"]),
+                ("schedule", event("schedule"), "windows-latest"),
+            ]:
+                with self.subTest(name):
+                    settings = {}
+                    for key in ("WARP_USERS", "PERSON", "HEAD_REPOSITORY"):
+                        value = re.search(rf" {key}: \$\{{\{{(.*?)\}}\}}", workflow)[1]
+                        settings[key] = evaluate(value, context) or ""
+                    output = Path(directory) / "output"
+                    output.write_text("")
+                    subprocess.run(
+                        [
+                            sys.executable,
+                            "scripts/ci_matrix.py",
+                            "--event",
+                            context["github"]["event_name"],
+                            "--github-output",
+                            str(output),
+                        ],
+                        cwd=REPOSITORY_ROOT,
+                        env={**os.environ, **settings, "GITHUB_REPOSITORY": REPOSITORY},
+                        check=True,
+                    )
+                    matrix = json.loads(output.read_text().split("matrix=", 1)[1])
+                    self.assertEqual(matrix["include"][2]["runner"], windows)
+
+    def test_other_jobs_follow_the_same_rule(self) -> None:
+        for workflow, job, key, system, warp, always in self.JOBS:
+            warp = warp or f"warp-{system}-arm64-6x"
+            for contexts, expected in [
+                (PEOPLE, warp),
+                ({**PUSH, **SCHEDULE}, warp if always else system),
+                (OUTSIDERS, system),
+            ]:
                 for name, context in contexts.items():
+                    if (workflow, name.split()[0]) == ("performance.yml", "push"):
+                        continue
                     with self.subTest(workflow=workflow, job=job, event=name):
                         self.assertEqual(
                             runner(workflow, job, context, **{key: system}), expected
                         )
 
     def test_other_platforms_stay_on_github(self) -> None:
-        for workflow, job, key, _ in self.MACS:
-            for system in ("ubuntu-latest", "ubuntu-24.04-arm", "macos-15-intel", "windows-latest"):
+        single = ("bundled-plugins", "compare", "cm6-cases")
+        for workflow, job, key, *_ in self.JOBS:
+            if job in single:
+                continue
+            for system in ("ubuntu-24.04-arm", "macos-15-intel", "windows-latest"):
                 with self.subTest(workflow=workflow, job=job, system=system):
                     self.assertEqual(
                         runner(workflow, job, event(), **{key: system}), system
                     )
+
+    def test_normal_pull_requests_do_not_wait_for_an_intel_mac(self) -> None:
+        text = (WORKFLOWS / "plugin-check.yml").read_text(encoding="utf-8")
+        job = text.split("\n  lua-author-tools:\n", 1)[1]
+        systems = re.search(r" os: >-\s*\$\{\{(.*?)\}\}", job, re.DOTALL)[1]
+        for name, branch, intel in [
+            ("pull_request", "feat/anything", False),
+            ("pull_request", "release/v1.0.0", True),
+            ("schedule", None, True),
+            ("workflow_dispatch", None, True),
+        ]:
+            with self.subTest(event=name, branch=branch):
+                context = event(name)
+                context["github"]["head_ref"] = branch
+                found = evaluate(systems, context)
+                self.assertEqual("macos-15-intel" in found, intel)
+                self.assertEqual(len(found), 4 if intel else 3)
+
+    def test_performance_never_runs_on_pushes(self) -> None:
+        # Its navigation replay has no rule for them.
+        text = (WORKFLOWS / "performance.yml").read_text(encoding="utf-8")
+        self.assertNotIn("\n  push:", text)
 
     def test_fast_label_only_counts_for_listed_authors(self) -> None:
         for job, warp in [("plan", "2x"), ("clippy", "8x"), ("docs", "8x"), ("gate", "2x")]:
@@ -225,13 +313,13 @@ class RunnerPolicyTest(unittest.TestCase):
                 self.assertEqual(
                     runner("ci.yml", job, fast), f"warp-ubuntu-latest-x64-{warp}"
                 )
-                for context in [*INSIDERS.values(), *OUTSIDERS.values()]:
+                for context in {**PEOPLE, **PUSH, **SCHEDULE, **OUTSIDERS}.values():
                     self.assertEqual(runner("ci.yml", job, context), "ubuntu-latest")
 
     def test_no_workflow_gives_outsiders_a_warpbuild_runner(self) -> None:
         matrices = [
-            {"os": system, "runner": system, "warp": "warp-runner", "standard": "github-runner"}
-            for system in ("macos-latest", "macos-15")
+            {"os": system, "runner": system}
+            for system in ("macos-latest", "macos-15", "ubuntu-latest")
         ]
         found = 0
         for path in sorted(WORKFLOWS.glob("*.yml")):
@@ -241,7 +329,7 @@ class RunnerPolicyTest(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertNotRegex(text, r"(?m)^\s*(- |runs-on: |\w+: )['\"]?warp-")
             for expression in re.findall(r"\$\{\{(.*?)\}\}", text, re.DOTALL):
-                if "'warp-" not in expression and "matrix.warp" not in expression:
+                if "'warp-" not in expression:
                     continue
                 found += 1
                 for name, context in OUTSIDERS.items():

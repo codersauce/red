@@ -45,13 +45,13 @@ jobs:
 
   unix-fixture:
     name: Unix fixture (${{ matrix.os }})
-    # The same rule as for the test suite in ci.yml.
+    # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
     runs-on: >-
-      ${{ matrix.os == 'macos-latest' &&
-          (github.event_name != 'pull_request' && fromJSON(vars.WARP_USERS || '[]')[0] ||
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login)) &&
-          'warp-macos-latest-arm64-6x' || matrix.os }}
+      ${{ (contains(fromJSON('["push","schedule"]'), github.event_name) && fromJSON(vars.WARP_USERS || '[]')[0] ||
+           contains(fromJSON(vars.WARP_USERS || '[]'),
+             github.event_name == 'workflow_dispatch' && github.actor ||
+             github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login)) &&
+          matrix.os == 'macos-latest' && 'warp-macos-latest-arm64-6x' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -62,13 +62,13 @@ jobs:
 
   release-smoke:
     name: Latest release (${{ matrix.os }})
-    # The same rule as for the test suite in ci.yml.
+    # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
     runs-on: >-
-      ${{ matrix.os == 'macos-15' &&
-          (github.event_name != 'pull_request' && fromJSON(vars.WARP_USERS || '[]')[0] ||
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login)) &&
-          'warp-macos-15-arm64-6x' || matrix.os }}
+      ${{ (contains(fromJSON('["push","schedule"]'), github.event_name) && fromJSON(vars.WARP_USERS || '[]')[0] ||
+           contains(fromJSON(vars.WARP_USERS || '[]'),
+             github.event_name == 'workflow_dispatch' && github.actor ||
+             github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login)) &&
+          matrix.os == 'macos-15' && 'warp-macos-15-arm64-6x' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:

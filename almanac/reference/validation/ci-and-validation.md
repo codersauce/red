@@ -116,16 +116,16 @@ operating system; release builds use separate target-specific caches [@ci].
 | `build` | Builds target-specific release binaries on non-pull-request events [@ci]. |
 | `docs` | Builds workspace API documentation, discovers packages with runnable Rust examples before doctesting them without default features, and validates Markdown links [@ci]. |
 
-The paid test job uses the `warp` runner labels from the selected matrix for
-pull requests from this repository whose author is in the repository variable
-`WARP_USERS`, and for pushes, scheduled runs, and manual runs while that list is
-not empty. Everything else, including forks and bots, uses the `standard`
-GitHub-hosted labels [@ci]. The Apple Silicon jobs of Plugin Check, Installers,
-Performance, and Nix package follow the same rule [@ci-cost-controls].
-The current paid runner labels are `warp-ubuntu-latest-x64-8x`,
-`warp-macos-latest-arm64-6x`, and `warp-windows-latest-x64-32x`; the standard
-fallback labels are `ubuntu-latest`, `macos-latest`, and `windows-latest`
-[@ci-matrix]. The non-test CI jobs named `Plan validation`, `Workflow lint`,
+`scripts/ci_matrix.py` also gives each paid test job its runner. Pull requests from
+this repository use WarpBuild if their author is in the repository variable
+`WARP_USERS`, and manual runs do if the person who starts them is. While the list is
+not empty, pushes use WarpBuild for Linux and macOS, and scheduled runs only for
+macOS. Everything else, including forks and bots, runs on GitHub's runners
+[@ci-matrix]. The current paid runner labels are `warp-ubuntu-latest-x64-8x`,
+`warp-macos-latest-arm64-6x`, and `warp-windows-latest-x64-32x`; the labels on GitHub
+are `ubuntu-latest`, `macos-latest`, and `windows-latest` [@ci-matrix]. Jobs of Felix
+conformance, Plugin Check, Installers, Performance, and Nix package follow the same
+rule [@ci-cost-controls]. The non-test CI jobs named `Plan validation`, `Workflow lint`,
 `Rustfmt`, `Bundled Runtime Self-Check`, `Changelog`, `Documentation`, and
 `CI Gate` run on GitHub-hosted `ubuntu-latest` rather than WarpBuild runners
 [@ci].

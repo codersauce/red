@@ -154,6 +154,15 @@ automatically posted announcement.
    release-PR gate to pass. In particular, Clippy, the
    bundled-runtime self-check, README and campaign version checks, and the
    generated-versus-committed changelog comparison must be green.
+
+   Run the **Nix package** workflow by hand on the release branch and wait for it
+   before you create the tag. It doesn't run on pull requests that only change
+   `Cargo.toml` and `Cargo.lock`.
+
+   ```shell
+   gh workflow run nix-package.yml --ref release/v0.2.0
+   ```
+
 4. Merge the release pull request and update the local `main` branch:
 
    ```shell
