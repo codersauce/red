@@ -450,16 +450,27 @@ mod tests {
     }
 
     #[test]
+    fn a_leading_virama_joins_the_next_letter() {
+        // GB9c since Unicode 18. Deleting the letters before a virama leaves this text.
+        let rope = Rope::from_str("\u{94d}ते दु");
+        assert_eq!(boundary(rope.slice(..), 0, true), 3);
+        assert_eq!(boundary(rope.slice(..), 3, false), 0);
+    }
+
+    #[test]
     fn graphemes_across_rope_chunks_and_line_endings() {
         use unicode_segmentation::UnicodeSegmentation;
-        let source = "🇧🇷e\u{301}👩‍💻\r\n".repeat(600);
-        let rope = Rope::from_str(&source);
-        let mut i = 0;
-        for cluster in source.graphemes(true) {
-            let next = i + cluster.chars().count();
-            assert_eq!(boundary(rope.slice(..), i, true), next);
-            assert_eq!(boundary(rope.slice(..), next, false), i);
-            i = next;
+        for line in ["🇧🇷e\u{301}👩‍💻\r\n", "नमस्ते क्षत्रिय\n", "\u{94d}ক্ষ্ম"]
+        {
+            let source = line.repeat(600);
+            let rope = Rope::from_str(&source);
+            let mut i = 0;
+            for cluster in source.graphemes(true) {
+                let next = i + cluster.chars().count();
+                assert_eq!(boundary(rope.slice(..), i, true), next);
+                assert_eq!(boundary(rope.slice(..), next, false), i);
+                i = next;
+            }
         }
     }
 
