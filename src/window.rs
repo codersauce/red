@@ -393,667 +393,6 @@ impl Window {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vertical_split_divider_hit_testing_finds_the_actual_shared_column() {
-        let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
-        manager.split_vertical(/*new_buffer_index*/ 1).unwrap();
-
-        let divider = manager
-            .divider_at_position(/*x*/ 39, /*y*/ 8)
-            .expect("the rendered vertical split should be draggable");
-
-        assert_eq!(divider.axis, DividerAxis::Vertical);
-        assert!(divider.path.is_empty());
-        assert!(manager.divider_at_position(/*x*/ 38, /*y*/ 8).is_none());
-        assert!(manager.divider_at_position(/*x*/ 40, /*y*/ 8).is_none());
-        assert!(manager.divider_at_position(/*x*/ 39, /*y*/ 24).is_none());
-    }
-
-    #[test]
-    fn horizontal_split_divider_hit_testing_finds_the_actual_shared_row() {
-        let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
-        manager.split_horizontal(/*new_buffer_index*/ 1).unwrap();
-
-        let divider = manager
-            .divider_at_position(/*x*/ 12, /*y*/ 11)
-            .expect("the rendered horizontal split should be draggable");
-
-        assert_eq!(divider.axis, DividerAxis::Horizontal);
-        assert!(manager.divider_at_position(/*x*/ 12, /*y*/ 10).is_none());
-        assert!(manager.divider_at_position(/*x*/ 12, /*y*/ 12).is_none());
-    }
-
-    #[test]
-    fn vertical_divider_span_follows_the_captured_split() {
-        let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
-        manager.split_vertical(/*new_buffer_index*/ 1).unwrap();
-        let divider = manager
-            .divider_at_position(/*x*/ 39, /*y*/ 8)
-            .expect("the original split must be draggable");
-
-        let original = manager
-            .divider_span(&divider)
-            .expect("the original divider must have a visible span");
-        assert!(original.contains(/*x*/ 39, /*y*/ 0));
-        assert!(original.contains(/*x*/ 39, /*y*/ 23));
-        assert!(!original.contains(/*x*/ 38, /*y*/ 8));
-        assert!(!original.contains(/*x*/ 39, /*y*/ 24));
-
-        assert!(manager.resize_divider(&divider, /*x*/ 54, /*y*/ 8));
-        let moved = manager
-            .divider_span(&divider)
-            .expect("the same captured split must retain a visible span");
-        assert!(moved.contains(/*x*/ 54, /*y*/ 0));
-        assert!(moved.contains(/*x*/ 54, /*y*/ 23));
-        assert!(!moved.contains(/*x*/ 39, /*y*/ 8));
-    }
-
-    #[test]
-    fn horizontal_divider_span_follows_the_captured_split() {
-        let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
-        manager.split_horizontal(/*new_buffer_index*/ 1).unwrap();
-        let divider = manager
-            .divider_at_position(/*x*/ 12, /*y*/ 11)
-            .expect("the original split must be draggable");
-
-        let original = manager
-            .divider_span(&divider)
-            .expect("the original divider must have a visible span");
-        assert!(original.contains(/*x*/ 0, /*y*/ 11));
-        assert!(original.contains(/*x*/ 79, /*y*/ 11));
-        assert!(!original.contains(/*x*/ 12, /*y*/ 10));
-        assert!(!original.contains(/*x*/ 80, /*y*/ 11));
-
-        assert!(manager.resize_divider(&divider, /*x*/ 12, /*y*/ 16));
-        let moved = manager
-            .divider_span(&divider)
-            .expect("the same captured split must retain a visible span");
-        assert!(moved.contains(/*x*/ 0, /*y*/ 16));
-        assert!(moved.contains(/*x*/ 79, /*y*/ 16));
-        assert!(!moved.contains(/*x*/ 12, /*y*/ 11));
-    }
-
-    #[test]
-    fn dragging_a_vertical_divider_preserves_window_identity_and_focus() {
-        let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
-        manager.split_vertical(/*new_buffer_index*/ 1).unwrap();
-        let active_id = manager.active_stable_window_id();
-        let divider = manager.divider_at_position(/*x*/ 39, /*y*/ 5).unwrap();
-
-        assert!(manager.resize_divider(&divider, /*x*/ 54, /*y*/ 5));
-
-        assert_eq!(manager.active_stable_window_id(), active_id);
-        assert_eq!(manager.windows()[0].size.0, 54);
-        assert_eq!(manager.windows()[1].position.x, 55);
-        assert_eq!(manager.windows()[1].size.0, 25);
-        assert!(manager.divider_at_position(/*x*/ 54, /*y*/ 5).is_some());
-    }
-
-    #[test]
-    fn vim_width_resize_grows_and_shrinks_either_side_by_exact_cells() {
-        for active_window in [0, 1] {
-            let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
-            manager.split_vertical(/*new_buffer_index*/ 1).unwrap();
-            manager.set_active(active_window);
-            let before = manager.active_window().unwrap().size.0;
-
-            assert!(manager.resize_window_by_cells(Direction::Right, /*amount*/ 3));
-            assert_eq!(manager.active_window().unwrap().size.0, before + 3);
-
-            assert!(manager.resize_window_by_cells(Direction::Left, /*amount*/ 3));
-            assert_eq!(manager.active_window().unwrap().size.0, before);
-            assert_eq!(manager.active_window_id(), active_window);
-        }
-    }
-
-    #[test]
-    fn vim_height_resize_grows_and_shrinks_either_side_by_exact_cells() {
-        for active_window in [0, 1] {
-            let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
-            manager.split_horizontal(/*new_buffer_index*/ 1).unwrap();
-            manager.set_active(active_window);
-            let before = manager.active_window().unwrap().size.1;
-
-            assert!(manager.resize_window_by_cells(Direction::Down, /*amount*/ 2));
-            assert_eq!(manager.active_window().unwrap().size.1, before + 2);
-
-            assert!(manager.resize_window_by_cells(Direction::Up, /*amount*/ 2));
-            assert_eq!(manager.active_window().unwrap().size.1, before);
-            assert_eq!(manager.active_window_id(), active_window);
-        }
-    }
-
-    #[test]
-    fn dragging_a_nested_divider_preserves_unrelated_split_ratios() {
-        let mut manager = nested_window_manager();
-        let active_id = manager.active_stable_window_id();
-        let divider = manager
-            .divider_at_position(/*x*/ 5, /*y*/ 11)
-            .expect("the nested left-hand horizontal divider should be draggable");
-
-        assert_eq!(divider.axis, DividerAxis::Horizontal);
-        assert_eq!(divider.path, vec![SplitBranch::First]);
-        assert!(manager.resize_divider(&divider, /*x*/ 5, /*y*/ 16));
-
-        assert_eq!(manager.active_stable_window_id(), active_id);
-        assert!(contains_split_ratio(&manager.root, 0.3));
-        assert!(matches!(
-            &manager.root,
-            Split::Vertical { ratio, .. } if (*ratio - 0.5).abs() < f32::EPSILON
-        ));
-        assert!(manager.divider_at_position(/*x*/ 5, /*y*/ 16).is_some());
-    }
-
-    #[test]
-    fn nested_divider_span_excludes_the_outer_split_and_follows_resize() {
-        let mut manager = nested_window_manager();
-        let divider = manager
-            .divider_at_position(/*x*/ 5, /*y*/ 11)
-            .expect("the nested divider must be draggable");
-
-        let original = manager
-            .divider_span(&divider)
-            .expect("the nested divider must have a visible span");
-        assert!(original.contains(/*x*/ 0, /*y*/ 11));
-        assert!(original.contains(/*x*/ 38, /*y*/ 11));
-        assert!(!original.contains(/*x*/ 39, /*y*/ 11));
-        assert!(!original.contains(/*x*/ 40, /*y*/ 11));
-
-        assert!(manager.resize_divider(&divider, /*x*/ 5, /*y*/ 16));
-        let moved = manager
-            .divider_span(&divider)
-            .expect("the nested divider must follow its current split geometry");
-        assert!(moved.contains(/*x*/ 0, /*y*/ 16));
-        assert!(moved.contains(/*x*/ 38, /*y*/ 16));
-        assert!(!moved.contains(/*x*/ 39, /*y*/ 16));
-        assert!(!moved.contains(/*x*/ 5, /*y*/ 11));
-    }
-
-    #[test]
-    fn dragging_a_split_preserves_nonzero_editor_origin() {
-        let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
-        manager.split_vertical(/*new_buffer_index*/ 1).unwrap();
-        manager.resize_with_origin(Point::new(/*x*/ 20, /*y*/ 3), (60, 25));
-        let divider = manager
-            .divider_at_position(/*x*/ 49, /*y*/ 8)
-            .expect("a panel-offset editor divider should remain draggable");
-
-        assert!(manager.resize_divider(&divider, /*x*/ 55, /*y*/ 8));
-
-        assert_eq!(manager.windows()[0].position, Point::new(20, 3));
-        assert_eq!(manager.windows()[0].size.0, 35);
-        assert_eq!(manager.windows()[1].position, Point::new(56, 3));
-        assert!(manager.windows().into_iter().all(|window| {
-            window.position.x >= 20
-                && window.position.x.saturating_add(window.size.0) <= 80
-                && window.position.y >= 3
-                && window.position.y.saturating_add(window.size.1) <= 26
-        }));
-    }
-
-    #[test]
-    fn extreme_divider_drags_preserve_nonempty_child_windows() {
-        let mut manager = WindowManager::new(/*buffer_index*/ 0, (8, 8));
-        manager.split_vertical(/*new_buffer_index*/ 1).unwrap();
-        let divider = manager.divider_at_position(/*x*/ 3, /*y*/ 2).unwrap();
-
-        assert!(manager.resize_divider(&divider, /*x*/ 0, /*y*/ 2));
-        assert!(manager
-            .windows()
-            .into_iter()
-            .all(|window| window.size.0 >= 1));
-        assert!(manager.resize_divider(&divider, usize::MAX, /*y*/ 2));
-        assert!(manager
-            .windows()
-            .into_iter()
-            .all(|window| window.size.0 >= 1));
-    }
-
-    #[test]
-    fn resize_reaches_nested_split_after_outer_membership_check() {
-        let mut manager = WindowManager::new(0, (80, 26));
-        manager.split_vertical(0).unwrap();
-        manager.set_active(0);
-        manager.split_horizontal(0).unwrap();
-
-        assert_eq!(manager.active_window_id(), 1);
-        let before_height = manager.active_window().unwrap().size.1;
-
-        assert!(manager.resize_window(Direction::Up, 1).is_some());
-
-        let after_height = manager.active_window().unwrap().size.1;
-        assert!(
-            after_height > before_height,
-            "bottom-left nested window should grow upward"
-        );
-    }
-
-    #[test]
-    fn resizing_single_window_reports_noop() {
-        let mut manager = WindowManager::new(0, (80, 26));
-
-        assert!(manager.resize_window(Direction::Right, 1).is_none());
-    }
-
-    #[test]
-    fn stable_window_ids_survive_tree_reordering() {
-        let mut manager = WindowManager::new(0, (80, 26));
-        let original_id = manager.active_stable_window_id().unwrap();
-        manager.split_vertical(1).unwrap();
-        let new_id = manager.active_stable_window_id().unwrap();
-
-        manager.set_active(0);
-        manager.close_window().unwrap();
-
-        assert_ne!(original_id, new_id);
-        assert_eq!(manager.active_window_id(), 0);
-        assert_eq!(manager.active_stable_window_id(), Some(new_id));
-        assert_eq!(manager.window_index(new_id), Some(0));
-        assert!(manager.window(original_id).is_none());
-    }
-
-    #[test]
-    fn split_ids_are_never_reused_after_close() {
-        let mut manager = WindowManager::new(0, (80, 26));
-        manager.split_vertical(1).unwrap();
-        let closed_id = manager.active_stable_window_id().unwrap();
-        manager.close_window().unwrap();
-        manager.split_vertical(2).unwrap();
-
-        assert!(manager.active_stable_window_id().unwrap() > closed_id);
-    }
-
-    #[test]
-    fn close_first_window_in_split_keeps_sibling() {
-        let mut manager = WindowManager::new(0, (80, 26));
-        manager.split_vertical(0).unwrap();
-        manager.set_active(0);
-
-        assert!(manager.close_window().is_some());
-
-        assert_eq!(manager.windows().len(), 1);
-        assert_eq!(manager.active_window_id(), 0);
-    }
-
-    #[test]
-    fn closing_a_nested_window_balances_the_remaining_layout() {
-        let mut windows = WindowManager::new(0, (80, 24));
-        windows.split_vertical(1).unwrap();
-        windows.resize_window(Direction::Left, 4).unwrap();
-        windows.split_horizontal(2).unwrap();
-        windows.close_window().unwrap();
-        let Split::Vertical { ratio, .. } = windows.root else {
-            panic!("expected the outer split")
-        };
-        assert_eq!(ratio, 0.5);
-        assert_eq!(windows.active_window().unwrap().buffer_index, 1);
-    }
-
-    #[test]
-    fn balance_windows_restores_even_split_ratios() {
-        let mut manager = WindowManager::new(0, (80, 26));
-        manager.split_vertical(0).unwrap();
-        manager.set_active(0);
-
-        assert!(manager.resize_window(Direction::Right, 4).is_some());
-        let resized_width = manager.active_window().unwrap().size.0;
-
-        assert!(manager.balance_windows().is_some());
-
-        assert!(manager.active_window().unwrap().size.0 < resized_width);
-        assert_eq!(manager.active_window().unwrap().size.0, 39);
-        assert_eq!(manager.active_window_id(), 0);
-    }
-
-    #[test]
-    fn window_zoom_preserves_nested_layout_and_stable_ids() {
-        let mut manager = nested_window_manager();
-        manager.resize_window(Direction::Right, 3);
-        let before = manager.snapshot();
-        let ids = manager
-            .windows()
-            .iter()
-            .map(|window| window.id)
-            .collect::<Vec<_>>();
-        let target = manager.active_stable_window_id().unwrap();
-
-        manager.set_presentation(WindowPresentation::Zoomed(target));
-        manager.resize_with_origin(Point::new(0, 0), (120, 32));
-        assert_eq!(manager.active_window().unwrap().size, (120, 30));
-        assert_eq!(manager.window_at_position(0, 0).unwrap().1.id, target);
-        assert!(manager.divider_at_position(39, 4).is_none());
-        assert_eq!(manager.snapshot(), before);
-
-        manager.resize((100, 26));
-        assert_eq!(manager.active_window().unwrap().size, (100, 24));
-        manager.set_presentation(WindowPresentation::All);
-        manager.resize((100, 26));
-        assert!(manager.active_window().unwrap().size.0 < 100);
-        assert_eq!(manager.snapshot(), before);
-        assert_eq!(
-            manager
-                .windows()
-                .iter()
-                .map(|window| window.id)
-                .collect::<Vec<_>>(),
-            ids
-        );
-
-        manager.set_presentation(WindowPresentation::Hidden);
-        assert!(manager.window_at_position(0, 0).is_none());
-        assert!(!manager.is_presented(target));
-    }
-
-    #[test]
-    fn maximize_window_expands_active_window() {
-        let mut manager = WindowManager::new(0, (80, 26));
-        manager.split_vertical(0).unwrap();
-        manager.set_active(1);
-        let initial_width = manager.active_window().unwrap().size.0;
-
-        assert!(manager.maximize_window().is_some());
-
-        assert!(manager.active_window().unwrap().size.0 > initial_width);
-        assert_eq!(manager.active_window_id(), 1);
-    }
-
-    #[test]
-    fn only_window_collapses_to_active_window() {
-        let mut manager = WindowManager::new(0, (80, 26));
-        manager.split_vertical(1).unwrap();
-        manager.active_window_mut().unwrap().vtop = 3;
-        manager.active_window_mut().unwrap().cx = 4;
-        manager.active_window_mut().unwrap().cy = 5;
-
-        assert!(manager.only_window().is_some());
-
-        assert_eq!(manager.windows().len(), 1);
-        assert_eq!(manager.active_window_id(), 0);
-        let window = manager.active_window().unwrap();
-        assert_eq!(window.buffer_index, 1);
-        assert_eq!(window.vtop, 3);
-        assert_eq!(window.cx, 4);
-        assert_eq!(window.cy, 5);
-        assert_eq!(window.position, Point::new(0, 0));
-        assert_eq!(window.size, (80, 24));
-        assert!(window.active);
-    }
-
-    #[test]
-    fn snapshot_round_trips_split_layout() {
-        let mut manager = WindowManager::new(0, (80, 26));
-        manager.split_vertical(1).unwrap();
-        manager.active_window_mut().unwrap().vtop = 12;
-
-        let snapshot = manager.snapshot();
-        let original_ids = manager
-            .windows()
-            .into_iter()
-            .map(|window| window.id)
-            .collect::<Vec<_>>();
-        let buffer_map = HashMap::from([(0, 3), (1, 4)]);
-        let restored = WindowManager::from_snapshot(&snapshot, (100, 30), &buffer_map).unwrap();
-
-        assert_eq!(restored.windows().len(), 2);
-        assert_eq!(restored.active_window_id(), manager.active_window_id());
-        assert_eq!(restored.active_window().unwrap().buffer_index, 4);
-        assert_eq!(restored.active_window().unwrap().vtop, 12);
-        assert!(restored
-            .windows()
-            .into_iter()
-            .all(|window| !original_ids.contains(&window.id)));
-    }
-
-    #[test]
-    fn indexed_window_access_matches_tree_order() {
-        let mut manager = WindowManager::new(0, (80, 26));
-        manager.split_vertical(1).unwrap();
-        manager.set_active(0);
-        manager.split_horizontal(2).unwrap();
-
-        let windows = manager.windows();
-        assert_eq!(windows.len(), 3);
-        assert_eq!(manager.window_count(), windows.len());
-        for (index, window) in windows.iter().enumerate() {
-            assert_eq!(
-                manager.window_at_index(index).map(|found| found.id),
-                Some(window.id)
-            );
-            assert_eq!(manager.window_index(window.id), Some(index));
-            assert_eq!(
-                manager.window(window.id).map(|found| found.id),
-                Some(window.id)
-            );
-        }
-        assert!(manager.window_at_index(windows.len()).is_none());
-    }
-
-    fn nested_window_manager() -> WindowManager {
-        let mut manager = WindowManager::new(0, (80, 26));
-        manager.split_vertical(1).unwrap();
-        manager.split_horizontal(2).unwrap();
-        manager.set_active(0);
-        manager.split_horizontal(3).unwrap();
-
-        let Split::Vertical { right, .. } = &mut manager.root else {
-            panic!("expected a vertical outer split");
-        };
-        let Split::Horizontal { ratio, .. } = right.as_mut() else {
-            panic!("expected a horizontal right-hand split");
-        };
-        *ratio = 0.3;
-        manager.resize((80, 26));
-        manager
-    }
-
-    fn contains_split_ratio(split: &Split, expected: f32) -> bool {
-        match split {
-            Split::Window(_) => false,
-            Split::Horizontal { top, bottom, ratio } => {
-                (*ratio - expected).abs() < f32::EPSILON
-                    || contains_split_ratio(top, expected)
-                    || contains_split_ratio(bottom, expected)
-            }
-            Split::Vertical { left, right, ratio } => {
-                (*ratio - expected).abs() < f32::EPSILON
-                    || contains_split_ratio(left, expected)
-                    || contains_split_ratio(right, expected)
-            }
-        }
-    }
-
-    #[test]
-    fn wrapped_navigation_uses_the_opposite_edge_and_preserves_alignment() {
-        let mut manager = nested_window_manager();
-
-        for (active, direction, expected) in [
-            (0, Direction::Left, 2),
-            (1, Direction::Left, 3),
-            (2, Direction::Right, 0),
-            (3, Direction::Right, 1),
-            (0, Direction::Up, 1),
-            (2, Direction::Up, 3),
-            (1, Direction::Down, 0),
-            (3, Direction::Down, 2),
-        ] {
-            manager.set_active(active);
-            assert_eq!(manager.find_window_across_edge(direction), Some(expected));
-        }
-    }
-
-    #[test]
-    fn wrapped_navigation_has_no_target_for_a_single_window() {
-        let manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
-
-        for direction in [
-            Direction::Left,
-            Direction::Right,
-            Direction::Up,
-            Direction::Down,
-        ] {
-            assert_eq!(manager.find_window_across_edge(direction), None);
-        }
-    }
-
-    #[test]
-    fn move_window_to_each_edge_preserves_identity_state_and_unaffected_ratios() {
-        for direction in [
-            Direction::Left,
-            Direction::Right,
-            Direction::Up,
-            Direction::Down,
-        ] {
-            let mut manager = nested_window_manager();
-            let original_ids = manager
-                .windows()
-                .into_iter()
-                .map(|window| window.id)
-                .collect::<Vec<_>>();
-            let window = manager.active_window_mut().unwrap();
-            window.vtop = 7;
-            window.vleft = 4;
-            window.skipcol = 3;
-            window.wrap = false;
-            window.cx = 9;
-            window.cy = 2;
-            window.cursor_goal = CursorGoal::DisplayCol(11);
-            window.vx = 5;
-            let original_id = window.id;
-
-            assert!(manager.move_window_to_edge(direction).is_some());
-
-            let moved = manager.active_window().unwrap();
-            assert_eq!(moved.id, original_id);
-            assert_eq!(moved.buffer_index, 3);
-            assert_eq!(moved.vtop, 7);
-            assert_eq!(moved.vleft, 4);
-            assert_eq!(moved.skipcol, 3);
-            assert!(!moved.wrap);
-            assert_eq!(moved.cx, 9);
-            assert_eq!(moved.cy, 2);
-            assert_eq!(moved.cursor_goal, CursorGoal::DisplayCol(11));
-            assert_eq!(moved.vx, 5);
-            assert!(moved.active);
-
-            match direction {
-                Direction::Left => {
-                    assert_eq!(moved.position, Point::new(0, 0));
-                    assert_eq!(moved.size, (39, 24));
-                }
-                Direction::Right => {
-                    assert_eq!(moved.position, Point::new(40, 0));
-                    assert_eq!(moved.size, (40, 24));
-                }
-                Direction::Up => {
-                    assert_eq!(moved.position, Point::new(0, 0));
-                    assert_eq!(moved.size, (80, 11));
-                }
-                Direction::Down => {
-                    assert_eq!(moved.position, Point::new(0, 12));
-                    assert_eq!(moved.size, (80, 12));
-                }
-            }
-
-            let mut remaining_ids = manager
-                .windows()
-                .into_iter()
-                .map(|window| window.id)
-                .collect::<Vec<_>>();
-            let mut expected_ids = original_ids;
-            remaining_ids.sort_unstable();
-            expected_ids.sort_unstable();
-            assert_eq!(remaining_ids, expected_ids);
-            assert_eq!(manager.window_count(), 4);
-            assert!(contains_split_ratio(&manager.root, 0.3));
-            assert_eq!(
-                manager.window_index(original_id),
-                Some(manager.active_window_id())
-            );
-        }
-    }
-
-    #[test]
-    fn moving_a_single_window_to_any_edge_is_a_no_op() {
-        for direction in [
-            Direction::Left,
-            Direction::Right,
-            Direction::Up,
-            Direction::Down,
-        ] {
-            let mut manager = WindowManager::new(0, (80, 26));
-            let before = manager.snapshot();
-
-            assert!(manager.move_window_to_edge(direction).is_none());
-            assert_eq!(manager.snapshot(), before);
-        }
-    }
-
-    #[test]
-    fn moving_a_window_already_at_the_full_edge_is_a_no_op() {
-        for direction in [
-            Direction::Left,
-            Direction::Right,
-            Direction::Up,
-            Direction::Down,
-        ] {
-            let mut manager = nested_window_manager();
-            assert!(manager.move_window_to_edge(direction).is_some());
-            let before = manager.snapshot();
-
-            assert!(manager.move_window_to_edge(direction).is_none());
-            assert_eq!(manager.snapshot(), before);
-        }
-    }
-
-    #[test]
-    fn move_window_to_edge_preserves_nonzero_layout_origin() {
-        let mut manager = nested_window_manager();
-        manager.resize_with_origin(Point::new(20, 2), (60, 28));
-
-        assert!(manager.move_window_to_edge(Direction::Left).is_some());
-
-        let moved = manager.active_window().unwrap();
-        assert_eq!(moved.position, Point::new(20, 2));
-        assert_eq!(moved.size, (29, 26));
-        assert!(manager.windows().into_iter().all(|window| {
-            window.position.x >= 20
-                && window.position.x + window.size.0 <= 80
-                && window.position.y >= 2
-                && window.position.y + window.size.1 <= 28
-        }));
-    }
-
-    #[test]
-    fn moved_window_layout_round_trips_through_snapshot() {
-        let mut manager = nested_window_manager();
-        manager.active_window_mut().unwrap().vtop = 12;
-        manager.move_window_to_edge(Direction::Right).unwrap();
-        let snapshot = manager.snapshot();
-        let buffer_map = HashMap::from([(0, 0), (1, 1), (2, 2), (3, 3)]);
-
-        let restored = WindowManager::from_snapshot(&snapshot, (80, 26), &buffer_map).unwrap();
-
-        assert_eq!(restored.snapshot(), snapshot);
-        assert_eq!(restored.active_window().unwrap().buffer_index, 3);
-        assert_eq!(restored.active_window().unwrap().vtop, 12);
-        assert!(contains_split_ratio(&restored.root, 0.3));
-    }
-
-    #[test]
-    fn moving_windows_in_a_tiny_layout_does_not_panic() {
-        let mut manager = WindowManager::new(0, (2, 3));
-        manager.split_vertical(1).unwrap();
-
-        assert!(manager.move_window_to_edge(Direction::Up).is_some());
-        assert_eq!(manager.window_count(), 2);
-        assert!(manager.active_window().unwrap().active);
-    }
-}
-
 /// Represents a split in the window layout
 #[derive(Debug, Clone)]
 pub enum Split {
@@ -2640,5 +1979,666 @@ impl WindowManager {
             Point::new(min_x, min_y),
             (max_x.saturating_sub(min_x), max_y.saturating_sub(min_y)),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertical_split_divider_hit_testing_finds_the_actual_shared_column() {
+        let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
+        manager.split_vertical(/*new_buffer_index*/ 1).unwrap();
+
+        let divider = manager
+            .divider_at_position(/*x*/ 39, /*y*/ 8)
+            .expect("the rendered vertical split should be draggable");
+
+        assert_eq!(divider.axis, DividerAxis::Vertical);
+        assert!(divider.path.is_empty());
+        assert!(manager.divider_at_position(/*x*/ 38, /*y*/ 8).is_none());
+        assert!(manager.divider_at_position(/*x*/ 40, /*y*/ 8).is_none());
+        assert!(manager.divider_at_position(/*x*/ 39, /*y*/ 24).is_none());
+    }
+
+    #[test]
+    fn horizontal_split_divider_hit_testing_finds_the_actual_shared_row() {
+        let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
+        manager.split_horizontal(/*new_buffer_index*/ 1).unwrap();
+
+        let divider = manager
+            .divider_at_position(/*x*/ 12, /*y*/ 11)
+            .expect("the rendered horizontal split should be draggable");
+
+        assert_eq!(divider.axis, DividerAxis::Horizontal);
+        assert!(manager.divider_at_position(/*x*/ 12, /*y*/ 10).is_none());
+        assert!(manager.divider_at_position(/*x*/ 12, /*y*/ 12).is_none());
+    }
+
+    #[test]
+    fn vertical_divider_span_follows_the_captured_split() {
+        let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
+        manager.split_vertical(/*new_buffer_index*/ 1).unwrap();
+        let divider = manager
+            .divider_at_position(/*x*/ 39, /*y*/ 8)
+            .expect("the original split must be draggable");
+
+        let original = manager
+            .divider_span(&divider)
+            .expect("the original divider must have a visible span");
+        assert!(original.contains(/*x*/ 39, /*y*/ 0));
+        assert!(original.contains(/*x*/ 39, /*y*/ 23));
+        assert!(!original.contains(/*x*/ 38, /*y*/ 8));
+        assert!(!original.contains(/*x*/ 39, /*y*/ 24));
+
+        assert!(manager.resize_divider(&divider, /*x*/ 54, /*y*/ 8));
+        let moved = manager
+            .divider_span(&divider)
+            .expect("the same captured split must retain a visible span");
+        assert!(moved.contains(/*x*/ 54, /*y*/ 0));
+        assert!(moved.contains(/*x*/ 54, /*y*/ 23));
+        assert!(!moved.contains(/*x*/ 39, /*y*/ 8));
+    }
+
+    #[test]
+    fn horizontal_divider_span_follows_the_captured_split() {
+        let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
+        manager.split_horizontal(/*new_buffer_index*/ 1).unwrap();
+        let divider = manager
+            .divider_at_position(/*x*/ 12, /*y*/ 11)
+            .expect("the original split must be draggable");
+
+        let original = manager
+            .divider_span(&divider)
+            .expect("the original divider must have a visible span");
+        assert!(original.contains(/*x*/ 0, /*y*/ 11));
+        assert!(original.contains(/*x*/ 79, /*y*/ 11));
+        assert!(!original.contains(/*x*/ 12, /*y*/ 10));
+        assert!(!original.contains(/*x*/ 80, /*y*/ 11));
+
+        assert!(manager.resize_divider(&divider, /*x*/ 12, /*y*/ 16));
+        let moved = manager
+            .divider_span(&divider)
+            .expect("the same captured split must retain a visible span");
+        assert!(moved.contains(/*x*/ 0, /*y*/ 16));
+        assert!(moved.contains(/*x*/ 79, /*y*/ 16));
+        assert!(!moved.contains(/*x*/ 12, /*y*/ 11));
+    }
+
+    #[test]
+    fn dragging_a_vertical_divider_preserves_window_identity_and_focus() {
+        let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
+        manager.split_vertical(/*new_buffer_index*/ 1).unwrap();
+        let active_id = manager.active_stable_window_id();
+        let divider = manager.divider_at_position(/*x*/ 39, /*y*/ 5).unwrap();
+
+        assert!(manager.resize_divider(&divider, /*x*/ 54, /*y*/ 5));
+
+        assert_eq!(manager.active_stable_window_id(), active_id);
+        assert_eq!(manager.windows()[0].size.0, 54);
+        assert_eq!(manager.windows()[1].position.x, 55);
+        assert_eq!(manager.windows()[1].size.0, 25);
+        assert!(manager.divider_at_position(/*x*/ 54, /*y*/ 5).is_some());
+    }
+
+    #[test]
+    fn vim_width_resize_grows_and_shrinks_either_side_by_exact_cells() {
+        for active_window in [0, 1] {
+            let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
+            manager.split_vertical(/*new_buffer_index*/ 1).unwrap();
+            manager.set_active(active_window);
+            let before = manager.active_window().unwrap().size.0;
+
+            assert!(manager.resize_window_by_cells(Direction::Right, /*amount*/ 3));
+            assert_eq!(manager.active_window().unwrap().size.0, before + 3);
+
+            assert!(manager.resize_window_by_cells(Direction::Left, /*amount*/ 3));
+            assert_eq!(manager.active_window().unwrap().size.0, before);
+            assert_eq!(manager.active_window_id(), active_window);
+        }
+    }
+
+    #[test]
+    fn vim_height_resize_grows_and_shrinks_either_side_by_exact_cells() {
+        for active_window in [0, 1] {
+            let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
+            manager.split_horizontal(/*new_buffer_index*/ 1).unwrap();
+            manager.set_active(active_window);
+            let before = manager.active_window().unwrap().size.1;
+
+            assert!(manager.resize_window_by_cells(Direction::Down, /*amount*/ 2));
+            assert_eq!(manager.active_window().unwrap().size.1, before + 2);
+
+            assert!(manager.resize_window_by_cells(Direction::Up, /*amount*/ 2));
+            assert_eq!(manager.active_window().unwrap().size.1, before);
+            assert_eq!(manager.active_window_id(), active_window);
+        }
+    }
+
+    #[test]
+    fn dragging_a_nested_divider_preserves_unrelated_split_ratios() {
+        let mut manager = nested_window_manager();
+        let active_id = manager.active_stable_window_id();
+        let divider = manager
+            .divider_at_position(/*x*/ 5, /*y*/ 11)
+            .expect("the nested left-hand horizontal divider should be draggable");
+
+        assert_eq!(divider.axis, DividerAxis::Horizontal);
+        assert_eq!(divider.path, vec![SplitBranch::First]);
+        assert!(manager.resize_divider(&divider, /*x*/ 5, /*y*/ 16));
+
+        assert_eq!(manager.active_stable_window_id(), active_id);
+        assert!(contains_split_ratio(&manager.root, 0.3));
+        assert!(matches!(
+            &manager.root,
+            Split::Vertical { ratio, .. } if (*ratio - 0.5).abs() < f32::EPSILON
+        ));
+        assert!(manager.divider_at_position(/*x*/ 5, /*y*/ 16).is_some());
+    }
+
+    #[test]
+    fn nested_divider_span_excludes_the_outer_split_and_follows_resize() {
+        let mut manager = nested_window_manager();
+        let divider = manager
+            .divider_at_position(/*x*/ 5, /*y*/ 11)
+            .expect("the nested divider must be draggable");
+
+        let original = manager
+            .divider_span(&divider)
+            .expect("the nested divider must have a visible span");
+        assert!(original.contains(/*x*/ 0, /*y*/ 11));
+        assert!(original.contains(/*x*/ 38, /*y*/ 11));
+        assert!(!original.contains(/*x*/ 39, /*y*/ 11));
+        assert!(!original.contains(/*x*/ 40, /*y*/ 11));
+
+        assert!(manager.resize_divider(&divider, /*x*/ 5, /*y*/ 16));
+        let moved = manager
+            .divider_span(&divider)
+            .expect("the nested divider must follow its current split geometry");
+        assert!(moved.contains(/*x*/ 0, /*y*/ 16));
+        assert!(moved.contains(/*x*/ 38, /*y*/ 16));
+        assert!(!moved.contains(/*x*/ 39, /*y*/ 16));
+        assert!(!moved.contains(/*x*/ 5, /*y*/ 11));
+    }
+
+    #[test]
+    fn dragging_a_split_preserves_nonzero_editor_origin() {
+        let mut manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
+        manager.split_vertical(/*new_buffer_index*/ 1).unwrap();
+        manager.resize_with_origin(Point::new(/*x*/ 20, /*y*/ 3), (60, 25));
+        let divider = manager
+            .divider_at_position(/*x*/ 49, /*y*/ 8)
+            .expect("a panel-offset editor divider should remain draggable");
+
+        assert!(manager.resize_divider(&divider, /*x*/ 55, /*y*/ 8));
+
+        assert_eq!(manager.windows()[0].position, Point::new(20, 3));
+        assert_eq!(manager.windows()[0].size.0, 35);
+        assert_eq!(manager.windows()[1].position, Point::new(56, 3));
+        assert!(manager.windows().into_iter().all(|window| {
+            window.position.x >= 20
+                && window.position.x.saturating_add(window.size.0) <= 80
+                && window.position.y >= 3
+                && window.position.y.saturating_add(window.size.1) <= 26
+        }));
+    }
+
+    #[test]
+    fn extreme_divider_drags_preserve_nonempty_child_windows() {
+        let mut manager = WindowManager::new(/*buffer_index*/ 0, (8, 8));
+        manager.split_vertical(/*new_buffer_index*/ 1).unwrap();
+        let divider = manager.divider_at_position(/*x*/ 3, /*y*/ 2).unwrap();
+
+        assert!(manager.resize_divider(&divider, /*x*/ 0, /*y*/ 2));
+        assert!(manager
+            .windows()
+            .into_iter()
+            .all(|window| window.size.0 >= 1));
+        assert!(manager.resize_divider(&divider, usize::MAX, /*y*/ 2));
+        assert!(manager
+            .windows()
+            .into_iter()
+            .all(|window| window.size.0 >= 1));
+    }
+
+    #[test]
+    fn resize_reaches_nested_split_after_outer_membership_check() {
+        let mut manager = WindowManager::new(0, (80, 26));
+        manager.split_vertical(0).unwrap();
+        manager.set_active(0);
+        manager.split_horizontal(0).unwrap();
+
+        assert_eq!(manager.active_window_id(), 1);
+        let before_height = manager.active_window().unwrap().size.1;
+
+        assert!(manager.resize_window(Direction::Up, 1).is_some());
+
+        let after_height = manager.active_window().unwrap().size.1;
+        assert!(
+            after_height > before_height,
+            "bottom-left nested window should grow upward"
+        );
+    }
+
+    #[test]
+    fn resizing_single_window_reports_noop() {
+        let mut manager = WindowManager::new(0, (80, 26));
+
+        assert!(manager.resize_window(Direction::Right, 1).is_none());
+    }
+
+    #[test]
+    fn stable_window_ids_survive_tree_reordering() {
+        let mut manager = WindowManager::new(0, (80, 26));
+        let original_id = manager.active_stable_window_id().unwrap();
+        manager.split_vertical(1).unwrap();
+        let new_id = manager.active_stable_window_id().unwrap();
+
+        manager.set_active(0);
+        manager.close_window().unwrap();
+
+        assert_ne!(original_id, new_id);
+        assert_eq!(manager.active_window_id(), 0);
+        assert_eq!(manager.active_stable_window_id(), Some(new_id));
+        assert_eq!(manager.window_index(new_id), Some(0));
+        assert!(manager.window(original_id).is_none());
+    }
+
+    #[test]
+    fn split_ids_are_never_reused_after_close() {
+        let mut manager = WindowManager::new(0, (80, 26));
+        manager.split_vertical(1).unwrap();
+        let closed_id = manager.active_stable_window_id().unwrap();
+        manager.close_window().unwrap();
+        manager.split_vertical(2).unwrap();
+
+        assert!(manager.active_stable_window_id().unwrap() > closed_id);
+    }
+
+    #[test]
+    fn close_first_window_in_split_keeps_sibling() {
+        let mut manager = WindowManager::new(0, (80, 26));
+        manager.split_vertical(0).unwrap();
+        manager.set_active(0);
+
+        assert!(manager.close_window().is_some());
+
+        assert_eq!(manager.windows().len(), 1);
+        assert_eq!(manager.active_window_id(), 0);
+    }
+
+    #[test]
+    fn closing_a_nested_window_balances_the_remaining_layout() {
+        let mut windows = WindowManager::new(0, (80, 24));
+        windows.split_vertical(1).unwrap();
+        windows.resize_window(Direction::Left, 4).unwrap();
+        windows.split_horizontal(2).unwrap();
+        windows.close_window().unwrap();
+        let Split::Vertical { ratio, .. } = windows.root else {
+            panic!("expected the outer split")
+        };
+        assert_eq!(ratio, 0.5);
+        assert_eq!(windows.active_window().unwrap().buffer_index, 1);
+    }
+
+    #[test]
+    fn balance_windows_restores_even_split_ratios() {
+        let mut manager = WindowManager::new(0, (80, 26));
+        manager.split_vertical(0).unwrap();
+        manager.set_active(0);
+
+        assert!(manager.resize_window(Direction::Right, 4).is_some());
+        let resized_width = manager.active_window().unwrap().size.0;
+
+        assert!(manager.balance_windows().is_some());
+
+        assert!(manager.active_window().unwrap().size.0 < resized_width);
+        assert_eq!(manager.active_window().unwrap().size.0, 39);
+        assert_eq!(manager.active_window_id(), 0);
+    }
+
+    #[test]
+    fn window_zoom_preserves_nested_layout_and_stable_ids() {
+        let mut manager = nested_window_manager();
+        manager.resize_window(Direction::Right, 3);
+        let before = manager.snapshot();
+        let ids = manager
+            .windows()
+            .iter()
+            .map(|window| window.id)
+            .collect::<Vec<_>>();
+        let target = manager.active_stable_window_id().unwrap();
+
+        manager.set_presentation(WindowPresentation::Zoomed(target));
+        manager.resize_with_origin(Point::new(0, 0), (120, 32));
+        assert_eq!(manager.active_window().unwrap().size, (120, 30));
+        assert_eq!(manager.window_at_position(0, 0).unwrap().1.id, target);
+        assert!(manager.divider_at_position(39, 4).is_none());
+        assert_eq!(manager.snapshot(), before);
+
+        manager.resize((100, 26));
+        assert_eq!(manager.active_window().unwrap().size, (100, 24));
+        manager.set_presentation(WindowPresentation::All);
+        manager.resize((100, 26));
+        assert!(manager.active_window().unwrap().size.0 < 100);
+        assert_eq!(manager.snapshot(), before);
+        assert_eq!(
+            manager
+                .windows()
+                .iter()
+                .map(|window| window.id)
+                .collect::<Vec<_>>(),
+            ids
+        );
+
+        manager.set_presentation(WindowPresentation::Hidden);
+        assert!(manager.window_at_position(0, 0).is_none());
+        assert!(!manager.is_presented(target));
+    }
+
+    #[test]
+    fn maximize_window_expands_active_window() {
+        let mut manager = WindowManager::new(0, (80, 26));
+        manager.split_vertical(0).unwrap();
+        manager.set_active(1);
+        let initial_width = manager.active_window().unwrap().size.0;
+
+        assert!(manager.maximize_window().is_some());
+
+        assert!(manager.active_window().unwrap().size.0 > initial_width);
+        assert_eq!(manager.active_window_id(), 1);
+    }
+
+    #[test]
+    fn only_window_collapses_to_active_window() {
+        let mut manager = WindowManager::new(0, (80, 26));
+        manager.split_vertical(1).unwrap();
+        manager.active_window_mut().unwrap().vtop = 3;
+        manager.active_window_mut().unwrap().cx = 4;
+        manager.active_window_mut().unwrap().cy = 5;
+
+        assert!(manager.only_window().is_some());
+
+        assert_eq!(manager.windows().len(), 1);
+        assert_eq!(manager.active_window_id(), 0);
+        let window = manager.active_window().unwrap();
+        assert_eq!(window.buffer_index, 1);
+        assert_eq!(window.vtop, 3);
+        assert_eq!(window.cx, 4);
+        assert_eq!(window.cy, 5);
+        assert_eq!(window.position, Point::new(0, 0));
+        assert_eq!(window.size, (80, 24));
+        assert!(window.active);
+    }
+
+    #[test]
+    fn snapshot_round_trips_split_layout() {
+        let mut manager = WindowManager::new(0, (80, 26));
+        manager.split_vertical(1).unwrap();
+        manager.active_window_mut().unwrap().vtop = 12;
+
+        let snapshot = manager.snapshot();
+        let original_ids = manager
+            .windows()
+            .into_iter()
+            .map(|window| window.id)
+            .collect::<Vec<_>>();
+        let buffer_map = HashMap::from([(0, 3), (1, 4)]);
+        let restored = WindowManager::from_snapshot(&snapshot, (100, 30), &buffer_map).unwrap();
+
+        assert_eq!(restored.windows().len(), 2);
+        assert_eq!(restored.active_window_id(), manager.active_window_id());
+        assert_eq!(restored.active_window().unwrap().buffer_index, 4);
+        assert_eq!(restored.active_window().unwrap().vtop, 12);
+        assert!(restored
+            .windows()
+            .into_iter()
+            .all(|window| !original_ids.contains(&window.id)));
+    }
+
+    #[test]
+    fn indexed_window_access_matches_tree_order() {
+        let mut manager = WindowManager::new(0, (80, 26));
+        manager.split_vertical(1).unwrap();
+        manager.set_active(0);
+        manager.split_horizontal(2).unwrap();
+
+        let windows = manager.windows();
+        assert_eq!(windows.len(), 3);
+        assert_eq!(manager.window_count(), windows.len());
+        for (index, window) in windows.iter().enumerate() {
+            assert_eq!(
+                manager.window_at_index(index).map(|found| found.id),
+                Some(window.id)
+            );
+            assert_eq!(manager.window_index(window.id), Some(index));
+            assert_eq!(
+                manager.window(window.id).map(|found| found.id),
+                Some(window.id)
+            );
+        }
+        assert!(manager.window_at_index(windows.len()).is_none());
+    }
+
+    fn nested_window_manager() -> WindowManager {
+        let mut manager = WindowManager::new(0, (80, 26));
+        manager.split_vertical(1).unwrap();
+        manager.split_horizontal(2).unwrap();
+        manager.set_active(0);
+        manager.split_horizontal(3).unwrap();
+
+        let Split::Vertical { right, .. } = &mut manager.root else {
+            panic!("expected a vertical outer split");
+        };
+        let Split::Horizontal { ratio, .. } = right.as_mut() else {
+            panic!("expected a horizontal right-hand split");
+        };
+        *ratio = 0.3;
+        manager.resize((80, 26));
+        manager
+    }
+
+    fn contains_split_ratio(split: &Split, expected: f32) -> bool {
+        match split {
+            Split::Window(_) => false,
+            Split::Horizontal { top, bottom, ratio } => {
+                (*ratio - expected).abs() < f32::EPSILON
+                    || contains_split_ratio(top, expected)
+                    || contains_split_ratio(bottom, expected)
+            }
+            Split::Vertical { left, right, ratio } => {
+                (*ratio - expected).abs() < f32::EPSILON
+                    || contains_split_ratio(left, expected)
+                    || contains_split_ratio(right, expected)
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_navigation_uses_the_opposite_edge_and_preserves_alignment() {
+        let mut manager = nested_window_manager();
+
+        for (active, direction, expected) in [
+            (0, Direction::Left, 2),
+            (1, Direction::Left, 3),
+            (2, Direction::Right, 0),
+            (3, Direction::Right, 1),
+            (0, Direction::Up, 1),
+            (2, Direction::Up, 3),
+            (1, Direction::Down, 0),
+            (3, Direction::Down, 2),
+        ] {
+            manager.set_active(active);
+            assert_eq!(manager.find_window_across_edge(direction), Some(expected));
+        }
+    }
+
+    #[test]
+    fn wrapped_navigation_has_no_target_for_a_single_window() {
+        let manager = WindowManager::new(/*buffer_index*/ 0, (80, 26));
+
+        for direction in [
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ] {
+            assert_eq!(manager.find_window_across_edge(direction), None);
+        }
+    }
+
+    #[test]
+    fn move_window_to_each_edge_preserves_identity_state_and_unaffected_ratios() {
+        for direction in [
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ] {
+            let mut manager = nested_window_manager();
+            let original_ids = manager
+                .windows()
+                .into_iter()
+                .map(|window| window.id)
+                .collect::<Vec<_>>();
+            let window = manager.active_window_mut().unwrap();
+            window.vtop = 7;
+            window.vleft = 4;
+            window.skipcol = 3;
+            window.wrap = false;
+            window.cx = 9;
+            window.cy = 2;
+            window.cursor_goal = CursorGoal::DisplayCol(11);
+            window.vx = 5;
+            let original_id = window.id;
+
+            assert!(manager.move_window_to_edge(direction).is_some());
+
+            let moved = manager.active_window().unwrap();
+            assert_eq!(moved.id, original_id);
+            assert_eq!(moved.buffer_index, 3);
+            assert_eq!(moved.vtop, 7);
+            assert_eq!(moved.vleft, 4);
+            assert_eq!(moved.skipcol, 3);
+            assert!(!moved.wrap);
+            assert_eq!(moved.cx, 9);
+            assert_eq!(moved.cy, 2);
+            assert_eq!(moved.cursor_goal, CursorGoal::DisplayCol(11));
+            assert_eq!(moved.vx, 5);
+            assert!(moved.active);
+
+            match direction {
+                Direction::Left => {
+                    assert_eq!(moved.position, Point::new(0, 0));
+                    assert_eq!(moved.size, (39, 24));
+                }
+                Direction::Right => {
+                    assert_eq!(moved.position, Point::new(40, 0));
+                    assert_eq!(moved.size, (40, 24));
+                }
+                Direction::Up => {
+                    assert_eq!(moved.position, Point::new(0, 0));
+                    assert_eq!(moved.size, (80, 11));
+                }
+                Direction::Down => {
+                    assert_eq!(moved.position, Point::new(0, 12));
+                    assert_eq!(moved.size, (80, 12));
+                }
+            }
+
+            let mut remaining_ids = manager
+                .windows()
+                .into_iter()
+                .map(|window| window.id)
+                .collect::<Vec<_>>();
+            let mut expected_ids = original_ids;
+            remaining_ids.sort_unstable();
+            expected_ids.sort_unstable();
+            assert_eq!(remaining_ids, expected_ids);
+            assert_eq!(manager.window_count(), 4);
+            assert!(contains_split_ratio(&manager.root, 0.3));
+            assert_eq!(
+                manager.window_index(original_id),
+                Some(manager.active_window_id())
+            );
+        }
+    }
+
+    #[test]
+    fn moving_a_single_window_to_any_edge_is_a_no_op() {
+        for direction in [
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ] {
+            let mut manager = WindowManager::new(0, (80, 26));
+            let before = manager.snapshot();
+
+            assert!(manager.move_window_to_edge(direction).is_none());
+            assert_eq!(manager.snapshot(), before);
+        }
+    }
+
+    #[test]
+    fn moving_a_window_already_at_the_full_edge_is_a_no_op() {
+        for direction in [
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ] {
+            let mut manager = nested_window_manager();
+            assert!(manager.move_window_to_edge(direction).is_some());
+            let before = manager.snapshot();
+
+            assert!(manager.move_window_to_edge(direction).is_none());
+            assert_eq!(manager.snapshot(), before);
+        }
+    }
+
+    #[test]
+    fn move_window_to_edge_preserves_nonzero_layout_origin() {
+        let mut manager = nested_window_manager();
+        manager.resize_with_origin(Point::new(20, 2), (60, 28));
+
+        assert!(manager.move_window_to_edge(Direction::Left).is_some());
+
+        let moved = manager.active_window().unwrap();
+        assert_eq!(moved.position, Point::new(20, 2));
+        assert_eq!(moved.size, (29, 26));
+        assert!(manager.windows().into_iter().all(|window| {
+            window.position.x >= 20
+                && window.position.x + window.size.0 <= 80
+                && window.position.y >= 2
+                && window.position.y + window.size.1 <= 28
+        }));
+    }
+
+    #[test]
+    fn moved_window_layout_round_trips_through_snapshot() {
+        let mut manager = nested_window_manager();
+        manager.active_window_mut().unwrap().vtop = 12;
+        manager.move_window_to_edge(Direction::Right).unwrap();
+        let snapshot = manager.snapshot();
+        let buffer_map = HashMap::from([(0, 0), (1, 1), (2, 2), (3, 3)]);
+
+        let restored = WindowManager::from_snapshot(&snapshot, (80, 26), &buffer_map).unwrap();
+
+        assert_eq!(restored.snapshot(), snapshot);
+        assert_eq!(restored.active_window().unwrap().buffer_index, 3);
+        assert_eq!(restored.active_window().unwrap().vtop, 12);
+        assert!(contains_split_ratio(&restored.root, 0.3));
+    }
+
+    #[test]
+    fn moving_windows_in_a_tiny_layout_does_not_panic() {
+        let mut manager = WindowManager::new(0, (2, 3));
+        manager.split_vertical(1).unwrap();
+
+        assert!(manager.move_window_to_edge(Direction::Up).is_some());
+        assert_eq!(manager.window_count(), 2);
+        assert!(manager.active_window().unwrap().active);
     }
 }
