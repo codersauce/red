@@ -31,14 +31,16 @@ pub(crate) fn kitty_source_rect(
     if first_index == 0 && visible_rows >= total_rows {
         return None;
     }
-    // One scale for every scroll offset: hidden rows × pixels-per-row.
-    let per_row = (pixel_h / u32::from(total_rows).max(1)).max(1);
-    let y = u32::from(first_index.min(total_rows)).saturating_mul(per_row);
-    let visible = u32::from(visible_rows.min(total_rows.saturating_sub(first_index))).max(1);
-    let y = y.min(pixel_h.saturating_sub(1));
-    let h = visible
-        .saturating_mul(per_row)
-        .min(pixel_h.saturating_sub(y))
+    // Rows rarely hold a whole number of pixels, so round the two edges and not
+    // the height of a row. That error would grow with every visible row.
+    let edge = |row: u16| {
+        let row = u64::from(row.min(total_rows));
+        let pixels = row * u64::from(pixel_h) / u64::from(total_rows);
+        u32::try_from(pixels).unwrap_or(pixel_h)
+    };
+    let y = edge(first_index).min(pixel_h - 1);
+    let h = edge(first_index.saturating_add(visible_rows))
+        .saturating_sub(y)
         .max(1);
     Some(KittySourceRect {
         x: 0,
@@ -309,5 +311,21 @@ mod tests {
         assert!(iterm.starts_with("\u{1b}]1337;File=inline=1;"));
         assert!(iterm.contains("width=2"));
         assert!(iterm.ends_with('\u{7}'));
+    }
+
+    #[test]
+    fn a_crop_reaches_the_bottom_when_rows_hold_a_fraction_of_a_pixel() {
+        // 300 pixels over 16 rows are 18.75 for each row.
+        for first in 1..16 {
+            let below = kitty_source_rect(600, 300, 16, first, 16 - first).unwrap();
+            assert_eq!(below.y + below.h, 300, "{first} rows above the view");
+            let above = kitty_source_rect(600, 300, 16, 0, first).unwrap();
+            assert_eq!((above.y, above.h), (0, below.y), "the parts meet");
+            let exact = f64::from(16 - first) * 18.75;
+            assert!((f64::from(below.h) - exact).abs() <= 1.0);
+        }
+        // Fewer pixels than rows still leave something to draw.
+        let tiny = kitty_source_rect(4, 2, 16, 15, 1).unwrap();
+        assert_eq!((tiny.y, tiny.h), (1, 1));
     }
 }
