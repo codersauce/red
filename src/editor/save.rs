@@ -767,7 +767,8 @@ impl Editor {
             Ok(request_id) => request_id,
             Err(
                 error @ (crate::lsp::LspError::ProtocolError(_)
-                | crate::lsp::LspError::RequestTimeout(_)),
+                | crate::lsp::LspError::RequestTimeout(_)
+                | crate::lsp::LspError::ServerRestarted),
             ) => {
                 let message = format_fallback("request", &error);
                 return Ok(FormatOnSaveRequest::Save {
@@ -997,7 +998,11 @@ impl Editor {
 fn formatter_unavailable(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<crate::lsp::LspError>(),
-        Some(crate::lsp::LspError::ProtocolError(_) | crate::lsp::LspError::RequestTimeout(_))
+        Some(
+            crate::lsp::LspError::ProtocolError(_)
+                | crate::lsp::LspError::RequestTimeout(_)
+                | crate::lsp::LspError::ServerRestarted
+        )
     )
 }
 

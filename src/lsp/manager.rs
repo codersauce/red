@@ -20,7 +20,7 @@ use std::{
 
 use path_absolutize::Absolutize;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::{
     log,
@@ -39,10 +39,13 @@ use super::{
     DocumentRangeFormattingProviderCapability, DocumentSymbolProviderCapability,
     FoldingRangeProviderCapability, HoverProviderCapability, ImplementationProviderCapability,
     InboundMessage, InlayHintProviderCapability, LspClient, LspError, LspRequestSource,
-    OutboundMessage, ParsedNotification, RealLspClient, ReferencesProviderCapability,
-    RenameProviderCapability, Request, SelectionRangeProviderCapability, ServerCapabilities,
-    ServerRequest, TypeDefinitionProviderCapability, WorkspaceSymbolProviderCapability,
+    OutboundMessage, ParsedNotification, ProgressParams, RealLspClient,
+    ReferencesProviderCapability, RenameProviderCapability, Request, RestartFailure,
+    SelectionRangeProviderCapability, ServerCapabilities, ServerRequest, ServerRoute,
+    TypeDefinitionProviderCapability, WorkspaceSymbolProviderCapability,
 };
+
+const MAX_PROGRESS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Resolved language-server routing information for one file.
@@ -236,6 +239,8 @@ pub struct LspManager {
     pending_outcomes: VecDeque<(InboundMessage, Option<String>)>,
     cargo_workspace_roots: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
     next_client_poll: usize,
+    /// Progress that a server began and hasn't ended, by client key.
+    active_progress: Vec<(String, ProgressParams)>,
 }
 
 enum DocumentUpdate {
@@ -332,6 +337,7 @@ impl LspManager {
             pending_outcomes: VecDeque::new(),
             cargo_workspace_roots: Mutex::new(HashMap::new()),
             next_client_poll: 0,
+            active_progress: Vec::new(),
         }
     }
 
@@ -472,6 +478,64 @@ impl LspManager {
         }
 
         Ok(self.clients.get_mut(&key))
+    }
+
+    fn track_progress(&mut self, client_key: &str, progress: ProgressParams) {
+        self.active_progress
+            .retain(|(key, active)| key != client_key || active.token != progress.token);
+        if progress.kind.as_deref() != Some("end") && self.active_progress.len() < MAX_PROGRESS {
+            self.active_progress.push((client_key.to_owned(), progress));
+        }
+    }
+
+    /// Forgets everything about these servers, so that opening a document
+    /// starts them again. Requests they haven't answered fail.
+    async fn end_clients(&mut self, keys: &[String]) {
+        let mut ended = keys
+            .iter()
+            .filter_map(|key| self.clients.remove(key))
+            .collect::<Vec<_>>();
+        futures::future::join_all(ended.iter_mut().map(RealLspClient::end)).await;
+        for (id, method) in ended.iter_mut().flat_map(RealLspClient::abandon_requests) {
+            let error = LspError::ServerRestarted;
+            self.pending_outcomes
+                .push_back((InboundMessage::RequestError { id, error }, Some(method)));
+        }
+
+        // The new process doesn't know what the old one was doing.
+        let (stopped, active) = std::mem::take(&mut self.active_progress)
+            .into_iter()
+            .partition(|(key, _)| keys.contains(key));
+        self.active_progress = active;
+        for (_, mut progress) in stopped {
+            progress.value = json!({ "kind": "end", "message": "Stopped" });
+            progress.percentage = None;
+            progress.populate_work_done_fields();
+            self.pending_outcomes.push_back((
+                InboundMessage::Notification(ParsedNotification::Progress(progress)),
+                None,
+            ));
+        }
+
+        for key in keys {
+            self.failed_clients.remove(key);
+            self.opened_documents.retain(|document| {
+                !document
+                    .strip_prefix(key.as_str())
+                    .is_some_and(|uri| uri.starts_with(":file:"))
+            });
+        }
+        self.document_clients.retain(|_, clients| {
+            clients.retain(|key| !keys.contains(key));
+            !clients.is_empty()
+        });
+        self.failed_documents.retain(|_, key| !keys.contains(key));
+        self.pending_outcomes.retain(|(message, _)| {
+            !matches!(message, InboundMessage::StartupFailure { key, .. } if keys.contains(key))
+        });
+        self.client_poll_order
+            .retain(|key| self.clients.contains_key(key));
+        self.next_client_poll = 0;
     }
 
     fn startup_failure(&mut self, key: String, message: String) {
@@ -984,6 +1048,58 @@ fn cargo_command_for_server(server: &LanguageServerConfig) -> Command {
 
 #[async_trait::async_trait]
 impl LspClient for LspManager {
+    fn servers_for_file(&self, file: &str) -> Vec<ServerRoute> {
+        self.resolve_documents(file)
+            .into_iter()
+            .map(|document| ServerRoute {
+                key: client_key(&document),
+                name: document.server_name,
+            })
+            .collect()
+    }
+
+    async fn restart(
+        &mut self,
+        keys: &[String],
+        documents: &[(String, String)],
+    ) -> Vec<RestartFailure> {
+        self.end_clients(keys).await;
+        let mut failures = Vec::new();
+        for (file, contents) in documents {
+            let routes = self.servers_for_file(file);
+            if !routes.iter().any(|route| keys.contains(&route.key)) {
+                continue;
+            }
+            // Servers that already have the document don't get it again.
+            if let Err(error) = self.did_open(file, contents).await {
+                failures.extend(
+                    routes
+                        .into_iter()
+                        .filter(|route| keys.contains(&route.key))
+                        .map(|route| RestartFailure {
+                            key: route.key,
+                            message: format!("could not open {file}: {error}"),
+                        }),
+                );
+            }
+        }
+        // The caller reports these. Later failures still arrive as messages.
+        self.pending_outcomes.retain(|(message, _)| {
+            let InboundMessage::StartupFailure { key, message } = message else {
+                return true;
+            };
+            if !keys.contains(key) {
+                return true;
+            }
+            failures.push(RestartFailure {
+                key: key.clone(),
+                message: message.clone(),
+            });
+            false
+        });
+        failures
+    }
+
     async fn reconfigure(&mut self, config: LspConfig) -> Result<Vec<String>, LspError> {
         let replacement = Self::new(config);
         let changed = self
@@ -1533,6 +1649,10 @@ impl LspClient for LspManager {
                     let (server_name, workspace_root) =
                         client_source_from_key(&client_key, &self.config);
                     progress.enrich(server_name, workspace_root);
+                    self.track_progress(&client_key, progress.clone());
+                }
+                if let InboundMessage::ServerProblem { key, .. } = &mut message {
+                    key.clone_from(&client_key);
                 }
                 if let InboundMessage::Notification(ParsedNotification::PublishDiagnostics(
                     diagnostics,
@@ -1850,6 +1970,49 @@ mod tests {
             settings: None,
             workspace_name: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_problem_on_stderr_after_every_edit_reaches_the_editor() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a.restart").display().to_string();
+        fs::write(root.path().join("a.problem"), "store refused").unwrap();
+        let mut config = server("rust", &["restart"]);
+        config.command = "python3".into();
+        config.args = vec![
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/restart_lsp.py").into(),
+            "a".into(),
+            root.path().display().to_string(),
+        ];
+        let mut manager = LspManager::new(LspConfig {
+            servers: HashMap::from([("a".into(), config)]),
+            ..LspConfig::default()
+        });
+        manager.did_open(&file, "0").await.unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut edits = 0;
+        let (key, problem) = loop {
+            assert!(Instant::now() < deadline, "no report after {edits} edits");
+            if let Some((InboundMessage::ServerProblem { key, problem }, _)) =
+                manager.recv_response().await.unwrap()
+            {
+                break (key, problem);
+            }
+            if manager.server_status_for_file(&file) == "ready" {
+                edits += 1;
+                manager.did_change(&file, edits.to_string()).await.unwrap();
+                // The report waits for a problem that lasts.
+                let client = manager.clients.values().next().unwrap();
+                client.stderr_watch().unwrap().age(Duration::from_secs(5));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(key, manager.servers_for_file(&file)[0].key);
+        assert!(edits >= 10, "{edits}");
+        assert!(problem.line.unwrap().starts_with("a lsp: store refused"));
+        manager.shutdown().await.unwrap();
     }
 
     #[tokio::test]

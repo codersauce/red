@@ -598,6 +598,8 @@ pub enum Action {
     ConfigDiagnostics,
     PluginStatus,
     ReloadLanguages,
+    /// Restarts one server by name, or every server of the current file.
+    RestartLanguageServer(Option<String>),
     ShowDialog,
     CloseDialog,
     OpenInlineHistory,
