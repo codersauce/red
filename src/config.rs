@@ -2264,23 +2264,52 @@ fn apply_keymap_value(
             *base = candidate;
             return;
         }
-    } else if let toml::Value::Table(table) = value {
-        for (key, child) in sorted_table_entries(&table) {
-            let mut child_path = path.to_vec();
-            child_path.push(key.to_string());
-            apply_keymap_value(
-                base,
-                child.clone(),
-                &child_path,
-                contents,
-                source,
-                diagnostics,
-            );
+    } else if value.is_table() {
+        // Merge what is left as one group, because the base can have a single
+        // action here, which has no place for the keys of a group.
+        if let Some(valid) = valid_key_actions(value, path, contents, source, diagnostics) {
+            apply_keymap_value(base, valid, path, contents, source, diagnostics);
         }
         return;
     }
 
-    diagnostics.push(diagnostic_for_path(
+    diagnostics.push(invalid_key_action(path, contents, source));
+}
+
+/// Reports every invalid action in `value` and returns what is left of it, if anything.
+fn valid_key_actions(
+    value: toml::Value,
+    path: &[String],
+    contents: &str,
+    source: &ConfigDiagnosticSource,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) -> Option<toml::Value> {
+    if value.clone().try_into::<KeyAction>().is_ok() {
+        return Some(value);
+    }
+    let toml::Value::Table(table) = value else {
+        diagnostics.push(invalid_key_action(path, contents, source));
+        return None;
+    };
+    let mut valid = toml::map::Map::new();
+    for (key, child) in sorted_table_entries(&table) {
+        let mut child_path = path.to_vec();
+        child_path.push(key.to_string());
+        if let Some(child) =
+            valid_key_actions(child.clone(), &child_path, contents, source, diagnostics)
+        {
+            valid.insert(key.to_string(), child);
+        }
+    }
+    (!valid.is_empty()).then_some(toml::Value::Table(valid))
+}
+
+fn invalid_key_action(
+    path: &[String],
+    contents: &str,
+    source: &ConfigDiagnosticSource,
+) -> ConfigDiagnostic {
+    diagnostic_for_path(
         contents,
         source.clone(),
         "CFG201",
@@ -2288,7 +2317,7 @@ fn apply_keymap_value(
         path,
         "invalid key action".to_string(),
         "kept the previous valid binding".to_string(),
-    ));
+    )
 }
 
 fn merge_key_action_at_path(
@@ -3007,6 +3036,80 @@ wrap = "yes"
             loaded.config.keys.normal.get("x"),
             Some(&KeyAction::Single(Action::MoveScreenLineDown))
         );
+    }
+
+    #[test]
+    fn a_mistake_in_a_key_group_keeps_its_valid_actions() {
+        let load = |keys: &str| {
+            let contents = format!("[keys.normal]\n{keys}\n");
+            Config::load_user_toml(&contents, Path::new("/tmp/config.toml"), &[]).unwrap()
+        };
+        let up = KeyAction::Single(Action::MoveUp);
+        let group = |keys: &[&str]| {
+            let keys = keys.iter().map(|key| (key.to_string(), up.clone()));
+            Some(KeyAction::Nested(keys.collect()))
+        };
+        let defaults = load("").config.keys.normal;
+
+        // The defaults bind `j` to one action and don't bind `Q`.
+        assert_eq!(
+            defaults.get("j"),
+            Some(&KeyAction::Single(Action::MoveDown))
+        );
+        for key in ["j", "Q"] {
+            for (value, expected, mistakes) in [
+                (
+                    r#"{ a = "MoveUp", b = "Nope" }"#,
+                    group(&["a"]),
+                    vec![r#"["b"]"#],
+                ),
+                (
+                    r#"{ a = "MoveUp", b = ["MoveUp", "Nope"], c = "MoveUp" }"#,
+                    group(&["a", "c"]),
+                    vec![r#"["b"]"#],
+                ),
+                (
+                    r#"{ a = { c = "MoveUp", d = "Nope" }, b = 1.5 }"#,
+                    Some(KeyAction::Nested(HashMap::from([(
+                        "a".to_string(),
+                        group(&["c"]).unwrap(),
+                    )]))),
+                    vec![r#"["a"]["d"]"#, r#"["b"]"#],
+                ),
+                // Nothing in the group is usable, so the key keeps its default.
+                (
+                    r#"{ a = "Nope", b = { c = "Nope" } }"#,
+                    defaults.get(key).cloned(),
+                    vec![r#"["a"]"#, r#"["b"]["c"]"#],
+                ),
+            ] {
+                let loaded = load(&format!("{key} = {value}"));
+                assert_eq!(
+                    loaded.config.keys.normal.get(key),
+                    expected.as_ref(),
+                    "{value}"
+                );
+                let paths: Vec<_> = loaded.diagnostics.iter().map(|d| d.path.clone()).collect();
+                let mistakes: Vec<_> = mistakes
+                    .iter()
+                    .map(|path| format!(r#"keys.normal["{key}"]{path}"#))
+                    .collect();
+                assert_eq!(paths, mistakes, "{value}");
+            }
+        }
+
+        // A default group keeps the actions that the user's group doesn't name.
+        let loaded = load(r#""Ctrl-w" = { a = "MoveUp", j = "Nope" }"#);
+        let Some(KeyAction::Nested(expected)) = defaults.get("Ctrl-w") else {
+            panic!("Ctrl-w is a default group");
+        };
+        let mut expected = expected.clone();
+        expected.insert("a".to_string(), up);
+        assert_eq!(
+            loaded.config.keys.normal.get("Ctrl-w"),
+            Some(&KeyAction::Nested(expected))
+        );
+        assert_eq!(loaded.diagnostics.len(), 1);
     }
 
     #[test]
