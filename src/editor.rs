@@ -9545,7 +9545,7 @@ impl Editor {
         let mut last_terminal_size_reconciliation = Instant::now();
 
         'editor_loop: loop {
-            pending_events.extend(self.edit_batch.pending_input.drain(..));
+            pending_events.append(&mut self.edit_batch.pending_input);
             // Wait for input, but at most 10ms so LSP messages, timers, and
             // plugin requests are still serviced on a steady tick. Unlike an
             // unconditional sleep, this wakes the moment a key arrives.
@@ -9581,7 +9581,7 @@ impl Editor {
                         EventRenderMode::CoalescedNavigation,
                     )
                     .await?;
-                pending_events.extend(self.edit_batch.pending_input.drain(..));
+                pending_events.append(&mut self.edit_batch.pending_input);
                 if processed.quit {
                     break 'editor_loop;
                 }
