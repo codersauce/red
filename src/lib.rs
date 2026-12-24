@@ -47,6 +47,7 @@ mod framing;
 mod grammar;
 pub mod headless;
 pub mod highlighter;
+pub(crate) mod images;
 mod indent;
 pub mod inline_assist;
 pub mod inline_context;

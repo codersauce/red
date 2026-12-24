@@ -185,6 +185,9 @@ answer:
 Inside Herdr or Zellij 0.45+, images reach a capable outer terminal directly.
 In tmux they need passthrough (`set -g allow-passthrough on`); without it Red
 uses block characters. GNU screen always gets block characters.
+In a session started with `--detach`, Red shows the label instead of
+full-resolution images. Block characters work there with
+`markdown_images = "halfblocks"`.
 
 To choose for yourself, set `markdown_images` to `"kitty"`, `"iterm2"`,
 `"sixel"`, `"halfblocks"`, or `"off"` (the placeholder only).

@@ -1423,7 +1423,7 @@ impl Editor {
             self.request_motion_render(super::MotionRender::Full);
             return Ok(());
         }
-        self.begin_markdown_image_frame();
+        self.begin_image_frame(super::image_frame::Repaint::Everything);
 
         buffer.shortcut_help_regions.clear();
         buffer.overlay_rects.clear();
@@ -1546,7 +1546,7 @@ impl Editor {
         // Graphics are emitted after cells. Drop any image a popup has covered
         // so the placement cannot hide that popup, and rewrite the frame when
         // the set of visible images changes.
-        self.commit_markdown_image_visibility(buffer);
+        self.commit_images(buffer);
         // Flush changes to terminal
         let diff_span = crate::perf::PerfSpan::start("render:diff+flush");
         let changes = self.render_buffer_changes(buffer);
@@ -1680,7 +1680,11 @@ impl Editor {
         buffer: &mut RenderBuffer,
         all_windows: bool,
     ) -> anyhow::Result<()> {
-        self.begin_markdown_image_frame();
+        self.begin_image_frame(if all_windows {
+            super::image_frame::Repaint::Windows
+        } else {
+            super::image_frame::Repaint::Window(self.window().id)
+        });
         buffer.overlay_rects.clear();
         self.update_gutter_width();
         self.fix_cursor_pos();
@@ -1703,7 +1707,7 @@ impl Editor {
         self.render_cursor_cell(buffer, cursor_position);
         self.last_rendered_cursor_position = cursor_position;
 
-        self.commit_markdown_image_visibility(buffer);
+        self.commit_images(buffer);
         let changes = self.render_buffer_changes(buffer);
         self.render_diff(&changes)?;
         self.commit_render_buffer_changes(&changes);
@@ -2184,7 +2188,7 @@ impl Editor {
                 content_width,
             );
         }
-        self.seal_markdown_image_fingerprints(buffer);
+        self.seal_images(buffer);
 
         if local_rows.is_none() {
             for comment in &layout.inline_comments {
@@ -4050,7 +4054,7 @@ impl Editor {
         }
 
         if change_set.is_empty() {
-            self.write_markdown_graphics(false)?;
+            self.write_images(false)?;
             self.draw_cursor_preserving_cursor_goal()?;
             self.flush_terminal_output()?;
             return Ok(());
@@ -4070,7 +4074,7 @@ impl Editor {
                 &self.theme.style,
                 usize::from(self.size.0),
             )?;
-            self.write_markdown_graphics(resend_images)?;
+            self.write_images(resend_images)?;
             self.draw_cursor_preserving_cursor_goal()?;
             Ok(())
         })();

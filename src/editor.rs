@@ -56,6 +56,7 @@ mod file_watch;
 #[cfg(test)]
 mod filetype_tests;
 mod hover;
+mod image_frame;
 mod indentation;
 mod inline_actions;
 mod inline_agent_outcomes;
@@ -1826,7 +1827,7 @@ pub struct Editor {
     layout_cache: std::cell::RefCell<HashMap<LayoutCacheKey, std::sync::Arc<DisplayLayout>>>,
     markdown_table_cache: RefCell<HashMap<BufferId, markdown_tables::CachedTables>>,
     markdown_conceal_cache: RefCell<HashMap<BufferId, markdown_conceal::CachedConcealment>>,
-    markdown_images: RefCell<markdown_images::ImageRuntime>,
+    images: RefCell<image_frame::EditorImages>,
     markdown_block_cache: RefCell<HashMap<BufferId, markdown_blocks::CachedBlocks>>,
     /// Bumps when the theme changes so rendered blocks can be cached against it.
     theme_generation: u64,
@@ -2236,12 +2237,16 @@ impl DetachedEditorCore {
     /// Keep the local editor's native clipboard provider instead of installing an IPC bridge.
     pub fn embedded(mut editor: Editor) -> impl std::future::Future<Output = anyhow::Result<Self>> {
         editor.native_window = true;
-        editor.markdown_images.borrow_mut().native = true;
         Box::pin(Self::initialize(editor))
     }
 
     async fn initialize(mut editor: Editor) -> anyhow::Result<Self> {
         editor.terminal_output_enabled = false;
+        editor.set_image_output(if editor.native_window {
+            crate::images::ImageOutput::NativeWindow
+        } else {
+            crate::images::ImageOutput::DetachedCells
+        });
         let client_clipboard = crate::clipboard::ClientClipboard::default();
         if !editor.native_window {
             editor.clipboard = Box::new(client_clipboard.clone());
@@ -3882,7 +3887,7 @@ impl Editor {
             layout_cache: std::cell::RefCell::new(HashMap::new()),
             markdown_table_cache: RefCell::new(HashMap::new()),
             markdown_conceal_cache: RefCell::new(HashMap::new()),
-            markdown_images: RefCell::new(markdown_images::ImageRuntime::new()),
+            images: RefCell::new(image_frame::EditorImages::new()),
             markdown_block_cache: RefCell::new(HashMap::new()),
             theme_generation: 0,
             markdown_block_generation: 0,
@@ -4432,7 +4437,7 @@ impl Editor {
             markdown_image_reveal: self
                 .markdown_image_source_reveal(window)
                 .map(|range| (range.start, range.end)),
-            markdown_image_epoch: self.markdown_image_epoch(),
+            markdown_image_epoch: self.image_epoch(),
             markdown_block_reveal: self
                 .markdown_block_reveal_range(window)
                 .map(|range| (range.start, range.end)),
@@ -5551,7 +5556,7 @@ impl Editor {
             markdown_conceal_reveal: self.markdown_conceal_reveal(window),
             markdown_images: self.config.markdown_images,
             markdown_image_reveal: self.markdown_image_source_reveal(window),
-            markdown_image_epoch: self.markdown_image_epoch(),
+            markdown_image_epoch: self.image_epoch(),
             markdown_image_max_rows: self.markdown_image_max_rows(),
             markdown_ascii: self.config.window_borders_ascii,
             markdown_block_reveal: self.markdown_block_reveal_range(window),
@@ -9848,8 +9853,11 @@ impl Editor {
             self.layout_cache.borrow_mut().clear();
             self.bracket_match_cache = None;
         }
-        if self.poll_markdown_images() || resumed_workspace || detected {
+        let images_ready = self.poll_images();
+        if resumed_workspace || detected {
             self.force_full_redraw = true;
+        }
+        if images_ready || resumed_workspace || detected {
             self.render(buffer)?;
         }
         if self.poll_statusline_git_changes() {
@@ -18043,11 +18051,7 @@ impl Editor {
             return Ok(());
         }
         let _restore = perf::PerfSpan::start("shutdown:restore_terminal");
-        let shutdown_images = self.markdown_image_shutdown_sequence();
-        if !shutdown_images.is_empty() {
-            let _ = std::io::Write::write_all(&mut self.stdout, shutdown_images.as_bytes());
-            let _ = self.stdout.flush();
-        }
+        let _ = self.clear_images();
         let keyboard_result = std::mem::take(&mut self.keyboard_protocol).stop(&mut self.stdout);
         let appearance_result = crate::terminal_input::stop_appearance_reports(&mut self.stdout);
         let output_result = Self::restore_terminal_output(&mut self.stdout);
