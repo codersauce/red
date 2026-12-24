@@ -13,6 +13,7 @@ clears. Enter explicitly dismisses an item you have decided to leave alone.
 
 Search misses, invalid commands, successful saves, copy confirmations and other
 routine feedback appear briefly in the status line and never enter the inbox.
+Copies from a text panel are confirmed inside that panel instead.
 Successful clipboard transport is silent. Background LSP diagnostics go to logs;
 a stopped language server can produce a repair issue.
 

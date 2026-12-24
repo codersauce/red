@@ -437,7 +437,15 @@ the selected turn's answer; `Y` still copies the whole conversation.
 With a transcript selection (`v`, `V`, or a mouse drag), `y` copies and keeps
 your reading position. Enter copies the same selection, returns to the latest
 output, resumes tail-following, and focuses the composer without changing or
-sending its draft.
+sending its draft. A mouse drag also copies as soon as you release the button and
+leaves the selection in place; set `clipboard.copy_on_select = false` to turn that
+off.
+
+A notice such as "Copied 3 lines" appears at the right end of the separator above
+the composer, or of the status line while the agent is working. It goes away after three
+seconds, or at a key press once it has been visible for one second. If a copy
+fails, the notice gives the reason instead; a reason too long for the pane is also
+shown in full on the message row.
 
 If Codex cannot start, Red preserves the prompt and offers a retry action.
 Install or update Codex, run `codex login`, then retry without retyping.

@@ -580,7 +580,7 @@ impl Editor {
         if !self.config.clipboard.enabled || !self.clipboard.is_available() {
             return false;
         }
-        match self.clipboard.copy(code, &mut self.stdout) {
+        match self.copy_to_clipboard(code) {
             Ok(crate::clipboard::CopyOutcome::Written) => true,
             Ok(_) => false,
             Err(error) => {

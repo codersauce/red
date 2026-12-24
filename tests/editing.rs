@@ -10778,7 +10778,10 @@ fn agent_scrollback_tab_focuses_a_cursor_and_visual_yank_uses_the_clipboard() {
     }
 
     assert_eq!(clipboard_text.lock().unwrap().as_deref(), Some("beta"));
-    assert_eq!(harness.last_error(), Some("4 characters yanked"));
+    assert!((0..22).any(|row| harness
+        .render_row(row)
+        .unwrap()
+        .contains("Copied 4 characters")));
     assert!(harness.render_cursor_position().is_some());
 }
 
