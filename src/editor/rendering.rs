@@ -1647,8 +1647,14 @@ impl Editor {
                     .panel_manager
                     .reserved_right_width(usize::from(self.size.0))
                     > 0
-                || self.panel_manager.reserved_top_height() > 0
-                || self.panel_manager.reserved_bottom_height() > 0);
+                || self
+                    .panel_manager
+                    .reserved_top_height(usize::from(self.size.1))
+                    > 0
+                || self
+                    .panel_manager
+                    .reserved_bottom_height(usize::from(self.size.1))
+                    > 0);
         self.previous_render_buffer.is_some()
             && self.learn_session.is_none()
             && !self.force_full_redraw

@@ -164,6 +164,10 @@ fn default_composer_rows() -> usize {
     3
 }
 
+/// Columns that docked panels always leave to the editor windows.
+pub const MIN_EDITOR_WINDOW_WIDTH: usize = 10;
+/// Terminal rows that docked panels always leave to the editor windows and the two bottom lines.
+pub const MIN_EDITOR_WINDOW_HEIGHT: usize = 7;
 /// Narrowest docked conversation pane that still reads comfortably.
 pub const MIN_READABLE_PANE_WIDTH: usize = 32;
 /// Editor columns a docked conversation pane leaves free. When a terminal is too
@@ -199,6 +203,20 @@ fn effective_panel_width(config: &PanelConfig, user_sized: bool, terminal_width:
         .max(MIN_READABLE_PANE_WIDTH)
         .min(responsive_limit.max(MIN_READABLE_PANE_WIDTH))
         .min(terminal_width.saturating_sub(11).max(1))
+}
+
+/// Shrinks docked panels, in order, so that they and their dividers fit in `available` cells.
+/// A panel without room for one cell gets none.
+fn fit_docked_sizes(sizes: impl Iterator<Item = usize>, mut available: usize) -> Vec<usize> {
+    sizes
+        .map(|size| {
+            let size = size.min(available.saturating_sub(1));
+            if size > 0 {
+                available -= size + 1;
+            }
+            size
+        })
+        .collect()
 }
 
 fn effective_panel_height(config: &PanelConfig, available_height: usize) -> usize {
@@ -4346,12 +4364,14 @@ impl PanelManager {
             .into_iter()
             .filter(|(_, panel_side, _)| *panel_side == side)
             .filter_map(|(_, _, width)| width)
+            .filter(|width| *width > 0)
             .map(|width| width.saturating_add(1))
             .sum()
     }
 
     /// Docked widths of the visible left and right panels, in z-order. Fixed
-    /// panels keep their width; conversation panes then dock in order while
+    /// panels keep their width as long as the editor keeps
+    /// [`MIN_EDITOR_WINDOW_WIDTH`]; conversation panes then dock in order while
     /// each still gets [`MIN_READABLE_PANE_WIDTH`] columns and the editor keeps
     /// [`MIN_COMFORTABLE_EDITOR_WIDTH`]. A pane that does not fit is compact
     /// (`None`): it reserves nothing and covers the editor while focused. The
@@ -4364,17 +4384,26 @@ impl PanelManager {
             .filter_map(|id| Some((id, self.panel_config(id)?)))
             .filter(|(_, config)| matches!(config.side, PanelSide::Left | PanelSide::Right))
             .collect::<Vec<_>>();
-        let fixed: usize = side_panels
-            .iter()
-            .filter(|(_, config)| config.composer.is_none())
-            .map(|(_, config)| effective_panel_width(config, false, terminal_width) + 1)
-            .sum();
-        let mut room = terminal_width.saturating_sub(fixed);
+        let fixed = fit_docked_sizes(
+            side_panels
+                .iter()
+                .filter(|(_, config)| config.composer.is_none())
+                .map(|(_, config)| effective_panel_width(config, false, terminal_width)),
+            terminal_width.saturating_sub(MIN_EDITOR_WINDOW_WIDTH),
+        );
+        let mut room = terminal_width.saturating_sub(
+            fixed
+                .iter()
+                .filter(|width| **width > 0)
+                .map(|width| width + 1)
+                .sum(),
+        );
+        let mut fixed = fixed.into_iter();
         side_panels
             .into_iter()
             .map(|(id, config)| {
                 let width = if config.composer.is_none() {
-                    Some(effective_panel_width(config, false, terminal_width))
+                    fixed.next()
                 } else {
                     let preferred =
                         effective_panel_width(config, self.is_user_sized(id), terminal_width);
@@ -4434,24 +4463,44 @@ impl PanelManager {
             .is_some_and(|config| config.composer.is_some())
     }
 
-    /// Returns the rows reserved by visible panes above the editor.
-    pub fn reserved_top_height(&self) -> usize {
-        self.z_order
-            .iter()
-            .filter_map(|id| self.panel_config(id))
-            .filter(|config| config.side == PanelSide::Top)
-            .map(|config| config.width.saturating_add(1))
+    /// Rows docked panes take above the editor at this terminal height.
+    pub fn reserved_top_height(&self, terminal_height: usize) -> usize {
+        self.reserved_stack_height(PanelSide::Top, terminal_height)
+    }
+
+    /// Rows docked panes take below the editor at this terminal height.
+    pub fn reserved_bottom_height(&self, terminal_height: usize) -> usize {
+        self.reserved_stack_height(PanelSide::Bottom, terminal_height)
+    }
+
+    fn reserved_stack_height(&self, side: PanelSide, terminal_height: usize) -> usize {
+        self.stacked_panel_heights(terminal_height)
+            .into_iter()
+            .filter(|(_, panel_side, height)| *panel_side == side && *height > 0)
+            .map(|(_, _, height)| height + 1)
             .sum()
     }
 
-    /// Returns the rows reserved by visible panes below the editor.
-    pub fn reserved_bottom_height(&self) -> usize {
-        self.z_order
+    /// Docked heights of the visible top and bottom panels, in z-order. They keep their
+    /// height as long as the editor keeps [`MIN_EDITOR_WINDOW_HEIGHT`]. The editor's
+    /// reservation and the placements both use this allocation, so a panel never covers
+    /// the text that the keys edit.
+    fn stacked_panel_heights(&self, terminal_height: usize) -> Vec<(&str, PanelSide, usize)> {
+        let panels = self
+            .z_order
             .iter()
-            .filter_map(|id| self.panel_config(id))
-            .filter(|config| config.side == PanelSide::Bottom)
-            .map(|config| config.width.saturating_add(1))
-            .sum()
+            .filter_map(|id| Some((id.as_str(), self.panel_config(id)?)))
+            .filter(|(_, config)| matches!(config.side, PanelSide::Top | PanelSide::Bottom))
+            .collect::<Vec<_>>();
+        let heights = fit_docked_sizes(
+            panels.iter().map(|(_, config)| config.width),
+            terminal_height.saturating_sub(MIN_EDITOR_WINDOW_HEIGHT),
+        );
+        panels
+            .into_iter()
+            .zip(heights)
+            .map(|((id, config), height)| (id, config.side, height))
+            .collect()
     }
 
     pub(crate) fn header_shortcut_event(&mut self, key: &str) -> Option<PanelEvent> {
@@ -6031,10 +6080,8 @@ impl PanelManager {
         let mut left_x: usize = 0;
         let mut right_x = terminal_width;
         let content_height = terminal_height.saturating_sub(2);
-        let reserved_top = self.reserved_top_height().min(content_height);
-        let reserved_bottom = self
-            .reserved_bottom_height()
-            .min(content_height.saturating_sub(reserved_top));
+        let reserved_top = self.reserved_top_height(terminal_height);
+        let reserved_bottom = self.reserved_bottom_height(terminal_height);
         let side_height = content_height
             .saturating_sub(reserved_top)
             .saturating_sub(reserved_bottom);
@@ -6045,6 +6092,11 @@ impl PanelManager {
             .side_panel_widths(terminal_width)
             .into_iter()
             .map(|(id, _, width)| (id, width))
+            .collect::<HashMap<_, _>>();
+        let stack_heights = self
+            .stacked_panel_heights(terminal_height)
+            .into_iter()
+            .map(|(id, _, height)| (id, height))
             .collect::<HashMap<_, _>>();
         // Fixed-width side panels, like the file tree, stay at the outer edge,
         // and conversation panes sit between them and the editor.
@@ -6060,7 +6112,11 @@ impl PanelManager {
                 continue;
             };
             let side_width = side_widths.get(id).copied().flatten();
-            if side_widths.contains_key(id) && side_width.is_none() {
+            if side_widths.contains_key(id) && side_width.is_none_or(|width| width == 0) {
+                continue;
+            }
+            let stack_height = stack_heights.get(id.as_str()).copied().unwrap_or_default();
+            if stack_heights.contains_key(id.as_str()) && stack_height == 0 {
                 continue;
             }
 
@@ -6083,18 +6139,14 @@ impl PanelManager {
                     (x, reserved_top, width, side_height)
                 }
                 PanelSide::Top => {
-                    let height = config.width.min(reserved_top.saturating_sub(top_y));
                     let y = top_y;
-                    top_y = top_y.saturating_add(height.saturating_add(1));
-                    (0, y, terminal_width, height)
+                    top_y += stack_height + 1;
+                    (0, y, terminal_width, stack_height)
                 }
                 PanelSide::Bottom => {
-                    let available =
-                        bottom_y.saturating_sub(content_height.saturating_sub(reserved_bottom));
-                    let height = config.width.min(available);
-                    let y = bottom_y.saturating_sub(height);
+                    let y = bottom_y.saturating_sub(stack_height);
                     bottom_y = y.saturating_sub(1);
-                    (0, y, terminal_width, height)
+                    (0, y, terminal_width, stack_height)
                 }
             };
 
@@ -8647,7 +8699,7 @@ mod tests {
             /*terminal_width*/ 32,
         );
 
-        assert_eq!(manager.reserved_top_height(), 5);
+        assert_eq!(manager.reserved_top_height(24), 5);
         assert_eq!(
             manager.panel_at_position(/*x*/ 31, /*y*/ 0, /*width*/ 32, /*height*/ 12),
             Some(PanelPlacement {
@@ -8692,7 +8744,7 @@ mod tests {
             /*terminal_width*/ 32,
         );
 
-        assert_eq!(manager.reserved_bottom_height(), 5);
+        assert_eq!(manager.reserved_bottom_height(24), 5);
         assert_eq!(
             manager.panel_at_position(/*x*/ 31, /*y*/ 6, /*width*/ 32, /*height*/ 12),
             Some(PanelPlacement {
@@ -8732,8 +8784,8 @@ mod tests {
             );
         }
 
-        assert_eq!(manager.reserved_top_height(), 5);
-        assert_eq!(manager.reserved_bottom_height(), 5);
+        assert_eq!(manager.reserved_top_height(24), 5);
+        assert_eq!(manager.reserved_bottom_height(24), 5);
         assert_eq!(manager.reserved_left_width(200), 13);
         assert_eq!(manager.reserved_right_width(200), 13);
         assert_eq!(
@@ -12585,14 +12637,14 @@ mod tests {
                 text: "one\ntwo\nthree\nfour\nfive\nsix\nLATEST".to_string(),
             }],
             6,
-            14,
+            24,
         );
         let theme = Theme::default();
-        let mut buffer = RenderBuffer::new(14, 8, &theme.style);
+        let mut buffer = RenderBuffer::new(24, 8, &theme.style);
 
         manager.render(&mut buffer, &theme);
 
-        assert_eq!(row_text(&buffer, 0).trim(), "Agent");
+        assert_eq!(row_text(&buffer, 0).trim(), "│ Agent");
         assert!((1..6).any(|row| row_text(&buffer, row).contains("LATEST")));
     }
 
@@ -12620,10 +12672,10 @@ mod tests {
                 text: "hello".to_string(),
             }],
             5,
-            16,
+            24,
         );
         let theme = Theme::default();
-        let mut buffer = RenderBuffer::new(16, 7, &theme.style);
+        let mut buffer = RenderBuffer::new(24, 7, &theme.style);
 
         manager.render(&mut buffer, &theme);
 
@@ -12631,8 +12683,8 @@ mod tests {
         assert!(row_text(&buffer, 1).contains("│ You"));
         assert!(row_text(&buffer, 2).contains("│ hello"));
         assert!(row_text(&buffer, 3).contains("│ ▀▀▀▀▀▀"));
-        assert!(manager.panel_at_position(7, 0, 16, 7).is_none());
-        assert!(manager.panel_at_position(8, 0, 16, 7).is_some());
+        assert!(manager.panel_at_position(15, 0, 24, 7).is_none());
+        assert!(manager.panel_at_position(16, 0, 24, 7).is_some());
     }
 
     #[test]
@@ -12705,13 +12757,13 @@ mod tests {
         manager.update_panel("tree", vec![row("first"), row("second"), row("third")]);
         manager.set_panel_status("tree", "Updating Git status…".to_string());
         manager.open_panel_search("tree", "pick", "/");
-        let mut buffer = RenderBuffer::new(30, 5, &Style::default());
+        let mut buffer = RenderBuffer::new(40, 5, &Style::default());
         manager.render(&mut buffer, &Theme::default());
         assert_eq!(row_text(&buffer, 0).trim(), "first");
         assert_eq!(row_text(&buffer, 1).trim(), "Updating Git status…");
         assert!(row_text(&buffer, 2).starts_with("/pick"));
-        assert!(manager.focus_panel_at_position(1, 1, 30, 5).is_none());
-        assert!(manager.focus_panel_at_position(1, 1, 30, 5).is_none());
+        assert!(manager.focus_panel_at_position(1, 1, 40, 5).is_none());
+        assert!(manager.focus_panel_at_position(1, 1, 40, 5).is_none());
         assert_eq!(manager.panels["tree"].selected, 0);
         manager.set_panel_status("tree", String::new());
         manager.render(&mut buffer, &Theme::default());
@@ -12814,9 +12866,9 @@ mod tests {
             style: style.clone(),
             ..Theme::default()
         };
-        let mut buffer = RenderBuffer::new(10, 5, &style);
+        let mut buffer = RenderBuffer::new(30, 5, &style);
         manager.render(&mut buffer, &theme);
-        assert_eq!(row_text(&buffer, 2).trim(), "d");
+        assert!(row_text(&buffer, 2).starts_with("d "));
     }
 
     #[test]
@@ -13128,11 +13180,11 @@ mod tests {
         );
         manager.update_panel("neotree", vec![row("selected"), row("plain")]);
 
-        let mut buffer = RenderBuffer::new(11, 5, &theme.style);
+        let mut buffer = RenderBuffer::new(21, 5, &theme.style);
         manager.render(&mut buffer, &theme);
 
-        assert_eq!(buffer.cells[11].style.fg, Some(sidebar_fg));
-        assert_eq!(buffer.cells[11].style.bg, Some(sidebar_bg));
+        assert_eq!(buffer.cells[21].style.fg, Some(sidebar_fg));
+        assert_eq!(buffer.cells[21].style.bg, Some(sidebar_bg));
         assert_eq!(buffer.cells[10].text, "│");
         assert_eq!(buffer.cells[10].style.fg, Some(sidebar_border));
 
@@ -13146,11 +13198,11 @@ mod tests {
         );
         manager.update_panel("other", vec![row("selected"), row("plain")]);
 
-        let mut buffer = RenderBuffer::new(11, 5, &theme.style);
+        let mut buffer = RenderBuffer::new(21, 5, &theme.style);
         manager.render(&mut buffer, &theme);
 
-        assert_eq!(buffer.cells[11].style.fg, theme.style.fg);
-        assert_eq!(buffer.cells[11].style.bg, theme.style.bg);
+        assert_eq!(buffer.cells[21].style.fg, theme.style.fg);
+        assert_eq!(buffer.cells[21].style.bg, theme.style.bg);
         assert_eq!(buffer.cells[10].text, " ");
         assert_eq!(buffer.cells[10].style, theme.style);
     }

@@ -821,8 +821,6 @@ fn installed_from_catalog(
 
 const MACRO_MAX_REPLAY_DEPTH: usize = 20;
 const MACRO_MAX_REPLAY_EVENTS: usize = 10_000;
-const MIN_EDITOR_WINDOW_WIDTH: usize = 10;
-const MIN_EDITOR_WINDOW_HEIGHT: usize = 7;
 const MIN_DOCKED_PANEL_WIDTH: usize = 12;
 const MIN_DOCKED_PANEL_HEIGHT: usize = 4;
 const SESSION_SNAPSHOT_WARNING: &str =
@@ -4759,14 +4757,15 @@ impl Editor {
             plugin::PanelSide::Left | plugin::PanelSide::Right
         );
         let terminal_width = usize::from(self.size.0);
+        let terminal_height = usize::from(self.size.1);
         let reserved_on_axis = if target_is_vertical {
             self.panel_manager
                 .reserved_left_width(terminal_width)
                 .saturating_add(self.panel_manager.reserved_right_width(terminal_width))
         } else {
             self.panel_manager
-                .reserved_top_height()
-                .saturating_add(self.panel_manager.reserved_bottom_height())
+                .reserved_top_height(terminal_height)
+                .saturating_add(self.panel_manager.reserved_bottom_height(terminal_height))
         };
         let reserved_other = if current_is_vertical == target_is_vertical {
             reserved_on_axis.saturating_sub(current_size.saturating_add(1))
@@ -4782,7 +4781,7 @@ impl Editor {
                 if conversation {
                     plugin::panel::MIN_COMFORTABLE_EDITOR_WIDTH
                 } else {
-                    MIN_EDITOR_WINDOW_WIDTH
+                    plugin::panel::MIN_EDITOR_WINDOW_WIDTH
                 },
                 if conversation {
                     plugin::panel::MIN_READABLE_PANE_WIDTH
@@ -4792,8 +4791,8 @@ impl Editor {
             )
         } else {
             (
-                usize::from(self.size.1),
-                MIN_EDITOR_WINDOW_HEIGHT,
+                terminal_height,
+                plugin::panel::MIN_EDITOR_WINDOW_HEIGHT,
                 MIN_DOCKED_PANEL_HEIGHT,
             )
         };
@@ -5348,29 +5347,20 @@ impl Editor {
         if matches!(self.zoomed_pane, Some(FocusTarget::Window(_))) {
             return (0, 0);
         }
-        let max_reserved = terminal_width.saturating_sub(MIN_EDITOR_WINDOW_WIDTH);
-        let reserved_left = self
-            .panel_manager
-            .reserved_left_width(terminal_width)
-            .min(max_reserved);
-        let reserved_right = self
-            .panel_manager
-            .reserved_right_width(terminal_width)
-            .min(max_reserved.saturating_sub(reserved_left));
-        (reserved_left, reserved_right)
+        (
+            self.panel_manager.reserved_left_width(terminal_width),
+            self.panel_manager.reserved_right_width(terminal_width),
+        )
     }
 
     fn reserved_panel_heights(&self, terminal_height: usize) -> (usize, usize) {
         if matches!(self.zoomed_pane, Some(FocusTarget::Window(_))) {
             return (0, 0);
         }
-        let max_reserved = terminal_height.saturating_sub(MIN_EDITOR_WINDOW_HEIGHT);
-        let reserved_top = self.panel_manager.reserved_top_height().min(max_reserved);
-        let reserved_bottom = self
-            .panel_manager
-            .reserved_bottom_height()
-            .min(max_reserved.saturating_sub(reserved_top));
-        (reserved_top, reserved_bottom)
+        (
+            self.panel_manager.reserved_top_height(terminal_height),
+            self.panel_manager.reserved_bottom_height(terminal_height),
+        )
     }
 
     fn indentation(&self) -> &Indentation {
@@ -49488,6 +49478,61 @@ while True:
                 .unwrap();
         }
         assert_eq!(editor.current_buffer().contents(), source);
+    }
+
+    #[tokio::test]
+    async fn shrinking_the_terminal_keeps_the_file_visible_beside_every_docked_panel() {
+        for (side, size) in [
+            (plugin::PanelSide::Top, 14),
+            (plugin::PanelSide::Bottom, 14),
+            (plugin::PanelSide::Left, 40),
+            (plugin::PanelSide::Right, 40),
+        ] {
+            let mut editor = test_editor(/*width*/ 96, /*height*/ 26);
+            let mut frame =
+                RenderBuffer::new(/*width*/ 96, /*height*/ 26, &Style::default());
+            *editor.current_buffer_mut() = Buffer::new(None, "the editor\n".to_string());
+            editor.panel_manager.create_panel(
+                "tree".into(),
+                plugin::PanelConfig {
+                    side,
+                    width: size,
+                    ..Default::default()
+                },
+            );
+            editor.apply_panel_layout();
+            editor.render(&mut frame).unwrap();
+
+            editor.resize_terminal_surface(35, 11, &mut frame);
+            editor.render(&mut frame).unwrap();
+
+            let (x, y) = editor.render_cursor_position().unwrap();
+            assert_eq!(frame.cells[y * frame.width + x].text, "t", "{side:?}");
+            assert_eq!(editor.panel_manager.panel_at_position(x, y, 35, 11), None);
+            let window = editor.window();
+            for corner in [
+                window.position,
+                Point::new(
+                    window.position.x + window.size.0 - 1,
+                    window.position.y + window.size.1 - 1,
+                ),
+            ] {
+                assert_eq!(
+                    editor
+                        .panel_manager
+                        .panel_at_position(corner.x, corner.y, 35, 11),
+                    None,
+                    "{side:?} covers the editor at {corner:?}"
+                );
+                assert!(
+                    editor
+                        .panel_manager
+                        .panel_divider_at_position(corner.x, corner.y, 35, 11)
+                        .is_none(),
+                    "{side:?} divider covers the editor at {corner:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
