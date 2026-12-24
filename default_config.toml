@@ -157,6 +157,8 @@ language_tools = false
 enabled = true
 backend = "auto"
 sync_on_yank = true
+# Dragging over text in a panel, such as an agent's answer, also copies it.
+copy_on_select = true
 sync_on_paste = true
 # OSC 52 UTF-8 bytes before base64 encoding. Maximum 262144; no truncation.
 # Native clipboard reads and writes do not use this terminal-specific limit.

@@ -108,6 +108,7 @@ mod snippet;
 mod surfaces;
 #[cfg(test)]
 mod test_agent;
+mod text_panel_copy;
 mod theme_browser;
 mod update;
 mod workspace_search;
@@ -220,7 +221,11 @@ use crate::{
         Notice, NotificationCenter, NotificationError, NotificationId, NotificationSource,
         NotificationTime, Severity,
     },
-    plugin::{self, CommandExecution, PluginRegistry, RequestId, Runtime},
+    plugin::{
+        self,
+        panel::{TextPanelNotice, TextPanelYank},
+        CommandExecution, PluginRegistry, RequestId, Runtime,
+    },
     preferences::{PanelLayoutPreference, PickerFilterKind, PickerFilterSlot, PreferencesStore},
     session::{
         capture_session_disk_fingerprint, detect_disk_divergence, read_session_disk_contents,
@@ -2347,7 +2352,7 @@ impl DetachedEditorCore {
         &mut self,
         message: String,
     ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
-        self.editor.set_quiet_message(Some(message));
+        self.editor.show_clipboard_failure(message);
         self.editor.render(&mut self.render_buffer)?;
         self.finish_render()
     }
@@ -9977,6 +9982,7 @@ impl Editor {
             self.keymap_hints_visible = true;
         }
         let panel_animation_changed = self.panel_manager.poll_animation();
+        let panel_notice_changed = self.panel_manager.poll_text_panel_notice(Instant::now());
         let overlay_animation_changed = self.overlay_manager.poll_animation();
         let inline_activity_changed = self.poll_inline_activity_animation(Instant::now());
         let inline_notice_changed = self.poll_inline_completion_notice(Instant::now());
@@ -9988,6 +9994,7 @@ impl Editor {
             || dialog_changed
             || keymap_hints_changed
             || panel_animation_changed
+            || panel_notice_changed
             || overlay_animation_changed
             || inline_completion_changed;
         if full_animation_changed {
@@ -11903,6 +11910,9 @@ impl Editor {
 
         if let Some(trace) = &mut self.input_trace {
             trace.dispatch();
+        }
+        if matches!(ev, Event::Key(_)) {
+            self.panel_manager.dismiss_text_panel_notice(Instant::now());
         }
         #[cfg(feature = "helix")]
         if self.interrupt_felix_shell(&ev) {
@@ -14849,19 +14859,7 @@ impl Editor {
                     KeyAction::Single(Action::OpenTextPanelTurnActions)
                 }
                 plugin::panel::TextPanelScrollbackInput::Yank(yank) => {
-                    let length = yank.text.graphemes(true).count();
-                    let lines = yank.text.lines().count();
-                    let content = if yank.linewise {
-                        Content::linewise(yank.text)
-                    } else {
-                        Content::charwise(yank.text)
-                    };
-                    self.set_default_register(content);
-                    self.set_quiet_message(Some(if yank.linewise {
-                        format!("{} lines yanked", lines.max(1))
-                    } else {
-                        format!("{length} characters yanked")
-                    }));
+                    self.copy_text_panel_selection(yank);
                     KeyAction::Single(Action::Refresh)
                 }
             });
@@ -14874,17 +14872,13 @@ impl Editor {
                         .panel_manager
                         .focused_text_for_copy(copy_all, usize::from(self.size.0))
                     {
-                        self.set_default_register(Content::charwise(text));
-                        self.set_quiet_message(Some(if copy_all {
-                            "conversation copied".to_string()
-                        } else {
-                            "answer copied".to_string()
-                        }));
+                        let what = if copy_all { "conversation" } else { "answer" };
+                        self.copy_focused_text_panel(Content::charwise(text), what);
                         return Some(KeyAction::Single(Action::Refresh));
                     }
                     if !self.panel_manager.focused_row_panel() {
-                        self.set_legacy_message(Some(
-                            "selected turn has no answer to copy".to_string(),
+                        self.show_focused_text_panel_notice(TextPanelNotice::info(
+                            "No answer to copy",
                         ));
                         return Some(KeyAction::Single(Action::Refresh));
                     }
@@ -15109,10 +15103,18 @@ impl Editor {
                 .panel_manager
                 .drag_focused_text_selection(x, y, width, height)
                 .then_some(KeyAction::Single(Action::Refresh)),
-            MouseEventKind::Up(MouseButton::Left) => self
-                .panel_manager
-                .finish_focused_text_selection()
-                .then_some(KeyAction::Single(Action::Refresh)),
+            MouseEventKind::Up(MouseButton::Left) => {
+                if !self.panel_manager.finish_focused_text_selection() {
+                    return None;
+                }
+                if self.config.clipboard.copy_on_select {
+                    // A plain click leaves nothing selected.
+                    if let Some(selection) = self.panel_manager.focused_text_selection(width) {
+                        self.copy_text_panel_selection(selection);
+                    }
+                }
+                Some(KeyAction::Single(Action::Refresh))
+            }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let placement = self.panel_manager.panel_at_position(x, y, width, height)?;
                 let scroll_lines = isize::try_from(self.config.mouse_scroll_lines.unwrap_or(3))
@@ -21883,7 +21885,9 @@ impl Editor {
                             .build(self);
                         self.current_dialog = Some(Box::new(picker));
                     } else {
-                        self.set_legacy_message(Some("no user prompt selected".to_string()));
+                        self.show_focused_text_panel_notice(TextPanelNotice::info(
+                            "No prompt selected",
+                        ));
                     }
                     self.render(buffer)?;
                 }
@@ -21897,18 +21901,16 @@ impl Editor {
                         .panel_manager
                         .text_turn_for_copy(panel_id, prompt_id, *part)
                     {
-                        self.set_default_register(Content::charwise(text));
-                        self.set_quiet_message(Some(
-                            match part {
-                                plugin::panel::TextPanelTurnPart::Prompt => "prompt copied",
-                                plugin::panel::TextPanelTurnPart::Answer => "answer copied",
-                            }
-                            .to_string(),
-                        ));
+                        let what = match part {
+                            plugin::panel::TextPanelTurnPart::Prompt => "prompt",
+                            plugin::panel::TextPanelTurnPart::Answer => "answer",
+                        };
+                        self.copy_from_text_panel(panel_id, Content::charwise(text), what);
                     } else {
-                        self.set_legacy_message(Some(
-                            "selected turn text is no longer available".to_string(),
-                        ));
+                        self.show_text_panel_notice(
+                            panel_id,
+                            TextPanelNotice::failed("Selected turn is no longer available"),
+                        );
                     }
                     self.render(buffer)?;
                 }
@@ -21924,9 +21926,10 @@ impl Editor {
                         *expected_draft,
                     ) {
                         Ok(plugin::panel::TextPanelReuseOutcome::Loaded) => {
-                            self.set_quiet_message(Some(
-                                "prompt loaded for editing; nothing sent".to_string(),
-                            ));
+                            self.show_text_panel_notice(
+                                panel_id,
+                                TextPanelNotice::info("Prompt loaded, nothing sent"),
+                            );
                         }
                         Ok(plugin::panel::TextPanelReuseOutcome::Confirm(revision)) => {
                             self.release_current_dialog_callbacks(runtime).await;

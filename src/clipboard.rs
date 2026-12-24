@@ -20,6 +20,8 @@ pub struct ClipboardConfig {
     pub enabled: bool,
     /// Copy yanked editor text to the system clipboard.
     pub sync_on_yank: bool,
+    /// Copy text in a panel's transcript when a mouse drag that selected it ends.
+    pub copy_on_select: bool,
     /// Prefer system clipboard text for paste operations.
     pub sync_on_paste: bool,
     /// Delivery transport, resolved again for each attached terminal.
@@ -34,6 +36,7 @@ impl Default for ClipboardConfig {
         Self {
             enabled: true,
             sync_on_yank: true,
+            copy_on_select: true,
             sync_on_paste: true,
             backend: ClipboardBackend::Auto,
             max_bytes: default_max_bytes(),

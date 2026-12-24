@@ -2115,7 +2115,12 @@ fn known_schema_path(path: &[String]) -> bool {
         ["clipboard", field] => {
             matches!(
                 *field,
-                "enabled" | "sync_on_yank" | "sync_on_paste" | "backend" | "max_bytes"
+                "enabled"
+                    | "sync_on_yank"
+                    | "copy_on_select"
+                    | "sync_on_paste"
+                    | "backend"
+                    | "max_bytes"
             )
         }
         ["lsp", field] => matches!(*field, "enabled" | "format_on_save" | "servers"),

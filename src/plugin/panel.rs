@@ -53,6 +53,9 @@ use crate::{
     window::Point,
 };
 
+mod notice;
+pub(crate) use notice::TextPanelNotice;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PanelSnapshotKind {
@@ -2833,18 +2836,21 @@ impl TextPanel {
         self.selected_link = None;
     }
 
-    fn yank_scrollback(&mut self, width: usize) -> Option<TextPanelYank> {
+    /// The selected transcript text. Reading it leaves the selection as it is.
+    fn selected_scrollback(&self, width: usize) -> Option<TextPanelYank> {
         let layout = self.layout(width);
         let (start, end) = self.selection_bounds(&layout)?;
         let linewise = self.scrollback.mode == TextPanelScrollbackMode::VisualLine;
         let text = layout.selected_text(start, end, linewise);
-        if text.is_empty() {
-            return None;
-        }
-        self.scrollback.cursor = start;
+        (!text.is_empty()).then_some(TextPanelYank { text, linewise })
+    }
+
+    fn yank_scrollback(&mut self, width: usize) -> Option<TextPanelYank> {
+        let yank = self.selected_scrollback(width)?;
+        self.scrollback.cursor = self.selection_bounds(&self.layout(width))?.0;
         self.scrollback.mode = TextPanelScrollbackMode::Normal;
         self.scrollback.selection_anchor = None;
-        Some(TextPanelYank { text, linewise })
+        Some(yank)
     }
 
     fn find_in_scrollback(
@@ -3296,6 +3302,7 @@ pub struct PanelManager {
     z_order: Vec<String>,
     focused: Option<String>,
     animation_state: Vec<(String, u8, u64)>,
+    notice: Option<notice::ShownNotice>,
     pending_restore: HashMap<String, PendingPanelRestore>,
     pending_focused: Option<String>,
     last_row_click: Option<RowClick>,
@@ -5984,6 +5991,12 @@ impl PanelManager {
         dragging
     }
 
+    /// The text selected in the focused panel's transcript, for example by a drag.
+    pub(crate) fn focused_text_selection(&self, terminal_width: usize) -> Option<TextPanelYank> {
+        let panel = self.text_panels.get(self.focused.as_deref()?)?;
+        panel.selected_scrollback(self.text_panel_width(&panel.id, terminal_width))
+    }
+
     pub fn panel_at_position(
         &self,
         x: usize,
@@ -6240,6 +6253,7 @@ impl PanelManager {
                     placement.height,
                     theme,
                 );
+                self.render_notice(buffer, panel, &placement, theme);
             }
         }
     }
@@ -6666,11 +6680,10 @@ fn render_text_panel(
         );
     }
 
-    if let Some(status) = &panel.status {
+    if let Some(status) = text_panel_status_text(panel) {
         render_text_panel_status(
             buffer,
-            panel,
-            status,
+            &status,
             content_position,
             metrics.width,
             content_height + status_height.saturating_sub(1),
@@ -7754,71 +7767,60 @@ fn render_text_panel_composer(
     );
 }
 
+/// The status row's text, shared by its renderer and by a notice on the same row.
+fn text_panel_status_text(panel: &TextPanel) -> Option<TextPanelStatusText<'_>> {
+    let status = panel.status.as_ref()?;
+    let elapsed_ms = panel
+        .busy_since
+        .map_or(0, |since| since.elapsed().as_millis() as u64);
+    Some(TextPanelStatusText {
+        label: &status.label,
+        progress: status
+            .busy
+            .then(|| (spinner_frame(elapsed_ms), format_elapsed(elapsed_ms / 1000))),
+    })
+}
+
+struct TextPanelStatusText<'a> {
+    label: &'a str,
+    /// The spinner frame and the elapsed time of a busy panel.
+    progress: Option<(&'static str, String)>,
+}
+
+impl TextPanelStatusText<'_> {
+    fn pieces<'a>(&'a self, palette: &'a TextPanelPalette) -> Vec<(&'a str, &'a Style)> {
+        match &self.progress {
+            Some((spinner, elapsed)) => vec![
+                (spinner, &palette.accent),
+                (" ", &palette.surface),
+                (self.label, &palette.primary),
+                (" · ", &palette.divider),
+                (elapsed, &palette.muted),
+            ],
+            None => vec![(self.label, &palette.secondary)],
+        }
+    }
+
+    fn width(&self, palette: &TextPanelPalette) -> usize {
+        self.pieces(palette)
+            .iter()
+            .map(|(text, _)| display_width(text))
+            .sum()
+    }
+}
+
 fn render_text_panel_status(
     buffer: &mut RenderBuffer,
-    panel: &TextPanel,
-    status: &TextPanelStatus,
+    status: &TextPanelStatusText,
     position: Point,
     width: usize,
     y: usize,
     palette: &TextPanelPalette,
 ) {
-    if width == 0 {
-        return;
-    }
     let y = position.y.saturating_add(y);
     let mut used = 0usize;
-    if status.busy {
-        let elapsed_ms = panel
-            .busy_since
-            .map_or(0, |since| since.elapsed().as_millis() as u64);
-        append_text_panel_piece(
-            buffer,
-            position,
-            y,
-            width,
-            &mut used,
-            spinner_frame(elapsed_ms),
-            &palette.accent,
-        );
-        append_text_panel_piece(buffer, position, y, width, &mut used, " ", &palette.surface);
-        append_text_panel_piece(
-            buffer,
-            position,
-            y,
-            width,
-            &mut used,
-            &status.label,
-            &palette.primary,
-        );
-        append_text_panel_piece(
-            buffer,
-            position,
-            y,
-            width,
-            &mut used,
-            " · ",
-            &palette.divider,
-        );
-        append_text_panel_piece(
-            buffer,
-            position,
-            y,
-            width,
-            &mut used,
-            &format_elapsed(elapsed_ms / 1000),
-            &palette.muted,
-        );
-    } else {
-        append_text_panel_piece(
-            buffer,
-            position,
-            y,
-            width,
-            &mut used,
-            &status.label,
-            &palette.secondary,
-        );
+    for (text, style) in status.pieces(palette) {
+        append_text_panel_piece(buffer, position, y, width, &mut used, text, style);
     }
 }
 
