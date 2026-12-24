@@ -29,7 +29,16 @@ struct Terminal {
 }
 
 impl Terminal {
+    /// Starts the editor and waits until it is drawn. This terminal never answers a question.
     fn start(home: &Path, folder: &Path, arguments: &[&str]) -> Self {
+        let terminal = Self::launch(home, folder, arguments);
+        terminal.wait_for("the first screen", |terminal| {
+            terminal.is_raw() && terminal.wrote("\x1b[?2026l")
+        });
+        terminal
+    }
+
+    fn launch(home: &Path, folder: &Path, arguments: &[&str]) -> Self {
         let config = home.join(".config/red");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("config.toml"), "").unwrap();
@@ -90,16 +99,12 @@ impl Terminal {
                 sink.lock().unwrap().extend_from_slice(&chunk[..read]);
             }
         });
-        let terminal = Self {
+        Self {
             red,
             input: master,
             screen: slave,
             output,
-        };
-        terminal.wait_for("the first screen", |terminal| {
-            terminal.is_raw() && terminal.wrote("\x1b[?2026l")
-        });
-        terminal
+        }
     }
 
     fn wait_for(&self, what: &str, done: impl Fn(&Self) -> bool) {
@@ -199,6 +204,25 @@ fn a_signal_gives_the_terminal_back_and_keeps_unsaved_text() {
         }
         assert!(holds_text(home.path(), "unsaved one"), "{signal}");
     }
+}
+
+#[test]
+fn a_signal_while_the_terminal_is_asked_gives_it_back() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("a.txt"), "one\n").unwrap();
+    let mut terminal = Terminal::launch(home.path(), folder.path(), &["a.txt"]);
+    // The last question. Red now waits for answers that don't come.
+    terminal.wait_for("questions", |terminal| terminal.wrote("\x1b[c"));
+    assert!(terminal.is_raw());
+
+    kill(Pid::from_raw(terminal.red.id() as i32), Signal::SIGTERM).unwrap();
+
+    assert_eq!(terminal.end().signal(), Some(Signal::SIGTERM as i32));
+    assert!(!terminal.is_raw(), "raw mode is still on");
+    terminal.wait_for("the shell's screen", |terminal| {
+        terminal.wrote("\x1b[?1049l")
+    });
 }
 
 #[test]

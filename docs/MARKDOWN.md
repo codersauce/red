@@ -177,17 +177,19 @@ answer:
 | Terminal | What you see |
 | --- | --- |
 | Kitty, Ghostty, WezTerm, Konsole | Full-resolution images (Kitty graphics) |
-| iTerm2, VS Code | Full-resolution images (iTerm2 protocol) |
+| iTerm2 | Full-resolution images (Kitty graphics or the iTerm2 protocol, depending on its version) |
 | foot, mlterm, Windows Terminal, other Sixel terminals | Full-resolution images (Sixel) |
+| VS Code | Full-resolution images if `terminal.integrated.enableImages` is on |
 | Other truecolor terminals | A smoothed picture drawn with block characters |
 | Anything else | `[image: alt (path)]` |
 
 Inside Herdr or Zellij 0.45+, images reach a capable outer terminal directly.
-In tmux they need passthrough (`set -g allow-passthrough on`); without it Red
-uses block characters. GNU screen always gets block characters.
-In a session started with `--detach`, Red shows the label instead of
-full-resolution images. Block characters work there with
-`markdown_images = "halfblocks"`.
+In tmux they need passthrough (`set -g allow-passthrough on`) and an outer
+terminal with Kitty graphics; otherwise Red uses block characters. GNU screen
+always gets block characters.
+A session started with `--detach` never shows full-resolution images. Red uses
+block characters there, or the label if it can't tell that the terminal has
+enough colors.
 
 To choose for yourself, set `markdown_images` to `"kitty"`, `"iterm2"`,
 `"sixel"`, `"halfblocks"`, or `"off"` (the placeholder only).

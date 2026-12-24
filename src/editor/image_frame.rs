@@ -717,19 +717,24 @@ impl super::Editor {
         self.images.borrow().epoch()
     }
 
-    pub(super) fn probe_terminal_graphics(&self) {
+    /// Asks the terminal about images. Returns what the user typed meanwhile.
+    pub(super) fn probe_terminal_graphics(&self) -> Vec<u8> {
         if self.config.markdown_images == MarkdownImagesMode::Off {
-            return;
+            return Vec::new();
         }
         let mut images = self.images.borrow_mut();
-        if images.terminal.probe() {
-            images.terminal_epoch = images.terminal_epoch.wrapping_add(1);
-        }
+        images.terminal_epoch = images.terminal_epoch.wrapping_add(1);
+        images.terminal.probe()
     }
 
     /// Takes in images that finished loading. Returns whether to draw again.
     pub(super) fn poll_images(&self) -> bool {
-        self.images.borrow_mut().store.poll()
+        let mut images = self.images.borrow_mut();
+        let news = images.terminal.poll_viewers();
+        if news {
+            images.terminal_epoch = images.terminal_epoch.wrapping_add(1);
+        }
+        images.store.poll() || news
     }
 
     pub(super) fn begin_image_frame(&self, repaint: Repaint) {

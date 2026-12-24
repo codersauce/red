@@ -9531,7 +9531,8 @@ impl Editor {
         let interactive_startup = perf::PerfSpan::start("startup:interactive");
         terminal::enable_raw_mode()?;
         self.terminal_active = true;
-        self.probe_terminal_graphics();
+        let typed = crate::terminal_input::typed_events(&self.probe_terminal_graphics());
+        self.edit_batch.pending_input.extend(typed);
         self.stdout
             .execute(event::EnableMouseCapture)?
             .execute(event::EnableFocusChange)?
@@ -14871,6 +14872,7 @@ impl Editor {
                             .current_dialog
                             .as_ref()
                             .is_some_and(|dialog| !dialog.allows_event_passthrough());
+                    self.images.borrow_mut().terminal.ask_viewers();
                     self.render(buffer)?;
                 } else {
                     self.draw_cursor()?;
