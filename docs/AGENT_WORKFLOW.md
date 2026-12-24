@@ -402,6 +402,29 @@ to that turn's prompt; repeating it visits earlier prompts. Jumps reveal the
 prompt card, update its accent, and pause automatic scrolling without changing
 the composer draft. `G` returns to the latest output and resumes following it.
 
+When a question has scrolled out of view, the top line of the transcript shows it
+for as long as its answer is at the top, together with the key that goes to the
+start of that answer. `Alt-u` goes there: the answer's first line, including the
+agent's activity, appears right below the question. Pressing it again visits the
+answer before. The text then stays where it is while more output arrives. `Alt-d`
+returns to the latest output and follows it again. Both keys work from the
+composer and from the transcript, and leave the focus and the draft alone.
+
+While there is text below, a label on the last line says "Jump to bottom", or
+"New output" if the answer has grown since you scrolled up. Click it to do the
+same as `Alt-d`; click the question to go to the start of its answer. Queued
+messages are not treated as questions, and small windows leave out the question
+or shorten the label.
+
+The commands are `TextPanelAnswerStart` and `TextPanelLatestOutput`. To use other
+keys, bind them in `[keys.normal]`; the labels show the keys that are bound:
+
+```toml
+[keys.normal]
+"Ctrl-Up" = "TextPanelAnswerStart"
+"F8" = "TextPanelLatestOutput"
+```
+
 While a turn runs, the status row names the current operation and shows elapsed
 time, with a blank row separating it from the transcript. Assistant messages
 stream without repeated role headings. Tool calls are grouped into one compact

@@ -11,7 +11,7 @@
 
 pub use crate::plugin_contract::{PanelSide, TextPanelDraftRevision, TextPanelTurnPart};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{hash_map::DefaultHasher, HashMap},
     hash::{Hash, Hasher},
     ops::Range,
@@ -54,7 +54,9 @@ use crate::{
 };
 
 mod notice;
+mod transcript_navigation;
 pub(crate) use notice::TextPanelNotice;
+pub(crate) use transcript_navigation::{TranscriptJump, TranscriptJumpKeys};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -613,6 +615,8 @@ pub struct TextPanel {
     pub scroll: usize,
     pub follow_tail: bool,
     viewport: FollowTailViewport,
+    /// How much the agent had written when the live end was last on the screen.
+    seen_answer_size: Cell<usize>,
     composer: Option<TextPanelComposer>,
     status: Option<TextPanelStatus>,
     header_detail: Option<TextPanelHeaderDetail>,
@@ -1194,6 +1198,7 @@ impl TextPanel {
             scroll: 0,
             follow_tail: true,
             viewport: FollowTailViewport::default(),
+            seen_answer_size: Cell::new(0),
             composer,
             status: None,
             header_detail: None,
@@ -1566,7 +1571,10 @@ impl TextPanel {
     }
 
     fn page_scroll(&mut self, delta: isize, panel_height: usize, panel_width: usize) {
-        let page = self.visible_rows(panel_height, panel_width).max(1) as isize;
+        let layout = self.layout(panel_width);
+        let page = self
+            .transcript_window(&layout, panel_height, panel_width)
+            .page_rows() as isize;
         self.move_scroll(delta.saturating_mul(page), panel_height, panel_width);
     }
 
@@ -2420,9 +2428,7 @@ impl TextPanel {
         let visible_rows = self.visible_rows(panel_height, width);
         let max_scroll = layout.lines.len().saturating_sub(visible_rows);
         self.viewport.restore(card_start.min(max_scroll), false);
-        self.viewport.reveal(row, visible_rows);
-        self.scroll = self.viewport.offset();
-        self.follow_tail = self.viewport.is_following();
+        self.reveal_transcript_row(&layout, row, panel_height, width);
     }
 
     fn begin_transcript_search(
@@ -2616,7 +2622,7 @@ impl TextPanel {
         self.scrollback.pending_jump = None;
         let layout = self.layout(width);
         if !self.scrollback.initialized {
-            self.scrollback.cursor = (self.scroll..layout.lines.len())
+            self.scrollback.cursor = (self.first_clear_row(&layout)..layout.lines.len())
                 .find_map(|row| layout.offset_at(row, 0))
                 .unwrap_or_else(|| layout.clamp(self.scrollback.cursor));
             self.scrollback.initialized = layout.len > 0;
@@ -2690,10 +2696,7 @@ impl TextPanel {
             return;
         };
         self.viewport.restore(self.scroll, self.follow_tail);
-        self.viewport
-            .reveal(row, self.visible_rows(panel_height, width));
-        self.scroll = self.viewport.offset();
-        self.follow_tail = self.viewport.is_following();
+        self.reveal_transcript_row(layout, row, panel_height, width);
     }
 
     fn move_scrollback(
@@ -2711,7 +2714,9 @@ impl TextPanel {
         self.scrollback.cursor = layout.clamp(self.scrollback.cursor);
         let count = count.max(1);
         let (row, _, column) = layout.position(self.scrollback.cursor).unwrap_or_default();
-        let visible_rows = self.visible_rows(panel_height, width).max(1);
+        let window = self.transcript_window(&layout, panel_height, width);
+        let clear_rows = window.clear_rows();
+        let page_rows = window.page_rows();
         let target = match motion {
             TextPanelMotion::Left => self.scrollback.cursor.saturating_sub(count),
             TextPanelMotion::Right => self
@@ -2780,9 +2785,9 @@ impl TextPanel {
             }
             TextPanelMotion::PageUp | TextPanelMotion::HalfPageUp => {
                 let amount = if matches!(motion, TextPanelMotion::PageUp) {
-                    visible_rows
+                    page_rows
                 } else {
-                    visible_rows.div_ceil(2)
+                    page_rows.div_ceil(2)
                 };
                 let target_row = row.saturating_sub(amount.saturating_mul(count));
                 layout
@@ -2792,9 +2797,9 @@ impl TextPanel {
             }
             TextPanelMotion::PageDown | TextPanelMotion::HalfPageDown => {
                 let amount = if matches!(motion, TextPanelMotion::PageDown) {
-                    visible_rows
+                    page_rows
                 } else {
-                    visible_rows.div_ceil(2)
+                    page_rows.div_ceil(2)
                 };
                 let target_row = row
                     .saturating_add(amount.saturating_mul(count))
@@ -2805,20 +2810,21 @@ impl TextPanel {
                     .unwrap_or(self.scrollback.cursor)
             }
             TextPanelMotion::ViewportTop => layout
-                .offset_at_or_after(self.scroll, column)
-                .or_else(|| layout.offset_at_or_before(self.scroll, column))
+                .offset_at_or_after(clear_rows.start, column)
+                .or_else(|| layout.offset_at_or_before(clear_rows.start, column))
                 .unwrap_or(self.scrollback.cursor),
             TextPanelMotion::ViewportMiddle => layout
-                .nearest_offset_on_row(self.scroll.saturating_add(visible_rows / 2), column)
+                .nearest_offset_on_row(clear_rows.start + clear_rows.len() / 2, column)
                 .unwrap_or(self.scrollback.cursor),
             TextPanelMotion::ViewportBottom => layout
                 .offset_at_or_before(
-                    self.scroll
-                        .saturating_add(visible_rows.saturating_sub(1))
+                    clear_rows
+                        .end
+                        .saturating_sub(1)
                         .min(layout.lines.len().saturating_sub(1)),
                     column,
                 )
-                .or_else(|| layout.offset_at_or_after(self.scroll, column))
+                .or_else(|| layout.offset_at_or_after(clear_rows.start, column))
                 .unwrap_or(self.scrollback.cursor),
             TextPanelMotion::Top => 0,
             TextPanelMotion::Bottom => layout.len - 1,
@@ -3303,6 +3309,9 @@ pub struct PanelManager {
     focused: Option<String>,
     animation_state: Vec<(String, u8, u64)>,
     notice: Option<notice::ShownNotice>,
+    transcript_jump_keys: TranscriptJumpKeys,
+    /// The mouse button went down on an overlay and has not been released.
+    transcript_overlay_pressed: bool,
     pending_restore: HashMap<String, PendingPanelRestore>,
     pending_focused: Option<String>,
     last_row_click: Option<RowClick>,
@@ -4253,11 +4262,10 @@ impl PanelManager {
                 panel
                     .composer
                     .as_ref()
-                    .map(|composer| {
-                        text_panel_actions(composer, &panel.scrollback, TextPanelOverflow::None).1
-                    })
+                    .map(|composer| text_panel_actions(composer, &panel.scrollback, false).1)
                     .unwrap_or_else(|| crate::ui::surface_reference_actions("SCROLLBACK NORMAL")),
             );
+            actions.extend(self.transcript_jump_keys.actions());
             actions
         };
         if let Some(detail) = &panel.header_detail {
@@ -4915,12 +4923,14 @@ impl PanelManager {
             if panel.scrollback.focused {
                 let layout = panel.layout(width);
                 if let Some((row, _, column)) = layout.position(panel.scrollback.cursor) {
-                    let visible = panel.visible_rows(panel_height, width);
-                    let first = panel.scroll;
-                    let last = first
-                        .saturating_add(visible.saturating_sub(1))
+                    let clear = panel
+                        .transcript_window(&layout, panel_height, width)
+                        .clear_rows();
+                    let last = clear
+                        .end
+                        .saturating_sub(1)
                         .min(layout.lines.len().saturating_sub(1));
-                    let target_row = row.clamp(first, last);
+                    let target_row = row.clamp(clear.start.min(last), last);
                     if target_row != row {
                         if let Some(offset) = layout.nearest_offset_on_row(target_row, column) {
                             panel.scrollback.cursor = offset;
@@ -5952,11 +5962,7 @@ impl PanelManager {
             panel.move_scroll(1, placement.height, placement.width);
         }
         let layout = panel.layout(placement.width);
-        let visible_rows = content_height.saturating_sub(title_rows);
-        let max_scroll = layout.lines.len().saturating_sub(visible_rows);
-        let scroll = panel.viewport.visible_offset(max_scroll);
         let screen_row = y.clamp(top, bottom).saturating_sub(top);
-        let row = scroll.saturating_add(screen_row);
         let column = x
             .clamp(
                 metrics.x(placement.x),
@@ -5965,6 +5971,9 @@ impl PanelManager {
                     .saturating_add(metrics.width.saturating_sub(1)),
             )
             .saturating_sub(metrics.x(placement.x));
+        let row = panel
+            .transcript_window(&layout, placement.height, placement.width)
+            .row_at(screen_row, column, &self.transcript_jump_keys);
         let Some(offset) = layout.nearest_offset_on_row(row, column) else {
             return false;
         };
@@ -6253,6 +6262,7 @@ impl PanelManager {
                     placement.height,
                     theme,
                 );
+                self.render_transcript_overlays(buffer, panel, &placement, theme);
                 self.render_notice(buffer, panel, &placement, theme);
             }
         }
@@ -6717,12 +6727,6 @@ fn render_text_panel(
     }
 
     if let Some(composer) = panel.composer.as_ref().filter(|_| composer_height > 0) {
-        let overflow = match (scroll > 0, scroll < max_scroll) {
-            (true, true) => TextPanelOverflow::Both,
-            (true, false) => TextPanelOverflow::Above,
-            (false, true) => TextPanelOverflow::Below,
-            (false, false) => TextPanelOverflow::None,
-        };
         let composer_top = position
             .y
             .saturating_add(content_height)
@@ -6747,7 +6751,7 @@ fn render_text_panel(
             metrics.width,
             content_height + status_height,
             composer_height.saturating_sub(panel.composer_chrome_rows()),
-            overflow,
+            scroll > 0,
             &palette,
             theme,
         );
@@ -7313,14 +7317,6 @@ fn render_text_panel_search_bar(
 }
 
 #[derive(Clone, Copy)]
-enum TextPanelOverflow {
-    None,
-    Above,
-    Below,
-    Both,
-}
-
-#[derive(Clone, Copy)]
 struct TextPanelShortcutHint {
     keys: &'static str,
     action: &'static str,
@@ -7633,7 +7629,7 @@ pub(crate) fn all_text_panel_shortcuts() -> Vec<crate::ui::ShortcutEntry> {
 fn text_panel_actions(
     composer: &TextPanelComposer,
     scrollback: &TextPanelScrollback,
-    overflow: TextPanelOverflow,
+    history_above: bool,
 ) -> (&'static str, Vec<UiAction>) {
     let (mode, hints) = text_panel_composer_hints(composer, scrollback);
     let mut actions = hints
@@ -7641,19 +7637,12 @@ fn text_panel_actions(
         .enumerate()
         .map(|(index, hint)| text_panel_hint_action(mode, hint, index))
         .collect::<Vec<_>>();
-    if !scrollback.focused {
-        let hint = match overflow {
-            TextPanelOverflow::Both => Some(("↑↓", "more")),
-            TextPanelOverflow::Below => Some(("↓", "more")),
-            TextPanelOverflow::Above => Some(("↑", "history")),
-            TextPanelOverflow::None => None,
-        };
-        if let Some((key, label)) = hint {
-            actions.push(
-                UiAction::new("history-overflow", key, label)
-                    .with_priority(ActionPriority::Secondary),
-            );
-        }
+    // Text below is announced by the banner over the transcript.
+    if history_above && !scrollback.focused {
+        actions.push(
+            UiAction::new("history-overflow", "↑", "history")
+                .with_priority(ActionPriority::Secondary),
+        );
     }
     if composer.focused && !scrollback.focused {
         actions.extend(crate::ui::prompt_reference_actions(composer.prompt.mode()));
@@ -7671,11 +7660,11 @@ fn render_text_panel_composer_footer(
     position: Point,
     y: usize,
     width: usize,
-    overflow: TextPanelOverflow,
+    history_above: bool,
     palette: &TextPanelPalette,
     theme: &Theme,
 ) {
-    let (mode, actions) = text_panel_actions(composer, scrollback, overflow);
+    let (mode, actions) = text_panel_actions(composer, scrollback, history_above);
     let history_search_status = composer.prompt.history_search_query().map(|query| {
         if let Some((position, total)) = composer.prompt.history_search_match_position() {
             format!("{position}/{total} matches")
@@ -7705,7 +7694,7 @@ fn render_text_panel_composer(
     width: usize,
     top: usize,
     rows: usize,
-    overflow: TextPanelOverflow,
+    history_above: bool,
     palette: &TextPanelPalette,
     theme: &Theme,
 ) {
@@ -7761,7 +7750,7 @@ fn render_text_panel_composer(
         position,
         top + rows + 1,
         width,
-        overflow,
+        history_above,
         palette,
         theme,
     );

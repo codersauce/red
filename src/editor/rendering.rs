@@ -1470,6 +1470,7 @@ impl Editor {
         self.render_splash(buffer);
         self.paint_agent_preview(buffer)?;
 
+        self.refresh_transcript_jump_keys();
         let mut active_panel_dividers = Vec::with_capacity(3);
         if let Some(super::DividerDrag {
             target: super::DividerResizeTarget::Panel { id, .. },

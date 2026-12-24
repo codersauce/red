@@ -110,6 +110,7 @@ mod surfaces;
 mod test_agent;
 mod text_panel_copy;
 mod theme_browser;
+mod transcript_navigation;
 mod update;
 mod workspace_search;
 mod workspace_session;
@@ -7592,6 +7593,8 @@ impl Editor {
                 | Action::Print(_)
                 | Action::PrintWarning(_)
                 | Action::OpenTextPanelTurnActions
+                | Action::TextPanelAnswerStart
+                | Action::TextPanelLatestOutput
                 | Action::CopyTextPanelTurn { .. }
                 | Action::ReuseTextPanelPrompt { .. }
                 | Action::ShowProgress(_)
@@ -14820,6 +14823,10 @@ impl Editor {
                 }
             }
         }
+        if let Some(jump) = self.transcript_jump_for_key(ev) {
+            self.repeater = None;
+            return Some(KeyAction::Single(jump));
+        }
         if let Some(event) = Self::key_string_for_event(ev)
             .and_then(|key| self.panel_manager.header_shortcut_event(&key))
         {
@@ -15075,6 +15082,12 @@ impl Editor {
 
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if self
+                    .panel_manager
+                    .press_transcript_overlay(x, y, width, height)
+                {
+                    return Some(KeyAction::Single(Action::Refresh));
+                }
                 if let Some(target) = self
                     .panel_manager
                     .text_action_at_position(x, y, width, height)
@@ -15101,6 +15114,16 @@ impl Editor {
                 self.panel_manager
                     .focus_panel_at_position(x, y, width, height)
                     .and_then(Self::panel_event_key_action)
+            }
+            MouseEventKind::Drag(MouseButton::Left)
+                if self.panel_manager.transcript_overlay_pressed() =>
+            {
+                Some(KeyAction::None)
+            }
+            MouseEventKind::Up(MouseButton::Left)
+                if self.panel_manager.release_transcript_overlay() =>
+            {
+                Some(KeyAction::None)
             }
             MouseEventKind::Drag(MouseButton::Left) => self
                 .panel_manager
@@ -15401,6 +15424,8 @@ impl Editor {
             | Action::ResetPanelLayout(_)
             | Action::MaximizeWindow
             | Action::TogglePaneZoom
+            | Action::TextPanelAnswerStart
+            | Action::TextPanelLatestOutput
             | Action::OnlyWindow => true,
             Action::PluginCommand(command) => runtime.is_some_and(|runtime| {
                 self.plugin_registry
@@ -21817,6 +21842,11 @@ impl Editor {
                     }
                     self.render(buffer)?;
                 }
+                Action::TextPanelAnswerStart | Action::TextPanelLatestOutput => {
+                    add_to_history = false;
+                    self.jump_in_text_panel(action);
+                    self.render(buffer)?;
+                }
                 Action::OpenTextPanelTurnActions => {
                     add_to_history = false;
                     if let Some(target) = self
@@ -26013,6 +26043,7 @@ impl Editor {
             _ => None,
         };
 
+        let key_action = key_action.filter(|action| self.key_has_transcript(action));
         if let Some(ref action) = key_action {
             if let Some(count) = self.repeater {
                 if matches!(action, KeyAction::Nested(_)) {

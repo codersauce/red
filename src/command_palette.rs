@@ -1231,6 +1231,24 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
             Action::ResetPanelLayout(None),
         ),
         builtin(
+            "panel.answer_start",
+            "Go to start of answer",
+            "Panel",
+            "Show the start of the answer in the focused text panel, then of the answer before",
+            None,
+            &["previous answer", "agent"],
+            Action::TextPanelAnswerStart,
+        ),
+        builtin(
+            "panel.latest_output",
+            "Jump to bottom",
+            "Panel",
+            "Return the focused text panel to its latest output and follow it",
+            None,
+            &["latest output", "follow", "agent"],
+            Action::TextPanelLatestOutput,
+        ),
+        builtin(
             "window.maximize",
             "Maximize window",
             "Window",
@@ -1553,6 +1571,17 @@ pub(crate) fn shortcut_entries(
     output
 }
 
+/// The shortest Normal-mode binding of `target`. Focused panels use these too.
+pub(crate) fn normal_shortcut_for_action(keys: &Keys, target: &Action) -> Option<String> {
+    let mut paths = Vec::new();
+    collect_shortcuts(&keys.normal, target, &mut Vec::new(), &mut paths);
+    paths
+        .into_iter()
+        .map(|path| (path.len(), path.join(" ")))
+        .min()
+        .map(|(_, sequence)| sequence)
+}
+
 pub(crate) fn shortcuts_for_action(keys: &Keys, target: &Action) -> Vec<String> {
     let tables = [
         ("Normal", &keys.normal),
@@ -1752,6 +1781,8 @@ fn action_label(action: &Action) -> String {
         Action::ResetPanelLayout(_) => "Reset panel layout".to_string(),
         Action::MaximizeWindow => "Maximize window".to_string(),
         Action::TogglePaneZoom => "Maximize/restore pane".to_string(),
+        Action::TextPanelAnswerStart => "Go to start of answer".to_string(),
+        Action::TextPanelLatestOutput => "Jump to bottom".to_string(),
         Action::NextWindow => "Next window".to_string(),
         Action::PreviousWindow => "Previous window".to_string(),
         Action::MoveWindowLeft => "Focus window left".to_string(),
