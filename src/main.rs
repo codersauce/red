@@ -317,6 +317,10 @@ async fn run_editor_inner(args: Args) -> anyhow::Result<()> {
     }
 
     panic::set_hook(Box::new(|info| {
+        if red::recovered_panic::is_expected() {
+            log!("recovered from a panic: {info}");
+            return;
+        }
         let mut stdout = stdout();
         _ = stdout.execute(terminal::EndSynchronizedUpdate);
         _ = stdout.execute(terminal::EnableLineWrap);
