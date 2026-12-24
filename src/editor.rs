@@ -14816,16 +14816,17 @@ impl Editor {
         ev: &event::Event,
         runtime: Option<&Runtime>,
     ) -> Option<KeyAction> {
+        // Users choose these keys, so they win over the fixed ones below.
+        if let Some(jump) = self.transcript_jump_for_key(ev) {
+            self.repeater = None;
+            return Some(KeyAction::Single(jump));
+        }
         if self.panel_manager.focused_panel_id() == Some("agent-conversation") {
             if let Event::Key(key) = ev {
                 if key.modifiers == KeyModifiers::ALT && self.handle_follow_key(key.code) {
                     return Some(KeyAction::Single(Action::Refresh));
                 }
             }
-        }
-        if let Some(jump) = self.transcript_jump_for_key(ev) {
-            self.repeater = None;
-            return Some(KeyAction::Single(jump));
         }
         if let Some(event) = Self::key_string_for_event(ev)
             .and_then(|key| self.panel_manager.header_shortcut_event(&key))

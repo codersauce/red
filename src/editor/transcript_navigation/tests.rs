@@ -209,6 +209,23 @@ async fn a_jump_bound_to_a_letter_does_not_take_it_from_the_prompt() {
 }
 
 #[tokio::test]
+async fn a_jump_wins_over_the_fixed_follow_key_it_is_bound_to() {
+    let mut red = Fixture::new();
+    let follow = red.editor.config.agent.follow_tool_calls;
+    red.alt('f').await;
+    assert_ne!(red.editor.config.agent.follow_tool_calls, follow);
+    red.alt('f').await;
+
+    red.editor.config.keys.normal.remove("Alt-u");
+    red.bind("Alt-f", Action::TextPanelAnswerStart);
+    assert!(red.shows("Alt-f"));
+    red.alt('f').await;
+
+    assert!(red.shows("answer 1 "));
+    assert_eq!(red.editor.config.agent.follow_tool_calls, follow);
+}
+
+#[tokio::test]
 async fn labels_leave_out_keys_that_do_not_jump_everywhere() {
     let mut red = Fixture::new();
     red.alt('u').await;

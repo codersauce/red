@@ -419,7 +419,8 @@ or shorten the label.
 The commands are `TextPanelAnswerStart` and `TextPanelLatestOutput`. To use other
 keys, bind them in `[keys.normal]`; the labels show the keys that are bound. Choose
 keys that type no text, such as function keys or keys with Ctrl or Alt. Letters and
-key sequences keep their meaning in the composer, so the labels leave them out:
+key sequences keep their meaning in the composer, so the labels leave them out.
+A key you choose wins over the pane's own shortcuts, such as Alt-f for Follow:
 
 ```toml
 [keys.normal]
