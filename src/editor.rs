@@ -19231,6 +19231,11 @@ impl Editor {
                 }
                 self.render(buffer)?;
             }
+            Action::TransformSelection(_) | Action::ReplaceSelection(_)
+                if self.mode == Mode::VisualBlock && self.selection.is_some() =>
+            {
+                self.run_file_visual_action(action, buffer, runtime).await?;
+            }
             Action::TransformSelection(transform) => {
                 if self.transform_selection(*transform, None) {
                     self.notify_change(runtime).await?;
@@ -22000,6 +22005,8 @@ impl Editor {
                 | Action::ChangeSelection
                 | Action::InsertBlock
                 | Action::AppendBlock
+                | Action::Paste
+                | Action::PasteBefore
                     if self.mode == Mode::VisualBlock && self.selection.is_some() =>
                 {
                     self.run_file_visual_action(action, buffer, runtime).await?;
@@ -23623,9 +23630,6 @@ impl Editor {
                 lines.splice(y0..=y1, replacement);
                 TextPosition::new(y0, 0)
             }
-            Mode::VisualBlock => {
-                self.plan_blockwise_visual_paste(&mut lines, x0, y0, x1, y1, source)?
-            }
             _ => return None,
         };
 
@@ -23703,70 +23707,6 @@ impl Editor {
                     insert_at_grapheme_column(lines, y0 + offset, paste_x, block_line);
                 }
                 Some(TextPosition::new(y0, prefix.chars().count()))
-            }
-        }
-    }
-
-    fn plan_blockwise_visual_paste(
-        &self,
-        lines: &mut Vec<String>,
-        x0: usize,
-        y0: usize,
-        x1: usize,
-        y1: usize,
-        source: &Content,
-    ) -> Option<TextPosition> {
-        let min_x = x0.min(x1);
-        let max_x = x0.max(x1);
-        let top_line = lines.get(y0)?.clone();
-        let top_start = grapheme_to_byte(&top_line, min_x.min(grapheme_len(&top_line)));
-        let top_end = grapheme_to_byte(&top_line, (max_x + 1).min(grapheme_len(&top_line)));
-        let top_prefix = top_line[..top_start].to_string();
-        let top_suffix = top_line[top_end..].to_string();
-
-        match source.kind {
-            ContentKind::Charwise if source.text.contains('\n') => {
-                for y in (y0 + 1)..=y1 {
-                    remove_grapheme_columns(lines, y, min_x, max_x);
-                }
-                let source_lines = source.text.split('\n').collect::<Vec<_>>();
-                let mut replacement = Vec::with_capacity(source_lines.len());
-                replacement.push(format!("{top_prefix}{}", source_lines[0]));
-                replacement.extend(
-                    source_lines[1..source_lines.len() - 1]
-                        .iter()
-                        .map(|line| (*line).to_string()),
-                );
-                replacement.push(format!(
-                    "{}{top_suffix}",
-                    source_lines[source_lines.len() - 1]
-                ));
-                lines.splice(y0..=y0, replacement);
-                Some(TextPosition::new(y0, top_prefix.chars().count()))
-            }
-            ContentKind::Charwise => {
-                for y in y0..=y1 {
-                    remove_grapheme_columns(lines, y, min_x, max_x);
-                    insert_at_grapheme_column(lines, y, min_x, &source.text);
-                }
-                Some(TextPosition::new(y0, min_x))
-            }
-            ContentKind::Linewise => {
-                for y in y0..=y1 {
-                    remove_grapheme_columns(lines, y, min_x, max_x);
-                }
-                let insertion = source.text.lines().map(str::to_string).collect::<Vec<_>>();
-                lines.splice((y1 + 1)..(y1 + 1), insertion);
-                Some(TextPosition::new(y1 + 1, 0))
-            }
-            ContentKind::Blockwise => {
-                for y in y0..=y1 {
-                    remove_grapheme_columns(lines, y, min_x, max_x);
-                }
-                for (offset, block_line) in source.text.lines().enumerate() {
-                    insert_at_grapheme_column(lines, y0 + offset, min_x, block_line);
-                }
-                Some(TextPosition::new(y0, min_x))
             }
         }
     }
@@ -26878,17 +26818,6 @@ impl Editor {
                     )
                 })
                 .collect::<Vec<_>>(),
-            Mode::VisualBlock => (y0..=y1)
-                .map(|line| {
-                    let line_len = self.length_for_line(line);
-                    let start = x0.min(x1).min(line_len);
-                    let end = x0.max(x1).saturating_add(1).min(line_len);
-                    TextRange::new(
-                        TextPosition::new(line, self.grapheme_to_char_on_line(start, line)),
-                        TextPosition::new(line, self.grapheme_to_char_on_line(end, line)),
-                    )
-                })
-                .collect::<Vec<_>>(),
             Mode::Visual => {
                 if replacement.is_some() {
                     (y0..=y1)
@@ -26911,7 +26840,10 @@ impl Editor {
                     vec![TextRange::new(start, end)]
                 }
             }
-            Mode::Normal | Mode::Insert | Mode::Command | Mode::Search => return false,
+            // Vimlet edits a block by its display columns; see `run_file_visual_action`.
+            Mode::VisualBlock | Mode::Normal | Mode::Insert | Mode::Command | Mode::Search => {
+                return false
+            }
         };
 
         let edits = ranges
@@ -29935,19 +29867,6 @@ fn insert_at_grapheme_column(lines: &mut Vec<String>, y: usize, x: usize, text: 
     }
     let byte = grapheme_to_byte(&lines[y], x);
     lines[y].insert_str(byte, text);
-}
-
-fn remove_grapheme_columns(lines: &mut [String], y: usize, min_x: usize, max_x: usize) {
-    let Some(line) = lines.get_mut(y) else {
-        return;
-    };
-    let line_len = grapheme_len(line);
-    if min_x >= line_len {
-        return;
-    }
-    let start = grapheme_to_byte(line, min_x);
-    let end = grapheme_to_byte(line, (max_x + 1).min(line_len));
-    line.replace_range(start..end, "");
 }
 
 fn transform_text_position_after_edit(

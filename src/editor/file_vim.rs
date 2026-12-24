@@ -9,7 +9,7 @@ pub(super) use targets::syntax_target;
 
 use crate::editing::RopeText;
 
-use super::{Action, Editor, Mode, RenderBuffer, Runtime, TabStops};
+use super::{Action, CaseTransform, Editor, Mode, RenderBuffer, Runtime, TabStops};
 use std::ops::Range;
 use vimlet::{
     Binding, ByteOffset, Command, DocumentVersion, DocumentView, EditTarget, EditingState,
@@ -148,10 +148,18 @@ impl Editor {
         let (key, command) = match action {
             Action::InsertBlock => ('I', vimlet::Action::BlockInsert { append: false }),
             Action::AppendBlock => ('A', vimlet::Action::BlockInsert { append: true }),
+            Action::Paste => ('p', vimlet::Action::Paste { before: false }),
+            Action::PasteBefore => ('P', vimlet::Action::Paste { before: true }),
+            Action::ReplaceSelection(character) => ('r', vimlet::Action::ReplaceChar(*character)),
             _ => {
                 let (key, operator) = match action {
                     Action::Yank => ('y', Operator::Yank),
                     Action::ChangeSelection => ('c', Operator::Change),
+                    Action::TransformSelection(CaseTransform::Lower) => ('u', Operator::Lowercase),
+                    Action::TransformSelection(CaseTransform::Upper) => ('U', Operator::Uppercase),
+                    Action::TransformSelection(CaseTransform::Toggle) => {
+                        ('~', Operator::ToggleCase)
+                    }
                     _ => ('d', Operator::Delete),
                 };
                 (
