@@ -12,6 +12,11 @@ use std::{
     io::{stdout, Write as _},
     panic,
     process::ExitCode,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
 };
 
 #[cfg(unix)]
@@ -297,6 +302,80 @@ fn run_editor(args: Args) -> impl std::future::Future<Output = anyhow::Result<()
     Box::pin(run_editor_inner(args))
 }
 
+/// Gives the terminal back to the shell when a panic ends the editor.
+///
+/// Only a panic that unwinds the editor's thread ends it. Worker threads and tasks
+/// report their panics to the code that started them, and the editor keeps drawing.
+struct EditorPanicGuard {
+    state: Arc<EditorPanicState>,
+}
+
+#[derive(Default)]
+struct EditorPanicState {
+    /// The hook has already given back the terminal.
+    reported: AtomicBool,
+    /// The last panic on another thread, in case it is passed on to the editor's thread.
+    background: Mutex<Option<String>>,
+}
+
+impl EditorPanicGuard {
+    fn install() -> Self {
+        let state = Arc::new(EditorPanicState::default());
+        let hook_state = Arc::clone(&state);
+        let editor_thread = thread::current().id();
+        panic::set_hook(Box::new(move |info| {
+            if panic_ends_editor(editor_thread) {
+                hook_state.reported.store(true, Ordering::Relaxed);
+                restore_terminal_after_panic();
+                eprintln!("{info}");
+            } else {
+                log!("the editor continues after a panic: {info}");
+                *hook_state
+                    .background
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(info.to_string());
+            }
+        }));
+        Self { state }
+    }
+}
+
+impl Drop for EditorPanicGuard {
+    fn drop(&mut self) {
+        // Passing a worker's panic on to this thread does not run the hook again.
+        if !thread::panicking() || self.state.reported.load(Ordering::Relaxed) {
+            return;
+        }
+        restore_terminal_after_panic();
+        let background = self
+            .state
+            .background
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(message) = background {
+            eprintln!("{message}");
+        }
+    }
+}
+
+fn panic_ends_editor(editor_thread: thread::ThreadId) -> bool {
+    thread::current().id() == editor_thread && !red::recovered_panic::is_expected()
+}
+
+fn restore_terminal_after_panic() {
+    let mut stdout = stdout();
+    _ = stdout.execute(terminal::EndSynchronizedUpdate);
+    _ = stdout.execute(terminal::EnableLineWrap);
+    red::keyboard::restore_after_panic(&mut stdout);
+    _ = write!(stdout, "\x1b]112\x1b\\");
+    _ = stdout.execute(event::DisableBracketedPaste);
+    _ = stdout.execute(event::DisableFocusChange);
+    _ = stdout.execute(terminal::LeaveAlternateScreen);
+    _ = stdout.execute(cursor::Show);
+    _ = terminal::disable_raw_mode();
+}
+
 async fn run_editor_inner(args: Args) -> anyhow::Result<()> {
     let mut editor = red::startup::prepare_editor(&args, None).await?;
     if let Some(session) = &args.core_session {
@@ -316,24 +395,7 @@ async fn run_editor_inner(args: Args) -> anyhow::Result<()> {
         }
     }
 
-    panic::set_hook(Box::new(|info| {
-        if red::recovered_panic::is_expected() {
-            log!("recovered from a panic: {info}");
-            return;
-        }
-        let mut stdout = stdout();
-        _ = stdout.execute(terminal::EndSynchronizedUpdate);
-        _ = stdout.execute(terminal::EnableLineWrap);
-        red::keyboard::restore_after_panic(&mut stdout);
-        _ = write!(stdout, "\x1b]112\x1b\\");
-        _ = stdout.execute(event::DisableBracketedPaste);
-        _ = stdout.execute(event::DisableFocusChange);
-        _ = stdout.execute(terminal::LeaveAlternateScreen);
-        _ = stdout.execute(cursor::Show);
-        _ = terminal::disable_raw_mode();
-
-        eprintln!("{}", info);
-    }));
+    let _panic_guard = EditorPanicGuard::install();
 
     let result = editor.run().await;
 
@@ -1347,6 +1409,15 @@ fn format_error(error: &anyhow::Error, color: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_on_another_thread_does_not_end_the_editor() {
+        let editor_thread = thread::current().id();
+        assert!(panic_ends_editor(editor_thread));
+        assert!(!thread::spawn(move || panic_ends_editor(editor_thread))
+            .join()
+            .unwrap());
+    }
 
     #[test]
     fn startup_dispatch_future_stays_small() {
