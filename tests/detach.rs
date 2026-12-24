@@ -11,11 +11,13 @@ use red::{
     config::Config,
     editor::{DetachedEditorCore, Editor, PluginRequest, ACTION_DISPATCHER},
     headless::{
-        bind_session, connect_session, serve_editor_session, stop_session, InputEvent, KeyCode,
+        bind_session, connect_session, serve_editor_session, stop_session, HeadlessClient,
+        InputEvent, KeyCode,
     },
     lsp::LspManager,
     theme::Theme,
 };
+use tokio::net::UnixStream;
 
 fn mock_codex(directory: &Path) -> PathBuf {
     let path = directory.join("codex");
@@ -673,4 +675,145 @@ async fn shell_filter_applies_to_its_buffer_after_client_disconnects() {
 
     let (server_result, ()) = tokio::join!(server, client);
     server_result.unwrap();
+}
+
+/// Starts the real detached owner in `home`, as `red --detach=work a.txt` does.
+struct DetachedOwner {
+    process: std::process::Child,
+    run: PathBuf,
+}
+
+impl DetachedOwner {
+    async fn start(home: &Path) -> (Self, HeadlessClient<UnixStream>) {
+        let process = std::process::Command::new(env!("CARGO_BIN_EXE_red"))
+            .args(["--core-session", "work", "a.txt"])
+            .current_dir(home)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut owner = Self {
+            process,
+            run: home.join("red/run"),
+        };
+        let client = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                // A killed owner leaves its files, so only a connection shows the new one.
+                if let Ok(client) = connect_session(&owner.run, "work", None, (100, 24)).await {
+                    return client;
+                }
+                assert!(owner.process.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the detached owner did not start");
+        (owner, client)
+    }
+
+    /// Ends the owner without a chance to clean up.
+    fn crash(mut self) {
+        self.process.kill().unwrap();
+        self.process.wait().unwrap();
+    }
+}
+
+impl Drop for DetachedOwner {
+    fn drop(&mut self) {
+        _ = self.process.kill();
+        _ = self.process.wait();
+    }
+}
+
+async fn type_text(client: &mut HeadlessClient<UnixStream>, text: &str) {
+    for character in text.chars() {
+        client
+            .input(InputEvent::Key {
+                code: KeyCode::Character(character),
+                modifiers: Vec::new(),
+                key_kind: red::headless::KeyKind::Press,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+/// Waits until one of the newest snapshots contains `text`.
+async fn wait_for_saved_text(client: &mut HeadlessClient<UnixStream>, home: &Path, text: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let saved = saved_texts(home);
+        if saved.iter().any(|saved| saved.contains(text)) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{text:?} was not saved for recovery: {saved:?}"
+        );
+        client.heartbeat().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn saved_texts(home: &Path) -> Vec<String> {
+    let Ok(sessions) = std::fs::read_dir(home.join("red/sessions")) else {
+        return Vec::new();
+    };
+    sessions
+        .filter_map(|session| {
+            let store = red::session::SessionStore::new(session.unwrap().path());
+            Some(store.load().ok()?.buffers[0].contents.clone())
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restarting_a_crashed_session_keeps_its_unsaved_text() {
+    // Socket paths are limited to about 100 bytes.
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let home = home.path().canonicalize().unwrap();
+    std::fs::create_dir(home.join("red")).unwrap();
+    // No language server, welcome or release screen, or system clipboard.
+    std::fs::write(
+        home.join("red/config.toml"),
+        "[clipboard]\nenabled = false\n[lsp]\nenabled = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("red/preferences.json"),
+        format!(
+            r#"{{"last_seen_version":"{}","welcome_completed":true}}"#,
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .unwrap();
+    std::fs::write(home.join("a.txt"), "on disk\n").unwrap();
+
+    let (owner, mut client) = DetachedOwner::start(&home).await;
+    type_text(&mut client, "ilost ").await;
+    wait_for_saved_text(&mut client, &home, "lost on disk").await;
+    owner.crash();
+
+    let (_owner, mut client) = DetachedOwner::start(&home).await;
+    let screen: String = client
+        .initial_render
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect();
+    // The second write used to delete what the first one had moved aside.
+    type_text(&mut client, "ifirst ").await;
+    wait_for_saved_text(&mut client, &home, "first on disk").await;
+    type_text(&mut client, "second ").await;
+    wait_for_saved_text(&mut client, &home, "first second on disk").await;
+
+    let saved = saved_texts(&home);
+    assert!(
+        saved.iter().any(|text| text.contains("lost on disk")),
+        "{saved:?}"
+    );
+    assert!(screen.contains("red --resume"), "{screen}");
 }
