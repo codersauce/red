@@ -209,6 +209,32 @@ async fn a_jump_bound_to_a_letter_does_not_take_it_from_the_prompt() {
 }
 
 #[tokio::test]
+async fn labels_leave_out_keys_that_do_not_jump_everywhere() {
+    let mut red = Fixture::new();
+    red.alt('u').await;
+    red.editor.config.keys.normal.remove("Alt-d");
+    red.bind("j", Action::TextPanelLatestOutput);
+    red.editor.config.keys.normal.insert(
+        " ".to_string(),
+        KeyAction::Nested(HashMap::from([(
+            "b".to_string(),
+            KeyAction::Single(Action::TextPanelLatestOutput),
+        )])),
+    );
+    assert!(red.shows(" Jump to bottom ↓ "));
+    let actions = red.editor.panel_manager.surface_actions();
+    assert!(!actions
+        .iter()
+        .any(|action| action.id == "transcript-latest"));
+
+    red.key(KeyCode::Char('j'), KeyModifiers::NONE).await;
+    assert!(red.shows("answer 1 "), "j still moves the cursor");
+
+    red.bind("Ctrl-End", Action::TextPanelLatestOutput);
+    assert!(red.shows(" Jump to bottom · Ctrl-End ↓ "));
+}
+
+#[tokio::test]
 async fn outside_a_text_panel_the_keys_do_nothing() {
     let mut red = Fixture::new();
     red.editor.panel_manager.focus_editor();

@@ -9,32 +9,37 @@ mod tests;
 impl Editor {
     /// Tells the panels which keys to show, because users can rebind them.
     pub(super) fn refresh_transcript_jump_keys(&mut self) {
-        let key = |action| command_palette::normal_shortcut_for_action(&self.config.keys, &action);
-        self.panel_manager
-            .set_transcript_jump_keys(TranscriptJumpKeys {
-                answer: key(Action::TextPanelAnswerStart),
-                latest: key(Action::TextPanelLatestOutput),
-            });
+        let key = |jump| {
+            self.config
+                .keys
+                .normal
+                .keys()
+                .filter(|key| self.transcript_jump_on(key) == Some(&jump))
+                .min_by_key(|key| (key.len(), *key))
+                .cloned()
+        };
+        let keys = TranscriptJumpKeys {
+            answer: key(Action::TextPanelAnswerStart),
+            latest: key(Action::TextPanelLatestOutput),
+        };
+        self.panel_manager.set_transcript_jump_keys(keys);
     }
 
-    /// Finds a jump before the prompt or the transcript sees the key. A key that types
-    /// text stays theirs, even if the user bound it to a jump.
+    /// Finds a jump before the prompt or the transcript sees the key.
     pub(super) fn transcript_jump_for_key(&self, event: &Event) -> Option<Action> {
-        let Event::Key(key) = event else {
-            return None;
-        };
-        let types_text = matches!(key.code, KeyCode::Char(_))
-            && key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
-        if types_text || !self.panel_manager.transcript_focused() {
+        if !self.panel_manager.transcript_focused() {
             return None;
         }
-        match self
-            .config
-            .keys
-            .normal
-            .get(&Self::key_string_for_event(event)?)?
-        {
-            KeyAction::Single(action) if is_transcript_jump(action) => Some(action.clone()),
+        self.transcript_jump_on(&Self::key_string_for_event(event)?)
+            .cloned()
+    }
+
+    /// The jump that `key` makes wherever a text panel has the focus. A key that types
+    /// text stays with the prompt and the transcript, even if it is bound to a jump.
+    fn transcript_jump_on(&self, key: &str) -> Option<&Action> {
+        let types_text = key == "Space" || key.chars().count() == 1;
+        match self.config.keys.normal.get(key)? {
+            KeyAction::Single(action) if !types_text && is_transcript_jump(action) => Some(action),
             _ => None,
         }
     }

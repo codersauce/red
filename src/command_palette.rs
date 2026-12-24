@@ -1571,17 +1571,6 @@ pub(crate) fn shortcut_entries(
     output
 }
 
-/// The shortest Normal-mode binding of `target`. Focused panels use these too.
-pub(crate) fn normal_shortcut_for_action(keys: &Keys, target: &Action) -> Option<String> {
-    let mut paths = Vec::new();
-    collect_shortcuts(&keys.normal, target, &mut Vec::new(), &mut paths);
-    paths
-        .into_iter()
-        .map(|path| (path.len(), path.join(" ")))
-        .min()
-        .map(|(_, sequence)| sequence)
-}
-
 pub(crate) fn shortcuts_for_action(keys: &Keys, target: &Action) -> Vec<String> {
     let tables = [
         ("Normal", &keys.normal),
