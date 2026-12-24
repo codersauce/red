@@ -132,7 +132,7 @@ use std::{
 #[cfg(test)]
 use crate::unicode_utils::grapheme_to_column_with_tabs;
 use crate::unicode_utils::{
-    char_prefix, char_slice, char_suffix, char_to_grapheme, display_width, display_width_with_tabs,
+    char_prefix, char_suffix, char_to_grapheme, display_width, display_width_with_tabs,
     grapheme_char_range, grapheme_len, grapheme_to_byte, grapheme_to_char, trim_line_ending,
     truncate_chars,
 };
@@ -220,7 +220,7 @@ use crate::{
         Notice, NotificationCenter, NotificationError, NotificationId, NotificationSource,
         NotificationTime, Severity,
     },
-    plugin::{self, PluginRegistry, RequestId, Runtime},
+    plugin::{self, CommandExecution, PluginRegistry, RequestId, Runtime},
     preferences::{PanelLayoutPreference, PickerFilterKind, PickerFilterSlot, PreferencesStore},
     session::{
         capture_session_disk_fingerprint, detect_disk_divergence, read_session_disk_contents,
@@ -239,8 +239,8 @@ use crate::{
         CopilotSignInModel, CopilotSignInPhase, DiagnosticInfo, FilePicker, HoverInfo,
         HoverInfoFormat, InlineAssistPopup, InlineAssistPopupState, InputPrompt, OverlayLayout,
         Picker, PickerItem, PickerItemLayout, PickerOptions, PickerPreview, PickerUpdate,
-        ScreenRect, StatuslineLayoutPanel, TutorialDemoKind, TutorialDemoPanel, WelcomePanel,
-        WhatsNewPanel,
+        ScreenRect, StatuslineLayoutPanel, TutorialDemoKind, TutorialDemoPanel, UnavailableNotice,
+        WelcomePanel, WhatsNewPanel,
     },
     undo::{
         AnchorAffinity, AppliedTextEdit, CursorSnapshot, EditOrigin, HistoryDirection, RevertEdit,
@@ -903,6 +903,17 @@ fn decode_substitute_replacement(input: &str) -> String {
         }
     }
     decoded
+}
+
+/// Characters of a rope line without its line ending, as [`trim_line_ending`] cuts it.
+fn line_text_len(line: ropey::RopeSlice<'_>) -> usize {
+    let mut length = line.len_chars();
+    for ending in ['\n', '\r'] {
+        if length > 0 && line.char(length - 1) == ending {
+            length -= 1;
+        }
+    }
+    length
 }
 
 fn substitute_replacement_with_line_ending<'a>(
@@ -5456,7 +5467,7 @@ impl Editor {
     ) -> Option<(usize, usize)> {
         let line = self.buffer_manager.get(window.buffer_index)?.get(buf_y)?;
         let display_col = self.config.editing_model.source_column(
-            line.trim_end_matches('\n'),
+            trim_line_ending(&line),
             buf_x,
             self.tab_stops_for_buffer_index(window.buffer_index),
         );
@@ -5917,16 +5928,12 @@ impl Editor {
             let contents = buffer.contents_snapshot();
             return contents
                 .get_line(y)
-                .map(|line| {
-                    let length = line.len_chars();
-                    let newline = line.get_char(length.saturating_sub(1)) == Some('\n');
-                    x.min(length.saturating_sub(usize::from(newline)))
-                })
+                .map(|line| x.min(line_text_len(line)))
                 .unwrap_or(x);
         }
         buffer
             .get(y)
-            .map(|line| grapheme_to_char(line.trim_end_matches('\n'), x))
+            .map(|line| grapheme_to_char(trim_line_ending(&line), x))
             .unwrap_or(x)
     }
 
@@ -5937,7 +5944,7 @@ impl Editor {
         }
         buffer
             .get(y)
-            .map(|line| char_to_grapheme(line.trim_end_matches('\n'), x))
+            .map(|line| char_to_grapheme(trim_line_ending(&line), x))
             .unwrap_or(x)
     }
 
@@ -5948,9 +5955,7 @@ impl Editor {
             let Some(line) = contents.get_line(y) else {
                 return x;
             };
-            let length = line.len_chars();
-            let newline = line.get_char(length.saturating_sub(1)) == Some('\n');
-            let length = length.saturating_sub(usize::from(newline));
+            let length = line_text_len(line);
             return if x > 0 && x < length && line.get_char(x).is_some_and(char::is_whitespace) {
                 x - 1
             } else {
@@ -5960,7 +5965,7 @@ impl Editor {
         let Some(line) = buffer.get(y) else {
             return x;
         };
-        let line = line.trim_end_matches('\n');
+        let line = trim_line_ending(&line);
         if x > 0
             && line
                 .graphemes(true)
@@ -5977,7 +5982,7 @@ impl Editor {
     #[allow(dead_code)]
     fn line_display_width(&self) -> usize {
         if let Some(line) = self.viewport_line(self.window().cy) {
-            let line = line.trim_end_matches('\n');
+            let line = trim_line_ending(&line);
             return self
                 .config
                 .editing_model
@@ -5990,17 +5995,10 @@ impl Editor {
         let buffer = self.current_buffer();
         if buffer.is_ascii() {
             let contents = buffer.contents_snapshot();
-            return contents
-                .get_line(n)
-                .map(|line| {
-                    let length = line.len_chars();
-                    let newline = line.get_char(length.saturating_sub(1)) == Some('\n');
-                    length.saturating_sub(usize::from(newline))
-                })
-                .unwrap_or_default();
+            return contents.get_line(n).map(line_text_len).unwrap_or_default();
         }
         if let Some(line) = buffer.get(n) {
-            let line = line.trim_end_matches('\n');
+            let line = trim_line_ending(&line);
             return grapheme_len(line);
         }
         0
@@ -6352,7 +6350,7 @@ impl Editor {
             + self
                 .config
                 .editing_model
-                .source_width(line.trim_end_matches('\n'), self.active_tab_stops())
+                .source_width(trim_line_ending(&line), self.active_tab_stops())
             + 5;
 
         // otherwise, clear the line
@@ -7430,7 +7428,7 @@ impl Editor {
 
     fn move_to_display_col_on_current_line(&mut self, display_col: usize) {
         if let Some(line) = self.current_line_contents() {
-            let line = line.trim_end_matches('\n');
+            let line = trim_line_ending(&line);
             self.window_mut().cx =
                 self.grapheme_for_cursor_goal(line, CursorGoal::DisplayCol(display_col));
         }
@@ -7461,8 +7459,7 @@ impl Editor {
     fn move_to_screen_line_first_non_blank(&mut self) {
         if !self.window().wrap {
             if let Some(line) = self.current_line_contents() {
-                self.window_mut().cx = line
-                    .trim_end_matches('\n')
+                self.window_mut().cx = trim_line_ending(&line)
                     .graphemes(true)
                     .position(|grapheme| !grapheme.chars().all(char::is_whitespace))
                     .unwrap_or(0);
@@ -7476,7 +7473,7 @@ impl Editor {
         let Some(line) = self.current_line_contents() else {
             return;
         };
-        let line = line.trim_end_matches('\n');
+        let line = trim_line_ending(&line);
         let target = line
             .graphemes(true)
             .enumerate()
@@ -7543,7 +7540,7 @@ impl Editor {
                 .and_then(|buffer| buffer.get(buffer_y))
                 .map(|line| {
                     self.config.editing_model.source_column(
-                        line.trim_end_matches('\n'),
+                        trim_line_ending(&line),
                         window.cx,
                         tab_width,
                     )
@@ -8399,7 +8396,7 @@ impl Editor {
         let anchor = buffer
             .get(range.start.line)
             .and_then(|line| {
-                let grapheme = char_to_grapheme(line.trim_end_matches('\n'), range.start.character);
+                let grapheme = char_to_grapheme(trim_line_ending(&line), range.start.character);
                 self.buffer_to_window_coords(window, grapheme, range.start.line)
             })
             .map(|(x, y)| {
@@ -10425,23 +10422,7 @@ impl Editor {
                         continue;
                     }
                     let history_key = Self::picker_history_key(&title, None);
-                    let preview_paths = items
-                        .iter()
-                        .filter_map(|item| match item.preview.as_ref() {
-                            Some(PickerPreview::Location { path, .. }) => Some(path.as_str()),
-                            _ => item.data.get("path").and_then(Value::as_str),
-                        })
-                        .collect::<HashSet<_>>();
-                    let preview_contents = self
-                        .buffer_manager
-                        .iter()
-                        .filter_map(|buffer| {
-                            let path = buffer.file.as_ref()?;
-                            preview_paths
-                                .contains(path.as_str())
-                                .then(|| (path.clone(), buffer.contents_snapshot()))
-                        })
-                        .collect();
+                    let preview_contents = self.open_buffer_previews(&items);
                     let reset_filters = owner == "project_search"
                         && options.actions.iter().any(|action| {
                             action.action == Picker::RESET_FILTERS_ACTION
@@ -10483,7 +10464,9 @@ impl Editor {
                     needs_render = true;
                 }
                 PluginRequest::UpdatePickerItems { id, items } => {
+                    let previews = self.open_buffer_previews(&items);
                     if let Some(dialog) = &mut self.current_dialog {
+                        dialog.update_picker(id, PickerUpdate::PreviewContents(previews));
                         dialog.update_picker(id, PickerUpdate::Items(items));
                     }
                     needs_render = true;
@@ -10627,7 +10610,7 @@ impl Editor {
                 }
                 PluginRequest::GetCursorDisplayColumn { request_id } => {
                     let display_col = if let Some(line) = self.current_line_contents() {
-                        let line = line.trim_end_matches('\n');
+                        let line = trim_line_ending(&line);
                         self.config.editing_model.source_column(
                             line,
                             self.window().cx,
@@ -10671,7 +10654,7 @@ impl Editor {
                 PluginRequest::SetCursorDisplayColumn { column, y } => {
                     // Convert display column to character index
                     if let Some(line) = self.viewport_line(y.saturating_sub(self.window().vtop)) {
-                        let line = line.trim_end_matches('\n');
+                        let line = trim_line_ending(&line);
                         self.window_mut().cx = self.config.editing_model.source_grapheme(
                             line,
                             column,
@@ -11267,7 +11250,7 @@ impl Editor {
                 }
                 PluginRequest::CharIndexToDisplayColumn { request_id, x, y } => {
                     let display_col = if let Some(line) = self.current_buffer().get(y) {
-                        let line = line.trim_end_matches('\n');
+                        let line = trim_line_ending(&line);
                         crate::unicode_utils::char_to_column(line, x)
                     } else {
                         x
@@ -11282,7 +11265,7 @@ impl Editor {
                     y,
                 } => {
                     let char_index = if let Some(line) = self.current_buffer().get(y) {
-                        let line = line.trim_end_matches('\n');
+                        let line = trim_line_ending(&line);
                         crate::unicode_utils::column_to_char(line, column)
                     } else {
                         column
@@ -16935,6 +16918,26 @@ impl Editor {
         })
     }
 
+    /// Current contents of the open buffers that picker items preview by path.
+    fn open_buffer_previews(&self, items: &[PickerItem]) -> HashMap<String, ropey::Rope> {
+        let paths = items
+            .iter()
+            .filter_map(|item| match item.preview.as_ref() {
+                Some(PickerPreview::Location { path, .. }) => Some(path.as_str()),
+                _ => item.data.get("path").and_then(Value::as_str),
+            })
+            .collect::<HashSet<_>>();
+        self.buffer_manager
+            .iter()
+            .filter_map(|buffer| {
+                let path = buffer.file.as_ref()?;
+                paths
+                    .contains(path.as_str())
+                    .then(|| (path.clone(), buffer.contents_snapshot()))
+            })
+            .collect()
+    }
+
     async fn release_current_dialog_callbacks(&mut self, runtime: &mut Runtime) {
         if self.theme_preview_base.is_some() {
             let restored = self.restore_theme_preview();
@@ -17625,17 +17628,7 @@ impl Editor {
 
     fn line_character_len(&self, line: usize) -> usize {
         let contents = self.current_buffer().contents_snapshot();
-        let Some(line) = contents.get_line(line) else {
-            return 0;
-        };
-        let mut length = line.len_chars();
-        if line.get_char(length.saturating_sub(1)) == Some('\n') {
-            length -= 1;
-        }
-        if line.get_char(length.saturating_sub(1)) == Some('\r') {
-            length -= 1;
-        }
-        length
+        contents.get_line(line).map_or(0, line_text_len)
     }
 
     fn line_end_motion_range(&self, count: u16) -> TextRange {
@@ -17878,7 +17871,7 @@ impl Editor {
     fn word_under_cursor(&self) -> Option<String> {
         let line_index = self.buffer_line();
         let line = self.current_buffer().get(line_index)?;
-        let line = line.trim_end_matches('\n');
+        let line = trim_line_ending(&line);
         let chars = line.chars().collect::<Vec<_>>();
         if chars.is_empty() {
             return None;
@@ -18686,8 +18679,7 @@ impl Editor {
             }
             Action::MoveToFirstLineChar => {
                 if let Some(line) = self.current_line_contents() {
-                    self.window_mut().cx = line
-                        .trim_end_matches('\n')
+                    self.window_mut().cx = trim_line_ending(&line)
                         .graphemes(true)
                         .position(|g| !g.chars().all(char::is_whitespace))
                         .unwrap_or(0);
@@ -18695,7 +18687,7 @@ impl Editor {
             }
             Action::MoveToLastLineChar => {
                 if let Some(line) = self.current_line_contents() {
-                    let line = line.trim_end_matches('\n');
+                    let line = trim_line_ending(&line);
                     let trailing = line
                         .graphemes(true)
                         .rev()
@@ -19239,6 +19231,11 @@ impl Editor {
                 }
                 self.render(buffer)?;
             }
+            Action::TransformSelection(_) | Action::ReplaceSelection(_)
+                if self.mode == Mode::VisualBlock && self.selection.is_some() =>
+            {
+                self.run_file_visual_action(action, buffer, runtime).await?;
+            }
             Action::TransformSelection(transform) => {
                 if self.transform_selection(*transform, None) {
                     self.notify_change(runtime).await?;
@@ -19258,7 +19255,7 @@ impl Editor {
                 let line = self.buffer_line();
 
                 let deleted = self.current_buffer().get(line).and_then(|line_content| {
-                    let line_content = line_content.trim_end_matches('\n');
+                    let line_content = trim_line_ending(&line_content);
                     line_content
                         .graphemes(true)
                         .nth(cx)
@@ -19870,7 +19867,7 @@ impl Editor {
 
                 if self.window().cx > 0 {
                     if let Some(line) = self.current_line_contents() {
-                        let line = line.trim_end_matches('\n');
+                        let line = trim_line_ending(&line);
                         let cursor = grapheme_to_char(line, self.window().cx);
                         let prefix = char_prefix(line, cursor);
                         let text = prefix.trim_end_matches([' ', '\t']);
@@ -19929,7 +19926,7 @@ impl Editor {
                 } else if self.buffer_line() > 0 {
                     let line_num = self.buffer_line();
                     let previous_line = self.current_buffer().get(line_num - 1).unwrap_or_default();
-                    let previous_line = previous_line.trim_end_matches('\n');
+                    let previous_line = trim_line_ending(&previous_line);
                     let previous_char_len = previous_line.chars().count();
                     let previous_grapheme_len = grapheme_len(previous_line);
 
@@ -20682,7 +20679,7 @@ impl Editor {
                         .current_buffer()
                         .get(target_line)
                         .map(|line| {
-                            let line = line.trim_end_matches('\n');
+                            let line = trim_line_ending(&line);
                             match location.column_encoding {
                                 plugin::LocationColumnEncoding::Utf8Byte => {
                                     crate::unicode_utils::byte_to_grapheme(line, location.column)
@@ -22008,6 +22005,8 @@ impl Editor {
                 | Action::ChangeSelection
                 | Action::InsertBlock
                 | Action::AppendBlock
+                | Action::Paste
+                | Action::PasteBefore
                     if self.mode == Mode::VisualBlock && self.selection.is_some() =>
                 {
                     self.run_file_visual_action(action, buffer, runtime).await?;
@@ -23531,7 +23530,7 @@ impl Editor {
 
                         for y in y0..=y1 {
                             if let Some(line) = self.current_buffer().get(y) {
-                                let line = line.trim_end_matches('\n');
+                                let line = trim_line_ending(&line);
                                 let line_len = grapheme_len(line);
                                 if min_x >= line_len {
                                     continue;
@@ -23631,9 +23630,6 @@ impl Editor {
                 lines.splice(y0..=y1, replacement);
                 TextPosition::new(y0, 0)
             }
-            Mode::VisualBlock => {
-                self.plan_blockwise_visual_paste(&mut lines, x0, y0, x1, y1, source)?
-            }
             _ => return None,
         };
 
@@ -23715,70 +23711,6 @@ impl Editor {
         }
     }
 
-    fn plan_blockwise_visual_paste(
-        &self,
-        lines: &mut Vec<String>,
-        x0: usize,
-        y0: usize,
-        x1: usize,
-        y1: usize,
-        source: &Content,
-    ) -> Option<TextPosition> {
-        let min_x = x0.min(x1);
-        let max_x = x0.max(x1);
-        let top_line = lines.get(y0)?.clone();
-        let top_start = grapheme_to_byte(&top_line, min_x.min(grapheme_len(&top_line)));
-        let top_end = grapheme_to_byte(&top_line, (max_x + 1).min(grapheme_len(&top_line)));
-        let top_prefix = top_line[..top_start].to_string();
-        let top_suffix = top_line[top_end..].to_string();
-
-        match source.kind {
-            ContentKind::Charwise if source.text.contains('\n') => {
-                for y in (y0 + 1)..=y1 {
-                    remove_grapheme_columns(lines, y, min_x, max_x);
-                }
-                let source_lines = source.text.split('\n').collect::<Vec<_>>();
-                let mut replacement = Vec::with_capacity(source_lines.len());
-                replacement.push(format!("{top_prefix}{}", source_lines[0]));
-                replacement.extend(
-                    source_lines[1..source_lines.len() - 1]
-                        .iter()
-                        .map(|line| (*line).to_string()),
-                );
-                replacement.push(format!(
-                    "{}{top_suffix}",
-                    source_lines[source_lines.len() - 1]
-                ));
-                lines.splice(y0..=y0, replacement);
-                Some(TextPosition::new(y0, top_prefix.chars().count()))
-            }
-            ContentKind::Charwise => {
-                for y in y0..=y1 {
-                    remove_grapheme_columns(lines, y, min_x, max_x);
-                    insert_at_grapheme_column(lines, y, min_x, &source.text);
-                }
-                Some(TextPosition::new(y0, min_x))
-            }
-            ContentKind::Linewise => {
-                for y in y0..=y1 {
-                    remove_grapheme_columns(lines, y, min_x, max_x);
-                }
-                let insertion = source.text.lines().map(str::to_string).collect::<Vec<_>>();
-                lines.splice((y1 + 1)..(y1 + 1), insertion);
-                Some(TextPosition::new(y1 + 1, 0))
-            }
-            ContentKind::Blockwise => {
-                for y in y0..=y1 {
-                    remove_grapheme_columns(lines, y, min_x, max_x);
-                }
-                for (offset, block_line) in source.text.lines().enumerate() {
-                    insert_at_grapheme_column(lines, y0 + offset, min_x, block_line);
-                }
-                Some(TextPosition::new(y0, min_x))
-            }
-        }
-    }
-
     fn paste(&mut self, content: &Content, before: bool) {
         let started_transaction = !self.transaction_active();
         if started_transaction {
@@ -23839,7 +23771,7 @@ impl Editor {
             }
 
             let current_line = self.current_buffer().get(y).unwrap_or_default();
-            let current_line = current_line.trim_end_matches('\n');
+            let current_line = trim_line_ending(&current_line);
             let mut new_line = current_line.to_string();
 
             // Extend the line with spaces if needed
@@ -25352,13 +25284,16 @@ impl Editor {
         runtime: &mut Runtime,
         command: &str,
     ) -> anyhow::Result<()> {
+        // The command may have asked for a picker or another dialog. Open it before the next
+        // key, which was typed for that dialog and must not run as an editor command.
+        self.service_background_before_next_input = true;
         if let Some(warning) = self
             .plugin_registry
             .quarantined_command_warning(runtime, command)
         {
-            self.set_routine_foreground_message(Severity::Warning, warning);
-            self.draw_commandline(render_buffer);
-            return Ok(());
+            return self
+                .show_unavailable_command(render_buffer, runtime, warning)
+                .await;
         }
         let document = self.current_buffer().id();
         match self
@@ -25380,7 +25315,19 @@ impl Editor {
                 }
                 self.rpc_commands.started(token);
             }
-            Ok(None) => return self.plugin_registry.execute(runtime, command).await,
+            Ok(None) => {
+                let execution = self
+                    .plugin_registry
+                    .execute_if_available(runtime, command)
+                    .await?;
+                if let CommandExecution::Unavailable { stopped } = execution {
+                    let reason =
+                        stopped.unwrap_or_else(|| self.missing_plugin_command_reason(command));
+                    return self
+                        .show_unavailable_command(render_buffer, runtime, reason)
+                        .await;
+                }
+            }
             // A refusal answers this keypress, so it must replace the foreground
             // "is starting" notice instead of queuing behind it until it expires.
             Err(error) => {
@@ -25389,6 +25336,41 @@ impl Editor {
             }
         }
         Ok(())
+    }
+
+    /// Explains a key binding whose command no plugin provides.
+    fn missing_plugin_command_reason(&self, command: &str) -> String {
+        let name = crate::command::split_invocation(command).0;
+        let mut disabled: Vec<_> = self.config.disabled_plugin_paths.keys().collect();
+        disabled.sort_unstable();
+        let cause = if self.config.plugins.is_empty() && !self.config_diagnostics.is_empty() {
+            "Red started without plugins because the configuration has an error; \
+             run :config-diagnostics to see it."
+                .to_string()
+        } else if disabled.is_empty() {
+            "No loaded plugin provides it.".to_string()
+        } else {
+            let disabled: Vec<_> = disabled.iter().map(|name| format!("`{name}`")).collect();
+            format!(
+                "No loaded plugin provides it. Disabled in the configuration: {}.",
+                disabled.join(", ")
+            )
+        };
+        format!("`{name}` is unavailable. {cause}")
+    }
+
+    /// Reports a command that cannot run and keeps the keys typed for its interface out of the
+    /// document until the notice is closed.
+    async fn show_unavailable_command(
+        &mut self,
+        render_buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+        reason: String,
+    ) -> anyhow::Result<()> {
+        self.set_routine_foreground_message(Severity::Warning, reason.clone());
+        self.release_current_dialog_callbacks(runtime).await;
+        self.current_dialog = Some(Box::new(UnavailableNotice::new(self, reason)));
+        self.render(render_buffer)
     }
 
     async fn service_rpc_host_requests(
@@ -26836,17 +26818,6 @@ impl Editor {
                     )
                 })
                 .collect::<Vec<_>>(),
-            Mode::VisualBlock => (y0..=y1)
-                .map(|line| {
-                    let line_len = self.length_for_line(line);
-                    let start = x0.min(x1).min(line_len);
-                    let end = x0.max(x1).saturating_add(1).min(line_len);
-                    TextRange::new(
-                        TextPosition::new(line, self.grapheme_to_char_on_line(start, line)),
-                        TextPosition::new(line, self.grapheme_to_char_on_line(end, line)),
-                    )
-                })
-                .collect::<Vec<_>>(),
             Mode::Visual => {
                 if replacement.is_some() {
                     (y0..=y1)
@@ -26869,7 +26840,10 @@ impl Editor {
                     vec![TextRange::new(start, end)]
                 }
             }
-            Mode::Normal | Mode::Insert | Mode::Command | Mode::Search => return false,
+            // Vimlet edits a block by its display columns; see `run_file_visual_action`.
+            Mode::VisualBlock | Mode::Normal | Mode::Insert | Mode::Command | Mode::Search => {
+                return false
+            }
         };
 
         let edits = ranges
@@ -27082,8 +27056,7 @@ impl Editor {
 
     fn move_to_first_non_blank_on_current_line(&mut self) {
         if let Some(line) = self.current_line_contents() {
-            self.window_mut().cx = line
-                .trim_end_matches('\n')
+            self.window_mut().cx = trim_line_ending(&line)
                 .graphemes(true)
                 .position(|grapheme| !grapheme.chars().all(char::is_whitespace))
                 .unwrap_or(0);
@@ -28408,25 +28381,7 @@ impl Editor {
                 }
                 Some(text)
             }
-            Mode::VisualBlock => {
-                let mut text = String::new();
-                let min_x = std::cmp::min(x0, x1);
-                let max_x = std::cmp::max(x0, x1);
-
-                for y in y0..=y1 {
-                    if let Some(line) = self.current_buffer().get(y) {
-                        let line = line.trim_end_matches('\n');
-                        let line_len = grapheme_len(line);
-                        if min_x <= line_len {
-                            let start = self.grapheme_to_char_on_line(min_x, y);
-                            let end = self.grapheme_to_char_on_line((max_x + 1).min(line_len), y);
-                            text.push_str(char_slice(line, start, end));
-                        }
-                        text.push('\n');
-                    }
-                }
-                Some(text)
-            }
+            Mode::VisualBlock => self.visual_block_text(),
             Mode::Visual => {
                 let start = TextPosition::new(y0, self.grapheme_to_char_on_line(x0, y0));
                 let end = self.visual_selection_end_position(x1, y1);
@@ -28503,7 +28458,7 @@ impl Editor {
 
         let buffer_line = self.buffer_line();
         let line = self.current_line_contents().unwrap_or_default();
-        let line = line.trim_end_matches('\n');
+        let line = trim_line_ending(&line);
         let display_col = self.config.editing_model.source_column(
             line,
             self.window().cx,
@@ -29914,19 +29869,6 @@ fn insert_at_grapheme_column(lines: &mut Vec<String>, y: usize, x: usize, text: 
     lines[y].insert_str(byte, text);
 }
 
-fn remove_grapheme_columns(lines: &mut [String], y: usize, min_x: usize, max_x: usize) {
-    let Some(line) = lines.get_mut(y) else {
-        return;
-    };
-    let line_len = grapheme_len(line);
-    if min_x >= line_len {
-        return;
-    }
-    let start = grapheme_to_byte(line, min_x);
-    let end = grapheme_to_byte(line, (max_x + 1).min(line_len));
-    line.replace_range(start..end, "");
-}
-
 fn transform_text_position_after_edit(
     position: TextPosition,
     range: TextRange,
@@ -29990,11 +29932,7 @@ impl BufferStateSnapshot {
         let cursor_y = self.cursor.y.min(buffer.last_navigable_line());
         let cursor_x = buffer
             .get(cursor_y)
-            .map(|line| {
-                self.cursor
-                    .x
-                    .min(line.trim_end_matches('\n').chars().count())
-            })
+            .map(|line| self.cursor.x.min(trim_line_ending(&line).chars().count()))
             .unwrap_or(0);
         buffer.vtop = viewport_top;
         buffer.pos = (cursor_x, cursor_y.saturating_sub(viewport_top));
@@ -41313,6 +41251,101 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
         assert_eq!(text_x, content_col + 8, "got:\n{all}");
     }
 
+    #[tokio::test]
+    async fn visual_block_highlights_the_display_columns_that_it_edits() {
+        // Four-cell tabs and a two-cell character. `#` marks a highlighted cell and `C` the
+        // cursor, which is painted over the highlight.
+        for (original, keys, highlight, edited) in [
+            (
+                "\tword\nabcdefgh\nijklmno\n",
+                "vj",
+                ["####....", "C###....", "........"],
+                "word\nefgh\nijklmno\n",
+            ),
+            (
+                "abcdefgh\n\tword\nijklmno\n",
+                "jvk",
+                ["C###....", "####....", "........"],
+                "efgh\nword\nijklmno\n",
+            ),
+            (
+                "ab\n\tword\nabcdefgh\n",
+                "vjj",
+                ["#.......", "#.......", "C......."],
+                "b\n   word\nbcdefgh\n",
+            ),
+            (
+                "a日cd\nabcdefgh\nijklmno\n",
+                "lvj",
+                [".##.....", ".C#.....", "........"],
+                "acd\nadefgh\nijklmno\n",
+            ),
+        ] {
+            let mut config: Config =
+                toml::from_str(include_str!("../default_config.toml")).unwrap();
+            config.lsp.servers.clear();
+            let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
+            let buffer = Buffer::new(None, original.to_string());
+            let mut editor =
+                Editor::with_size(lsp, 40, 8, config, Theme::default(), vec![buffer]).unwrap();
+            editor.test_disable_terminal_output();
+            for key in keys.chars() {
+                let modifiers = if key == 'v' {
+                    KeyModifiers::CONTROL
+                } else {
+                    KeyModifiers::NONE
+                };
+                let event = Event::Key(KeyEvent::new(KeyCode::Char(key), modifiers));
+                editor.test_execute_event(event).await.unwrap();
+            }
+
+            let start = editor.plugin_viewport_layout_payload()["content_start"]
+                .as_u64()
+                .unwrap() as usize;
+            let selection = editor
+                .theme
+                .selected_style(
+                    &editor.theme.style,
+                    &editor.theme.editor_selection_style(),
+                    crate::theme::SelectionForegroundPriority::Selection,
+                )
+                .bg;
+            let cursor = editor.render_cursor_position();
+            for (y, expected) in highlight.into_iter().enumerate() {
+                let row: String = (start..start + expected.len())
+                    .map(|x| {
+                        if cursor == Some((x, y)) {
+                            'C'
+                        } else if editor.test_render_cell_bg(x, y).unwrap() == selection {
+                            '#'
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect();
+                assert_eq!(row, expected, "row {y} of {original:?} after {keys}");
+            }
+
+            for (key, expected) in [('d', edited), ('u', original)] {
+                let event = Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+                editor.test_execute_event(event).await.unwrap();
+                assert_eq!(editor.current_buffer().contents(), expected, "{keys}{key}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn visual_block_text_follows_the_display_columns() {
+        let mut editor = test_editor(40, 8);
+        *editor.current_buffer_mut() = Buffer::new(None, "\tword\nabcdefgh\n".to_string());
+        editor.mode = Mode::VisualBlock;
+        editor.selection_start = Some(Point::new(0, 0));
+        editor.window_mut().cy = 1;
+        editor.update_selection();
+
+        assert_eq!(editor.selected_text().as_deref(), Some("\t\nabcd\n"));
+    }
+
     #[test]
     fn selection_highlight_follows_break_indent_on_wrapped_rows() {
         let config = Config::default();
@@ -41536,12 +41569,12 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
                     let source = editor.current_buffer().get(line);
                     let expected_reverse = source
                         .as_deref()
-                        .map(|text| char_to_grapheme(text.trim_end_matches('\n'), column))
+                        .map(|text| char_to_grapheme(trim_line_ending(text), column))
                         .unwrap_or(column);
                     let expected_search = source
                         .as_deref()
                         .map(|text| {
-                            let text = text.trim_end_matches('\n');
+                            let text = trim_line_ending(text);
                             if column > 0
                                 && text.graphemes(true).nth(column).is_some_and(|grapheme| {
                                     grapheme.chars().all(char::is_whitespace)
@@ -41584,7 +41617,7 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
                 let expected = editor
                     .current_buffer()
                     .get(line)
-                    .map(|text| grapheme_len(text.trim_end_matches('\n')))
+                    .map(|text| grapheme_len(trim_line_ending(&text)))
                     .unwrap_or_default();
                 assert_eq!(
                     editor.benchmark_line_boundary(line, /*last_cell*/ false),
@@ -41644,7 +41677,7 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
                         .unwrap_or(column);
                     let character = source
                         .as_deref()
-                        .map(|text| grapheme_to_char(text.trim_end_matches('\n'), column))
+                        .map(|text| grapheme_to_char(trim_line_ending(text), column))
                         .unwrap_or(column);
                     let expected_lsp = source
                         .as_deref()
@@ -41703,7 +41736,7 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
                     editor.test_set_viewport_cursor(line, column, /*cy*/ 0);
                     let character = source
                         .as_deref()
-                        .map(|text| grapheme_to_char(text.trim_end_matches('\n'), column))
+                        .map(|text| grapheme_to_char(trim_line_ending(text), column))
                         .unwrap_or(column);
                     let expected_symbol = source
                         .as_deref()
@@ -41787,7 +41820,7 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
                     editor.test_set_viewport_cursor(line, column, /*cy*/ 0);
                     let end_character = source
                         .as_deref()
-                        .map(|text| grapheme_to_char(text.trim_end_matches('\n'), column))
+                        .map(|text| grapheme_to_char(trim_line_ending(text), column))
                         .unwrap_or(column);
                     for first_non_blank in [false, true] {
                         let start_character = if first_non_blank {
@@ -50596,6 +50629,43 @@ end)
                 .reserved_top_height(after.window_id.unwrap()),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_plugin_command_opens_its_picker_before_the_next_key() {
+        drain_plugin_requests();
+        let mut editor = test_editor(80, 12);
+        let mut buffer = RenderBuffer::new(80, 12, &Style::default());
+        let mut runtime = Runtime::new();
+        let source = r#"
+local red = require("red")
+red.command { name = "Choose", run = function()
+    red.ui.open_picker("Choose", red.array(), {}, { selected = function() end })
+end }
+"#;
+        runtime
+            .load_plugin_at("choose", "init.lua", source)
+            .await
+            .unwrap();
+
+        let command = Action::PluginCommand("Choose".to_string());
+        editor
+            .execute(&command, &mut buffer, &mut runtime)
+            .await
+            .unwrap();
+
+        // The event loop reads this before it handles a key that arrived in the same batch.
+        assert!(std::mem::take(
+            &mut editor.service_background_before_next_input
+        ));
+        editor
+            .service_background(&mut buffer, &mut runtime)
+            .await
+            .unwrap();
+        assert!(editor
+            .current_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.picker_handle().is_some()));
     }
 
     #[tokio::test]

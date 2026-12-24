@@ -9,7 +9,8 @@ pub(super) use targets::syntax_target;
 
 use crate::editing::RopeText;
 
-use super::{Action, Editor, Mode, RenderBuffer, Runtime, TabStops};
+use super::{Action, CaseTransform, Editor, Mode, RenderBuffer, Runtime, TabStops};
+use std::ops::Range;
 use vimlet::{
     Binding, ByteOffset, Command, DocumentVersion, DocumentView, EditTarget, EditingState,
     HostOperation, HostOutcome, HostResult, Input, Key, OperationKind, Operator, Session, Shape,
@@ -107,6 +108,37 @@ impl Editor {
         view
     }
 
+    /// The half-open display columns that an edit of the active Visual Block covers in every row.
+    pub(super) fn visual_block_columns(&self) -> Option<Range<usize>> {
+        self.with_visual_block(|_, resolver, selection| resolver.block_columns(selection))
+    }
+
+    /// The text of the active Visual Block, one line per row.
+    pub(super) fn visual_block_text(&self) -> Option<String> {
+        self.with_visual_block(|rope, resolver, selection| {
+            let mut text = String::new();
+            for range in resolver.block_range(selection).ranges {
+                text.extend(rope.byte_slice(range.start.0..range.end.0).chunks());
+                text.push('\n');
+            }
+            text
+        })
+    }
+
+    fn with_visual_block<T>(
+        &self,
+        read: impl FnOnce(&RopeText, vimlet::MotionResolver<'_>, vimlet::Selection) -> T,
+    ) -> Option<T> {
+        let rope = RopeText(self.current_buffer().contents_snapshot());
+        let geometry = FileGeometry(self.active_tab_stops().clone());
+        let view = self.file_view(&rope, &geometry);
+        let selection = view
+            .selection
+            .filter(|selection| matches!(selection.shape, Shape::Block { .. }))?;
+        let resolver = vimlet::MotionResolver::from_view(view);
+        Some(read(&rope, resolver, selection))
+    }
+
     pub(super) fn run_file_visual_action<'a>(
         &'a mut self,
         action: &Action,
@@ -116,10 +148,18 @@ impl Editor {
         let (key, command) = match action {
             Action::InsertBlock => ('I', vimlet::Action::BlockInsert { append: false }),
             Action::AppendBlock => ('A', vimlet::Action::BlockInsert { append: true }),
+            Action::Paste => ('p', vimlet::Action::Paste { before: false }),
+            Action::PasteBefore => ('P', vimlet::Action::Paste { before: true }),
+            Action::ReplaceSelection(character) => ('r', vimlet::Action::ReplaceChar(*character)),
             _ => {
                 let (key, operator) = match action {
                     Action::Yank => ('y', Operator::Yank),
                     Action::ChangeSelection => ('c', Operator::Change),
+                    Action::TransformSelection(CaseTransform::Lower) => ('u', Operator::Lowercase),
+                    Action::TransformSelection(CaseTransform::Upper) => ('U', Operator::Uppercase),
+                    Action::TransformSelection(CaseTransform::Toggle) => {
+                        ('~', Operator::ToggleCase)
+                    }
                     _ => ('d', Operator::Delete),
                 };
                 (

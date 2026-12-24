@@ -150,6 +150,10 @@ pub(super) fn surfaces(theme: &Theme, width: usize) -> Vec<(&'static str, Box<dy
             Box::new(Info::for_view(view, (4, 4), "some information".into())),
         ),
         (
+            "unavailable command",
+            Box::new(UnavailableNotice::new(&view, "Example is unavailable.")),
+        ),
+        (
             "hover",
             Box::new(HoverInfo::for_view(
                 anchored(),

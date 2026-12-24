@@ -139,6 +139,17 @@ impl RecordingLsp {
         }));
     }
 
+    pub fn fail_last(&self, message: &str) {
+        let request = self.last_request.lock().unwrap().clone().unwrap();
+        self.responses.lock().unwrap().push_back((
+            InboundMessage::RequestError {
+                id: request.id,
+                error: red::lsp::LspError::ServerError(message.to_string()),
+            },
+            Some(request.method),
+        ));
+    }
+
     pub fn restart(&self) {
         self.instance.fetch_add(1, Ordering::SeqCst);
     }
@@ -440,7 +451,16 @@ impl LspClient for RecordingLsp {
 
     async fn document_symbols(&mut self, file: &str) -> Result<i64, LspError> {
         self.record(LspEvent::DocumentSymbols(file.to_string()));
-        Ok(42)
+        if self.capabilities.is_none() {
+            return Ok(42);
+        }
+        // Left pending until the test calls `reply_to_last` or `fail_last`.
+        let uri = red::buffer::Buffer::new(Some(file.to_string()), String::new()).uri();
+        let params = serde_json::json!({ "textDocument": { "uri": uri.unwrap() } });
+        let request = red::lsp::Request::new("textDocument/documentSymbol", params);
+        let id = request.id;
+        *self.last_request.lock().unwrap() = Some(request);
+        Ok(id)
     }
 
     async fn code_action(

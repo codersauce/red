@@ -126,8 +126,17 @@ end
 
 function M.document_symbols()
     M.begin_symbol_flow()
+    -- Open the picker before the request: the reply can take a while, and keys typed in the
+    -- meantime are meant as its filter.
+    local handle = red.ui.open_picker("Document Symbols", red.array(), {
+        placeholder = "Filter document symbols",
+        status = "Loading document symbols",
+        busy = true,
+        item_layout = "label_first",
+    }, { selected = M.open_symbol_selection, cancelled = M.symbol_picker_cancelled })
     local request_id = red.lsp.document_symbols(M.show_document_symbols)
     local current = util.copy(red.state)
+    current.picker = handle
     current.request = request_id
     M.save_state(current)
 end
@@ -274,36 +283,31 @@ function M.show_document_symbols(result, request_id)
     end
     current.request = -1
     M.save_state(current)
+    local handle = current.picker
+    if not util.present(handle) then
+        return
+    end
     if not result.ok then
-        M.cancel_symbol_batch()
+        M.finish_symbol_flow()
+        red.ui.close_picker(handle)
         red.ui.message("Document symbols unavailable: " .. result.error)
         return
     end
     local count = #result.symbols
     if count == 0 then
+        M.finish_symbol_flow()
+        red.ui.close_picker(handle)
         red.ui.warn("No document symbols found")
         return
     end
     if count <= 64 and result.total <= count then
         local items = M.symbol_items(result.symbols, false)
-        local handle = red.ui.open_picker("Document Symbols", items, {
-            placeholder = "Filter document symbols",
-            status = #items .. " symbols",
-            item_layout = "label_first",
-        }, { selected = M.open_symbol_selection, cancelled = M.symbol_picker_cancelled })
-        local current = util.copy(red.state)
-        current.picker = handle
-        M.save_state(current)
+        red.ui.update_picker_items(handle, items)
+        red.ui.update_picker_status(handle, #items .. " symbols")
+        red.ui.update_picker_busy(handle, false)
         return
     end
-    local handle = red.ui.open_picker("Document Symbols", red.array(), {
-        placeholder = "Filter document symbols",
-        status = "Loading 0/" .. count .. " symbols",
-        item_layout = "label_first",
-    }, { selected = M.open_symbol_selection, cancelled = M.symbol_picker_cancelled })
-    local current = util.copy(red.state)
-    current.picker = handle
-    M.save_state(current)
+    red.ui.update_picker_status(handle, "Loading 0/" .. count .. " symbols")
     M.start_symbol_batch(
         util.slice(result.symbols, 0, M.max_batch_records()),
         false,
@@ -472,9 +476,7 @@ function M.symbol_batch_timeout(_, event)
         status = status .. ")"
     end
     red.ui.update_picker_status(handle, status)
-    if kind == "references" or kind == "symbols" and workspace_only then
-        red.ui.update_picker_busy(handle, false)
-    end
+    red.ui.update_picker_busy(handle, false)
     M.clear_symbol_batch()
 end
 

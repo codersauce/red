@@ -1,7 +1,9 @@
 //! Data passed between picker or composer producers, UI surfaces and their callbacks.
 
+use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -129,6 +131,8 @@ pub enum PickerPresentation {
 #[derive(Debug, Clone)]
 pub enum PickerUpdate {
     Items(Vec<PickerItem>),
+    /// Unsaved contents of open files, which location previews show instead of the files on disk.
+    PreviewContents(HashMap<String, Rope>),
     Query(String),
     Selection(String),
     Status(Option<String>),

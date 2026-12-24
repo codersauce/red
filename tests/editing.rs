@@ -16,7 +16,7 @@ use red::{
     clipboard::MemoryClipboardProvider,
     color::Color,
     config::{Config, KeyAction, LanguageConfig, MatchitLanguageConfig},
-    editor::{Action, Content, Editor, Mode, SearchDirection},
+    editor::{Action, CaseTransform, Content, Editor, Mode, SearchDirection},
     lsp::LspClient,
     notification::{MessageAction, Notice, NotificationSource, Severity},
     plugin::{
@@ -2695,6 +2695,50 @@ async fn gv_in_visual_mode_exchanges_current_and_previous_areas() {
 }
 
 #[tokio::test]
+async fn visual_block_actions_edit_display_columns_without_their_default_keys() {
+    let original = "\tword\nabcdefgh\nijklmno\n";
+    for (action, expected) in [
+        (Action::Paste, "iword\niefgh\nijklmno\n"),
+        (Action::PasteBefore, "iword\niefgh\nijklmno\n"),
+        (
+            Action::TransformSelection(CaseTransform::Upper),
+            "\tword\nABCDefgh\nijklmno\n",
+        ),
+        (
+            Action::ReplaceSelection('#'),
+            "####word\n####efgh\nijklmno\n",
+        ),
+    ] {
+        let mut harness = EditorHarness::with_config(
+            Buffer::new(None, original.to_string()),
+            default_key_config(),
+        );
+        type_normal_keys(&mut harness, "jjylkk").await;
+        harness
+            .execute_action(Action::EnterMode(Mode::VisualBlock))
+            .await
+            .unwrap();
+        harness.execute_action(Action::MoveDown).await.unwrap();
+
+        harness.execute_action(action.clone()).await.unwrap();
+        harness.assert_buffer_contents(expected);
+
+        if action == Action::Paste {
+            // The register holds exactly the replaced block, so pasting it adds nothing else.
+            harness
+                .execute_action(Action::EnterMode(Mode::Normal))
+                .await
+                .unwrap();
+            type_normal_keys(&mut harness, "0P").await;
+            harness.assert_buffer_contents("\tiword\nabcdiefgh\nijklmno\n");
+            type_normal_keys(&mut harness, "u").await;
+        }
+        type_normal_keys(&mut harness, "u").await;
+        harness.assert_buffer_contents(original);
+    }
+}
+
+#[tokio::test]
 async fn gv_restores_line_and_block_modes_after_session_recovery() {
     for mode in [Mode::VisualLine, Mode::VisualBlock] {
         let contents = "one\ntwo\nthree";
@@ -3087,6 +3131,39 @@ async fn substitute_does_not_match_the_carriage_return_in_crlf_buffers() {
     harness.assert_buffer_contents("abX\r\ndeX\r\n");
     harness.execute_action(Action::Undo).await.unwrap();
     harness.assert_buffer_contents("abc\r\ndef\r\n");
+}
+
+#[tokio::test]
+async fn normal_mode_edits_stop_before_a_carriage_return() {
+    // An ASCII buffer measures lines without decoding them, so check both paths.
+    for (first, last) in [("ab", "ef"), ("áb", "éf")] {
+        for (keys, edited, column) in [
+            ("j$", "cd", 1),
+            ("j$x", "c", 0),
+            ("jllx", "c", 0),
+            ("j$X", "d", 0),
+            ("j$~", "cD", 1),
+            ("j$rZ", "cZ", 1),
+            ("j$i!", "c!d", 2),
+        ] {
+            let original = format!("{first}\r\ncd\r\n{last}\r\n");
+            let mut harness =
+                EditorHarness::with_config(Buffer::new(None, original), default_key_config());
+
+            type_normal_keys(&mut harness, keys).await;
+
+            assert_eq!(
+                harness.buffer_contents(),
+                format!("{first}\r\n{edited}\r\n{last}\r\n"),
+                "text after {keys}"
+            );
+            assert_eq!(
+                harness.cursor_position(),
+                (column, 1),
+                "cursor after {keys}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
