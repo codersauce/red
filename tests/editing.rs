@@ -14394,6 +14394,21 @@ async fn selected_registers_work_in_macros_and_survive_a_restart() {
     restored.editor.restore_session_snapshot(&snapshot).unwrap();
     type_register_keys(&mut restored, "gg\"Ayy\"aP").await;
     restored.assert_buffer_contents("two\none\none\ntwo\none\ntwo\nthree\n");
+
+    // Naming the unnamed register is the same as a plain paste.
+    let mut restored = register_harness("one\ntwo\none\ntwo\nthree\n");
+    restored.editor.restore_session_snapshot(&snapshot).unwrap();
+    type_register_keys(&mut restored, "gg\"\"P").await;
+    restored.assert_buffer_contents("two\none\ntwo\none\ntwo\nthree\n");
+
+    let mut config = default_key_config();
+    config.clipboard.sync_on_paste = true;
+    let mut harness = EditorHarness::with_config(Buffer::new(None, "one\n".into()), config);
+    harness
+        .editor
+        .test_set_clipboard(Box::new(MemoryClipboardProvider::with_text("synced ")));
+    type_register_keys(&mut harness, "\"\"P").await;
+    harness.assert_buffer_contents("synced one\n");
 }
 
 #[tokio::test]

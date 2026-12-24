@@ -85,6 +85,14 @@ impl FileVim {
         self.register.is_some()
     }
 
+    /// The prefix names a register other than the unnamed one, which a paste must borrow.
+    pub(super) fn borrows_register(&self) -> bool {
+        self.register
+            .as_ref()
+            .and_then(|selected| selected.name)
+            .is_some_and(|name| name != DEFAULT_REGISTER)
+    }
+
     pub(in crate::editor) fn forget_register(&mut self) {
         self.register = None;
     }

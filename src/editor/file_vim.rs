@@ -313,7 +313,7 @@ impl Editor {
             }
             RegisterUse::Cancel => return Ok(()),
         }
-        if command.paste && !self.file_vim.register_pending() {
+        if command.paste && !self.file_vim.borrows_register() {
             self.refresh_default_register_from_system_clipboard().await;
             if let Some(content) = self.registers.get(&super::DEFAULT_REGISTER) {
                 let register = vim_register(content);
