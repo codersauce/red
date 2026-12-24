@@ -16,6 +16,7 @@ use std::{
 
 use super::display_layout::LineSegment;
 use crate::{
+    mermaid::MermaidDrawing,
     theme::{Style, Theme, ThemeStyleSpec},
     unicode_utils::{display_width, truncate_display_width},
 };
@@ -449,6 +450,18 @@ impl super::Editor {
         window
             .markdown_mermaid
             .unwrap_or(self.config.markdown_mermaid.unwrap_or(true))
+    }
+
+    /// How conversations draw Mermaid. They have no toggle of their own.
+    pub(super) fn conversation_mermaid(&self) -> MermaidDrawing {
+        match (
+            self.config.markdown_mermaid.unwrap_or(true),
+            self.config.window_borders_ascii,
+        ) {
+            (false, _) => MermaidDrawing::Off,
+            (true, false) => MermaidDrawing::Unicode,
+            (true, true) => MermaidDrawing::Ascii,
+        }
     }
 
     pub(super) fn toggle_markdown_mermaid(&mut self) {

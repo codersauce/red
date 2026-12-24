@@ -1,6 +1,6 @@
 //! Width-aware Markdown rendering for source-backed text panels.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use unicode_segmentation::UnicodeSegmentation;
@@ -13,6 +13,7 @@ use super::text_link::{
 use crate::{
     highlighter::Highlighter,
     highlighter::StyleInfo,
+    mermaid::{self, MermaidDrawing},
     theme::{DiffPalette, Style, Theme},
     unicode_utils::display_width,
 };
@@ -64,6 +65,8 @@ pub(crate) struct RenderedTextLine {
     pub(crate) spans: Vec<RenderedTextSpan>,
     pub(crate) break_after: RenderedTextLineBreak,
     pub(crate) selection: TextPanelLineSelection,
+    /// What copying gives instead of the visible text. All rows of one drawing share it.
+    pub(crate) copy_source: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,6 +96,7 @@ impl RenderedTextLine {
             }],
             break_after: RenderedTextLineBreak::Hard,
             selection: TextPanelLineSelection::Semantic,
+            copy_source: None,
         }
     }
 
@@ -107,6 +111,7 @@ impl RenderedTextLine {
             }],
             break_after: RenderedTextLineBreak::Hard,
             selection: TextPanelLineSelection::Chrome,
+            copy_source: None,
         }
     }
 
@@ -192,6 +197,10 @@ struct MarkdownRenderer<'a> {
     items: Vec<ItemState>,
     quote_depth: usize,
     code: Option<(String, String)>,
+    mermaid: MermaidDrawing,
+    /// The current code block has its closing fence.
+    code_closed: bool,
+    diagrams: usize,
     code_block_chrome: CodeBlockChrome,
     table: Option<TableState>,
     highlighter: Option<&'a mut Highlighter>,
@@ -214,6 +223,9 @@ impl<'a> MarkdownRenderer<'a> {
             items: Vec::new(),
             quote_depth: 0,
             code: None,
+            mermaid: MermaidDrawing::Off,
+            code_closed: false,
+            diagrams: 0,
             code_block_chrome,
             table: None,
             highlighter,
@@ -226,7 +238,10 @@ impl<'a> MarkdownRenderer<'a> {
         options.insert(Options::ENABLE_TASKLISTS);
         options.insert(Options::ENABLE_STRIKETHROUGH);
 
-        for event in Parser::new_ext(text, options) {
+        for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+            if matches!(event, Event::Start(Tag::CodeBlock(_))) {
+                self.code_closed = has_closing_fence(&text[range]);
+            }
             self.event(event);
         }
         self.flush_current();
@@ -262,6 +277,7 @@ impl<'a> MarkdownRenderer<'a> {
                     spans: prefix,
                     break_after: RenderedTextLineBreak::Hard,
                     selection: TextPanelLineSelection::Chrome,
+                    copy_source: None,
                 };
                 push_chrome_span(
                     &mut line.spans,
@@ -409,8 +425,6 @@ impl<'a> MarkdownRenderer<'a> {
                 let Some((language, code)) = self.code.take() else {
                     return;
                 };
-                let code_lines =
-                    highlighted_code_lines(&language, &code, self.highlighter.as_deref_mut());
                 let (_, continuation) = self.take_prefixes();
                 let mut code_prefix = continuation.clone();
                 if self.code_block_chrome == CodeBlockChrome::Framed {
@@ -420,6 +434,13 @@ impl<'a> MarkdownRenderer<'a> {
                         TextPanelSpanStyle::Muted,
                     );
                 }
+                let diagram = self.diagram_lines(&language, &code, &code_prefix);
+                let code_lines = if let Some(lines) = diagram {
+                    self.lines.extend(lines);
+                    Vec::new()
+                } else {
+                    highlighted_code_lines(&language, &code, self.highlighter.as_deref_mut())
+                };
                 for spans in code_lines {
                     let semantic_blank = spans.iter().all(|span| span.text.is_empty());
                     let first_line = self.lines.len();
@@ -497,6 +518,47 @@ impl<'a> MarkdownRenderer<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Rows for a complete Mermaid block, or `None` if it stays as source.
+    fn diagram_lines(
+        &mut self,
+        language: &str,
+        code: &str,
+        prefix: &[RenderedTextSpan],
+    ) -> Option<Vec<RenderedTextLine>> {
+        let ascii = match self.mermaid {
+            MermaidDrawing::Off => return None,
+            MermaidDrawing::Unicode => false,
+            MermaidDrawing::Ascii => true,
+        };
+        if !self.code_closed
+            || !mermaid::is_mermaid(language)
+            || self.diagrams == mermaid::MAX_DIAGRAMS
+        {
+            return None;
+        }
+        self.diagrams += 1;
+        let width = self.width.saturating_sub(spans_width(prefix));
+        let diagram = mermaid::Source::new(code)?.text(width, ascii).ok()?;
+        let source: Arc<str> = code.trim_end_matches('\n').into();
+        let rows = diagram.lines.iter().map(|text| {
+            let mut spans = prefix.to_vec();
+            for (part, text) in mermaid::parts(text, ascii && !diagram.listed) {
+                let style = match part {
+                    mermaid::Part::Label => TextPanelSpanStyle::Agent,
+                    mermaid::Part::Border | mermaid::Part::Arrow => TextPanelSpanStyle::Muted,
+                };
+                push_span(&mut spans, text.to_string(), style);
+            }
+            RenderedTextLine {
+                spans,
+                break_after: RenderedTextLineBreak::Hard,
+                selection: TextPanelLineSelection::Semantic,
+                copy_source: Some(Arc::clone(&source)),
+            }
+        });
+        Some(rows.collect())
     }
 
     fn current_style(&self) -> TextPanelSpanStyle {
@@ -614,6 +676,7 @@ impl<'a> MarkdownRenderer<'a> {
             spans: Vec::new(),
             break_after: RenderedTextLineBreak::Hard,
             selection: TextPanelLineSelection::Semantic,
+            copy_source: None,
         });
     }
 }
@@ -677,6 +740,36 @@ fn linkified_spans(
 
 pub(crate) fn render_markdown_lines(text: &str, width: usize) -> Vec<RenderedTextLine> {
     render_markdown_lines_with_highlighter(text, width, None)
+}
+
+/// Markdown of a conversation, with complete Mermaid blocks as diagrams.
+pub(crate) fn render_conversation_markdown_lines(
+    text: &str,
+    width: usize,
+    mermaid: MermaidDrawing,
+) -> Vec<RenderedTextLine> {
+    if width == 0 || text.is_empty() {
+        return Vec::new();
+    }
+    let mut renderer = MarkdownRenderer::new(width, None, CodeBlockChrome::Framed);
+    renderer.mermaid = mermaid;
+    renderer.render(text)
+}
+
+/// Whether a code block ends with its closing fence. While a reply is streaming, the
+/// parser ends an open block at the end of the text.
+fn has_closing_fence(block: &str) -> bool {
+    let Some(marker) = block.chars().next().filter(|ch| matches!(ch, '`' | '~')) else {
+        return false;
+    };
+    let opening = block.chars().take_while(|ch| *ch == marker).count();
+    let mut lines = block.trim_end().lines();
+    lines.next();
+    lines.next_back().is_some_and(|line| {
+        // The block can be inside a quote.
+        let line = line.trim_start_matches([' ', '\t', '>']);
+        line.len() >= opening && line.chars().all(|ch| ch == marker)
+    })
 }
 
 pub(crate) fn render_markdown_lines_with_highlighter(
@@ -1033,6 +1126,7 @@ pub(crate) fn wrap_spans(
             selection: line_selection(&spans),
             spans,
             break_after: RenderedTextLineBreak::Hard,
+            copy_source: None,
         }];
     }
 
@@ -1068,6 +1162,7 @@ pub(crate) fn wrap_spans(
                     RenderedTextLineBreak::Soft
                 },
                 selection,
+                copy_source: None,
             });
             prefix = fit_prefix(continuation_prefix, width.saturating_sub(1));
             content_width = 0;
@@ -1113,6 +1208,7 @@ pub(crate) fn wrap_spans(
                         spans: prefix,
                         break_after: RenderedTextLineBreak::Soft,
                         selection,
+                        copy_source: None,
                     });
                     prefix = fit_prefix(continuation_prefix, width.saturating_sub(1));
                     content_width = 0;
@@ -1150,6 +1246,7 @@ pub(crate) fn wrap_spans(
         spans: prefix,
         break_after: RenderedTextLineBreak::Hard,
         selection,
+        copy_source: None,
     });
     lines
 }
@@ -1177,6 +1274,7 @@ fn wrap_verbatim(
                     spans: current,
                     break_after: RenderedTextLineBreak::Soft,
                     selection,
+                    copy_source: None,
                 });
                 current = fit_prefix(continuation_prefix, width.saturating_sub(1));
                 content_width = 0;
@@ -1213,6 +1311,7 @@ fn wrap_verbatim(
         spans: current,
         break_after: RenderedTextLineBreak::Hard,
         selection,
+        copy_source: None,
     });
     lines
 }
@@ -1332,6 +1431,7 @@ fn render_table(
         spans: separator,
         break_after: RenderedTextLineBreak::Hard,
         selection: TextPanelLineSelection::Chrome,
+        copy_source: None,
     });
     for row in &table.rows {
         push_table_row(
@@ -1432,6 +1532,7 @@ fn push_table_row(
             spans: output,
             break_after: RenderedTextLineBreak::Hard,
             selection,
+            copy_source: None,
         });
     }
 }
@@ -1505,6 +1606,7 @@ fn render_table_records(
                 spans: separator,
                 break_after: RenderedTextLineBreak::Hard,
                 selection: TextPanelLineSelection::Chrome,
+                copy_source: None,
             });
         }
     }
@@ -1838,6 +1940,55 @@ mod tests {
                 })
         }));
         assert_fits(&lines, 44);
+    }
+
+    #[test]
+    fn a_conversation_draws_only_complete_mermaid_blocks() {
+        let open = "Look:\n\n```mermaid\nflowchart TD\n  A[Start] --> B[End]\n";
+        let draw = |text: &str, width| {
+            render_conversation_markdown_lines(text, width, MermaidDrawing::Unicode)
+        };
+        for partial in [open.to_string(), format!("{open}``")] {
+            let output = plain(&draw(&partial, 40)).join("\n");
+            assert!(output.contains("flowchart TD"), "{output}");
+        }
+        for complete in [
+            format!("{open}```"),
+            format!("{open}```\n\nDone."),
+            open.replace("```", "~~~~") + "~~~~",
+            format!("> {}\n> ```", open[7..].trim_end().replace('\n', "\n> ")),
+            format!("1. {}\n   ```", open[7..].trim_end().replace('\n', "\n   ")),
+        ] {
+            let lines = draw(&complete, 40);
+            let output = plain(&lines).join("\n");
+            assert!(output.contains("│ Start │"), "{output}");
+            assert!(output.contains("┌─ mermaid"), "{output}");
+            assert!(!output.contains("flowchart TD"), "{output}");
+            let sources: Vec<_> = lines
+                .iter()
+                .filter_map(|line| line.copy_source.as_ref())
+                .collect();
+            assert_eq!(&*sources[0].clone(), "flowchart TD\n  A[Start] --> B[End]");
+            assert!(sources.iter().all(|source| Arc::ptr_eq(source, sources[0])));
+        }
+        let complete = format!("{open}```");
+        for width in 1..30 {
+            assert_fits(&draw(&complete, width), width);
+        }
+        let ascii = render_conversation_markdown_lines(&complete, 40, MermaidDrawing::Ascii);
+        assert!(plain(&ascii).join("\n").contains("| Start |"));
+        for source in [
+            render_conversation_markdown_lines(&complete, 40, MermaidDrawing::Off),
+            render_markdown_lines(&complete, 40),
+            draw("```mermaid\nnot a diagram\n```", 40),
+        ] {
+            assert!(source.iter().all(|line| line.copy_source.is_none()));
+            assert!(plain(&source).join("\n").contains(if source.len() == 3 {
+                "not a"
+            } else {
+                "A[Start]"
+            }));
+        }
     }
 
     #[test]

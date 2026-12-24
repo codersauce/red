@@ -247,18 +247,28 @@ flowchart TD
 ```
 ````
 
-Flowcharts, sequence diagrams, class diagrams, and state diagrams use Unicode
-box drawing. Pie charts are rows of bars. Set `window_borders_ascii = true`
-for ASCII frames. A diagram wider than the window is cropped, and a muted
-`→ wider than window` line marks that. If the diagram cannot be parsed, the
-fence stays on screen with one muted `mermaid: could not render:` line.
+Red draws flowcharts, sequence, class, state, entity relationship, block, C4
+and architecture diagrams, Gantt charts, Git graphs, mind maps, timelines,
+user journeys, pie charts and XY charts. Other Mermaid diagrams stay as
+source. Set `window_borders_ascii = true` for ASCII frames.
 
-Red lays out at most 64 Mermaid diagrams per document. Fences above 8 KiB
-or 128 source lines stay as source. Examples inside a larger code fence
-also stay literal.
+A diagram never gets wider than the window. If a left-to-right flowchart
+doesn't fit, Red draws it from top to bottom. If a diagram still doesn't fit,
+Red lists its contents as text, and a muted `→ wider than window, shown as a
+list` line says so. If the diagram cannot be drawn, the fence stays on screen
+with one muted `mermaid: could not render:` line.
+
+Red lays out at most 64 Mermaid diagrams per document. Diagrams above 8 KiB
+or 128 lines, and diagrams with too many crossing connections, stay as
+source. Examples inside a larger code fence also stay literal.
 
 `:markdown-mermaid` toggles diagrams in the current split. Set
 `markdown_mermaid = false` to keep every fence as source.
+
+The agent's conversation draws Mermaid blocks too, as soon as a block is
+complete. Copying rows of a diagram gives its Mermaid source. A selection
+inside a single row copies the visible text, for example one label.
+`markdown_mermaid = false` also applies here.
 
 ## Frontmatter
 
