@@ -1471,6 +1471,7 @@ impl Editor {
         self.paint_agent_preview(buffer)?;
 
         self.refresh_transcript_jump_keys();
+        self.panel_manager.set_mermaid(self.conversation_mermaid());
         let mut active_panel_dividers = Vec::with_capacity(3);
         if let Some(super::DividerDrag {
             target: super::DividerResizeTarget::Panel { id, .. },

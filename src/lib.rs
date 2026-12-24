@@ -61,6 +61,7 @@ pub mod lsp;
 pub mod markdown_fence;
 pub mod markdown_outline;
 pub mod matchit;
+mod mermaid;
 pub mod notification;
 pub mod onboarding;
 mod perf;

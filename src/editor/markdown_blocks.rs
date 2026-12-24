@@ -16,6 +16,7 @@ use std::{
 
 use super::display_layout::LineSegment;
 use crate::{
+    mermaid::{Budget, MermaidDrawing},
     theme::{Style, Theme, ThemeStyleSpec},
     unicode_utils::{display_width, truncate_display_width},
 };
@@ -331,6 +332,7 @@ pub(super) fn layout_blocks(
     let mut specs: Vec<_> = specs.iter().collect();
     specs.sort_by_key(|spec| (spec.lines.start, spec.lines.end));
     let mut occupied_until = 0usize;
+    let budget = Budget::default();
     for spec in specs {
         if spec.lines.start < occupied_until
             || spec.lines.start >= spec.lines.end
@@ -339,7 +341,7 @@ pub(super) fn layout_blocks(
             continue;
         }
         let rendered = if let Some(region) = spec.mermaid.as_ref() {
-            Some(mermaid::render(region, width, ascii))
+            Some(mermaid::render(region, width, ascii, &budget))
         } else if let Some(pairs) = spec.frontmatter.as_ref() {
             Some(frontmatter::render(pairs, width, ascii))
         } else {
@@ -449,6 +451,18 @@ impl super::Editor {
         window
             .markdown_mermaid
             .unwrap_or(self.config.markdown_mermaid.unwrap_or(true))
+    }
+
+    /// How conversations draw Mermaid. They have no toggle of their own.
+    pub(super) fn conversation_mermaid(&self) -> MermaidDrawing {
+        match (
+            self.config.markdown_mermaid.unwrap_or(true),
+            self.config.window_borders_ascii,
+        ) {
+            (false, _) => MermaidDrawing::Off,
+            (true, false) => MermaidDrawing::Unicode,
+            (true, true) => MermaidDrawing::Ascii,
+        }
     }
 
     pub(super) fn toggle_markdown_mermaid(&mut self) {

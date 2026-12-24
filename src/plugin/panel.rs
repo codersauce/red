@@ -27,15 +27,16 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::TreePanelModel;
 use crate::ui::markdown::{
-    render_code_lines, render_markdown_lines, wrap_plain_text, RenderedTextLine,
-    RenderedTextLineBreak, RenderedTextSpan, TextPanelLineSelection, TextPanelSpanSelection,
-    TextPanelSpanStyle,
+    render_code_lines, render_conversation_markdown_lines, render_markdown_lines, wrap_plain_text,
+    RenderedTextLine, RenderedTextLineBreak, RenderedTextSpan, TextPanelLineSelection,
+    TextPanelSpanSelection, TextPanelSpanStyle,
 };
 use crate::ui::text_link::{TextPanelLink, TextPanelLinkTarget};
 use crate::{
     buffer::BufferId,
     color::{blend_color, Color},
     highlighter::{Highlighter, StyleInfo},
+    mermaid::{Budget, MermaidDrawing},
     text_layout::{LayoutOptions, TextLayout},
     theme::{
         SelectionForegroundPriority, Style, SurfaceCardColors, SurfaceCardPalette, SurfacePalette,
@@ -627,6 +628,7 @@ pub struct TextPanel {
     last_focused_region: TextPanelFocusRegion,
     temporary_context: Option<TextPanelContext>,
     picker_memory: HashMap<String, TextPanelPickerMemory>,
+    mermaid: MermaidDrawing,
     layout_cache: RefCell<Option<(usize, Arc<TextPanelLayout>)>>,
     search_cache: RefCell<Option<TextPanelSearchCache>>,
 }
@@ -839,6 +841,7 @@ struct TextPanelLayoutLine {
     break_after: RenderedTextLineBreak,
     selectable: bool,
     chrome_only: bool,
+    copy_source: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1211,6 +1214,7 @@ impl TextPanel {
             picker_memory: HashMap::new(),
             layout_cache: RefCell::new(None),
             search_cache: RefCell::new(None),
+            mermaid: MermaidDrawing::Off,
         }
     }
 
@@ -1817,6 +1821,7 @@ impl TextPanel {
         let mut lines: Vec<RenderedTextLine> = Vec::new();
         let mut prompt_cards = Vec::new();
         let mut searchable_rows = Vec::new();
+        let budget = Budget::default();
         for (block_index, block) in self.blocks.iter().enumerate() {
             let block_start = lines.len();
             if matches!(
@@ -1851,7 +1856,7 @@ impl TextPanel {
                         wrap_plain_text(&block.text, content_width, text_style)
                     }
                     TextPanelBlockFormat::Markdown => {
-                        render_markdown_lines(&block.text, content_width)
+                        self.markdown_lines(&block.text, content_width, &budget)
                     }
                     TextPanelBlockFormat::Code(_) => render_code_lines(
                         &block.text,
@@ -1924,7 +1929,9 @@ impl TextPanel {
                 } else {
                     match &block.format {
                         TextPanelBlockFormat::Plain => wrap_plain_text(&block.text, width, style),
-                        TextPanelBlockFormat::Markdown => render_markdown_lines(&block.text, width),
+                        TextPanelBlockFormat::Markdown => {
+                            self.markdown_lines(&block.text, width, &budget)
+                        }
                         TextPanelBlockFormat::Code(_) => render_code_lines(
                             &block.text,
                             width,
@@ -2048,6 +2055,7 @@ impl TextPanelLayout {
                     break_after: line.break_after,
                     selectable,
                     chrome_only,
+                    copy_source: line.copy_source.clone(),
                 }
             })
             .collect();
@@ -2242,14 +2250,27 @@ impl TextPanelLayout {
         let Some((end_row, _, _)) = self.position(end) else {
             return String::new();
         };
+        // Part of a single row is its visible text, such as one label of a diagram.
+        let sources = linewise || start_row != end_row;
+        let source_of = |row: usize| self.lines[row].copy_source.as_ref().filter(|_| sources);
         let mut output = String::new();
         for row in start_row..=end_row {
+            let source = source_of(row);
+            if let (true, Some(source)) = (row > start_row, source) {
+                if source_of(row - 1).is_some_and(|previous| Arc::ptr_eq(previous, source)) {
+                    continue;
+                }
+            }
             if row > start_row && !self.lines[row - 1].chrome_only {
                 match self.lines[row - 1].break_after {
                     RenderedTextLineBreak::Soft => {}
                     RenderedTextLineBreak::SoftSpace => {}
                     RenderedTextLineBreak::Hard => output.push('\n'),
                 }
+            }
+            if let Some(source) = source {
+                output.push_str(source);
+                continue;
             }
             let line = &self.lines[row];
             let mut wrote_selected_cell = false;
@@ -2272,6 +2293,18 @@ impl TextPanelLayout {
 }
 
 impl TextPanel {
+    fn markdown_lines(&self, text: &str, width: usize, budget: &Budget) -> Vec<RenderedTextLine> {
+        render_conversation_markdown_lines(text, width, self.mermaid, budget)
+    }
+
+    fn set_mermaid(&mut self, mermaid: MermaidDrawing) {
+        if self.mermaid != mermaid {
+            self.mermaid = mermaid;
+            self.layout_cache.replace(None);
+            self.search_cache.replace(None);
+        }
+    }
+
     fn refresh_block_styles(&mut self, mut highlighter: Option<&mut Highlighter>) {
         self.block_styles = self
             .blocks
@@ -3310,6 +3343,7 @@ pub struct PanelManager {
     animation_state: Vec<(String, u8, u64)>,
     notice: Option<notice::ShownNotice>,
     transcript_jump_keys: TranscriptJumpKeys,
+    mermaid: MermaidDrawing,
     /// The mouse button went down on an overlay and has not been released.
     transcript_overlay_pressed: bool,
     pending_restore: HashMap<String, PendingPanelRestore>,
@@ -3319,6 +3353,16 @@ pub struct PanelManager {
 }
 
 impl PanelManager {
+    /// Sets how conversations show Mermaid blocks.
+    pub(crate) fn set_mermaid(&mut self, mermaid: MermaidDrawing) {
+        if self.mermaid != mermaid {
+            self.mermaid = mermaid;
+            for panel in self.text_panels.values_mut() {
+                panel.set_mermaid(mermaid);
+            }
+        }
+    }
+
     pub(crate) fn set_presentation(&mut self, presentation: PanelPresentation) {
         if self.presentation == presentation {
             return;
@@ -3652,8 +3696,9 @@ impl PanelManager {
             .insert(id.clone(), (config.side, config.width));
         self.remember_panel_size(&id, config.side, config.width);
         self.panels.remove(&id);
-        self.text_panels
-            .insert(id.clone(), TextPanel::new(id.clone(), config));
+        let mut panel = TextPanel::new(id.clone(), config);
+        panel.mermaid = self.mermaid;
+        self.text_panels.insert(id.clone(), panel);
         if !self.z_order.contains(&id) {
             self.z_order.push(id);
         }
@@ -8154,6 +8199,7 @@ fn render_prompt_rails(
 fn user_padded(line: RenderedTextLine) -> RenderedTextLine {
     let break_after = line.break_after;
     let selection = line.selection;
+    let copy_source = line.copy_source;
     let mut spans = vec![RenderedTextSpan {
         text: "  ".to_string(),
         style: TextPanelSpanStyle::User,
@@ -8166,6 +8212,7 @@ fn user_padded(line: RenderedTextLine) -> RenderedTextLine {
         spans,
         break_after,
         selection,
+        copy_source,
     }
 }
 
@@ -9867,6 +9914,7 @@ mod tests {
             ],
             break_after: RenderedTextLineBreak::Hard,
             selection: TextPanelLineSelection::Semantic,
+            copy_source: None,
         };
         let mut buffer = RenderBuffer::new(2, 1, &theme.style);
         let palette = text_panel_palette(&theme, &PanelConfig::default());
@@ -9929,6 +9977,7 @@ mod tests {
             ],
             break_after: RenderedTextLineBreak::Hard,
             selection: TextPanelLineSelection::Semantic,
+            copy_source: None,
         };
         let mut normal = RenderBuffer::new(3, 1, &theme.style);
         let mut selected = RenderBuffer::new(3, 1, &theme.style);
@@ -13361,6 +13410,51 @@ mod tests {
             stream: true,
         }));
         assert!(!Arc::ptr_eq(&appended, &panel.layout(40)));
+    }
+
+    #[test]
+    fn copying_a_mermaid_diagram_gives_its_source_once() {
+        let mut manager = PanelManager::default();
+        manager.set_mermaid(MermaidDrawing::Unicode);
+        manager.create_text_panel("agent".to_string(), PanelConfig::default());
+        let panel = manager.text_panels.get_mut("agent").unwrap();
+        let source = "flowchart TD\n  A[Start] --> B[End]";
+        panel.blocks = vec![TextPanelBlock {
+            id: "answer".to_string(),
+            kind: TextPanelBlockKind::Agent,
+            format: TextPanelBlockFormat::Markdown,
+            text: format!("Before.\n\n```mermaid\n{source}\n```\n\nAfter."),
+        }];
+        let layout = panel.layout(60);
+        let row = |text: &str| {
+            let row = layout.lines.iter().position(|line| {
+                line.cells
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>()
+                    .contains(text)
+            });
+            layout.lines[row.unwrap()].first
+        };
+        let (start, end, after) = (row("Start"), row("End"), row("After"));
+
+        assert_eq!(
+            layout.selected_text(start, start, true),
+            format!("{source}\n")
+        );
+        assert_eq!(layout.selected_text(start, end, false), source);
+        assert_eq!(layout.selected_text(start + 2, start + 6, false), "Start");
+        let from_inside = layout.selected_text(end, after + 5, false);
+        assert!(from_inside.starts_with(source), "{from_inside}");
+        assert!(from_inside.ends_with("\nAfter."), "{from_inside}");
+        let all = layout.selected_text(0, layout.len, false);
+        assert!(all.contains("Before."), "{all}");
+        assert_eq!(all.matches(source).count(), 1, "{all}");
+        assert!(!all.contains('┌'), "{all}");
+
+        manager.set_mermaid(MermaidDrawing::Off);
+        let layout = manager.text_panels["agent"].layout(60);
+        assert!(layout.lines.iter().all(|line| line.copy_source.is_none()));
     }
 
     #[test]

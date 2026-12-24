@@ -158,7 +158,15 @@ unicode-segmentation = "1.12.0"
 unicode-width = "0.2"
 uuid = { version = "1.12.0", features = ["v4", "v5"] }
 clap_complete = "4.6.9"
-mmdflux = { version = "=2.6.1", default-features = false }
+# Only common kinds of diagrams, to keep the binary small. docs/MARKDOWN.md lists them.
+# Don't add layout-elk or layout-mermaid-legacy: their license is EPL-2.0.
+merman = { version = "=0.13.1", default-features = false, features = [
+    "ascii",
+    "core-diagrams",
+    "diagram-git-graph",
+    "diagram-journey",
+    "diagram-timeline",
+] }
 vimlet = "0.2.2"
 
 [dev-dependencies]
