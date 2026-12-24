@@ -79,6 +79,8 @@ pub(super) struct TerminalPane {
     pub(super) owned: bool,
     /// When control last changed hands.
     pub(super) handoff: Option<Instant>,
+    /// The user came to answer a question, so returning control takes them back.
+    pub(super) answering: bool,
     pub(super) painted_title: Option<Title>,
     /// Says how the command ended, in place of its exit code.
     ending: Option<String>,
@@ -121,6 +123,7 @@ impl TerminalPane {
             agent: None,
             owned: false,
             handoff: None,
+            answering: false,
             painted_title: None,
             ending: None,
             session,
@@ -265,7 +268,7 @@ impl Editor {
                     return Some(Some(KeyAction::Single(Action::ToggleTerminal)));
                 }
                 if self.terminals.pane(id)?.session.is_read_only() {
-                    return Some(self.read_only_key(&name.unwrap_or_default()));
+                    return Some(self.read_only_key(key, &name.unwrap_or_default()));
                 }
                 self.terminals.pane_mut(id)?.session.send_key(key);
                 Some(None)
@@ -275,8 +278,17 @@ impl Editor {
     }
 
     /// Nothing can be typed into the agent's commands, so keys read the output instead.
-    fn read_only_key(&mut self, name: &str) -> Option<KeyAction> {
-        if matches!(name, "i" | "a" | "I" | "A" | "Enter") {
+    /// Where the user could take control, typing says how.
+    fn read_only_key(&mut self, key: &KeyEvent, name: &str) -> Option<KeyAction> {
+        let types = matches!(
+            key.code,
+            KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Tab
+        ) && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        if matches!(name, "i" | "a" | "I" | "A" | "Enter")
+            || types && self.active_terminal_control().is_some()
+        {
             self.explain_read_only();
             return Some(KeyAction::Single(Action::Refresh));
         }
@@ -293,7 +305,7 @@ impl Editor {
     fn explain_read_only(&mut self) {
         let message = if self.active_terminal_control().is_some() {
             let (prefix, _) = self.terminal_prefix();
-            format!("The agent has control · {prefix} Enter takes it")
+            format!("The agent has control · {prefix} Enter takes it · {prefix} [ copies output")
         } else {
             "The agent runs this command · Move, search and yank its output".to_string()
         };
@@ -392,15 +404,11 @@ impl Editor {
 
     /// Keys for a terminal that can change hands.
     fn add_control_keys(&self, keys: &mut HashMap<String, KeyAction>) {
-        let Some(yours) = self.active_terminal_control() else {
-            return;
-        };
-        let mut add = |key: &str, action| {
-            keys.insert(key.to_string(), KeyAction::Single(action));
-        };
-        add("Enter", Action::ToggleTerminalControl);
-        if yours {
-            add("S", Action::ShareTerminalControl);
+        if self.active_terminal_control().is_some() {
+            keys.insert(
+                "Enter".to_string(),
+                KeyAction::Single(Action::ToggleTerminalControl),
+            );
         }
     }
 
@@ -689,7 +697,7 @@ impl Editor {
         self.resume_terminal(screen, runtime).await
     }
 
-    fn leave_terminal(&mut self) {
+    pub(super) fn leave_terminal(&mut self) {
         let is_terminal = |editor: &Self, target: &FocusTarget| match target {
             FocusTarget::Panel(_) => false,
             FocusTarget::Window(id) => editor
@@ -859,7 +867,7 @@ impl Editor {
     }
 
     /// Drops the frozen copy in the current buffer. Returns whether there was one.
-    fn thaw(&mut self, id: BufferId) -> bool {
+    pub(super) fn thaw(&mut self, id: BufferId) -> bool {
         let frozen = self
             .terminals
             .pane_mut(id)

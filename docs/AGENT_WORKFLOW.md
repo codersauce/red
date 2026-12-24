@@ -752,12 +752,14 @@ Open the terminal with Alt-t. Its title says who has control:
 | Key in the terminal | Action |
 | --- | --- |
 | Ctrl-w Enter | Take control to type, or return it |
-| Ctrl-w S | Return control and let the agent read what happened |
+| Ctrl-w [ | Freeze the output to search and copy it |
 
-The title has the same actions as buttons. While you have control, the agent
-cannot read or stop the terminal. Returning control does not show it what you
-did, but it can see output that the program prints afterwards. When a command
-asks a question, its title says **Needs you**.
+The title has the same action as a button. While you have control, the agent
+cannot stop the terminal, but it can see everything on it. Use a terminal of
+your own for anything it should not see.
+
+When a command asks a question, its title says **Needs you**. Alt-t then opens
+it with you in control, and Ctrl-w Enter takes you back to where you were.
 
 **Changes** above a reply lists editor writes and their save status at the
 time of the edit. Select a file to open its first changed line or the heading

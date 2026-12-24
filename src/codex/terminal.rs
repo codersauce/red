@@ -366,17 +366,18 @@ impl Gate {
                 Decision::Run => {}
                 Decision::Refuse(reason) => anyhow::bail!(reason),
                 Decision::Ask(reason) => {
-                    let place = if self.settings.is_unconfined() {
-                        "It runs without a sandbox."
+                    let sandbox = if self.settings.is_unconfined() {
+                        "without a sandbox"
                     } else {
-                        "It runs in Codex's sandbox."
+                        "in Codex's sandbox"
                     };
-                    let directory = directory.as_deref().unwrap_or(".");
+                    let place = tools::place(directory.as_deref());
                     let message = format!(
-                        "Allow this command once in a terminal you can watch?\n{reason} {place}\nCommand {command:?}\nDirectory {directory:?}"
+                        "Let Codex run this once in a terminal you can watch?\n{reason} It runs {place}, {sandbox}."
                     );
                     let answer = dispatch(EditorToolCall::ApproveNative {
                         message,
+                        command: Some(command.clone()),
                         lasting: false,
                     })
                     .await?;

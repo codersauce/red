@@ -40,6 +40,14 @@ pub(crate) fn check_command(command: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where a command runs, for the user. The directory comes from the agent, so it is quoted.
+pub(crate) fn place(directory: Option<&str>) -> String {
+    match directory {
+        None | Some("." | "") => "in the project folder".to_string(),
+        Some(directory) => format!("in {directory:?}"),
+    }
+}
+
 /// The result of a command the user did not allow.
 pub(crate) fn declined() -> Value {
     json!({

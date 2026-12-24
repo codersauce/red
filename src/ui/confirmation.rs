@@ -1,7 +1,10 @@
 //! Compact, reusable confirmation dialog: Accept/Cancel, or a short list of choices.
 
 use crate::ui::SurfaceSource;
-use std::time::{Duration, Instant};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use serde::Deserialize;
@@ -225,9 +228,15 @@ impl ConfirmationLayout {
         buffer: &mut RenderBuffer,
         theme: &Theme,
         message: &str,
+        emphasis: Option<&Range<usize>>,
         extra: &[Vec<ConfirmationSegment>],
         scroll: usize,
     ) {
+        let strong = Style {
+            fg: theme.ui_style.popup_title.fg.or(theme.ui_style.dialog.fg),
+            bold: true,
+            ..Style::default()
+        };
         let surface = theme
             .ui_style
             .dialog
@@ -237,11 +246,19 @@ impl ConfirmationLayout {
             let index = scroll + offset;
             let y = self.body.y + offset;
             if let Some(row) = layout.get(index) {
+                let is_strong = emphasis.is_some_and(|range| {
+                    row.source.start < range.end && range.start < row.source.end
+                });
+                let style = if is_strong {
+                    strong.with_bg(surface.bg)
+                } else {
+                    surface.clone()
+                };
                 buffer.set_text(
                     self.body.x,
                     y,
                     &truncate_display_width(&row.text, self.body.width),
-                    &surface,
+                    &style,
                 );
             } else if let Some(row) = extra.get(index - layout.len()) {
                 let mut x = self.body.x;
@@ -269,6 +286,8 @@ pub(super) fn choice_controls() -> [UiAction; 2] {
 pub struct Confirmation {
     layout: ConfirmationLayout,
     message: String,
+    /// Graphemes of the message that stand out, such as a command.
+    emphasis: Option<Range<usize>>,
     rows: Vec<Vec<ConfirmationSegment>>,
     selected: usize,
     target: ConfirmationTarget,
@@ -439,6 +458,7 @@ impl Confirmation {
                 &footer,
             ),
             message,
+            emphasis: None,
             rows,
             selected,
             target,
@@ -454,6 +474,13 @@ impl Confirmation {
     #[must_use]
     pub(crate) fn destructive(mut self) -> Self {
         self.destructive = true;
+        self
+    }
+
+    /// Sets a part of the message apart, given in graphemes.
+    #[must_use]
+    pub(crate) fn with_emphasis(mut self, range: Option<Range<usize>>) -> Self {
+        self.emphasis = range;
         self
     }
 
@@ -587,8 +614,14 @@ impl Component for Confirmation {
             (!matches!(self.target, ConfirmationTarget::Prompt(_))).then_some(self.selected),
             self.destructive.then_some(0),
         );
-        self.layout
-            .draw_body(buffer, &self.theme, &self.message, &self.rows, self.scroll);
+        self.layout.draw_body(
+            buffer,
+            &self.theme,
+            &self.message,
+            self.emphasis.as_ref(),
+            &self.rows,
+            self.scroll,
+        );
         Ok(())
     }
 
@@ -1007,6 +1040,36 @@ mod tests {
 
         confirmation.handle_event(&key(KeyCode::Down));
         assert_eq!(confirmation.scroll, 1);
+    }
+
+    #[test]
+    fn a_command_stands_out_on_every_row_it_wraps_to() {
+        let view = SurfaceView::test_terminal(44, 16);
+        let command = "$ cargo test --workspace --all-features -- --nocapture";
+        let message = format!("Run this?\n\n{command}\n\nWithout a sandbox.");
+        let start = "Run this?\n\n".len();
+        let dialog = Confirmation::new_choices(
+            &view,
+            "Agent approval",
+            message,
+            vec![
+                ConfirmationChoice::new("Decline", Some('n'), Action::Refresh),
+                ConfirmationChoice::new("Allow", None, Action::Refresh),
+            ],
+            0,
+            0,
+        )
+        .with_emphasis(Some(start..start + command.len()));
+        let mut buffer = RenderBuffer::new(44, 16, &Style::default());
+        dialog.draw(&mut buffer).unwrap();
+        let body = &dialog.layout.body;
+        let bold: String = (body.y..body.y + body.height)
+            .flat_map(|y| &buffer.cells[y * 44 + body.x..y * 44 + body.x + body.width])
+            .filter(|cell| cell.style.bold)
+            .map(|cell| cell.c)
+            .collect();
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join("");
+        assert_eq!(words(&bold), words(command));
     }
 
     #[test]

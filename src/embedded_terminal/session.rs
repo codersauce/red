@@ -43,12 +43,6 @@ const MAX_RENDER_HOLD: Duration = Duration::from_millis(200);
 /// A background job can keep the PTY open after the shell exits.
 const EXIT_DRAIN: Duration = Duration::from_millis(100);
 const HANGUP_GRACE: Duration = Duration::from_millis(500);
-/// After control is returned or the size changes, programs repaint what they had. That
-/// can include what the user typed, so the agent does not get to see it.
-const REPAINT_SETTLE: Duration = Duration::from_millis(300);
-/// Stands in the agent's view for a stretch the user kept to themselves.
-const WITHHELD: &str =
-    "[The user took control here. What happened until they returned it is not shown.]";
 
 const DEFAULT_FOREGROUND: Color = Color::Rgb {
     r: 0xd0,
@@ -138,21 +132,6 @@ impl Process {
     }
 }
 
-/// What the agent may read once the user has had control of its terminal. A separate
-/// screen gets only the bytes it may see, so nothing else can come back through a
-/// scroll, a resize or a program that restores its screen.
-struct AgentView {
-    /// Text from before the last stretch the user had control.
-    before: String,
-    /// What arrived since. While `held`, only sharing can reveal it.
-    after: Box<TerminalSession>,
-    held: bool,
-    /// Output until then is dropped.
-    settled: Option<Instant>,
-    /// The program the user worked in still fills the screen and can repaint it.
-    in_full_screen: bool,
-}
-
 pub struct TerminalSession {
     /// Editor futures must be `Send`, although the editor never changes threads.
     /// `Fragile` upholds that by panicking if the engine is used from another one.
@@ -163,9 +142,6 @@ pub struct TerminalSession {
     /// Keys, pastes and the mouse do not reach the program. It still gets answers to
     /// its own questions about the terminal, which many programs wait for.
     read_only: bool,
-    /// `None` while the agent may read everything.
-    agent_view: Option<AgentView>,
-    scrollback_lines: usize,
 
     title: String,
     /// Percentage from the program's own progress reports.
@@ -219,8 +195,6 @@ impl TerminalSession {
             default_colors: (DEFAULT_FOREGROUND, DEFAULT_BACKGROUND),
             process: None,
             read_only: true,
-            agent_view: None,
-            scrollback_lines: options.scrollback_lines,
             title: String::new(),
             progress: None,
             size,
@@ -314,71 +288,18 @@ impl TerminalSession {
         }
     }
 
-    /// Lets the user type into a program the agent started. Until control is returned,
-    /// the agent can read only what was there before.
+    /// Lets the user type into a program the agent started.
     pub fn take_control(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.process.is_some() && self.exited.is_none(),
             "the program is not running"
         );
-        if self.read_only {
-            self.agent_view = Some(AgentView {
-                before: self.agent_text()?.trim_end_matches('\n').to_string(),
-                after: Box::new(self.blank()?),
-                held: true,
-                settled: None,
-                in_full_screen: false,
-            });
-            self.read_only = false;
-        }
+        self.read_only = false;
         Ok(())
     }
 
-    /// Gives control back. The agent learns what happened meanwhile only if `share`.
-    pub fn return_control(&mut self, share: bool) -> anyhow::Result<()> {
+    pub fn return_control(&mut self) {
         self.read_only = true;
-        let in_full_screen = self.is_full_screen();
-        let blank = (!share).then(|| self.blank());
-        let Some(view) = self.agent_view.as_mut().filter(|view| view.held) else {
-            return Ok(());
-        };
-        if let Some(blank) = blank {
-            // Failing here leaves the stretch hidden.
-            *view.after = blank?;
-            if !view.before.is_empty() {
-                view.before.push('\n');
-            }
-            view.before.push_str(WITHHELD);
-            view.settled = Some(Instant::now() + REPAINT_SETTLE);
-            view.in_full_screen = in_full_screen;
-        }
-        view.held = false;
-        Ok(())
-    }
-
-    /// The screen and history as far as the agent may read them.
-    pub fn agent_text(&self) -> anyhow::Result<String> {
-        let Some(view) = &self.agent_view else {
-            return Ok(self.transcript()?.text);
-        };
-        let mut text = view.before.clone();
-        if !view.held {
-            let after = view.after.transcript()?.text;
-            if !text.is_empty() && !after.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&after);
-        }
-        Ok(text)
-    }
-
-    fn blank(&self) -> anyhow::Result<Self> {
-        Self::screen(&ScreenOptions {
-            cols: self.size.0,
-            rows: self.size.1,
-            scrollback_lines: self.scrollback_lines,
-            colors: TerminalColors::default(),
-        })
     }
 
     fn is_full_screen(&self) -> bool {
@@ -386,24 +307,6 @@ impl TerminalSession {
             self.engine.get().terminal.active_screen(),
             Ok(Screen::Alternate)
         )
-    }
-
-    /// Passes output on to the agent's view, unless it may show what the user did.
-    fn record_for_agent(&mut self, bytes: &[u8]) {
-        let is_full_screen = self.is_full_screen();
-        let Some(view) = &mut self.agent_view else {
-            return;
-        };
-        if view.in_full_screen {
-            view.in_full_screen = is_full_screen;
-            return;
-        }
-        if view.settled.is_some_and(|at| Instant::now() < at) {
-            return;
-        }
-        view.settled = None;
-        view.after.engine.get_mut().terminal.vt_write(bytes);
-        view.after.apply_events(&mut Pumped::default());
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -449,7 +352,6 @@ impl TerminalSession {
                     self.engine.get_mut().terminal.vt_write(&bytes);
                     self.dirty = true;
                     self.apply_events(&mut pumped);
-                    self.record_for_agent(&bytes);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -567,12 +469,6 @@ impl TerminalSession {
                 let _ = control.send(ProcessControl::Resize { cols, rows });
             }
             None => {}
-        }
-        if let Some(view) = &mut self.agent_view {
-            view.after.resize(size.0, size.1);
-            if !view.held {
-                view.settled = Some(Instant::now() + REPAINT_SETTLE);
-            }
         }
         self.dirty = true;
         // An in-band size report is queued like any other reply.

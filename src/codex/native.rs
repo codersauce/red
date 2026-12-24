@@ -343,6 +343,7 @@ pub(super) fn ask<H: CodexToolHost>(
                 Some(turn),
                 EditorToolCall::ApproveNative {
                     message,
+                    command: None,
                     lasting: false,
                 },
             ),

@@ -29,9 +29,11 @@ Claude Code has no equivalent of `command/exec`, so Red runs these commands itse
 
 ### Control
 
-The agent has control of its terminals until the user takes it. While the user has control, the agent can neither read nor stop the terminal and learns only that the user has it, or the exit code if the program ends.
+The agent has control of its terminals until the user takes it. While the user has control, the agent cannot stop the terminal. It still reads everything on it, before and after, and the title says so.
 
-Returning control does not reveal what happened. From then on the agent reads a separate screen, which receives only output that arrived after the return. Hiding text in one shared screen would not hold: a resize, a scroll or a full-screen program can bring old text back. For the same reason, output is withheld for a moment after a return or a resize, and until a full-screen program that the user worked in ends. "Return and share" is a separate action.
+An earlier version hid what happened while the user had control. That took a second screen, a rule for every way old text can come back, and another key, and it protected little: programs already hide passwords, and the agent can read files a command wrote. For something the agent should not see, the user has terminals of their own.
+
+A command that asks a question opens with the user in control, and returning control goes back to where they were.
 
 Control never returns on a timer.
 
@@ -43,7 +45,7 @@ Stopping a turn stops the command it waits for, unless the user has control. Oth
 
 Eight commands run at once per editor. A result has at most 2,000 lines, with its start and end kept. The tools are absent without the `terminal` feature, in editor-only sessions, in inline assist, in commit messages and on Windows.
 
-A program can still print a secret after control is returned, and the agent can read files a command wrote. Control hides the terminal, not its effects.
+Whatever a program prints is visible to the agent, including text the user typed that the program echoed.
 
 ## Alternatives
 

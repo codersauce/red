@@ -46,6 +46,8 @@ struct Run {
     waiters: Vec<Waiter>,
     /// The user had control at the last look.
     controlled: bool,
+    /// The user returned control and the agent has not been told.
+    returned: bool,
     /// Output time the last look for a question was about, and what it found.
     question: Option<(Instant, bool)>,
 }
@@ -91,6 +93,17 @@ impl AgentTerminals {
 
     fn running(&self) -> impl DoubleEndedIterator<Item = &Run> {
         self.runs.iter().filter(|run| run.end.is_none())
+    }
+
+    pub(super) fn latest_asking(&self) -> Option<&CommandKey> {
+        let asking = self.runs.iter().rfind(|run| run.is_asking());
+        asking.map(|run| &run.key)
+    }
+
+    pub(super) fn is_asking(&self, key: &CommandKey) -> bool {
+        self.runs
+            .iter()
+            .any(|run| run.key == *key && run.is_asking())
     }
 
     pub(super) fn latest_running(&self) -> Option<&CommandKey> {
@@ -322,6 +335,7 @@ impl Editor {
             stopping: false,
             waiters: Vec::new(),
             controlled: false,
+            returned: false,
             question: None,
         });
         Ok(key)
@@ -426,15 +440,15 @@ impl Editor {
         let line = run.line.clone();
         self.agent_watch.set_asking(key, asks);
         if asks {
-            self.set_quiet_message(Some(format!("{line} needs you")));
+            self.set_quiet_message(Some(format!("{line} needs you · Alt-t answers it")));
         }
     }
 
     fn end_agent_run(&mut self, key: &CommandKey, code: Option<u32>, now: Instant) {
         let output = self
             .agent_run_session(key)
-            .and_then(|session| session.agent_text().ok())
-            .unwrap_or_default();
+            .and_then(|session| session.transcript().ok())
+            .map_or_else(String::new, |transcript| transcript.text);
         let Some(run) = self.agent_terminals.run_mut(key) else {
             return;
         };
@@ -470,6 +484,9 @@ impl Editor {
             return;
         };
         let changed_hands = std::mem::replace(&mut run.controlled, controlled) != controlled;
+        if changed_hands {
+            run.returned = !controlled;
+        }
         let waiting = run.waiters.len();
         run.waiters.retain(|waiter| !waiter.reply.is_expired());
         if run.waiters.len() < waiting && run.end.is_none() && !controlled {
@@ -502,7 +519,7 @@ impl Editor {
     ) -> Value {
         let live = self
             .agent_run_session(key)
-            .map(|session| session.agent_text());
+            .map(|session| session.transcript());
         let controlled = self.user_controls(key);
         let unsaved = if first {
             self.unsaved_agent_files()
@@ -516,7 +533,9 @@ impl Editor {
             Some(end) if end.code.is_none() => ("stopped", end.output.clone(), end.elapsed),
             Some(end) => ("exited", end.output.clone(), end.elapsed),
             None => {
-                let text = live.and_then(Result::ok).unwrap_or_default();
+                let text = live
+                    .and_then(Result::ok)
+                    .map_or_else(String::new, |transcript| transcript.text);
                 let elapsed = now.saturating_duration_since(run.started);
                 ("running", text, elapsed)
             }
@@ -535,7 +554,9 @@ impl Editor {
         }
         if controlled {
             report["user_has_control"] = json!(true);
-            report["note"] = json!("The user took control. You see only what was there before, and cannot stop the command until they return it. Use read_terminal with wait_seconds to wait for that.");
+            report["note"] = json!("The user took control and may type here. You cannot stop the command until they return it. Use read_terminal with wait_seconds to wait for that.");
+        } else if std::mem::take(&mut run.returned) {
+            report["note"] = json!("The user had control and returned it. The output shows what they did, so go on from there.");
         }
         if run.is_asking() {
             report["waiting_for_input"] = json!(true);

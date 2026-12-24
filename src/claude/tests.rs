@@ -442,16 +442,17 @@ async fn claude_terminal_commands_ask_once_for_each_exact_command() {
         let turn = rig.prompt(&session, prompt);
         let mut call = rig.tool().await;
         if asks {
-            let EditorToolCall::ApproveNative { message, lasting } = &call.request.call else {
+            let EditorToolCall::ApproveNative {
+                message,
+                command,
+                lasting,
+            } = &call.request.call
+            else {
                 panic!("{:?}", call.request.call);
             };
             assert!(*lasting);
-            let command = prompt.strip_prefix("terminal ").unwrap();
-            for part in [
-                &format!("{command:?}"),
-                "without a sandbox",
-                "will not ask again",
-            ] {
+            assert_eq!(command.as_deref(), prompt.strip_prefix("terminal "));
+            for part in ["without a sandbox", "will not ask again"] {
                 assert!(message.contains(part), "{message}");
             }
             call.response

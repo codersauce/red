@@ -867,8 +867,6 @@ pub enum Action {
     SendTerminalPrefix,
     /// Take control of a terminal the agent opened, or return it.
     ToggleTerminalControl,
-    /// Return control and let the agent see what happened meanwhile.
-    ShareTerminalControl,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

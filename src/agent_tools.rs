@@ -217,7 +217,10 @@ pub enum EditorToolCall {
     /// A provider request. Never exposed as a model-callable editor tool.
     #[serde(skip)]
     ApproveNative {
+        /// A question on the first line, then what else the user should know.
         message: String,
+        /// Shown between the two, set apart from Red's own words.
+        command: Option<String>,
         /// The answer also covers the same request later in the conversation.
         lasting: bool,
     },

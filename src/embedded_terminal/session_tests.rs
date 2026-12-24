@@ -439,111 +439,17 @@ fn a_program_that_runs_elsewhere_reports_its_exit_after_its_output() {
     assert!(requests.try_recv().is_err());
 }
 
-/// Runs `steps` against a program that runs elsewhere, whose output the test types.
-struct Shared {
-    session: TerminalSession,
-    program: super::super::ProcessOutput,
-    _requests: tokio::sync::mpsc::UnboundedReceiver<ProcessControl>,
-}
-
-impl Shared {
-    fn new() -> Self {
-        let (remote, program, requests) = RemoteProcess::channel();
-        let mut session = output_only(40, 6);
-        session.attach(remote);
-        Self {
-            session,
-            program,
-            _requests: requests,
-        }
-    }
-
-    fn print(&mut self, text: &str) {
-        let bytes = text.as_bytes().to_vec();
-        self.program.output.try_send(bytes).unwrap();
-        self.session.pump();
-    }
-
-    fn settle(&self) {
-        std::thread::sleep(REPAINT_SETTLE + Duration::from_millis(20));
-    }
-
-    fn agent(&self) -> String {
-        self.session.agent_text().unwrap().trim_end().to_string()
-    }
-}
-
-#[test]
-fn the_agent_never_reads_what_happened_while_the_user_had_control() {
-    let mut s = Shared::new();
-    s.print("login: ");
-    s.session.take_control().unwrap();
-    s.print("SECRET1\r\n");
-    assert_eq!(s.agent(), "login:");
-    s.session.return_control(false).unwrap();
-    assert!(s.session.is_read_only());
-    // The echo of the last key arrives after control was returned.
-    s.print("SECRET2\r\n");
-    s.settle();
-    s.print("welcome\r\n");
-    assert_eq!(s.agent(), format!("login: \n{WITHHELD}\nwelcome"));
-
-    // A resize makes programs repaint, and the terminal reflow.
-    s.session.resize(30, 5);
-    s.print("\u{1b}[H\u{1b}[2JSECRET1 SECRET2\r\n");
-    s.settle();
-    s.session.resize(50, 8);
-    s.settle();
-    s.print("later\r\n");
-    assert!(!s.agent().contains("SECRET"), "{}", s.agent());
-    assert!(s.agent().ends_with("welcome\nlater"), "{}", s.agent());
-    // The user still sees all of it.
-    assert!(s.session.transcript().unwrap().text.contains("SECRET2"));
-
-    // Sharing a second stretch does not reveal the first.
-    s.session.take_control().unwrap();
-    s.print("deploy\r\n");
-    assert!(!s.agent().contains("deploy"));
-    s.session.return_control(true).unwrap();
-    s.print("deployed\r\n");
-    assert!(
-        s.agent().ends_with("later\ndeploy\ndeployed"),
-        "{}",
-        s.agent()
-    );
-    assert!(!s.agent().contains("SECRET"));
-}
-
-#[test]
-fn a_full_screen_program_the_user_worked_in_stays_hidden_until_it_ends() {
-    let mut s = Shared::new();
-    s.print("$ vim notes\r\n");
-    s.session.take_control().unwrap();
-    s.print("\u{1b}[?1049h\u{1b}[HSECRET");
-    s.session.return_control(false).unwrap();
-    s.settle();
-    s.print("\u{1b}[H\u{1b}[2JSECRET again");
-    s.settle();
-    s.print("\u{1b}[?1049l");
-    s.print("done\r\n");
-    let text = s.agent();
-    assert!(!text.contains("SECRET"), "{text}");
-    assert!(text.ends_with("done"), "{text}");
-    // What the agent opens itself afterwards is its own.
-    s.print("\u{1b}[?1049h\u{1b}[Hits own");
-    assert!(s.agent().contains("its own"));
-}
-
 #[test]
 fn control_cannot_be_taken_of_what_does_not_run() {
     assert!(output_only(20, 4).take_control().is_err());
-    let mut s = Shared::new();
-    s.session.take_control().unwrap();
-    s.print("SECRET");
-    s.program.exit.send(ExitStatus { code: 0 }).unwrap();
-    s.session.pump();
-    std::thread::sleep(EXIT_DRAIN);
-    s.session.pump();
-    assert_eq!(s.agent(), "");
-    assert!(s.session.take_control().is_err());
+    let (remote, program, _requests) = RemoteProcess::channel();
+    let mut session = output_only(20, 4);
+    session.attach(remote);
+    session.take_control().unwrap();
+    assert!(!session.is_read_only());
+    session.return_control();
+    assert!(session.is_read_only());
+    program.exit.send(ExitStatus { code: 0 }).unwrap();
+    session.pump();
+    assert!(session.take_control().is_err());
 }

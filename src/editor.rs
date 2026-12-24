@@ -7648,7 +7648,6 @@ impl Editor {
                 | Action::ResumeTerminal
                 | Action::SendTerminalPrefix
                 | Action::ToggleTerminalControl
-                | Action::ShareTerminalControl
                 | Action::ResizeWindowLeft(_)
                 | Action::ResizeWindowRight(_)
                 | Action::ResizeWindowUp(_)
@@ -22811,12 +22810,7 @@ impl Editor {
                 }
                 Action::SendTerminalPrefix => self.send_terminal_prefix(),
                 Action::ToggleTerminalControl => {
-                    self.change_terminal_control(/*share*/ false, buffer, runtime)
-                        .await?;
-                }
-                Action::ShareTerminalControl => {
-                    self.change_terminal_control(/*share*/ true, buffer, runtime)
-                        .await?;
+                    self.change_terminal_control(buffer, runtime).await?;
                 }
                 Action::OnlyWindow => {
                     let panel_ids = self.panel_manager.hide_all_panels();

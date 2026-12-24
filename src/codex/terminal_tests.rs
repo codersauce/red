@@ -375,15 +375,14 @@ async fn a_question_shows_the_command_and_a_declined_one_never_runs() {
     for approve in [false, true] {
         let mut call = Call::new(&mut sessions, command.clone()).await;
         let question = call.tools.recv().await.unwrap();
-        let EditorToolCall::ApproveNative { message, .. } = &question.request.call else {
+        let EditorToolCall::ApproveNative {
+            message, command, ..
+        } = &question.request.call
+        else {
             panic!("{:?}", question.request.call);
         };
-        for part in [
-            "delete files",
-            "Codex's sandbox",
-            "\"rm -rf target\"",
-            "\"sub\"",
-        ] {
+        assert_eq!(command.as_deref(), Some("rm -rf target"));
+        for part in ["delete files", "Codex's sandbox", "\"sub\""] {
             assert!(message.contains(part), "{message}");
         }
         let answer = json!({"approved": approve});

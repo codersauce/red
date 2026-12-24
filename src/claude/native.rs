@@ -144,6 +144,7 @@ impl NativeTools {
                     Some(turn),
                     EditorToolCall::ApproveNative {
                         message,
+                        command: None,
                         lasting: false,
                     },
                 ),

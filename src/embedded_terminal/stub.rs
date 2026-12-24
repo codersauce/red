@@ -33,10 +33,7 @@ impl TerminalSession {
     pub fn take_control(&mut self) -> anyhow::Result<()> {
         match *self {}
     }
-    pub fn return_control(&mut self, _: bool) -> anyhow::Result<()> {
-        match *self {}
-    }
-    pub fn agent_text(&self) -> anyhow::Result<String> {
+    pub fn return_control(&mut self) {
         match *self {}
     }
     pub fn is_read_only(&self) -> bool {

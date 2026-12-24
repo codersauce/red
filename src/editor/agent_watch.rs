@@ -915,7 +915,12 @@ impl Editor {
 
         // Title: how it is going, and what can be done about it.
         let mut title = format!(" {} Agent terminal · {}", look.mark, look.status);
-        let mut hints = vec!["  Alt-t open", "  Alt-q ask"];
+        let open = if command.asking {
+            "  Alt-t answer"
+        } else {
+            "  Alt-t open"
+        };
+        let mut hints = vec![open, "  Alt-q ask"];
         if command.errors.as_ref().is_some_and(|rows| rows.len() > 1) {
             hints.push("  Alt-j/k errors");
         }
@@ -1036,6 +1041,11 @@ impl Editor {
         if !embedded_terminal::AVAILABLE {
             return false;
         }
+        // A question comes first, and opens ready for the answer.
+        if let Some(key) = self.agent_terminals.latest_asking().cloned() {
+            self.answer_agent_terminal(&key);
+            return true;
+        }
         if self.agent_watch_window().is_none() {
             // Between turns, what the agent left running matters more than what is over.
             let left = self
@@ -1059,6 +1069,15 @@ impl Editor {
         }
         self.open_watched_command();
         true
+    }
+
+    /// Focuses the window of a command, and opens it if there is none.
+    pub(super) fn show_agent_terminal(&mut self, key: &CommandKey) -> bool {
+        if !self.focus_agent_terminal(key) {
+            self.agent_watch.reveal(key.clone(), Instant::now());
+            self.open_watched_command();
+        }
+        self.terminals.agent_pane(key).is_some()
     }
 
     fn open_watched_command(&mut self) {
@@ -1116,7 +1135,13 @@ impl Editor {
             return None;
         }
         match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => self.open_watched_command(),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let shown = self.agent_watch.shown.clone();
+                match shown.filter(|key| self.agent_terminals.is_asking(key)) {
+                    Some(key) => self.answer_agent_terminal(&key),
+                    None => self.open_watched_command(),
+                }
+            }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let lines = isize::try_from(self.config.mouse_scroll_lines.unwrap_or(3))
                     .unwrap_or(isize::MAX);

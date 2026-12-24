@@ -5,7 +5,7 @@
 
 use crate::agent_tools::{
     dispatch::{dispatch_turn_tool, ToolContext},
-    terminal::{check_command, declined},
+    terminal::{check_command, declined, place},
     EditorToolCall, EditorToolHost,
 };
 use anyhow::Result;
@@ -64,11 +64,12 @@ pub(super) async fn call(
         let entry = (directory.to_string(), command.clone());
         if !approved.contains(&entry) {
             let message = format!(
-                "Allow Claude Code to run this command in a terminal you can watch?\nIt runs without a sandbox. Red will not ask again for exactly this command in this conversation.\nCommand {command:?}\nDirectory {directory:?}\nWorkspace {:?}",
-                context.cwd
+                "Let Claude Code run this in a terminal you can watch?\nIt runs {}, without a sandbox. Red will not ask again for exactly this command in this conversation.",
+                place(Some(directory))
             );
             let question = EditorToolCall::ApproveNative {
                 message,
+                command: Some(command.clone()),
                 lasting: true,
             };
             if dispatch(question).await?["approved"] != true {

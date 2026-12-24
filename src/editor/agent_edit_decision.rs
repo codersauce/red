@@ -120,8 +120,26 @@ impl Editor {
         {
             return Ok(());
         }
-        let EditorToolCall::ApproveNative { message, lasting } = &tool.request.call else {
+        let EditorToolCall::ApproveNative {
+            message,
+            command,
+            lasting,
+        } = &tool.request.call
+        else {
             return Ok(());
+        };
+        let (question, detail) = message.split_once('\n').unwrap_or((message, ""));
+        let (message, shown) = match command {
+            Some(command) => {
+                let start = question.graphemes(true).count() + 2;
+                let command = format!("$ {command}");
+                let end = start + command.graphemes(true).count();
+                (
+                    format!("{question}\n\n{command}\n\n{detail}"),
+                    Some(start..end),
+                )
+            }
+            None => (message.clone(), None),
         };
         let action = |accept| Action::AgentNativeApproval { id: *id, accept };
         let dialog = Confirmation::new_choices(
@@ -138,7 +156,8 @@ impl Editor {
             ],
             0,
             0,
-        );
+        )
+        .with_emphasis(shown);
         self.current_dialog = Some(Box::new(dialog));
         self.render(buffer)
     }

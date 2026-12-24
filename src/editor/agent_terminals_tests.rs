@@ -368,7 +368,9 @@ async fn control_changes_hands_only_when_the_user_says_so() {
     };
     assert!(title(&screen, &h.editor).contains("Agent has control"));
     let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
-    h.editor.terminal_key_event(&key(KeyCode::Char('i')));
+    // Any typing explains itself, instead of freezing the output.
+    let typed = h.editor.terminal_key_event(&key(KeyCode::Char('x')));
+    assert_eq!(typed, Some(Some(KeyAction::Single(Action::Refresh))));
     let hint = h.editor.last_error.clone().unwrap_or_default();
     assert!(hint.contains("Ctrl-w Enter takes it"), "{hint}");
     assert_eq!(sent(&mut process), "");
@@ -380,9 +382,6 @@ async fn control_changes_hands_only_when_the_user_says_so() {
     };
     let toggle = KeyAction::Single(Action::ToggleTerminalControl);
     assert_eq!(keys.get("Enter"), Some(&toggle));
-    assert!(
-        !keys.contains_key("S") || keys["S"] != KeyAction::Single(Action::ShareTerminalControl)
-    );
     let row = h.editor.window().position.y as u16;
     let column = title(&screen, &h.editor)
         .chars()
@@ -400,7 +399,7 @@ async fn control_changes_hands_only_when_the_user_says_so() {
     assert_eq!(beside, Some(Some(KeyAction::Single(Action::Refresh))));
 
     h.editor
-        .change_terminal_control(false, &mut screen, &mut runtime)
+        .change_terminal_control(&mut screen, &mut runtime)
         .await
         .unwrap();
     assert!(title(&screen, &h.editor).contains("You have control"));
@@ -415,14 +414,14 @@ async fn control_changes_hands_only_when_the_user_says_so() {
     assert_eq!(report["output"], "name?");
     h.editor.terminal_key_event(&key(KeyCode::Char('x')));
     assert_eq!(sent(&mut process), "x");
-    print(&process, "SECRET\r\ntoken? ");
+    print(&process, "red\r\nversion? ");
     h.editor.service_terminals(&mut screen).await.unwrap();
     h.wait(10_000);
     let id = json!({"terminal_id": "terminal-1"});
     let mut read = h.call("read_terminal", id.clone());
     h.wait(1);
     let report = answer(&mut read);
-    assert_eq!(report["output"], "name?");
+    assert_eq!(report["output"], "name? red\nversion?");
     assert!(report.get("waiting_for_input").is_none());
     let mut stop = h.call("stop_terminal", id.clone());
     let refused = stop.try_recv().unwrap().unwrap_err();
@@ -438,50 +437,74 @@ async fn control_changes_hands_only_when_the_user_says_so() {
     assert!(process.requests.try_recv().is_err());
     h.cancelled = Arc::new(AtomicBool::new(false));
 
-    // Returning it is what the agent waits for, and it still reveals nothing.
+    // Returning it is what the agent waits for.
     let mut read = h.call("read_terminal", waiting);
     h.wait(1);
     assert!(read.try_recv().is_err());
     h.editor
-        .change_terminal_control(false, &mut screen, &mut runtime)
+        .change_terminal_control(&mut screen, &mut runtime)
         .await
         .unwrap();
     h.wait(1);
-    let report = answer(&mut read).to_string();
-    assert!(report.contains("is not shown"), "{report}");
+    let report = answer(&mut read);
+    assert_eq!(report["output"], "name? red\nversion?");
     assert!(
-        !report.contains("SECRET") && !report.contains("token"),
+        report["note"].as_str().unwrap().contains("returned it"),
         "{report}"
     );
+    let mut read = h.call("read_terminal", id);
+    h.wait(1);
+    assert!(answer(&mut read).get("note").is_none());
     h.editor.terminal_key_event(&key(KeyCode::Char('x')));
     assert_eq!(sent(&mut process), "");
 }
 
 #[tokio::test]
-async fn a_command_that_ends_in_the_users_hands_reports_only_its_exit() {
+async fn one_key_answers_a_question_and_returning_control_goes_back() {
     let mut h = Harness::new();
     let mut screen = RenderBuffer::new(130, 24, &Style::default());
     let mut runtime = Runtime::new();
+    let file = h.editor.current_buffer().id();
     let (_reply, process) = h.run("npm init");
     print(&process, "name? ");
     h.wait(10);
+    h.wait(ASKS_AFTER.as_millis() as u64);
+    let message = h.editor.last_error.clone().unwrap_or_default();
+    assert_eq!(message, "npm init needs you · Alt-t answers it");
     h.editor.handle_watch_key(KeyCode::Char('t'));
+    assert_eq!(h.editor.active_terminal_control(), Some(true));
+    let message = h.editor.last_error.clone().unwrap_or_default();
+    assert!(message.contains("Ctrl-w Enter goes back"), "{message}");
     h.editor
-        .change_terminal_control(false, &mut screen, &mut runtime)
+        .change_terminal_control(&mut screen, &mut runtime)
         .await
         .unwrap();
-    print(&process, "SECRET\r\n");
+    assert_eq!(h.editor.current_buffer().id(), file);
+
+    // Taking control without a question stays in the terminal.
+    print(&process, "red\r\n");
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    h.wait(1);
+    h.wait(ASKS_AFTER.as_millis() as u64);
+    h.editor.handle_watch_key(KeyCode::Char('t'));
+    assert_eq!(h.editor.active_terminal_control(), Some(false));
+    for yours in [true, false] {
+        h.editor
+            .change_terminal_control(&mut screen, &mut runtime)
+            .await
+            .unwrap();
+        assert_eq!(h.editor.active_terminal_control(), Some(yours));
+    }
+
+    // It is over, so there is nothing to hand over.
     exit(process, 3);
     h.editor.service_terminals(&mut screen).await.unwrap();
     h.wait(1);
     let mut read = h.call("read_terminal", json!({"terminal_id": "terminal-1"}));
     h.wait(1);
-    let report = answer(&mut read);
-    assert_eq!(report["exit_code"], 3);
-    assert_eq!(report["output"], "name?");
-    // It is over, so there is nothing to hand over.
+    assert_eq!(answer(&mut read)["exit_code"], 3);
     h.editor
-        .change_terminal_control(false, &mut screen, &mut runtime)
+        .change_terminal_control(&mut screen, &mut runtime)
         .await
         .unwrap();
     let message = h.editor.last_error.clone().unwrap_or_default();
