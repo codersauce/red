@@ -10422,23 +10422,7 @@ impl Editor {
                         continue;
                     }
                     let history_key = Self::picker_history_key(&title, None);
-                    let preview_paths = items
-                        .iter()
-                        .filter_map(|item| match item.preview.as_ref() {
-                            Some(PickerPreview::Location { path, .. }) => Some(path.as_str()),
-                            _ => item.data.get("path").and_then(Value::as_str),
-                        })
-                        .collect::<HashSet<_>>();
-                    let preview_contents = self
-                        .buffer_manager
-                        .iter()
-                        .filter_map(|buffer| {
-                            let path = buffer.file.as_ref()?;
-                            preview_paths
-                                .contains(path.as_str())
-                                .then(|| (path.clone(), buffer.contents_snapshot()))
-                        })
-                        .collect();
+                    let preview_contents = self.open_buffer_previews(&items);
                     let reset_filters = owner == "project_search"
                         && options.actions.iter().any(|action| {
                             action.action == Picker::RESET_FILTERS_ACTION
@@ -10480,7 +10464,9 @@ impl Editor {
                     needs_render = true;
                 }
                 PluginRequest::UpdatePickerItems { id, items } => {
+                    let previews = self.open_buffer_previews(&items);
                     if let Some(dialog) = &mut self.current_dialog {
+                        dialog.update_picker(id, PickerUpdate::PreviewContents(previews));
                         dialog.update_picker(id, PickerUpdate::Items(items));
                     }
                     needs_render = true;
@@ -16930,6 +16916,26 @@ impl Editor {
                 .filter(|title| !title.trim().is_empty())
                 .map(|title| format!("picker:{title}"))
         })
+    }
+
+    /// Current contents of the open buffers that picker items preview by path.
+    fn open_buffer_previews(&self, items: &[PickerItem]) -> HashMap<String, ropey::Rope> {
+        let paths = items
+            .iter()
+            .filter_map(|item| match item.preview.as_ref() {
+                Some(PickerPreview::Location { path, .. }) => Some(path.as_str()),
+                _ => item.data.get("path").and_then(Value::as_str),
+            })
+            .collect::<HashSet<_>>();
+        self.buffer_manager
+            .iter()
+            .filter_map(|buffer| {
+                let path = buffer.file.as_ref()?;
+                paths
+                    .contains(path.as_str())
+                    .then(|| (path.clone(), buffer.contents_snapshot()))
+            })
+            .collect()
     }
 
     async fn release_current_dialog_callbacks(&mut self, runtime: &mut Runtime) {
@@ -25338,6 +25344,9 @@ impl Editor {
         runtime: &mut Runtime,
         command: &str,
     ) -> anyhow::Result<()> {
+        // The command may have asked for a picker or another dialog. Open it before the next
+        // key, which was typed for that dialog and must not run as an editor command.
+        self.service_background_before_next_input = true;
         if let Some(warning) = self
             .plugin_registry
             .quarantined_command_warning(runtime, command)
@@ -50654,6 +50663,43 @@ end)
                 .reserved_top_height(after.window_id.unwrap()),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_plugin_command_opens_its_picker_before_the_next_key() {
+        drain_plugin_requests();
+        let mut editor = test_editor(80, 12);
+        let mut buffer = RenderBuffer::new(80, 12, &Style::default());
+        let mut runtime = Runtime::new();
+        let source = r#"
+local red = require("red")
+red.command { name = "Choose", run = function()
+    red.ui.open_picker("Choose", red.array(), {}, { selected = function() end })
+end }
+"#;
+        runtime
+            .load_plugin_at("choose", "init.lua", source)
+            .await
+            .unwrap();
+
+        let command = Action::PluginCommand("Choose".to_string());
+        editor
+            .execute(&command, &mut buffer, &mut runtime)
+            .await
+            .unwrap();
+
+        // The event loop reads this before it handles a key that arrived in the same batch.
+        assert!(std::mem::take(
+            &mut editor.service_background_before_next_input
+        ));
+        editor
+            .service_background(&mut buffer, &mut runtime)
+            .await
+            .unwrap();
+        assert!(editor
+            .current_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.picker_handle().is_some()));
     }
 
     #[tokio::test]

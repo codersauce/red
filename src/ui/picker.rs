@@ -989,6 +989,17 @@ impl Picker {
                 }
                 self.reset_preview_scroll_if_selection_changed(previous);
             }
+            PickerUpdate::PreviewContents(contents) => {
+                let known = self.location_preview_overrides.len();
+                for (path, contents) in contents {
+                    self.location_preview_overrides
+                        .entry(path)
+                        .or_insert(contents);
+                }
+                if self.location_preview_overrides.len() > known {
+                    self.preview_text_cache.borrow_mut().clear();
+                }
+            }
             PickerUpdate::Query(query) => {
                 let previous = self.selected_item();
                 self.reset_history_navigation();
@@ -6326,6 +6337,29 @@ mod tests {
 
         let preview = picker.location_preview(&path, Some(0), 0, 10);
 
+        assert_eq!(preview.text.as_ref(), "let unsaved = true;\n");
+    }
+
+    #[test]
+    fn unsaved_contents_reach_a_picker_that_opened_before_its_items() {
+        let editor = test_editor();
+        let path = "/tmp/red-late-unsaved-preview.rs".to_string();
+        let handle = PickerHandle::from_raw(50);
+        let mut picker = Picker::new_callback(
+            Some("Document Symbols".to_string()),
+            &editor,
+            Vec::new(),
+            handle,
+            PickerOptions::default(),
+        );
+        let contents = Rope::from_str("let unsaved = true;\n");
+
+        assert!(picker.apply_update(
+            handle.get(),
+            PickerUpdate::PreviewContents(HashMap::from([(path.clone(), contents)])),
+        ));
+
+        let preview = picker.location_preview(&path, Some(0), 0, 10);
         assert_eq!(preview.text.as_ref(), "let unsaved = true;\n");
     }
 

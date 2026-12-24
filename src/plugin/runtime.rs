@@ -5464,6 +5464,55 @@ end)
         })
     }
 
+    async fn request_document_symbols(runtime: &mut Runtime) -> (PickerHandle, RequestId) {
+        runtime.execute_command("LspDocumentSymbols").await.unwrap();
+        pending_document_symbols()
+    }
+
+    /// Reads the picker that opens before the server answers, and the request that follows it.
+    fn pending_document_symbols() -> (PickerHandle, RequestId) {
+        let handle = match ACTION_DISPATCHER.recv_request() {
+            PluginRequest::OpenCallbackPicker {
+                owner,
+                handle,
+                title,
+                items,
+                options,
+            } => {
+                assert_eq!(owner, "lsp_symbols");
+                assert_eq!(title.as_deref(), Some("Document Symbols"));
+                assert_eq!(options.item_layout, crate::ui::PickerItemLayout::LabelFirst);
+                assert!(options.busy);
+                assert!(items.is_empty());
+                handle
+            }
+            _ => panic!("expected a document-symbol picker"),
+        };
+        match ACTION_DISPATCHER.recv_request() {
+            PluginRequest::DocumentSymbols {
+                request_id,
+                buffer_index: None,
+            } => (handle, request_id),
+            _ => panic!("expected a document-symbol request"),
+        }
+    }
+
+    fn received_document_symbols(handle: PickerHandle) -> Vec<crate::ui::PickerItem> {
+        let items = match ACTION_DISPATCHER.recv_request() {
+            PluginRequest::UpdatePickerItems { id, items } if id == handle.get() => items,
+            _ => panic!("expected document symbols"),
+        };
+        assert!(matches!(
+            ACTION_DISPATCHER.recv_request(),
+            PluginRequest::UpdatePickerStatus { id, .. } if id == handle.get()
+        ));
+        assert!(matches!(
+            ACTION_DISPATCHER.recv_request(),
+            PluginRequest::UpdatePickerBusy { id, busy: false } if id == handle.get()
+        ));
+        items
+    }
+
     async fn load_lsp_symbols(runtime: &mut Runtime) {
         runtime.load_bundled_plugin("lsp_symbols").await.unwrap();
         let config_request_id = match ACTION_DISPATCHER.recv_request() {
@@ -21260,49 +21309,23 @@ red.command {
         let mut runtime = Runtime::new();
         load_lsp_symbols(&mut runtime).await;
 
-        runtime.execute_command("LspDocumentSymbols").await.unwrap();
-
-        let request_id = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::DocumentSymbols {
-                request_id,
-                buffer_index,
-            } => {
-                assert_eq!(buffer_index, None);
-                request_id
-            }
-            _ => panic!("unexpected plugin request"),
-        };
-
+        let (handle, request_id) = request_document_symbols(&mut runtime).await;
         runtime
             .resolve_request(request_id, sample_symbol_payload())
             .await
             .unwrap();
 
-        let handle = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::OpenCallbackPicker {
-                owner,
-                handle,
-                title,
-                items,
-                options,
-            } => {
-                assert_eq!(owner, "lsp_symbols");
-                assert_eq!(title.as_deref(), Some("Document Symbols"));
-                assert_eq!(options.item_layout, crate::ui::PickerItemLayout::LabelFirst);
-                assert_eq!(items[0].label, "main");
-                assert_eq!(items[0].annotation.as_deref(), Some("fn()"));
-                assert_eq!(items[0].detail.as_deref(), Some("5:4"));
-                assert_eq!(items[0].kind.as_deref(), Some("Function"));
-                assert_eq!(items[0].data["tree"], true);
-                assert_eq!(items[0].data["symbol"]["id"], "root:0:main");
-                assert_eq!(
-                    items[0].data["symbol"]["parent_id"],
-                    serde_json::Value::Null
-                );
-                handle
-            }
-            _ => panic!("unexpected plugin request"),
-        };
+        let items = received_document_symbols(handle);
+        assert_eq!(items[0].label, "main");
+        assert_eq!(items[0].annotation.as_deref(), Some("fn()"));
+        assert_eq!(items[0].detail.as_deref(), Some("5:4"));
+        assert_eq!(items[0].kind.as_deref(), Some("Function"));
+        assert_eq!(items[0].data["tree"], true);
+        assert_eq!(items[0].data["symbol"]["id"], "root:0:main");
+        assert_eq!(
+            items[0].data["symbol"]["parent_id"],
+            serde_json::Value::Null
+        );
         assert_eq!(
             runtime.picker_plugin(handle).as_deref(),
             Some("lsp_symbols")
@@ -21315,11 +21338,7 @@ red.command {
         let mut runtime = Runtime::new();
         load_lsp_symbols(&mut runtime).await;
 
-        runtime.execute_command("LspDocumentSymbols").await.unwrap();
-        let request_id = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::DocumentSymbols { request_id, .. } => request_id,
-            _ => panic!("expected document-symbol request"),
-        };
+        let (handle, request_id) = request_document_symbols(&mut runtime).await;
         let mut payload = sample_symbol_payload();
         let mut child = payload["symbols"][0].clone();
         child["id"] = serde_json::json!("root:0:main:0:helper");
@@ -21330,19 +21349,15 @@ red.command {
         payload["symbols"].as_array_mut().unwrap().push(child);
 
         runtime.resolve_request(request_id, payload).await.unwrap();
-        match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::OpenCallbackPicker { items, .. } => {
-                assert_eq!(items.len(), 2);
-                assert_eq!(items[0].data["tree"], true);
-                assert_eq!(items[0].data["symbol"]["id"], "root:0:main");
-                assert_eq!(items[1].label, "helper");
-                assert_eq!(items[1].detail.as_deref(), Some("13:4"));
-                assert_eq!(items[1].data["tree"], true);
-                assert_eq!(items[1].data["symbol"]["id"], "root:0:main:0:helper");
-                assert_eq!(items[1].data["symbol"]["parent_id"], "root:0:main");
-            }
-            _ => panic!("expected hierarchical document-symbol picker"),
-        }
+        let items = received_document_symbols(handle);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].data["tree"], true);
+        assert_eq!(items[0].data["symbol"]["id"], "root:0:main");
+        assert_eq!(items[1].label, "helper");
+        assert_eq!(items[1].detail.as_deref(), Some("13:4"));
+        assert_eq!(items[1].data["tree"], true);
+        assert_eq!(items[1].data["symbol"]["id"], "root:0:main:0:helper");
+        assert_eq!(items[1].data["symbol"]["parent_id"], "root:0:main");
     }
 
     #[tokio::test]
@@ -21351,16 +21366,16 @@ red.command {
         let mut runtime = Runtime::new();
         load_lsp_symbols(&mut runtime).await;
 
-        runtime.execute_command("LspDocumentSymbols").await.unwrap();
-        let request_id = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::DocumentSymbols { request_id, .. } => request_id,
-            _ => panic!("expected document-symbol request"),
-        };
+        let (handle, request_id) = request_document_symbols(&mut runtime).await;
         runtime
             .resolve_request(request_id, sample_symbol_payload_with_count(0))
             .await
             .unwrap();
 
+        assert!(matches!(
+            ACTION_DISPATCHER.recv_request(),
+            PluginRequest::ClosePicker { id } if id == handle.get()
+        ));
         assert!(matches!(
             ACTION_DISPATCHER.recv_request(),
             PluginRequest::Action(Action::PrintWarning(message))
@@ -21375,33 +21390,21 @@ red.command {
         let mut runtime = Runtime::new();
         load_lsp_symbols(&mut runtime).await;
 
-        runtime.execute_command("LspDocumentSymbols").await.unwrap();
-        let request_id = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::DocumentSymbols { request_id, .. } => request_id,
-            _ => panic!("expected document-symbol request"),
-        };
+        let (handle, request_id) = request_document_symbols(&mut runtime).await;
         runtime
             .resolve_request(request_id, sample_symbol_payload_with_count(4_097))
             .await
             .unwrap();
 
-        let first_handle = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::OpenCallbackPicker {
-                handle,
-                items,
-                options,
-                ..
-            } => {
-                assert!(items.is_empty());
-                assert_eq!(options.status.as_deref(), Some("Loading 0/4097 symbols"));
-                assert_eq!(options.item_layout, crate::ui::PickerItemLayout::LabelFirst);
-                handle
-            }
-            _ => panic!("expected empty document-symbol picker"),
-        };
+        assert!(matches!(
+            ACTION_DISPATCHER.recv_request(),
+            PluginRequest::UpdatePickerStatus { id, status }
+                if id == handle.get() && status.as_deref() == Some("Loading 0/4097 symbols")
+        ));
 
         let mut final_items = Vec::new();
         let mut final_status = None;
+        let mut still_busy = true;
         for _ in 0..80 {
             let callbacks = runtime.poll_timer_callbacks();
             assert!(!callbacks.is_empty(), "expected a pending symbol batch");
@@ -21419,12 +21422,16 @@ red.command {
             while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
                 match request {
                     PluginRequest::UpdatePickerItems { id, items } => {
-                        assert_eq!(id, first_handle.get());
+                        assert_eq!(id, handle.get());
                         final_items = items;
                     }
                     PluginRequest::UpdatePickerStatus { id, status } => {
-                        assert_eq!(id, first_handle.get());
+                        assert_eq!(id, handle.get());
                         final_status = status;
+                    }
+                    PluginRequest::UpdatePickerBusy { id, busy } => {
+                        assert_eq!(id, handle.get());
+                        still_busy = busy;
                     }
                     _ => panic!("unexpected request while batching document symbols"),
                 }
@@ -21441,25 +21448,19 @@ red.command {
             final_status.as_deref(),
             Some("4096 symbols (results truncated: first 4096 of 4097)")
         );
+        assert!(!still_busy);
 
         let timeout_count = runtime.pending_timeout_count();
         runtime.execute_command("LspDocumentSymbols").await.unwrap();
         match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::ClosePicker { id } => assert_eq!(id, first_handle.get()),
+            PluginRequest::ClosePicker { id } => assert_eq!(id, handle.get()),
             _ => panic!("expected the previous document-symbol picker to close"),
         }
-        let request_id = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::DocumentSymbols { request_id, .. } => request_id,
-            _ => panic!("expected another document-symbol request"),
-        };
+        let (second_handle, request_id) = pending_document_symbols();
         runtime
             .resolve_request(request_id, sample_symbol_payload_with_count(65))
             .await
             .unwrap();
-        let second_handle = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::OpenCallbackPicker { handle, .. } => handle,
-            _ => panic!("expected another document-symbol picker"),
-        };
         assert_eq!(runtime.pending_timeout_count(), timeout_count + 1);
 
         runtime
@@ -22316,19 +22317,12 @@ red.command { name = "Ping", run = function(ctx) ctx.ui.message("pong") end }
 
         let mut runtime = Runtime::new();
         load_lsp_symbols(&mut runtime).await;
-        runtime.execute_command("LspDocumentSymbols").await.unwrap();
-        let request_id = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::DocumentSymbols { request_id, .. } => request_id,
-            _ => panic!("unexpected plugin request"),
-        };
+        let (handle, request_id) = request_document_symbols(&mut runtime).await;
         runtime
             .resolve_request(request_id, sample_symbol_payload())
             .await
             .unwrap();
-        let (handle, item) = match ACTION_DISPATCHER.recv_request() {
-            PluginRequest::OpenCallbackPicker { handle, items, .. } => (handle, items[0].clone()),
-            _ => panic!("unexpected plugin request"),
-        };
+        let item = received_document_symbols(handle).remove(0);
 
         runtime
             .notify_picker(handle, PickerCallback::Selected(item))
