@@ -80,6 +80,7 @@ pub(crate) fn remove_whole_reference(
 }
 
 /// Clears up after any other edit that cut a reference, such as deleting a word.
+/// One undo brings back the edit and the reference.
 pub(crate) fn remove_leftovers(
     images: &AttachedImages,
     prompt: &mut PromptBuffer,
@@ -87,5 +88,5 @@ pub(crate) fn remove_leftovers(
 ) -> bool {
     images
         .leftovers(before, &prompt.text())
-        .is_some_and(|left| prompt.remove(left))
+        .is_some_and(|left| prompt.remove_with_last_edit(left))
 }

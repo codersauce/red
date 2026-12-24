@@ -76,6 +76,18 @@ fn deleting_a_word_leaves_no_piece_of_a_reference() {
         press(&mut manager, KeyCode::Backspace, KeyModifiers::ALT);
     }
     assert_eq!(draft(&manager).trim_end(), "look");
+
+    // One undo brings back the word and the rest of the reference.
+    press(&mut manager, KeyCode::Esc, KeyModifiers::NONE);
+    type_text(&mut manager, "u");
+    assert_eq!(draft(&manager), "look [Image #1] ");
+    // The same for an edit in Normal mode, and redo takes both away again.
+    type_text(&mut manager, "$db");
+    assert!(!draft(&manager).contains("Image"), "{}", draft(&manager));
+    type_text(&mut manager, "u");
+    assert_eq!(draft(&manager), "look [Image #1] ");
+    press(&mut manager, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert!(!draft(&manager).contains("Image"), "{}", draft(&manager));
 }
 
 #[test]
