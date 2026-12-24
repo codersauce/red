@@ -157,6 +157,15 @@ impl AgentTestHandle {
         }));
     }
 
+    /// The prompts that reached the agent.
+    pub(crate) fn prompts(&self) -> Vec<crate::agent_backend::types::Prompt> {
+        let prompt = |call| match call {
+            Call::Prompt { prompt, .. } => Some(prompt),
+            _ => None,
+        };
+        self.script.calls().into_iter().filter_map(prompt).collect()
+    }
+
     /// Ends the backend with exactly `message` after everything already
     /// emitted is delivered.
     pub(crate) fn lose(&self, message: &str) {

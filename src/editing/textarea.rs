@@ -336,6 +336,14 @@ impl TextArea {
         self.replace_graphemes(start, self.state.cursor, "", start, "delete to line start")
     }
 
+    /// Removes a byte range as one edit and leaves the cursor in its place.
+    pub fn remove(&mut self, range: std::ops::Range<usize>) -> bool {
+        let text = self.text();
+        let start = grapheme_len(&text[..range.start]);
+        let end = start + grapheme_len(&text[range]);
+        self.replace_graphemes(start, end, "", start, "remove")
+    }
+
     /// Undoes one transaction and restores its exact grapheme cursor snapshot.
     pub fn undo(&mut self) -> bool {
         self.replay(HistoryDirection::Undo)

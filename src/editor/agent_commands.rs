@@ -86,7 +86,8 @@ impl Editor {
             context: context.map(|(uri, text)| EditorContext { uri, text }),
             recap: None,
             images: self
-                .agent_images
+                .panel_manager
+                .images()
                 .in_text(&text)
                 .into_iter()
                 .map(|image| image.file.to_path_buf())

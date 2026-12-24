@@ -30,8 +30,8 @@ const TOO_LARGE: &str = "too large";
 pub(crate) enum ImageSource {
     /// A local file, by absolute path.
     File(PathBuf),
-    /// An encoded image that has no file, such as one from the clipboard.
-    #[allow(dead_code)] // Pasting into the agent window is the first caller.
+    /// An encoded image that has no file, such as one an agent made.
+    #[allow(dead_code)] // Images in the conversation are the first caller.
     Bytes(ImageBytes),
     /// A download. Only Markdown buffers fetch images.
     Url(String),
@@ -92,8 +92,8 @@ struct Entry {
     version: Option<FileVersion>,
     size: Option<PixelSize>,
     state: ImageState,
-    /// The encoded download, so that dropping its pixels doesn't mean
-    /// downloading it again.
+    /// The encoded image, unless it is a file. It stays when the pixels go, so
+    /// that a download isn't repeated.
     encoded: Option<ImageBytes>,
     /// Counts this entry's jobs. An answer to an older job is ignored.
     job: u64,
@@ -233,6 +233,9 @@ impl ImageStore {
         match header {
             Ok(size) => entry.size = Some(size),
             Err(reason) => entry.state = ImageState::Failed(reason),
+        }
+        if let ImageSource::Bytes(bytes) = source {
+            entry.encoded = Some(bytes.clone());
         }
         self.entries.insert(source.clone(), entry);
         self.epoch = self.epoch.wrapping_add(1);
@@ -386,21 +389,21 @@ impl ImageStore {
     }
 
     /// Drops what was painted longest ago until the rest fits the budget. An
-    /// encoded download outlives its pixels, because fetching it again is slow.
+    /// encoded image outlives its pixels, because fetching it again is slow.
     fn drop_unused(&mut self) {
         let mut used = self.used_bytes();
         while used > self.budget {
             let frame = self.frame;
-            let Some(entry) = self
+            let Some((source, entry)) = self
                 .entries
-                .values_mut()
-                .filter(|entry| entry.last_used != frame)
-                .filter(|entry| match entry.state {
+                .iter_mut()
+                .filter(|(_, entry)| entry.last_used != frame)
+                .filter(|(_, entry)| match entry.state {
                     ImageState::Ready(_) => true,
                     ImageState::Loading => false,
                     ImageState::Idle | ImageState::Failed(_) => entry.encoded.is_some(),
                 })
-                .min_by_key(|entry| {
+                .min_by_key(|(_, entry)| {
                     (
                         !matches!(entry.state, ImageState::Ready(_)),
                         entry.last_used,
@@ -412,6 +415,12 @@ impl ImageStore {
             let before = entry.bytes();
             if matches!(entry.state, ImageState::Ready(_)) {
                 entry.state = ImageState::Idle;
+            } else if matches!(source, ImageSource::Bytes(_)) {
+                // The source holds the same bytes, so the whole entry goes.
+                let source = source.clone();
+                self.entries.remove(&source);
+                used -= before;
+                continue;
             } else {
                 entry.encoded = None;
             }
@@ -450,9 +459,9 @@ impl Job {
             image.content_hash();
         }
         Outcome {
-            encoded: match (&self.source, self.input) {
-                (ImageSource::Url(_), JobInput::Bytes(bytes)) => Some(bytes),
-                _ => None,
+            encoded: match self.input {
+                JobInput::Bytes(bytes) => Some(bytes),
+                JobInput::File(_) => None,
             },
             source: self.source,
             job: self.job,
@@ -764,8 +773,10 @@ mod tests {
             height: 10,
         }
         .rgba_bytes();
-        let mut store = ImageStore::with_budget(2 * one);
-        let images: Vec<_> = (0..3).map(|gray| bytes(png(10, 10, gray))).collect();
+        let encoded: Vec<_> = (0..3).map(|gray| png(10, 10, gray)).collect();
+        let kept = encoded.iter().map(Vec::len).sum::<usize>();
+        let mut store = ImageStore::with_budget(2 * one + kept);
+        let images: Vec<_> = encoded.into_iter().map(bytes).collect();
         for image in &images {
             store.begin_frame();
             store.paint(image);
@@ -792,6 +803,28 @@ mod tests {
         }
         store.finish_loading();
         assert!(images.iter().all(|image| store.paint(image).is_some()));
+    }
+
+    #[test]
+    fn an_image_without_a_file_counts_and_is_forgotten_when_memory_runs_short() {
+        let encoded = png(10, 10, 1);
+        let first = bytes(encoded.clone());
+        let mut store = ImageStore::with_budget(encoded.len());
+        store.track(&first);
+        assert_eq!(store.used_bytes(), encoded.len());
+        store.paint(&first);
+        store.finish_loading();
+        assert!(store.used_bytes() > encoded.len());
+
+        store.begin_frame();
+        let second = bytes(png(10, 10, 2));
+        store.paint(&second);
+        store.finish_loading();
+        assert_eq!(store.entries.len(), 1, "only the visible one is left");
+        assert!(store.size(&first).is_none());
+        store.paint(&first);
+        store.finish_loading();
+        assert_eq!(store.paint(&first).unwrap().rgba[0], 1);
     }
 
     #[test]

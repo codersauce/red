@@ -257,6 +257,15 @@ impl ClipboardProvider for SessionClipboard {
         }
     }
 
+    /// Only a key that asks for a picture gets here, so `sync_on_paste`, which
+    /// is about text that replaces a yank, doesn't apply.
+    fn get_image(&mut self) -> anyhow::Result<Option<super::ClipboardImage>> {
+        match &mut self.native {
+            Some(native) => native.get_image(),
+            None => Ok(None),
+        }
+    }
+
     fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
         match &mut self.native {
             Some(native) => native.set_text(text),

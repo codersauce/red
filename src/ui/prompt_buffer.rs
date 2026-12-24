@@ -276,6 +276,14 @@ impl PromptBuffer {
         changed
     }
 
+    /// Removes a byte range of the draft as one edit.
+    pub(crate) fn remove(&mut self, range: std::ops::Range<usize>) -> bool {
+        self.cancel_history_search();
+        let changed = self.area.remove(range);
+        self.detach_history_after_edit(changed);
+        changed
+    }
+
     pub(crate) fn delete_to_line_start(&mut self) -> bool {
         self.cancel_history_search();
         let changed = self.area.delete_to_line_start();

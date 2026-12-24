@@ -26,6 +26,8 @@ use serde::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::TreePanelModel;
+use crate::agent_images::AttachedImages;
+use crate::ui::draft_images::{remove_leftovers, remove_whole_reference};
 use crate::ui::markdown::{
     render_code_lines, render_conversation_markdown_lines, render_markdown_lines, wrap_plain_text,
     RenderedTextLine, RenderedTextLineBreak, RenderedTextSpan, TextPanelLineSelection,
@@ -54,6 +56,7 @@ use crate::{
     window::Point,
 };
 
+pub(crate) mod draft_images;
 mod notice;
 mod transcript_navigation;
 pub(crate) use notice::TextPanelNotice;
@@ -121,6 +124,9 @@ pub struct PanelManagerSnapshot {
     pub panels: Vec<PanelSessionSnapshot>,
     #[serde(default)]
     pub focused: Option<String>,
+    /// The files behind image references in a saved draft.
+    #[serde(default, skip_serializing_if = "AttachedImages::is_empty")]
+    pub(crate) images: AttachedImages,
 }
 
 #[derive(Debug, Clone)]
@@ -1079,6 +1085,8 @@ struct TextPanelComposer {
     validation: Option<&'static str>,
     temporary_context: Option<TextPanelComposerContext>,
     layout_cache: RefCell<Option<ComposerLayoutCache>>,
+    /// Rows above the draft for the images in it.
+    image_rows: usize,
 }
 
 struct TextPanelComposerContext {
@@ -1137,6 +1145,7 @@ impl TextPanelComposer {
             validation: None,
             temporary_context: None,
             layout_cache: RefCell::new(None),
+            image_rows: 0,
         }
     }
 
@@ -1689,6 +1698,29 @@ impl TextPanel {
             && self.scrollback.pending_jump.is_none()
     }
 
+    /// Retain one transcript row. If even one input row and its chrome do
+    /// not fit, hide the composer rather than drawing outside the pane.
+    fn rows_for_composer(&self, panel_height: usize) -> usize {
+        panel_height
+            .saturating_sub(text_panel_header_rows(&self.config))
+            .saturating_sub(self.status_height())
+            .saturating_sub(1)
+    }
+
+    /// Rows for the images above the draft. The draft itself comes first when
+    /// the panel is short.
+    fn composer_image_rows(&self, panel_height: usize) -> usize {
+        let Some(composer) = &self.composer else {
+            return 0;
+        };
+        let draft = composer.config.rows.max(1) + self.composer_chrome_rows();
+        if draft + composer.image_rows <= self.rows_for_composer(panel_height) {
+            composer.image_rows
+        } else {
+            0
+        }
+    }
+
     fn composer_height(&self, panel_height: usize, panel_width: usize) -> usize {
         if self.temporary_context.is_some() {
             return 0;
@@ -1696,13 +1728,8 @@ impl TextPanel {
         let Some(composer) = &self.composer else {
             return 0;
         };
-        let available = panel_height
-            .saturating_sub(text_panel_header_rows(&self.config))
-            .saturating_sub(self.status_height());
-        // Retain one transcript row. If even one input row and its chrome do
-        // not fit, hide the composer rather than drawing outside the pane.
-        let available = available.saturating_sub(1);
-        let chrome = self.composer_chrome_rows();
+        let available = self.rows_for_composer(panel_height);
+        let chrome = self.composer_chrome_rows() + self.composer_image_rows(panel_height);
         if available <= chrome {
             return 0;
         }
@@ -3350,6 +3377,8 @@ pub struct PanelManager {
     pending_focused: Option<String>,
     last_row_click: Option<RowClick>,
     last_text_link_click: Option<TextLinkClick>,
+    /// The files behind references such as `[Image #1]` in messages to agents.
+    images: AttachedImages,
 }
 
 impl PanelManager {
@@ -3510,11 +3539,13 @@ impl PanelManager {
         PanelManagerSnapshot {
             panels,
             focused: self.focused.clone(),
+            images: self.images.clone(),
         }
     }
 
     /// Stages pane state until the owning plugins recreate their resources.
     pub fn stage_restore(&mut self, snapshot: PanelManagerSnapshot) {
+        self.images = snapshot.images;
         self.pending_restore = snapshot
             .panels
             .into_iter()
@@ -3543,6 +3574,8 @@ impl PanelManager {
         PanelManagerSnapshot {
             panels,
             focused: self.pending_focused.clone(),
+            // Plugins only learn which panels come back.
+            images: AttachedImages::default(),
         }
     }
 
@@ -4311,6 +4344,7 @@ impl PanelManager {
                     .unwrap_or_else(|| crate::ui::surface_reference_actions("SCROLLBACK NORMAL")),
             );
             actions.extend(self.transcript_jump_keys.actions());
+            actions.extend(self.draft_image_action(&panel.id));
             actions
         };
         if let Some(detail) = &panel.header_detail {
@@ -5548,7 +5582,18 @@ impl PanelManager {
             return None;
         }
 
-        let previous_bytes = composer.prompt.text().len();
+        if !temporary_context && remove_whole_reference(&self.images, &mut composer.prompt, event) {
+            composer.validation = None;
+            return Some(PanelEvent {
+                panel_id: panel.id.clone(),
+                action: "composer_input".to_string(),
+                selected_index: panel.scroll,
+                row: None,
+                text: None,
+            });
+        }
+        let previous_text = composer.prompt.text();
+        let previous_bytes = previous_text.len();
         let inserted_bytes = match event {
             Event::Paste(text) => normalize_prompt_newlines(text).len(),
             Event::Key(key) => match key.code {
@@ -5567,6 +5612,9 @@ impl PanelManager {
             match composer.handle_event(event, TextPanelContentMetrics::new(panel_width).width) {
                 PromptInput::Changed => {
                     composer.validation = None;
+                    if !temporary_context {
+                        remove_leftovers(&self.images, &mut composer.prompt, &previous_text);
+                    }
                     let action = if temporary_context {
                         "filter_input"
                     } else {
@@ -5729,7 +5777,8 @@ impl PanelManager {
         let row = position.row;
         let column = position.column;
         let composer_height = panel.composer_height(placement.height, placement.width);
-        let rows = composer_height.checked_sub(panel.composer_chrome_rows())?;
+        let image_rows = panel.composer_image_rows(placement.height);
+        let rows = composer_height.checked_sub(panel.composer_chrome_rows() + image_rows)?;
         if rows == 0 {
             return None;
         }
@@ -5743,7 +5792,7 @@ impl PanelManager {
             placement
                 .y
                 .saturating_add(top)
-                .saturating_add(1)
+                .saturating_add(1 + image_rows)
                 .saturating_add(row.saturating_sub(first)),
         ))
     }
@@ -5839,6 +5888,7 @@ impl PanelManager {
                 .y
                 .saturating_add(placement.height.saturating_sub(composer_height));
             let chrome = panel.composer_chrome_rows();
+            let image_rows = panel.composer_image_rows(placement.height);
             if composer_height > chrome
                 && chrome > COMPOSER_CHROME_ROWS
                 && y + 1 == composer_top + composer_height
@@ -5870,9 +5920,9 @@ impl PanelManager {
                     let cursor_row = wrapped
                         .position(composer.prompt.display_cursor())
                         .map_or(0, |position| position.row);
-                    let rows = composer_height.saturating_sub(chrome);
+                    let rows = composer_height.saturating_sub(chrome + image_rows);
                     let first = cursor_row.saturating_sub(rows.saturating_sub(1));
-                    let row = first.saturating_add(y.saturating_sub(composer_top + 1));
+                    let row = first.saturating_add(y.saturating_sub(composer_top + 1 + image_rows));
                     let column = x.saturating_sub(metrics.x(placement.x).saturating_add(2));
                     if let Some(index) = wrapped.nearest_offset_on_row(row, column) {
                         composer.prompt.set_display_cursor(index);
@@ -6788,14 +6838,15 @@ fn render_text_panel(
             },
         );
         let help_start = buffer.shortcut_help_regions.len();
+        let image_rows = panel.composer_image_rows(height);
         render_text_panel_composer(
             buffer,
             composer,
             &panel.scrollback,
             content_position,
             metrics.width,
-            content_height + status_height,
-            composer_height.saturating_sub(panel.composer_chrome_rows()),
+            content_height + status_height + image_rows,
+            composer_height.saturating_sub(panel.composer_chrome_rows() + image_rows),
             scroll > 0,
             &palette,
             theme,

@@ -19,6 +19,7 @@ mod agent_annotations;
 mod agent_changes;
 mod agent_commands;
 mod agent_continuity;
+mod agent_draft_images;
 mod agent_edit_decision;
 mod agent_follow;
 mod agent_trust;
@@ -1828,8 +1829,6 @@ pub struct Editor {
     markdown_table_cache: RefCell<HashMap<BufferId, markdown_tables::CachedTables>>,
     markdown_conceal_cache: RefCell<HashMap<BufferId, markdown_conceal::CachedConcealment>>,
     images: RefCell<image_frame::EditorImages>,
-    /// The files behind references such as `[Image #1]` in messages to agents.
-    agent_images: crate::agent_images::AttachedImages,
     markdown_block_cache: RefCell<HashMap<BufferId, markdown_blocks::CachedBlocks>>,
     /// Bumps when the theme changes so rendered blocks can be cached against it.
     theme_generation: u64,
@@ -3890,7 +3889,6 @@ impl Editor {
             markdown_table_cache: RefCell::new(HashMap::new()),
             markdown_conceal_cache: RefCell::new(HashMap::new()),
             images: RefCell::new(image_frame::EditorImages::new()),
-            agent_images: crate::agent_images::AttachedImages::default(),
             markdown_block_cache: RefCell::new(HashMap::new()),
             theme_generation: 0,
             markdown_block_generation: 0,
@@ -14561,6 +14559,14 @@ impl Editor {
             return Ok(Some(action));
         }
 
+        if self
+            .current_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.agent_composer().is_some())
+        {
+            return Ok(self.handle_agent_composer_event(ev));
+        }
+
         if let Some(current_dialog) = &mut self.current_dialog {
             let action = current_dialog.handle_event(ev);
             if action.is_none()
@@ -14878,6 +14884,9 @@ impl Editor {
         {
             self.repeater = None;
             return Some(KeyAction::Single(Action::Refresh));
+        }
+        if let Some(action) = self.paste_draft_image(ev) {
+            return Some(action);
         }
         if let Some(event) = self
             .panel_manager

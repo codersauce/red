@@ -8,6 +8,7 @@ use std::{
     borrow::Cow,
     ops::Range,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::Context as _;
@@ -62,17 +63,70 @@ impl AttachedImages {
         images
     }
 
-    /// The reference that `range` of `text` touches only in part, so that
-    /// deleting a piece of it can delete all of it.
-    pub(crate) fn cut_reference(&self, text: &str, range: &Range<usize>) -> Option<Range<usize>> {
+    /// The reference around the character at `range`, which goes as a whole.
+    pub(crate) fn reference_at(&self, text: &str, range: &Range<usize>) -> Option<Range<usize>> {
+        self.known_references(text)
+            .find(|found| found.start < range.end && range.start < found.end)
+    }
+
+    /// What is left of references that an edit deleted only in part, as a range
+    /// of `after`.
+    pub(crate) fn leftovers(&self, before: &str, after: &str) -> Option<Range<usize>> {
+        let mut cuts = Vec::new();
+        // Between two references that begin alike, one text can come from
+        // several deletions. If one of them deletes only whole references, that
+        // is what the user did.
+        for deleted in deleted_ranges(before, after) {
+            let mut left = deleted.start..deleted.start;
+            for found in self.known_references(before) {
+                if found.start < deleted.end && deleted.start < found.end {
+                    left.start = left.start.min(found.start);
+                    left.end += found.end.saturating_sub(deleted.end);
+                }
+            }
+            if left.is_empty() {
+                return None;
+            }
+            cuts.push(left);
+        }
+        cuts.into_iter().next()
+    }
+
+    fn known_references<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
         references(text)
             .filter(|reference| (1..=self.files.len()).contains(&reference.number))
             .map(|reference| reference.range)
-            .find(|found| {
-                let overlaps = found.start < range.end && range.start < found.end;
-                overlaps && !(range.start <= found.start && found.end <= range.end)
-            })
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub(crate) fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
+}
+
+/// The parts of `before` that can be missing in `after`, if nothing else changed.
+fn deleted_ranges(before: &str, after: &str) -> Vec<Range<usize>> {
+    let Some(length) = before.len().checked_sub(after.len()).filter(|n| *n > 0) else {
+        return Vec::new();
+    };
+    let same_start = before
+        .bytes()
+        .zip(after.bytes())
+        .take_while(|(old, new)| old == new)
+        .count();
+    let same_end = before
+        .bytes()
+        .rev()
+        .zip(after.bytes().rev())
+        .take_while(|(old, new)| old == new)
+        .count();
+    (after.len() - same_end..=same_start)
+        .map(|start| start..start + length)
+        .filter(|range| before.is_char_boundary(range.start) && before.is_char_boundary(range.end))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +175,7 @@ pub(crate) fn pasted_image_file(text: &str) -> Option<PathBuf> {
     } else {
         Cow::Owned(without_escapes(text))
     };
-    let path = PathBuf::from(crate::utils::expand_user_path(&path).ok()?);
+    let path = crate::utils::expand_user_path(&path).ok()?;
     (path.is_absolute() && path.is_file() && store::file_size(&path).is_ok()).then_some(path)
 }
 
@@ -158,6 +212,25 @@ pub(crate) fn save_pasted(
     let path = directory.join(format!("{:x}.png", Sha256::digest(&png)));
     private_storage::write_record(&path, "pasted image", &png)?;
     Ok(path)
+}
+
+/// Removes pictures that were pasted long ago, except those still in `keep`. A
+/// conversation that shows one later names it instead.
+pub(crate) fn remove_old(directory: &Path, age: Duration, keep: &[PathBuf]) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let old = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified.elapsed().is_ok_and(|elapsed| elapsed >= age));
+        let pasted = path.extension().is_some_and(|extension| extension == "png");
+        if old && pasted && !keep.contains(&path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -208,22 +281,35 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_piece_of_a_reference_finds_all_of_it() {
+    fn deleting_a_piece_of_a_reference_takes_all_of_it() {
         let mut images = AttachedImages::default();
         images.attach("/a.png".into());
-        let text = "é [Image #1] and [Image #7]";
-        let whole = 3..13;
-        assert_eq!(&text[whole.clone()], "[Image #1]");
-        assert_eq!(images.cut_reference(text, &(12..13)), Some(whole.clone()));
-        assert_eq!(images.cut_reference(text, &(0..4)), Some(whole.clone()));
-        assert_eq!(images.cut_reference(text, &whole), None, "already whole");
-        assert_eq!(images.cut_reference(text, &(0..3)), None);
-        assert_eq!(images.cut_reference(text, &(13..14)), None);
-        assert_eq!(
-            images.cut_reference(text, &(26..27)),
-            None,
-            "not an image, so it is ordinary text"
-        );
+        images.attach("/b.png".into());
+        let text = "é [Image #1][Image #2] and [Image #7]";
+        assert_eq!(&text[3..13], "[Image #1]");
+        assert_eq!(images.reference_at(text, &(12..13)), Some(3..13));
+        assert_eq!(images.reference_at(text, &(3..4)), Some(3..13));
+        assert_eq!(images.reference_at(text, &(2..3)), None);
+        let unknown = text.len() - 1..text.len();
+        assert_eq!(images.reference_at(text, &unknown), None);
+
+        // Any edit that leaves pieces, such as deleting a word.
+        for (deleted, cleaned) in [
+            (12..13, "é [Image #2] and [Image #7]"),
+            (0..5, "[Image #2] and [Image #7]"),
+            (8..15, "é  and [Image #7]"),
+            (0..3, "[Image #1][Image #2] and [Image #7]"),
+            (3..13, "é [Image #2] and [Image #7]"),
+        ] {
+            let mut after = text.to_string();
+            after.replace_range(deleted.clone(), "");
+            if let Some(left) = images.leftovers(text, &after) {
+                after.replace_range(left, "");
+            }
+            assert_eq!(after, cleaned, "{deleted:?}");
+        }
+        assert_eq!(images.leftovers("[Image #1]", "[Image #1]x"), None);
+        assert_eq!(images.leftovers("[Image #1]", "other"), None);
     }
 
     #[test]
@@ -284,5 +370,18 @@ mod tests {
             assert_eq!((mode(&store), mode(&first)), (0o700, 0o600));
         }
         assert!(save_pasted(&store, 2, 2, &[9; 3]).is_err());
+    }
+
+    #[test]
+    fn old_pastes_go_unless_a_draft_still_has_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = save_pasted(dir.path(), 2, 1, &[9; 8]).unwrap();
+        let old = save_pasted(dir.path(), 1, 2, &[9; 8]).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "mine").unwrap();
+        remove_old(dir.path(), Duration::from_secs(3600), &[]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        remove_old(dir.path(), Duration::ZERO, std::slice::from_ref(&kept));
+        assert!(kept.exists() && !old.exists());
+        assert!(dir.path().join("notes.txt").exists());
     }
 }
