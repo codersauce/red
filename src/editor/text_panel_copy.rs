@@ -27,6 +27,7 @@ impl Editor {
         // A failed delivery leaves its reason here, usually for the message row.
         self.clipboard_notice = None;
         self.set_default_register(content);
+        self.clipboard_source_panel = Some(panel_id.to_owned());
         let notice = match self.clipboard_notice.take() {
             Some(reason) => TextPanelNotice::failed(reason),
             None => TextPanelNotice::copied(what),
@@ -37,11 +38,7 @@ impl Editor {
     /// A detached client learns only after the copy that it could not be delivered.
     /// Correct the panel that announced it; other copies report on the message row.
     pub(super) fn show_clipboard_failure(&mut self, reason: String) {
-        let panel_id = self
-            .panel_manager
-            .panel_with_copy_notice()
-            .map(str::to_owned);
-        match panel_id {
+        match self.clipboard_source_panel.take() {
             Some(panel_id) => {
                 self.show_text_panel_notice(&panel_id, TextPanelNotice::failed(reason));
             }

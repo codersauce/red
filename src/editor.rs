@@ -2128,6 +2128,8 @@ pub struct Editor {
     /// System clipboard bridge for the default register.
     clipboard: Box<dyn ClipboardProvider>,
     clipboard_notice: Option<String>,
+    /// The text panel whose text was written to the clipboard last, if it was one.
+    clipboard_source_panel: Option<String>,
 
     /// Map of diagnostics per file uri
     diagnostics: HashMap<String, Vec<Diagnostic>>,
@@ -4012,6 +4014,7 @@ impl Editor {
             registers: HashMap::new(),
             clipboard,
             clipboard_notice: None,
+            clipboard_source_panel: None,
             diagnostics: HashMap::new(),
             diagnostic_reports: diagnostics::DiagnosticReports::default(),
             agent_lsp: agent_lsp::AgentLsp::default(),
@@ -23486,12 +23489,19 @@ impl Editor {
         self.set_register(DEFAULT_REGISTER, content);
     }
 
+    /// Copies `text`, and makes sure that a late failure is not blamed on a text panel
+    /// that copied something earlier.
+    fn copy_to_clipboard(&mut self, text: &str) -> anyhow::Result<CopyOutcome> {
+        self.clipboard_source_panel = None;
+        self.clipboard.copy(text, &mut self.stdout)
+    }
+
     fn write_system_clipboard(&mut self, text: &str) {
         if !self.config.clipboard.enabled || !self.config.clipboard.sync_on_yank {
             return;
         }
 
-        match self.clipboard.copy(text, &mut self.stdout) {
+        match self.copy_to_clipboard(text) {
             Ok(CopyOutcome::Written | CopyOutcome::Sent | CopyOutcome::Deferred) => {}
             result => self.clipboard_notice = Some(SessionClipboard::report(result)),
         }
@@ -24513,8 +24523,7 @@ impl Editor {
         if !self.config.clipboard.enabled || !self.clipboard.is_available() {
             return Err(Self::rpc_error(-32004, "system clipboard is unavailable"));
         }
-        self.clipboard
-            .copy(&params.text, &mut self.stdout)
+        self.copy_to_clipboard(&params.text)
             .map_err(|error| Self::rpc_error(-32003, error))?;
         Ok(Value::Null)
     }

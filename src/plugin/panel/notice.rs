@@ -120,15 +120,6 @@ impl PanelManager {
         fits
     }
 
-    /// The panel that currently claims a copy succeeded. A detached client reports
-    /// a failed delivery only after the copy was announced.
-    pub(crate) fn panel_with_copy_notice(&self) -> Option<&str> {
-        self.notice
-            .as_ref()
-            .filter(|shown| shown.notice.kind == NoticeKind::Copied)
-            .map(|shown| shown.panel_id.as_str())
-    }
-
     /// Lets a key press end the notice early. [`Self::poll_text_panel_notice`] then
     /// removes it, because a key alone may not repaint the panel.
     pub(crate) fn dismiss_text_panel_notice(&mut self, now: Instant) {

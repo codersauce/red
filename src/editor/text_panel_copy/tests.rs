@@ -428,3 +428,22 @@ async fn a_detached_failure_replaces_the_confirmation_in_the_panel() {
     assert_eq!(core.editor.last_error.as_deref(), Some("clipboard: later"));
     core.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_failed_document_yank_leaves_the_confirmation_of_a_panel_copy() {
+    let (editor, _) = editor_with_answer("alpha beta");
+    let mut core = DetachedEditorCore::new(editor).await.unwrap();
+    core.mark_frame_presented(core.revision);
+    core.editor
+        .copy_focused_text_panel(Content::charwise("alpha".into()), "answer");
+    assert_eq!(core.take_clipboard_write().as_deref(), Some("alpha"));
+
+    core.editor
+        .set_default_register(Content::charwise("document".into()));
+    assert_eq!(core.take_clipboard_write().as_deref(), Some("document"));
+    core.clipboard_result("clipboard: denied".into()).unwrap();
+
+    assert_eq!(core.editor.last_error.as_deref(), Some("clipboard: denied"));
+    assert!(shows(&mut core.editor, "Copied answer"));
+    core.shutdown().await;
+}
