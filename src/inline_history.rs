@@ -159,16 +159,11 @@ impl InlineChangeSummary {
             offsets.push(offsets.last().copied().unwrap_or(0) + line.chars().count());
         }
         let diff = similar::TextDiff::from_lines(before, after);
-        let hunks = diff
-            .ops()
-            .iter()
-            .filter(|op| op.tag() != similar::DiffTag::Equal)
-            .map(|op| {
-                let range = op.new_range();
-                InlineChangeHunk {
-                    start_char: offsets[range.start],
-                    end_char: offsets[range.end],
-                }
+        let hunks = crate::diff_ranges::changed_ranges(diff.ops())
+            .into_iter()
+            .map(|(_, range)| InlineChangeHunk {
+                start_char: offsets[range.start],
+                end_char: offsets[range.end],
             })
             .collect();
         Self {
@@ -630,6 +625,52 @@ impl InlineHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn change_positions_stay_in_order_for_random_edits() {
+        let mut texts = crate::diff_ranges::random_texts(4);
+        for _ in 0..20_000 {
+            let (before, after) = (texts.next().unwrap(), texts.next().unwrap());
+            let case = format!("{before:?} -> {after:?}");
+            let hunks = crate::editing::line_hunks(&before, &after);
+            let mut starts = vec![0];
+            for line in after.split_inclusive('\n') {
+                starts.push(starts.last().unwrap() + line.chars().count());
+            }
+
+            let summary = InlineChangeSummary::new(&before, &after);
+            let expected: Vec<_> = hunks
+                .iter()
+                .map(|hunk| InlineChangeHunk {
+                    start_char: starts[hunk.new_lines.start],
+                    end_char: starts[hunk.new_lines.end],
+                })
+                .collect();
+            assert_eq!(summary.hunks, expected, "{case}");
+
+            let edit = InlineAgentEdit::new(before, after, "edit".into(), true);
+            let expected: Vec<_> = hunks.iter().map(|hunk| hunk.new_lines.start).collect();
+            assert_eq!(edit.changed_lines(), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn sessions_with_wrong_lines_from_earlier_versions_stay_valid() {
+        let mut outcome = InlineAgentOutcome::new("session".into(), "turn".into());
+        let edit = InlineAgentEdit::new("b\n\n".into(), "\n\n".into(), "edit".into(), true);
+        assert_eq!(edit.changed_lines(), [0, 1]);
+        outcome.record("a.txt".into(), false, edit);
+
+        let mut stored = serde_json::to_value(&outcome).unwrap();
+        for (lines, valid) in [
+            (serde_json::json!([1, 1]), true),
+            (serde_json::json!([1]), false),
+        ] {
+            stored["files"][0]["edits"][0]["changed_lines"] = lines;
+            let restored: InlineAgentOutcome = serde_json::from_value(stored.clone()).unwrap();
+            assert_eq!(restored.validate().is_ok(), valid);
+        }
+    }
 
     #[test]
     fn identical_reviewed_sources_are_deduplicated_and_validated() {
