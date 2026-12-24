@@ -294,14 +294,7 @@ impl Editor {
             self.set_legacy_message(Some("Directory buffers are read-only".into()));
             return Ok(());
         }
-        let mut paste = matches!(
-            input.binding,
-            Binding::Command(Command {
-                action: vimlet::Action::Paste { .. },
-                ..
-            })
-        );
-        let command = registers::CommandUse::new(
+        let mut command = registers::CommandUse::new(
             &input,
             self.file_vim.inserting(),
             self.current_buffer().revision(),
@@ -309,7 +302,7 @@ impl Editor {
         match self.begin_register_use(&command).await {
             RegisterUse::Ready => {}
             RegisterUse::Empty => {
-                paste = false;
+                command.paste = false;
                 input.binding = Binding::Command(Command::new(
                     vimlet::Action::Operate {
                         operator: Operator::Delete,
@@ -320,7 +313,7 @@ impl Editor {
             }
             RegisterUse::Cancel => return Ok(()),
         }
-        if paste && !self.file_vim.register_pending() {
+        if command.paste && !self.file_vim.register_pending() {
             self.refresh_default_register_from_system_clipboard().await;
             if let Some(content) = self.registers.get(&super::DEFAULT_REGISTER) {
                 let register = vim_register(content);

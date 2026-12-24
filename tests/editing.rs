@@ -14075,6 +14075,43 @@ async fn a_register_prefix_never_edits_the_file_by_itself() {
 #[tokio::test]
 async fn selected_registers_match_neovim() {
     for (original, keys, expected, cursor) in [
+        // `p` stores the text it replaces, also from an empty register. `P` keeps the registers.
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "yywviw\"_pP",
+            "onetwo \ntwo x\nthree\nfour\n",
+            (5, 0),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "yywviw\"_PP",
+            "one two\none \ntwo x\nthree\nfour\n",
+            (0, 0),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "yywviw\"zPP",
+            "one two\none \ntwo x\nthree\nfour\n",
+            (0, 0),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "xwviw\"_P\"-P",
+            "neo \ntwo x\nthree\nfour\n",
+            (2, 0),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "yywviw\"_P.P",
+            "one two\nonetwo x\nthree\nfour\n",
+            (0, 0),
+        ),
+        (
+            "one two\ntwo x\nthree\nfour\n",
+            "yyw\u{16}j\"_PP",
+            "one two\none wo\ntwo \nthree\nfour\n",
+            (0, 0),
+        ),
         (
             "one two\ntwo\nthree\n",
             "\"ayyjp",

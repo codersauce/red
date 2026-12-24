@@ -34,7 +34,9 @@ pub(super) struct LastChange {
 /// The facts about a command that decide what `.` repeats.
 #[derive(Clone, Copy)]
 pub(super) struct CommandUse {
-    paste: bool,
+    pub(super) paste: bool,
+    /// `P` over a selection does not store the text that it replaces.
+    keeps_registers: bool,
     repeat: bool,
     /// Typing in Insert mode and history commands leave the last change alone.
     changes_repeat: bool,
@@ -49,6 +51,7 @@ impl CommandUse {
         };
         Self {
             paste: matches!(action, Some(vimlet::Action::Paste { .. })),
+            keeps_registers: matches!(action, Some(vimlet::Action::Paste { before: true })),
             repeat: matches!(action, Some(vimlet::Action::Repeat)),
             changes_repeat: !inserting && !matches!(action, Some(vimlet::Action::History(_))),
             revision,
@@ -59,6 +62,7 @@ impl CommandUse {
     pub(super) fn searched_operator(revision: u64) -> Self {
         Self {
             paste: false,
+            keeps_registers: false,
             repeat: false,
             changes_repeat: true,
             revision,
@@ -337,6 +341,14 @@ impl Editor {
                 }));
                 self.file_vim.forget_register();
                 if empty && command.paste && self.is_visual() {
+                    if command.keeps_registers {
+                        self.file_vim.register = Some(SelectedRegister {
+                            name: Some(BLACK_HOLE),
+                            count: None,
+                            before: self.file_vim.session.registers().clone(),
+                            loan: None,
+                        });
+                    }
                     RegisterUse::Empty
                 } else {
                     RegisterUse::Cancel
