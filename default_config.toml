@@ -188,7 +188,7 @@ plugin_commands = []
 native_codex = true
 # Keep highlights static without the cursor trail or file creation sparkle.
 reduced_motion = false
-# Preview edits without leaving the current file. Alt-f toggles it in the pane.
+# Preview edits and commands without leaving the current file. Alt-f toggles it in the pane.
 follow_tool_calls = false
 # Apply edits confined to the exact inline target immediately. These edits stay
 # unsaved and undoable. Wider same-file proposals always require review.

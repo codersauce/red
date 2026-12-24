@@ -2,7 +2,7 @@
 use crate::{
     agent_backend::{
         ids::TurnId,
-        types::{ToolActivity, ToolKind, ToolStatus},
+        types::{CommandEvent, CommandOutcome, ToolActivity, ToolKind, ToolStatus},
     },
     agent_tools::{
         dispatch::dispatch_turn_tool,
@@ -192,6 +192,43 @@ impl NativeTools {
         Some(tool)
     }
 
+    /// Claude reports output only at the end, with the exit code as a first line.
+    pub fn command_finished(tool: &ToolActivity, block: &Value) -> Option<CommandEvent> {
+        if !matches!(tool.kind, ToolKind::Tool) {
+            return None;
+        }
+        let content = &block["content"];
+        let output = match content.as_array() {
+            Some(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None => content.as_str().unwrap_or_default().to_string(),
+        };
+        let mut exit = None;
+        let mut text = output.as_str();
+        if matches!(tool.status, ToolStatus::Failed) {
+            let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+            if let Some(code) = first
+                .strip_prefix("Exit code ")
+                .and_then(|code| code.trim().parse().ok())
+            {
+                (exit, text) = (Some(code), rest);
+            }
+        }
+        Some(CommandEvent::Finished {
+            id: tool.tool_call_id.clone(),
+            output: Some(text.to_string()),
+            outcome: match tool.status {
+                ToolStatus::Completed => CommandOutcome::Passed,
+                ToolStatus::Failed => CommandOutcome::Failed(exit),
+                _ => CommandOutcome::Cancelled,
+            },
+            elapsed: None,
+        })
+    }
+
     pub fn unfinished(&mut self) -> impl Iterator<Item = ToolActivity> + '_ {
         self.stop();
         self.activities.drain().map(|(_, mut tool)| {
@@ -204,6 +241,52 @@ impl NativeTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finished_command_reports_its_whole_output_and_exit_code() {
+        let mut tools = NativeTools::default();
+        let cwd = Path::new("/workspace");
+        for (error, content, interrupted, output, outcome) in [
+            (false, json!("ok\n"), false, "ok\n", CommandOutcome::Passed),
+            (
+                true,
+                json!([{"type":"text","text":"Exit code 2\nbad\nworse"}]),
+                false,
+                "bad\nworse",
+                CommandOutcome::Failed(Some(2)),
+            ),
+            (
+                true,
+                json!("timed out"),
+                false,
+                "timed out",
+                CommandOutcome::Failed(None),
+            ),
+            (true, json!(""), true, "", CommandOutcome::Cancelled),
+        ] {
+            tools
+                .start("a", "Bash", &json!({"command":"make"}), cwd)
+                .unwrap();
+            let block = json!({"tool_use_id":"a","is_error":error,"content":content});
+            let tool = tools.finish(&block, interrupted).unwrap();
+            assert!(
+                NativeTools::command_finished(&tool, &block)
+                    == Some(CommandEvent::Finished {
+                        id: "a".into(),
+                        output: Some(output.into()),
+                        outcome,
+                        elapsed: None,
+                    }),
+                "{output}"
+            );
+        }
+        tools
+            .start("r", "Read", &json!({"file_path":"a.rs"}), cwd)
+            .unwrap();
+        let block = json!({"tool_use_id":"r","content":"private"});
+        let tool = tools.finish(&block, false).unwrap();
+        assert!(NativeTools::command_finished(&tool, &block).is_none());
+    }
 
     #[test]
     fn native_file_activity_shows_only_paths_and_ignores_mcp() {

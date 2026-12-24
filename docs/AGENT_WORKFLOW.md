@@ -687,8 +687,9 @@ Codex must use `read_file` through Red instead.
 ### Watch and review
 
 Click **Follow** in the Agent header or press Alt-f in the pane to preview
-editor edits. Follow is off by default and never changes execution access.
-Set `follow_tool_calls = true` under `[agent]` to start with Follow on.
+editor edits and the commands the agent runs. Follow is off by default and
+never changes execution access. Set `follow_tool_calls = true` under `[agent]`
+to start with Follow on.
 The preview uses a separate viewport while the pane is focused. Detach or
 return to the editor to see your own file. Explicit navigation requests such
 as “open the definition” still move the real editor. Background reads stay
@@ -700,6 +701,34 @@ a draft with the path and line and keeps an existing draft intact. At completion
 the preview favors the first source file over tests, manifests and README
 files. A new buffer revision invalidates the old preview. Set
 `[agent] reduced_motion = true` to keep static markers without animation.
+
+#### Watch commands
+
+In builds with the `terminal` feature, a command that runs for more than a
+moment appears in the same preview, in a terminal drawn from its output. Codex
+output is live. Claude Code sends it when the command ends. Quick commands stay
+in Activity. An edit takes the preview back, and a command that is still running
+continues as a short note in the file's title.
+
+The agent's own sandbox and approvals still apply: Red only shows the output, so
+you cannot type into these commands or stop one from its terminal. Use Stop in
+the Agent pane. At the end of a turn the edited file returns, except after a
+failed command, which stays until the agent's next action.
+
+| Key in the Agent pane | Action |
+| --- | --- |
+| Alt-t | Open the command as a terminal window, or show the latest one |
+| Alt-q | Start a draft about the command |
+| Alt-j, Alt-k | Step through error lines after a failure |
+
+A click on the preview also opens the window, where you can move, search and
+yank. `i` follows the output again.
+
+The title mark pulses with output, new lines arrive tinted, and the diamond
+moves to the first error it recognizes. A command that failed and then passes
+gets a few sparks and its number of tries. `reduced_motion` keeps the facts
+without these effects. The preview can hold up to 1 MiB of a command's output
+before you look at it and never saves it to a session.
 
 **Changes** above a reply lists editor writes and their save status at the
 time of the edit. Select a file to open its first changed line or the heading

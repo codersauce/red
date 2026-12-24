@@ -20,7 +20,7 @@ use ghostty_vt::{
     style::{PaletteIndex, RgbColor, Underline},
     terminal::{
         ClipboardLocation, ColorScheme, Event, Mode, Options, Point, PointCoordinate,
-        ScrollViewport, Terminal,
+        ProgressState, ScrollViewport, Terminal,
     },
 };
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -28,8 +28,8 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use super::{
     keys,
     sgr::{self, Attributes},
-    ExitStatus, MouseInput, Pumped, SpawnOptions, TerminalColors, TerminalCursor,
-    TerminalCursorShape, Transcript,
+    ExitStatus, MouseInput, Pumped, ScreenOptions, ScreenPosition, SpawnOptions, TerminalColors,
+    TerminalCursor, TerminalCursorShape, Transcript,
 };
 use crate::{color::Color, theme::Style};
 
@@ -63,12 +63,8 @@ struct Engine {
     mouse_event: mouse::Event,
 }
 
-pub struct TerminalSession {
-    /// Editor futures must be `Send`, although the editor never changes threads.
-    /// `Fragile` upholds that by panicking if the engine is used from another one.
-    engine: Fragile<Engine>,
-    default_colors: (Color, Color),
-
+/// The program behind a terminal, and the threads that carry its bytes.
+struct Process {
     master: Box<dyn MasterPty + Send>,
     input: Sender<Vec<u8>>,
     output: Receiver<Vec<u8>>,
@@ -78,8 +74,28 @@ pub struct TerminalSession {
     pid: Option<u32>,
     /// An interactive shell, which waits at a prompt between programs.
     interactive: bool,
+}
+
+impl Process {
+    /// Types into the program, if Red runs one.
+    fn send(process: Option<&Self>, bytes: Vec<u8>) {
+        if let Some(process) = process {
+            let _ = process.input.send(bytes);
+        }
+    }
+}
+
+pub struct TerminalSession {
+    /// Editor futures must be `Send`, although the editor never changes threads.
+    /// `Fragile` upholds that by panicking if the engine is used from another one.
+    engine: Fragile<Engine>,
+    default_colors: (Color, Color),
+    /// `None` when someone else runs the program and only its output is shown.
+    process: Option<Process>,
 
     title: String,
+    /// Percentage from the program's own progress reports.
+    progress: Option<u8>,
     size: (u16, u16),
     focused: bool,
     hold_started: Option<Instant>,
@@ -93,14 +109,18 @@ impl std::fmt::Debug for TerminalSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never print the screen: it can hold secrets.
         f.debug_struct("TerminalSession")
-            .field("pid", &self.pid)
+            .field(
+                "pid",
+                &self.process.as_ref().and_then(|process| process.pid),
+            )
             .field("size", &self.size)
             .finish_non_exhaustive()
     }
 }
 
 impl TerminalSession {
-    pub fn spawn(options: SpawnOptions) -> anyhow::Result<Self> {
+    /// A screen without a program: it shows what [`Self::feed`] gives it.
+    pub fn screen(options: &ScreenOptions) -> anyhow::Result<Self> {
         let size = (options.cols.max(1), options.rows.max(1));
         let mut terminal = Terminal::new(Options {
             cols: size.0,
@@ -114,7 +134,35 @@ impl TerminalSession {
         terminal.set_xtversion(Some(format!("red {}", env!("CARGO_PKG_VERSION"))));
         // Pixel sizes are unknown here, so give each cell a nominal 1x1.
         terminal.resize(size.0, size.1, 1, 1)?;
+        let mut session = Self {
+            engine: Fragile::new(Engine {
+                terminal,
+                render: RenderState::new()?,
+                rows: RowIterator::new()?,
+                cells: CellIterator::new()?,
+                key_encoder: key::Encoder::new()?,
+                key_event: key::Event::new()?,
+                mouse_encoder: mouse::Encoder::new()?,
+                mouse_event: mouse::Event::new()?,
+            }),
+            default_colors: (DEFAULT_FOREGROUND, DEFAULT_BACKGROUND),
+            process: None,
+            title: String::new(),
+            progress: None,
+            size,
+            focused: false,
+            hold_started: None,
+            dirty: true,
+            exited: None,
+            exit_reported: false,
+        };
+        session.set_colors(&options.colors);
+        Ok(session)
+    }
 
+    pub fn spawn(options: SpawnOptions) -> anyhow::Result<Self> {
+        let mut session = Self::screen(&options.screen)?;
+        let size = session.size;
         let pair = native_pty_system()
             .openpty(pty_size(size))
             .context("Could not open a terminal")?;
@@ -156,18 +204,7 @@ impl TerminalSession {
             let _ = exit_tx.send(ExitStatus { code });
         })?;
 
-        let mut session = Self {
-            engine: Fragile::new(Engine {
-                terminal,
-                render: RenderState::new()?,
-                rows: RowIterator::new()?,
-                cells: CellIterator::new()?,
-                key_encoder: key::Encoder::new()?,
-                key_event: key::Event::new()?,
-                mouse_encoder: mouse::Encoder::new()?,
-                mouse_event: mouse::Event::new()?,
-            }),
-            default_colors: (DEFAULT_FOREGROUND, DEFAULT_BACKGROUND),
+        session.process = Some(Process {
             master: pair.master,
             input,
             output,
@@ -175,25 +212,46 @@ impl TerminalSession {
             killer,
             pid,
             interactive: options.command.is_none(),
-            title: String::new(),
-            size,
-            focused: false,
-            hold_started: None,
-            dirty: true,
-            exited: None,
-            exit_reported: false,
-        };
-        session.set_colors(&options.colors);
+        });
         Ok(session)
+    }
+
+    /// Shows output of a program that runs elsewhere. It cannot answer or copy.
+    pub fn feed(&mut self, text: &str) {
+        // Output read through a pipe has bare line feeds, which a PTY would translate.
+        let bytes = text.replace('\n', "\r\n");
+        self.engine.get_mut().terminal.vt_write(bytes.as_bytes());
+        self.dirty = true;
+        self.apply_events(&mut Pumped::default());
+    }
+
+    /// Reports the end of a program that runs elsewhere.
+    pub fn finish(&mut self, status: ExitStatus) {
+        self.exited.get_or_insert((status, Instant::now()));
+    }
+
+    pub fn is_output_only(&self) -> bool {
+        self.process.is_none()
+    }
+
+    pub fn progress(&self) -> Option<u8> {
+        self.progress
+    }
+
+    fn send(&self, bytes: Vec<u8>) {
+        Process::send(self.process.as_ref(), bytes);
     }
 
     /// Feeds pending output to the emulator, within a time budget.
     pub fn pump(&mut self) -> Pumped {
         let mut pumped = Pumped::default();
         let started = Instant::now();
-        let mut drained = false;
+        let mut drained = self.process.is_none();
         while started.elapsed() < PUMP_BUDGET {
-            match self.output.try_recv() {
+            let Some(process) = &self.process else {
+                break;
+            };
+            match process.output.try_recv() {
                 Ok(bytes) => {
                     self.engine.get_mut().terminal.vt_write(&bytes);
                     self.dirty = true;
@@ -207,7 +265,8 @@ impl TerminalSession {
             }
         }
         if self.exited.is_none() {
-            if let Ok(status) = self.exit.try_recv() {
+            let status = self.process.as_ref().map(|process| process.exit.try_recv());
+            if let Some(Ok(status)) = status {
                 self.exited = Some((status, Instant::now()));
             }
         }
@@ -234,8 +293,9 @@ impl TerminalSession {
     fn apply_events(&mut self, pumped: &mut Pumped) {
         for event in self.engine.get_mut().terminal.events() {
             match event {
-                Event::PtyWrite(bytes) => {
-                    let _ = self.input.send(bytes);
+                Event::PtyWrite(bytes) => Process::send(self.process.as_ref(), bytes),
+                Event::ProgressReport { state, progress } => {
+                    self.progress = progress.filter(|_| state == ProgressState::Set);
                 }
                 Event::TitleChanged(title) => {
                     self.title = title.chars().filter(|c| !c.is_control()).collect();
@@ -268,15 +328,16 @@ impl TerminalSession {
     /// Whether closing would interrupt something other than an idle shell prompt.
     /// Platforms that cannot tell report true while the child runs.
     pub fn is_busy(&self) -> bool {
-        if self.exited.is_some() {
+        let Some(process) = self.process.as_ref().filter(|_| self.exited.is_none()) else {
             return false;
-        }
+        };
         // A shell can replace itself with the command it runs, in the same process.
-        if !self.interactive {
+        if !process.interactive {
             return true;
         }
         #[cfg(unix)]
-        if let (Some(foreground), Some(pid)) = (self.master.process_group_leader(), self.pid) {
+        if let (Some(foreground), Some(pid)) = (process.master.process_group_leader(), process.pid)
+        {
             return i64::from(foreground) != i64::from(pid);
         }
         true
@@ -291,8 +352,10 @@ impl TerminalSession {
         if let Err(error) = self.engine.get_mut().terminal.resize(size.0, size.1, 1, 1) {
             crate::log!("terminal resize failed: {error}");
         }
-        if let Err(error) = self.master.resize(pty_size(size)) {
-            crate::log!("PTY resize failed: {error}");
+        if let Some(process) = &self.process {
+            if let Err(error) = process.master.resize(pty_size(size)) {
+                crate::log!("PTY resize failed: {error}");
+            }
         }
         self.dirty = true;
         // An in-band size report is queued like any other reply.
@@ -388,7 +451,7 @@ impl TerminalSession {
             engine.terminal.scroll_viewport(ScrollViewport::Bottom);
             self.dirty = true;
         }
-        let _ = self.input.send(bytes);
+        self.send(bytes);
     }
 
     /// Forwards mouse input if the program asked for it. Returns whether it did.
@@ -400,7 +463,7 @@ impl TerminalSession {
         y: usize,
     ) -> bool {
         let engine = self.engine.get_mut();
-        if !engine.terminal.is_mouse_tracking().unwrap_or(false) {
+        if self.process.is_none() || !engine.terminal.is_mouse_tracking().unwrap_or(false) {
             return false;
         }
         let button = |button| match button {
@@ -446,7 +509,7 @@ impl TerminalSession {
             .is_ok()
             && !bytes.is_empty()
         {
-            let _ = self.input.send(bytes);
+            self.send(bytes);
         }
         true
     }
@@ -487,7 +550,7 @@ impl TerminalSession {
             };
             let mut bytes = [0; 8];
             if let Ok(length) = event.encode(&mut bytes) {
-                let _ = self.input.send(bytes[..length].to_vec());
+                self.send(bytes[..length].to_vec());
             }
         }
     }
@@ -588,6 +651,62 @@ impl TerminalSession {
             }))
     }
 
+    pub fn position(&self) -> ScreenPosition {
+        let terminal = &self.engine.get().terminal;
+        let read = || -> ghostty_vt::error::Result<ScreenPosition> {
+            let above = terminal
+                .total_rows()?
+                .saturating_sub(usize::from(self.size.1));
+            Ok(ScreenPosition {
+                cursor: (
+                    above + usize::from(terminal.cursor_y()?),
+                    usize::from(terminal.cursor_x()?),
+                ),
+                top: terminal.scrollbar()?.offset as usize,
+            })
+        };
+        read().unwrap_or_default()
+    }
+
+    /// Shows history from `row` on, counted like [`ScreenPosition`].
+    pub fn scroll_to_row(&mut self, row: usize) {
+        let terminal = &mut self.engine.get_mut().terminal;
+        terminal.scroll_viewport(ScrollViewport::Row(row));
+        self.dirty = true;
+    }
+
+    /// First rows of the lines that satisfy `wanted`, counted like [`ScreenPosition`].
+    pub fn rows_where(&self, wanted: impl Fn(&str) -> bool) -> anyhow::Result<Vec<usize>> {
+        let text = self.transcript()?.text;
+        let mut lines = text.lines();
+        let terminal = &self.engine.get().terminal;
+        let mut found = Vec::new();
+        for row in 0..terminal.total_rows()? {
+            if self.continues_line(row)? {
+                continue;
+            }
+            match lines.next() {
+                Some(line) if wanted(line) => found.push(row),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether output wrapped onto `row` from the one above.
+    fn continues_line(&self, row: usize) -> anyhow::Result<bool> {
+        if row == 0 {
+            return Ok(false);
+        }
+        let point = Point::Screen(PointCoordinate {
+            x: 0,
+            y: row as u32,
+        });
+        let row = self.engine.get().terminal.grid_ref(point)?.row()?;
+        Ok(row.is_wrap_continuation()?)
+    }
+
     /// Copies the screen and history as text.
     pub fn transcript(&self) -> anyhow::Result<Transcript> {
         let engine = self.engine.get();
@@ -612,16 +731,7 @@ impl TerminalSession {
         let (mut cursor_line, mut cursor_wrapped, mut top) = (0, 0, (0, 0));
         for row in 0..=cursor_row.max(top_row).min(total.saturating_sub(1)) {
             if row > 0 {
-                let point = Point::Screen(PointCoordinate {
-                    x: 0,
-                    y: row as u32,
-                });
-                if engine
-                    .terminal
-                    .grid_ref(point)?
-                    .row()?
-                    .is_wrap_continuation()?
-                {
+                if self.continues_line(row)? {
                     wrapped += 1;
                 } else {
                     (line, wrapped) = (line + 1, 0);
@@ -656,7 +766,9 @@ impl Drop for TerminalSession {
         if self.exited.is_some() {
             return;
         }
-        hang_up(self.pid, &*self.master, self.killer.as_mut());
+        if let Some(process) = &mut self.process {
+            hang_up(process.pid, &*process.master, process.killer.as_mut());
+        }
     }
 }
 

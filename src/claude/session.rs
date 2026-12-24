@@ -2,6 +2,7 @@
 use super::{
     history,
     launch::{validate_model, Launch, Process, SETUP_TIMEOUT},
+    native::NativeTools,
 };
 use crate::{
     agent_backend::{
@@ -11,7 +12,8 @@ use crate::{
         },
         ids::{QueryId, SessionId, TurnId},
         types::{
-            Activity, ModelInfo, ModelResult, ModelSelection, Prompt, ToolActivity, ToolStatus,
+            Activity, CommandEvent, ModelInfo, ModelResult, ModelSelection, Prompt, ToolActivity,
+            ToolStatus,
         },
     },
     agent_conversation::{EDITOR_CONTEXT_PREFIX, RECAP_FOLLOW_UP, RECAP_PREFIX},
@@ -90,7 +92,7 @@ struct Actor {
     native_names: HashSet<String>,
     turn: Option<Running>,
     calls: JoinSet<ToolReply>,
-    native: super::native::NativeTools,
+    native: NativeTools,
     model: ModelInfo,
 }
 
@@ -452,6 +454,11 @@ impl Actor {
                             block,
                             f["tool_use_result"]["interrupted"] == true || turn.interrupt.is_some(),
                         ) {
+                            if let Some(event) = NativeTools::command_finished(&tool, block) {
+                                self.session
+                                    .emit(turn.id, TurnEventKind::Command(event))
+                                    .await?;
+                            }
                             self.session
                                 .emit(
                                     turn.id,
@@ -510,6 +517,17 @@ impl Actor {
                                     self.native
                                         .start(id, name, &block["input"], &self.session.cwd)
                                 {
+                                    if name == "Bash" {
+                                        let command = block["input"]["command"].as_str();
+                                        let event = CommandEvent::Started {
+                                            id: id.into(),
+                                            command: command.unwrap_or_default().into(),
+                                            cwd: self.session.cwd.to_string_lossy().into(),
+                                        };
+                                        self.session
+                                            .emit(turn.id, TurnEventKind::Command(event))
+                                            .await?;
+                                    }
                                     self.session
                                         .emit(
                                             turn.id,

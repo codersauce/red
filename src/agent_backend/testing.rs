@@ -714,7 +714,8 @@ pub(crate) fn assert_turn_discipline(events: &[Event]) {
             }
             TurnEventKind::Delta(_)
             | TurnEventKind::MessageDone(_)
-            | TurnEventKind::Activity(_) => this.content = true,
+            | TurnEventKind::Activity(_)
+            | TurnEventKind::Command(_) => this.content = true,
             TurnEventKind::StopRequested | TurnEventKind::StopFailed { .. } => {}
             TurnEventKind::End(_) => this.ended = true,
         }

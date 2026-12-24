@@ -7,10 +7,12 @@ fn spawn(command: &str, cols: u16, rows: u16) -> TerminalSession {
         shell: "/bin/sh".into(),
         command: Some(command.into()),
         cwd: std::env::temp_dir(),
-        cols,
-        rows,
-        scrollback_lines: 2_000,
-        colors: TerminalColors::default(),
+        screen: ScreenOptions {
+            cols,
+            rows,
+            scrollback_lines: 2_000,
+            colors: TerminalColors::default(),
+        },
     })
     .unwrap()
 }
@@ -52,7 +54,7 @@ fn encoded(setup: &str, key: KeyEvent) -> Vec<u8> {
     let mut session = spawn("sleep 5", 20, 4);
     session.engine.get_mut().terminal.vt_write(setup.as_bytes());
     let (input, received) = mpsc::channel();
-    session.input = input;
+    session.process.as_mut().unwrap().input = input;
     session.send_key(&key);
     received.try_recv().unwrap_or_default()
 }
@@ -218,7 +220,7 @@ fn typing_returns_a_scrolled_view_to_the_prompt() {
 fn paste_is_bracketed_only_on_request() {
     let mut session = spawn("sleep 5", 20, 4);
     let (input, received) = mpsc::channel();
-    session.input = input;
+    session.process.as_mut().unwrap().input = input;
     session.paste("a\nb");
     assert_eq!(received.try_recv().unwrap(), b"a\rb");
     session.engine.get_mut().terminal.vt_write(b"\x1b[?2004h");
@@ -234,7 +236,7 @@ fn paste_is_bracketed_only_on_request() {
 fn mouse_goes_to_the_program_only_when_tracked() {
     let mut session = spawn("sleep 5", 20, 4);
     let (input, received) = mpsc::channel();
-    session.input = input;
+    session.process.as_mut().unwrap().input = input;
     let left = MouseInput::Press(MouseButton::Left);
     assert!(!session.mouse(left, KeyModifiers::NONE, 2, 1));
     session
@@ -270,10 +272,12 @@ fn an_idle_shell_is_not_busy_and_dropping_it_ends_the_child() {
         shell: "/bin/sh".into(),
         command: None,
         cwd: std::env::temp_dir(),
-        cols: 40,
-        rows: 5,
-        scrollback_lines: 100,
-        colors: TerminalColors::default(),
+        screen: ScreenOptions {
+            cols: 40,
+            rows: 5,
+            scrollback_lines: 100,
+            colors: TerminalColors::default(),
+        },
     })
     .unwrap();
     wait(&mut session, |session| {
@@ -285,7 +289,13 @@ fn an_idle_shell_is_not_busy_and_dropping_it_ends_the_child() {
     session.send_key(&press(KeyCode::Enter, KeyModifiers::NONE));
     wait(&mut session, |session| session.is_busy());
 
-    let group = session.master.process_group_leader().unwrap();
+    let group = session
+        .process
+        .as_ref()
+        .unwrap()
+        .master
+        .process_group_leader()
+        .unwrap();
     drop(session);
     let deadline = Instant::now() + Duration::from_secs(5);
     // SAFETY: signal 0 only checks that the group still exists.
@@ -293,4 +303,67 @@ fn an_idle_shell_is_not_busy_and_dropping_it_ends_the_child() {
         assert!(Instant::now() < deadline, "sleep outlived its terminal");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn output_only(cols: u16, rows: u16) -> TerminalSession {
+    TerminalSession::screen(&ScreenOptions {
+        cols,
+        rows,
+        scrollback_lines: 2_000,
+        colors: TerminalColors::default(),
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_screen_without_a_program_draws_piped_output_and_reports_its_end_once() {
+    let mut session = output_only(20, 4);
+    session.feed("one\n\u{1b}[31mtw");
+    session.feed("o\u{1b}[0m\nthree");
+    assert_eq!(screen(&mut session)[..3], ["one", "two", "three"]);
+    assert!(session.is_output_only() && !session.is_busy());
+    assert!(session.pump().exited.is_none());
+
+    session.finish(ExitStatus { code: 3 });
+    session.finish(ExitStatus { code: 0 });
+    assert_eq!(session.pump().exited, Some(ExitStatus { code: 3 }));
+    assert!(session.pump().exited.is_none());
+}
+
+#[test]
+fn a_screen_without_a_program_ignores_input_and_clipboard_requests() {
+    let mut session = output_only(20, 4);
+    // Asks for the mouse, the cursor position and the clipboard.
+    session.feed("\u{1b}[?1000h\u{1b}[6n\u{1b}]52;c;aGk=\u{7}ok");
+    session.paste("typed");
+    session.send_key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(!session.mouse(MouseInput::WheelUp, KeyModifiers::NONE, 1, 1));
+    assert!(session.pump().clipboard.is_none());
+    assert_eq!(screen(&mut session)[0], "ok");
+}
+
+#[test]
+fn progress_reports_are_kept_until_the_program_removes_them() {
+    let mut session = output_only(20, 4);
+    assert_eq!(session.progress(), None);
+    session.feed("\u{1b}]9;4;1;42\u{7}");
+    assert_eq!(session.progress(), Some(42));
+    session.feed("\u{1b}]9;4;0\u{7}");
+    assert_eq!(session.progress(), None);
+}
+
+#[test]
+fn lines_are_found_by_screen_row_across_wraps_and_history() {
+    let mut session = output_only(10, 4);
+    session.feed("0123456789wrapped\nerror: a\nx\ny\nz\nerror: b\nend");
+    let rows = session
+        .rows_where(|line| line.starts_with("error:"))
+        .unwrap();
+    // The first line takes two rows.
+    assert_eq!(rows, [2, 6]);
+    assert_eq!(session.position().cursor, (7, 3));
+    assert_eq!(session.position().top, 4);
+    session.scroll_to_row(rows[0]);
+    assert_eq!(session.position().top, 2);
+    assert_eq!(screen(&mut session)[0], "error: a");
 }

@@ -83,7 +83,7 @@ pub(super) fn session_event_payload(event: &SessionEvent) -> Option<(&'static st
 pub(super) fn turn_event_payload(event: &TurnEvent) -> Option<(&'static str, Value)> {
     let session_id = event.session.as_str();
     Some(match &event.kind {
-        TurnEventKind::Accepted => return None,
+        TurnEventKind::Accepted | TurnEventKind::Command(_) => return None,
         TurnEventKind::Delta(text) => (
             "agent:update",
             json!({ "session_id": session_id, "text": text }),

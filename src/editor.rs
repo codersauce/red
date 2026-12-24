@@ -22,6 +22,7 @@ mod agent_continuity;
 mod agent_edit_decision;
 mod agent_follow;
 mod agent_trust;
+mod agent_watch;
 use agent_edit_decision::{AgentEditAnswer, AgentWrite};
 mod agent_lsp;
 mod save;
@@ -1745,6 +1746,7 @@ pub struct Editor {
     /// Agent writes waiting for, and answers about, the user's unsaved changes.
     agent_edit_decisions: agent_edit_decision::AgentEditDecisions,
     agent_follow: agent_follow::Follow,
+    agent_watch: agent_watch::Watch,
     pending_native_start: Option<agent_trust::PendingStart>,
     /// Last key or paste, so unprompted questions wait for a pause in typing.
     last_user_input_at: Option<Instant>,
@@ -3839,6 +3841,7 @@ impl Editor {
             agent_manager,
             agent_edit_decisions: Default::default(),
             agent_follow: Default::default(),
+            agent_watch: Default::default(),
             pending_native_start: None,
             last_user_input_at: None,
             edit_previews: Default::default(),
@@ -9746,6 +9749,7 @@ impl Editor {
     /// Forgets what the editor tracked about an agent that is not running.
     fn reset_agent_state(&mut self, reason: &str) {
         self.agent_follow.clear();
+        self.forget_agent_commands();
         self.stop_inline_agent_outcomes(reason);
         self.agent_manager.clear_active_sessions();
         self.agent_manager.clear_turns();
@@ -9829,7 +9833,7 @@ impl Editor {
                 | EditorToolCall::RunEditorAction { .. }
         );
         if navigation {
-            self.agent_follow.clear();
+            self.clear_agent_preview();
         }
         let restore_buffer = (!navigation).then(|| self.active_buffer_view());
         let deferring = self.defer_motion_render;
@@ -10035,6 +10039,8 @@ impl Editor {
             if startup_release_changed {
                 self.mark_whats_new_presented();
             }
+        } else if self.poll_agent_watch() {
+            self.render_editor_windows_frame(buffer)?;
         }
 
         // if self.sync_state.should_notify() {
@@ -22524,13 +22530,13 @@ impl Editor {
                     if method == "panel:event:agent-conversation" {
                         match params["action"].as_str() {
                             Some("agent_follow") => self.toggle_agent_follow(),
-                            Some("new" | "clear" | "sessions") => self.agent_follow.clear(),
+                            Some("new" | "clear" | "sessions") => self.clear_agent_preview(),
                             Some("activate_block")
                                 if params["text"]
                                     .as_str()
                                     .is_some_and(|id| id.starts_with("change:")) =>
                             {
-                                self.agent_follow.clear()
+                                self.clear_agent_preview()
                             }
                             _ => {}
                         }

@@ -343,6 +343,9 @@ impl<H: ToolHost + Clone> CodexBackend<H> {
             CodexEvent::Activity { session_id, update } => {
                 return self.turn_event(session(session_id), TurnEventKind::Activity(update));
             }
+            CodexEvent::Command { session_id, event } => {
+                return self.turn_event(session(session_id), TurnEventKind::Command(event));
+            }
             CodexEvent::Completed {
                 session_id,
                 stop_reason,
@@ -730,6 +733,7 @@ pub(super) mod test_support {
             | CodexEvent::Update { session_id, .. }
             | CodexEvent::MessageCompleted { session_id, .. }
             | CodexEvent::Activity { session_id, .. }
+            | CodexEvent::Command { session_id, .. }
             | CodexEvent::Completed { session_id, .. }
             | CodexEvent::Cancelled { session_id }
             | CodexEvent::CancelFailed { session_id, .. } => Some(session_id),

@@ -2307,6 +2307,9 @@ impl Editor {
     /// Draw a separate viewport from the actual edited buffer. Reuse Red's syntax
     /// and layout engine without activating this window or changing the user's view.
     fn paint_agent_preview(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
+        if self.paint_agent_watch(buffer) {
+            return Ok(());
+        }
         let Some((mut window, target)) = self.agent_preview() else {
             return Ok(());
         };
@@ -2392,6 +2395,7 @@ impl Editor {
                 buffer.set_text(x, at - 1, "·", &accent);
             }
             buffer.set_text(x, at, "◆", &accent);
+            self.agent_watch.set_marker(at - y);
         }
         let icon = if target.created && target.saved {
             match frame {
@@ -2411,7 +2415,10 @@ impl Editor {
         } else {
             "Saved"
         };
-        let summary = format!(" · {state} +{} −{}", target.added, target.removed);
+        let chip = self.agent_watch.chip(Instant::now());
+        let mut summary = format!(" · {state} +{} −{}", target.added, target.removed);
+        summary.push_str(chip.as_deref().unwrap_or_default());
+        self.agent_watch.painted_chip(chip);
         let mut title = format!(
             " {icon} {}{}",
             truncate_display_width_from_end(

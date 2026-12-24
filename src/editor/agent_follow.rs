@@ -30,6 +30,18 @@ impl Follow {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
+    /// Whether there is an edited file to show.
+    pub fn has_file(&self) -> bool {
+        self.current.is_some() || self.primary.is_some()
+    }
+    /// Shows the main edited file without repeating its animation.
+    pub fn return_to_source(&mut self) {
+        if let Some(primary) = self.primary.take() {
+            self.current = Some(primary);
+        }
+        self.start = None;
+        self.frame = 10;
+    }
     fn record(&mut self, target: Target, now: Instant, reduce: bool) {
         if self
             .primary
@@ -103,12 +115,16 @@ impl Editor {
             added: change.added,
             removed: change.removed,
         };
+        self.agent_watch.yield_to_edit();
         self.agent_follow
             .record(target, Instant::now(), self.config.agent.reduced_motion);
     }
 
     /// Never forward a preview click or wheel event to the file underneath.
     pub(super) fn handle_preview_mouse(&mut self, mouse: &MouseEvent) -> Option<KeyAction> {
+        if self.agent_watch.is_showing() {
+            return self.handle_watch_mouse(mouse);
+        }
         let (window, target) = self.agent_preview()?;
         if !window.contains_position(mouse.column.into(), mouse.row.into()) {
             return None;
@@ -163,21 +179,16 @@ impl Editor {
             self.toggle_agent_follow();
             return true;
         }
+        if self.handle_watch_key(key) {
+            return true;
+        }
         let Some((preview, target)) = self.agent_preview() else {
             return false;
         };
         match key {
             KeyCode::Char('q') => {
                 let prompt = format!("About {} at line {}: ", target.name, target.anchor + 1);
-                if !matches!(
-                    self.panel_manager
-                        .load_text_panel_draft("agent-conversation", &prompt, None),
-                    Ok(plugin::panel::TextPanelReuseOutcome::Loaded)
-                ) {
-                    self.set_quiet_message(Some(
-                        "Current draft kept. Clear it before asking about this change.".into(),
-                    ));
-                }
+                self.load_agent_draft(&prompt);
             }
             KeyCode::Char('j' | 'k') => {
                 let limit = self.buffer_manager[preview.buffer_index].last_navigable_line();
@@ -205,6 +216,20 @@ impl Editor {
         }
         true
     }
+
+    /// Starts a question about what the preview shows, unless a draft is in the way.
+    pub(super) fn load_agent_draft(&mut self, prompt: &str) {
+        if !matches!(
+            self.panel_manager
+                .load_text_panel_draft("agent-conversation", prompt, None),
+            Ok(plugin::panel::TextPanelReuseOutcome::Loaded)
+        ) {
+            self.set_quiet_message(Some(
+                "Current draft kept. Clear it before asking about this.".into(),
+            ));
+        }
+    }
+
     pub(super) fn sync_follow_label(&mut self) {
         let label = if self.config.agent.follow_tool_calls {
             "Detach"
@@ -220,7 +245,7 @@ impl Editor {
         self.sync_follow_label();
         self.set_quiet_message(Some(
             if self.config.agent.follow_tool_calls {
-                "Following agent edits · Alt-f to detach"
+                "Following the agent · Alt-f to detach"
             } else {
                 "Follow off · Agent continues in the background"
             }
@@ -234,7 +259,8 @@ impl Editor {
             && self.agent_preview().is_some()
     }
 
-    pub(super) fn agent_preview(&self) -> Option<(crate::window::Window, &Target)> {
+    /// The active window, when Follow may borrow it.
+    pub(super) fn agent_preview_window(&self) -> Option<crate::window::Window> {
         if !self.config.agent.follow_tool_calls
             || self.panel_manager.focused_panel_id() != Some("agent-conversation")
             || self.current_dialog.is_some()
@@ -242,15 +268,21 @@ impl Editor {
         {
             return None;
         }
+        let w = self.window_manager.active_window()?;
+        (self.window_manager.is_presented(w.id) && w.inner_width() >= 25 && w.inner_height() >= 4)
+            .then(|| w.clone())
+    }
+
+    pub(super) fn agent_preview(&self) -> Option<(crate::window::Window, &Target)> {
+        if self.agent_watch.is_showing() {
+            return None;
+        }
+        let mut w = self.agent_preview_window()?;
         let target = self.agent_follow.current.as_ref()?;
         let index = self
             .buffer_manager
             .iter()
             .position(|b| b.id() == target.id && b.revision() == target.revision)?;
-        let mut w = self.window_manager.active_window()?.clone();
-        if !self.window_manager.is_presented(w.id) || w.inner_width() < 25 || w.inner_height() < 4 {
-            return None;
-        }
         w.buffer_index = index;
         w.active = false;
         w.cx = 0;

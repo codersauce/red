@@ -46,8 +46,8 @@ pub use backend::CodexBackend;
 
 use crate::agent_backend::ids::TurnId;
 use crate::agent_backend::types::{
-    Activity, ModelInfo, ModelQuery, ModelResult, ModelSelection, RestoredHistory, SessionPage,
-    SessionPreview, SessionQuery,
+    Activity, CommandEvent, ModelInfo, ModelQuery, ModelResult, ModelSelection, RestoredHistory,
+    SessionPage, SessionPreview, SessionQuery,
 };
 pub use crate::agent_backend::types::{
     ModelInfo as AgentModelInfo, ModelQuery as ModelRequest, ModelSelection as AgentModelSelection,
@@ -368,6 +368,13 @@ pub enum CodexEvent {
         session_id: String,
         /// Bounded, human-readable progress for one step of the turn.
         update: Activity,
+    },
+    /// Live progress of a command Codex runs itself.
+    Command {
+        /// Codex thread identifier.
+        session_id: String,
+        /// What the command just did.
+        event: CommandEvent,
     },
     /// Active turn reached a terminal state reported by the provider.
     Completed {
@@ -1459,6 +1466,19 @@ async fn handle_message<H: CodexToolHost>(
                 && !session.cancelled.load(Ordering::Relaxed)
                 && matches!(session.kind, SessionKind::Agent)
         }) {
+            let command = session
+                .native
+                .as_ref()
+                .and_then(|_| native::command_event(method, params));
+            if let Some(event) = command {
+                events
+                    .send(CodexEvent::Command {
+                        session_id: session_id.to_string(),
+                        event,
+                    })
+                    .await
+                    .ok();
+            }
             let activity = session
                 .native
                 .as_mut()

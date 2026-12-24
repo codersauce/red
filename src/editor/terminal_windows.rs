@@ -11,13 +11,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{render_buffer::RenderBuffer, Action, Editor, FocusTarget, HighlightSpan, Mode};
+use super::{
+    agent_watch::CommandKey, render_buffer::RenderBuffer, Action, Editor, FocusTarget,
+    HighlightSpan, Mode,
+};
 use crate::{
     buffer::{Buffer, BufferId, SyntaxSelection},
     config::KeyAction,
     embedded_terminal::{
-        ExitStatus, MouseInput, SpawnOptions, TerminalColors, TerminalCursor, TerminalCursorShape,
-        TerminalSession, Transcript,
+        ExitStatus, MouseInput, ScreenOptions, SpawnOptions, TerminalColors, TerminalCursor,
+        TerminalCursorShape, TerminalSession, Transcript,
     },
     log,
     plugin::Runtime,
@@ -68,8 +71,12 @@ pub(super) struct TerminalManager {
     selection_start: Option<MouseEvent>,
 }
 
-struct TerminalPane {
+pub(super) struct TerminalPane {
     buffer_id: BufferId,
+    /// Set when the agent runs the command and this only shows its output.
+    agent: Option<CommandKey>,
+    /// Says how the command ended, in place of its exit code.
+    ending: Option<String>,
     session: TerminalSession,
     /// `None` for an interactive shell.
     command: Option<String>,
@@ -95,7 +102,47 @@ struct Exit {
     announced: bool,
 }
 
+impl TerminalPane {
+    fn new(
+        buffer_id: BufferId,
+        session: TerminalSession,
+        command: Option<String>,
+        label: String,
+        colors: TerminalColors,
+    ) -> Self {
+        Self {
+            buffer_id,
+            agent: None,
+            ending: None,
+            session,
+            command,
+            label,
+            started: Instant::now(),
+            cursor: None,
+            colors,
+            frozen: None,
+            exit: None,
+        }
+    }
+
+    pub(super) fn feed(&mut self, text: &str) {
+        self.session.feed(text);
+    }
+
+    pub(super) fn end(&mut self, status: ExitStatus, message: String) {
+        self.session.finish(status);
+        self.ending = Some(message);
+    }
+}
+
 impl TerminalManager {
+    /// The window opened from a command the agent runs.
+    pub(super) fn agent_pane(&mut self, key: &CommandKey) -> Option<&mut TerminalPane> {
+        self.panes
+            .iter_mut()
+            .find(|pane| pane.agent.as_ref() == Some(key))
+    }
+
     fn pane(&self, id: BufferId) -> Option<&TerminalPane> {
         self.panes.iter().find(|pane| pane.buffer_id == id)
     }
@@ -167,7 +214,12 @@ impl Editor {
                 self.waiting_key_action = None;
                 self.waiting_command = None;
                 self.clear_keymap_hints();
-                self.terminals.pane_mut(id)?.session.paste(text);
+                let session = &mut self.terminals.pane_mut(id)?.session;
+                if session.is_output_only() {
+                    self.explain_output_only();
+                    return Some(Some(KeyAction::Single(Action::Refresh)));
+                }
+                session.paste(text);
                 Some(None)
             }
             Event::Key(key) => {
@@ -180,14 +232,42 @@ impl Editor {
                 if name.as_deref() == Some(prefix.as_str()) {
                     return Some(Some(KeyAction::Nested(self.terminal_prefix_keys(&prefix))));
                 }
-                if name.is_some_and(|name| self.toggles_terminal(&name, key)) {
+                if name
+                    .as_ref()
+                    .is_some_and(|name| self.toggles_terminal(name, key))
+                {
                     return Some(Some(KeyAction::Single(Action::ToggleTerminal)));
+                }
+                if self.terminals.pane(id)?.session.is_output_only() {
+                    return Some(self.output_only_key(&name.unwrap_or_default()));
                 }
                 self.terminals.pane_mut(id)?.session.send_key(key);
                 Some(None)
             }
             _ => None,
         }
+    }
+
+    /// Nothing can be typed into the agent's commands, so keys read the output instead.
+    fn output_only_key(&mut self, name: &str) -> Option<KeyAction> {
+        if matches!(name, "i" | "a" | "I" | "A" | "Enter") {
+            self.explain_output_only();
+            return Some(KeyAction::Single(Action::Refresh));
+        }
+        let mut actions = vec![Action::FreezeTerminal];
+        match self.normal_keys().get(name)? {
+            KeyAction::Single(action) => actions.push(action.clone()),
+            KeyAction::Multiple(more) => actions.extend(more.iter().cloned()),
+            // The rest of a sequence works once the output is frozen.
+            _ => {}
+        }
+        Some(KeyAction::Multiple(actions))
+    }
+
+    fn explain_output_only(&mut self) {
+        self.set_legacy_message(Some(
+            "The agent runs this command · Move, search and yank its output".to_string(),
+        ));
     }
 
     /// In frozen output, the keys that would start typing return to the program.
@@ -403,18 +483,9 @@ impl Editor {
                 .map_or(shell.clone(), |name| name.to_string_lossy().into_owned())
         });
         let origin = self.current_focus_target();
-        let mut buffer = Buffer::readonly_text(terminal_name(&label), String::new());
-        buffer.terminal = true;
-        buffer.set_syntax_selection(SyntaxSelection::Off);
-        let buffer_id = buffer.id();
-        self.buffer_manager.push_buffer(buffer);
-        let index = self.buffer_manager.len() - 1;
-        self.panel_manager.focus_editor();
-        if !self.update_window_layout(|windows| windows.split_horizontal(index)) {
-            self.buffer_manager.pop_buffer();
-            self.set_legacy_message(Some("No room for a terminal window".to_string()));
+        let Some(buffer_id) = self.split_for_terminal(&label) else {
             return self.render(screen);
-        }
+        };
 
         let (_, _, cols, rows) = self.terminal_area(self.window());
         let colors = self.terminal_colors();
@@ -422,24 +493,18 @@ impl Editor {
             shell,
             command: command.clone(),
             cwd: self.statusline_git_cache.working_directory.clone(),
-            cols: u16::try_from(cols).unwrap_or(u16::MAX),
-            rows: u16::try_from(rows).unwrap_or(u16::MAX),
-            scrollback_lines: self.config.terminal.scrollback_lines,
-            colors: colors.clone(),
+            screen: ScreenOptions {
+                cols: u16::try_from(cols).unwrap_or(u16::MAX),
+                rows: u16::try_from(rows).unwrap_or(u16::MAX),
+                scrollback_lines: self.config.terminal.scrollback_lines,
+                colors: colors.clone(),
+            },
         });
         match spawned {
             Ok(session) => {
-                self.terminals.panes.push(TerminalPane {
-                    buffer_id,
-                    session,
-                    command,
-                    label,
-                    started: Instant::now(),
-                    cursor: None,
-                    colors,
-                    frozen: None,
-                    exit: None,
-                });
+                self.terminals.panes.push(TerminalPane::new(
+                    buffer_id, session, command, label, colors,
+                ));
                 self.terminals.return_to = origin;
                 if parse_prefix(&self.config.terminal.prefix).is_none() {
                     self.set_routine_warning(Some(format!(
@@ -460,6 +525,70 @@ impl Editor {
         self.render(screen)
     }
 
+    /// Shows a new terminal buffer below the active window and focuses it.
+    fn split_for_terminal(&mut self, label: &str) -> Option<BufferId> {
+        let mut buffer = Buffer::readonly_text(terminal_name(label), String::new());
+        buffer.terminal = true;
+        buffer.set_syntax_selection(SyntaxSelection::Off);
+        let buffer_id = buffer.id();
+        self.buffer_manager.push_buffer(buffer);
+        let index = self.buffer_manager.len() - 1;
+        self.panel_manager.focus_editor();
+        if self.update_window_layout(|windows| windows.split_horizontal(index)) {
+            return Some(buffer_id);
+        }
+        self.buffer_manager.pop_buffer();
+        self.set_legacy_message(Some("No room for a terminal window".to_string()));
+        None
+    }
+
+    /// Opens a window on the output of a command the agent runs. Gives the screen back
+    /// if there is no room.
+    // Builds without terminals cannot have a session to pass here.
+    #[cfg_attr(
+        not(feature = "terminal"),
+        allow(unreachable_code, unused_mut, unused_variables)
+    )]
+    pub(super) fn open_agent_terminal(
+        &mut self,
+        key: CommandKey,
+        label: String,
+        session: TerminalSession,
+        colors: TerminalColors,
+    ) -> Result<(), Box<TerminalSession>> {
+        let origin = self.current_focus_target();
+        let Some(buffer_id) = self.split_for_terminal(&label) else {
+            if let Some(origin) = origin {
+                self.focus_target(&origin);
+            }
+            return Err(Box::new(session));
+        };
+        let mut pane = TerminalPane::new(buffer_id, session, Some(label.clone()), label, colors);
+        pane.agent = Some(key);
+        self.terminals.panes.push(pane);
+        self.terminals.return_to = origin;
+        Ok(())
+    }
+
+    /// Returns to the terminal opened from a command, even if its window was closed.
+    pub(super) fn focus_agent_terminal(&mut self, key: &CommandKey) -> bool {
+        let Some(id) = self.terminals.agent_pane(key).map(|pane| pane.buffer_id) else {
+            return false;
+        };
+        let origin = self.current_focus_target();
+        self.panel_manager.focus_editor();
+        if let Some((window, _)) = self.terminal_window(id) {
+            self.focus_target(&FocusTarget::Window(window.id));
+        } else if !self
+            .preview_buffer_index(id)
+            .is_some_and(|index| self.update_window_layout(|w| w.split_horizontal(index)))
+        {
+            self.set_legacy_message(Some("No room for a terminal window".to_string()));
+        }
+        self.terminals.return_to = origin;
+        true
+    }
+
     /// Jumps to the last used terminal, or back to where the last jump started.
     pub(super) async fn toggle_terminal(
         &mut self,
@@ -472,7 +601,10 @@ impl Editor {
             self.request_diagnostics().await?;
             return self.render(screen);
         }
-        let Some(id) = self.terminals.panes.last().map(|pane| pane.buffer_id) else {
+        // The agent's output is not something to jump to and type in.
+        let own = |pane: &&TerminalPane| pane.agent.is_none();
+        let last = self.terminals.panes.iter().rfind(own);
+        let Some(id) = last.map(|pane| pane.buffer_id) else {
             return self.open_terminal(None, screen).await;
         };
         let origin = self.current_focus_target();
@@ -543,8 +675,17 @@ impl Editor {
         match transcript {
             Some(Ok(transcript)) => {
                 self.show_transcript(id, transcript);
+                let agent = self
+                    .terminals
+                    .pane(id)
+                    .is_some_and(|pane| pane.agent.is_some());
                 self.set_legacy_message(Some(
-                    "Output frozen · i returns to the terminal".to_string(),
+                    if agent {
+                        "Output frozen · i follows it again"
+                    } else {
+                        "Output frozen · i returns to the terminal"
+                    }
+                    .to_string(),
                 ));
             }
             Some(Err(error)) => {
@@ -609,10 +750,18 @@ impl Editor {
         if let Some(pane) = self.terminals.pane(id) {
             if let Some(exit) = pane.exit {
                 if exit.keep {
-                    self.set_legacy_message(Some(format!(
-                        "{} has finished · :q closes its window",
-                        pane.label
-                    )));
+                    self.show_final_output(id);
+                    let message = match self.terminals.pane(id) {
+                        // The agent can end its turn before the command is done.
+                        Some(pane) if pane.agent.is_some() => {
+                            format!("No more output from {} · :q closes its window", pane.label)
+                        }
+                        Some(pane) => {
+                            format!("{} has finished · :q closes its window", pane.label)
+                        }
+                        None => return Ok(()),
+                    };
+                    self.set_legacy_message(Some(message));
                     return self.render(screen);
                 }
                 return self.close_terminal(id, screen).await;
@@ -622,27 +771,48 @@ impl Editor {
             self.execute_enter_mode(Mode::Normal, screen, runtime)
                 .await?;
         }
+        if self.thaw(id) {
+            self.set_legacy_message(None);
+        }
+        self.render(screen)
+    }
+
+    /// Output frozen while the command still ran misses what came after.
+    fn show_final_output(&mut self, id: BufferId) {
+        let transcript = self
+            .terminals
+            .pane(id)
+            .map(|pane| pane.session.transcript());
+        if let Some(Ok(transcript)) = transcript {
+            if transcript.text != self.current_buffer().contents() && self.thaw(id) {
+                self.show_transcript(id, transcript);
+            }
+        }
+    }
+
+    /// Drops the frozen copy in the current buffer. Returns whether there was one.
+    fn thaw(&mut self, id: BufferId) -> bool {
         let frozen = self
             .terminals
             .pane_mut(id)
             .and_then(|pane| pane.frozen.take());
-        if let Some(frozen) = frozen {
-            self.current_buffer_mut().replace_generated_text("");
-            let index = self.buffer_manager.active_index();
-            for window in self.window_manager.windows_mut() {
-                if let Some(wrap) = frozen.previous_wrap.get(&window.id) {
-                    window.wrap = *wrap;
-                }
-                if window.buffer_index == index {
-                    (window.vtop, window.skipcol) = (0, 0);
-                    (window.cx, window.cy) = (0, 0);
-                }
+        let Some(frozen) = frozen else {
+            return false;
+        };
+        self.current_buffer_mut().replace_generated_text("");
+        let index = self.buffer_manager.active_index();
+        for window in self.window_manager.windows_mut() {
+            if let Some(wrap) = frozen.previous_wrap.get(&window.id) {
+                window.wrap = *wrap;
             }
-            self.layout_cache.borrow_mut().clear();
-            self.refresh_cursor_goal();
-            self.set_legacy_message(None);
+            if window.buffer_index == index {
+                (window.vtop, window.skipcol) = (0, 0);
+                (window.cx, window.cy) = (0, 0);
+            }
         }
-        self.render(screen)
+        self.layout_cache.borrow_mut().clear();
+        self.refresh_cursor_goal();
+        true
     }
 
     pub(super) fn send_terminal_prefix(&mut self) {
@@ -777,10 +947,10 @@ impl Editor {
         if let Some(exit) = &mut pane.exit {
             exit.announced = true;
         }
-        let message = match status.code {
+        let message = pane.ending.take().unwrap_or_else(|| match status.code {
             0 => format!("{} finished", pane.label),
             code => format!("{} exited with code {code}", pane.label),
-        };
+        });
         if !frozen {
             match pane.session.transcript() {
                 Ok(transcript) => self.show_transcript(id, transcript),
@@ -945,7 +1115,7 @@ impl Editor {
             .collect()
     }
 
-    fn terminal_colors(&self) -> TerminalColors {
+    pub(super) fn terminal_colors(&self) -> TerminalColors {
         TerminalColors {
             foreground: self.theme.style.fg,
             background: self.theme.style.bg,

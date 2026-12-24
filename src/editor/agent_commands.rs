@@ -65,7 +65,7 @@ impl Editor {
             );
             return Ok(false);
         }
-        self.agent_follow.clear();
+        self.clear_agent_preview();
         let turn = TurnId::mint();
         let turn_id = turn.to_string();
         self.begin_inline_agent_outcome(&session_id, &turn_id, &text)?;

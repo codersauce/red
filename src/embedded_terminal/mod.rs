@@ -21,6 +21,9 @@ mod session;
 
 pub use session::TerminalSession;
 
+/// Whether this build can draw terminals.
+pub const AVAILABLE: bool = cfg!(feature = "terminal");
+
 /// What to run and how the terminal starts out.
 #[derive(Debug, Clone)]
 #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
@@ -30,10 +33,26 @@ pub struct SpawnOptions {
     /// A command line passed to `shell -c`. `None` starts the shell itself.
     pub command: Option<String>,
     pub cwd: PathBuf,
+    pub screen: ScreenOptions,
+}
+
+/// Size, history and colors of a screen.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "terminal"), allow(dead_code))]
+pub struct ScreenOptions {
     pub cols: u16,
     pub rows: u16,
     pub scrollback_lines: usize,
     pub colors: TerminalColors,
+}
+
+/// Rows counted from the start of the history, which a growing screen keeps stable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenPosition {
+    /// Row and column of the cursor.
+    pub cursor: (usize, usize),
+    /// First visible row.
+    pub top: usize,
 }
 
 /// Theme colors a terminal reports to programs and resolves palette indexes with.

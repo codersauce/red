@@ -86,6 +86,9 @@ impl Editor {
                 && self
                     .agent_manager
                     .tool_is_live(&tool.request, &tool.response);
+            if accept {
+                self.agent_command_approved(tool.request.session_id.as_str());
+            }
             let _ = tool.response.send(Ok(json!({"approved": accept})));
         }
     }

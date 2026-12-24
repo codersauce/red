@@ -2,7 +2,9 @@
 //! Editor tools are still the only source of attributed buffer transactions.
 
 use super::*;
-use crate::agent_backend::types::{ToolActivity, ToolKind, ToolStatus};
+use crate::agent_backend::types::{
+    CommandEvent, CommandOutcome, ToolActivity, ToolKind, ToolStatus,
+};
 use crate::agent_tools::presentation::label;
 
 const OUTPUT_LIMIT: usize = 2048;
@@ -222,6 +224,58 @@ impl NativeTurn {
     }
 }
 
+/// The command itself, without the `zsh -lc '…'` Codex wraps around it.
+fn unwrapped(command: &str) -> String {
+    let words = shlex::split(command).unwrap_or_default();
+    if let [shell, flag, script] = words.as_slice() {
+        let shell = shell.rsplit('/').next().unwrap_or_default();
+        if matches!(shell, "bash" | "zsh" | "sh") && matches!(flag.as_str(), "-lc" | "-c") {
+            return script.clone();
+        }
+    }
+    command.to_string()
+}
+
+/// What Follow's terminal needs from a protocol message, if it is about a command.
+pub(super) fn command_event(method: &str, params: &Value) -> Option<CommandEvent> {
+    if method == "item/commandExecution/outputDelta" {
+        return Some(CommandEvent::Output {
+            id: params["itemId"].as_str()?.into(),
+            text: params["delta"]
+                .as_str()
+                .filter(|text| !text.is_empty())?
+                .into(),
+        });
+    }
+    let item = &params["item"];
+    // An interaction types into a command that already has its own item.
+    if item["type"] != "commandExecution" || item["source"] == "unifiedExecInteraction" {
+        return None;
+    }
+    let id = item["id"].as_str()?.to_string();
+    if method == "item/started" {
+        return Some(CommandEvent::Started {
+            id,
+            command: unwrapped(item["command"].as_str()?),
+            cwd: item["cwd"].as_str().unwrap_or_default().into(),
+        });
+    }
+    if method != "item/completed" {
+        return None;
+    }
+    let exit = item["exitCode"].as_i64();
+    Some(CommandEvent::Finished {
+        id,
+        output: item["aggregatedOutput"].as_str().map(str::to_string),
+        outcome: match item["status"].as_str() {
+            Some("declined" | "cancelled") => CommandOutcome::Cancelled,
+            Some("completed") if exit.is_none_or(|code| code == 0) => CommandOutcome::Passed,
+            _ => CommandOutcome::Failed(exit),
+        },
+        elapsed: item["durationMs"].as_u64().map(Duration::from_millis),
+    })
+}
+
 pub(super) struct Answer {
     id: Value,
     session_id: String,
@@ -399,6 +453,64 @@ mod tests {
         assert_eq!(row.tool_call_id, "a");
         assert_eq!(row.detail, "Exit 1 · failed ");
         assert!(native.commands.is_empty());
+    }
+
+    #[test]
+    fn follow_receives_the_command_its_raw_output_and_how_it_ended() {
+        let item = json!({"id":"a","type":"commandExecution","command":"/bin/zsh -lc 'cargo test && echo \"it works\"'","cwd":"/work"});
+        assert!(
+            command_event("item/started", &json!({ "item": item }))
+                == Some(CommandEvent::Started {
+                    id: "a".into(),
+                    command: "cargo test && echo \"it works\"".into(),
+                    cwd: "/work".into(),
+                })
+        );
+        let delta = json!({"itemId":"a","delta":"\u{1b}[31mred\u{1b}[0m\n"});
+        assert!(
+            command_event("item/commandExecution/outputDelta", &delta)
+                == Some(CommandEvent::Output {
+                    id: "a".into(),
+                    text: "\u{1b}[31mred\u{1b}[0m\n".into(),
+                })
+        );
+        for (status, exit, expected) in [
+            ("completed", json!(0), CommandOutcome::Passed),
+            ("completed", json!(2), CommandOutcome::Failed(Some(2))),
+            ("failed", json!(101), CommandOutcome::Failed(Some(101))),
+            ("failed", Value::Null, CommandOutcome::Failed(None)),
+            ("declined", Value::Null, CommandOutcome::Cancelled),
+        ] {
+            let mut done = item.clone();
+            done["status"] = json!(status);
+            done["exitCode"] = exit;
+            done["durationMs"] = json!(1500);
+            let Some(CommandEvent::Finished {
+                outcome, elapsed, ..
+            }) = command_event("item/completed", &json!({ "item": done }))
+            else {
+                panic!("{status}")
+            };
+            assert_eq!(outcome, expected, "{status}");
+            assert_eq!(elapsed, Some(Duration::from_millis(1500)));
+        }
+        let mut typed = item.clone();
+        typed["source"] = json!("unifiedExecInteraction");
+        assert!(command_event("item/started", &json!({ "item": typed })).is_none());
+        assert!(command_event("item/started", &json!({"item":{"type":"fileChange"}})).is_none());
+    }
+
+    #[test]
+    fn only_a_plain_shell_wrapper_is_removed_from_a_command() {
+        assert_eq!(unwrapped("bash -c 'ls | wc'"), "ls | wc");
+        for command in [
+            "cargo test",
+            "bash run.sh",
+            "python -c 'print(1)'",
+            "echo 'open",
+        ] {
+            assert_eq!(unwrapped(command), command);
+        }
     }
 
     #[test]

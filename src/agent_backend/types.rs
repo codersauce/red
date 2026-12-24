@@ -246,6 +246,48 @@ pub enum Activity {
     ToolFinished(ToolActivity),
 }
 
+/// A command the agent runs outside Red, as Follow's terminal shows it. Unlike
+/// [`Activity`] it carries raw output, so it never reaches plugins or logs.
+#[derive(Clone, PartialEq, Eq)]
+pub enum CommandEvent {
+    Started {
+        id: String,
+        command: String,
+        cwd: String,
+    },
+    Output {
+        id: String,
+        text: String,
+    },
+    Finished {
+        id: String,
+        /// Everything the command printed, if the provider repeats it at the end.
+        output: Option<String>,
+        outcome: CommandOutcome,
+        elapsed: Option<std::time::Duration>,
+    },
+}
+
+impl std::fmt::Debug for CommandEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (name, id) = match self {
+            Self::Started { id, .. } => ("Started", id),
+            Self::Output { id, .. } => ("Output", id),
+            Self::Finished { id, .. } => ("Finished", id),
+        };
+        f.debug_struct(name).field("id", id).finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandOutcome {
+    Passed,
+    /// With the exit code, if the provider reports one.
+    Failed(Option<i64>),
+    /// Declined or stopped.
+    Cancelled,
+}
+
 /// A tool call's bounded, human-readable presentation. It never carries raw
 /// arguments or file contents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

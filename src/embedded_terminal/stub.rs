@@ -2,7 +2,10 @@
 
 use crossterm::event::{KeyEvent, KeyModifiers};
 
-use super::{MouseInput, Pumped, SpawnOptions, TerminalColors, TerminalCursor, Transcript};
+use super::{
+    ExitStatus, MouseInput, Pumped, ScreenOptions, ScreenPosition, SpawnOptions, TerminalColors,
+    TerminalCursor, Transcript,
+};
 use crate::theme::Style;
 
 #[derive(Debug)]
@@ -11,6 +14,30 @@ pub enum TerminalSession {}
 impl TerminalSession {
     pub fn spawn(_: SpawnOptions) -> anyhow::Result<Self> {
         anyhow::bail!("This build of Red has no terminal. Rebuild with `--features terminal`")
+    }
+    pub fn screen(_: &ScreenOptions) -> anyhow::Result<Self> {
+        anyhow::bail!("This build of Red has no terminal")
+    }
+    pub fn feed(&mut self, _: &str) {
+        match *self {}
+    }
+    pub fn finish(&mut self, _: ExitStatus) {
+        match *self {}
+    }
+    pub fn is_output_only(&self) -> bool {
+        match *self {}
+    }
+    pub fn progress(&self) -> Option<u8> {
+        match *self {}
+    }
+    pub fn position(&self) -> ScreenPosition {
+        match *self {}
+    }
+    pub fn scroll_to_row(&mut self, _: usize) {
+        match *self {}
+    }
+    pub fn rows_where(&self, _: impl Fn(&str) -> bool) -> anyhow::Result<Vec<usize>> {
+        match *self {}
     }
     pub fn pump(&mut self) -> Pumped {
         match *self {}
