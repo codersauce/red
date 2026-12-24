@@ -677,6 +677,51 @@ impl PreferencesStore {
         Ok(removed)
     }
 
+    /// Removes all persisted plugin storage entries owned by `plugin` from `path`.
+    pub(crate) fn purge_plugin_storage_at(path: &Path, plugin: &str) -> anyhow::Result<usize> {
+        if plugin.contains(':') {
+            return Ok(0);
+        }
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => anyhow::ensure!(
+                metadata.is_file(),
+                "preferences path {} is not a regular file",
+                path.display()
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        }
+        let _lock = WorkspaceLock::acquire(&path.with_file_name(".preferences.lock"))
+            .inspect_err(|error| {
+                log_if_configured(&format!("could not lock preferences: {error}"));
+            })
+            .ok();
+        let text = match read_preferences(path) {
+            Ok(text) => text,
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(0);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut current: Preferences = serde_json::from_str(&text)?;
+        let prefix = format!("{plugin}:");
+        let before = current.plugin_storage.len();
+        current
+            .plugin_storage
+            .retain(|key, _| !key.starts_with(&prefix));
+        let removed = before - current.plugin_storage.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+        let contents = serde_json::to_string_pretty(&current)?;
+        write_preferences(path, contents.as_bytes())?;
+        Ok(removed)
+    }
+
     /// Flushes deferred preferences and ordered exit-hook values in one write.
     pub(crate) fn flush_plugin_storage(
         &mut self,
@@ -1749,5 +1794,57 @@ mod tests {
             .is_err());
         assert_eq!(fs::read_to_string(&outside).unwrap(), "outside secret");
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn purge_plugin_storage_removes_only_target_plugin_and_handles_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+
+        assert_eq!(
+            PreferencesStore::purge_plugin_storage_at(&path, "alpha-status").unwrap(),
+            0
+        );
+        assert!(!path.exists());
+
+        let mut store = PreferencesStore::load(&path);
+        store.record_search("needle").unwrap();
+        store
+            .set_plugin_storage("alpha-status", "count", serde_json::json!(31))
+            .unwrap();
+        store
+            .set_plugin_storage("alpha-status", "workspace:count", serde_json::json!(31))
+            .unwrap();
+        store
+            .set_plugin_storage("alpha-status-extra", "count", serde_json::json!(99))
+            .unwrap();
+        store
+            .set_plugin_storage("other-plugin", "count", serde_json::json!(72))
+            .unwrap();
+
+        assert_eq!(
+            PreferencesStore::purge_plugin_storage_at(&path, "missing").unwrap(),
+            0
+        );
+        assert_eq!(
+            PreferencesStore::purge_plugin_storage_at(&path, "alpha-status").unwrap(),
+            2
+        );
+
+        let reloaded = PreferencesStore::load(&path);
+        assert_eq!(reloaded.plugin_storage("alpha-status", "count"), None);
+        assert_eq!(
+            reloaded.plugin_storage("alpha-status", "workspace:count"),
+            None
+        );
+        assert_eq!(
+            reloaded.plugin_storage("alpha-status-extra", "count"),
+            Some(&serde_json::json!(99))
+        );
+        assert_eq!(
+            reloaded.plugin_storage("other-plugin", "count"),
+            Some(&serde_json::json!(72))
+        );
+        assert_eq!(reloaded.search_history(), &["needle"]);
     }
 }
