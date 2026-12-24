@@ -439,6 +439,15 @@ impl LspManager {
                     document.server_name
                 ))
             })?;
+            // Tests that need a server configure their own. Red's defaults would start
+            // whatever is installed on the machine that runs the tests.
+            #[cfg(test)]
+            if super::config::default_language_servers()
+                .values()
+                .any(|server| *server == config)
+            {
+                return Ok(None);
+            }
             super::workspace_settings::apply_workspace_settings(
                 &mut config,
                 &document.workspace_root,
@@ -1850,6 +1859,25 @@ mod tests {
             settings: None,
             workspace_name: None,
         }
+    }
+
+    #[tokio::test]
+    async fn tests_do_not_start_the_default_servers() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("main.rs");
+        fs::write(&file, "fn main() {}\n").unwrap();
+        let mut manager = LspManager::new(LspConfig::default());
+
+        manager
+            .start_clients_for_file(&file.to_string_lossy())
+            .await
+            .unwrap();
+
+        assert!(!manager
+            .resolve_documents(&file.to_string_lossy())
+            .is_empty());
+        assert!(manager.clients.is_empty());
+        assert!(manager.failed_clients.is_empty());
     }
 
     #[tokio::test]
