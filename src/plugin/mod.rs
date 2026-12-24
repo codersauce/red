@@ -38,6 +38,8 @@ mod registry;
 pub mod rpc;
 mod runtime;
 pub(crate) use runtime::lua::{compile_filetype_callback, module_root as lua_module_root};
+#[cfg(test)]
+pub(crate) use runtime::tests::load_git_runtime;
 mod source;
 pub mod timer_stats;
 mod tree;

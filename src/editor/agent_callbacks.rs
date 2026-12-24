@@ -385,7 +385,7 @@ red.on("agent:session_lost", function(ctx) ctx.ui.message("unexpected conversati
         editor
             .panel_manager
             .create_text_panel("other".into(), plugin::PanelConfig::default());
-        editor.panel_manager.focus_panel("other");
+        editor.panel_manager.focus_panel("other", 100);
         assert!(editor
             .panel_manager
             .header_shortcut_event("Alt-m")

@@ -258,7 +258,8 @@ impl Editor {
         self.waiting_key_action = None;
         self.command = Default::default();
         if let Some(panel) = session.original_panel_focus {
-            self.panel_manager.restore_panel_focus(&panel);
+            self.panel_manager
+                .restore_panel_focus(&panel, usize::from(self.size.0));
         }
         self.highlight_cache.clear();
         self.layout_cache.borrow_mut().clear();

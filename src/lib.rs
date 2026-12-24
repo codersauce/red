@@ -68,6 +68,7 @@ mod plugin_contract;
 pub mod preferences;
 mod private_storage;
 mod publication;
+pub mod recovered_panic;
 mod rustup;
 mod self_check;
 pub mod session;

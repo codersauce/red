@@ -3263,6 +3263,11 @@ struct PendingLspFormatSave {
 
 #[derive(Debug, Clone, Default)]
 struct ScratchBufferCommands {
+    /// Plugin that opened the buffer.
+    plugin: String,
+    /// Buffer index the plugin received. Closing other buffers can move the
+    /// buffer, and another buffer can get this index once it is gone.
+    opened_index: usize,
     submit: Option<String>,
     cancel: Option<String>,
 }
@@ -4590,7 +4595,7 @@ impl Editor {
                     return false;
                 }
                 self.panel_manager.focus_text_panel_composer(id)
-                    || self.panel_manager.focus_panel(id)
+                    || self.panel_manager.focus_panel(id, usize::from(self.size.0))
             }
             FocusTarget::Window(id) => {
                 let had_focused_panel = self.panel_manager.has_focused_panel();
@@ -10701,6 +10706,7 @@ impl Editor {
                 }
                 PluginRequest::OpenScratchBuffer {
                     request_id,
+                    plugin,
                     name,
                     text,
                     syntax,
@@ -10716,15 +10722,17 @@ impl Editor {
                     if let Some(language) = syntax {
                         scratch_buffer.set_syntax_selection(SyntaxSelection::Language(language));
                     }
+                    let buffer_index = self.buffer_manager.len();
                     self.scratch_buffers.insert(
                         scratch_buffer.id(),
                         ScratchBufferCommands {
+                            plugin,
+                            opened_index: buffer_index,
                             submit: submit_command,
                             cancel: cancel_command,
                         },
                     );
                     self.buffer_manager.push_buffer(scratch_buffer);
-                    let buffer_index = self.buffer_manager.len() - 1;
                     self.set_current_buffer(buffer, buffer_index).await?;
                     self.plugin_registry
                         .resolve_request(
@@ -10760,8 +10768,17 @@ impl Editor {
                     .await?;
                     needs_render = true;
                 }
-                PluginRequest::CloseScratchBuffer { buffer_index } => {
-                    if buffer_index == self.buffer_manager.active_index() {
+                PluginRequest::CloseScratchBuffer {
+                    plugin,
+                    buffer_index,
+                } => {
+                    if self
+                        .scratch_buffers
+                        .get(&self.current_buffer().id())
+                        .is_some_and(|scratch| {
+                            scratch.plugin == plugin && scratch.opened_index == buffer_index
+                        })
+                    {
                         self.delete_current_buffer(buffer, true).await?;
                         needs_render = true;
                     }
@@ -11470,11 +11487,13 @@ impl Editor {
                     }
                 }
                 PluginRequest::FocusPanel { id } => {
-                    self.panel_manager.focus_panel(&id);
+                    self.panel_manager
+                        .focus_panel(&id, usize::from(self.size.0));
                     needs_render = true;
                 }
                 PluginRequest::RestorePanelFocus { id } => {
-                    self.panel_manager.restore_panel_focus(&id);
+                    self.panel_manager
+                        .restore_panel_focus(&id, usize::from(self.size.0));
                     needs_render = true;
                 }
                 PluginRequest::FocusEditor => {
@@ -24556,7 +24575,10 @@ impl Editor {
     ) -> std::result::Result<Value, plugin::rpc::RpcErrorObject> {
         let host_id =
             self.rpc_text_panel_host_id(owner, plugin::rpc::TEXT_PANEL_FOCUS_METHOD, &params.id)?;
-        if !self.panel_manager.focus_panel(&host_id) {
+        if !self
+            .panel_manager
+            .focus_panel(&host_id, usize::from(self.size.0))
+        {
             return Err(Self::rpc_text_panel_unavailable(&params.id));
         }
         self.finish_rpc_text_panel_change(render_buffer)
@@ -31054,7 +31076,7 @@ impl Editor {
 
     #[doc(hidden)]
     pub fn test_focus_panel(&mut self, id: &str) -> bool {
-        self.panel_manager.focus_panel(id)
+        self.panel_manager.focus_panel(id, usize::from(self.size.0))
     }
 
     #[doc(hidden)]
@@ -34856,6 +34878,7 @@ red.command {
             ScratchBufferCommands {
                 submit: Some("SubmitScratch".to_string()),
                 cancel: Some("CancelScratch".to_string()),
+                ..ScratchBufferCommands::default()
             },
         );
 
@@ -34871,6 +34894,280 @@ red.command {
                 vec![Action::PluginCommand("CancelScratch".to_string())]
             );
         }
+    }
+
+    const SCRATCH_PLUGIN: &str = r#"
+local red = require("red")
+local number
+red.command { name = "OpenNAME", run = function(ctx)
+    ctx.buffers.scratch("[NAME]", "draft", {}, function(event) number = event.buffer_index end)
+end }
+red.command { name = "CloseNAME", run = function(ctx) ctx.buffers.close_scratch(number) end }
+"#;
+
+    async fn run_scratch_command(
+        editor: &mut Editor,
+        render_buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+        command: &str,
+    ) {
+        runtime.execute_command(command).await.unwrap();
+        for _ in 0..3 {
+            editor
+                .service_background(render_buffer, runtime)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn scratch_plugin_runtime() -> Runtime {
+        let mut runtime = Runtime::new();
+        for name in ["First", "Second"] {
+            runtime
+                .load_plugin_at(
+                    &name.to_lowercase(),
+                    "init.lua",
+                    &SCRATCH_PLUGIN.replace("NAME", name),
+                )
+                .await
+                .unwrap();
+        }
+        runtime
+    }
+
+    #[tokio::test]
+    async fn closing_a_scratch_buffer_never_closes_another_buffer() {
+        drain_plugin_requests();
+        let mut editor = test_editor(40, 10);
+        let mut render_buffer = RenderBuffer::new(40, 10, &Style::default());
+        let mut runtime = scratch_plugin_runtime().await;
+        let mut run = async |editor: &mut Editor, command: &str| {
+            run_scratch_command(editor, &mut render_buffer, &mut runtime, command).await;
+        };
+
+        run(&mut editor, "OpenFirst").await;
+        assert_eq!(editor.current_buffer().file.as_deref(), Some("[First]"));
+        let mut other = RenderBuffer::new(40, 10, &Style::default());
+        editor
+            .delete_current_buffer(&mut other, true)
+            .await
+            .unwrap();
+
+        // An unsaved file now has the number of the scratch buffer.
+        let mut file = Buffer::new(Some("notes.txt".to_string()), "unsaved".to_string());
+        file.dirty = true;
+        editor.buffer_manager.push_buffer(file);
+        editor.set_current_buffer(&mut other, 1).await.unwrap();
+        run(&mut editor, "CloseFirst").await;
+        assert_eq!(editor.current_buffer().file.as_deref(), Some("notes.txt"));
+        assert_eq!(editor.current_buffer().contents(), "unsaved");
+        editor
+            .delete_current_buffer(&mut other, true)
+            .await
+            .unwrap();
+
+        // So has a scratch buffer that another plugin opened.
+        run(&mut editor, "OpenSecond").await;
+        assert_eq!(editor.buffer_manager.active_index(), 1);
+        run(&mut editor, "CloseFirst").await;
+        assert_eq!(editor.current_buffer().file.as_deref(), Some("[Second]"));
+        run(&mut editor, "CloseSecond").await;
+        assert_eq!(editor.buffer_manager.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_scratch_buffer_can_be_closed_after_the_buffers_moved() {
+        drain_plugin_requests();
+        let mut editor = test_editor(40, 10);
+        let mut render_buffer = RenderBuffer::new(40, 10, &Style::default());
+        let mut runtime = scratch_plugin_runtime().await;
+        let kept = editor.current_buffer().id();
+        let removed = Buffer::new(Some("removed.txt".to_string()), String::new());
+        editor.buffer_manager.push_buffer(removed);
+        run_scratch_command(&mut editor, &mut render_buffer, &mut runtime, "OpenFirst").await;
+        assert_eq!(editor.buffer_manager.active_index(), 2);
+
+        editor
+            .set_current_buffer(&mut render_buffer, 1)
+            .await
+            .unwrap();
+        editor
+            .delete_current_buffer(&mut render_buffer, true)
+            .await
+            .unwrap();
+        editor
+            .set_current_buffer(&mut render_buffer, 1)
+            .await
+            .unwrap();
+        assert_eq!(editor.current_buffer().file.as_deref(), Some("[First]"));
+
+        run_scratch_command(&mut editor, &mut render_buffer, &mut runtime, "CloseFirst").await;
+        assert_eq!(editor.buffer_manager.len(), 1);
+        assert_eq!(editor.current_buffer().id(), kept);
+    }
+
+    #[cfg(not(windows))]
+    async fn open_git_commit_message(
+        editor: &mut Editor,
+        render_buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        runtime.execute_command("GitDashboard").await.unwrap();
+        for _ in 0..3 {
+            editor
+                .service_background(render_buffer, runtime)
+                .await
+                .unwrap();
+        }
+        runtime
+            .notify(
+                "workspace:event:git-dashboard",
+                json!({ "action": "c", "row": null }),
+            )
+            .await
+            .unwrap();
+        let (picker, item) = loop {
+            match ACTION_DISPATCHER.recv_request() {
+                PluginRequest::OpenCallbackPicker { handle, items, .. } => {
+                    break (
+                        handle,
+                        items.into_iter().find(|item| item.id == "create").unwrap(),
+                    );
+                }
+                _ => continue,
+            }
+        };
+        runtime
+            .notify_picker(picker, PickerCallback::Selected(item))
+            .unwrap();
+        while editor.current_buffer().file.as_deref() != Some("[Git Commit].gitcommit") {
+            assert!(Instant::now() < deadline, "the commit message did not open");
+            editor
+                .service_background(render_buffer, runtime)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        editor
+            .service_background(render_buffer, runtime)
+            .await
+            .unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn git_message_commands_leave_other_buffers_alone() {
+        let repository = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repository.path())
+                .output()
+                .unwrap()
+        };
+        std::fs::write(repository.path().join("staged.txt"), "hello\n").unwrap();
+        for args in [
+            ["init", "-q", "."].as_slice(),
+            &["config", "user.name", "Red Test"],
+            &["config", "user.email", "red@example.test"],
+            &["config", "commit.gpgsign", "false"],
+            &["add", "staged.txt"],
+        ] {
+            assert!(git(args).status.success(), "{args:?}");
+        }
+        drain_plugin_requests();
+        let mut runtime = plugin::load_git_runtime(repository.path()).await;
+        let mut editor = test_editor(80, 24);
+        let mut render_buffer = RenderBuffer::new(80, 24, &Style::default());
+
+        for command in ["GitCancelMessage", "GitSubmitMessage"] {
+            for message_is_open in [false, true] {
+                let case = format!("{command}, message open: {message_is_open}");
+                open_git_commit_message(&mut editor, &mut render_buffer, &mut runtime).await;
+                let message = editor.current_buffer().id();
+                if !message_is_open {
+                    editor
+                        .delete_current_buffer(&mut render_buffer, true)
+                        .await
+                        .unwrap();
+                }
+                let mut file = Buffer::new(Some("notes.txt".to_string()), "unsaved".to_string());
+                file.dirty = true;
+                let id = file.id();
+                editor.buffer_manager.push_buffer(file);
+                let index = editor.buffer_manager.len() - 1;
+                editor
+                    .set_current_buffer(&mut render_buffer, index)
+                    .await
+                    .unwrap();
+
+                runtime.execute_command(command).await.unwrap();
+                for _ in 0..30 {
+                    editor
+                        .service_background(&mut render_buffer, &mut runtime)
+                        .await
+                        .unwrap();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+
+                assert_eq!(editor.current_buffer().id(), id, "{case}");
+                assert_eq!(editor.current_buffer().contents(), "unsaved", "{case}");
+                assert!(!git(&["log", "-1"]).status.success(), "{case}: committed");
+                assert_eq!(
+                    editor.buffer_manager.iter().any(|b| b.id() == message),
+                    message_is_open,
+                    "{case}"
+                );
+                editor
+                    .delete_current_buffer(&mut render_buffer, true)
+                    .await
+                    .unwrap();
+                if message_is_open {
+                    let index = editor
+                        .buffer_manager
+                        .iter()
+                        .position(|buffer| buffer.id() == message)
+                        .unwrap();
+                    editor
+                        .set_current_buffer(&mut render_buffer, index)
+                        .await
+                        .unwrap();
+                    run_scratch_command(
+                        &mut editor,
+                        &mut render_buffer,
+                        &mut runtime,
+                        "GitCancelMessage",
+                    )
+                    .await;
+                    assert!(
+                        !editor.buffer_manager.iter().any(|b| b.id() == message),
+                        "{case}: the message stays open after it is cancelled"
+                    );
+                }
+            }
+        }
+
+        open_git_commit_message(&mut editor, &mut render_buffer, &mut runtime).await;
+        let message = editor.current_buffer().id();
+        editor.current_buffer_mut().insert_str(0, 0, "Say hello");
+        runtime.execute_command("GitSubmitMessage").await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !git(&["log", "-1"]).status.success() {
+            assert!(Instant::now() < deadline, "the message was not committed");
+            editor
+                .service_background(&mut render_buffer, &mut runtime)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            String::from_utf8(git(&["log", "-1", "--format=%B"]).stdout)
+                .unwrap()
+                .trim(),
+            "Say hello"
+        );
+        assert!(!editor.buffer_manager.iter().any(|b| b.id() == message));
     }
 
     #[test]
@@ -49792,7 +50089,7 @@ while True:
                 header_actions: Vec::new(),
             },
         );
-        assert!(editor.panel_manager.focus_panel("tree"));
+        assert!(editor.panel_manager.focus_panel("tree", 80));
         let mut render_buffer = RenderBuffer::new(40, 10, &Style::default());
 
         editor
@@ -49847,7 +50144,7 @@ while True:
             22,
             80,
         );
-        assert!(editor.panel_manager.focus_panel("agent-conversation"));
+        assert!(editor.panel_manager.focus_panel("agent-conversation", 80));
         for key in [
             KeyCode::Char('g'),
             KeyCode::Char('v'),
@@ -50149,7 +50446,7 @@ require("red").command {
             },
         );
         editor.apply_panel_layout();
-        assert!(editor.panel_manager.focus_panel("tree"));
+        assert!(editor.panel_manager.focus_panel("tree", 80));
         editor.render(&mut render_buffer).unwrap();
 
         assert_eq!(editor.render_cursor_position(), None);
@@ -50958,7 +51255,7 @@ end }
         editor
             .panel_manager
             .create_panel("neotree".into(), plugin::PanelConfig::default());
-        editor.panel_manager.focus_panel("neotree");
+        editor.panel_manager.focus_panel("neotree", 80);
         editor
             .process_editor_event(
                 Event::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)),

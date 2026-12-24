@@ -2032,6 +2032,12 @@ pub(super) fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err("too large".to_string());
     }
+    // A damaged file can make a decoder panic instead of returning an error.
+    crate::recovered_panic::catch(|| decode_image(bytes))
+        .unwrap_or_else(|| Err("unsupported image".to_string()))
+}
+
+fn decode_image(bytes: &[u8]) -> Result<DecodedImage, String> {
     let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| "unsupported image".to_string())?;
@@ -3531,6 +3537,40 @@ mod tests {
         let decoded = decode_image_bytes(&png).unwrap();
         assert_eq!((decoded.width, decoded.height), (1, 1));
         assert_eq!(&decoded.rgba[..3], &[0, 255, 0]);
+    }
+
+    /// A 64 by 64 palette PNG with correct checksums whose palette ends inside its
+    /// second color: signature, `IHDR`, `PLTE`, `tRNS`, `IDAT` and `IEND`.
+    fn png_with_a_cut_off_palette() -> Vec<u8> {
+        [
+            b"\x89PNG\x0d\x0a\x1a\x0a".as_slice(),
+            b"\x00\x00\x00\x0dIHDR\x00\x00\x00\x40\x00\x00\x00\x40\x08\x03\x00\x00\x00\x9d\xb7\x81\xec".as_slice(),
+            b"\x00\x00\x00\x05PLTE\xff\x00\x00\x00\xff\x85\x00\xfc\x00".as_slice(),
+            b"\x00\x00\x00\x03tRNS\x00\x00\x00\xfav\xc4\xde".as_slice(),
+            b"\x00\x00\x00\x1bIDATx\xda\xed\xc1\x81\x00\x00\x00\x00\xc3\xa0\xf9S\xdf\xe0\x04U\x01\x00\x00\x00\x7c\x03\x10\x40\x00\x01\xbd\x3c\xb7\x8f".as_slice(),
+            b"\x00\x00\x00\x00IEND\xaeB\x60\x82".as_slice(),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_png_with_a_cut_off_palette_is_an_unsupported_image() {
+        let png = png_with_a_cut_off_palette();
+        assert_eq!(decode_image_bytes(&png).unwrap_err(), "unsupported image");
+
+        // Files and downloads both end up as a note next to the alt text.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("damaged.png");
+        std::fs::write(&path, &png).unwrap();
+        let mut runtime = ImageRuntime::new();
+        runtime.ensure_local(&path);
+        let (pixels, note) = runtime.pixels_for(&ImageSource::Local(path));
+        assert!(pixels.is_none());
+        assert_eq!(note.as_deref(), Some("unsupported image"));
+        assert!(matches!(
+            remote_slot(Ok(png)),
+            RemoteSlot::Failed(note) if note == "unsupported image"
+        ));
     }
 
     #[test]

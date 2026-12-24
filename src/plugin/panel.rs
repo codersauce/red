@@ -3605,7 +3605,7 @@ impl PanelManager {
             self.pending_restore.remove(id);
             if should_focus {
                 self.pending_focused = None;
-                self.restore_panel_focus(id);
+                self.restore_panel_focus(id, terminal_width);
             }
         }
         applied
@@ -4071,12 +4071,12 @@ impl PanelManager {
         std::mem::take(&mut self.z_order)
     }
 
-    pub fn focus_panel(&mut self, id: &str) -> bool {
+    pub fn focus_panel(&mut self, id: &str, terminal_width: usize) -> bool {
         if self.z_order.iter().any(|panel_id| panel_id == id)
             && (self.panels.contains_key(id) || self.text_panels.contains_key(id))
         {
             self.focused = Some(id.to_string());
-            let width = self.text_panel_width(id, usize::MAX);
+            let width = self.text_panel_width(id, terminal_width);
             if let Some(panel) = self.text_panels.get_mut(id) {
                 panel.focus_scrollback(width);
             }
@@ -4086,7 +4086,7 @@ impl PanelManager {
         }
     }
 
-    pub fn restore_panel_focus(&mut self, id: &str) -> bool {
+    pub fn restore_panel_focus(&mut self, id: &str, terminal_width: usize) -> bool {
         if !self.z_order.iter().any(|panel_id| panel_id == id)
             || (!self.panels.contains_key(id) && !self.text_panels.contains_key(id))
         {
@@ -4094,7 +4094,7 @@ impl PanelManager {
         }
 
         self.focused = Some(id.to_string());
-        let width = self.text_panel_width(id, usize::MAX);
+        let width = self.text_panel_width(id, terminal_width);
         if let Some(panel) = self.text_panels.get_mut(id) {
             panel.restore_focused_region(width);
         }
@@ -8440,7 +8440,7 @@ mod tests {
             22,
             100,
         );
-        assert!(manager.focus_panel("text"));
+        assert!(manager.focus_panel("text", 80));
         let panel = manager.text_panels.get_mut("text").unwrap();
         let cursor = panel.layout(18).offset_at(15, 0).unwrap();
         panel.scrollback.cursor = cursor;
@@ -8492,7 +8492,7 @@ mod tests {
                 } else {
                     manager.create_panel("target".to_string(), config);
                 }
-                assert!(manager.focus_panel("target"));
+                assert!(manager.focus_panel("target", 80));
                 let before = manager.snapshot(80);
                 let placements = manager.panel_placements(80, 24);
                 manager.set_presentation(PanelPresentation::Zoomed {
@@ -10235,7 +10235,7 @@ mod tests {
             20,
             120,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         assert!(manager.focus_focused_text_scrollback(120));
         // The transcript cursor sits on the queued card at the bottom.
         manager.handle_focused_scrollback_input(
@@ -10268,7 +10268,7 @@ mod tests {
         );
         let escape = Event::Key(KeyEvent::from(KeyCode::Esc));
         // Docked: Esc in the transcript goes back to the composer, as before.
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         assert!(manager.focus_focused_text_scrollback(120));
         assert!(matches!(
             manager.handle_focused_scrollback_input(&escape, 20, 120, 1),
@@ -11267,7 +11267,7 @@ mod tests {
             },
         );
         assert_eq!(manager.text_panels["preview"].action_footer_height(), 0);
-        assert!(manager.focus_panel("preview"));
+        assert!(manager.focus_panel("preview", 80));
         let panel = &manager.text_panels["preview"];
         assert_eq!(panel.action_footer_height(), 1);
         assert_eq!(
@@ -11411,7 +11411,7 @@ mod tests {
             18,
             80,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
 
         let press = |manager: &mut PanelManager, character| {
             assert!(matches!(
@@ -11774,7 +11774,7 @@ mod tests {
             manager.reserved_right_width(200),
             MIN_READABLE_PANE_WIDTH + 1
         );
-        assert!(manager.restore_panel_focus("agent"));
+        assert!(manager.restore_panel_focus("agent", 80));
         assert!(manager.focused_text_input_active());
         let composer = manager.text_panels["agent"].composer.as_ref().unwrap();
         assert_eq!(composer.prompt.text(), "keep this draft");
@@ -11791,7 +11791,7 @@ mod tests {
             20,
             80,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         manager
             .text_panels
             .get_mut("agent")
@@ -11800,7 +11800,7 @@ mod tests {
             .cursor = 3;
         assert!(manager.set_panel_visible("agent", false));
         assert!(manager.set_panel_visible("agent", true));
-        assert!(manager.restore_panel_focus("agent"));
+        assert!(manager.restore_panel_focus("agent", 80));
         let panel = &manager.text_panels["agent"];
         assert!(panel.scrollback.focused);
         assert!(!panel.composer.as_ref().unwrap().focused);
@@ -11953,7 +11953,7 @@ mod tests {
             manager.text_action_at_position(placement.x + 1, 2, 80, 20),
             expected
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         assert_eq!(manager.focused_text_link_target(80), expected);
     }
 
@@ -12544,7 +12544,7 @@ mod tests {
             4,
             16,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         assert_eq!(manager.reserved_right_width(200), 17);
 
         let top = manager.handle_focused_key("top", 4, 16, 0).unwrap();
@@ -12559,6 +12559,44 @@ mod tests {
         let bottom = manager.handle_focused_key("bottom", 4, 16, 0).unwrap();
         assert!(bottom.selected_index >= page.selected_index);
         assert!(manager.text_panels["agent"].follow_tail);
+    }
+
+    #[test]
+    fn a_conversation_docked_above_or_below_the_editor_can_be_shown_again() {
+        for side in [PanelSide::Top, PanelSide::Bottom] {
+            let mut manager = PanelManager::default();
+            manager.create_text_panel(
+                "agent".to_string(),
+                PanelConfig {
+                    side,
+                    width: 10,
+                    ..PanelConfig::default()
+                },
+            );
+            manager.update_text_panel(
+                "agent",
+                vec![TextPanelBlock {
+                    id: "question".to_string(),
+                    kind: TextPanelBlockKind::User,
+                    format: TextPanelBlockFormat::Plain,
+                    text: "word ".repeat(40),
+                }],
+                10,
+                80,
+            );
+            assert!(manager.set_panel_visible("agent", false));
+            assert!(manager.set_panel_visible("agent", true));
+
+            assert!(manager.restore_panel_focus("agent", 80));
+            assert!(manager.focus_panel("agent", 80));
+
+            assert_eq!(manager.focused_panel_id(), Some("agent"));
+            let panel = &manager.text_panels["agent"];
+            assert!(panel.scrollback.focused);
+            let (laid_out_width, layout) = panel.layout_cache.borrow().clone().unwrap();
+            assert_eq!(laid_out_width, 80);
+            assert!(layout.position(panel.scrollback.cursor).is_some());
+        }
     }
 
     #[test]
@@ -12591,7 +12629,7 @@ mod tests {
             15,
             140,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         manager.handle_focused_key("top", 15, 140, 0).unwrap();
 
         let theme = Theme::default();
@@ -12692,7 +12730,7 @@ mod tests {
         let mut manager = PanelManager::default();
         manager.create_panel("tree".to_string(), PanelConfig::default());
         manager.update_panel("tree", vec![row("a"), row("b")]);
-        assert!(manager.focus_panel("tree"));
+        assert!(manager.focus_panel("tree", 80));
 
         let event = manager.handle_focused_key("down", 10, 80, 0).unwrap();
         assert_eq!(event.selected_index, 1);
@@ -12852,7 +12890,7 @@ mod tests {
         let mut manager = PanelManager::default();
         manager.create_panel("tree".to_string(), PanelConfig::default());
         manager.update_panel("tree", vec![row("a"), row("b"), row("c"), row("d")]);
-        assert!(manager.focus_panel("tree"));
+        assert!(manager.focus_panel("tree", 80));
 
         manager.handle_focused_key("down", 3, 80, 0).unwrap();
         manager.handle_focused_key("down", 3, 80, 0).unwrap();
@@ -12887,7 +12925,7 @@ mod tests {
         let mut manager = PanelManager::default();
         manager.create_panel("outline".into(), PanelConfig::default());
         manager.update_tree_panel("outline", TreePanelModel::new(spec.clone()).unwrap());
-        manager.focus_panel("outline");
+        manager.focus_panel("outline", 80);
         manager.handle_focused_key("bottom", 5, 40, 0).unwrap();
         spec.children[0].rows.reverse();
         manager.update_tree_panel("outline", TreePanelModel::new(spec).unwrap());
@@ -12931,7 +12969,7 @@ mod tests {
             },
         );
         manager.update_tree_panel("tree", model);
-        assert!(manager.focus_panel("tree"));
+        assert!(manager.focus_panel("tree", 80));
 
         let event = manager.handle_focused_key("bottom", 5, 40, 0).unwrap();
         assert_eq!(event.selected_index, 1_024);
@@ -12958,7 +12996,7 @@ mod tests {
             "tree",
             (0..20).map(|index| row(&index.to_string())).collect(),
         );
-        assert!(manager.focus_panel("tree"));
+        assert!(manager.focus_panel("tree", 80));
 
         let first = manager.handle_focused_key("page_down", 7, 80, 2).unwrap();
         assert_eq!(manager.panels["tree"].scroll, 4);
@@ -12997,7 +13035,7 @@ mod tests {
             (0..20).map(|index| row(&index.to_string())).collect(),
         );
         manager.update_panel("other", vec![row("other")]);
-        assert!(manager.focus_panel("other"));
+        assert!(manager.focus_panel("other", 80));
 
         let down = manager.handle_mouse_scroll("tree", 3, 6, 80, 1).unwrap();
         assert_eq!(manager.focused_panel_id(), Some("other"));
@@ -13635,7 +13673,7 @@ mod tests {
             10,
             80,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         manager
             .handle_focused_scrollback_input(
                 &Event::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)),
@@ -13763,7 +13801,7 @@ mod tests {
             10,
             80,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         manager
             .handle_focused_scrollback_input(
                 &Event::Key(crossterm::event::KeyEvent::new(
@@ -13854,7 +13892,7 @@ mod tests {
                     12,
                     80,
                 );
-                assert!(manager.focus_panel("agent"));
+                assert!(manager.focus_panel("agent", 80));
                 assert!(manager.focus_focused_text_scrollback(80));
                 let press = |manager: &mut PanelManager, key| {
                     manager.handle_focused_scrollback_input(
@@ -13918,7 +13956,7 @@ mod tests {
             10,
             80,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         let mut outcome = None;
         for key in ['g', 'v', 'f', 'b', 'y'] {
             outcome = manager.handle_focused_scrollback_input(
@@ -13966,7 +14004,7 @@ mod tests {
             10,
             80,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         for key in ['g', 'v', 'e'] {
             manager
                 .handle_focused_scrollback_input(
