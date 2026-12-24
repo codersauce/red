@@ -224,10 +224,13 @@ pub enum EditorToolCall {
         /// The answer also covers the same request later in the conversation.
         lasting: bool,
     },
-    /// Run a command in a terminal of its own. The provider has already decided that
+    /// Run a command in a terminal of the conversation. The provider has already decided that
     /// it may run.
     RunInTerminal {
         command: String,
+        /// Name of the terminal, which is opened the first time.
+        #[serde(default)]
+        terminal: Option<String>,
         /// Workspace directory; the root when absent.
         #[serde(default)]
         directory: Option<String>,
@@ -236,14 +239,14 @@ pub enum EditorToolCall {
     },
     /// Read the output of a command this conversation started.
     ReadTerminal {
-        terminal_id: String,
+        terminal: String,
         #[serde(default)]
         wait_seconds: Option<u64>,
         #[serde(default)]
         lines: Option<usize>,
     },
     /// Stop a command this conversation started.
-    StopTerminal { terminal_id: String },
+    StopTerminal { terminal: String },
     /// Read installed Lua SDK help, recipes or workflow guidance.
     PluginHelp { query: String },
     /// Validate a workspace Lua package in a disposable worker.

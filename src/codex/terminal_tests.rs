@@ -406,7 +406,7 @@ async fn a_thread_without_terminals_points_the_agent_to_its_own_shell() {
     let (internal, _answers) = mpsc::channel(1);
     let message = json!({"id": 1, "params": {
         "threadId": "thread", "turnId": "turn", "tool": "read_terminal",
-        "arguments": {"terminal_id": "terminal-1"}
+        "arguments": {"terminal": "main"}
     }});
     let host = Arc::new(Mutex::new(EditorToolHost::new(sender)));
     let mut output = Vec::new();

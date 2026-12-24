@@ -17,7 +17,7 @@ use std::{
 use tokio::sync::Mutex;
 
 pub(super) const AVAILABLE: bool = crate::embedded_terminal::AVAILABLE && !cfg!(windows);
-pub(super) const GUIDANCE: &str = " Run builds, tests, linters, scripts and dev servers with run_in_terminal: the user watches it live. Red asks them once for each exact command line and directory, so repeat the same line instead of varying it, and use Bash for quick lookups.";
+pub(super) const GUIDANCE: &str = " Run builds, tests, linters, scripts and dev servers with run_in_terminal: the user watches it live. Name the terminal after its job and use it again. Red asks them once for each exact command line and directory, so repeat the same line instead of varying it, and use Bash for quick lookups.";
 const DIRECTORIES_AND_COMMANDS: usize = 1024;
 
 /// Commands the user agreed to in one conversation, with their directory.

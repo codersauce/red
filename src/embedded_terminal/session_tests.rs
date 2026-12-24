@@ -453,3 +453,111 @@ fn control_cannot_be_taken_of_what_does_not_run() {
     session.pump();
     assert!(session.take_control().is_err());
 }
+
+/// Runs `command` to its end on a screen that others used before.
+fn run_next(session: &mut TerminalSession, command: &str) -> String {
+    session.begin().unwrap();
+    session
+        .run(&SpawnOptions {
+            shell: "/bin/sh".into(),
+            command: Some(command.into()),
+            cwd: std::env::temp_dir(),
+            for_agent: true,
+            screen: ScreenOptions {
+                cols: 1,
+                rows: 1,
+                scrollback_lines: 0,
+                colors: TerminalColors::default(),
+            },
+        })
+        .unwrap();
+    wait_exit(session);
+    let output = session.output().unwrap().trim_end().to_string();
+    session.close_chapter("-- end --").unwrap();
+    output
+}
+
+#[test]
+fn commands_share_a_screen_and_each_has_an_output_of_its_own() {
+    let mut session = output_only(30, 6);
+    assert_eq!(run_next(&mut session, "echo one; pwd >/dev/null"), "one");
+    assert_eq!(screen(&mut session)[..3], ["one", "-- end --", ""]);
+    assert_eq!(run_next(&mut session, "echo two; exit 3"), "two");
+    // It starts on a clean page, and the last one is in the history.
+    assert_eq!(screen(&mut session)[..3], ["two", "-- end --", ""]);
+    let all = session.transcript().unwrap().text;
+    assert_eq!(all.trim_end(), "one\n-- end --\ntwo\n-- end --");
+
+    // Long output, a clear, and a taller or narrower window keep them apart.
+    let long = run_next(&mut session, "seq 1 50");
+    assert!(
+        long.starts_with("1\n2\n") && long.ends_with("49\n50"),
+        "{long}"
+    );
+    let cleared = run_next(&mut session, "echo gone; printf '\\033[H\\033[2Jnew\\n'");
+    assert_eq!(cleared, "new");
+    session.begin().unwrap();
+    session.feed("a line that wraps when it is narrow\n");
+    for (cols, rows) in [(12, 20), (60, 3), (30, 12)] {
+        session.resize(cols, rows);
+        let text = session.output().unwrap();
+        assert_eq!(text.trim_end(), "a line that wraps when it is narrow");
+    }
+    session.feed("\x1b[H\x1b[2J\x1b[3Jfresh");
+    assert_eq!(session.output().unwrap(), "fresh");
+}
+
+#[test]
+fn a_command_cleans_up_after_one_that_crashed() {
+    for mess in [
+        // A full-screen program, with everything it turns on.
+        "\\033[?1049h\\033[?25l\\033[?1000h\\033[?1006h\\033[?2004h\\033[?1004h\\033[>1u\\033[31;44mTUI",
+        "\\033[2;4r\\033[?6h\\033[4h\\033[?5h\\033[?7l\\033(0qqq",
+        // The cursor is above text, and an escape sequence or a title is unfinished.
+        "a\\nb\\nc\\033[H\\033]0;half a title",
+        "\\033[38;5",
+        "\\033P half a string",
+        "\\033[?2026h\\033[5mblink",
+    ] {
+        let mut session = output_only(30, 6);
+        run_next(&mut session, &format!("printf '{mess}'; kill -9 $$"));
+        assert_eq!(run_next(&mut session, "echo clean"), "clean", "{mess}");
+        assert_eq!(screen(&mut session)[..2], ["clean", "-- end --"], "{mess}");
+        let terminal = &session.engine.get().terminal;
+        assert!(terminal.is_cursor_visible().unwrap(), "{mess}");
+        assert!(!terminal.is_mouse_tracking().unwrap(), "{mess}");
+        assert!(terminal.kitty_keyboard_flags().unwrap().is_empty(), "{mess}");
+        for mode in [
+            Mode::BRACKETED_PASTE,
+            Mode::FOCUS_EVENT,
+            Mode::SYNC_OUTPUT,
+            Mode::REVERSE_COLORS,
+        ] {
+            assert!(!session.mode(mode), "{mess}");
+        }
+        assert!(!session.is_full_screen(), "{mess}");
+        session.draw(|_, y, text, style| {
+            if y == 0 && text.contains("clean") {
+                assert_eq!((style.fg, style.bg), (None, None), "{mess}");
+            }
+        });
+        assert!(session.title().is_empty());
+    }
+}
+
+#[test]
+fn a_screen_can_pass_from_one_program_elsewhere_to_the_next() {
+    let mut session = output_only(30, 6);
+    for word in ["first", "second"] {
+        let (remote, program, _requests) = RemoteProcess::channel();
+        session.begin().unwrap();
+        session.attach(remote);
+        assert!(session.is_busy());
+        program.output.try_send(word.into()).unwrap();
+        program.exit.send(ExitStatus { code: 0 }).unwrap();
+        drop(program);
+        assert_eq!(session.pump().exited, Some(ExitStatus { code: 0 }));
+        assert_eq!(session.output().unwrap(), word);
+        assert!(!session.is_busy());
+    }
+}

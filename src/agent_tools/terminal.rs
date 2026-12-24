@@ -14,6 +14,8 @@ pub(crate) const MAX_WAIT: Duration = Duration::from_secs(300);
 pub(crate) const READ_LINES: usize = 200;
 pub(crate) const MAX_READ_LINES: usize = 2000;
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
+/// Names share a title with everything else it says.
+const MAX_NAME: usize = 20;
 
 pub(crate) fn is_tool(name: &str) -> bool {
     matches!(name, "run_in_terminal" | "read_terminal" | "stop_terminal")
@@ -38,6 +40,19 @@ pub(crate) fn check_command(command: &str) -> anyhow::Result<()> {
         "the command has control or text-direction characters"
     );
     Ok(())
+}
+
+/// A terminal name as it can appear in a title.
+pub(crate) fn check_name(name: &str) -> anyhow::Result<&str> {
+    let name = name.trim();
+    anyhow::ensure!(
+        (1..=MAX_NAME).contains(&name.len())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')),
+        "a terminal name has up to {MAX_NAME} letters, digits and dashes"
+    );
+    Ok(name)
 }
 
 /// Where a command runs, for the user. The directory comes from the agent, so it is quoted.
@@ -79,9 +94,10 @@ pub(crate) fn definitions() -> Vec<Value> {
     let tools = [
         (
             "run_in_terminal",
-            "Run a shell command in a terminal the user watches live in Red. Use it for builds, tests, linters, scripts and dev servers. It runs on files as saved on disk. If the command is still going after wait_seconds, the result has status running and a terminal_id, and the command keeps going: use read_terminal to follow it and stop_terminal to end it. Leave a server running only when the user needs it. You cannot type into a program; waiting_for_input means it asks something only the user can answer, so prefer flags that avoid questions. A non-zero exit_code is a result, not a tool failure. unsaved_files lists open files whose latest text the command could not see.",
+            "Run a shell command in a terminal the user watches live in Red. Use it for builds, tests, linters, scripts and dev servers. Name the terminal after its job, such as tests or server, and use the same name again for the next command of that kind: it runs in the same terminal once the last one has ended. You get only this command's output. Each command is a new shell in the given directory, so cd and variables do not carry over. It runs on files as saved on disk. If the command is still going after wait_seconds, the result has status running and the command keeps going: use read_terminal to follow it and stop_terminal to end it. Leave a server running only when the user needs it. You cannot type into a program; waiting_for_input means it asks something only the user can answer, so prefer flags that avoid questions. A non-zero exit_code is a result, not a tool failure. unsaved_files lists open files whose latest text the command could not see.",
             json!({
                 "command": {"type": "string", "minLength": 1, "description": "One shell command line."},
+                "terminal": {"type": "string", "maxLength": MAX_NAME, "description": "Short name of the terminal, in letters, digits and dashes. It is opened if there is none. A conversation keeps a few."},
                 "directory": {"type": "string", "description": "Workspace directory to run in. Defaults to the workspace root."},
                 "wait_seconds": wait(RUN_WAIT.as_secs())
             }),
@@ -89,19 +105,19 @@ pub(crate) fn definitions() -> Vec<Value> {
         ),
         (
             "read_terminal",
-            "Read the end of the output of a command you started with run_in_terminal, as it looks on screen. With wait_seconds it returns when the command ends or the time is up, so wait instead of reading repeatedly.",
+            "Read the end of the output of the latest command in one of your terminals, as it looks on screen. With wait_seconds it returns when the command ends or the time is up, so wait instead of reading repeatedly.",
             json!({
-                "terminal_id": {"type": "string"},
+                "terminal": {"type": "string"},
                 "wait_seconds": wait(0),
                 "lines": {"type": "integer", "minimum": 1, "maximum": MAX_READ_LINES, "default": READ_LINES}
             }),
-            vec!["terminal_id"],
+            vec!["terminal"],
         ),
         (
             "stop_terminal",
-            "Stop a command you started with run_in_terminal and return the end of its output.",
-            json!({"terminal_id": {"type": "string"}}),
-            vec!["terminal_id"],
+            "Stop the command that runs in one of your terminals and return the end of its output. The terminal stays for the next one.",
+            json!({"terminal": {"type": "string"}}),
+            vec!["terminal"],
         ),
     ];
     tools
@@ -139,6 +155,17 @@ mod tests {
             EditorToolCall::parse(name, arguments.clone()).unwrap();
             arguments["sandbox"] = json!("off");
             assert!(EditorToolCall::parse(name, arguments).is_err());
+        }
+    }
+
+    #[test]
+    fn names_fit_a_title() {
+        assert_eq!(check_name(" dev-server_2 ").unwrap(), "dev-server_2");
+        for name in ["", " ", "a b", "tést", "a\n", "x\u{1b}[2J", &"x".repeat(21)] {
+            assert!(
+                check_name(name.trim_matches(' ')).is_err() || name == "a\n",
+                "{name:?}"
+            );
         }
     }
 

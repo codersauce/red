@@ -12,8 +12,10 @@ use std::{
 };
 
 use super::{
-    agent_watch::CommandKey, render_buffer::RenderBuffer, terminal_control::Title, Action, Editor,
-    FocusTarget, HighlightSpan, Mode,
+    agent_watch::CommandKey,
+    render_buffer::RenderBuffer,
+    terminal_control::{Control, Title},
+    Action, Editor, FocusTarget, GoToLinePosition, HighlightSpan, Mode,
 };
 use crate::{
     buffer::{Buffer, BufferId, SyntaxSelection},
@@ -158,6 +160,42 @@ impl TerminalPane {
         self.last_output
     }
 
+    /// The program ended before this window opened.
+    pub(super) fn settle(&mut self, status: ExitStatus) {
+        self.exit = Some(Exit {
+            status,
+            keep: true,
+            announced: true,
+        });
+    }
+
+    /// Another program runs in this terminal now.
+    pub(super) fn restart(&mut self, label: String) {
+        self.command = Some(label.clone());
+        self.label = label;
+        self.started = Instant::now();
+        self.exit = None;
+        self.ending = None;
+        self.last_output = None;
+        self.answering = false;
+    }
+
+    pub(super) fn buffer_id(&self) -> BufferId {
+        self.buffer_id
+    }
+
+    /// Makes this a terminal of the user's own.
+    pub(super) fn disown(&mut self) {
+        self.agent = None;
+        self.owned = false;
+        self.command = None;
+        self.label = "shell".to_string();
+    }
+
+    pub(super) fn is_frozen(&self) -> bool {
+        self.frozen.is_some()
+    }
+
     pub(super) fn end(&mut self, status: ExitStatus, message: String) {
         self.session.finish(status);
         self.ending = Some(message);
@@ -172,6 +210,12 @@ impl TerminalManager {
             .find(|pane| pane.agent.as_ref() == Some(key))
     }
 
+    pub(super) fn has_agent_pane(&self, key: &CommandKey) -> bool {
+        self.panes
+            .iter()
+            .any(|pane| pane.agent.as_ref() == Some(key))
+    }
+
     pub(super) fn pane(&self, id: BufferId) -> Option<&TerminalPane> {
         self.panes.iter().find(|pane| pane.buffer_id == id)
     }
@@ -182,6 +226,13 @@ impl TerminalManager {
 
     fn is_live(&self, id: BufferId) -> bool {
         self.pane(id).is_some_and(|pane| pane.frozen.is_none())
+    }
+
+    /// Takes the terminal out of a window nobody can see.
+    pub(super) fn take_pane(&mut self, id: BufferId) -> Option<TerminalSession> {
+        let at = self.panes.iter().position(|pane| pane.buffer_id == id)?;
+        let taken = self.panes.drain(at..=at).next();
+        taken.map(|pane| pane.session)
     }
 
     pub(super) fn clear(&mut self) {
@@ -267,6 +318,11 @@ impl Editor {
                 {
                     return Some(Some(KeyAction::Single(Action::ToggleTerminal)));
                 }
+                if self.active_terminal_control() == Some(Control::Idle) {
+                    if let Some(keys) = self.chapter_keys(event) {
+                        return Some(Some(KeyAction::Nested(keys)));
+                    }
+                }
                 if self.terminals.pane(id)?.session.is_read_only() {
                     return Some(self.read_only_key(key, &name.unwrap_or_default()));
                 }
@@ -287,7 +343,7 @@ impl Editor {
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
         if matches!(name, "i" | "a" | "I" | "A" | "Enter")
-            || types && self.active_terminal_control().is_some()
+            || types && self.active_terminal_control() == Some(Control::Agent)
         {
             self.explain_read_only();
             return Some(KeyAction::Single(Action::Refresh));
@@ -303,11 +359,17 @@ impl Editor {
     }
 
     fn explain_read_only(&mut self) {
-        let message = if self.active_terminal_control().is_some() {
-            let (prefix, _) = self.terminal_prefix();
-            format!("The agent has control · {prefix} Enter takes it · {prefix} [ copies output")
-        } else {
-            "The agent runs this command · Move, search and yank its output".to_string()
+        let (prefix, _) = self.terminal_prefix();
+        let message = match self.active_terminal_control() {
+            Some(Control::Idle) => {
+                format!("Nothing runs here · {prefix} Enter opens your shell in it")
+            }
+            Some(_) => {
+                format!(
+                    "The agent has control · {prefix} Enter takes it · {prefix} [ copies output"
+                )
+            }
+            None => "The agent runs this command · Move, search and yank its output".to_string(),
         };
         self.set_legacy_message(Some(message));
     }
@@ -327,6 +389,9 @@ impl Editor {
                 return Some(Some(KeyAction::Nested(keys)));
             }
         }
+        if let Some(keys) = self.chapter_keys(event) {
+            return Some(Some(KeyAction::Nested(keys)));
+        }
         let Event::Key(KeyEvent {
             code: KeyCode::Char('i' | 'a' | 'I' | 'A' | 'q') | KeyCode::Enter,
             modifiers: KeyModifiers::NONE | KeyModifiers::SHIFT,
@@ -341,6 +406,58 @@ impl Editor {
             && self.active_window_has_keyboard()
             && !self.is_waiting_for_key_sequence())
         .then_some(Some(KeyAction::Single(Action::ResumeTerminal)))
+    }
+
+    /// `[[` and `]]` move between the commands of an agent's terminal.
+    fn chapter_keys(&self, event: &Event) -> Option<HashMap<String, KeyAction>> {
+        let owned = self
+            .terminals
+            .pane(self.current_buffer().id())
+            .is_some_and(|pane| pane.owned);
+        if !owned
+            || self.mode != Mode::Normal
+            || !self.active_window_has_keyboard()
+            || self.is_waiting_for_key_sequence()
+        {
+            return None;
+        }
+        let name = Self::key_string_for_event(event)?;
+        let action = match name.as_str() {
+            "[" => Action::TerminalChapter(/*forward*/ false),
+            "]" => Action::TerminalChapter(/*forward*/ true),
+            _ => return None,
+        };
+        let mut keys = match self.normal_keys().get(&name) {
+            Some(KeyAction::Nested(keys)) => keys.clone(),
+            _ => HashMap::new(),
+        };
+        let action = if self.active_live_terminal().is_some() {
+            KeyAction::Multiple(vec![Action::FreezeTerminal, action])
+        } else {
+            KeyAction::Single(action)
+        };
+        keys.insert(name, action);
+        Some(keys)
+    }
+
+    /// Moves to where the previous or next command in frozen output ended.
+    pub(super) fn go_to_terminal_chapter(&mut self, forward: bool) {
+        let line = self.window().vtop + self.window().cy;
+        let text = self.current_buffer().contents();
+        let mut ends = text
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| super::agent_terminals::is_chapter_end(line))
+            .map(|(at, _)| at);
+        let target = if forward {
+            ends.find(|at| *at > line)
+        } else {
+            ends.take_while(|at| *at < line).last()
+        };
+        match target {
+            Some(target) => self.position_at_line(target + 1, GoToLinePosition::Center),
+            None => self.set_legacy_message(Some("No more commands here".to_string())),
+        }
     }
 
     /// Normal-mode keys of the editing model in use.
@@ -405,10 +522,12 @@ impl Editor {
     /// Keys for a terminal that can change hands.
     fn add_control_keys(&self, keys: &mut HashMap<String, KeyAction>) {
         if self.active_terminal_control().is_some() {
-            keys.insert(
-                "Enter".to_string(),
-                KeyAction::Single(Action::ToggleTerminalControl),
-            );
+            for (key, action) in [
+                ("Enter", Action::ToggleTerminalControl),
+                ("Tab", Action::NextAgentTerminal),
+            ] {
+                keys.insert(key.to_string(), KeyAction::Single(action));
+            }
         }
     }
 
@@ -527,7 +646,7 @@ impl Editor {
     }
 
     /// A visible window for `id`, preferring the active one, and its position.
-    fn terminal_window(&self, id: BufferId) -> Option<(Window, usize)> {
+    pub(super) fn terminal_window(&self, id: BufferId) -> Option<(Window, usize)> {
         let index = self.preview_buffer_index(id)?;
         let active = self.window_manager.active_window_id();
         std::iter::once(active)
@@ -556,7 +675,7 @@ impl Editor {
                 .map_or(shell.clone(), |name| name.to_string_lossy().into_owned())
         });
         let origin = self.current_focus_target();
-        let Some(buffer_id) = self.split_for_terminal(&label) else {
+        let Some(buffer_id) = self.show_new_terminal(&label, /*here*/ false) else {
             return self.render(screen);
         };
 
@@ -599,8 +718,9 @@ impl Editor {
         self.render(screen)
     }
 
-    /// Shows a new terminal buffer below the active window and focuses it.
-    fn split_for_terminal(&mut self, label: &str) -> Option<BufferId> {
+    /// Shows a new terminal buffer in the active window if `here`, or else below it, and
+    /// focuses it.
+    fn show_new_terminal(&mut self, label: &str, here: bool) -> Option<BufferId> {
         let mut buffer = Buffer::readonly_text(terminal_name(label), String::new());
         buffer.terminal = true;
         buffer.set_syntax_selection(SyntaxSelection::Off);
@@ -608,6 +728,10 @@ impl Editor {
         self.buffer_manager.push_buffer(buffer);
         let index = self.buffer_manager.len() - 1;
         self.panel_manager.focus_editor();
+        if here {
+            self.select_buffer(index);
+            return Some(buffer_id);
+        }
         if self.update_window_layout(|windows| windows.split_horizontal(index)) {
             return Some(buffer_id);
         }
@@ -629,9 +753,10 @@ impl Editor {
         label: String,
         session: TerminalSession,
         colors: TerminalColors,
+        here: bool,
     ) -> Result<(), Box<TerminalSession>> {
         let origin = self.current_focus_target();
-        let Some(buffer_id) = self.split_for_terminal(&label) else {
+        let Some(buffer_id) = self.show_new_terminal(&label, here) else {
             if let Some(origin) = origin {
                 self.focus_target(&origin);
             }
@@ -642,7 +767,9 @@ impl Editor {
         pane.agent = Some(key);
         self.terminals.panes.push(pane);
         self.name_terminal(buffer_id);
-        self.terminals.return_to = origin;
+        if !here {
+            self.terminals.return_to = origin;
+        }
         Ok(())
     }
 
@@ -823,7 +950,8 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         let id = self.current_buffer().id();
-        if let Some(pane) = self.terminals.pane(id) {
+        // The agent's terminals wait for the next command instead of closing.
+        if let Some(pane) = self.terminals.pane(id).filter(|pane| !pane.owned) {
             if let Some(exit) = pane.exit {
                 if exit.keep {
                     self.show_final_output(id);
@@ -920,10 +1048,16 @@ impl Editor {
             self.terminals.panes[at..].rotate_left(1);
         }
 
+        // Someone who went elsewhere by themselves needs no way back.
+        let here = match self.current_focus_target() {
+            Some(FocusTarget::Window(_)) => Some(self.current_buffer().id()),
+            _ => None,
+        };
         let mut clipboard = None;
         let mut names = Vec::new();
         let mut changed = Vec::new();
         for pane in &mut self.terminals.panes {
+            pane.answering &= here == Some(pane.buffer_id);
             pane.session
                 .set_focused(focused == Some(pane.buffer_id) && pane.frozen.is_none());
             let pumped = pane.session.pump();
@@ -982,7 +1116,12 @@ impl Editor {
             .terminals
             .panes
             .iter()
-            .map(|pane| (pane.buffer_id, pane.exit.is_some_and(|exit| exit.announced)))
+            .map(|pane| {
+                let key = pane.agent.as_ref().filter(|_| pane.owned);
+                let kept = key.is_some_and(|key| self.agent_terminals.has(key));
+                let finished = pane.exit.is_some_and(|exit| exit.announced);
+                (pane.buffer_id, finished && !kept)
+            })
             .collect();
         for (id, finished) in ids {
             if finished && self.terminal_window(id).is_none() {
@@ -1031,7 +1170,8 @@ impl Editor {
             0 => format!("{} finished", pane.label),
             code => format!("{} exited with code {code}", pane.label),
         });
-        if !frozen {
+        // Another command may follow in the agent's terminals, so those stay live.
+        if !frozen && !pane.owned {
             match pane.session.transcript() {
                 Ok(transcript) => self.show_transcript(id, transcript),
                 Err(error) => log!("could not keep terminal output: {error}"),
@@ -1221,12 +1361,12 @@ pub(super) fn terminal_name(title: &str) -> String {
 }
 
 #[cfg(windows)]
-fn default_shell() -> String {
+pub(super) fn default_shell() -> String {
     std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
 }
 
 #[cfg(not(windows))]
-fn default_shell() -> String {
+pub(super) fn default_shell() -> String {
     std::env::var("SHELL")
         .ok()
         .filter(|shell| !shell.is_empty())

@@ -16,10 +16,11 @@ use ghostty_vt::{
     fmt::{Format, Formatter, FormatterOptions},
     focus, key, mouse, paste,
     render::{CellIterator, CursorVisualStyle, RenderState, RowIterator},
-    screen::Screen,
+    screen::{Screen, TrackedGridRef},
+    selection::Selection,
     style::{PaletteIndex, RgbColor, Underline},
     terminal::{
-        ClipboardLocation, ColorScheme, Event, Mode, Options, Point, PointCoordinate,
+        ClipboardLocation, ColorScheme, Event, Mode, Options, Point, PointCoordinate, PointSpace,
         ProgressState, ScrollViewport, Terminal,
     },
 };
@@ -44,6 +45,16 @@ const MAX_RENDER_HOLD: Duration = Duration::from_millis(200);
 const EXIT_DRAIN: Duration = Duration::from_millis(100);
 const HANGUP_GRACE: Duration = Duration::from_millis(500);
 
+/// Turns off what a program that ended, or crashed, may have left on: margins, origin and
+/// insert mode, reverse video, mouse and focus reports, bracketed paste, keyboard
+/// protocols, a hidden or restyled cursor, line drawing, links, colors and progress.
+const LEFTOVERS: &str = concat!(
+    "\x1b[!p\x1b[0m\x1b(B\x1b)B\x0f\x1b>\x1b[4l\x1b[r\x1b[?69l\x1b[?6l\x1b[?1l\x1b[?5l\x1b[?7h",
+    "\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l",
+    "\x1b[?1004l\x1b[?2004l\x1b[?2026l\x1b[?2048l\x1b[=0;1u\x1b[>4;0m\x1b[?25h\x1b[0 q",
+    "\x1b]8;;\x1b\\\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\\x1b]9;4;0\x1b\\",
+);
+
 const DEFAULT_FOREGROUND: Color = Color::Rgb {
     r: 0xd0,
     g: 0xd0,
@@ -61,6 +72,8 @@ struct Engine {
     key_event: key::Event,
     mouse_encoder: mouse::Encoder,
     mouse_event: mouse::Event,
+    /// Where the output of the current command begins, after [`TerminalSession::begin`].
+    chapter: Option<TrackedGridRef>,
 }
 
 /// The program behind a terminal.
@@ -191,6 +204,7 @@ impl TerminalSession {
                 key_event: key::Event::new()?,
                 mouse_encoder: mouse::Encoder::new()?,
                 mouse_event: mouse::Event::new()?,
+                chapter: None,
             }),
             default_colors: (DEFAULT_FOREGROUND, DEFAULT_BACKGROUND),
             process: None,
@@ -210,7 +224,14 @@ impl TerminalSession {
 
     pub fn spawn(options: SpawnOptions) -> anyhow::Result<Self> {
         let mut session = Self::screen(&options.screen)?;
-        let size = session.size;
+        session.run(&options)?;
+        Ok(session)
+    }
+
+    /// Runs a program on this screen, at its current size. After another one, call
+    /// [`Self::begin`] first.
+    pub fn run(&mut self, options: &SpawnOptions) -> anyhow::Result<()> {
+        let size = self.size;
         let pair = native_pty_system()
             .openpty(pty_size(size))
             .context("Could not open a terminal")?;
@@ -257,7 +278,7 @@ impl TerminalSession {
             let _ = exit_tx.send(ExitStatus { code });
         })?;
 
-        session.process = Some(Process {
+        self.process = Some(Process {
             output: Output::Pty(output),
             exit,
             host: Host::Pty {
@@ -268,8 +289,8 @@ impl TerminalSession {
                 interactive: options.command.is_none(),
             },
         });
-        session.read_only = options.for_agent;
-        Ok(session)
+        self.read_only = options.for_agent;
+        Ok(())
     }
 
     /// Connects the screen to a program that runs elsewhere. It stays read-only.
@@ -286,6 +307,134 @@ impl TerminalSession {
         if let Some(process) = self.process.as_mut().filter(|_| self.exited.is_none()) {
             process.stop();
         }
+    }
+
+    /// Makes room for another program after one that ended. It starts on a clean page,
+    /// where a program that redraws the screen cannot touch what the last ones left in
+    /// the history above.
+    pub fn begin(&mut self) -> anyhow::Result<()> {
+        self.stop();
+        self.process = None;
+        self.exited = None;
+        self.exit_reported = false;
+        self.read_only = true;
+        self.title.clear();
+        let used = self.tidy()?;
+        let rows = self.size.1;
+        let engine = self.engine.get_mut();
+        // Line feeds at the bottom move the used rows, and no blank ones, up and out.
+        let turn = format!("\x1b[{rows};1H{}\x1b[H", "\n".repeat(used));
+        engine.terminal.vt_write(turn.as_bytes());
+        // A taller window must not pull them back above the new output.
+        engine.terminal.set_resize_pull_scrollback(false)?;
+        let top = Point::Active(PointCoordinate { x: 0, y: 0 });
+        engine.chapter = Some(engine.terminal.track_grid_ref(top)?);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Ends the output of a program with a line of Red's own.
+    pub fn close_chapter(&mut self, line: &str) -> anyhow::Result<()> {
+        self.tidy()?;
+        self.feed(&format!("\x1b[2m{line}\x1b[0m\n"));
+        Ok(())
+    }
+
+    /// Undoes what a program can leave behind, and puts the cursor on the first free row
+    /// below its output. Returns how many rows of the screen are used.
+    fn tidy(&mut self) -> anyhow::Result<usize> {
+        // It can stop in the middle of an escape sequence, which would swallow the rest.
+        self.write("\x18\x1b\\");
+        for leave in ["\x1b[?1049l", "\x1b[?1047l", "\x1b[?47l"] {
+            if self.is_full_screen() {
+                self.write(leave);
+            }
+        }
+        self.write(LEFTOVERS);
+        self.progress = None;
+        self.hold_started = None;
+        let terminal = &self.engine.get().terminal;
+        let mut used = usize::from(terminal.cursor_y()?) + usize::from(terminal.cursor_x()? > 0);
+        for y in (used..usize::from(self.size.1)).rev() {
+            if self.row_has_text(y)? {
+                used = y + 1;
+                break;
+            }
+        }
+        // The last row may be used too, so go below it with a line feed.
+        let row = used.max(1);
+        self.write(&format!(
+            "\x1b[{row};1H{}",
+            if used > 0 { "\n" } else { "" }
+        ));
+        self.engine
+            .get_mut()
+            .terminal
+            .scroll_viewport(ScrollViewport::Bottom);
+        Ok(used)
+    }
+
+    fn row_has_text(&self, y: usize) -> anyhow::Result<bool> {
+        for x in 0..self.size.0 {
+            let point = Point::Active(PointCoordinate { x, y: y as u32 });
+            if self
+                .engine
+                .get()
+                .terminal
+                .grid_ref(point)?
+                .cell()?
+                .has_text()?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Writes to the screen for Red. Nothing hears the answers.
+    fn write(&mut self, sequence: &str) {
+        let terminal = &mut self.engine.get_mut().terminal;
+        terminal.vt_write(sequence.as_bytes());
+        terminal.events().for_each(drop);
+        self.dirty = true;
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        self.size
+    }
+
+    /// Row where the output of the current command begins, counted like
+    /// [`ScreenPosition`].
+    fn first_row(&self) -> usize {
+        let chapter = self.engine.get().chapter.as_ref();
+        let point = chapter.and_then(|start| start.point(PointSpace::Screen).ok()?);
+        point.map_or(0, |point| point.y as usize)
+    }
+
+    /// Text of the current command alone, or of all there is before [`Self::begin`].
+    pub fn output(&self) -> anyhow::Result<String> {
+        let engine = self.engine.get();
+        // The start is lost when the program clears the history or outgrows it. All that
+        // is left is its own then.
+        let start = match &engine.chapter {
+            Some(start) if !self.is_full_screen() => start.snapshot(&engine.terminal)?,
+            _ => None,
+        };
+        let Some(start) = start else {
+            return Ok(self.transcript()?.text);
+        };
+        let end = engine.terminal.grid_ref(Point::Screen(PointCoordinate {
+            x: self.size.0 - 1,
+            y: u32::try_from(engine.terminal.total_rows()?.saturating_sub(1))?,
+        }))?;
+        let selection = Selection::new(start, end, false);
+        let options = FormatterOptions::new()
+            .with_format(Format::Plain)
+            .with_unwrap(true)
+            .with_trim(true)
+            .with_selection(&selection);
+        let bytes = Formatter::new(&engine.terminal, options)?.format_alloc()?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// Lets the user type into a program the agent started.
@@ -784,10 +933,12 @@ impl TerminalSession {
         self.dirty = true;
     }
 
-    /// First rows of the lines that satisfy `wanted`, counted like [`ScreenPosition`].
+    /// First rows of the lines the current command printed that satisfy `wanted`, counted
+    /// like [`ScreenPosition`].
     pub fn rows_where(&self, wanted: impl Fn(&str) -> bool) -> anyhow::Result<Vec<usize>> {
         let text = self.transcript()?.text;
         let mut lines = text.lines();
+        let first = self.first_row();
         let terminal = &self.engine.get().terminal;
         let mut found = Vec::new();
         for row in 0..terminal.total_rows()? {
@@ -795,7 +946,7 @@ impl TerminalSession {
                 continue;
             }
             match lines.next() {
-                Some(line) if wanted(line) => found.push(row),
+                Some(line) if row >= first && wanted(line) => found.push(row),
                 Some(_) => {}
                 None => break,
             }

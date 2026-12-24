@@ -18,6 +18,21 @@ impl TerminalSession {
     pub fn screen(_: &ScreenOptions) -> anyhow::Result<Self> {
         anyhow::bail!("This build of Red has no terminal")
     }
+    pub fn run(&mut self, _: &SpawnOptions) -> anyhow::Result<()> {
+        match *self {}
+    }
+    pub fn begin(&mut self) -> anyhow::Result<()> {
+        match *self {}
+    }
+    pub fn close_chapter(&mut self, _: &str) -> anyhow::Result<()> {
+        match *self {}
+    }
+    pub fn output(&self) -> anyhow::Result<String> {
+        match *self {}
+    }
+    pub fn size(&self) -> (u16, u16) {
+        match *self {}
+    }
     pub fn feed(&mut self, _: &str) {
         match *self {}
     }

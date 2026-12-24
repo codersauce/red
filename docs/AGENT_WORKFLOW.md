@@ -743,6 +743,13 @@ This needs the `terminal` feature and is not available on Windows.
   command and directory in a conversation. Your `Bash` permission rules do not
   apply to them.
 
+The agent names its terminals after their job, such as `tests` or `server`, and
+uses them again. Each command starts on a clean page, with the earlier ones
+above it when you scroll up, and a line below it says how it ended. It is a
+shell of its own, so variables and `cd` do not carry over. A conversation keeps
+up to four terminals and reuses the one idle longest. Closing a window keeps
+its terminal.
+
 A long command keeps running while the agent works. Stopping the turn stops the
 command it waits for. Servers left running are listed when the turn ends, and
 Red asks before quitting over them.
@@ -752,9 +759,13 @@ Open the terminal with Alt-t. Its title says who has control:
 | Key in the terminal | Action |
 | --- | --- |
 | Ctrl-w Enter | Take control to type, or return it |
+| Ctrl-w Tab | Show the conversation's next terminal in this window |
 | Ctrl-w [ | Freeze the output to search and copy it |
+| `[[`, `]]` | Move between the ends of commands |
 
-The title has the same action as a button. While you have control, the agent
+The title has the same action as a button, lists the other terminals and links
+to a server's local address. Click one to open it. When nothing runs, taking
+control opens your own shell there, and returning control closes it. While you have control, the agent
 cannot stop the terminal, but it can see everything on it. Use a terminal of
 your own for anything it should not see.
 

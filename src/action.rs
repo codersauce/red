@@ -867,6 +867,10 @@ pub enum Action {
     SendTerminalPrefix,
     /// Take control of a terminal the agent opened, or return it.
     ToggleTerminalControl,
+    /// Show the next terminal of the same conversation.
+    NextAgentTerminal,
+    /// Move to the end of the next or previous command in frozen output.
+    TerminalChapter(bool),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

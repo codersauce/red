@@ -124,7 +124,7 @@ fn step(since: Duration) -> u8 {
     (since.as_millis() / STEP.as_millis()).min(u128::from(STEPS)) as u8
 }
 
-fn seconds(elapsed: Duration, finished: bool) -> String {
+pub(super) fn seconds(elapsed: Duration, finished: bool) -> String {
     let total = elapsed.as_secs();
     match total {
         0..=9 if finished => format!("{:.1}s", elapsed.as_secs_f32()),
@@ -468,9 +468,10 @@ impl Watch {
         }
         if self.commands.len() >= COMMANDS_KEPT {
             let shown = self.shown.clone();
-            let disposable =
-                |command: &Command| !command.is_running() && Some(&command.key) != shown.as_ref();
-            // Dropping a command of Red's own would end it. Their number has a limit.
+            // One in Red's own terminal keeps it for the next. Their number has a limit.
+            let disposable = |command: &Command| {
+                !command.owned && !command.is_running() && Some(&command.key) != shown.as_ref()
+            };
             let at = self
                 .commands
                 .iter()
@@ -507,24 +508,79 @@ impl Watch {
         });
     }
 
-    /// Starts a command that has a terminal of its own.
-    #[allow(clippy::too_many_arguments)]
+    /// Starts a command in a terminal of Red's own, in place of the last one there.
+    /// Without a screen, a window shows it already.
     pub fn start_owned(
         &mut self,
         key: CommandKey,
         command: &str,
         cwd: String,
-        screen: TerminalSession,
-        size: (usize, usize),
-        colors: TerminalColors,
+        screen: Option<(TerminalSession, TerminalColors)>,
         now: Instant,
     ) {
+        let was_shown = self.shown.as_ref() == Some(&key);
+        self.commands.retain(|command| command.key != key);
         self.start(key.clone(), command, cwd, now);
-        if let Some(command) = self.find_mut(&key) {
-            command.owned = true;
+        let Some(command) = self.find_mut(&key) else {
+            return;
+        };
+        command.owned = true;
+        command.passed_over = screen.is_none();
+        if let Some((screen, colors)) = screen {
+            let (cols, rows) = screen.size();
+            command.size = (cols.into(), rows.into());
             command.screen = Some(screen);
-            command.size = size;
             command.colors = colors;
+            // The preview is on this terminal already, so it shows the next one at once.
+            command.revealed = was_shown.then_some(now);
+        } else if was_shown {
+            self.shown = None;
+        }
+    }
+
+    /// The screen of a terminal between two commands.
+    pub fn take_owned(&mut self, key: &CommandKey) -> Option<TerminalSession> {
+        self.find_mut(key)
+            .filter(|command| command.owned)?
+            .screen
+            .take()
+    }
+
+    pub fn has_screen(&self, key: &CommandKey) -> bool {
+        self.find(key)
+            .is_some_and(|command| command.owned && command.screen.is_some())
+    }
+
+    /// How a command is doing, in one still character.
+    pub fn sign(&self, key: &CommandKey) -> &'static str {
+        match self.find(key) {
+            Some(command) if command.asking => "?",
+            Some(command) if command.is_running() => "●",
+            Some(command) => match command.outcome() {
+                Some(CommandOutcome::Passed) => "✓",
+                Some(CommandOutcome::Failed(_)) => "✗",
+                _ => "–",
+            },
+            None => "–",
+        }
+    }
+
+    /// Gives a terminal another name.
+    pub fn rename(&mut self, from: &CommandKey, to: &CommandKey) {
+        if let Some(command) = self.find_mut(from) {
+            command.key = to.clone();
+        }
+        for key in [&mut self.shown, &mut self.chip].into_iter().flatten() {
+            if key == from {
+                *key = to.clone();
+            }
+        }
+    }
+
+    /// Red has no more use for this terminal. What it shows can stay until then.
+    pub fn release(&mut self, key: &CommandKey) {
+        if let Some(command) = self.find_mut(key) {
+            command.owned = false;
         }
     }
 
@@ -870,7 +926,7 @@ impl Editor {
     }
 
     /// The window that shows a command right now.
-    fn agent_watch_window(&self) -> Option<crate::window::Window> {
+    pub(super) fn agent_watch_window(&self) -> Option<crate::window::Window> {
         self.agent_watch.current()?;
         self.agent_preview_window()
     }
@@ -914,7 +970,11 @@ impl Editor {
         };
 
         // Title: how it is going, and what can be done about it.
-        let mut title = format!(" {} Agent terminal · {}", look.mark, look.status);
+        let mut title = if command.owned {
+            format!(" {} {} · {}", look.mark, command.key.id, look.status)
+        } else {
+            format!(" {} Agent terminal · {}", look.mark, look.status)
+        };
         let open = if command.asking {
             "  Alt-t answer"
         } else {
@@ -1081,9 +1141,13 @@ impl Editor {
     }
 
     fn open_watched_command(&mut self) {
-        let Some(key) = self.agent_watch.shown.take() else {
-            return;
-        };
+        if let Some(key) = self.agent_watch.shown.take() {
+            self.open_command(key, /*here*/ false);
+        }
+    }
+
+    /// Opens a window on a command, or shows it in the active one if `here`.
+    pub(super) fn open_command(&mut self, key: CommandKey, here: bool) {
         let options = ScreenOptions {
             cols: 80,
             rows: 24,
@@ -1111,19 +1175,29 @@ impl Editor {
             (exit_status(command.outcome()), message)
         });
         let colors = command.colors.clone();
-        match self.open_agent_terminal(key.clone(), line, session, colors) {
+        match self.open_agent_terminal(key.clone(), line, session, colors, here) {
             // The window owns the screen now, so the preview has nothing left to show.
             Ok(()) => {
+                let owned = self.agent_watch.commands[at].owned;
                 if let Some((status, message)) = ending {
                     if let Some(terminal) = self.terminals.agent_pane(&key) {
-                        terminal.end(status, message);
+                        if owned {
+                            terminal.settle(status);
+                        } else {
+                            terminal.end(status, message);
+                        }
                     }
-                    self.agent_watch.commands.remove(at);
+                    // The next command in a terminal of Red's own replaces it.
+                    if !owned {
+                        self.agent_watch.commands.remove(at);
+                    }
                 }
             }
             Err(session) => {
                 self.agent_watch.commands[at].screen = Some(*session);
-                self.agent_watch.shown = Some(key);
+                if !here {
+                    self.agent_watch.shown = Some(key);
+                }
             }
         }
     }

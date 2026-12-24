@@ -1,13 +1,12 @@
 //! Handing a terminal the agent opened to the user, and back.
 //!
-//! The agent has control until the user takes it, and only the user can return it. What
-//! happens in between stays out of the agent's view of the terminal, which
-//! [`TerminalSession`](crate::embedded_terminal::TerminalSession) keeps separately. A
-//! title above the terminal always says who has control.
+//! The agent has control until the user takes it, and only the user can return it. Both
+//! see everything on the screen. A title above the terminal always says who has control.
 
 use super::{
     agent_watch::{CommandKey, STEP, STEPS},
     render_buffer::RenderBuffer,
+    terminal_windows::TerminalPane,
     Action, Editor, FocusTarget,
 };
 use crate::{
@@ -26,62 +25,123 @@ use std::{ops::Range, time::Instant};
 const MIN_HEIGHT: usize = 5;
 const YOURS: (u8, u8, u8) = (54, 192, 127);
 
+/// Who the keys of an agent's terminal go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Control {
+    Agent,
+    User,
+    /// Nothing runs in it.
+    Idle,
+}
+
 /// Everything the title shows. It is painted again only when this changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Title {
+    name: String,
     mark: &'static str,
     status: String,
-    /// The user has control.
-    yours: bool,
-    running: bool,
+    control: Control,
+    /// The user answered a question here, and the key takes them back.
+    answered: bool,
+    /// Address of the server that runs here.
+    address: Option<String>,
+    /// The conversation's other terminals, each with a sign for how it is doing.
+    others: Vec<(CommandKey, &'static str)>,
     /// Step of the mark on its way to whoever has control now.
     slide: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Press {
+    Control,
+    Show(CommandKey),
+    Open(String),
 }
 
 struct Button {
     columns: Range<usize>,
     text: String,
+    press: Press,
 }
 
 impl Title {
-    /// Fits the text and the button for control into `width` columns.
-    fn layout(&self, prefix: &str, width: usize) -> (String, Option<Button>) {
-        let who = match (self.running, self.yours) {
-            (true, true) => " You have control".to_string(),
-            (true, false) => format!(" {} Agent has control", self.mark),
-            (false, _) => format!(" {} Agent terminal", self.mark),
+    /// Fits the text and the buttons into `width` columns.
+    fn layout(&self, prefix: &str, width: usize) -> (String, Vec<Button>) {
+        let (name, mark) = (&self.name, self.mark);
+        let (brief, who, label) = match self.control {
+            Control::Agent => (
+                format!(" {mark} Agent has control"),
+                format!(" {mark} {name} · Agent has control"),
+                "Take control",
+            ),
+            Control::User => (
+                " You have control".to_string(),
+                format!(" {name} · You have control"),
+                "Return",
+            ),
+            Control::Idle => {
+                let who = format!(" {mark} {name}");
+                (who.clone(), who, "Open shell")
+            }
         };
+        let label = if self.answered { "Go back" } else { label };
         // The agent reads what the user does here, so say that before the rest.
-        let seen = if self.running && self.yours {
+        let seen = if self.control == Control::User {
             format!("{who} · The agent can see it")
         } else {
             who.clone()
         };
         let full = format!("{seen} · {}", self.status);
-        let button = self
-            .running
-            .then_some(if self.yours { "Return" } else { "Take control" });
-        let long = button.map(|label| format!(" {label} · {prefix} Enter "));
-        let short = button.map(|label| format!(" {label} "));
+        let long = format!(" {label} · {prefix} Enter ");
+        let short = format!(" {label} ");
+        let mut links = Vec::new();
+        if let Some(address) = &self.address {
+            let shown = address.split("://").nth(1).unwrap_or(address);
+            links.push((
+                format!(" {} ↗ ", truncate_display_width(shown, 24)),
+                Press::Open(address.clone()),
+            ));
+        }
+        for (key, sign) in &self.others {
+            links.push((format!(" {} {sign} ", key.id), Press::Show(key.clone())));
+        }
+
         // The mark rests at the right end while the user has control.
-        let end = width.saturating_sub(if self.yours { 3 } else { 1 });
-        let (text, label) = [
-            (&full, &long),
-            (&full, &short),
-            (&seen, &short),
-            (&who, &short),
-        ]
-        .into_iter()
-        .find(|(text, label)| {
-            let button = label.as_deref().map_or(0, |label| display_width(label) + 1);
-            display_width(text) + 1 + button <= end
-        })
-        .unwrap_or((&who, &None));
-        let button = label.as_ref().map(|label| Button {
-            columns: end - display_width(label)..end,
-            text: label.clone(),
-        });
-        (truncate_display_width(text, end), button)
+        let end = width.saturating_sub(if self.control == Control::User { 3 } else { 1 });
+        let room = |links: &[(String, Press)]| -> usize {
+            links.iter().map(|(text, _)| display_width(text) + 1).sum()
+        };
+        let choices = [
+            (&full, Some(&long), &links[..]),
+            (&full, Some(&short), &links[..]),
+            (&seen, Some(&short), &links[..]),
+            (&full, Some(&short), &[]),
+            (&seen, Some(&short), &[]),
+            (&who, Some(&short), &[]),
+            (&brief, Some(&short), &[]),
+            (&brief, None, &[]),
+        ];
+        let (text, label, links) = choices
+            .into_iter()
+            .find(|(text, label, links)| {
+                let button = label.map_or(0, |label| display_width(label) + 1);
+                display_width(text) + 1 + room(links) + button <= end
+            })
+            .unwrap_or((&brief, None, &[]));
+
+        let mut at = end;
+        let mut buttons = Vec::new();
+        let control = label.map(|label| (label.clone(), Press::Control));
+        for (text, press) in control.into_iter().chain(links.iter().rev().cloned()) {
+            at -= display_width(&text);
+            buttons.push(Button {
+                columns: at..at + display_width(&text),
+                text,
+                press,
+            });
+            at = at.saturating_sub(1);
+        }
+        (truncate_display_width(text, end), buttons)
     }
 
     /// Column of the sliding mark, and of the dots behind it.
@@ -92,7 +152,13 @@ impl Title {
         // Ease out, as the edit preview's marker does.
         let left = steps - step.min(steps);
         let gone = far - far * left * left / (steps * steps);
-        let from_left = |gone: usize| 1 + if self.yours { gone } else { far - gone };
+        let from_left = |gone: usize| {
+            1 + if self.control == Control::User {
+                gone
+            } else {
+                far - gone
+            }
+        };
         let behind = |by: usize| gone.checked_sub(by).map(from_left);
         Some((from_left(gone), [behind(2), behind(4)]))
     }
@@ -116,17 +182,31 @@ impl Editor {
             .agent_watch
             .title(pane.agent.as_ref()?, now, still)
             .unwrap_or(("◇", pane.label.clone()));
-        let running = pane.exit_status().is_none();
+        let key = pane.agent.as_ref()?;
+        let control = self.terminal_control(pane)?;
+        let others = self
+            .agent_terminals
+            .siblings(key)
+            .into_iter()
+            .filter(|other| other != key && self.has_agent_terminal(other))
+            .map(|other| {
+                let sign = self.agent_watch.sign(&other);
+                (other, sign)
+            })
+            .collect();
         let since = pane.handoff.map(|at| now.saturating_duration_since(at));
         let slide = since
             .map(|since| since.as_millis() / STEP.as_millis())
             .and_then(|step| u8::try_from(step).ok())
-            .filter(|step| *step < STEPS && !still && running);
+            .filter(|step| *step < STEPS && !still && control != Control::Idle);
         Some(Title {
             mark: if slide.is_some() { " " } else { mark },
+            name: key.id.clone(),
             status,
-            yours: running && pane.user_has_control(),
-            running,
+            control,
+            answered: pane.answering && control != Control::User,
+            address: self.agent_terminals.address(key).map(str::to_string),
+            others,
             slide,
         })
     }
@@ -174,10 +254,15 @@ impl Editor {
             bold: true,
             ..Style::default()
         };
-        let (text, button) = title.layout(&self.terminal_prefix().0, width);
+        let link_style = Style {
+            bold: false,
+            ..accent.clone()
+        };
+        let (text, buttons) = title.layout(&self.terminal_prefix().0, width);
         buffer.fill_rect(left, row, width, 1, ' ', &base, &self.theme);
         buffer.set_text(left, row, &text, &accent);
-        if title.yours {
+        let is_yours = title.control == Control::User;
+        if is_yours {
             let (r, g, b) = YOURS;
             for column in left..left + width {
                 let tint = Color::Rgba { r, g, b, a: 44 };
@@ -187,16 +272,26 @@ impl Editor {
                 buffer.set_text(left + width - 2, row, "◆", &accent);
             }
         }
-        if let Some(Button { columns, text }) = &button {
-            buffer.set_text(left + columns.start, row, text, &button_style);
+        for Button {
+            columns,
+            text,
+            press,
+        } in &buttons
+        {
+            let style = if *press == Press::Control {
+                &button_style
+            } else {
+                &link_style
+            };
+            buffer.set_text(left + columns.start, row, text, style);
         }
         if let Some((mark, dots)) = title.slide(width) {
             // It passes behind the words, which stay readable.
             let is_free = |column: usize| {
                 column > display_width(&text)
-                    && button
-                        .as_ref()
-                        .is_none_or(|button| !button.columns.contains(&column))
+                    && !buttons
+                        .iter()
+                        .any(|button| button.columns.contains(&column))
             };
             let trail = dots.into_iter().flatten().map(|dot| (dot, "·"));
             for (column, part) in trail.chain([(mark, "◆")]) {
@@ -224,22 +319,79 @@ impl Editor {
         }
         let id = self.window_terminal(window)?;
         let title = self.agent_title(id, Instant::now())?;
-        let (_, button) = title.layout(&self.terminal_prefix().0, window.inner_width());
+        let (_, buttons) = title.layout(&self.terminal_prefix().0, window.inner_width());
         let column = usize::from(mouse.column).checked_sub(window.position.x)?;
         self.focus_target(&FocusTarget::Window(window.id));
-        let action = if button.is_some_and(|button| button.columns.contains(&column)) {
-            Action::ToggleTerminalControl
-        } else {
-            Action::Refresh
+        let hit = buttons
+            .into_iter()
+            .find(|button| button.columns.contains(&column));
+        let action = match hit.map(|button| button.press) {
+            Some(Press::Control) => Action::ToggleTerminalControl,
+            Some(Press::Open(address)) => Action::OpenExternalUrl(address),
+            Some(Press::Show(key)) => {
+                self.switch_agent_terminal(&key);
+                Action::Refresh
+            }
+            None => Action::Refresh,
         };
         Some(Some(KeyAction::Single(action)))
     }
 
-    /// Whether the terminal in the active window can change hands.
-    pub(super) fn active_terminal_control(&self) -> Option<bool> {
+    /// Who has the terminal in the active window, if it can change hands.
+    pub(super) fn active_terminal_control(&self) -> Option<Control> {
         let id = self.window_terminal(self.window())?;
-        let pane = self.terminals.pane(id)?;
-        (pane.owned && pane.exit_status().is_none()).then(|| pane.user_has_control())
+        self.terminal_control(self.terminals.pane(id)?)
+    }
+
+    fn terminal_control(&self, pane: &TerminalPane) -> Option<Control> {
+        let key = pane.agent.as_ref().filter(|_| pane.owned)?;
+        if pane.exit_status().is_some() {
+            // After its conversation, a terminal only shows what is left.
+            return self.agent_terminals.has(key).then_some(Control::Idle);
+        }
+        Some(if pane.user_has_control() {
+            Control::User
+        } else {
+            Control::Agent
+        })
+    }
+
+    fn has_agent_terminal(&self, key: &CommandKey) -> bool {
+        self.terminals.has_agent_pane(key) || self.agent_watch.has_screen(key)
+    }
+
+    /// Shows another terminal of the conversation in this window, or goes to its own.
+    fn switch_agent_terminal(&mut self, key: &CommandKey) {
+        let id = self.terminals.agent_pane(key).map(|pane| pane.buffer_id());
+        match id {
+            Some(id) if self.terminal_window(id).is_some() => {
+                self.focus_agent_terminal(key);
+            }
+            Some(id) => {
+                if let Some(index) = self.preview_buffer_index(id) {
+                    self.select_buffer(index);
+                }
+            }
+            None => self.open_command(key.clone(), /*here*/ true),
+        }
+    }
+
+    pub(super) fn next_agent_terminal(&mut self) {
+        let id = self.current_buffer().id();
+        let Some(key) = self.terminals.pane(id).and_then(|pane| pane.agent.clone()) else {
+            return;
+        };
+        let all = self.agent_terminals.siblings(&key);
+        let at = all.iter().position(|other| *other == key).unwrap_or(0);
+        let next = (1..all.len())
+            .map(|by| &all[(at + by) % all.len()])
+            .find(|other| self.has_agent_terminal(other));
+        match next {
+            Some(next) => self.switch_agent_terminal(next),
+            None => {
+                self.set_legacy_message(Some("This conversation has no other terminal".to_string()))
+            }
+        }
     }
 
     /// Whether the user has control of the terminal behind a command.
@@ -255,16 +407,24 @@ impl Editor {
         screen: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
-        match self.active_terminal_control() {
+        let control = self.active_terminal_control();
+        if control != Some(Control::User) && self.finish_answering() {
+            return self.render(screen);
+        }
+        match control {
             None => self.set_legacy_message(Some(
-                "Only a command the agent runs in Red can change hands".to_string(),
+                "Only the agent's terminals can change hands".to_string(),
             )),
-            Some(false) => {
+            Some(control @ (Control::Agent | Control::Idle)) => {
                 // Control is for typing, so follow the program again.
                 self.resume_terminal(screen, runtime).await?;
-                self.take_terminal_control(false);
+                if control == Control::Idle {
+                    self.take_idle_terminal();
+                } else {
+                    self.take_terminal_control(false);
+                }
             }
-            Some(true) => self.return_terminal_control(),
+            Some(Control::User) => self.return_terminal_control(),
         }
         self.render(screen)
     }
@@ -295,11 +455,53 @@ impl Editor {
         self.set_legacy_message(Some(message));
     }
 
+    fn take_idle_terminal(&mut self) {
+        let id = self.current_buffer().id();
+        let Some(key) = self.terminals.pane(id).and_then(|pane| pane.agent.clone()) else {
+            return;
+        };
+        let prefix = self.terminal_prefix().0;
+        let message = match self.open_own_shell(&key) {
+            Ok(()) => {
+                if let Some(pane) = self.terminals.pane_mut(id) {
+                    pane.handoff = Some(Instant::now());
+                }
+                format!("Your shell · {prefix} Enter closes it · The agent can see this terminal")
+            }
+            Err(error) => format!("Could not open a shell: {error:#}"),
+        };
+        self.set_legacy_message(Some(message));
+    }
+
+    /// Takes the user back to where they were before they answered a question. The command
+    /// can end right after the answer, so there may be no control left to return.
+    fn finish_answering(&mut self) -> bool {
+        let id = self.current_buffer().id();
+        let pane = self.terminals.pane_mut(id);
+        let answered = pane.is_some_and(|pane| std::mem::take(&mut pane.answering));
+        if answered {
+            self.leave_terminal();
+        }
+        answered
+    }
+
     fn return_terminal_control(&mut self) {
         let id = self.current_buffer().id();
         let Some(pane) = self.terminals.pane_mut(id) else {
             return;
         };
+        if let Some(key) = pane.agent.clone() {
+            if self.agent_terminals.is_yours(&key) {
+                let message = if pane.session_mut().is_busy() {
+                    "Your shell still runs something · End that first"
+                } else {
+                    self.stop_agent_run(&key);
+                    "The agent can use this terminal again"
+                };
+                self.set_legacy_message(Some(message.to_string()));
+                return;
+            }
+        }
         pane.session_mut().return_control();
         pane.handoff = Some(Instant::now());
         let answered = std::mem::take(&mut pane.answering);
@@ -317,7 +519,7 @@ impl Editor {
         }
         let id = self.current_buffer().id();
         self.thaw(id);
-        if self.active_terminal_control() == Some(false) {
+        if self.active_terminal_control() == Some(Control::Agent) {
             self.take_terminal_control(true);
         }
     }
@@ -328,11 +530,14 @@ impl Editor {
             return;
         };
         let title = pane.session.title();
-        let mut name = super::terminal_windows::terminal_name(if title.is_empty() {
-            &pane.label
-        } else {
-            title
-        });
+        let mut name = match &pane.agent {
+            Some(key) if pane.owned => {
+                let line = truncate_display_width(&pane.label, 24);
+                super::terminal_windows::terminal_name(&format!("{} · {line}", key.id))
+            }
+            _ if title.is_empty() => super::terminal_windows::terminal_name(&pane.label),
+            _ => super::terminal_windows::terminal_name(title),
+        };
         if pane.owned && pane.exit_status().is_none() {
             name.push_str(if pane.user_has_control() {
                 " · You have control"
@@ -350,85 +555,116 @@ impl Editor {
 mod tests {
     use super::*;
 
-    fn title(yours: bool) -> Title {
+    fn title(control: Control) -> Title {
         Title {
+            name: "tests".to_string(),
             mark: "◇",
             status: "Running · 12s".to_string(),
-            yours,
-            running: true,
+            control,
+            answered: false,
+            address: None,
+            others: Vec::new(),
             slide: None,
         }
     }
 
     fn drawn(title: &Title, width: usize) -> String {
-        let (mut line, button) = title.layout("Ctrl-w", width);
-        if let Some(button) = button {
+        let (mut line, mut buttons) = title.layout("Ctrl-w", width);
+        buttons.sort_by_key(|button| button.columns.start);
+        for button in buttons {
             let gap = button.columns.start - display_width(&line);
             line.push_str(&" ".repeat(gap));
             line.push_str(&format!("[{}]", &button.text[1..button.text.len() - 1]));
         }
-        line
+        assert!(display_width(&line) <= width, "{line}");
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     #[test]
     fn the_title_always_says_who_has_control_and_drops_the_rest_to_fit() {
-        for (yours, width, expected) in [
+        for (control, width, expected) in [
             (
-                false,
-                70,
-                "◇ Agent has control · Running · 12s [Take control · Ctrl-w Enter]",
+                Control::Agent,
+                78,
+                "◇ tests · Agent has control · Running · 12s [Take control · Ctrl-w Enter]",
             ),
             (
-                false,
-                56,
-                "◇ Agent has control · Running · 12s [Take control]",
-            ),
-            (false, 40, "◇ Agent has control [Take control]"),
-            (false, 26, "◇ Agent has control"),
-            (false, 10, "◇ Agent"),
-            (
-                true,
-                90,
-                "You have control · The agent can see it · Running · 12s [Return · Ctrl-w Enter]",
+                Control::Agent,
+                64,
+                "◇ tests · Agent has control · Running · 12s [Take control]",
             ),
             (
-                true,
-                70,
-                "You have control · The agent can see it · Running · 12s [Return]",
+                Control::Agent,
+                48,
+                "◇ tests · Agent has control [Take control]",
             ),
-            (true, 56, "You have control · The agent can see it [Return]"),
-            (true, 32, "You have control [Return]"),
+            (Control::Agent, 38, "◇ Agent has control [Take control]"),
+            (Control::Agent, 26, "◇ Agent has control"),
+            (Control::Agent, 10, "◇ Agent"),
+            (
+                Control::User,
+                78,
+                "tests · You have control · The agent can see it · Running · 12s [Return]",
+            ),
+            (
+                Control::User,
+                62,
+                "tests · You have control · The agent can see it [Return]",
+            ),
+            (Control::User, 40, "tests · You have control [Return]"),
+            (Control::User, 30, "You have control [Return]"),
+            (Control::Idle, 50, "◇ tests · Running · 12s [Open shell]"),
         ] {
-            let line = drawn(&title(yours), width);
-            assert!(display_width(&line) <= width);
-            let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert_eq!(words, expected, "{width}");
+            assert_eq!(drawn(&title(control), width), expected, "{width}");
         }
-        let mut over = title(false);
-        over.running = false;
-        over.status = "Passed · 3.0s".to_string();
-        assert_eq!(drawn(&over, 60), " ◇ Agent terminal · Passed · 3.0s");
+    }
+
+    #[test]
+    fn a_title_lists_the_other_terminals_and_an_address_where_they_fit() {
+        let key = |id: &str| CommandKey {
+            session: "chat".to_string(),
+            id: id.to_string(),
+        };
+        let mut title = title(Control::Agent);
+        title.address = Some("http://localhost:5173/".to_string());
+        title.others = vec![(key("build"), "✓"), (key("server"), "●")];
+        assert_eq!(
+            drawn(&title, 110),
+            "◇ tests · Agent has control · Running · 12s [localhost:5173/ ↗] [build ✓] [server ●] [Take control]"
+        );
+        assert_eq!(
+            drawn(&title, 64),
+            "◇ tests · Agent has control · Running · 12s [Take control]"
+        );
+        let (_, buttons) = title.layout("Ctrl-w", 110);
+        let press: Vec<_> = buttons.into_iter().map(|button| button.press).collect();
+        assert_eq!(press[0], Press::Control);
+        assert_eq!(press[1], Press::Show(key("server")));
+        assert_eq!(press[3], Press::Open("http://localhost:5173/".to_string()));
     }
 
     #[test]
     fn the_mark_slides_to_whoever_has_control() {
-        let at = |yours, step| {
+        let at = |control, step| {
             let title = Title {
                 slide: Some(step),
-                ..title(yours)
+                ..title(control)
             };
             title.slide(50).unwrap().0
         };
-        let to_you: Vec<_> = (0..=STEPS).map(|step| at(true, step)).collect();
+        let to_you: Vec<_> = (0..=STEPS).map(|step| at(Control::User, step)).collect();
         assert_eq!((to_you[0], to_you[usize::from(STEPS)]), (1, 48));
         assert!(to_you.is_sorted(), "{to_you:?}");
-        let back: Vec<_> = (0..=STEPS).rev().map(|step| at(false, step)).collect();
+        let back: Vec<_> = (0..=STEPS)
+            .rev()
+            .map(|step| at(Control::Agent, step))
+            .collect();
         assert_eq!((back[0], back[usize::from(STEPS)]), (1, 48));
         assert!(back.is_sorted(), "{back:?}");
-        assert!(title(true).slide(50).is_none());
+        assert!(title(Control::User).slide(50).is_none());
         let narrow = Title {
             slide: Some(3),
-            ..title(true)
+            ..title(Control::User)
         };
         assert!(narrow.slide(2).is_none());
     }

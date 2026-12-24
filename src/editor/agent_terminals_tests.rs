@@ -1,4 +1,4 @@
-use super::*;
+use super::{super::terminal_control::Control, *};
 use crate::{
     agent_backend::{
         ids::TurnId,
@@ -134,7 +134,7 @@ fn a_finished_command_reports_its_exit_output_and_unsaved_files() {
         answer(&mut reply),
         json!({
             "ok": true,
-            "terminal_id": "terminal-1",
+            "terminal": "main",
             "status": "exited",
             "exit_code": 101,
             "elapsed_ms": 1200,
@@ -145,7 +145,7 @@ fn a_finished_command_reports_its_exit_output_and_unsaved_files() {
         })
     );
     // It can still be read after it ended.
-    let mut again = h.call("read_terminal", json!({"terminal_id": "terminal-1"}));
+    let mut again = h.call("read_terminal", json!({"terminal": "main"}));
     h.wait(1);
     assert_eq!(answer(&mut again)["output"], "ok 1\n100%");
 }
@@ -171,11 +171,11 @@ fn a_long_command_goes_on_after_its_call_and_can_be_read_and_stopped() {
     assert!(message.contains("Still running: npm run dev"), "{message}");
     assert!(server.requests.try_recv().is_err());
 
-    let id = json!({"terminal_id": "terminal-1", "wait_seconds": 60});
+    let id = json!({"terminal": "main", "wait_seconds": 60});
     let mut read = h.call("read_terminal", id);
     h.wait(1);
     assert!(read.try_recv().is_err(), "it waits for more");
-    let mut stop = h.call("stop_terminal", json!({"terminal_id": "terminal-1"}));
+    let mut stop = h.call("stop_terminal", json!({"terminal": "main"}));
     assert_eq!(server.requests.try_recv(), Ok(ProcessControl::Stop));
     print(&server, "bye\r\n");
     exit(server, 1);
@@ -240,7 +240,7 @@ fn a_question_returns_early_and_asks_for_the_user() {
 fn an_agent_reaches_only_its_own_terminals_inside_the_workspace() {
     let mut h = Harness::new();
     let (_reply, _process) = h.run("npm run dev");
-    let id = json!({"terminal_id": "terminal-1"});
+    let id = json!({"terminal": "main"});
     h.editor.agent_manager.mark_session_active("other");
     h.editor
         .agent_manager
@@ -257,15 +257,288 @@ fn an_agent_reaches_only_its_own_terminals_inside_the_workspace() {
     }
 }
 
+/// Ends a command and lets the agent hear about it.
+fn finish(h: &mut Harness, process: ScriptedProcess, code: u32) {
+    exit(process, code);
+    h.wait(1);
+}
+
 #[test]
-fn only_so_many_commands_run_at_once() {
+fn a_name_is_used_again_and_each_command_reports_only_itself() {
     let mut h = Harness::new();
-    let running: Vec<_> = (0..RUNNING_LIMIT).map(|_| h.run("sleep 60")).collect();
-    let mut reply = h.call("run_in_terminal", json!({"command": "ls"}));
-    let error = reply.try_recv().unwrap().unwrap_err();
-    assert!(error.contains("terminal-1, terminal-2"), "{error}");
+    let tests = |command: &str| json!({"command": command, "terminal": "tests"});
+    let mut first = h.call("run_in_terminal", tests("cargo test"));
+    let process = h.script.take_process().unwrap();
+    print(&process, "one failed\r\n");
+    h.wait(1);
+
+    // It is busy, so nothing else starts in it. Another name is free.
+    let mut busy = h.call("run_in_terminal", tests("ls"));
+    let error = busy.try_recv().unwrap().unwrap_err();
+    assert!(error.contains("still running `cargo test`"), "{error}");
+    assert!(h.script.take_process().is_none());
+    let (_server, _process) = h.run("npm run dev");
+    finish(&mut h, process, 101);
+    let report = answer(&mut first);
+    assert_eq!(report["terminal"], "tests");
+    assert_eq!(report["output"], "one failed");
+
+    let mut second = h.call("run_in_terminal", tests("cargo test"));
+    let process = h.script.take_process().unwrap();
+    print(&process, "all passed\r\n");
+    h.wait(1);
+    finish(&mut h, process, 0);
+    let report = answer(&mut second);
+    assert_eq!(report["output"], "all passed");
+    assert_eq!(report["exit_code"], 0);
+    let mut read = h.call("read_terminal", json!({"terminal": "tests"}));
+    h.wait(1);
+    assert_eq!(answer(&mut read)["output"], "all passed");
+    // The user can scroll up to the first.
+    let key = h.editor.agent_terminals.runs[0].key.clone();
+    let session = h.editor.agent_run_session(&key).unwrap();
+    let all = session.transcript().unwrap().text;
+    let lines: Vec<_> = all.trim_end().lines().collect();
+    assert_eq!(lines.len(), 4, "{all}");
+    assert!(lines[1].starts_with("── ✗ cargo test · exit 101 · "));
+    assert!(lines[3].starts_with("── ✓ cargo test · "));
+    assert!(is_chapter_end(lines[1]) && !is_chapter_end(lines[0]));
+}
+
+#[test]
+fn a_conversation_keeps_a_few_terminals_and_reuses_the_one_idle_longest() {
+    let mut h = Harness::new();
+    let mut running = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        let call = json!({"command": "sleep 60", "terminal": name});
+        let reply = h.call("run_in_terminal", call);
+        running.push((reply, h.script.take_process().unwrap()));
+    }
+    let more = json!({"command": "ls", "terminal": "e"});
+    let mut refused = h.call("run_in_terminal", more.clone());
+    let error = refused.try_recv().unwrap().unwrap_err();
+    assert!(error.contains("a, b, c, d"), "{error}");
+    let unnamed = h.call("run_in_terminal", json!({"command": "ls"}));
+    assert!({ unnamed }.try_recv().unwrap().is_err());
+
+    for at in [2, 1] {
+        let (_, process) = running.remove(at);
+        finish(&mut h, process, 0);
+    }
+    let _reply = h.call("run_in_terminal", more);
+    let _process = h.script.take_process().unwrap();
+    let names: Vec<_> = h
+        .editor
+        .agent_terminals
+        .runs
+        .iter()
+        .map(|run| run.key.id.as_str())
+        .collect();
+    assert_eq!(names, ["a", "b", "e", "d"]);
+    let mut gone = h.call("read_terminal", json!({"terminal": "c"}));
+    assert!(gone.try_recv().unwrap().is_err());
     for (_, mut process) in running {
         assert!(process.requests.try_recv().is_err(), "none was dropped");
+    }
+}
+
+#[tokio::test]
+async fn a_window_shows_the_next_command_and_leaves_a_reader_alone() {
+    let mut h = Harness::new();
+    let mut screen = RenderBuffer::new(130, 24, &Style::default());
+    let mut runtime = Runtime::new();
+    let (_reply, process) = h.run("cargo build");
+    print(&process, "built\r\n");
+    h.wait(1);
+    h.editor.handle_watch_key(KeyCode::Char('t'));
+    exit(process, 0);
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    h.wait(1);
+    let window = h.editor.window().id;
+    assert_eq!(h.editor.active_terminal_control(), Some(Control::Idle));
+
+    let (_reply, process) = h.run("cargo test");
+    print(&process, "testing\r\n");
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    h.editor.render(&mut screen).unwrap();
+    assert_eq!(h.editor.window().id, window);
+    assert_eq!(h.editor.active_terminal_control(), Some(Control::Agent));
+    let shown = |screen: &RenderBuffer| screen.cells.iter().map(|cell| cell.c).collect::<String>();
+    assert!(shown(&screen).contains("testing"));
+    assert!(!shown(&screen).contains("built"));
+    assert!(
+        h.editor.agent_watch_window().is_none(),
+        "one view is enough"
+    );
+
+    // Someone who searches the output keeps their place when the next one starts.
+    h.editor
+        .freeze_terminal(&mut screen, &mut runtime)
+        .await
+        .unwrap();
+    exit(process, 1);
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    h.wait(1);
+    let before = h.editor.current_buffer().contents();
+    let (_reply, process) = h.run("cargo test");
+    print(&process, "again\r\n");
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    assert_eq!(h.editor.current_buffer().contents(), before);
+    h.editor
+        .resume_terminal(&mut screen, &mut runtime)
+        .await
+        .unwrap();
+    assert!(shown(&screen).contains("again"));
+
+    // The ends of commands are places to jump to.
+    exit(process, 0);
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    h.wait(1);
+    h.editor
+        .freeze_terminal(&mut screen, &mut runtime)
+        .await
+        .unwrap();
+    let line = |editor: &Editor| {
+        let at = editor.window().vtop + editor.window().cy;
+        let text = editor.current_buffer().contents();
+        text.lines().nth(at).unwrap_or_default().to_string()
+    };
+    // The cursor starts on the last one.
+    for expected in ["✗ cargo test", "✓ cargo build", "✓ cargo build"] {
+        h.editor.go_to_terminal_chapter(false);
+        assert!(line(&h.editor).contains(expected), "{}", line(&h.editor));
+    }
+    h.editor.go_to_terminal_chapter(true);
+    assert!(line(&h.editor).contains("✗ cargo test"));
+}
+
+#[tokio::test]
+async fn one_window_goes_through_the_terminals_and_closing_it_keeps_them() {
+    let mut h = Harness::new();
+    let mut screen = RenderBuffer::new(130, 24, &Style::default());
+    let open = |h: &mut Harness, name: &str| {
+        let call = json!({"command": format!("run {name}"), "terminal": name});
+        drop(h.call("run_in_terminal", call));
+        h.cancelled = Arc::new(AtomicBool::new(false));
+        let process = h.script.take_process().unwrap();
+        print(&process, &format!("from {name}\r\n"));
+        process
+    };
+    let _tests = open(&mut h, "tests");
+    let server = open(&mut h, "server");
+    for run in &mut h.editor.agent_terminals.runs {
+        run.waiters.clear();
+    }
+    print(&server, "Local: http://127.0.0.1:5173/app.\r\n");
+    h.wait(1);
+    h.wait(300);
+    h.editor.handle_watch_key(KeyCode::Char('t'));
+    h.editor.render(&mut screen).unwrap();
+    let rows =
+        |screen: &RenderBuffer| -> String { screen.cells.iter().map(|cell| cell.c).collect() };
+    let windows = h.editor.window_manager.window_count();
+    assert!(rows(&screen).contains("from server"));
+    assert!(rows(&screen).contains(" localhost:5173/app ↗ "));
+    assert!(rows(&screen).contains(" tests ● "));
+    for name in ["tests", "server", "tests"] {
+        h.editor.next_agent_terminal();
+        h.editor.service_terminals(&mut screen).await.unwrap();
+        h.editor.render(&mut screen).unwrap();
+        assert!(rows(&screen).contains(&format!("from {name}")), "{name}");
+        assert_eq!(h.editor.window_manager.window_count(), windows);
+    }
+    assert_eq!(h.editor.busy_terminals().len(), 2);
+
+    // A hidden one shows its next command in the preview again.
+    finish(&mut h, server, 0);
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    h.wait(1);
+    let _server = open(&mut h, "server");
+    h.wait(1);
+    let key = h.editor.agent_terminals.runs[1].key.clone();
+    assert!(h.editor.agent_watch.has_screen(&key));
+}
+
+/// An idle terminal is a place to work for the user, and the agent gets it back.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_idle_terminal_opens_the_users_shell_until_it_is_returned() {
+    let mut h = Harness::new();
+    let mut screen = RenderBuffer::new(130, 24, &Style::default());
+    let mut runtime = Runtime::new();
+    h.editor.config.terminal.shell = Some("/bin/sh".to_string());
+    let (_reply, process) = h.run("make");
+    h.wait(1);
+    h.editor.handle_watch_key(KeyCode::Char('t'));
+    print(&process, "made it\r\n");
+    exit(process, 4);
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    h.wait(1);
+    h.editor
+        .change_terminal_control(&mut screen, &mut runtime)
+        .await
+        .unwrap();
+    assert_eq!(h.editor.active_terminal_control(), Some(Control::User));
+    let id = h.editor.current_buffer().id();
+    let pane = h.editor.terminals.pane_mut(id).unwrap();
+    pane.session_mut().paste("echo mine\n");
+    let mut busy = h.call(
+        "run_in_terminal",
+        json!({"command": "ls", "terminal": "main"}),
+    );
+    let error = busy.try_recv().unwrap().unwrap_err();
+    assert!(error.contains("the user is working"), "{error}");
+    for _ in 0..500 {
+        h.editor.service_terminals(&mut screen).await.unwrap();
+        h.wait(1);
+        let mut read = h.call("read_terminal", json!({"terminal": "main"}));
+        h.wait(1);
+        let report = answer(&mut read);
+        assert_eq!(report["user_has_control"], true);
+        // The agent still learns how its own command went.
+        assert_eq!(
+            report["previous_command"],
+            json!({"command": "make", "exit_code": 4, "output": "made it"})
+        );
+        let pane = h.editor.terminals.pane(id).unwrap();
+        if report["output"].as_str().unwrap().contains("\nmine") && !pane.session.is_busy() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.editor
+        .change_terminal_control(&mut screen, &mut runtime)
+        .await
+        .unwrap();
+    for _ in 0..500 {
+        h.editor.service_terminals(&mut screen).await.unwrap();
+        h.wait(1);
+        if h.editor.active_terminal_control() == Some(Control::Idle) {
+            let (_reply, _process) = h.run("make");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the agent did not get its terminal back");
+}
+
+#[test]
+fn only_an_address_on_this_computer_becomes_a_link() {
+    for (text, expected) in [
+        (
+            "  Local:   http://localhost:5173/",
+            Some("http://localhost:5173/"),
+        ),
+        ("on http://0.0.0.0:8000.", Some("http://localhost:8000")),
+        (
+            "(https://[::1]:3000/a_b?x=1)",
+            Some("https://localhost:3000/a_b"),
+        ),
+        ("http://localhost.evil.com:80/ http://10.0.0.2:80/", None),
+        ("http://localhost:99999/", None),
+        ("file://localhost:80/", None),
+    ] {
+        assert_eq!(local_address(text).as_deref(), expected, "{text}");
     }
 }
 
@@ -297,7 +570,14 @@ async fn a_window_takes_the_command_over_without_interrupting_it() {
     let report = answer(&mut reply);
     assert_eq!(report["exit_code"], 0);
     assert_eq!(report["output"], "one\ntwo");
-    assert_eq!(h.editor.current_buffer().contents(), "one\ntwo\n");
+    // It stays live for the next command, and reads like a buffer once frozen.
+    let mut runtime = Runtime::new();
+    h.editor
+        .freeze_terminal(&mut screen, &mut runtime)
+        .await
+        .unwrap();
+    let text = h.editor.current_buffer().contents();
+    assert!(text.starts_with("one\ntwo\n── ✓ cargo test · "), "{text}");
 }
 
 #[test]
@@ -417,7 +697,7 @@ async fn control_changes_hands_only_when_the_user_says_so() {
     print(&process, "red\r\nversion? ");
     h.editor.service_terminals(&mut screen).await.unwrap();
     h.wait(10_000);
-    let id = json!({"terminal_id": "terminal-1"});
+    let id = json!({"terminal": "main"});
     let mut read = h.call("read_terminal", id.clone());
     h.wait(1);
     let report = answer(&mut read);
@@ -429,7 +709,7 @@ async fn control_changes_hands_only_when_the_user_says_so() {
     assert!(process.requests.try_recv().is_err());
 
     // Stopping the turn does not take it away from the user either.
-    let waiting = json!({"terminal_id": "terminal-1", "wait_seconds": 60});
+    let waiting = json!({"terminal": "main", "wait_seconds": 60});
     let _read = h.call("read_terminal", waiting.clone());
     h.wait(1);
     h.cancelled.store(true, Ordering::Relaxed);
@@ -472,7 +752,7 @@ async fn one_key_answers_a_question_and_returning_control_goes_back() {
     let message = h.editor.last_error.clone().unwrap_or_default();
     assert_eq!(message, "npm init needs you · Alt-t answers it");
     h.editor.handle_watch_key(KeyCode::Char('t'));
-    assert_eq!(h.editor.active_terminal_control(), Some(true));
+    assert_eq!(h.editor.active_terminal_control(), Some(Control::User));
     let message = h.editor.last_error.clone().unwrap_or_default();
     assert!(message.contains("Ctrl-w Enter goes back"), "{message}");
     h.editor
@@ -487,22 +767,23 @@ async fn one_key_answers_a_question_and_returning_control_goes_back() {
     h.wait(1);
     h.wait(ASKS_AFTER.as_millis() as u64);
     h.editor.handle_watch_key(KeyCode::Char('t'));
-    assert_eq!(h.editor.active_terminal_control(), Some(false));
-    for yours in [true, false] {
+    assert_eq!(h.editor.active_terminal_control(), Some(Control::Agent));
+    for control in [Control::User, Control::Agent] {
         h.editor
             .change_terminal_control(&mut screen, &mut runtime)
             .await
             .unwrap();
-        assert_eq!(h.editor.active_terminal_control(), Some(yours));
+        assert_eq!(h.editor.active_terminal_control(), Some(control));
     }
 
-    // It is over, so there is nothing to hand over.
+    // After the conversation, there is nobody to hand it over to.
     exit(process, 3);
     h.editor.service_terminals(&mut screen).await.unwrap();
     h.wait(1);
-    let mut read = h.call("read_terminal", json!({"terminal_id": "terminal-1"}));
+    let mut read = h.call("read_terminal", json!({"terminal": "main"}));
     h.wait(1);
     assert_eq!(answer(&mut read)["exit_code"], 3);
+    h.editor.forget_agent_commands();
     h.editor
         .change_terminal_control(&mut screen, &mut runtime)
         .await
@@ -549,4 +830,39 @@ fn settle(h: &mut Harness, reply: &mut Reply) -> Value {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("no answer");
+}
+
+/// A command can end the moment it has its answer.
+#[tokio::test]
+async fn the_key_goes_back_even_if_the_answer_ended_the_command() {
+    let mut h = Harness::new();
+    let mut screen = RenderBuffer::new(130, 24, &Style::default());
+    let mut runtime = Runtime::new();
+    let file = h.editor.current_buffer().id();
+    let (_reply, process) = h.run("npm init");
+    print(&process, "name? ");
+    h.wait(10);
+    h.wait(ASKS_AFTER.as_millis() as u64);
+    h.editor.handle_watch_key(KeyCode::Char('t'));
+    exit(process, 0);
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    h.wait(1);
+    assert_eq!(h.editor.active_terminal_control(), Some(Control::Idle));
+    h.editor.render(&mut screen).unwrap();
+    let drawn: String = screen.cells.iter().map(|cell| cell.c).collect();
+    assert!(drawn.contains("Go back") && !drawn.contains("Open shell"));
+    h.editor
+        .change_terminal_control(&mut screen, &mut runtime)
+        .await
+        .unwrap();
+    assert_eq!(h.editor.current_buffer().id(), file);
+
+    // Coming back later is not about the answer any more.
+    h.editor.config.terminal.shell = Some("/bin/sh".to_string());
+    h.editor.handle_watch_key(KeyCode::Char('t'));
+    h.editor
+        .change_terminal_control(&mut screen, &mut runtime)
+        .await
+        .unwrap();
+    assert_eq!(h.editor.active_terminal_control(), Some(Control::User));
 }

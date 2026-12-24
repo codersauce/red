@@ -7648,6 +7648,7 @@ impl Editor {
                 | Action::ResumeTerminal
                 | Action::SendTerminalPrefix
                 | Action::ToggleTerminalControl
+                | Action::NextAgentTerminal
                 | Action::ResizeWindowLeft(_)
                 | Action::ResizeWindowRight(_)
                 | Action::ResizeWindowUp(_)
@@ -22811,6 +22812,14 @@ impl Editor {
                 Action::SendTerminalPrefix => self.send_terminal_prefix(),
                 Action::ToggleTerminalControl => {
                     self.change_terminal_control(buffer, runtime).await?;
+                }
+                Action::NextAgentTerminal => {
+                    self.next_agent_terminal();
+                    self.render(buffer)?;
+                }
+                Action::TerminalChapter(forward) => {
+                    self.go_to_terminal_chapter(*forward);
+                    self.render(buffer)?;
                 }
                 Action::OnlyWindow => {
                     let panel_ids = self.panel_manager.hide_all_panels();

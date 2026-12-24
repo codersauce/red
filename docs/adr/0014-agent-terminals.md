@@ -37,6 +37,14 @@ A command that asks a question opens with the user in control, and returning con
 
 Control never returns on a timer.
 
+### Reuse
+
+A terminal has a name that the agent chooses, and it outlives its commands. The next command with that name reuses the screen, not the shell: each command is a process of its own, in a directory it names, so an approval covers all it depends on. A shell that stayed open would run later commands with variables, functions and directories that nobody approved, and Codex's sandbox has no such shell.
+
+Red cleans up after each command, because a crash can leave the cursor hidden, the colors changed or an escape sequence unfinished. The next one starts on a clean page. A program that redraws the whole screen therefore cannot erase earlier output, and a mark at the top of the page tells which text is the command's own. The agent gets only that.
+
+A terminal is busy while a command runs or the user has their shell in it. The agent then waits or uses another name. A conversation has at most four, and a new name takes over the one idle the longest.
+
 ### Lifetime
 
 Stopping a turn stops the command it waits for, unless the user has control. Other commands keep running between turns, are listed in the statusline message, and hold back quitting. They end with the conversation.
