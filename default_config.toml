@@ -531,6 +531,10 @@ Esc = { EnterMode = "Normal" }
 "Ctrl-Shift-p" = "CommandPalette"
 "Alt-a" = { PluginCommand = "AgentToggle" }
 "Alt-c" = { PluginCommand = "AgentClear" }
+# In a text panel such as the Agent pane, from its prompt too: the start of the answer
+# (again for the one before), and back to the latest output.
+"Alt-u" = "TextPanelAnswerStart"
+"Alt-d" = "TextPanelLatestOutput"
 "Alt-m" = { PluginCommand = "AgentModel" }
 "Alt-n" = { PluginCommand = "AgentNew" }
 "Alt-s" = { PluginCommand = "AgentSessions" }

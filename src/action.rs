@@ -687,6 +687,10 @@ pub enum Action {
     CancelShellCommand,
 
     OpenTextPanelTurnActions,
+    /// Shows the start of the answer in the focused text panel, then of the one before.
+    TextPanelAnswerStart,
+    /// Returns the focused text panel to the live end of its transcript.
+    TextPanelLatestOutput,
     CopyTextPanelTurn {
         panel_id: String,
         prompt_id: String,
