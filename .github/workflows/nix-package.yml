@@ -5,8 +5,6 @@ on:
     tags: ["v*"]
   pull_request:
     paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
       - "flake.nix"
       - "flake.lock"
       - "packaging/nix/**"
@@ -31,13 +29,13 @@ jobs:
           ${{ fromJSON(github.event_name == 'pull_request'
             && '["ubuntu-24.04"]'
             || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]') }}
-    # The same rule as for the test suite in ci.yml.
+    # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
     runs-on: >-
-      ${{ matrix.runner == 'macos-15' &&
-          (github.event_name != 'pull_request' && fromJSON(vars.WARP_USERS || '[]')[0] ||
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login)) &&
-          'warp-macos-15-arm64-6x' || matrix.runner }}
+      ${{ (contains(fromJSON('["push","schedule"]'), github.event_name) && fromJSON(vars.WARP_USERS || '[]')[0] ||
+           contains(fromJSON(vars.WARP_USERS || '[]'),
+             github.event_name == 'workflow_dispatch' && github.actor ||
+             github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login)) &&
+          matrix.runner == 'macos-15' && 'warp-macos-15-arm64-6x' || matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3

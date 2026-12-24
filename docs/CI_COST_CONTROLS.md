@@ -25,28 +25,38 @@ targets in the workspace test command when changing CI or Runner Sizing.
 ## Who uses WarpBuild
 
 The repository variable `WARP_USERS` is a JSON list of GitHub logins, for example
-`["octocat"]`. A pull request uses WarpBuild only if its branch is in this
-repository and its author is in the list. Forks, bots and all other authors use
-GitHub's runners. Who pushes to the branch or adds a label doesn't matter.
+`["octocat"]`. If it is empty (`[]`) or missing, everything runs on GitHub's runners.
 
-Pushes, scheduled runs and manual runs use WarpBuild while the list isn't empty.
-Set the variable to `[]` or delete it to move everything back to GitHub's runners.
-Runner Sizing is the exception, because it compares WarpBuild's runners.
+| Run | WarpBuild |
+| --- | --- |
+| Pull request from this repository by an author in the list | All jobs below |
+| Manual run by a person in the list | The same as for their pull requests |
+| Push | Apple Silicon Macs, Linux test suite, Felix conformance |
+| Schedule | Apple Silicon Macs, Felix conformance |
+| All other pull requests, including forks and bots | None |
 
-GitHub's expressions can't share this rule between workflows, so each job that
-can use WarpBuild repeats it. `tests/test_ci_policy.py` evaluates the expressions
-in the workflow files. Add a job there when it gets a WarpBuild runner.
+For a pull request, only the author counts, not who pushes to the branch or adds a
+label. Nobody waits for scheduled runs, so they use GitHub's runners, except for the
+Macs, because GitHub often has none.
 
-These Apple Silicon jobs follow the rule along with the test suite:
+These jobs can use WarpBuild:
 
-- Plugin Check: JSON-RPC workbench and packaged Lua SDK
-- Installers: Unix fixture and latest release
-- Performance: navigation replay
-- Nix package
+- CI: test suite on all three systems, and the jobs that `ci-fast` selects
+- Felix conformance: both jobs
+- Performance: navigation replay on Linux and Apple Silicon
+- Plugin Check: plugin runtimes on Linux, and JSON-RPC workbench and packaged Lua SDK
+  on Apple Silicon
+- Installers: Unix fixture and latest release on Apple Silicon
+- Nix package: Apple Silicon
 
-They only check results, not how fast the Mac is. Rust Test Performance stays on
-GitHub's runners because its result is the time it measures. Intel Macs stay there
-too, and so do the release and Revide workflows.
+They only check results, not how fast the machine is. The Lua callback budget and Rust
+Test Performance stay on GitHub's runners because they measure time. Intel Macs stay
+there too, and so do the release and Revide workflows. Runner Sizing always uses
+WarpBuild, because it compares WarpBuild's runners.
+
+`scripts/ci_matrix.py` applies the rule to the test suite. The other jobs repeat it in
+`runs-on`, because an expression can't call a script. `tests/test_ci_policy.py`
+evaluates those expressions. Add a job there when it gets a WarpBuild runner.
 
 `warp-macos-latest-arm64-6x` runs macOS 15, while GitHub's `macos-latest` can be
 newer. Jobs that name macOS 15 use the versioned label `warp-macos-15-arm64-6x`.
@@ -79,16 +89,20 @@ including publishing, continue to use `windows-latest`.
 ## Secondary checks and caches
 
 Felix conformance runs for editor, input, dependency, fixture and test changes.
-Nix checks Linux x64 on relevant PRs and adds ARM Linux and macOS on tags.
+Nix checks Linux x64 on PRs that change the Nix files, and adds ARM Linux and macOS
+nightly, on tags and on manual runs. PRs that only change Cargo's files don't run it,
+so run it by hand before a release (see [Releasing](RELEASING.md)).
 Performance runs the Lua budget and Linux navigation replay on relevant PRs.
-Plugin Check keeps its full matrix on matching PRs. Performance and Plugin
+Plugin Check tests the packaged Lua SDK on an Intel Mac nightly, on manual runs and
+on `release/v*` PRs. On other PRs it would be the last job to finish, so a problem
+that only happens on Intel Macs shows up the next morning. Performance and Plugin
 Check skip the duplicate push run. All four workflows cancel superseded PR
 runs and run their full matrices nightly and on manual dispatch.
 
 Only `main` writes Rust caches in these workflows and CI. Nightly CI seeds
 Windows and macOS test dependencies, and push smoke tests refresh Linux.
-Windows release builds use a relative `target` cache path because GitHub
-and WarpBuild use different checkout drives. When investigating a miss,
+The Windows test suite and release builds use a relative `target` cache path because
+GitHub and WarpBuild use different checkout drives. When investigating a miss,
 compare the logged cache paths as well as the key. GitHub uses the paths
 and compression method to determine the cache version.
 

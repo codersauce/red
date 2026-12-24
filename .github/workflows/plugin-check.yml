@@ -55,13 +55,13 @@ env:
 jobs:
   rpc-json-workbench:
     name: Test JSON-RPC workbench (${{ matrix.os }})
-    # The same rule as for the test suite in ci.yml.
+    # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
     runs-on: &runner >-
-      ${{ matrix.os == 'macos-latest' &&
-          (github.event_name != 'pull_request' && fromJSON(vars.WARP_USERS || '[]')[0] ||
-           github.event.pull_request.head.repo.full_name == github.repository &&
-           contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login)) &&
-          'warp-macos-latest-arm64-6x' || matrix.os }}
+      ${{ (contains(fromJSON('["push","schedule"]'), github.event_name) && fromJSON(vars.WARP_USERS || '[]')[0] ||
+           contains(fromJSON(vars.WARP_USERS || '[]'),
+             github.event_name == 'workflow_dispatch' && github.actor ||
+             github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login)) &&
+          matrix.os == 'macos-latest' && 'warp-macos-latest-arm64-6x' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -80,7 +80,12 @@ jobs:
 
   bundled-plugins:
     name: Validate plugin runtimes
-    runs-on: ubuntu-latest
+    # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
+    runs-on: >-
+      ${{ contains(fromJSON(vars.WARP_USERS || '[]'),
+            github.event_name == 'workflow_dispatch' && github.actor ||
+            github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login) &&
+          'warp-ubuntu-latest-x64-8x' || 'ubuntu-latest' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -115,7 +120,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, macos-15-intel, windows-latest]
+        # Intel Macs take the longest, so only release PRs wait for them.
+        os: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/v')
+            && '["ubuntu-24.04","macos-latest","windows-latest"]'
+            || '["ubuntu-24.04","macos-latest","macos-15-intel","windows-latest"]') }}
     runs-on: *runner
     steps:
       - uses: actions/checkout@v4
