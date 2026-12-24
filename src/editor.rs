@@ -71,6 +71,7 @@ mod inline_notifications;
 mod keyboard_shortcuts;
 mod learning;
 mod lsp_coordinator;
+mod lsp_restart;
 mod markdown_blocks;
 mod markdown_conceal;
 mod markdown_fence;
@@ -3495,21 +3496,8 @@ impl Editor {
         self.mark_diagnostic_cache_dirty();
         self.config.formatting = loaded.config.formatting;
         self.resolve_issue(&NotificationSource::Editor, "languages");
-        let retired: Vec<_> = self
-            .notifications
-            .records()
-            .filter_map(|record| {
-                let crate::notification::NotificationKey::Text(key) = record.key.as_ref()? else {
-                    return None;
-                };
-                (record.source == NotificationSource::Editor
-                    && (key.starts_with("formatter:") || key.starts_with("lsp:")))
-                .then_some(record.id)
-            })
-            .collect();
-        for id in retired {
-            let _ = self.notifications.resolve(id);
-        }
+        self.resolve_issues_below("formatter");
+        self.resolve_issues_below("lsp");
         self.config.commenting = loaded.config.commenting;
         self.config_diagnostics = loaded.diagnostics;
         self.config_diagnostics_acknowledged = self.config_diagnostics.is_empty();
@@ -7826,23 +7814,32 @@ impl Editor {
         }
 
         if viewport_changed {
-            let viewport_info = serde_json::json!({
-                "vtop": after.vtop,
-                "vleft": after.vleft,
-                "skipcol": after.skipcol,
-                "wrap": after.wrap,
-                "width": after.width,
-                "height": after.height,
-                "buffer_index": after.buffer_index,
-                "window_id": after.window_id.map(|id| id.0),
-                "cause": cause,
-            });
-            self.plugin_registry
-                .notify(runtime, "viewport:changed", viewport_info)
-                .await?;
+            self.notify_viewport_changed(&after, cause, runtime).await?;
         }
 
         Ok(())
+    }
+
+    async fn notify_viewport_changed(
+        &mut self,
+        after: &EditorEventSnapshot,
+        cause: &str,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        let viewport_info = serde_json::json!({
+            "vtop": after.vtop,
+            "vleft": after.vleft,
+            "skipcol": after.skipcol,
+            "wrap": after.wrap,
+            "width": after.width,
+            "height": after.height,
+            "buffer_index": after.buffer_index,
+            "window_id": after.window_id.map(|id| id.0),
+            "cause": cause,
+        });
+        self.plugin_registry
+            .notify(runtime, "viewport:changed", viewport_info)
+            .await
     }
 
     async fn flush_deferred_plugin_event(
@@ -10084,7 +10081,7 @@ impl Editor {
                     if let Some(action) = self.handle_lsp_message(&msg, method) {
                         // TODO: handle quit
                         let generation_before = self.render_generation;
-                        self.execute(&action, buffer, runtime).await?;
+                        self.execute_lsp_action(&action, buffer, runtime).await?;
                         if !progress_only && self.render_generation == generation_before {
                             needs_render = true;
                         }
@@ -13156,6 +13153,21 @@ impl Editor {
         Some(Action::ShowProgress(progress_params.clone()))
     }
 
+    /// Executes the action that a server's message leads to.
+    async fn execute_lsp_action(
+        &mut self,
+        action: &Action,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        // New diagnostics don't make the message on the last row outdated.
+        if matches!(action, Action::Refresh) {
+            return self.render(buffer);
+        }
+        self.execute(action, buffer, runtime).await?;
+        Ok(())
+    }
+
     async fn dispatch_lsp_progress(
         &mut self,
         progress: ProgressParams,
@@ -13900,10 +13912,10 @@ impl Editor {
         true
     }
 
-    fn remove_lsp_diagnostics_for_source(&mut self, source: &LspRequestSource) {
+    fn remove_lsp_diagnostics(&mut self, client_key: &str) {
         for (uri, merged) in self
             .diagnostic_reports
-            .remove_producer_everywhere(&source.key)
+            .remove_producer_everywhere(client_key)
         {
             if merged.is_empty() {
                 self.diagnostics.remove(&uri);
@@ -14332,7 +14344,10 @@ impl Editor {
                     {
                         return Some(Action::ShowDialog);
                     }
-                    self.set_legacy_message(Some(error.to_string()));
+                    // The user asked for the restart, and its result is on the message row.
+                    if !matches!(error, crate::lsp::LspError::ServerRestarted) {
+                        self.set_legacy_message(Some(error.to_string()));
+                    }
                     if method.as_deref() == Some("textDocument/codeAction")
                         && self.finish_code_action_request(*id)
                     {
@@ -14357,7 +14372,8 @@ impl Editor {
                 None
             }
             InboundMessage::ClientFailure { source, error } => {
-                self.remove_lsp_diagnostics_for_source(source);
+                self.remove_lsp_diagnostics(&source.key);
+                self.resolve_issues_below(&lsp_restart::problem_key(&source.key));
                 if let crate::lsp::LspError::MissingRustAnalyzer {
                     toolchain,
                     rustup_home,
@@ -14370,11 +14386,15 @@ impl Editor {
                     );
                     return None;
                 }
-                self.report_issue(format!("lsp:{}", source.key), format!("Language server {} stopped: {error}. Run :languages reload, repair its configuration, or disable it.", source.key));
+                self.report_issue(format!("lsp:{}", source.key), format!("Language server {} stopped: {error}. Run :LspRestart, repair its configuration, or disable it.", source.key));
                 None
             }
             InboundMessage::ServerStderr(message) => {
                 log!("LSP stderr: {message}");
+                None
+            }
+            InboundMessage::ServerProblem { key, problem } => {
+                self.report_server_problem(key, problem);
                 None
             }
         }
@@ -16068,6 +16088,12 @@ impl Editor {
                 arguments.trim()
             ))];
         }
+        if name == "LspRestart" {
+            let server = arguments.trim();
+            return vec![Action::RestartLanguageServer(
+                (!server.is_empty()).then(|| server.to_string()),
+            )];
+        }
         if name == "languages" {
             return if arguments.trim() == "reload" {
                 vec![Action::ReloadLanguages]
@@ -16906,8 +16932,9 @@ impl Editor {
         let caret = self.command.caret().0;
         let (prefix, suffix) = self.command.text().split_at(caret);
         let mut prefix = prefix.to_owned();
+        let mut completion = self.command_completion.take();
         command_completion::complete(
-            &mut self.command_completion,
+            &mut completion,
             &mut prefix,
             direction,
             plugin_commands,
@@ -16919,7 +16946,9 @@ impl Editor {
                     .map(str::to_string)
                     .collect()
             },
+            || self.open_server_names(),
         );
+        self.command_completion = completion;
         let caret = vimlet::ByteOffset(prefix.len());
         prefix.push_str(suffix);
         let _ = self.command.replace(prefix, caret);
@@ -20128,7 +20157,15 @@ impl Editor {
         // log!("Action: {action:?}");
         self.half_page_keeps_screen_row = false;
         // The LSP response sets the result message before closing the loading picker.
-        if !matches!(action, Action::CloseDialog) || !self.code_action_picker_is_open() {
+        let keeps_message = match action {
+            Action::CloseDialog => self.code_action_picker_is_open(),
+            // Language servers cause these at any time, not the user.
+            Action::RefreshDiagnostics
+            | Action::NotifyPlugins(..)
+            | Action::ResolvePluginRequest(..) => true,
+            _ => false,
+        };
+        if !keeps_message {
             self.set_legacy_message(None);
         }
         if self.intercept_learn_action(action, buffer, runtime).await? {
@@ -21690,6 +21727,10 @@ impl Editor {
                             self.report_issue("languages".into(), format!("Language reload failed: {error:#}. Fix configuration and retry :languages reload."));
                         }
                     }
+                    self.render(buffer)?;
+                }
+                Action::RestartLanguageServer(server) => {
+                    Box::pin(self.restart_language_server(server.as_deref(), runtime)).await?;
                     self.render(buffer)?;
                 }
                 Action::ShowDialog => {

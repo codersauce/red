@@ -29,6 +29,7 @@ pub use edit::{
     workspace_edits, DocumentEdit, WorkspaceEditOperation,
 };
 pub use manager::{DocumentInfo, LspManager};
+pub use stderr_watch::StderrProblem;
 pub use workspace_edit::{
     apply_workspace_resource_operations, normalized_file_path, prepare_workspace_edit,
     OpenWorkspaceDocument, PreparedWorkspaceDocument, PreparedWorkspaceEdit,
@@ -40,6 +41,7 @@ pub mod client;
 pub(crate) mod config;
 pub mod edit;
 pub mod manager;
+mod stderr_watch;
 pub mod types;
 mod uri;
 pub mod workspace_edit;
@@ -81,6 +83,8 @@ pub enum LspError {
     ParseError(String),
     /// An operation was attempted before the initialize handshake completed.
     NotInitialized,
+    /// The user restarted the server before it answered.
+    ServerRestarted,
 }
 
 impl std::error::Error for LspError {}
@@ -109,6 +113,9 @@ impl Display for LspError {
             LspError::ChannelInboundError(err) => write!(f, "Channel inbound error: {}", err),
             LspError::NotInitialized => write!(f, "LSP client not initialized yet"),
             LspError::ParseError(msg) => write!(f, "Parse error: {}", msg),
+            LspError::ServerRestarted => {
+                write!(f, "the language server was restarted before it answered")
+            }
         }
     }
 }
@@ -303,6 +310,13 @@ pub enum InboundMessage {
     RequestError { id: i64, error: LspError },
     /// Important server stderr that should be visible without failing the transport.
     ServerStderr(String),
+    /// A server keeps answering edits with the same problem on stderr, or stopped doing so.
+    ServerProblem {
+        /// The server's client key.
+        key: String,
+        /// What it reports.
+        problem: StderrProblem,
+    },
     /// Transport or parsing failure not tied to one request.
     ProcessingError(LspError),
     /// Startup failed before a server instance could own diagnostics.
@@ -364,6 +378,24 @@ fn code_action_params(uri: &str, range: &Range, diagnostics: &[Diagnostic]) -> V
     })
 }
 
+/// One of the servers that a file uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRoute {
+    /// The server's name in the configuration.
+    pub name: String,
+    /// The server's client key, which also names its workspace.
+    pub key: String,
+}
+
+/// Why a server didn't start again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartFailure {
+    /// The server's client key.
+    pub key: String,
+    /// The reason, with what to do about it.
+    pub message: String,
+}
+
 #[async_trait::async_trait]
 /// Editor-facing abstraction over one or more language-server processes.
 ///
@@ -375,6 +407,23 @@ pub trait LspClient: std::any::Any + Send {
     /// Rebuilds document routing while preserving unaffected active server clients.
     async fn reconfigure(&mut self, _config: config::LspConfig) -> Result<Vec<String>, LspError> {
         Ok(Vec::new())
+    }
+
+    /// Lists every server that a file uses, whether or not it runs.
+    fn servers_for_file(&self, _file: &str) -> Vec<ServerRoute> {
+        Vec::new()
+    }
+
+    /// Ends the servers with these client keys and starts them again.
+    ///
+    /// `documents` holds the path and the current text of every open file. Files
+    /// that use none of the servers are ignored, and other servers don't notice.
+    async fn restart(
+        &mut self,
+        _keys: &[String],
+        _documents: &[(String, String)],
+    ) -> Vec<RestartFailure> {
+        Vec::new()
     }
 
     /// Performs the LSP initialize/initialized handshake.

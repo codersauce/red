@@ -75,6 +75,7 @@ pub(crate) const BUILTIN_COLON_COMMANDS: &[CommandSpec] = &[
     CommandSpec::exact("ft"),
     CommandSpec::exact("languages"),
     CommandSpec::exact("LspStatus"),
+    CommandSpec::exact("LspRestart"),
     CommandSpec::exact("LspSetup"),
     CommandSpec::exact("LspInstall"),
     CommandSpec::exact("LspUpdate"),
@@ -617,6 +618,15 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
             Some(":LspSetup"),
             &["lsp", "server"],
             Action::PluginManagerSelect("setup:".to_string()),
+        ),
+        builtin(
+            "editor.lsp_restart",
+            "Restart language server",
+            "Editor",
+            "Start the servers of the current file again, for example when one is stuck",
+            Some(":LspRestart"),
+            &["lsp", "server", "reload", "stuck", "crashed"],
+            Action::RestartLanguageServer(None),
         ),
         builtin(
             "editor.language_tools",

@@ -260,7 +260,7 @@ impl Editor {
         self.report_issue_details(key, &summary, details);
     }
 
-    fn report_issue_details(&mut self, key: String, message: &str, details: &str) {
+    pub(super) fn report_issue_details(&mut self, key: String, message: &str, details: &str) {
         let notice = Notice::new(NotificationSource::Editor, Severity::Error, message)
             .with_key(key)
             .with_details(details);
@@ -293,6 +293,27 @@ impl Editor {
                 &record.source == source
                     && record.key.as_ref() == Some(&key)
                     && !record.is_dismissed()
+            })
+            .map(|record| record.id)
+            .collect();
+        for id in ids {
+            let _ = self.notifications.resolve(id);
+        }
+    }
+
+    /// Resolves the editor's issues with this key, or with one that continues it after a colon.
+    pub(super) fn resolve_issues_below(&mut self, prefix: &str) {
+        let ids: Vec<_> = self
+            .notifications
+            .records()
+            .filter(|record| {
+                let Some(crate::notification::NotificationKey::Text(key)) = &record.key else {
+                    return false;
+                };
+                record.source == NotificationSource::Editor
+                    && key
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
             })
             .map(|record| record.id)
             .collect();
