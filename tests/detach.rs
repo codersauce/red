@@ -690,9 +690,10 @@ impl DetachedOwner {
             .current_dir(home)
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home)
+            // The owner has no terminal, so its first size comes from the terminal type.
+            .env("TERM", "xterm-256color")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let mut owner = Self {
@@ -705,7 +706,8 @@ impl DetachedOwner {
                 if let Ok(client) = connect_session(&owner.run, "work", None, (100, 24)).await {
                     return client;
                 }
-                assert!(owner.process.try_wait().unwrap().is_none());
+                let ended = owner.process.try_wait().unwrap();
+                assert!(ended.is_none(), "the owner ended early: {ended:?}");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
