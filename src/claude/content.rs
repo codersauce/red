@@ -1,43 +1,68 @@
-//! The content of a user message: its text, then its images.
+//! A user message to Claude Code: its text, then its images.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use base64::Engine as _;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 
+use super::launch::FRAME_LIMIT;
 use crate::images::upload;
 
-/// Text alone stays a plain string. An image that can't be read is named in the
-/// message, because an error here would end the conversation.
-pub(super) async fn user_content(text: String, images: Vec<PathBuf>) -> Value {
+/// The longest reason for leaving out an image, to know how much room it needs.
+const LONGEST_REASON: &str = "a reason that is longer than any that can really happen here";
+
+/// Builds a message that Claude Code can read, whatever the images need: they
+/// share the room that is left. One that can't be sent is named in the message,
+/// because an error here would end the conversation.
+pub(super) async fn user_message(
+    session: &str,
+    id: &str,
+    text: String,
+    images: Vec<PathBuf>,
+) -> Value {
+    let message = |content: Value| {
+        json!({"type":"user","session_id":session,"parent_tool_use_id":null,
+            "uuid":id,"message":{"role":"user","content":content}})
+    };
     if images.is_empty() {
-        return Value::String(text);
+        return message(Value::String(text));
     }
-    let prepared = tokio::task::spawn_blocking(move || {
-        images
-            .iter()
-            .map(|path| image_part(path))
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap_or_default();
-    std::iter::once(json!({"type":"text","text":text}))
-        .chain(prepared)
+    let text = json!({"type":"text","text":text});
+    // The note about an image is longer than what surrounds its data.
+    let notes: Vec<_> = images
+        .iter()
+        .map(|path| note(path, LONGEST_REASON))
+        .collect();
+    let used = message(json!([text, notes])).to_string().len();
+    let images = tokio::task::spawn_blocking(move || image_parts(&images, used))
+        .await
+        .unwrap_or_default();
+    message(std::iter::once(text).chain(images).collect())
+}
+
+fn image_parts(paths: &[PathBuf], used: usize) -> Vec<Value> {
+    // Base64 turns three bytes into four, and fills up the last four.
+    let filling = 4 * paths.len();
+    let room = FRAME_LIMIT.saturating_sub(used + filling + 1) / 4 * 3;
+    upload::prepare(paths, room)
+        .into_iter()
+        .zip(paths)
+        .map(|(upload, path)| match upload {
+            Ok(image) => json!({"type":"image","source":{
+                "type":"base64",
+                "media_type":image.media_type,
+                "data":STANDARD.encode(image.bytes),
+            }}),
+            Err(reason) => note(path, &reason),
+        })
         .collect()
 }
 
-fn image_part(path: &std::path::Path) -> Value {
-    match upload::prepare(path) {
-        Ok(image) => json!({"type":"image","source":{
-            "type":"base64",
-            "media_type":image.media_type,
-            "data":base64::engine::general_purpose::STANDARD.encode(image.bytes),
-        }}),
-        Err(reason) => json!({"type":"text","text":format!(
-            "(The image {} could not be attached: {reason})",
-            path.display()
-        )}),
-    }
+fn note(path: &Path, reason: &str) -> Value {
+    json!({"type":"text","text":format!(
+        "(The image {} could not be attached: {reason})",
+        path.display()
+    )})
 }
 
 /// Copies a transcript without its image data, so that a few pictures don't
@@ -79,17 +104,20 @@ impl WithoutImageData {
 mod tests {
     use super::*;
 
+    async fn content(text: &str, images: Vec<PathBuf>) -> Value {
+        let mut message = user_message("session", "id", text.to_string(), images).await;
+        message["message"]["content"].take()
+    }
+
     #[tokio::test]
     async fn images_follow_the_text_and_a_missing_one_is_named() {
-        let text = || "look".to_string();
-        assert_eq!(user_content(text(), Vec::new()).await, json!("look"));
+        assert_eq!(content("look", Vec::new()).await, json!("look"));
 
         let dir = tempfile::tempdir().unwrap();
         let picture = crate::agent_images::save_pasted(dir.path(), 1, 1, &[1, 2, 3, 255]).unwrap();
         let missing = dir.path().join("missing.png");
-        let content = user_content(text(), vec![picture.clone(), missing]).await;
-        let data =
-            base64::engine::general_purpose::STANDARD.encode(std::fs::read(picture).unwrap());
+        let content = content("look", vec![picture.clone(), missing]).await;
+        let data = STANDARD.encode(std::fs::read(picture).unwrap());
         assert_eq!(content[0], json!({"type":"text","text":"look"}));
         assert_eq!(
             content[1],
@@ -97,6 +125,39 @@ mod tests {
         );
         let note = content[2]["text"].as_str().unwrap();
         assert!(note.ends_with("missing.png could not be attached: not found)"));
+    }
+
+    #[tokio::test]
+    async fn several_large_images_stay_below_the_limit_of_one_message() {
+        let dir = tempfile::tempdir().unwrap();
+        // Each of them is below the limit for one image, but not all together.
+        let bytes = upload::tests::noise(900, 255);
+        assert!((2_400_000..3_500_000).contains(&bytes.len()));
+        let images: Vec<_> = (0..3)
+            .map(|index| dir.path().join(format!("{index}.png")))
+            .collect();
+        for path in &images {
+            std::fs::write(path, &bytes).unwrap();
+        }
+        let text = "\"quoted\"\n".repeat(50_000);
+        let message = user_message("session", "id", text, images).await;
+        let line = crate::claude::launch::frame(&message).unwrap();
+        // The room is used, and no image is left out.
+        assert!(line.len() > FRAME_LIMIT / 4, "{}", line.len());
+        for index in 1..=3 {
+            assert_eq!(message["message"]["content"][index]["type"], "image");
+        }
+    }
+
+    #[tokio::test]
+    async fn images_that_find_no_room_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let picture = crate::agent_images::save_pasted(dir.path(), 1, 1, &[1, 2, 3, 255]).unwrap();
+        let text = "x".repeat(FRAME_LIMIT - 1_500);
+        let message = user_message("session", "id", text, vec![picture; 4]).await;
+        crate::claude::launch::frame(&message).unwrap();
+        let last = message["message"]["content"][4]["text"].as_str().unwrap();
+        assert!(last.ends_with("too many images in one message)"), "{last}");
     }
 
     #[test]
