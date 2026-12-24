@@ -1807,6 +1807,8 @@ fn action_label(action: &Action) -> String {
         Action::FreezeTerminal => "Freeze output".to_string(),
         Action::ResumeTerminal => "Return to terminal".to_string(),
         Action::SendTerminalPrefix => "Send prefix key".to_string(),
+        Action::ToggleTerminalControl => "Take or return control".to_string(),
+        Action::ShareTerminalControl => "Return control and share".to_string(),
         Action::NextWindow => "Next window".to_string(),
         Action::PreviousWindow => "Previous window".to_string(),
         Action::MoveWindowLeft => "Focus window left".to_string(),

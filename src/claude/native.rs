@@ -125,6 +125,15 @@ impl NativeTools {
             },
         );
         let id = id.to_owned();
+        let is_terminal = request["tool_name"]
+            .as_str()
+            .and_then(|name| name.strip_prefix("mcp__red__"))
+            .is_some_and(crate::agent_tools::terminal::is_tool);
+        if is_terminal {
+            // Red asks about the command itself before it runs one.
+            self.answers.spawn(async move { (id, true) });
+            return Some(());
+        }
         self.answers.spawn(async move {
             let result = timeout(
                 USER_DECISION_TOOL_TIMEOUT,
@@ -133,7 +142,10 @@ impl NativeTools {
                     &cancelled,
                     &session,
                     Some(turn),
-                    EditorToolCall::ApproveNative { message },
+                    EditorToolCall::ApproveNative {
+                        message,
+                        lasting: false,
+                    },
                 ),
             )
             .await;

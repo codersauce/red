@@ -2442,7 +2442,12 @@ impl Editor {
             if !self.window_manager.is_presented(window.id) {
                 return Ok(());
             }
-            self.render_window_bar(buffer, &window);
+            // Who has control replaces what a plugin says about the window.
+            if self.agent_title_height(&window) > 0 {
+                self.render_agent_title(buffer, &window);
+            } else {
+                self.render_window_bar(buffer, &window);
+            }
             if self.render_terminal_window(buffer, &window) {
                 return Ok(());
             }

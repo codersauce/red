@@ -3,8 +3,8 @@
 use crossterm::event::{KeyEvent, KeyModifiers};
 
 use super::{
-    ExitStatus, MouseInput, Pumped, ScreenOptions, ScreenPosition, SpawnOptions, TerminalColors,
-    TerminalCursor, Transcript,
+    ExitStatus, MouseInput, Pumped, RemoteProcess, ScreenOptions, ScreenPosition, SpawnOptions,
+    TerminalColors, TerminalCursor, Transcript,
 };
 use crate::theme::Style;
 
@@ -24,7 +24,25 @@ impl TerminalSession {
     pub fn finish(&mut self, _: ExitStatus) {
         match *self {}
     }
-    pub fn is_output_only(&self) -> bool {
+    pub fn attach(&mut self, _: RemoteProcess) {
+        match *self {}
+    }
+    pub fn stop(&mut self) {
+        match *self {}
+    }
+    pub fn take_control(&mut self) -> anyhow::Result<()> {
+        match *self {}
+    }
+    pub fn return_control(&mut self, _: bool) -> anyhow::Result<()> {
+        match *self {}
+    }
+    pub fn agent_text(&self) -> anyhow::Result<String> {
+        match *self {}
+    }
+    pub fn is_read_only(&self) -> bool {
+        match *self {}
+    }
+    pub fn prompt(&self) -> Option<String> {
         match *self {}
     }
     pub fn progress(&self) -> Option<u8> {

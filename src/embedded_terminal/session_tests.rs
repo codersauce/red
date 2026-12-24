@@ -7,6 +7,7 @@ fn spawn(command: &str, cols: u16, rows: u16) -> TerminalSession {
         shell: "/bin/sh".into(),
         command: Some(command.into()),
         cwd: std::env::temp_dir(),
+        for_agent: false,
         screen: ScreenOptions {
             cols,
             rows,
@@ -49,12 +50,19 @@ fn wait_exit(session: &mut TerminalSession) -> ExitStatus {
     status.unwrap()
 }
 
+fn intercept_input(session: &mut TerminalSession, to: Sender<Vec<u8>>) {
+    match &mut session.process.as_mut().unwrap().host {
+        Host::Pty { input, .. } => *input = to,
+        Host::Remote(_) => unreachable!("tests spawn their own programs"),
+    }
+}
+
 /// Bytes the program receives for `key`, read back through a raw PTY.
 fn encoded(setup: &str, key: KeyEvent) -> Vec<u8> {
     let mut session = spawn("sleep 5", 20, 4);
     session.engine.get_mut().terminal.vt_write(setup.as_bytes());
     let (input, received) = mpsc::channel();
-    session.process.as_mut().unwrap().input = input;
+    intercept_input(&mut session, input);
     session.send_key(&key);
     received.try_recv().unwrap_or_default()
 }
@@ -220,7 +228,7 @@ fn typing_returns_a_scrolled_view_to_the_prompt() {
 fn paste_is_bracketed_only_on_request() {
     let mut session = spawn("sleep 5", 20, 4);
     let (input, received) = mpsc::channel();
-    session.process.as_mut().unwrap().input = input;
+    intercept_input(&mut session, input);
     session.paste("a\nb");
     assert_eq!(received.try_recv().unwrap(), b"a\rb");
     session.engine.get_mut().terminal.vt_write(b"\x1b[?2004h");
@@ -236,7 +244,7 @@ fn paste_is_bracketed_only_on_request() {
 fn mouse_goes_to_the_program_only_when_tracked() {
     let mut session = spawn("sleep 5", 20, 4);
     let (input, received) = mpsc::channel();
-    session.process.as_mut().unwrap().input = input;
+    intercept_input(&mut session, input);
     let left = MouseInput::Press(MouseButton::Left);
     assert!(!session.mouse(left, KeyModifiers::NONE, 2, 1));
     session
@@ -272,6 +280,7 @@ fn an_idle_shell_is_not_busy_and_dropping_it_ends_the_child() {
         shell: "/bin/sh".into(),
         command: None,
         cwd: std::env::temp_dir(),
+        for_agent: false,
         screen: ScreenOptions {
             cols: 40,
             rows: 5,
@@ -289,13 +298,10 @@ fn an_idle_shell_is_not_busy_and_dropping_it_ends_the_child() {
     session.send_key(&press(KeyCode::Enter, KeyModifiers::NONE));
     wait(&mut session, |session| session.is_busy());
 
-    let group = session
-        .process
-        .as_ref()
-        .unwrap()
-        .master
-        .process_group_leader()
-        .unwrap();
+    let Host::Pty { master, .. } = &session.process.as_ref().unwrap().host else {
+        unreachable!("tests spawn their own programs");
+    };
+    let group = master.process_group_leader().unwrap();
     drop(session);
     let deadline = Instant::now() + Duration::from_secs(5);
     // SAFETY: signal 0 only checks that the group still exists.
@@ -321,7 +327,7 @@ fn a_screen_without_a_program_draws_piped_output_and_reports_its_end_once() {
     session.feed("one\n\u{1b}[31mtw");
     session.feed("o\u{1b}[0m\nthree");
     assert_eq!(screen(&mut session)[..3], ["one", "two", "three"]);
-    assert!(session.is_output_only() && !session.is_busy());
+    assert!(session.is_read_only() && !session.is_busy());
     assert!(session.pump().exited.is_none());
 
     session.finish(ExitStatus { code: 3 });
@@ -366,4 +372,178 @@ fn lines_are_found_by_screen_row_across_wraps_and_history() {
     session.scroll_to_row(rows[0]);
     assert_eq!(session.position().top, 2);
     assert_eq!(screen(&mut session)[0], "error: a");
+}
+
+#[test]
+fn a_program_that_runs_elsewhere_is_read_only_until_the_user_takes_over() {
+    let (remote, program, mut requests) = RemoteProcess::channel();
+    let mut session = output_only(20, 4);
+    session.attach(remote);
+    // It asks where the cursor is, and for the mouse.
+    let output = b"name? \x1b[6n\x1b[?1000h".to_vec();
+    program.output.try_send(output).unwrap();
+    assert!(session.pump().changed);
+    assert!(session.is_busy());
+    assert_eq!(session.prompt().as_deref(), Some("name? "));
+    assert_eq!(
+        requests.try_recv(),
+        Ok(ProcessControl::Input(b"\x1b[1;7R".to_vec()))
+    );
+
+    let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+    session.send_key(&key);
+    session.paste("typed");
+    assert!(!session.mouse(MouseInput::WheelUp, KeyModifiers::NONE, 1, 1));
+    assert!(requests.try_recv().is_err());
+
+    session.take_control().unwrap();
+    session.send_key(&key);
+    assert_eq!(
+        requests.try_recv(),
+        Ok(ProcessControl::Input(b"x".to_vec()))
+    );
+    session.resize(30, 5);
+    assert_eq!(
+        requests.try_recv(),
+        Ok(ProcessControl::Resize { cols: 30, rows: 5 })
+    );
+}
+
+#[test]
+fn a_program_that_runs_elsewhere_reports_its_exit_after_its_output() {
+    let (remote, program, mut requests) = RemoteProcess::channel();
+    let mut session = output_only(20, 4);
+    session.attach(remote);
+    session.stop();
+    assert_eq!(requests.try_recv(), Ok(ProcessControl::Stop));
+    program.output.try_send(b"bye".to_vec()).unwrap();
+    program.exit.send(ExitStatus { code: 7 }).unwrap();
+    drop(program);
+    assert_eq!(session.pump().exited, Some(ExitStatus { code: 7 }));
+    assert_eq!(screen(&mut session)[0], "bye");
+    // It is gone, so there is nothing left to stop.
+    drop(session);
+    assert!(requests.try_recv().is_err());
+
+    // Dropping a running one ends it, and losing the other side ends the session.
+    let (remote, program, mut requests) = RemoteProcess::channel();
+    let mut session = output_only(20, 4);
+    session.attach(remote);
+    drop(program);
+    assert!(session.pump().exited.is_some());
+    let (remote, _program, mut other) = RemoteProcess::channel();
+    let mut session = output_only(20, 4);
+    session.attach(remote);
+    drop(session);
+    assert_eq!(other.try_recv(), Ok(ProcessControl::Stop));
+    assert!(requests.try_recv().is_err());
+}
+
+/// Runs `steps` against a program that runs elsewhere, whose output the test types.
+struct Shared {
+    session: TerminalSession,
+    program: super::super::ProcessOutput,
+    _requests: tokio::sync::mpsc::UnboundedReceiver<ProcessControl>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        let (remote, program, requests) = RemoteProcess::channel();
+        let mut session = output_only(40, 6);
+        session.attach(remote);
+        Self {
+            session,
+            program,
+            _requests: requests,
+        }
+    }
+
+    fn print(&mut self, text: &str) {
+        let bytes = text.as_bytes().to_vec();
+        self.program.output.try_send(bytes).unwrap();
+        self.session.pump();
+    }
+
+    fn settle(&self) {
+        std::thread::sleep(REPAINT_SETTLE + Duration::from_millis(20));
+    }
+
+    fn agent(&self) -> String {
+        self.session.agent_text().unwrap().trim_end().to_string()
+    }
+}
+
+#[test]
+fn the_agent_never_reads_what_happened_while_the_user_had_control() {
+    let mut s = Shared::new();
+    s.print("login: ");
+    s.session.take_control().unwrap();
+    s.print("SECRET1\r\n");
+    assert_eq!(s.agent(), "login:");
+    s.session.return_control(false).unwrap();
+    assert!(s.session.is_read_only());
+    // The echo of the last key arrives after control was returned.
+    s.print("SECRET2\r\n");
+    s.settle();
+    s.print("welcome\r\n");
+    assert_eq!(s.agent(), format!("login: \n{WITHHELD}\nwelcome"));
+
+    // A resize makes programs repaint, and the terminal reflow.
+    s.session.resize(30, 5);
+    s.print("\u{1b}[H\u{1b}[2JSECRET1 SECRET2\r\n");
+    s.settle();
+    s.session.resize(50, 8);
+    s.settle();
+    s.print("later\r\n");
+    assert!(!s.agent().contains("SECRET"), "{}", s.agent());
+    assert!(s.agent().ends_with("welcome\nlater"), "{}", s.agent());
+    // The user still sees all of it.
+    assert!(s.session.transcript().unwrap().text.contains("SECRET2"));
+
+    // Sharing a second stretch does not reveal the first.
+    s.session.take_control().unwrap();
+    s.print("deploy\r\n");
+    assert!(!s.agent().contains("deploy"));
+    s.session.return_control(true).unwrap();
+    s.print("deployed\r\n");
+    assert!(
+        s.agent().ends_with("later\ndeploy\ndeployed"),
+        "{}",
+        s.agent()
+    );
+    assert!(!s.agent().contains("SECRET"));
+}
+
+#[test]
+fn a_full_screen_program_the_user_worked_in_stays_hidden_until_it_ends() {
+    let mut s = Shared::new();
+    s.print("$ vim notes\r\n");
+    s.session.take_control().unwrap();
+    s.print("\u{1b}[?1049h\u{1b}[HSECRET");
+    s.session.return_control(false).unwrap();
+    s.settle();
+    s.print("\u{1b}[H\u{1b}[2JSECRET again");
+    s.settle();
+    s.print("\u{1b}[?1049l");
+    s.print("done\r\n");
+    let text = s.agent();
+    assert!(!text.contains("SECRET"), "{text}");
+    assert!(text.ends_with("done"), "{text}");
+    // What the agent opens itself afterwards is its own.
+    s.print("\u{1b}[?1049h\u{1b}[Hits own");
+    assert!(s.agent().contains("its own"));
+}
+
+#[test]
+fn control_cannot_be_taken_of_what_does_not_run() {
+    assert!(output_only(20, 4).take_control().is_err());
+    let mut s = Shared::new();
+    s.session.take_control().unwrap();
+    s.print("SECRET");
+    s.program.exit.send(ExitStatus { code: 0 }).unwrap();
+    s.session.pump();
+    std::thread::sleep(EXIT_DRAIN);
+    s.session.pump();
+    assert_eq!(s.agent(), "");
+    assert!(s.session.take_control().is_err());
 }

@@ -21,6 +21,7 @@ mod agent_commands;
 mod agent_continuity;
 mod agent_edit_decision;
 mod agent_follow;
+mod agent_terminals;
 mod agent_trust;
 mod agent_watch;
 use agent_edit_decision::{AgentEditAnswer, AgentWrite};
@@ -109,6 +110,7 @@ mod shell_command;
 mod signature_help;
 mod snippet;
 mod surfaces;
+mod terminal_control;
 mod terminal_windows;
 #[cfg(test)]
 mod test_agent;
@@ -1747,6 +1749,7 @@ pub struct Editor {
     agent_edit_decisions: agent_edit_decision::AgentEditDecisions,
     agent_follow: agent_follow::Follow,
     agent_watch: agent_watch::Watch,
+    agent_terminals: agent_terminals::AgentTerminals,
     pending_native_start: Option<agent_trust::PendingStart>,
     /// Last key or paste, so unprompted questions wait for a pause in typing.
     last_user_input_at: Option<Instant>,
@@ -3842,6 +3845,7 @@ impl Editor {
             agent_edit_decisions: Default::default(),
             agent_follow: Default::default(),
             agent_watch: Default::default(),
+            agent_terminals: Default::default(),
             pending_native_start: None,
             last_user_input_at: None,
             edit_previews: Default::default(),
@@ -5304,12 +5308,14 @@ impl Editor {
 
         // A smaller viewport must scroll to the cursor, not move the cursor
         // to an earlier buffer line. Preserve inactive split positions too.
+        let tops: HashMap<_, _> = self
+            .window_manager
+            .windows()
+            .into_iter()
+            .map(|window| (window.id, self.window_content_top(window)))
+            .collect();
         for window in self.window_manager.windows_mut() {
-            let top = if self.buffer_manager[window.buffer_index].directory.is_some() {
-                crate::buffer::directory::Directory::header_height(window.inner_height())
-            } else {
-                self.window_bar_manager.reserved_top_height(window.id)
-            };
+            let top = tops.get(&window.id).copied().unwrap_or(0);
             let height = window.inner_height().saturating_sub(top);
             window.fit_height(height);
         }
@@ -5502,6 +5508,8 @@ impl Editor {
     fn window_content_top(&self, window: &crate::window::Window) -> usize {
         if self.buffer_manager[window.buffer_index].directory.is_some() {
             crate::buffer::directory::Directory::header_height(window.inner_height())
+        } else if self.agent_title_height(window) > 0 {
+            self.agent_title_height(window)
         } else {
             self.window_bar_manager.reserved_top_height(window.id)
         }
@@ -7639,6 +7647,8 @@ impl Editor {
                 | Action::FreezeTerminal
                 | Action::ResumeTerminal
                 | Action::SendTerminalPrefix
+                | Action::ToggleTerminalControl
+                | Action::ShareTerminalControl
                 | Action::ResizeWindowLeft(_)
                 | Action::ResizeWindowRight(_)
                 | Action::ResizeWindowUp(_)
@@ -8013,7 +8023,12 @@ impl Editor {
             .any(|segment| segment.line == buffer_line)
     }
 
+    /// What the user sends along with a prompt.
     fn agent_context_payload(&self) -> Value {
+        self.agent_context(/*sent_by_user*/ true)
+    }
+
+    fn agent_context(&self, sent_by_user: bool) -> Value {
         const CONTEXT_LINES: usize = 40;
         const MAX_CONTEXT_CHARS: usize = 40_000;
         const MAX_DIAGNOSTICS: usize = 20;
@@ -8074,6 +8089,10 @@ impl Editor {
                 None
             }
         });
+        // Terminals stay private until the user sends a part of one. A selection the
+        // agent happens to find may only be there to be copied.
+        let is_private = buffer.terminal && !(sent_by_user && selection.is_some());
+        let unsafe_reason = unsafe_reason.or(is_private.then_some("a terminal"));
         if let Some(reason) = unsafe_reason {
             return json!({
                 "uri": "red-buffer://omitted",
@@ -8270,12 +8289,18 @@ impl Editor {
             "inline target exceeds the 64 KiB limit"
         );
         anyhow::ensure!(!target.contains('\0'), "inline target contains binary data");
-        let first_line = range.start.line.saturating_sub(CONTEXT_LINES);
+        // Around a selection in a terminal is output the user did not choose to send.
+        let around = if self.current_buffer().terminal {
+            0
+        } else {
+            CONTEXT_LINES
+        };
+        let first_line = range.start.line.saturating_sub(around);
         let target_last_line = range.end.line.saturating_sub(usize::from(
             range.end.character == 0 && range.end.line > range.start.line,
         ));
         let last_line = target_last_line
-            .saturating_add(CONTEXT_LINES)
+            .saturating_add(around)
             .min(self.current_buffer().len());
         let surrounding_source = self
             .current_buffer()
@@ -8626,7 +8651,7 @@ impl Editor {
     }
 
     fn agent_editor_state(&self) -> Value {
-        let context = self.agent_context_payload();
+        let context = self.agent_context(/*sent_by_user*/ false);
         let included = context
             .get("included")
             .and_then(Value::as_bool)
@@ -9241,6 +9266,11 @@ impl Editor {
                 .await
             }
             EditorToolCall::ApproveNative { .. } => anyhow::bail!("approval requires a dialog"),
+            EditorToolCall::RunInTerminal { .. }
+            | EditorToolCall::ReadTerminal { .. }
+            | EditorToolCall::StopTerminal { .. } => {
+                anyhow::bail!("terminal tools have their own dispatcher")
+            }
             EditorToolCall::GetEditorState {} => Ok(self.agent_editor_state()),
             EditorToolCall::OpenFile {
                 path,
@@ -9690,6 +9720,7 @@ impl Editor {
         let _shutdown = perf::PerfSpan::start("shutdown:services");
         self.shell_commands.cancel_all();
         self.terminals.clear();
+        self.forget_agent_commands();
         // Closing the command channel starts agent shutdown immediately. Its
         // process can exit while we persist state and deactivate plugins.
         let agent_exit = self.agent_manager.agents_mut().detach_for_exit();
@@ -9889,6 +9920,7 @@ impl Editor {
             self.render(buffer)?;
         }
         self.service_terminals(buffer).await?;
+        self.service_agent_terminals();
         self.plugin_registry.poll_rpc_lifecycle(runtime).await;
         for event in std::mem::take(&mut self.pending_panel_events) {
             let topic = format!("panel:event:{}", event.panel_id);
@@ -9912,6 +9944,8 @@ impl Editor {
             if let Some(pending) = self.agent_manager.try_recv_tool_request() {
                 if matches!(pending.request.call, EditorToolCall::ApproveNative { .. }) {
                     self.hold_native_approval(pending);
+                } else if pending.request.call.is_terminal() {
+                    self.dispatch_agent_terminal(pending);
                 } else if matches!(pending.request.call, EditorToolCall::InlineContext { .. }) {
                     self.dispatch_inline_context_request(pending);
                 } else if matches!(
@@ -22776,6 +22810,14 @@ impl Editor {
                     self.resume_terminal(buffer, runtime).await?;
                 }
                 Action::SendTerminalPrefix => self.send_terminal_prefix(),
+                Action::ToggleTerminalControl => {
+                    self.change_terminal_control(/*share*/ false, buffer, runtime)
+                        .await?;
+                }
+                Action::ShareTerminalControl => {
+                    self.change_terminal_control(/*share*/ true, buffer, runtime)
+                        .await?;
+                }
                 Action::OnlyWindow => {
                     let panel_ids = self.panel_manager.hide_all_panels();
                     for panel_id in &panel_ids {
@@ -33042,6 +33084,42 @@ mod test {
                 .unwrap()
                 .contains("linked outside contents"));
         }
+    }
+
+    #[test]
+    fn terminal_output_reaches_the_agent_only_when_the_user_sends_it() {
+        let mut editor = test_editor(/*width*/ 80, /*height*/ 24);
+        let mut buffer = Buffer::readonly_text("terminal: zsh".into(), "TOKEN=secret\nok\n".into());
+        buffer.terminal = true;
+        editor.buffer_manager.replace_buffers(vec![buffer]);
+
+        let context = editor.agent_context_payload();
+        assert_eq!(context["included"], false);
+        assert!(context["text"].as_str().unwrap().contains("a terminal"));
+        assert!(!context.to_string().contains("secret"));
+
+        editor.mode = Mode::VisualLine;
+        editor.selection = Some(Rect::new(0, 1, 1, 1));
+        let context = editor.agent_context_payload();
+        assert_eq!(context["included"], true);
+        assert!(context["text"].as_str().unwrap().contains("ok"));
+        assert!(!context.to_string().contains("secret"));
+
+        // Inline assist adds nothing from around it.
+        let line = TextRange {
+            start: TextPosition::new(1, 0),
+            end: TextPosition::new(1, 2),
+        };
+        let inline = editor.inline_assist_context(line).unwrap();
+        assert!(
+            inline.contains("ok") && !inline.contains("secret"),
+            "{inline}"
+        );
+
+        // The agent asks by itself while the user copies a line.
+        editor.selection = Some(Rect::new(0, 0, 1, 0));
+        let state = editor.agent_editor_state();
+        assert!(!state.to_string().contains("secret"), "{state}");
     }
 
     #[tokio::test]

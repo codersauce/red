@@ -1,8 +1,8 @@
 //! Commands the agent runs, shown live in Follow.
 //!
-//! The provider runs these commands under its own sandbox and approvals. Red only
-//! receives their output and draws it in a terminal screen that has no program behind
-//! it. Like the edit preview, this borrows the active window while the Agent pane has
+//! The agent's own shell only reports output, which Red draws in a terminal screen that
+//! has no program behind it. Commands from [`super::agent_terminals`] have a terminal of
+//! their own, which this borrows a view of. Like the edit preview, this borrows the active window while the Agent pane has
 //! the keyboard and leaves the user's file, viewport and focus alone.
 
 use super::*;
@@ -20,9 +20,9 @@ const REVEAL_AFTER: Duration = Duration::from_millis(300);
 const DWELL: Duration = Duration::from_millis(2500);
 /// Output is painted at most this often.
 const OUTPUT_FRAME: Duration = Duration::from_millis(33);
-const STEP: Duration = Duration::from_millis(55);
+pub(super) const STEP: Duration = Duration::from_millis(55);
 /// Steps in every effect, as in the edit preview.
-const STEPS: u8 = 10;
+pub(super) const STEPS: u8 = 10;
 const BREATH: Duration = Duration::from_millis(900);
 const TYPING: Duration = Duration::from_millis(400);
 /// Output kept for a command nobody has looked at yet.
@@ -40,8 +40,8 @@ const RED: (u8, u8, u8) = (212, 82, 80);
 /// Identifies a command by conversation and provider id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CommandKey {
-    session: String,
-    id: String,
+    pub(super) session: String,
+    pub(super) id: String,
 }
 
 #[derive(Default)]
@@ -65,6 +65,14 @@ struct Command {
     key: CommandKey,
     line: String,
     cwd: String,
+    /// It runs in a terminal of Red's, so it can outlast the turn.
+    owned: bool,
+    /// It waits for an answer only the user can give.
+    asking: bool,
+    /// When a turn ended and left it running.
+    left: Option<Instant>,
+    /// The screen changed since it was painted.
+    dirty: bool,
     started: Instant,
     /// When it took over the preview.
     revealed: Option<Instant>,
@@ -185,6 +193,9 @@ impl Command {
     fn status(&self, now: Instant) -> String {
         let Some(end) = self.end else {
             let elapsed = seconds(now.saturating_duration_since(self.started), false);
+            if self.asking {
+                return format!("Needs you · {elapsed}");
+            }
             let progress = self.screen.as_ref().and_then(TerminalSession::progress);
             return match progress {
                 Some(percent) => format!("Running · {elapsed} · {percent}%"),
@@ -223,7 +234,7 @@ impl Command {
                 (None, _) => "◇",
             };
         }
-        if still {
+        if still || self.asking {
             return "◆";
         }
         let quiet = self
@@ -340,27 +351,38 @@ impl Command {
             self.errors = None;
         }
         self.ink.retain(|(_, at)| fresh(now, *at) > 0);
+        self.dirty = false;
         if !self.pending.is_empty() {
             let before = screen.position().cursor.0;
             screen.feed(&std::mem::take(&mut self.pending));
-            let (row, column) = screen.position().cursor;
-            let new = before..row + usize::from(column > 0);
-            let recent: usize = self.ink.iter().map(|(rows, _)| rows.len()).sum();
-            if still || recent + new.len() > size.1 {
-                // A flood has no fresh lines, only motion.
-                self.ink.clear();
-            } else if !new.is_empty() {
-                self.ink.push((new, now));
-            }
+            self.wet_ink(before, now, still);
         }
         // Releases a synchronized frame that never ended.
-        screen.pump();
+        if let Some(screen) = self.screen.as_mut().filter(|_| !self.owned) {
+            screen.pump();
+        }
         if self.errors.is_none() && self.has_failed() {
             let screen = self.screen.as_ref();
             let errors = screen.map(|screen| screen.rows_where(is_error_line));
             self.errors = Some(errors.and_then(Result::ok).unwrap_or_default());
             self.error = 0;
             self.show_error();
+        }
+    }
+
+    /// Marks the rows written since the cursor was on row `before`.
+    fn wet_ink(&mut self, before: usize, now: Instant, still: bool) {
+        let Some(screen) = &self.screen else {
+            return;
+        };
+        let (row, column) = screen.position().cursor;
+        let new = before..row + usize::from(column > 0);
+        let recent: usize = self.ink.iter().map(|(rows, _)| rows.len()).sum();
+        if still || recent + new.len() > self.size.1 {
+            // A flood has no fresh lines, only motion.
+            self.ink.clear();
+        } else if !new.is_empty() {
+            self.ink.push((new, now));
         }
     }
 
@@ -448,13 +470,24 @@ impl Watch {
             let shown = self.shown.clone();
             let disposable =
                 |command: &Command| !command.is_running() && Some(&command.key) != shown.as_ref();
-            let at = self.commands.iter().position(disposable).unwrap_or(0);
-            self.commands.remove(at);
+            // Dropping a command of Red's own would end it. Their number has a limit.
+            let at = self
+                .commands
+                .iter()
+                .position(disposable)
+                .or_else(|| self.commands.iter().position(|command| !command.owned));
+            if let Some(at) = at {
+                self.commands.remove(at);
+            }
         }
         self.commands.push(Command {
             key,
             line: label(command, 1024),
             cwd,
+            owned: false,
+            asking: false,
+            left: None,
+            dirty: false,
             started: now,
             revealed: None,
             passed_over: false,
@@ -472,6 +505,86 @@ impl Watch {
             error: 0,
             painted: None,
         });
+    }
+
+    /// Starts a command that has a terminal of its own.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_owned(
+        &mut self,
+        key: CommandKey,
+        command: &str,
+        cwd: String,
+        screen: TerminalSession,
+        size: (usize, usize),
+        colors: TerminalColors,
+        now: Instant,
+    ) {
+        self.start(key.clone(), command, cwd, now);
+        if let Some(command) = self.find_mut(&key) {
+            command.owned = true;
+            command.screen = Some(screen);
+            command.size = size;
+            command.colors = colors;
+        }
+    }
+
+    pub fn owned_session(&mut self, key: &CommandKey) -> Option<&mut TerminalSession> {
+        self.find_mut(key)
+            .filter(|command| command.owned)?
+            .screen
+            .as_mut()
+    }
+
+    /// Reads what a command printed. Returns its exit and the time of its last output,
+    /// or `None` if its terminal is gone.
+    pub fn pump_owned(
+        &mut self,
+        key: &CommandKey,
+        now: Instant,
+        still: bool,
+    ) -> Option<(Option<ExitStatus>, Option<Instant>)> {
+        let command = self.find_mut(key).filter(|command| command.owned)?;
+        let screen = command.screen.as_mut()?;
+        let before = screen.position().cursor.0;
+        let pumped = screen.pump();
+        if pumped.changed {
+            command.dirty = true;
+            command.last_output = Some(now);
+            command.wet_ink(before, now, still);
+        }
+        Some((pumped.exited, command.last_output))
+    }
+
+    /// Running commands of Red's own that no window has taken over.
+    pub fn busy_commands(&self) -> impl Iterator<Item = String> + '_ {
+        self.commands
+            .iter()
+            .filter(|command| command.owned && command.is_running() && command.screen.is_some())
+            .map(|command| label(&command.line, 48))
+    }
+
+    /// How a command is doing, for the title of its window.
+    pub fn title(
+        &self,
+        key: &CommandKey,
+        now: Instant,
+        still: bool,
+    ) -> Option<(&'static str, String)> {
+        let command = self.find(key)?;
+        Some((command.mark(now, still), command.status(now)))
+    }
+
+    /// Output that a window has already read.
+    pub fn note_output(&mut self, key: &CommandKey, at: Instant) {
+        if let Some(command) = self.find_mut(key) {
+            command.last_output = Some(at);
+        }
+    }
+
+    pub fn set_asking(&mut self, key: &CommandKey, asking: bool) {
+        if let Some(command) = self.find_mut(key) {
+            command.asking = asking;
+        }
     }
 
     fn finish(
@@ -520,13 +633,15 @@ impl Watch {
     }
 
     /// The provider stops reporting on commands once their turn is over. Without a
-    /// session, all of them are.
+    /// session, all of them are, and nothing it ran for Red is left.
     fn end_turn(&mut self, session: Option<&str>, now: Instant) {
         for command in &mut self.commands {
             let ended = session.is_none_or(|session| command.key.session == session);
-            if ended && command.end.is_none() {
+            if ended && command.owned && session.is_some() {
+                command.left = Some(now);
+            } else if ended && command.end.is_none() {
                 command.end = Some(End {
-                    outcome: None,
+                    outcome: command.owned.then_some(CommandOutcome::Cancelled),
                     at: now,
                     elapsed: now.saturating_duration_since(command.started),
                     failures: 0,
@@ -574,14 +689,17 @@ impl Watch {
         true
     }
 
-    /// Whether a finished command should make way for the edited file. A failure stays.
+    /// Whether a command that is done, or left running, should make way for the edited
+    /// file. A failure stays.
     fn is_over(&self, now: Instant) -> bool {
         self.current().is_none_or(|command| {
             !self.requested
                 && !command.has_failed()
                 && command
                     .end
-                    .is_some_and(|end| now.saturating_duration_since(end.at) >= DWELL)
+                    .map(|end| end.at)
+                    .or(command.left)
+                    .is_some_and(|at| now.saturating_duration_since(at) >= DWELL)
         })
     }
 
@@ -592,7 +710,7 @@ impl Watch {
         let Some((look, at)) = &command.painted else {
             return true;
         };
-        let output = !command.pending.is_empty()
+        let output = (command.dirty || !command.pending.is_empty())
             && !command.broken
             && now.saturating_duration_since(*at) >= OUTPUT_FRAME;
         output || *look != command.look(now, still)
@@ -625,7 +743,12 @@ impl Editor {
         self.agent_command_event_at(session, event, Instant::now());
     }
 
-    fn agent_command_event_at(&mut self, session: &str, event: CommandEvent, now: Instant) {
+    pub(super) fn agent_command_event_at(
+        &mut self,
+        session: &str,
+        event: CommandEvent,
+        now: Instant,
+    ) {
         if !embedded_terminal::AVAILABLE {
             return;
         }
@@ -661,10 +784,12 @@ impl Editor {
     pub(super) fn end_agent_commands(&mut self, session: &str) {
         self.agent_watch.end_turn(Some(session), Instant::now());
         self.end_agent_terminals(|key| key.session == session);
+        self.announce_agent_runs(session);
     }
 
     /// The agent is gone. Windows opened from its commands keep what they have.
     pub(super) fn forget_agent_commands(&mut self) {
+        self.forget_agent_runs();
         self.agent_watch.end_turn(None, Instant::now());
         self.end_agent_terminals(|_| true);
         self.agent_watch = Watch::default();
@@ -733,6 +858,15 @@ impl Editor {
         }
         self.agent_preview().is_some()
             && self.agent_watch.chip(now) != self.agent_watch.painted_chip
+    }
+
+    /// Columns and rows of output the preview has room for.
+    pub(super) fn agent_watch_size(&self) -> Option<(usize, usize)> {
+        let window = self.agent_preview_window()?;
+        Some((
+            window.inner_width() - MARGIN,
+            window.inner_height() - HEADER_ROWS,
+        ))
     }
 
     /// The window that shows a command right now.
@@ -903,8 +1037,13 @@ impl Editor {
             return false;
         }
         if self.agent_watch_window().is_none() {
-            let latest = self.agent_watch.commands.last();
-            let Some(key) = latest.map(|command| command.key.clone()) else {
+            // Between turns, what the agent left running matters more than what is over.
+            let left = self
+                .agent_terminals
+                .latest_running()
+                .filter(|_| !self.agent_manager.has_active_sessions());
+            let latest = self.agent_watch.commands.last().map(|command| &command.key);
+            let Some(key) = left.or(latest).cloned() else {
                 self.set_quiet_message(Some("The agent has not run a command yet".to_string()));
                 return true;
             };

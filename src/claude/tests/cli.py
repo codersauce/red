@@ -88,7 +88,7 @@ for line in sys.stdin:
         turn, prompt = f["uuid"], f["message"]["content"]
         if prompt == "queued":
             continue
-        tools = ["mcp__red__write_file"]
+        tools = ["mcp__red__write_file", "mcp__red__run_in_terminal"]
         if native or prompt == "unsafe":
             tools.append("Bash")
         frame("system", subtype="init", model=model, tools=tools,
@@ -104,6 +104,13 @@ for line in sys.stdin:
             frame("user", message=dict(content=[dict(type="tool_result", tool_use_id="auto",
                   is_error=denied, content="Permission denied" if denied else "/workspace")]))
             result()
+        elif prompt.startswith("terminal "):
+            name = "mcp__red__run_in_terminal"
+            payload = dict(command=prompt.split(" ", 1)[1])
+            frame("assistant", user_message_uuid=turn, message=dict(content=[
+                dict(type="tool_use", id="term", name=name, input=payload)]))
+            frame("control_request", request_id="may", request=dict(
+                subtype="can_use_tool", tool_name=name, tool_use_id="term", input=payload))
         elif prompt.startswith("bash"):
             payload = dict(command="cargo test")
             if prompt == "bash-background":
@@ -130,6 +137,13 @@ for line in sys.stdin:
             result(error=True)
     elif f["type"] == "control_response":
         answer = f["response"]
+        if prompt.startswith("terminal ") and answer["request_id"] == "may":
+            assert answer["response"] == dict(behavior="allow", updatedInput=payload)
+            msg = dict(method="tools/call", id="term", params=dict(name="run_in_terminal",
+                arguments=payload, _meta={"claudecode/toolUseId": "term"}))
+            frame("control_request", request_id="run",
+                  request=dict(subtype="mcp_message", server_name="red", message=msg))
+            continue
         if prompt.startswith("bash"):
             allowed = prompt in ["bash", "bash-error", "bash-always"]
             assert answer["request_id"] == "ask"

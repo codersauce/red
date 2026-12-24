@@ -7,6 +7,8 @@
 
 use std::path::PathBuf;
 
+use tokio::sync::mpsc;
+
 use crate::{color::Color, theme::Style};
 
 mod sgr;
@@ -24,6 +26,9 @@ pub use session::TerminalSession;
 /// Whether this build can draw terminals.
 pub const AVAILABLE: bool = cfg!(feature = "terminal");
 
+/// Chunks of a few kilobytes that may wait for the screen.
+const REMOTE_CHUNKS: usize = 64;
+
 /// What to run and how the terminal starts out.
 #[derive(Debug, Clone)]
 #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
@@ -34,7 +39,13 @@ pub struct SpawnOptions {
     pub command: Option<String>,
     pub cwd: PathBuf,
     pub screen: ScreenOptions,
+    /// The agent started it: the user watches, and nothing pages its output.
+    pub for_agent: bool,
 }
+
+/// Pagers for a terminal whose output an agent reads: it cannot turn pages.
+pub(crate) const PAGERS: [(&str, &str); 3] =
+    [("PAGER", "cat"), ("GIT_PAGER", "cat"), ("GH_PAGER", "cat")];
 
 /// Size, history and colors of a screen.
 #[derive(Debug, Clone)]
@@ -62,6 +73,64 @@ pub struct TerminalColors {
     pub background: Option<Color>,
     /// The sixteen ANSI colors. Gaps keep Ghostty's defaults.
     pub ansi: [Option<Color>; 16],
+}
+
+/// A program that runs elsewhere, such as in the agent's sandbox, seen from the screen
+/// that shows it. Dropping `control` ends the program.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "terminal"), allow(dead_code))]
+pub struct RemoteProcess {
+    pub output: mpsc::Receiver<Vec<u8>>,
+    pub exit: std::sync::mpsc::Receiver<ExitStatus>,
+    pub control: mpsc::UnboundedSender<ProcessControl>,
+}
+
+/// The end of a [`RemoteProcess`] that runs it.
+#[derive(Debug, Clone)]
+pub struct ProcessOutput {
+    /// Bounded, so a program that prints faster than Red draws has to wait.
+    pub output: mpsc::Sender<Vec<u8>>,
+    pub exit: std::sync::mpsc::Sender<ExitStatus>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(not(feature = "terminal"), allow(dead_code))]
+pub enum ProcessControl {
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+    Stop,
+}
+
+impl std::fmt::Debug for ProcessControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // Typed text can be a password.
+            Self::Input(bytes) => write!(f, "Input({} bytes)", bytes.len()),
+            Self::Resize { cols, rows } => write!(f, "Resize({cols}x{rows})"),
+            Self::Stop => f.write_str("Stop"),
+        }
+    }
+}
+
+impl RemoteProcess {
+    /// Both ends, and the requests the running side has to follow.
+    pub fn channel() -> (Self, ProcessOutput, mpsc::UnboundedReceiver<ProcessControl>) {
+        let (output_tx, output) = mpsc::channel(REMOTE_CHUNKS);
+        let (exit_tx, exit) = std::sync::mpsc::channel();
+        let (control, requests) = mpsc::unbounded_channel();
+        (
+            Self {
+                output,
+                exit,
+                control,
+            },
+            ProcessOutput {
+                output: output_tx,
+                exit: exit_tx,
+            },
+            requests,
+        )
+    }
 }
 
 /// Everything the editor must react to after feeding pending output.

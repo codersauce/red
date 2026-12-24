@@ -12,8 +12,8 @@ use std::{
 };
 
 use super::{
-    agent_watch::CommandKey, render_buffer::RenderBuffer, Action, Editor, FocusTarget,
-    HighlightSpan, Mode,
+    agent_watch::CommandKey, render_buffer::RenderBuffer, terminal_control::Title, Action, Editor,
+    FocusTarget, HighlightSpan, Mode,
 };
 use crate::{
     buffer::{Buffer, BufferId, SyntaxSelection},
@@ -74,18 +74,24 @@ pub(super) struct TerminalManager {
 pub(super) struct TerminalPane {
     buffer_id: BufferId,
     /// Set when the agent runs the command and this only shows its output.
-    agent: Option<CommandKey>,
+    pub(super) agent: Option<CommandKey>,
+    /// Red runs the agent's command, so the user can take control of it.
+    pub(super) owned: bool,
+    /// When control last changed hands.
+    pub(super) handoff: Option<Instant>,
+    pub(super) painted_title: Option<Title>,
     /// Says how the command ended, in place of its exit code.
     ending: Option<String>,
-    session: TerminalSession,
+    pub(super) session: TerminalSession,
     /// `None` for an interactive shell.
     command: Option<String>,
-    label: String,
+    pub(super) label: String,
     started: Instant,
     cursor: Option<TerminalCursor>,
     colors: TerminalColors,
     frozen: Option<Frozen>,
     exit: Option<Exit>,
+    last_output: Option<Instant>,
 }
 
 struct Frozen {
@@ -113,6 +119,9 @@ impl TerminalPane {
         Self {
             buffer_id,
             agent: None,
+            owned: false,
+            handoff: None,
+            painted_title: None,
             ending: None,
             session,
             command,
@@ -122,11 +131,28 @@ impl TerminalPane {
             colors,
             frozen: None,
             exit: None,
+            last_output: None,
         }
     }
 
     pub(super) fn feed(&mut self, text: &str) {
         self.session.feed(text);
+    }
+
+    pub(super) fn session_mut(&mut self) -> &mut TerminalSession {
+        &mut self.session
+    }
+
+    pub(super) fn user_has_control(&self) -> bool {
+        !self.session.is_read_only()
+    }
+
+    pub(super) fn exit_status(&self) -> Option<ExitStatus> {
+        self.exit.map(|exit| exit.status)
+    }
+
+    pub(super) fn last_output(&self) -> Option<Instant> {
+        self.last_output
     }
 
     pub(super) fn end(&mut self, status: ExitStatus, message: String) {
@@ -143,11 +169,11 @@ impl TerminalManager {
             .find(|pane| pane.agent.as_ref() == Some(key))
     }
 
-    fn pane(&self, id: BufferId) -> Option<&TerminalPane> {
+    pub(super) fn pane(&self, id: BufferId) -> Option<&TerminalPane> {
         self.panes.iter().find(|pane| pane.buffer_id == id)
     }
 
-    fn pane_mut(&mut self, id: BufferId) -> Option<&mut TerminalPane> {
+    pub(super) fn pane_mut(&mut self, id: BufferId) -> Option<&mut TerminalPane> {
         self.panes.iter_mut().find(|pane| pane.buffer_id == id)
     }
 
@@ -161,7 +187,7 @@ impl TerminalManager {
 }
 
 impl Editor {
-    fn window_terminal(&self, window: &Window) -> Option<BufferId> {
+    pub(super) fn window_terminal(&self, window: &Window) -> Option<BufferId> {
         self.buffer_manager
             .get(window.buffer_index)
             .filter(|buffer| buffer.terminal)
@@ -215,8 +241,8 @@ impl Editor {
                 self.waiting_command = None;
                 self.clear_keymap_hints();
                 let session = &mut self.terminals.pane_mut(id)?.session;
-                if session.is_output_only() {
-                    self.explain_output_only();
+                if session.is_read_only() {
+                    self.explain_read_only();
                     return Some(Some(KeyAction::Single(Action::Refresh)));
                 }
                 session.paste(text);
@@ -238,8 +264,8 @@ impl Editor {
                 {
                     return Some(Some(KeyAction::Single(Action::ToggleTerminal)));
                 }
-                if self.terminals.pane(id)?.session.is_output_only() {
-                    return Some(self.output_only_key(&name.unwrap_or_default()));
+                if self.terminals.pane(id)?.session.is_read_only() {
+                    return Some(self.read_only_key(&name.unwrap_or_default()));
                 }
                 self.terminals.pane_mut(id)?.session.send_key(key);
                 Some(None)
@@ -249,9 +275,9 @@ impl Editor {
     }
 
     /// Nothing can be typed into the agent's commands, so keys read the output instead.
-    fn output_only_key(&mut self, name: &str) -> Option<KeyAction> {
+    fn read_only_key(&mut self, name: &str) -> Option<KeyAction> {
         if matches!(name, "i" | "a" | "I" | "A" | "Enter") {
-            self.explain_output_only();
+            self.explain_read_only();
             return Some(KeyAction::Single(Action::Refresh));
         }
         let mut actions = vec![Action::FreezeTerminal];
@@ -264,14 +290,31 @@ impl Editor {
         Some(KeyAction::Multiple(actions))
     }
 
-    fn explain_output_only(&mut self) {
-        self.set_legacy_message(Some(
-            "The agent runs this command · Move, search and yank its output".to_string(),
-        ));
+    fn explain_read_only(&mut self) {
+        let message = if self.active_terminal_control().is_some() {
+            let (prefix, _) = self.terminal_prefix();
+            format!("The agent has control · {prefix} Enter takes it")
+        } else {
+            "The agent runs this command · Move, search and yank its output".to_string()
+        };
+        self.set_legacy_message(Some(message));
     }
 
     /// In frozen output, the keys that would start typing return to the program.
     fn frozen_terminal_key(&mut self, event: &Event) -> Option<Option<KeyAction>> {
+        if self.active_terminal_control().is_some()
+            && self.mode == Mode::Normal
+            && self.active_window_has_keyboard()
+            && !self.is_waiting_for_key_sequence()
+        {
+            // Control can change hands while the user reads frozen output.
+            let (prefix, _) = self.terminal_prefix();
+            if Self::key_string_for_event(event).as_deref() == Some(prefix.as_str()) {
+                let mut keys = self.window_keys(&prefix);
+                self.add_control_keys(&mut keys);
+                return Some(Some(KeyAction::Nested(keys)));
+            }
+        }
         let Event::Key(KeyEvent {
             code: KeyCode::Char('i' | 'a' | 'I' | 'A' | 'q') | KeyCode::Enter,
             modifiers: KeyModifiers::NONE | KeyModifiers::SHIFT,
@@ -312,7 +355,7 @@ impl Editor {
     }
 
     /// The configured prefix, or the default when it would lock the user in.
-    fn terminal_prefix(&self) -> (String, KeyEvent) {
+    pub(super) fn terminal_prefix(&self) -> (String, KeyEvent) {
         parse_prefix(&self.config.terminal.prefix).unwrap_or_else(|| {
             (
                 DEFAULT_PREFIX.to_string(),
@@ -323,14 +366,8 @@ impl Editor {
 
     /// Window commands plus the few keys that only make sense in a terminal.
     fn terminal_prefix_keys(&self, prefix: &str) -> HashMap<String, KeyAction> {
-        let normal = self.normal_keys();
-        let mut keys = [prefix, DEFAULT_PREFIX]
-            .into_iter()
-            .find_map(|key| match normal.get(key) {
-                Some(KeyAction::Nested(keys)) => Some(keys.clone()),
-                _ => None,
-            })
-            .unwrap_or_default();
+        let mut keys = self.window_keys(prefix);
+        self.add_control_keys(&mut keys);
         for (key, action) in [
             (prefix, Action::SendTerminalPrefix),
             (".", Action::SendTerminalPrefix),
@@ -340,6 +377,31 @@ impl Editor {
             keys.insert(key.to_string(), KeyAction::Single(action));
         }
         keys
+    }
+
+    fn window_keys(&self, prefix: &str) -> HashMap<String, KeyAction> {
+        let normal = self.normal_keys();
+        [prefix, DEFAULT_PREFIX]
+            .into_iter()
+            .find_map(|key| match normal.get(key) {
+                Some(KeyAction::Nested(keys)) => Some(keys.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Keys for a terminal that can change hands.
+    fn add_control_keys(&self, keys: &mut HashMap<String, KeyAction>) {
+        let Some(yours) = self.active_terminal_control() else {
+            return;
+        };
+        let mut add = |key: &str, action| {
+            keys.insert(key.to_string(), KeyAction::Single(action));
+        };
+        add("Enter", Action::ToggleTerminalControl);
+        if yours {
+            add("S", Action::ShareTerminalControl);
+        }
     }
 
     /// Routes the pointer. `None` leaves the event to the rest of the editor.
@@ -380,6 +442,9 @@ impl Editor {
 
         let (x, y) = (usize::from(mouse.column), usize::from(mouse.row));
         let window = self.window_manager.window_at_position(x, y)?.1.clone();
+        if let Some(handled) = self.agent_title_mouse(&window, mouse) {
+            return Some(handled);
+        }
         let id = self
             .window_terminal(&window)
             .filter(|id| self.terminals.is_live(*id))?;
@@ -493,6 +558,7 @@ impl Editor {
             shell,
             command: command.clone(),
             cwd: self.statusline_git_cache.working_directory.clone(),
+            for_agent: false,
             screen: ScreenOptions {
                 cols: u16::try_from(cols).unwrap_or(u16::MAX),
                 rows: u16::try_from(rows).unwrap_or(u16::MAX),
@@ -564,8 +630,10 @@ impl Editor {
             return Err(Box::new(session));
         };
         let mut pane = TerminalPane::new(buffer_id, session, Some(label.clone()), label, colors);
+        pane.owned = self.agent_terminals.has(&key);
         pane.agent = Some(key);
         self.terminals.panes.push(pane);
+        self.name_terminal(buffer_id);
         self.terminals.return_to = origin;
         Ok(())
     }
@@ -851,13 +919,14 @@ impl Editor {
             pane.session
                 .set_focused(focused == Some(pane.buffer_id) && pane.frozen.is_none());
             let pumped = pane.session.pump();
-            if pumped.title_changed {
-                let title = pane.session.title();
-                let title = if title.is_empty() { &pane.label } else { title };
-                names.push((pane.buffer_id, terminal_name(title)));
+            if pumped.title_changed || pumped.exited.is_some() && pane.owned {
+                names.push(pane.buffer_id);
             }
-            if pumped.changed && pane.frozen.is_none() {
-                changed.push(pane.buffer_id);
+            if pumped.changed {
+                pane.last_output = Some(Instant::now());
+                if pane.frozen.is_none() {
+                    changed.push(pane.buffer_id);
+                }
             }
             if let Some(status) = pumped.exited {
                 let failed_start = status.code != 0 && pane.started.elapsed() < FAILED_START;
@@ -867,17 +936,20 @@ impl Editor {
                     announced: false,
                 });
             }
-            clipboard = pumped.clipboard.or(clipboard);
+            // The user's clipboard is not the agent's to write.
+            clipboard = pumped
+                .clipboard
+                .filter(|_| pane.agent.is_none())
+                .or(clipboard);
         }
         if let Some(text) = clipboard {
             self.write_system_clipboard(&text);
         }
-        for (id, name) in names {
-            if let Some(index) = self.preview_buffer_index(id) {
-                self.buffer_manager[index].set_display_name(name);
-                self.terminals.frame_owed = true;
-            }
+        for id in names {
+            self.name_terminal(id);
+            self.terminals.frame_owed = true;
         }
+        self.terminals.frame_owed |= self.agent_titles_changed(Instant::now());
         self.terminals.frame_owed |= changed
             .into_iter()
             .any(|id| self.terminal_window(id).is_some());
@@ -1001,6 +1073,7 @@ impl Editor {
                     title.to_string()
                 }
             })
+            .chain(self.agent_watch.busy_commands())
             .collect()
     }
 
@@ -1134,7 +1207,7 @@ impl From<TerminalCursorShape> for crate::config::CursorShape {
     }
 }
 
-fn terminal_name(title: &str) -> String {
+pub(super) fn terminal_name(title: &str) -> String {
     let title = crate::unicode_utils::truncate_display_width(title.trim(), MAX_NAME_WIDTH);
     format!("terminal: {title}")
 }

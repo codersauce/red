@@ -120,7 +120,7 @@ impl Editor {
         {
             return Ok(());
         }
-        let EditorToolCall::ApproveNative { message } = &tool.request.call else {
+        let EditorToolCall::ApproveNative { message, lasting } = &tool.request.call else {
             return Ok(());
         };
         let action = |accept| Action::AgentNativeApproval { id: *id, accept };
@@ -130,7 +130,11 @@ impl Editor {
             message,
             vec![
                 ConfirmationChoice::new("Decline", Some('n'), action(false)),
-                ConfirmationChoice::new("Allow once", None, action(true)),
+                ConfirmationChoice::new(
+                    if *lasting { "Allow" } else { "Allow once" },
+                    None,
+                    action(true),
+                ),
             ],
             0,
             0,

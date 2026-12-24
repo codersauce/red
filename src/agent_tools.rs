@@ -2,6 +2,7 @@
 
 pub(crate) mod dispatch;
 pub(crate) mod presentation;
+pub(crate) mod terminal;
 pub(crate) mod tool_error;
 
 use crate::agent_backend::ids::{SessionId, TurnId};
@@ -44,6 +45,11 @@ pub trait ToolHost: Send + 'static {
     ) -> anyhow::Result<Value>;
     /// Dispatches an editor-owned semantic tool request.
     async fn editor_tool(&mut self, request: EditorToolRequest) -> anyhow::Result<Value>;
+
+    /// A second handle for calls that wait on a command, so that others can go ahead.
+    fn detached(&self) -> Option<Box<dyn ToolHost>> {
+        None
+    }
 
     /// A queuing host must check the turn again before applying the call.
     async fn editor_tool_for_turn(
@@ -210,7 +216,31 @@ pub enum EditorActionName {
 pub enum EditorToolCall {
     /// A provider request. Never exposed as a model-callable editor tool.
     #[serde(skip)]
-    ApproveNative { message: String },
+    ApproveNative {
+        message: String,
+        /// The answer also covers the same request later in the conversation.
+        lasting: bool,
+    },
+    /// Run a command in a terminal of its own. The provider has already decided that
+    /// it may run.
+    RunInTerminal {
+        command: String,
+        /// Workspace directory; the root when absent.
+        #[serde(default)]
+        directory: Option<String>,
+        #[serde(default)]
+        wait_seconds: Option<u64>,
+    },
+    /// Read the output of a command this conversation started.
+    ReadTerminal {
+        terminal_id: String,
+        #[serde(default)]
+        wait_seconds: Option<u64>,
+        #[serde(default)]
+        lines: Option<usize>,
+    },
+    /// Stop a command this conversation started.
+    StopTerminal { terminal_id: String },
     /// Read installed Lua SDK help, recipes or workflow guidance.
     PluginHelp { query: String },
     /// Validate a workspace Lua package in a disposable worker.
@@ -385,6 +415,25 @@ impl EditorToolCall {
         )
     }
 
+    /// Calls about terminals, which can wait for a command without blocking others.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::RunInTerminal { .. } | Self::ReadTerminal { .. } | Self::StopTerminal { .. }
+        )
+    }
+
+    /// How long the editor may take to answer.
+    fn response_timeout(&self) -> Duration {
+        if self.may_wait_for_user() {
+            USER_DECISION_TOOL_TIMEOUT
+        } else if self.is_terminal() {
+            terminal::MAX_WAIT + EDITOR_RESPONSE_TIMEOUT
+        } else {
+            EDITOR_RESPONSE_TIMEOUT
+        }
+    }
+
     /// LSP calls retain their response while the editor continues polling servers.
     pub fn is_lsp(&self) -> bool {
         matches!(
@@ -402,6 +451,11 @@ impl EditorToolCall {
     pub fn activity_title(&self) -> String {
         match self {
             Self::ApproveNative { .. } => "Waiting for approval".to_string(),
+            Self::RunInTerminal { command, .. } => {
+                format!("$ {}", presentation::label(command, 80))
+            }
+            Self::ReadTerminal { .. } => "Reading a terminal".to_string(),
+            Self::StopTerminal { .. } => "Stopping a command".to_string(),
             Self::LspStatus { path } => format!("Inspecting language server for {path}"),
             Self::LspDiagnostics { .. } => "Reading language-server diagnostics".to_string(),
             Self::LspPrepareRename { path, .. } => format!("Checking rename in {path}"),
@@ -463,6 +517,8 @@ pub struct EditorToolRequest {
     pub call: EditorToolCall,
 }
 
+const EDITOR_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long a file write may wait while the user decides what happens to unsaved
 /// changes in its buffer.
 pub const USER_DECISION_TOOL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -484,11 +540,7 @@ impl EditorToolHost {
         request: EditorToolRequest,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> anyhow::Result<Value> {
-        let response_timeout = if request.call.may_wait_for_user() {
-            USER_DECISION_TOOL_TIMEOUT
-        } else {
-            Duration::from_secs(30)
-        };
+        let response_timeout = request.call.response_timeout();
         let (response_tx, response_rx) = oneshot::channel();
         timeout(
             Duration::from_secs(30),
@@ -555,6 +607,10 @@ impl ToolHost for EditorToolHost {
         self.request(request, None).await
     }
 
+    fn detached(&self) -> Option<Box<dyn ToolHost>> {
+        Some(Box::new(self.clone()))
+    }
+
     async fn editor_tool_for_turn(
         &mut self,
         request: EditorToolRequest,
@@ -581,6 +637,17 @@ impl From<oneshot::Sender<Result<Value, String>>> for EditorToolReply {
 }
 
 impl EditorToolReply {
+    #[cfg(all(test, feature = "terminal"))]
+    pub(crate) fn for_turn(
+        sender: oneshot::Sender<Result<Value, String>>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            sender,
+            cancelled: Some(cancelled),
+        }
+    }
+
     /// Checked after queueing, after user approval and before committing an edit.
     pub fn is_expired(&self) -> bool {
         self.sender.is_closed()

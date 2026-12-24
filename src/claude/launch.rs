@@ -14,6 +14,7 @@ use tokio::{
     time::timeout,
 };
 
+use super::terminal;
 use crate::{
     agent_backend::types::{EffortOption, ModelInfo, ModelOption, ModelSelection},
     agent_tools::{dispatch::tool_definitions, presentation::label},
@@ -123,7 +124,14 @@ impl Launch {
             version.status.success() && supported(&String::from_utf8_lossy(&version.stdout)),
             "Red requires Claude Code {MINIMUM_VERSION} or newer. Update Claude Code and retry."
         );
-        let tools = tool_definitions();
+        let mut tools = tool_definitions();
+        let mut guidance = NATIVE_GUIDANCE.to_string();
+        if conversation.is_some() && terminal::AVAILABLE {
+            guidance.push_str(terminal::GUIDANCE);
+            if let Value::Array(tools) = &mut tools {
+                tools.extend(crate::agent_tools::terminal::definitions());
+            }
+        }
         let mut command = Command::new(executable);
         command
             .current_dir(cwd)
@@ -144,7 +152,7 @@ impl Launch {
                 "--permission-prompt-tool",
                 "stdio",
                 "--append-system-prompt",
-                NATIVE_GUIDANCE,
+                &guidance,
             ]);
         if conversation.is_none() {
             // Catalog lookup must never execute repository hooks.

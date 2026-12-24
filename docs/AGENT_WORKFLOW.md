@@ -730,6 +730,35 @@ gets a few sparks and its number of tries. `reduced_motion` keeps the facts
 without these effects. The preview can hold up to 1 MiB of a command's output
 before you look at it and never saves it to a session.
 
+#### Commands in Red's terminals
+
+Agents can also run builds, tests and servers in a terminal that Red owns.
+This needs the `terminal` feature and is not available on Windows.
+
+- **Codex** commands stay in Codex's sandbox. Red asks before a command that
+  Codex would ask about, and refuses one that your rules forbid. A command that
+  needs to leave the sandbox still uses Codex's own shell and approval. This
+  needs `native_codex = true`, and is off with managed Codex requirements.
+- **Claude Code** commands run without a sandbox. Red asks once for each exact
+  command and directory in a conversation. Your `Bash` permission rules do not
+  apply to them.
+
+A long command keeps running while the agent works. Stopping the turn stops the
+command it waits for. Servers left running are listed when the turn ends, and
+Red asks before quitting over them.
+
+Open the terminal with Alt-t. Its title says who has control:
+
+| Key in the terminal | Action |
+| --- | --- |
+| Ctrl-w Enter | Take control to type, or return it |
+| Ctrl-w S | Return control and let the agent read what happened |
+
+The title has the same actions as buttons. While you have control, the agent
+cannot read or stop the terminal. Returning control does not show it what you
+did, but it can see output that the program prints afterwards. When a command
+asks a question, its title says **Needs you**.
+
 **Changes** above a reply lists editor writes and their save status at the
 time of the edit. Select a file to open its first changed line or the heading
 to pick a location. Use `:AgentChanges` for the most recent edits while

@@ -77,11 +77,16 @@ impl Harness {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                terminals: None,
                 native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
             },
         );
+    }
+
+    pub(super) fn has_terminals(&self, id: &str) -> bool {
+        self.sessions[id].terminals.is_some()
     }
 
     pub(crate) async fn command(&mut self, command: CodexCommand) {

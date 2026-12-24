@@ -28,8 +28,8 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use super::{
     keys,
     sgr::{self, Attributes},
-    ExitStatus, MouseInput, Pumped, ScreenOptions, ScreenPosition, SpawnOptions, TerminalColors,
-    TerminalCursor, TerminalCursorShape, Transcript,
+    ExitStatus, MouseInput, ProcessControl, Pumped, RemoteProcess, ScreenOptions, ScreenPosition,
+    SpawnOptions, TerminalColors, TerminalCursor, TerminalCursorShape, Transcript,
 };
 use crate::{color::Color, theme::Style};
 
@@ -43,6 +43,12 @@ const MAX_RENDER_HOLD: Duration = Duration::from_millis(200);
 /// A background job can keep the PTY open after the shell exits.
 const EXIT_DRAIN: Duration = Duration::from_millis(100);
 const HANGUP_GRACE: Duration = Duration::from_millis(500);
+/// After control is returned or the size changes, programs repaint what they had. That
+/// can include what the user typed, so the agent does not get to see it.
+const REPAINT_SETTLE: Duration = Duration::from_millis(300);
+/// Stands in the agent's view for a stretch the user kept to themselves.
+const WITHHELD: &str =
+    "[The user took control here. What happened until they returned it is not shown.]";
 
 const DEFAULT_FOREGROUND: Color = Color::Rgb {
     r: 0xd0,
@@ -63,26 +69,88 @@ struct Engine {
     mouse_event: mouse::Event,
 }
 
-/// The program behind a terminal, and the threads that carry its bytes.
+/// The program behind a terminal.
 struct Process {
-    master: Box<dyn MasterPty + Send>,
-    input: Sender<Vec<u8>>,
-    output: Receiver<Vec<u8>>,
+    output: Output,
     exit: Receiver<ExitStatus>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
-    /// The child leads its own session, so this is also its process group.
-    pid: Option<u32>,
-    /// An interactive shell, which waits at a prompt between programs.
-    interactive: bool,
+    host: Host,
+}
+
+enum Output {
+    Pty(Receiver<Vec<u8>>),
+    Remote(tokio::sync::mpsc::Receiver<Vec<u8>>),
+}
+
+/// Where the program runs, and so how to reach it.
+enum Host {
+    /// Red's own child, with threads that carry its bytes.
+    Pty {
+        master: Box<dyn MasterPty + Send>,
+        input: Sender<Vec<u8>>,
+        killer: Box<dyn ChildKiller + Send + Sync>,
+        /// The child leads its own session, so this is also its process group.
+        pid: Option<u32>,
+        /// An interactive shell, which waits at a prompt between programs.
+        interactive: bool,
+    },
+    Remote(tokio::sync::mpsc::UnboundedSender<ProcessControl>),
+}
+
+impl Output {
+    fn try_recv(&mut self) -> Result<Vec<u8>, TryRecvError> {
+        use tokio::sync::mpsc::error::TryRecvError as Remote;
+        match self {
+            Self::Pty(output) => output.try_recv(),
+            Self::Remote(output) => output.try_recv().map_err(|error| match error {
+                Remote::Empty => TryRecvError::Empty,
+                Remote::Disconnected => TryRecvError::Disconnected,
+            }),
+        }
+    }
 }
 
 impl Process {
-    /// Types into the program, if Red runs one.
+    /// Sends bytes to the program, if there is one.
     fn send(process: Option<&Self>, bytes: Vec<u8>) {
-        if let Some(process) = process {
-            let _ = process.input.send(bytes);
+        match process.map(|process| &process.host) {
+            Some(Host::Pty { input, .. }) => {
+                let _ = input.send(bytes);
+            }
+            Some(Host::Remote(control)) => {
+                let _ = control.send(ProcessControl::Input(bytes));
+            }
+            None => {}
         }
     }
+
+    fn stop(&mut self) {
+        match &mut self.host {
+            Host::Pty {
+                master,
+                killer,
+                pid,
+                ..
+            } => hang_up(*pid, &**master, killer.as_mut()),
+            Host::Remote(control) => {
+                let _ = control.send(ProcessControl::Stop);
+            }
+        }
+    }
+}
+
+/// What the agent may read once the user has had control of its terminal. A separate
+/// screen gets only the bytes it may see, so nothing else can come back through a
+/// scroll, a resize or a program that restores its screen.
+struct AgentView {
+    /// Text from before the last stretch the user had control.
+    before: String,
+    /// What arrived since. While `held`, only sharing can reveal it.
+    after: Box<TerminalSession>,
+    held: bool,
+    /// Output until then is dropped.
+    settled: Option<Instant>,
+    /// The program the user worked in still fills the screen and can repaint it.
+    in_full_screen: bool,
 }
 
 pub struct TerminalSession {
@@ -90,8 +158,14 @@ pub struct TerminalSession {
     /// `Fragile` upholds that by panicking if the engine is used from another one.
     engine: Fragile<Engine>,
     default_colors: (Color, Color),
-    /// `None` when someone else runs the program and only its output is shown.
+    /// `None` when only the output of a program is known.
     process: Option<Process>,
+    /// Keys, pastes and the mouse do not reach the program. It still gets answers to
+    /// its own questions about the terminal, which many programs wait for.
+    read_only: bool,
+    /// `None` while the agent may read everything.
+    agent_view: Option<AgentView>,
+    scrollback_lines: usize,
 
     title: String,
     /// Percentage from the program's own progress reports.
@@ -109,10 +183,7 @@ impl std::fmt::Debug for TerminalSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never print the screen: it can hold secrets.
         f.debug_struct("TerminalSession")
-            .field(
-                "pid",
-                &self.process.as_ref().and_then(|process| process.pid),
-            )
+            .field("has_process", &self.process.is_some())
             .field("size", &self.size)
             .finish_non_exhaustive()
     }
@@ -147,6 +218,9 @@ impl TerminalSession {
             }),
             default_colors: (DEFAULT_FOREGROUND, DEFAULT_BACKGROUND),
             process: None,
+            read_only: true,
+            agent_view: None,
+            scrollback_lines: options.scrollback_lines,
             title: String::new(),
             progress: None,
             size,
@@ -180,6 +254,11 @@ impl TerminalSession {
         ] {
             command.env(name, value);
         }
+        if options.for_agent {
+            for (name, value) in super::PAGERS {
+                command.env(name, value);
+            }
+        }
         // These describe the terminal Red runs in, not this one.
         for name in ["LINES", "COLUMNS", "TERMCAP"] {
             command.env_remove(name);
@@ -205,15 +284,130 @@ impl TerminalSession {
         })?;
 
         session.process = Some(Process {
-            master: pair.master,
-            input,
-            output,
+            output: Output::Pty(output),
             exit,
-            killer,
-            pid,
-            interactive: options.command.is_none(),
+            host: Host::Pty {
+                master: pair.master,
+                input,
+                killer,
+                pid,
+                interactive: options.command.is_none(),
+            },
         });
+        session.read_only = options.for_agent;
         Ok(session)
+    }
+
+    /// Connects the screen to a program that runs elsewhere. It stays read-only.
+    pub fn attach(&mut self, remote: RemoteProcess) {
+        self.process = Some(Process {
+            output: Output::Remote(remote.output),
+            exit: remote.exit,
+            host: Host::Remote(remote.control),
+        });
+    }
+
+    /// Ends the program. Its last output and exit still arrive.
+    pub fn stop(&mut self) {
+        if let Some(process) = self.process.as_mut().filter(|_| self.exited.is_none()) {
+            process.stop();
+        }
+    }
+
+    /// Lets the user type into a program the agent started. Until control is returned,
+    /// the agent can read only what was there before.
+    pub fn take_control(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.process.is_some() && self.exited.is_none(),
+            "the program is not running"
+        );
+        if self.read_only {
+            self.agent_view = Some(AgentView {
+                before: self.agent_text()?.trim_end_matches('\n').to_string(),
+                after: Box::new(self.blank()?),
+                held: true,
+                settled: None,
+                in_full_screen: false,
+            });
+            self.read_only = false;
+        }
+        Ok(())
+    }
+
+    /// Gives control back. The agent learns what happened meanwhile only if `share`.
+    pub fn return_control(&mut self, share: bool) -> anyhow::Result<()> {
+        self.read_only = true;
+        let in_full_screen = self.is_full_screen();
+        let blank = (!share).then(|| self.blank());
+        let Some(view) = self.agent_view.as_mut().filter(|view| view.held) else {
+            return Ok(());
+        };
+        if let Some(blank) = blank {
+            // Failing here leaves the stretch hidden.
+            *view.after = blank?;
+            if !view.before.is_empty() {
+                view.before.push('\n');
+            }
+            view.before.push_str(WITHHELD);
+            view.settled = Some(Instant::now() + REPAINT_SETTLE);
+            view.in_full_screen = in_full_screen;
+        }
+        view.held = false;
+        Ok(())
+    }
+
+    /// The screen and history as far as the agent may read them.
+    pub fn agent_text(&self) -> anyhow::Result<String> {
+        let Some(view) = &self.agent_view else {
+            return Ok(self.transcript()?.text);
+        };
+        let mut text = view.before.clone();
+        if !view.held {
+            let after = view.after.transcript()?.text;
+            if !text.is_empty() && !after.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&after);
+        }
+        Ok(text)
+    }
+
+    fn blank(&self) -> anyhow::Result<Self> {
+        Self::screen(&ScreenOptions {
+            cols: self.size.0,
+            rows: self.size.1,
+            scrollback_lines: self.scrollback_lines,
+            colors: TerminalColors::default(),
+        })
+    }
+
+    fn is_full_screen(&self) -> bool {
+        matches!(
+            self.engine.get().terminal.active_screen(),
+            Ok(Screen::Alternate)
+        )
+    }
+
+    /// Passes output on to the agent's view, unless it may show what the user did.
+    fn record_for_agent(&mut self, bytes: &[u8]) {
+        let is_full_screen = self.is_full_screen();
+        let Some(view) = &mut self.agent_view else {
+            return;
+        };
+        if view.in_full_screen {
+            view.in_full_screen = is_full_screen;
+            return;
+        }
+        if view.settled.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        view.settled = None;
+        view.after.engine.get_mut().terminal.vt_write(bytes);
+        view.after.apply_events(&mut Pumped::default());
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Shows output of a program that runs elsewhere. It cannot answer or copy.
@@ -230,16 +424,15 @@ impl TerminalSession {
         self.exited.get_or_insert((status, Instant::now()));
     }
 
-    pub fn is_output_only(&self) -> bool {
-        self.process.is_none()
-    }
-
     pub fn progress(&self) -> Option<u8> {
         self.progress
     }
 
+    /// Input from the user.
     fn send(&self, bytes: Vec<u8>) {
-        Process::send(self.process.as_ref(), bytes);
+        if !self.read_only {
+            Process::send(self.process.as_ref(), bytes);
+        }
     }
 
     /// Feeds pending output to the emulator, within a time budget.
@@ -248,7 +441,7 @@ impl TerminalSession {
         let started = Instant::now();
         let mut drained = self.process.is_none();
         while started.elapsed() < PUMP_BUDGET {
-            let Some(process) = &self.process else {
+            let Some(process) = &mut self.process else {
                 break;
             };
             match process.output.try_recv() {
@@ -256,6 +449,7 @@ impl TerminalSession {
                     self.engine.get_mut().terminal.vt_write(&bytes);
                     self.dirty = true;
                     self.apply_events(&mut pumped);
+                    self.record_for_agent(&bytes);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -266,8 +460,13 @@ impl TerminalSession {
         }
         if self.exited.is_none() {
             let status = self.process.as_ref().map(|process| process.exit.try_recv());
-            if let Some(Ok(status)) = status {
-                self.exited = Some((status, Instant::now()));
+            match status {
+                Some(Ok(status)) => self.exited = Some((status, Instant::now())),
+                // Whoever ran it is gone, and the program with it.
+                Some(Err(TryRecvError::Disconnected)) => {
+                    self.exited = Some((ExitStatus { code: 1 }, Instant::now()));
+                }
+                _ => {}
             }
         }
         if let Some((status, at)) = self.exited {
@@ -332,12 +531,17 @@ impl TerminalSession {
             return false;
         };
         // A shell can replace itself with the command it runs, in the same process.
-        if !process.interactive {
+        let Host::Pty {
+            interactive: true,
+            master,
+            pid,
+            ..
+        } = &process.host
+        else {
             return true;
-        }
+        };
         #[cfg(unix)]
-        if let (Some(foreground), Some(pid)) = (process.master.process_group_leader(), process.pid)
-        {
+        if let (Some(foreground), Some(pid)) = (master.process_group_leader(), *pid) {
             return i64::from(foreground) != i64::from(pid);
         }
         true
@@ -352,9 +556,22 @@ impl TerminalSession {
         if let Err(error) = self.engine.get_mut().terminal.resize(size.0, size.1, 1, 1) {
             crate::log!("terminal resize failed: {error}");
         }
-        if let Some(process) = &self.process {
-            if let Err(error) = process.master.resize(pty_size(size)) {
-                crate::log!("PTY resize failed: {error}");
+        match self.process.as_ref().map(|process| &process.host) {
+            Some(Host::Pty { master, .. }) => {
+                if let Err(error) = master.resize(pty_size(size)) {
+                    crate::log!("PTY resize failed: {error}");
+                }
+            }
+            Some(Host::Remote(control)) => {
+                let (cols, rows) = size;
+                let _ = control.send(ProcessControl::Resize { cols, rows });
+            }
+            None => {}
+        }
+        if let Some(view) = &mut self.agent_view {
+            view.after.resize(size.0, size.1);
+            if !view.held {
+                view.settled = Some(Instant::now() + REPAINT_SETTLE);
             }
         }
         self.dirty = true;
@@ -444,7 +661,7 @@ impl TerminalSession {
     /// Input returns the view to the prompt, as it does in other terminals.
     fn type_bytes(&mut self, bytes: Vec<u8>) {
         let engine = self.engine.get_mut();
-        if bytes.is_empty() {
+        if bytes.is_empty() || self.read_only {
             return;
         }
         if !engine.terminal.is_viewport_active().unwrap_or(true) {
@@ -463,7 +680,7 @@ impl TerminalSession {
         y: usize,
     ) -> bool {
         let engine = self.engine.get_mut();
-        if self.process.is_none() || !engine.terminal.is_mouse_tracking().unwrap_or(false) {
+        if self.read_only || !engine.terminal.is_mouse_tracking().unwrap_or(false) {
             return false;
         }
         let button = |button| match button {
@@ -516,11 +733,7 @@ impl TerminalSession {
 
     /// Scrolls history, or moves inside full-screen programs that have none.
     pub fn wheel(&mut self, lines: isize) {
-        let alternate = matches!(
-            self.engine.get_mut().terminal.active_screen(),
-            Ok(Screen::Alternate)
-        );
-        if !alternate {
+        if !self.is_full_screen() {
             self.engine
                 .get_mut()
                 .terminal
@@ -707,6 +920,30 @@ impl TerminalSession {
         Ok(row.is_wrap_continuation()?)
     }
 
+    /// Text left of the cursor when it rests after some on its row, as after a question.
+    pub fn prompt(&self) -> Option<String> {
+        let (row, column) = self.position().cursor;
+        let terminal = &self.engine.get().terminal;
+        if column == 0 || !terminal.is_cursor_visible().unwrap_or(false) {
+            return None;
+        }
+        let mut text = String::new();
+        for x in 0..column {
+            let point = Point::Screen(PointCoordinate {
+                x: u16::try_from(x).ok()?,
+                y: u32::try_from(row).ok()?,
+            });
+            let mut cell = ['\0'; 8];
+            let length = terminal.grid_ref(point).ok()?.graphemes(&mut cell).ok()?;
+            text.extend(if length == 0 {
+                &[' '][..]
+            } else {
+                &cell[..length]
+            });
+        }
+        Some(text)
+    }
+
     /// Copies the screen and history as text.
     pub fn transcript(&self) -> anyhow::Result<Transcript> {
         let engine = self.engine.get();
@@ -763,12 +1000,7 @@ impl TerminalSession {
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        if self.exited.is_some() {
-            return;
-        }
-        if let Some(process) = &mut self.process {
-            hang_up(process.pid, &*process.master, process.killer.as_mut());
-        }
+        self.stop();
     }
 }
 

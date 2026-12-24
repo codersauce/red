@@ -288,6 +288,25 @@ pub enum CommandOutcome {
     Cancelled,
 }
 
+/// A command the editor wants to show in a terminal of its own.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TerminalCommand {
+    pub command: String,
+    pub directory: PathBuf,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl std::fmt::Debug for TerminalCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Command lines can hold secrets.
+        f.debug_struct("TerminalCommand")
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A tool call's bounded, human-readable presentation. It never carries raw
 /// arguments or file contents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -341,4 +360,13 @@ pub struct EditorContext {
     pub uri: String,
     /// Bounded excerpt of its contents.
     pub text: String,
+}
+
+/// Who runs a command that the agent started in a terminal.
+#[derive(Debug)]
+pub enum AgentProgram {
+    /// The provider, in its sandbox.
+    RunByProvider(crate::embedded_terminal::RemoteProcess),
+    /// Red, outside any sandbox. The user agreed to the command.
+    RunByRed,
 }
