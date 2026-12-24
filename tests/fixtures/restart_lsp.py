@@ -1,6 +1,7 @@
 """Scripted LSP peer for restart tests: restart_lsp.py <name> <folder>.
 
 Files in the folder switch its behavior on, and `events.jsonl` records what it got:
+- `<name>.starting`: it never answers the first request, so that it doesn't get ready.
 - `<name>.stuck`: it never answers hovers or a shutdown, and ignores closed input.
 - `<name>.late`: it holds hovers back and answers them when it is told to shut down.
 - `<name>.crash`: it exits on the next change.
@@ -69,7 +70,7 @@ while True:
     document = params.get("textDocument", {})
     changes = params.get("contentChanges") or [{}]
     record({"method": method, "uri": document.get("uri"), "text": document.get("text", changes[-1].get("text"))})
-    if method == "initialize":
+    if method == "initialize" and not on("starting"):
         capabilities = {"textDocumentSync": 1, "hoverProvider": True}
         send({"id": message["id"], "result": {"capabilities": capabilities}})
     elif method == "textDocument/didOpen":

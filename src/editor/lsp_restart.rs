@@ -86,7 +86,8 @@ impl Editor {
         };
         let keys: Vec<_> = routes.iter().map(|route| route.key.clone()).collect();
 
-        // Files that were never shown have no server yet, so they stay as they are.
+        // Files that were never shown have no server yet. They stay as they are,
+        // unless the user names a server that they use.
         let current = self.buffer_manager.active_index();
         let mut documents = Vec::new();
         let mut uris = Vec::new();
@@ -94,7 +95,10 @@ impl Editor {
             let (Some(file), Ok(Some(uri))) = (&buffer.file, buffer.uri()) else {
                 continue;
             };
-            if index == current || name.is_some() || self.lsp_coordinator.is_document_opened(&uri) {
+            let is_shown = index == current || self.lsp_coordinator.is_document_opened(&uri);
+            let servers = self.lsp.servers_for_file(file);
+            if (name.is_some() || is_shown) && servers.iter().any(|route| keys.contains(&route.key))
+            {
                 documents.push((file.clone(), buffer.contents()));
                 uris.push(uri);
             }
@@ -554,6 +558,54 @@ mod tests {
             assert_eq!(session.message(), "Restarted alpha lsp and beta lsp");
             assert_eq!(session.editor.open_server_names(), ["alpha", "beta"]);
             session.restarted("beta").await;
+        }
+
+        #[tokio::test]
+        async fn a_restart_by_name_leaves_files_of_other_servers_alone() {
+            let files = [("a.restart", "one\n"), ("b.other", "two\n")];
+            let mut session = Session::new(&["alpha", "beta"], &files);
+            let mut lsp = session.editor.config.lsp.clone();
+            lsp.servers.get_mut("beta").unwrap().file_extensions = vec!["other".into()];
+            session.editor.lsp = Box::new(crate::lsp::LspManager::new(lsp));
+            session.command("LspRestart alpha").await;
+            assert_eq!(session.message(), "Restarted alpha lsp");
+            session.until(|editor| editor.diagnostics.len() == 1).await;
+            assert!(session.pids("beta").is_empty());
+
+            // The file still opens once it is shown.
+            session.editor.ensure_buffer_lsp_opened(1).await.unwrap();
+            session.until(|editor| editor.diagnostics.len() == 2).await;
+            assert_eq!(session.opened(session.pids("beta")[0]), ["two\n"]);
+        }
+
+        #[tokio::test]
+        async fn requests_that_wait_for_a_starting_server_end_with_it() {
+            let mut session = Session::new(&["alpha"], &[("a.restart", "one\n")]);
+            session.switch("alpha.starting", "");
+            session.editor.ensure_buffer_lsp_opened(0).await.unwrap();
+            session.run(Action::Hover).await;
+            assert!(session.editor.pending_hover.is_some());
+            while !session
+                .events()
+                .iter()
+                .any(|event| event["method"] == "initialize")
+            {
+                session.step().await;
+            }
+
+            fs::remove_file(session.root.path().join("alpha.starting")).unwrap();
+            session.command("LspRestart").await;
+            session
+                .until(|editor| editor.pending_hover.is_none() && !editor.diagnostics.is_empty())
+                .await;
+            for _ in 0..20 {
+                session.step().await;
+            }
+            assert!(session.editor.current_dialog.is_none());
+            let events = session.events();
+            assert!(events
+                .iter()
+                .all(|event| event["method"] != "textDocument/hover"));
         }
 
         #[tokio::test]

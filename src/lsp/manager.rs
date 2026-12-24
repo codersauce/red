@@ -502,6 +502,20 @@ impl LspManager {
                 .push_back((InboundMessage::RequestError { id, error }, Some(method)));
         }
 
+        // Requests that wait for a server to get ready end too, unless another
+        // server of the file can still answer them.
+        let routes = std::mem::take(&mut self.document_clients);
+        self.retire_pending_requests(
+            || LspError::ServerRestarted,
+            |request| match &request.target {
+                Some(key) => keys.contains(key),
+                None => routes.get(&request.file).is_some_and(|clients| {
+                    !clients.is_empty() && clients.iter().all(|key| keys.contains(key))
+                }),
+            },
+        );
+        self.document_clients = routes;
+
         // The new process doesn't know what the old one was doing.
         let (stopped, active) = std::mem::take(&mut self.active_progress)
             .into_iter()
@@ -641,14 +655,16 @@ impl LspManager {
         Ok(())
     }
 
-    fn retire_pending_requests_for_file(&mut self, file: &str) {
-        let file = document_route_key(file);
-        let pending = self.pending_requests.len();
-        for _ in 0..pending {
+    fn retire_pending_requests(
+        &mut self,
+        error: impl Fn() -> LspError,
+        retired: impl Fn(&PendingDocumentRequest) -> bool,
+    ) {
+        for _ in 0..self.pending_requests.len() {
             let Some(request) = self.pending_requests.pop_front() else {
                 break;
             };
-            if request.file != file {
+            if !retired(&request) {
                 self.pending_requests.push_back(request);
                 continue;
             }
@@ -656,10 +672,7 @@ impl LspManager {
             self.pending_outcomes.push_back((
                 InboundMessage::RequestError {
                     id: request.request.id,
-                    error: LspError::ProtocolError(
-                        "document closed before the language-server request was dispatched"
-                            .to_string(),
-                    ),
+                    error: error(),
                 },
                 Some(request.request.method),
             ));
@@ -1320,7 +1333,15 @@ impl LspClient for LspManager {
 
     async fn did_close(&mut self, file: &str) -> Result<(), LspError> {
         self.failed_documents.remove(file);
-        self.retire_pending_requests_for_file(file);
+        let route_key = document_route_key(file);
+        self.retire_pending_requests(
+            || {
+                LspError::ProtocolError(
+                    "document closed before the language-server request was dispatched".to_string(),
+                )
+            },
+            |request| request.file == route_key,
+        );
         let keys = self
             .document_clients
             .remove(&document_route_key(file))
