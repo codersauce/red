@@ -853,6 +853,18 @@ pub enum Action {
     MaximizeWindow,
     TogglePaneZoom,
     OnlyWindow,
+    /// Open a shell in a new window below this one.
+    OpenTerminal,
+    /// Run a command line in a new terminal window.
+    RunInTerminal(String),
+    /// Jump to the last terminal, opening one if needed, or back from it.
+    ToggleTerminal,
+    /// Stop following a terminal's output to move through, search and copy it.
+    FreezeTerminal,
+    /// Return frozen terminal output to its running program.
+    ResumeTerminal,
+    /// Send the terminal prefix key itself to the program.
+    SendTerminalPrefix,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

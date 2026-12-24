@@ -494,6 +494,9 @@ pub struct Config {
     /// Delayed key-prefix guide behavior.
     #[serde(default)]
     pub key_hints: KeyHintsConfig,
+    /// Terminal windows.
+    #[serde(default)]
+    pub terminal: TerminalConfig,
     /// System clipboard integration.
     #[serde(default)]
     pub clipboard: ClipboardConfig,
@@ -669,6 +672,30 @@ pub struct PickerConfig {
     pub tree_guides: bool,
     #[serde(default)]
     pub icons: PickerIconsConfig,
+}
+
+/// Configuration for terminal windows.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct TerminalConfig {
+    /// The one key a focused terminal keeps. It starts window commands; pressing it
+    /// twice sends it to the program.
+    pub prefix: String,
+    /// Shell to start. Defaults to `$SHELL`, or `%COMSPEC%` on Windows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// Lines of output kept above the screen.
+    pub scrollback_lines: usize,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            prefix: "Ctrl-w".to_string(),
+            shell: None,
+            scrollback_lines: 10_000,
+        }
+    }
 }
 
 /// Configuration for the delayed keymap-prefix guide.
@@ -1920,6 +1947,7 @@ fn known_top_level_field(field: &str) -> bool {
             | "picker"
             | "statusline"
             | "key_hints"
+            | "terminal"
             | "clipboard"
             | "lsp"
             | "formatting"
@@ -2112,6 +2140,7 @@ fn known_schema_path(path: &[String]) -> bool {
         ["statusline", field] => matches!(*field, "left" | "right" | "icons"),
         ["statusline", "icons", field] => matches!(*field, "style" | "color"),
         ["key_hints", field] => matches!(*field, "enabled" | "delay_ms"),
+        ["terminal", field] => matches!(*field, "prefix" | "shell" | "scrollback_lines"),
         ["clipboard", field] => {
             matches!(
                 *field,

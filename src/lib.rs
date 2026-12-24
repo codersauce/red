@@ -40,6 +40,7 @@ mod download;
 pub mod editing;
 mod editing_model;
 pub mod editor;
+mod embedded_terminal;
 pub mod explore;
 mod file_io;
 pub mod formatter;

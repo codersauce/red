@@ -1572,6 +1572,7 @@ impl Editor {
             .unwrap_or(true);
 
         self.is_focused
+            && self.focused_terminal().is_none()
             && dialog_allows_editor_cursor
             && !self.has_term()
             && !self.panel_manager.has_focused_panel()
@@ -2435,6 +2436,9 @@ impl Editor {
                 return Ok(());
             }
             self.render_window_bar(buffer, &window);
+            if self.render_terminal_window(buffer, &window) {
+                return Ok(());
+            }
 
             // Render the gutter for this window
             self.render_gutter_in_window(buffer, &window, window_id)?;
@@ -4292,6 +4296,8 @@ impl Editor {
         let context = StatuslineContext {
             mode: if self.pane_resize_mode.is_some() {
                 "RESIZE".to_string()
+            } else if self.focused_terminal().is_some() {
+                "TERMINAL".to_string()
             } else if let Some(multi_cursor) = self.multi_cursor_status_label() {
                 multi_cursor
             } else {
@@ -4859,6 +4865,8 @@ impl Editor {
                 self.prompt_view().2,
                 (self.size.1 as usize).saturating_sub(1),
             ))
+        } else if let Some(cursor) = self.terminal_window_cursor() {
+            cursor
         } else {
             let window = self.window();
             #[cfg(feature = "helix")]
@@ -4936,6 +4944,9 @@ impl Editor {
 
         if self.is_waiting_for_key_sequence() {
             return self.config.cursor.waiting;
+        }
+        if let Some(shape) = self.terminal_window_cursor_shape() {
+            return shape.into();
         }
 
         let mode = if let Some(dialog) = self.current_dialog.as_ref() {

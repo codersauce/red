@@ -167,7 +167,8 @@ impl Editor {
     /// preference leaves the cursor in the source. Do not let :q exit Red.
     pub(super) fn focus_preview_for_quit(&mut self) -> bool {
         if self.current_buffer().is_read_only() {
-            return true;
+            // `:q` hides a terminal, but in the last window it quits Red as usual.
+            return !self.current_buffer().terminal || self.window_manager.window_count() > 1;
         }
         if !self.workspace_manager.is_suspended() {
             return false;
@@ -209,19 +210,27 @@ impl Editor {
                     continue;
                 }
                 let id = pane.buffer_id;
-                self.forget_jumps_for_buffer(id);
-                self.plugin_registry.queue_rpc_document_closed(id.as_u64());
-                self.buffer_manager.remove_buffer(index);
-                for window in self.window_manager.windows_mut() {
-                    if window.buffer_index > index {
-                        window.buffer_index -= 1;
-                    }
-                }
-                self.layout_cache.borrow_mut().clear();
+                self.drop_hidden_buffer(id);
             }
             self.readonly_previews.remove(i);
         }
         self.readonly_previews.is_empty() && self.workspace_manager.resume()
+    }
+
+    /// Removes a generated buffer that no window shows.
+    pub(super) fn drop_hidden_buffer(&mut self, id: BufferId) {
+        let Some(index) = self.preview_buffer_index(id) else {
+            return;
+        };
+        self.forget_jumps_for_buffer(id);
+        self.plugin_registry.queue_rpc_document_closed(id.as_u64());
+        self.buffer_manager.remove_buffer(index);
+        for window in self.window_manager.windows_mut() {
+            if window.buffer_index > index {
+                window.buffer_index -= 1;
+            }
+        }
+        self.layout_cache.borrow_mut().clear();
     }
 
     pub(super) fn block_readonly_mutation(&mut self, action: &Action) -> bool {
@@ -262,6 +271,8 @@ impl Editor {
         }
         let message = if directory {
             "Directory buffers are read-only"
+        } else if self.current_buffer().terminal {
+            "Terminal output is read-only · i returns to the terminal"
         } else {
             "Preview is read-only"
         };
@@ -318,7 +329,7 @@ impl Editor {
             .map(str::to_string)
     }
 
-    fn preview_buffer_index(&self, buffer_id: BufferId) -> Option<usize> {
+    pub(super) fn preview_buffer_index(&self, buffer_id: BufferId) -> Option<usize> {
         self.buffer_manager
             .iter()
             .position(|buffer| buffer.id() == buffer_id)

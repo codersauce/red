@@ -1,0 +1,296 @@
+use crossterm::event::{KeyCode, KeyEventKind};
+
+use super::*;
+
+fn spawn(command: &str, cols: u16, rows: u16) -> TerminalSession {
+    TerminalSession::spawn(SpawnOptions {
+        shell: "/bin/sh".into(),
+        command: Some(command.into()),
+        cwd: std::env::temp_dir(),
+        cols,
+        rows,
+        scrollback_lines: 2_000,
+        colors: TerminalColors::default(),
+    })
+    .unwrap()
+}
+
+fn screen(session: &mut TerminalSession) -> Vec<String> {
+    let mut rows = vec![String::new(); usize::from(session.size.1)];
+    session.draw(|x, y, text, _| {
+        let row = &mut rows[y];
+        let width = crate::unicode_utils::display_width(row);
+        row.push_str(&" ".repeat(x.saturating_sub(width)));
+        row.push_str(text);
+    });
+    rows.iter().map(|row| row.trim_end().to_string()).collect()
+}
+
+fn wait(session: &mut TerminalSession, mut done: impl FnMut(&mut TerminalSession) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        session.pump();
+        if done(session) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out; screen: {:#?}", screen(session));
+}
+
+fn wait_exit(session: &mut TerminalSession) -> ExitStatus {
+    let mut status = None;
+    wait(session, |session| {
+        status = status.or(session.exited.map(|(status, _)| status));
+        session.exit_reported
+    });
+    status.unwrap()
+}
+
+/// Bytes the program receives for `key`, read back through a raw PTY.
+fn encoded(setup: &str, key: KeyEvent) -> Vec<u8> {
+    let mut session = spawn("sleep 5", 20, 4);
+    session.engine.get_mut().terminal.vt_write(setup.as_bytes());
+    let (input, received) = mpsc::channel();
+    session.input = input;
+    session.send_key(&key);
+    received.try_recv().unwrap_or_default()
+}
+
+fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(code, modifiers)
+}
+
+#[test]
+fn legacy_keys_match_what_terminals_send() {
+    const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+    const ALT: KeyModifiers = KeyModifiers::ALT;
+    const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    let cases: &[(KeyCode, KeyModifiers, &[u8])] = &[
+        (KeyCode::Char('a'), NONE, b"a"),
+        (KeyCode::Char('A'), SHIFT, b"A"),
+        (KeyCode::Char('A'), NONE, b"A"),
+        (KeyCode::Char('?'), SHIFT, b"?"),
+        (KeyCode::Char('é'), NONE, "é".as_bytes()),
+        (KeyCode::Char('日'), NONE, "日".as_bytes()),
+        (KeyCode::Char(' '), NONE, b" "),
+        (KeyCode::Char('w'), CTRL, b"\x17"),
+        (KeyCode::Char('c'), CTRL, b"\x03"),
+        (KeyCode::Char('['), CTRL, b"\x1b"),
+        (KeyCode::Char(']'), CTRL, b"\x1d"),
+        (KeyCode::Char('i'), CTRL, b"\t"),
+        (KeyCode::Char('m'), CTRL, b"\r"),
+        (KeyCode::Char('h'), CTRL, b"\x08"),
+        (KeyCode::Char('j'), CTRL, b"\n"),
+        (KeyCode::Char('\\'), CTRL, b"\x1c"),
+        (KeyCode::Char('_'), CTRL | SHIFT, b"\x1f"),
+        (KeyCode::Char('/'), CTRL, b"\x1f"),
+        (KeyCode::Char(' '), CTRL, b"\0"),
+        (KeyCode::Char('b'), ALT, b"\x1bb"),
+        (KeyCode::Char('.'), ALT, b"\x1b."),
+        (KeyCode::Enter, NONE, b"\r"),
+        (KeyCode::Tab, NONE, b"\t"),
+        (KeyCode::BackTab, SHIFT, b"\x1b[Z"),
+        (KeyCode::Esc, NONE, b"\x1b"),
+        (KeyCode::Backspace, NONE, b"\x7f"),
+        (KeyCode::Backspace, ALT, b"\x1b\x7f"),
+        (KeyCode::Up, NONE, b"\x1b[A"),
+        (KeyCode::Right, CTRL, b"\x1b[1;5C"),
+        (KeyCode::Delete, NONE, b"\x1b[3~"),
+        (KeyCode::F(1), NONE, b"\x1bOP"),
+        (KeyCode::F(5), NONE, b"\x1b[15~"),
+    ];
+    let wrong: Vec<_> = cases
+        .iter()
+        .map(|(code, modifiers, expected)| {
+            let bytes = encoded("", press(*code, *modifiers));
+            (code, modifiers, bytes, *expected)
+        })
+        .filter(|(_, _, bytes, expected)| bytes != expected)
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn key_encoding_follows_the_modes_a_program_sets() {
+    let up = press(KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(encoded("\x1b[?1h", up), b"\x1bOA");
+    let kitty = press(KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert_eq!(encoded("\x1b[>1u", kitty), b"\x1b[119;5u");
+    let escape = press(KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(encoded("\x1b[>1u", escape), b"\x1b[27u");
+    let mut release = press(KeyCode::Char('a'), KeyModifiers::NONE);
+    release.kind = KeyEventKind::Release;
+    assert_eq!(encoded("", release), b"");
+}
+
+#[test]
+fn a_command_runs_in_a_terminal_and_reports_its_exit() {
+    let mut session = spawn("test -t 0 && stty size; exit 3", 33, 7);
+    assert_eq!(wait_exit(&mut session), ExitStatus { code: 3 });
+    assert_eq!(screen(&mut session)[0], "7 33");
+    assert!(!session.is_busy());
+}
+
+#[test]
+fn queries_are_answered_so_programs_do_not_wait() {
+    // Raw mode, ask for the cursor position, then print the reply without its ESC.
+    let mut session = spawn(
+        "stty raw -echo; printf '\\033[6n'; r=$(dd bs=1 count=6 2>/dev/null); \
+         stty sane; printf '%s' \"$r\" | tr -d '\\033'",
+        40,
+        5,
+    );
+    wait(&mut session, |session| {
+        screen(session).iter().any(|row| row.contains("[1;1R"))
+    });
+}
+
+#[test]
+fn drawing_keeps_columns_and_styles() {
+    let mut session = spawn("sleep 5", 20, 3);
+    session
+        .engine
+        .get_mut()
+        .terminal
+        .vt_write("a\x1b[31mb日c\x1b[0md\x1b[7m \x1b[0m".as_bytes());
+    let mut painted = Vec::new();
+    let cursor = session.draw(|x, y, text, style| {
+        if y == 0 && !text.trim().is_empty() || style.bg.is_some() {
+            painted.push((x, text.trim_end().to_string(), style.clone()));
+        }
+    });
+    let columns: Vec<_> = painted.iter().map(|(x, t, _)| (*x, t.as_str())).collect();
+    assert_eq!(
+        columns,
+        [(0, "a"), (1, "b"), (2, "日"), (4, "c"), (5, "d"), (6, "")]
+    );
+    assert!(painted[0].2.fg.is_none() && painted[1].2.fg.is_some());
+    assert_eq!(painted[1].2, painted[3].2);
+    assert_eq!(cursor.map(|at| (at.x, at.y)), Some((7, 0)));
+}
+
+#[test]
+fn transcript_joins_wrapped_lines_and_finds_the_cursor() {
+    let mut session = spawn("sleep 5", 10, 4);
+    for line in 0..20 {
+        session
+            .engine
+            .get_mut()
+            .terminal
+            .vt_write(format!("line {line} is longer than ten\r\n").as_bytes());
+    }
+    session
+        .engine
+        .get_mut()
+        .terminal
+        .vt_write(b"\x1b[32mprompt\x1b[0m$ ab");
+    let transcript = session.transcript().unwrap();
+    let lines: Vec<_> = transcript.text.lines().collect();
+    assert_eq!(lines.len(), 21);
+    assert_eq!(lines[19], "line 19 is longer than ten");
+    assert_eq!(lines[20], "prompt$ ab");
+    assert_eq!(transcript.cursor.0, 20);
+    assert_eq!(&transcript.text[transcript.spans[0].0.clone()], "prompt");
+    // Three rows of line 19 and the prompt's first row fill the four-row screen.
+    assert_eq!(transcript.top, (19, 0));
+
+    session.engine.get_mut().terminal.vt_write(b"\r\n\n\n");
+    let blank = session.transcript().unwrap();
+    assert_eq!(blank.cursor, (23, 0));
+    assert!(blank.text.matches('\n').count() >= 23);
+}
+
+#[test]
+fn typing_returns_a_scrolled_view_to_the_prompt() {
+    let mut session = spawn("seq 1 100; cat", 20, 5);
+    wait(&mut session, |session| {
+        screen(session).iter().any(|row| row == "100")
+    });
+    session.wheel(-40);
+    assert!(!screen(&mut session).iter().any(|row| row == "100"));
+    session.send_key(&press(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(screen(&mut session).iter().any(|row| row == "100"));
+}
+
+#[test]
+fn paste_is_bracketed_only_on_request() {
+    let mut session = spawn("sleep 5", 20, 4);
+    let (input, received) = mpsc::channel();
+    session.input = input;
+    session.paste("a\nb");
+    assert_eq!(received.try_recv().unwrap(), b"a\rb");
+    session.engine.get_mut().terminal.vt_write(b"\x1b[?2004h");
+    session.paste("a\nb\x1b[201~c");
+    let bytes = received.try_recv().unwrap();
+    assert!(bytes.starts_with(b"\x1b[200~a\nb") && bytes.ends_with(b"\x1b[201~"));
+    // Pasted text cannot close the bracket early.
+    let text = String::from_utf8(bytes).unwrap();
+    assert_eq!(text.matches("\x1b[201~").count(), 1);
+}
+
+#[test]
+fn mouse_goes_to_the_program_only_when_tracked() {
+    let mut session = spawn("sleep 5", 20, 4);
+    let (input, received) = mpsc::channel();
+    session.input = input;
+    let left = MouseInput::Press(MouseButton::Left);
+    assert!(!session.mouse(left, KeyModifiers::NONE, 2, 1));
+    session
+        .engine
+        .get_mut()
+        .terminal
+        .vt_write(b"\x1b[?1000h\x1b[?1006h");
+    assert!(session.mouse(left, KeyModifiers::NONE, 2, 1));
+    assert_eq!(received.try_recv().unwrap(), b"\x1b[<0;3;2M");
+    assert!(session.mouse(MouseInput::WheelUp, KeyModifiers::NONE, 0, 0));
+    assert_eq!(received.try_recv().unwrap(), b"\x1b[<64;1;1M");
+}
+
+#[test]
+fn a_stalled_synchronized_frame_is_released() {
+    let mut session = spawn("sleep 5", 20, 4);
+    session.pump();
+    session
+        .engine
+        .get_mut()
+        .terminal
+        .vt_write(b"\x1b[?2026hpartial");
+    session.dirty = true;
+    session.apply_events(&mut Pumped::default());
+    assert!(!session.pump().changed);
+    std::thread::sleep(MAX_RENDER_HOLD);
+    assert!(session.pump().changed);
+}
+
+#[test]
+fn an_idle_shell_is_not_busy_and_dropping_it_ends_the_child() {
+    let mut session = TerminalSession::spawn(SpawnOptions {
+        shell: "/bin/sh".into(),
+        command: None,
+        cwd: std::env::temp_dir(),
+        cols: 40,
+        rows: 5,
+        scrollback_lines: 100,
+        colors: TerminalColors::default(),
+    })
+    .unwrap();
+    wait(&mut session, |session| {
+        !session.is_busy() && screen(session).iter().any(|row| !row.is_empty())
+    });
+    for c in "sleep 60".chars() {
+        session.send_key(&press(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    session.send_key(&press(KeyCode::Enter, KeyModifiers::NONE));
+    wait(&mut session, |session| session.is_busy());
+
+    let group = session.master.process_group_leader().unwrap();
+    drop(session);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // SAFETY: signal 0 only checks that the group still exists.
+    while unsafe { libc::killpg(group, 0) } == 0 {
+        assert!(Instant::now() < deadline, "sleep outlived its terminal");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

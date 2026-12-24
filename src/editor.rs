@@ -108,6 +108,7 @@ mod shell_command;
 mod signature_help;
 mod snippet;
 mod surfaces;
+mod terminal_windows;
 #[cfg(test)]
 mod test_agent;
 mod text_panel_copy;
@@ -1838,6 +1839,7 @@ pub struct Editor {
     markdown_link_cache: RefCell<HashMap<BufferId, markdown_links::CachedLinks>>,
     markdown_link_destinations: HashMap<WindowId, markdown_links::LinkDestination>,
     readonly_previews: Vec<readonly_preview::PreviewPane>,
+    terminals: terminal_windows::TerminalManager,
 
     /// Window manager handling splits and layout
     window_manager: WindowManager,
@@ -3896,6 +3898,7 @@ impl Editor {
             markdown_link_cache: RefCell::new(HashMap::new()),
             markdown_link_destinations: HashMap::new(),
             readonly_previews: Vec::new(),
+            terminals: terminal_windows::TerminalManager::default(),
             window_manager,
             stdout,
             keyboard_protocol: crate::keyboard::KeyboardProtocol::default(),
@@ -5413,7 +5416,12 @@ impl Editor {
 
     fn break_indent_options_for_buffer_index(&self, buffer_index: usize) -> BreakIndentOptions {
         BreakIndentOptions {
-            enabled: self.config.breakindent.unwrap_or(true),
+            // Terminal output must keep the rows it had while it was live.
+            enabled: self.config.breakindent.unwrap_or(true)
+                && !self
+                    .buffer_manager
+                    .get(buffer_index)
+                    .is_some_and(|buffer| buffer.terminal),
             model: self.config.editing_model,
             tab_width: self.tab_stops_for_buffer_index(buffer_index).clone(),
         }
@@ -5803,7 +5811,10 @@ impl Editor {
                         } else {
                             parts
                         }
-                    }).unwrap_or_default(),
+                    }).unwrap_or_else(|| {
+                        // A terminal is named by its program, not by a path.
+                        buffer.terminal.then(|| buffer.name().to_string()).into_iter().collect()
+                    }),
                     "file": buffer.file,
                     "name": buffer.name(),
                     "revision": buffer.revision(),
@@ -6034,7 +6045,7 @@ impl Editor {
         self.buffer_manager
             .get(buffer_index)
             .map(|buffer| {
-                if buffer.directory.is_some() {
+                if buffer.directory.is_some() || buffer.terminal {
                     0
                 } else {
                     GUTTER_SIGN_COLUMN_WIDTH + buffer.len().saturating_add(1).to_string().len()
@@ -6170,6 +6181,9 @@ impl Editor {
             return Ok(Vec::new());
         }
         let viewport_end = (vtop + height).min(line_count);
+        if buffer.terminal {
+            return Ok(self.frozen_terminal_spans(buffer_index, vtop, viewport_end));
+        }
 
         let cached = self.highlight_cache.get(&buffer_index);
         let same_document = cached.is_some_and(|entry| {
@@ -7616,6 +7630,12 @@ impl Editor {
                 | Action::BalanceWindows
                 | Action::MaximizeWindow
                 | Action::TogglePaneZoom
+                | Action::OpenTerminal
+                | Action::RunInTerminal(_)
+                | Action::ToggleTerminal
+                | Action::FreezeTerminal
+                | Action::ResumeTerminal
+                | Action::SendTerminalPrefix
                 | Action::ResizeWindowLeft(_)
                 | Action::ResizeWindowRight(_)
                 | Action::ResizeWindowUp(_)
@@ -9666,6 +9686,7 @@ impl Editor {
     async fn shutdown_services(&mut self, runtime: &mut Runtime) {
         let _shutdown = perf::PerfSpan::start("shutdown:services");
         self.shell_commands.cancel_all();
+        self.terminals.clear();
         // Closing the command channel starts agent shutdown immediately. Its
         // process can exit while we persist state and deactivate plugins.
         let agent_exit = self.agent_manager.agents_mut().detach_for_exit();
@@ -9863,6 +9884,7 @@ impl Editor {
         if self.poll_statusline_git_changes() {
             self.render(buffer)?;
         }
+        self.service_terminals(buffer).await?;
         self.plugin_registry.poll_rpc_lifecycle(runtime).await;
         for event in std::mem::take(&mut self.pending_panel_events) {
             let topic = format!("panel:event:{}", event.panel_id);
@@ -14444,6 +14466,9 @@ impl Editor {
                 self.pending_hover = None;
             }
         }
+        if let Some(handled) = self.terminal_key_event(ev) {
+            return Ok(handled);
+        }
         #[cfg(feature = "helix")]
         {
             self.cancel_unfocused_felix_input();
@@ -14469,6 +14494,13 @@ impl Editor {
                 ..
             })
         ) {
+            if let Event::Mouse(mouse) = ev {
+                if self.focused_terminal().is_some() {
+                    if let Some(handled) = self.terminal_mouse_event(mouse) {
+                        return Ok(handled);
+                    }
+                }
+            }
             return Ok(if self.waiting_key_action.is_some() {
                 None
             } else {
@@ -14596,6 +14628,9 @@ impl Editor {
             }
             if let Some(action) = self.handle_divider_mouse_event(mouse) {
                 return Ok(Some(action));
+            }
+            if let Some(handled) = self.terminal_mouse_event(mouse) {
+                return Ok(handled);
             }
         }
 
@@ -15455,6 +15490,9 @@ impl Editor {
             | Action::TogglePaneZoom
             | Action::TextPanelAnswerStart
             | Action::TextPanelLatestOutput
+            | Action::OpenTerminal
+            | Action::RunInTerminal(_)
+            | Action::ToggleTerminal
             | Action::OnlyWindow => true,
             Action::PluginCommand(command) => runtime.is_some_and(|runtime| {
                 self.plugin_registry
@@ -16337,6 +16375,13 @@ impl Editor {
 
             if cmd == "only" {
                 actions.push(Action::OnlyWindow);
+            }
+
+            if cmd == "terminal" {
+                actions.push(match parsed.file_argument() {
+                    Some(command) => Action::RunInTerminal(command),
+                    None => Action::OpenTerminal,
+                });
             }
 
             if cmd == "panel-layout-reset" {
@@ -18632,6 +18677,14 @@ impl Editor {
                             self.set_legacy_message(Some(format!(
                                 "The following buffers have unwritten changes: {}",
                                 modified_buffers.join(", ")
+                            )));
+                            return Ok(Some((true, false)));
+                        }
+                        let busy = self.busy_terminals();
+                        if !busy.is_empty() {
+                            self.set_legacy_message(Some(format!(
+                                "Still running in a terminal: {} (add ! to quit anyway)",
+                                busy.join(", ")
                             )));
                             return Ok(Some((true, false)));
                         }
@@ -22701,6 +22754,22 @@ impl Editor {
                     self.invalidate_terminal_render_state(buffer);
                     self.render(buffer)?;
                 }
+                Action::OpenTerminal => {
+                    self.open_terminal(None, buffer).await?;
+                }
+                Action::RunInTerminal(command) => {
+                    self.open_terminal(Some(command.clone()), buffer).await?;
+                }
+                Action::ToggleTerminal => {
+                    self.toggle_terminal(buffer, runtime).await?;
+                }
+                Action::FreezeTerminal => {
+                    self.freeze_terminal(buffer, runtime).await?;
+                }
+                Action::ResumeTerminal => {
+                    self.resume_terminal(buffer, runtime).await?;
+                }
+                Action::SendTerminalPrefix => self.send_terminal_prefix(),
                 Action::OnlyWindow => {
                     let panel_ids = self.panel_manager.hide_all_panels();
                     for panel_id in &panel_ids {
@@ -24116,6 +24185,10 @@ impl Editor {
         }
 
         let removed_id = self.current_buffer().id();
+        if !force && self.terminal_is_busy(removed_id) {
+            self.set_legacy_message(Some("Still running (add ! to end it)".to_string()));
+            return self.render(render_buffer);
+        }
         self.resolve_external_file_notification(removed_id);
         self.resolve_buffer_issues(removed_id);
         self.detach_inline_history_buffer(removed_id);
@@ -27421,7 +27494,9 @@ impl Editor {
             DeferredQuit::Ready => {
                 self.deferred_quit = DeferredQuit::None;
                 // A buffer may have changed while the asynchronous save was pending.
-                self.modified_buffers().is_empty() && self.persist_workspace_on_quit()
+                self.modified_buffers().is_empty()
+                    && self.busy_terminals().is_empty()
+                    && self.persist_workspace_on_quit()
             }
             // A save that vanished without reporting back cancels the quit.
             DeferredQuit::AfterSaves(ref waiting)
@@ -27934,12 +28009,12 @@ impl Editor {
                             .map(|directory| directory.path.clone()),
                         // Periodic snapshots flatten the structurally shared Rope on the
                         // writer thread so large open buffers cannot stall input.
-                        contents: if include_disk_contents {
+                        contents: if include_disk_contents && !buffer.terminal {
                             buffer.contents()
                         } else {
                             String::new()
                         },
-                        saved_contents: if include_disk_contents {
+                        saved_contents: if include_disk_contents && !buffer.terminal {
                             buffer
                                 .saved_contents_snapshot()
                                 .map(|contents| contents.to_string())
@@ -28176,7 +28251,12 @@ impl Editor {
         let content_snapshots = self
             .buffer_manager
             .iter()
-            .map(|buffer| (buffer.contents_snapshot(), buffer.saved_contents_snapshot()))
+            .map(|buffer| {
+                if buffer.terminal {
+                    return (ropey::Rope::new(), None);
+                }
+                (buffer.contents_snapshot(), buffer.saved_contents_snapshot())
+            })
             .collect::<Vec<_>>();
         let (mut snapshot, disk_fingerprints) =
             self.durable_session_snapshot(/*include_disk_contents*/ false);

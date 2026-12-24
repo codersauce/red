@@ -279,6 +279,13 @@ color = true
 enabled = true
 delay_ms = 250
 
+[terminal]
+# A focused terminal sends every key to its program except this one, which starts
+# window commands. Press it twice to send it to the program.
+prefix = "Ctrl-w"
+# shell = "/bin/zsh"      # defaults to $SHELL
+scrollback_lines = 10000
+
 # Desktop motion and trails use [revide.cursor]. See crates/revide/README.md.
 # Cursor shape per editor state. Supported values are "default",
 # "blinking_block", "steady_block", "blinking_underscore",
@@ -609,6 +616,7 @@ Esc = { EnterMode = "Normal" }
 "_" = "MaximizeWindow"
 "z" = "TogglePaneZoom"
 "o" = "OnlyWindow"
+"t" = "ToggleTerminal"
 
 [keys.normal." "]
 # Space o opens the Markdown outline, and only while the buffer is Markdown.

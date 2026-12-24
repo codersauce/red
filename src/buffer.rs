@@ -147,6 +147,9 @@ pub struct Buffer {
     /// Whether the buffer has unsaved changes
     pub dirty: bool,
 
+    /// Text copied from a terminal window. It can hold secrets, so it is never saved.
+    pub(crate) terminal: bool,
+
     /// A display label for generated, read-only text. Never a filesystem path.
     preview_name: Option<String>,
 
@@ -210,6 +213,7 @@ impl Buffer {
             dirty_revision: 0,
             dirty: false,
             preview_name: None,
+            terminal: false,
             save_generation: 0,
             pos: (0, 0),
             vtop: 0,

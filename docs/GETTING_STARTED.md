@@ -403,6 +403,39 @@ and never traverses `.git` metadata. It runs in the background without requiring
 - `Space Space` toggles between your two most recently used buffers.
 - `Space n` and `Space p` move through the buffer list in order.
 
+## Terminal windows
+
+Terminals are included in builds made with `cargo build --features terminal`.
+
+`Ctrl-w t` opens a shell in a window, and jumps between it and where you were
+from then on. In Helix mode the key is `Ctrl-w T`. `:terminal {command}` runs one command and keeps its output.
+
+A focused terminal is live: every key goes to the program, except `Ctrl-w`.
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl-w` and a window key | Run that window command, such as `Ctrl-w k` or `Ctrl-w z` |
+| `Ctrl-w Ctrl-w` or `Ctrl-w .` | Send `Ctrl-w` to the program |
+| `Ctrl-w [` | Freeze the output to move through it, search and yank |
+| `i`, `a`, `q` or `Enter` | Return from frozen output to the program |
+| `Ctrl-w :` | Enter Command mode |
+
+The mouse wheel scrolls back, and typing returns to the prompt. Dragging selects
+output. Hold `Shift` to do either when a program uses the mouse itself.
+
+`:q` hides a terminal and leaves its program running. `:bd!` ends it. Red asks for
+`:q!` before quitting while a terminal is running something.
+
+```toml
+[terminal]
+prefix = "Ctrl-w"        # the one key a terminal keeps
+shell = "/bin/zsh"       # defaults to $SHELL
+scrollback_lines = 10000
+```
+
+With Vim keys, bind `ToggleTerminal` to a key with a modifier, such as `"Ctrl-t"`
+under `[keys.normal]`, to jump in and out with a single key.
+
 ## Command mode
 
 Enter Command mode with `:`. By default, `;` repeats the previous character
@@ -426,6 +459,7 @@ search, as in Vim; it can be remapped explicitly in your configuration.
 | `:%!{command}` / `:2,5!{command}` | Filter the whole buffer or selected lines through a command |
 | `:'<,'>!{command}` | Filter the lines from the last Visual selection |
 | `:sp [file]` / `:vs [file]` | Open a horizontal or vertical split |
+| `:terminal [command]` | Open a shell, or run a command, in a [terminal window](#terminal-windows) |
 | `:close` / `:only` | Close the window or keep only the current window |
 | `:wrap` / `:nowrap` | Enable or disable wrapping |
 | `:syntax [language]` / `:syn [language]` / `:ft [language]` | Choose buffer-local syntax; use `auto` to reset or `off` to disable |

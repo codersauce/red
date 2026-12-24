@@ -1,0 +1,1020 @@
+//! Terminal windows.
+//!
+//! A terminal is a generated read-only buffer plus a [`TerminalSession`]. While it is
+//! *live*, its windows draw the emulator's screen and the focused one sends every key
+//! except the prefix to the program. *Freezing* copies the output into the buffer, so
+//! motions, search and yank work on it like on any other text. Focus alone decides
+//! where keys go: there is no terminal mode to enter or leave.
+
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+use super::{render_buffer::RenderBuffer, Action, Editor, FocusTarget, HighlightSpan, Mode};
+use crate::{
+    buffer::{Buffer, BufferId, SyntaxSelection},
+    config::KeyAction,
+    embedded_terminal::{
+        ExitStatus, MouseInput, SpawnOptions, TerminalColors, TerminalCursor, TerminalCursorShape,
+        TerminalSession, Transcript,
+    },
+    log,
+    plugin::Runtime,
+    theme::Style,
+    window::{Window, WindowId, WindowManager},
+};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+};
+
+/// Output can arrive faster than it is worth painting.
+const FRAME_INTERVAL: Duration = Duration::from_millis(15);
+/// A shell that dies this quickly has something to say, so its window stays open.
+const FAILED_START: Duration = Duration::from_secs(1);
+const MAX_NAME_WIDTH: usize = 48;
+const DEFAULT_PREFIX: &str = "Ctrl-w";
+
+const ANSI_THEME_KEYS: [&str; 16] = [
+    "terminal.ansiBlack",
+    "terminal.ansiRed",
+    "terminal.ansiGreen",
+    "terminal.ansiYellow",
+    "terminal.ansiBlue",
+    "terminal.ansiMagenta",
+    "terminal.ansiCyan",
+    "terminal.ansiWhite",
+    "terminal.ansiBrightBlack",
+    "terminal.ansiBrightRed",
+    "terminal.ansiBrightGreen",
+    "terminal.ansiBrightYellow",
+    "terminal.ansiBrightBlue",
+    "terminal.ansiBrightMagenta",
+    "terminal.ansiBrightCyan",
+    "terminal.ansiBrightWhite",
+];
+
+#[derive(Default)]
+pub(super) struct TerminalManager {
+    /// Oldest first; the last one used is what the toggle returns to.
+    panes: Vec<TerminalPane>,
+    /// Where the toggle came from.
+    return_to: Option<FocusTarget>,
+    last_frame: Option<Instant>,
+    frame_owed: bool,
+    /// Terminal that received a mouse press and is owed the rest of the gesture.
+    mouse_owner: Option<BufferId>,
+    /// A press that becomes a selection if the pointer moves.
+    selection_start: Option<MouseEvent>,
+}
+
+struct TerminalPane {
+    buffer_id: BufferId,
+    session: TerminalSession,
+    /// `None` for an interactive shell.
+    command: Option<String>,
+    label: String,
+    started: Instant,
+    cursor: Option<TerminalCursor>,
+    colors: TerminalColors,
+    frozen: Option<Frozen>,
+    exit: Option<Exit>,
+}
+
+struct Frozen {
+    spans: Vec<(std::ops::Range<usize>, Style)>,
+    /// Frozen output wraps where the terminal did. This restores each window's choice.
+    previous_wrap: HashMap<WindowId, bool>,
+}
+
+#[derive(Clone, Copy)]
+struct Exit {
+    status: ExitStatus,
+    /// Keep the output instead of closing the window.
+    keep: bool,
+    announced: bool,
+}
+
+impl TerminalManager {
+    fn pane(&self, id: BufferId) -> Option<&TerminalPane> {
+        self.panes.iter().find(|pane| pane.buffer_id == id)
+    }
+
+    fn pane_mut(&mut self, id: BufferId) -> Option<&mut TerminalPane> {
+        self.panes.iter_mut().find(|pane| pane.buffer_id == id)
+    }
+
+    fn is_live(&self, id: BufferId) -> bool {
+        self.pane(id).is_some_and(|pane| pane.frozen.is_none())
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.panes.clear();
+    }
+}
+
+impl Editor {
+    fn window_terminal(&self, window: &Window) -> Option<BufferId> {
+        self.buffer_manager
+            .get(window.buffer_index)
+            .filter(|buffer| buffer.terminal)
+            .map(Buffer::id)
+    }
+
+    /// The live terminal in the active window, whoever has the keyboard.
+    fn active_live_terminal(&self) -> Option<BufferId> {
+        self.window_terminal(self.window())
+            .filter(|id| self.terminals.is_live(*id))
+    }
+
+    /// Whether keys reach the active window rather than a prompt, dialog or pane.
+    fn active_window_has_keyboard(&self) -> bool {
+        #[cfg(feature = "helix")]
+        if self.felix_prompt().is_some() {
+            return false;
+        }
+        self.keyboard_shortcuts.is_none()
+            && self.substitute_confirmation.is_none()
+            && self.pane_resize_mode.is_none()
+            && !self.has_term()
+            && !self.workspace_manager.is_active()
+            && !self.panel_manager.has_focused_panel()
+            && self
+                .current_dialog
+                .as_ref()
+                .is_none_or(|dialog| dialog.allows_event_passthrough())
+    }
+
+    /// The live terminal that receives keys right now.
+    pub(super) fn focused_terminal(&self) -> Option<BufferId> {
+        self.active_live_terminal()
+            .filter(|_| self.active_window_has_keyboard())
+    }
+
+    /// Routes keys and pastes. `None` leaves the event to the rest of the editor.
+    pub(super) fn terminal_key_event(&mut self, event: &Event) -> Option<Option<KeyAction>> {
+        if self.waiting_key_action.is_some() {
+            // The key after the prefix. A paste cancels it and is typed.
+            if !matches!(event, Event::Paste(_)) {
+                return None;
+            }
+        }
+        let Some(id) = self.focused_terminal() else {
+            return self.frozen_terminal_key(event);
+        };
+        match event {
+            Event::Paste(text) => {
+                self.waiting_key_action = None;
+                self.waiting_command = None;
+                self.clear_keymap_hints();
+                self.terminals.pane_mut(id)?.session.paste(text);
+                Some(None)
+            }
+            Event::Key(key) => {
+                if key.kind == KeyEventKind::Release {
+                    return Some(None);
+                }
+                self.clear_keymap_hints();
+                let name = Self::key_string_for_event(event);
+                let (prefix, _) = self.terminal_prefix();
+                if name.as_deref() == Some(prefix.as_str()) {
+                    return Some(Some(KeyAction::Nested(self.terminal_prefix_keys(&prefix))));
+                }
+                if name.is_some_and(|name| self.toggles_terminal(&name, key)) {
+                    return Some(Some(KeyAction::Single(Action::ToggleTerminal)));
+                }
+                self.terminals.pane_mut(id)?.session.send_key(key);
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+
+    /// In frozen output, the keys that would start typing return to the program.
+    fn frozen_terminal_key(&mut self, event: &Event) -> Option<Option<KeyAction>> {
+        let Event::Key(KeyEvent {
+            code: KeyCode::Char('i' | 'a' | 'I' | 'A' | 'q') | KeyCode::Enter,
+            modifiers: KeyModifiers::NONE | KeyModifiers::SHIFT,
+            kind: KeyEventKind::Press,
+            ..
+        }) = event
+        else {
+            return None;
+        };
+        (self.current_buffer().terminal
+            && self.mode == Mode::Normal
+            && self.active_window_has_keyboard()
+            && !self.is_waiting_for_key_sequence())
+        .then_some(Some(KeyAction::Single(Action::ResumeTerminal)))
+    }
+
+    /// Normal-mode keys of the editing model in use.
+    fn normal_keys(&self) -> &HashMap<String, KeyAction> {
+        #[cfg(feature = "helix")]
+        if self.config.editing_model == crate::config::EditingModel::Helix {
+            return &super::felix::native_keys().normal;
+        }
+        &self.config.keys.normal
+    }
+
+    /// A key bound directly to the toggle works from inside a terminal too, as long
+    /// as it is not a character the program needs.
+    fn toggles_terminal(&self, name: &str, key: &KeyEvent) -> bool {
+        let typed = matches!(key.code, KeyCode::Char(_))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        !typed
+            && matches!(
+                self.normal_keys().get(name),
+                Some(KeyAction::Single(Action::ToggleTerminal))
+            )
+    }
+
+    /// The configured prefix, or the default when it would lock the user in.
+    fn terminal_prefix(&self) -> (String, KeyEvent) {
+        parse_prefix(&self.config.terminal.prefix).unwrap_or_else(|| {
+            (
+                DEFAULT_PREFIX.to_string(),
+                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            )
+        })
+    }
+
+    /// Window commands plus the few keys that only make sense in a terminal.
+    fn terminal_prefix_keys(&self, prefix: &str) -> HashMap<String, KeyAction> {
+        let normal = self.normal_keys();
+        let mut keys = [prefix, DEFAULT_PREFIX]
+            .into_iter()
+            .find_map(|key| match normal.get(key) {
+                Some(KeyAction::Nested(keys)) => Some(keys.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        for (key, action) in [
+            (prefix, Action::SendTerminalPrefix),
+            (".", Action::SendTerminalPrefix),
+            ("[", Action::FreezeTerminal),
+            (":", Action::EnterMode(Mode::Command)),
+        ] {
+            keys.insert(key.to_string(), KeyAction::Single(action));
+        }
+        keys
+    }
+
+    /// Routes the pointer. `None` leaves the event to the rest of the editor.
+    pub(super) fn terminal_mouse_event(&mut self, mouse: &MouseEvent) -> Option<Option<KeyAction>> {
+        let released = matches!(mouse.kind, MouseEventKind::Up(_));
+        let moving = matches!(mouse.kind, MouseEventKind::Drag(_)) || released;
+        // A gesture belongs to the terminal it started in, even outside its window.
+        if moving {
+            if let Some(owner) = self.terminals.mouse_owner {
+                if released {
+                    self.terminals.mouse_owner = None;
+                }
+                if let Some((window, _)) = self.terminal_window(owner) {
+                    self.forward_mouse(owner, &window, mouse);
+                }
+                return Some(None);
+            }
+            if let Some(start) = self.terminals.selection_start.take() {
+                if released {
+                    return Some(None);
+                }
+                return Some(Some(KeyAction::Multiple(vec![
+                    Action::FreezeTerminal,
+                    Action::MousePress {
+                        column: start.column,
+                        row: start.row,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    Action::MouseDrag {
+                        column: mouse.column,
+                        row: mouse.row,
+                        finish: false,
+                    },
+                ])));
+            }
+            return None;
+        }
+
+        let (x, y) = (usize::from(mouse.column), usize::from(mouse.row));
+        let window = self.window_manager.window_at_position(x, y)?.1.clone();
+        let id = self
+            .window_terminal(&window)
+            .filter(|id| self.terminals.is_live(*id))?;
+        let (left, top, width, height) = self.terminal_area(&window);
+        if !(left..left + width).contains(&x) || !(top..top + height).contains(&y) {
+            return None;
+        }
+        // Shift reaches past a program that captures the mouse, as in other terminals.
+        let bypass = mouse.modifiers.contains(KeyModifiers::SHIFT);
+        match mouse.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                if bypass || !self.forward_mouse(id, &window, mouse) {
+                    let lines = isize::try_from(self.config.mouse_scroll_lines.unwrap_or(3))
+                        .unwrap_or(isize::MAX);
+                    let up = mouse.kind == MouseEventKind::ScrollUp;
+                    let session = &mut self.terminals.pane_mut(id)?.session;
+                    session.wheel(if up { -lines } else { lines });
+                }
+                Some(None)
+            }
+            MouseEventKind::Down(button) => {
+                // The click that focuses a terminal is not also a click in its program.
+                let refocused = self.focus_target(&FocusTarget::Window(window.id));
+                if !refocused && !bypass && self.forward_mouse(id, &window, mouse) {
+                    self.terminals.mouse_owner = Some(id);
+                } else if button == crossterm::event::MouseButton::Left {
+                    self.terminals.selection_start = Some(*mouse);
+                }
+                Some(refocused.then_some(KeyAction::Single(Action::Refresh)))
+            }
+            MouseEventKind::Moved => {
+                self.forward_mouse(id, &window, mouse);
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns false if the program did not ask for the mouse.
+    fn forward_mouse(&mut self, id: BufferId, window: &Window, mouse: &MouseEvent) -> bool {
+        let (left, top, width, height) = self.terminal_area(window);
+        let input = match mouse.kind {
+            MouseEventKind::Down(button) => MouseInput::Press(button),
+            MouseEventKind::Up(button) => MouseInput::Release(button),
+            MouseEventKind::Drag(button) => MouseInput::Drag(button),
+            MouseEventKind::Moved => MouseInput::Move,
+            MouseEventKind::ScrollUp => MouseInput::WheelUp,
+            MouseEventKind::ScrollDown => MouseInput::WheelDown,
+            _ => return false,
+        };
+        let within = |at: u16, start: usize, length: usize| {
+            usize::from(at)
+                .saturating_sub(start)
+                .min(length.saturating_sub(1))
+        };
+        let x = within(mouse.column, left, width);
+        let y = within(mouse.row, top, height);
+        self.terminals
+            .pane_mut(id)
+            .is_some_and(|pane| pane.session.mouse(input, mouse.modifiers, x, y))
+    }
+
+    /// Cells of a terminal window as `(left, top, width, height)`. Frozen output uses
+    /// the same area, so nothing moves when a terminal freezes.
+    fn terminal_area(&self, window: &Window) -> (usize, usize, usize, usize) {
+        (
+            window.position.x + self.gutter_width_for_window(window) + 1,
+            window.position.y + self.window_content_top(window),
+            self.window_content_width(window),
+            self.window_content_height(window),
+        )
+    }
+
+    /// A visible window for `id`, preferring the active one, and its position.
+    fn terminal_window(&self, id: BufferId) -> Option<(Window, usize)> {
+        let index = self.preview_buffer_index(id)?;
+        let active = self.window_manager.active_window_id();
+        std::iter::once(active)
+            .chain(0..self.window_manager.window_count())
+            .find_map(|at| {
+                let window = self.window_manager.window_at_index(at)?;
+                (window.buffer_index == index).then(|| (window.clone(), at))
+            })
+    }
+
+    /// Opens a terminal below the active window and focuses it.
+    pub(super) async fn open_terminal(
+        &mut self,
+        command: Option<String>,
+        screen: &mut RenderBuffer,
+    ) -> anyhow::Result<()> {
+        let shell = self
+            .config
+            .terminal
+            .shell
+            .clone()
+            .unwrap_or_else(default_shell);
+        let label = command.clone().unwrap_or_else(|| {
+            std::path::Path::new(&shell)
+                .file_name()
+                .map_or(shell.clone(), |name| name.to_string_lossy().into_owned())
+        });
+        let origin = self.current_focus_target();
+        let mut buffer = Buffer::readonly_text(terminal_name(&label), String::new());
+        buffer.terminal = true;
+        buffer.set_syntax_selection(SyntaxSelection::Off);
+        let buffer_id = buffer.id();
+        self.buffer_manager.push_buffer(buffer);
+        let index = self.buffer_manager.len() - 1;
+        self.panel_manager.focus_editor();
+        if !self.update_window_layout(|windows| windows.split_horizontal(index)) {
+            self.buffer_manager.pop_buffer();
+            self.set_legacy_message(Some("No room for a terminal window".to_string()));
+            return self.render(screen);
+        }
+
+        let (_, _, cols, rows) = self.terminal_area(self.window());
+        let colors = self.terminal_colors();
+        let spawned = TerminalSession::spawn(SpawnOptions {
+            shell,
+            command: command.clone(),
+            cwd: self.statusline_git_cache.working_directory.clone(),
+            cols: u16::try_from(cols).unwrap_or(u16::MAX),
+            rows: u16::try_from(rows).unwrap_or(u16::MAX),
+            scrollback_lines: self.config.terminal.scrollback_lines,
+            colors: colors.clone(),
+        });
+        match spawned {
+            Ok(session) => {
+                self.terminals.panes.push(TerminalPane {
+                    buffer_id,
+                    session,
+                    command,
+                    label,
+                    started: Instant::now(),
+                    cursor: None,
+                    colors,
+                    frozen: None,
+                    exit: None,
+                });
+                self.terminals.return_to = origin;
+                if parse_prefix(&self.config.terminal.prefix).is_none() {
+                    self.set_routine_warning(Some(format!(
+                        "terminal.prefix {:?} is not usable; using {DEFAULT_PREFIX}",
+                        self.config.terminal.prefix
+                    )));
+                }
+            }
+            Err(error) => {
+                self.update_window_layout(WindowManager::close_window);
+                self.drop_hidden_buffer(buffer_id);
+                if let Some(origin) = origin {
+                    self.focus_target(&origin);
+                }
+                self.set_legacy_message(Some(format!("{error:#}")));
+            }
+        }
+        self.render(screen)
+    }
+
+    /// Jumps to the last used terminal, or back to where the last jump started.
+    pub(super) async fn toggle_terminal(
+        &mut self,
+        screen: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        let in_terminal = self.current_buffer().terminal && !self.panel_manager.has_focused_panel();
+        if in_terminal {
+            self.leave_terminal();
+            self.request_diagnostics().await?;
+            return self.render(screen);
+        }
+        let Some(id) = self.terminals.panes.last().map(|pane| pane.buffer_id) else {
+            return self.open_terminal(None, screen).await;
+        };
+        let origin = self.current_focus_target();
+        self.panel_manager.focus_editor();
+        if let Some((window, _)) = self.terminal_window(id) {
+            self.focus_target(&FocusTarget::Window(window.id));
+        } else if let Some(index) = self.preview_buffer_index(id) {
+            if !self.update_window_layout(|windows| windows.split_horizontal(index)) {
+                self.set_current_buffer(screen, index).await?;
+            }
+        }
+        self.terminals.return_to = origin;
+        // Jumping to a terminal means typing in it, even if it was left frozen.
+        self.resume_terminal(screen, runtime).await
+    }
+
+    fn leave_terminal(&mut self) {
+        let is_terminal = |editor: &Self, target: &FocusTarget| match target {
+            FocusTarget::Panel(_) => false,
+            FocusTarget::Window(id) => editor
+                .window_manager
+                .window(*id)
+                .is_none_or(|window| editor.buffer_manager[window.buffer_index].terminal),
+        };
+        if let Some(target) = self.terminals.return_to.take() {
+            if !is_terminal(self, &target) && self.focus_target(&target) {
+                return;
+            }
+        }
+        let other = self
+            .focus_ring()
+            .into_iter()
+            .find(|target| matches!(target, FocusTarget::Window(_)) && !is_terminal(self, target));
+        if let Some(target) = other {
+            self.focus_target(&target);
+            return;
+        }
+        // Only terminals are on screen: show the last file in this window instead.
+        let recent = self
+            .buffer_manager
+            .recent_buffer_ids()
+            .rev()
+            .filter_map(|id| self.preview_buffer_index(id))
+            .chain(0..self.buffer_manager.len())
+            .find(|index| !self.buffer_manager[*index].terminal);
+        if let Some(index) = recent {
+            self.select_buffer(index);
+        }
+    }
+
+    /// Copies the output into the buffer and hands it to normal-mode commands.
+    pub(super) async fn freeze_terminal(
+        &mut self,
+        screen: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        let Some(id) = self.active_live_terminal() else {
+            return Ok(());
+        };
+        if self.mode != Mode::Normal {
+            self.execute_enter_mode(Mode::Normal, screen, runtime)
+                .await?;
+        }
+        let transcript = self
+            .terminals
+            .pane(id)
+            .map(|pane| pane.session.transcript());
+        match transcript {
+            Some(Ok(transcript)) => {
+                self.show_transcript(id, transcript);
+                self.set_legacy_message(Some(
+                    "Output frozen · i returns to the terminal".to_string(),
+                ));
+            }
+            Some(Err(error)) => {
+                self.set_legacy_message(Some(format!("Could not read the terminal: {error}")));
+            }
+            None => {}
+        }
+        self.render(screen)
+    }
+
+    fn show_transcript(&mut self, id: BufferId, transcript: Transcript) {
+        let Some(index) = self.preview_buffer_index(id) else {
+            return;
+        };
+        self.buffer_manager[index].replace_generated_text(&transcript.text);
+        let last = self.buffer_manager[index].last_navigable_line();
+        let (cursor_line, column) = transcript.cursor;
+        let line = cursor_line.min(last);
+        let areas: HashMap<_, _> = self
+            .window_manager
+            .windows()
+            .into_iter()
+            .map(|window| (window.id, self.terminal_area(window).2))
+            .collect();
+        let mut previous_wrap = HashMap::new();
+        for window in self.window_manager.windows_mut() {
+            if window.buffer_index != index {
+                continue;
+            }
+            previous_wrap.insert(window.id, window.wrap);
+            window.wrap = true;
+            window.vleft = 0;
+            window.vtop = transcript.top.0.min(line);
+            window.skipcol = if window.vtop == transcript.top.0 {
+                transcript.top.1 * areas.get(&window.id).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            window.cy = line - window.vtop;
+            window.cx = column;
+        }
+        if let Some(pane) = self.terminals.pane_mut(id) {
+            pane.cursor = None;
+            pane.frozen = Some(Frozen {
+                spans: transcript.spans,
+                previous_wrap,
+            });
+        }
+        self.layout_cache.borrow_mut().clear();
+        if self.current_buffer().id() == id {
+            self.refresh_cursor_goal();
+        }
+    }
+
+    /// Returns a frozen terminal to its program. Closes it if the program is gone.
+    pub(super) async fn resume_terminal(
+        &mut self,
+        screen: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        let id = self.current_buffer().id();
+        if let Some(pane) = self.terminals.pane(id) {
+            if let Some(exit) = pane.exit {
+                if exit.keep {
+                    self.set_legacy_message(Some(format!(
+                        "{} has finished · :q closes its window",
+                        pane.label
+                    )));
+                    return self.render(screen);
+                }
+                return self.close_terminal(id, screen).await;
+            }
+        }
+        if self.mode != Mode::Normal {
+            self.execute_enter_mode(Mode::Normal, screen, runtime)
+                .await?;
+        }
+        let frozen = self
+            .terminals
+            .pane_mut(id)
+            .and_then(|pane| pane.frozen.take());
+        if let Some(frozen) = frozen {
+            self.current_buffer_mut().replace_generated_text("");
+            let index = self.buffer_manager.active_index();
+            for window in self.window_manager.windows_mut() {
+                if let Some(wrap) = frozen.previous_wrap.get(&window.id) {
+                    window.wrap = *wrap;
+                }
+                if window.buffer_index == index {
+                    (window.vtop, window.skipcol) = (0, 0);
+                    (window.cx, window.cy) = (0, 0);
+                }
+            }
+            self.layout_cache.borrow_mut().clear();
+            self.refresh_cursor_goal();
+            self.set_legacy_message(None);
+        }
+        self.render(screen)
+    }
+
+    pub(super) fn send_terminal_prefix(&mut self) {
+        let (_, key) = self.terminal_prefix();
+        if let Some(id) = self.active_live_terminal() {
+            if let Some(pane) = self.terminals.pane_mut(id) {
+                pane.session.send_key(&key);
+            }
+        }
+    }
+
+    /// Feeds output to every terminal and repaints the visible ones.
+    pub(super) async fn service_terminals(
+        &mut self,
+        screen: &mut RenderBuffer,
+    ) -> anyhow::Result<()> {
+        if self.terminals.panes.is_empty() {
+            return Ok(());
+        }
+        self.reconcile_terminals();
+        let focused = self.focused_terminal().filter(|_| self.is_focused);
+        // The most recently focused terminal is the one the toggle returns to.
+        if let Some(at) = focused.and_then(|id| {
+            self.terminals
+                .panes
+                .iter()
+                .position(|pane| pane.buffer_id == id)
+        }) {
+            self.terminals.panes[at..].rotate_left(1);
+        }
+
+        let mut clipboard = None;
+        let mut names = Vec::new();
+        let mut changed = Vec::new();
+        for pane in &mut self.terminals.panes {
+            pane.session
+                .set_focused(focused == Some(pane.buffer_id) && pane.frozen.is_none());
+            let pumped = pane.session.pump();
+            if pumped.title_changed {
+                let title = pane.session.title();
+                let title = if title.is_empty() { &pane.label } else { title };
+                names.push((pane.buffer_id, terminal_name(title)));
+            }
+            if pumped.changed && pane.frozen.is_none() {
+                changed.push(pane.buffer_id);
+            }
+            if let Some(status) = pumped.exited {
+                let failed_start = status.code != 0 && pane.started.elapsed() < FAILED_START;
+                pane.exit = Some(Exit {
+                    status,
+                    keep: pane.command.is_some() || failed_start,
+                    announced: false,
+                });
+            }
+            clipboard = pumped.clipboard.or(clipboard);
+        }
+        if let Some(text) = clipboard {
+            self.write_system_clipboard(&text);
+        }
+        for (id, name) in names {
+            if let Some(index) = self.preview_buffer_index(id) {
+                self.buffer_manager[index].set_display_name(name);
+                self.terminals.frame_owed = true;
+            }
+        }
+        self.terminals.frame_owed |= changed
+            .into_iter()
+            .any(|id| self.terminal_window(id).is_some());
+
+        self.settle_exited_terminals(screen).await?;
+
+        let due = self
+            .terminals
+            .last_frame
+            .is_none_or(|at| at.elapsed() >= FRAME_INTERVAL);
+        if self.terminals.frame_owed && due {
+            self.terminals.frame_owed = false;
+            self.render_editor_windows_frame(screen)?;
+            self.terminals.last_frame = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    /// Forgets terminals whose buffer was deleted, and finished ones nobody can see.
+    fn reconcile_terminals(&mut self) {
+        let ids: Vec<_> = self
+            .terminals
+            .panes
+            .iter()
+            .map(|pane| (pane.buffer_id, pane.exit.is_some_and(|exit| exit.announced)))
+            .collect();
+        for (id, finished) in ids {
+            if finished && self.terminal_window(id).is_none() {
+                self.drop_hidden_buffer(id);
+            }
+            if self.preview_buffer_index(id).is_none() {
+                self.terminals.panes.retain(|pane| pane.buffer_id != id);
+            }
+        }
+    }
+
+    async fn settle_exited_terminals(&mut self, screen: &mut RenderBuffer) -> anyhow::Result<()> {
+        // Closing the window under a prompt would move what the prompt acts on.
+        if self.has_term() || self.current_dialog.is_some() || self.waiting_key_action.is_some() {
+            return Ok(());
+        }
+        let exited: Vec<_> = self
+            .terminals
+            .panes
+            .iter()
+            .filter_map(|pane| Some((pane.buffer_id, pane.frozen.is_some(), pane.exit?)))
+            .filter(|(_, _, exit)| !exit.announced)
+            .collect();
+        for (id, frozen, exit) in exited {
+            if !exit.keep {
+                // Someone is reading the frozen output. Resuming will close it.
+                if !frozen {
+                    self.close_terminal(id, screen).await?;
+                }
+                continue;
+            }
+            self.keep_finished_output(id, frozen, exit.status);
+            self.render(screen)?;
+        }
+        Ok(())
+    }
+
+    fn keep_finished_output(&mut self, id: BufferId, frozen: bool, status: ExitStatus) {
+        let Some(pane) = self.terminals.pane_mut(id) else {
+            return;
+        };
+        if let Some(exit) = &mut pane.exit {
+            exit.announced = true;
+        }
+        let message = match status.code {
+            0 => format!("{} finished", pane.label),
+            code => format!("{} exited with code {code}", pane.label),
+        };
+        if !frozen {
+            match pane.session.transcript() {
+                Ok(transcript) => self.show_transcript(id, transcript),
+                Err(error) => log!("could not keep terminal output: {error}"),
+            }
+        }
+        self.set_legacy_message(Some(message));
+    }
+
+    /// Removes a terminal, its buffer and the splits that show it.
+    async fn close_terminal(
+        &mut self,
+        id: BufferId,
+        screen: &mut RenderBuffer,
+    ) -> anyhow::Result<()> {
+        let was_active = self.current_buffer().id() == id;
+        let active_window = self.window_manager.active_stable_window_id();
+        self.terminals.panes.retain(|pane| pane.buffer_id != id);
+        while let Some((_, at)) = self.terminal_window(id) {
+            self.set_active_window(at);
+            if !self.update_window_layout(WindowManager::close_window) {
+                // The last window stays, showing another buffer.
+                return self.delete_current_buffer(screen, /*force*/ true).await;
+            }
+        }
+        self.drop_hidden_buffer(id);
+        if !was_active {
+            if let Some(at) = active_window.and_then(|id| self.window_manager.window_index(id)) {
+                self.set_active_window(at);
+            }
+        } else if let Some(target) = self.terminals.return_to.take() {
+            self.focus_target(&target);
+        }
+        self.render(screen)
+    }
+
+    /// Terminals that quitting or deleting would interrupt.
+    pub(super) fn busy_terminals(&self) -> Vec<String> {
+        self.terminals
+            .panes
+            .iter()
+            .filter(|pane| pane.exit.is_none() && pane.session.is_busy())
+            .map(|pane| {
+                let title = pane.session.title();
+                if pane.command.is_some() || title.is_empty() {
+                    pane.label.clone()
+                } else {
+                    title.to_string()
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn terminal_is_busy(&self, id: BufferId) -> bool {
+        self.terminals
+            .pane(id)
+            .is_some_and(|pane| pane.exit.is_none() && pane.session.is_busy())
+    }
+
+    /// Draws a live terminal. Returns false for every other window.
+    pub(super) fn render_terminal_window(
+        &mut self,
+        screen: &mut RenderBuffer,
+        window: &Window,
+    ) -> bool {
+        let Some(id) = self
+            .window_terminal(window)
+            .filter(|id| self.terminals.is_live(*id))
+        else {
+            return false;
+        };
+        let (left, top, width, height) = self.terminal_area(window);
+        // One terminal in several windows fits the smallest, as in tmux.
+        let (cols, rows) = self
+            .window_manager
+            .windows()
+            .into_iter()
+            .filter(|other| {
+                other.buffer_index == window.buffer_index
+                    && self.window_manager.is_presented(other.id)
+            })
+            .map(|other| self.terminal_area(other))
+            .fold((width, height), |(cols, rows), (_, _, width, height)| {
+                (cols.min(width), rows.min(height))
+            });
+        let colors = self.terminal_colors();
+        let base = self.theme.style.clone();
+        let blank = " ".repeat(window.inner_width());
+        for y in top..top + height {
+            screen.set_text(window.position.x, y, &blank, &base);
+        }
+        let Some(pane) = self.terminals.pane_mut(id) else {
+            return false;
+        };
+        if pane.colors != colors {
+            pane.session.set_colors(&colors);
+            pane.colors = colors;
+        }
+        let clamp = |size: usize| u16::try_from(size).unwrap_or(u16::MAX);
+        pane.session.resize(clamp(cols), clamp(rows));
+        pane.cursor = pane.session.draw(|x, y, text, style| {
+            if x < width && y < height {
+                let style = Style {
+                    fg: style.fg.or(base.fg),
+                    bg: style.bg.or(base.bg),
+                    ..style.clone()
+                };
+                screen.set_text(left + x, top + y, text, &style);
+            }
+        });
+        true
+    }
+
+    /// Screen position of the program's cursor. The outer `None` means that the active
+    /// window is not a live terminal; the inner one means that the cursor is hidden.
+    pub(super) fn terminal_window_cursor(&self) -> Option<Option<(usize, usize)>> {
+        let pane = self.terminals.pane(self.active_live_terminal()?)?;
+        let (left, top, width, height) = self.terminal_area(self.window());
+        Some(
+            pane.cursor
+                .filter(|cursor| cursor.x < width && cursor.y < height)
+                .map(|cursor| (left + cursor.x, top + cursor.y)),
+        )
+    }
+
+    pub(super) fn terminal_window_cursor_shape(&self) -> Option<TerminalCursorShape> {
+        let pane = self.terminals.pane(self.focused_terminal()?)?;
+        Some(pane.cursor?.shape)
+    }
+
+    /// Colors of frozen output, relative to the start of line `first`.
+    pub(super) fn frozen_terminal_spans(
+        &self,
+        buffer_index: usize,
+        first: usize,
+        end: usize,
+    ) -> Vec<HighlightSpan> {
+        let buffer = &self.buffer_manager[buffer_index];
+        let Some(frozen) = self
+            .terminals
+            .pane(buffer.id())
+            .and_then(|pane| pane.frozen.as_ref())
+        else {
+            return Vec::new();
+        };
+        let start = buffer.line_range_byte_len(0, first);
+        let end = start + buffer.line_range_byte_len(first, end);
+        let from = frozen
+            .spans
+            .partition_point(|(range, _)| range.end <= start);
+        frozen.spans[from..]
+            .iter()
+            .take_while(|(range, _)| range.start < end)
+            .enumerate()
+            .map(|(order, (range, style))| HighlightSpan {
+                start: range.start.saturating_sub(start),
+                end: range.end.min(end) - start,
+                order,
+                priority: range.len(),
+                style: style.clone(),
+            })
+            .collect()
+    }
+
+    fn terminal_colors(&self) -> TerminalColors {
+        TerminalColors {
+            foreground: self.theme.style.fg,
+            background: self.theme.style.bg,
+            ansi: ANSI_THEME_KEYS.map(|key| self.theme.colors.get(key).copied()),
+        }
+    }
+}
+
+impl From<TerminalCursorShape> for crate::config::CursorShape {
+    fn from(shape: TerminalCursorShape) -> Self {
+        match shape {
+            TerminalCursorShape::Block => Self::SteadyBlock,
+            TerminalCursorShape::Bar => Self::SteadyBar,
+            TerminalCursorShape::Underline => Self::SteadyUnderscore,
+        }
+    }
+}
+
+fn terminal_name(title: &str) -> String {
+    let title = crate::unicode_utils::truncate_display_width(title.trim(), MAX_NAME_WIDTH);
+    format!("terminal: {title}")
+}
+
+#[cfg(windows)]
+fn default_shell() -> String {
+    std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+}
+
+#[cfg(not(windows))]
+fn default_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_string())
+}
+
+/// Reads a key written the way keymaps write it, such as `Ctrl-w` or `F12`.
+///
+/// Refuses keys that would make a terminal unusable: characters without a modifier,
+/// Escape, Enter and similar, and `Ctrl-\`, which detaches from a Red session.
+pub(crate) fn parse_prefix(name: &str) -> Option<(String, KeyEvent)> {
+    let mut modifiers = KeyModifiers::NONE;
+    let mut rest = name.trim();
+    while let Some((modifier, key)) = rest.split_once('-').filter(|(_, key)| !key.is_empty()) {
+        modifiers |= match modifier.to_ascii_lowercase().as_str() {
+            "ctrl" => KeyModifiers::CONTROL,
+            "alt" => KeyModifiers::ALT,
+            "super" => KeyModifiers::SUPER,
+            _ => return None,
+        };
+        rest = key;
+    }
+    let mut characters = rest.chars();
+    let code = match (characters.next()?, characters.next()) {
+        (c, None) => KeyCode::Char(c.to_ascii_lowercase()),
+        _ if rest.eq_ignore_ascii_case("space") => KeyCode::Char(' '),
+        ('F' | 'f', Some(_)) => {
+            KeyCode::F(rest[1..].parse().ok().filter(|n| (1..=24).contains(n))?)
+        }
+        _ => return None,
+    };
+    let detaches = modifiers == KeyModifiers::CONTROL && matches!(code, KeyCode::Char('\\' | '4'));
+    if detaches || (modifiers.is_empty() && !matches!(code, KeyCode::F(_))) {
+        return None;
+    }
+    let key = KeyEvent::new(code, modifiers);
+    Some((Editor::key_string_for_event(&Event::Key(key))?, key))
+}
+
+#[cfg(all(test, unix, feature = "terminal"))]
+#[path = "terminal_windows_tests.rs"]
+mod tests;
