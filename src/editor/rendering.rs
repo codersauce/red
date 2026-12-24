@@ -3924,6 +3924,9 @@ impl Editor {
         };
 
         let mut cells = Vec::new();
+        // One set of columns for every row: tabs and wide characters put the same
+        // column at a different character of each row.
+        let block_columns = self.visual_block_columns();
 
         for y in selection.y0..=selection.y1 {
             let (start_x, end_x) = match self.mode {
@@ -3951,14 +3954,12 @@ impl Editor {
             };
             let line = trim_line_ending(&line);
             let tab_width = self.tab_stops_for_buffer_index(window.buffer_index);
-            let start_col = self
-                .config
-                .editing_model
-                .source_column(line, start_x, tab_width);
-            let end_col =
-                self.config
-                    .editing_model
-                    .source_column(line, end_x.saturating_add(1), tab_width);
+            let columns = block_columns.clone().unwrap_or_else(|| {
+                let model = self.config.editing_model;
+                model.source_column(line, start_x, tab_width)
+                    ..model.source_column(line, end_x.saturating_add(1), tab_width)
+            });
+            let (start_col, end_col) = (columns.start, columns.end);
             cells.extend(self.display_col_range_points_in_window(window, y, start_col, end_col));
             if (line.is_empty() && start_x == 0 && end_x == 0)
                 || (self.mode == Mode::Visual && end_x >= grapheme_len(line))

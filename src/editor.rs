@@ -132,7 +132,7 @@ use std::{
 #[cfg(test)]
 use crate::unicode_utils::grapheme_to_column_with_tabs;
 use crate::unicode_utils::{
-    char_prefix, char_slice, char_suffix, char_to_grapheme, display_width, display_width_with_tabs,
+    char_prefix, char_suffix, char_to_grapheme, display_width, display_width_with_tabs,
     grapheme_char_range, grapheme_len, grapheme_to_byte, grapheme_to_char, trim_line_ending,
     truncate_chars,
 };
@@ -28393,25 +28393,7 @@ impl Editor {
                 }
                 Some(text)
             }
-            Mode::VisualBlock => {
-                let mut text = String::new();
-                let min_x = std::cmp::min(x0, x1);
-                let max_x = std::cmp::max(x0, x1);
-
-                for y in y0..=y1 {
-                    if let Some(line) = self.current_buffer().get(y) {
-                        let line = line.trim_end_matches('\n');
-                        let line_len = grapheme_len(line);
-                        if min_x <= line_len {
-                            let start = self.grapheme_to_char_on_line(min_x, y);
-                            let end = self.grapheme_to_char_on_line((max_x + 1).min(line_len), y);
-                            text.push_str(char_slice(line, start, end));
-                        }
-                        text.push('\n');
-                    }
-                }
-                Some(text)
-            }
+            Mode::VisualBlock => self.visual_block_text(),
             Mode::Visual => {
                 let start = TextPosition::new(y0, self.grapheme_to_char_on_line(x0, y0));
                 let end = self.visual_selection_end_position(x1, y1);
@@ -41292,6 +41274,101 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
             .position(|c| c.is_alphabetic())
             .expect("continuation text visible");
         assert_eq!(text_x, content_col + 8, "got:\n{all}");
+    }
+
+    #[tokio::test]
+    async fn visual_block_highlights_the_display_columns_that_it_edits() {
+        // Four-cell tabs and a two-cell character. `#` marks a highlighted cell and `C` the
+        // cursor, which is painted over the highlight.
+        for (original, keys, highlight, edited) in [
+            (
+                "\tword\nabcdefgh\nijklmno\n",
+                "vj",
+                ["####....", "C###....", "........"],
+                "word\nefgh\nijklmno\n",
+            ),
+            (
+                "abcdefgh\n\tword\nijklmno\n",
+                "jvk",
+                ["C###....", "####....", "........"],
+                "efgh\nword\nijklmno\n",
+            ),
+            (
+                "ab\n\tword\nabcdefgh\n",
+                "vjj",
+                ["#.......", "#.......", "C......."],
+                "b\n   word\nbcdefgh\n",
+            ),
+            (
+                "a日cd\nabcdefgh\nijklmno\n",
+                "lvj",
+                [".##.....", ".C#.....", "........"],
+                "acd\nadefgh\nijklmno\n",
+            ),
+        ] {
+            let mut config: Config =
+                toml::from_str(include_str!("../default_config.toml")).unwrap();
+            config.lsp.servers.clear();
+            let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
+            let buffer = Buffer::new(None, original.to_string());
+            let mut editor =
+                Editor::with_size(lsp, 40, 8, config, Theme::default(), vec![buffer]).unwrap();
+            editor.test_disable_terminal_output();
+            for key in keys.chars() {
+                let modifiers = if key == 'v' {
+                    KeyModifiers::CONTROL
+                } else {
+                    KeyModifiers::NONE
+                };
+                let event = Event::Key(KeyEvent::new(KeyCode::Char(key), modifiers));
+                editor.test_execute_event(event).await.unwrap();
+            }
+
+            let start = editor.plugin_viewport_layout_payload()["content_start"]
+                .as_u64()
+                .unwrap() as usize;
+            let selection = editor
+                .theme
+                .selected_style(
+                    &editor.theme.style,
+                    &editor.theme.editor_selection_style(),
+                    crate::theme::SelectionForegroundPriority::Selection,
+                )
+                .bg;
+            let cursor = editor.render_cursor_position();
+            for (y, expected) in highlight.into_iter().enumerate() {
+                let row: String = (start..start + expected.len())
+                    .map(|x| {
+                        if cursor == Some((x, y)) {
+                            'C'
+                        } else if editor.test_render_cell_bg(x, y).unwrap() == selection {
+                            '#'
+                        } else {
+                            '.'
+                        }
+                    })
+                    .collect();
+                assert_eq!(row, expected, "row {y} of {original:?} after {keys}");
+            }
+
+            for (key, expected) in [('d', edited), ('u', original)] {
+                let event = Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+                editor.test_execute_event(event).await.unwrap();
+                assert_eq!(editor.current_buffer().contents(), expected, "{keys}{key}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn visual_block_text_follows_the_display_columns() {
+        let mut editor = test_editor(40, 8);
+        *editor.current_buffer_mut() = Buffer::new(None, "\tword\nabcdefgh\n".to_string());
+        editor.mode = Mode::VisualBlock;
+        editor.selection_start = Some(Point::new(0, 0));
+        editor.window_mut().cy = 1;
+        editor.update_selection();
+
+        assert_eq!(editor.selected_text().as_deref(), Some("\t\nabcd\n"));
     }
 
     #[test]
