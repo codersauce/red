@@ -4590,7 +4590,7 @@ impl Editor {
                     return false;
                 }
                 self.panel_manager.focus_text_panel_composer(id)
-                    || self.panel_manager.focus_panel(id)
+                    || self.panel_manager.focus_panel(id, usize::from(self.size.0))
             }
             FocusTarget::Window(id) => {
                 let had_focused_panel = self.panel_manager.has_focused_panel();
@@ -11470,11 +11470,13 @@ impl Editor {
                     }
                 }
                 PluginRequest::FocusPanel { id } => {
-                    self.panel_manager.focus_panel(&id);
+                    self.panel_manager
+                        .focus_panel(&id, usize::from(self.size.0));
                     needs_render = true;
                 }
                 PluginRequest::RestorePanelFocus { id } => {
-                    self.panel_manager.restore_panel_focus(&id);
+                    self.panel_manager
+                        .restore_panel_focus(&id, usize::from(self.size.0));
                     needs_render = true;
                 }
                 PluginRequest::FocusEditor => {
@@ -24556,7 +24558,10 @@ impl Editor {
     ) -> std::result::Result<Value, plugin::rpc::RpcErrorObject> {
         let host_id =
             self.rpc_text_panel_host_id(owner, plugin::rpc::TEXT_PANEL_FOCUS_METHOD, &params.id)?;
-        if !self.panel_manager.focus_panel(&host_id) {
+        if !self
+            .panel_manager
+            .focus_panel(&host_id, usize::from(self.size.0))
+        {
             return Err(Self::rpc_text_panel_unavailable(&params.id));
         }
         self.finish_rpc_text_panel_change(render_buffer)
@@ -31054,7 +31059,7 @@ impl Editor {
 
     #[doc(hidden)]
     pub fn test_focus_panel(&mut self, id: &str) -> bool {
-        self.panel_manager.focus_panel(id)
+        self.panel_manager.focus_panel(id, usize::from(self.size.0))
     }
 
     #[doc(hidden)]
@@ -49792,7 +49797,7 @@ while True:
                 header_actions: Vec::new(),
             },
         );
-        assert!(editor.panel_manager.focus_panel("tree"));
+        assert!(editor.panel_manager.focus_panel("tree", 80));
         let mut render_buffer = RenderBuffer::new(40, 10, &Style::default());
 
         editor
@@ -49847,7 +49852,7 @@ while True:
             22,
             80,
         );
-        assert!(editor.panel_manager.focus_panel("agent-conversation"));
+        assert!(editor.panel_manager.focus_panel("agent-conversation", 80));
         for key in [
             KeyCode::Char('g'),
             KeyCode::Char('v'),
@@ -50149,7 +50154,7 @@ require("red").command {
             },
         );
         editor.apply_panel_layout();
-        assert!(editor.panel_manager.focus_panel("tree"));
+        assert!(editor.panel_manager.focus_panel("tree", 80));
         editor.render(&mut render_buffer).unwrap();
 
         assert_eq!(editor.render_cursor_position(), None);
@@ -50958,7 +50963,7 @@ end }
         editor
             .panel_manager
             .create_panel("neotree".into(), plugin::PanelConfig::default());
-        editor.panel_manager.focus_panel("neotree");
+        editor.panel_manager.focus_panel("neotree", 80);
         editor
             .process_editor_event(
                 Event::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)),

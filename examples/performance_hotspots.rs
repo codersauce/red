@@ -837,7 +837,7 @@ fn benchmark_text_panel() -> Result<serde_json::Value> {
         120,
     );
     anyhow::ensure!(
-        panels.focus_panel("agent"),
+        panels.focus_panel("agent", 120),
         "could not focus benchmark panel"
     );
     anyhow::ensure!(
