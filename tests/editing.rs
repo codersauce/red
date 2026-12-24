@@ -3090,6 +3090,39 @@ async fn substitute_does_not_match_the_carriage_return_in_crlf_buffers() {
 }
 
 #[tokio::test]
+async fn normal_mode_edits_stop_before_a_carriage_return() {
+    // An ASCII buffer measures lines without decoding them, so check both paths.
+    for (first, last) in [("ab", "ef"), ("áb", "éf")] {
+        for (keys, edited, column) in [
+            ("j$", "cd", 1),
+            ("j$x", "c", 0),
+            ("jllx", "c", 0),
+            ("j$X", "d", 0),
+            ("j$~", "cD", 1),
+            ("j$rZ", "cZ", 1),
+            ("j$i!", "c!d", 2),
+        ] {
+            let original = format!("{first}\r\ncd\r\n{last}\r\n");
+            let mut harness =
+                EditorHarness::with_config(Buffer::new(None, original), default_key_config());
+
+            type_normal_keys(&mut harness, keys).await;
+
+            assert_eq!(
+                harness.buffer_contents(),
+                format!("{first}\r\n{edited}\r\n{last}\r\n"),
+                "text after {keys}"
+            );
+            assert_eq!(
+                harness.cursor_position(),
+                (column, 1),
+                "cursor after {keys}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn substitute_preserves_unicode_marks_across_undo_and_redo() {
     let source = "😀 value one\r\n😀 value two\r\n😀 value three\r\n";
     let replacement = "longer_value";

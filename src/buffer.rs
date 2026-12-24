@@ -931,9 +931,7 @@ impl Buffer {
 
     pub(crate) fn byte_column(&self, line: usize, grapheme: usize) -> usize {
         self.get(line)
-            .map(|text| {
-                crate::unicode_utils::grapheme_to_byte(text.trim_end_matches('\n'), grapheme)
-            })
+            .map(|text| crate::unicode_utils::grapheme_to_byte(trim_line_ending(&text), grapheme))
             .unwrap_or_default()
     }
 

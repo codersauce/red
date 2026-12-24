@@ -905,6 +905,17 @@ fn decode_substitute_replacement(input: &str) -> String {
     decoded
 }
 
+/// Characters of a rope line without its line ending, as [`trim_line_ending`] cuts it.
+fn line_text_len(line: ropey::RopeSlice<'_>) -> usize {
+    let mut length = line.len_chars();
+    for ending in ['\n', '\r'] {
+        if length > 0 && line.char(length - 1) == ending {
+            length -= 1;
+        }
+    }
+    length
+}
+
 fn substitute_replacement_with_line_ending<'a>(
     replacement: &'a str,
     line_ending: &str,
@@ -5456,7 +5467,7 @@ impl Editor {
     ) -> Option<(usize, usize)> {
         let line = self.buffer_manager.get(window.buffer_index)?.get(buf_y)?;
         let display_col = self.config.editing_model.source_column(
-            line.trim_end_matches('\n'),
+            trim_line_ending(&line),
             buf_x,
             self.tab_stops_for_buffer_index(window.buffer_index),
         );
@@ -5917,16 +5928,12 @@ impl Editor {
             let contents = buffer.contents_snapshot();
             return contents
                 .get_line(y)
-                .map(|line| {
-                    let length = line.len_chars();
-                    let newline = line.get_char(length.saturating_sub(1)) == Some('\n');
-                    x.min(length.saturating_sub(usize::from(newline)))
-                })
+                .map(|line| x.min(line_text_len(line)))
                 .unwrap_or(x);
         }
         buffer
             .get(y)
-            .map(|line| grapheme_to_char(line.trim_end_matches('\n'), x))
+            .map(|line| grapheme_to_char(trim_line_ending(&line), x))
             .unwrap_or(x)
     }
 
@@ -5937,7 +5944,7 @@ impl Editor {
         }
         buffer
             .get(y)
-            .map(|line| char_to_grapheme(line.trim_end_matches('\n'), x))
+            .map(|line| char_to_grapheme(trim_line_ending(&line), x))
             .unwrap_or(x)
     }
 
@@ -5948,9 +5955,7 @@ impl Editor {
             let Some(line) = contents.get_line(y) else {
                 return x;
             };
-            let length = line.len_chars();
-            let newline = line.get_char(length.saturating_sub(1)) == Some('\n');
-            let length = length.saturating_sub(usize::from(newline));
+            let length = line_text_len(line);
             return if x > 0 && x < length && line.get_char(x).is_some_and(char::is_whitespace) {
                 x - 1
             } else {
@@ -5960,7 +5965,7 @@ impl Editor {
         let Some(line) = buffer.get(y) else {
             return x;
         };
-        let line = line.trim_end_matches('\n');
+        let line = trim_line_ending(&line);
         if x > 0
             && line
                 .graphemes(true)
@@ -5977,7 +5982,7 @@ impl Editor {
     #[allow(dead_code)]
     fn line_display_width(&self) -> usize {
         if let Some(line) = self.viewport_line(self.window().cy) {
-            let line = line.trim_end_matches('\n');
+            let line = trim_line_ending(&line);
             return self
                 .config
                 .editing_model
@@ -5990,17 +5995,10 @@ impl Editor {
         let buffer = self.current_buffer();
         if buffer.is_ascii() {
             let contents = buffer.contents_snapshot();
-            return contents
-                .get_line(n)
-                .map(|line| {
-                    let length = line.len_chars();
-                    let newline = line.get_char(length.saturating_sub(1)) == Some('\n');
-                    length.saturating_sub(usize::from(newline))
-                })
-                .unwrap_or_default();
+            return contents.get_line(n).map(line_text_len).unwrap_or_default();
         }
         if let Some(line) = buffer.get(n) {
-            let line = line.trim_end_matches('\n');
+            let line = trim_line_ending(&line);
             return grapheme_len(line);
         }
         0
@@ -6352,7 +6350,7 @@ impl Editor {
             + self
                 .config
                 .editing_model
-                .source_width(line.trim_end_matches('\n'), self.active_tab_stops())
+                .source_width(trim_line_ending(&line), self.active_tab_stops())
             + 5;
 
         // otherwise, clear the line
@@ -7430,7 +7428,7 @@ impl Editor {
 
     fn move_to_display_col_on_current_line(&mut self, display_col: usize) {
         if let Some(line) = self.current_line_contents() {
-            let line = line.trim_end_matches('\n');
+            let line = trim_line_ending(&line);
             self.window_mut().cx =
                 self.grapheme_for_cursor_goal(line, CursorGoal::DisplayCol(display_col));
         }
@@ -7461,8 +7459,7 @@ impl Editor {
     fn move_to_screen_line_first_non_blank(&mut self) {
         if !self.window().wrap {
             if let Some(line) = self.current_line_contents() {
-                self.window_mut().cx = line
-                    .trim_end_matches('\n')
+                self.window_mut().cx = trim_line_ending(&line)
                     .graphemes(true)
                     .position(|grapheme| !grapheme.chars().all(char::is_whitespace))
                     .unwrap_or(0);
@@ -7476,7 +7473,7 @@ impl Editor {
         let Some(line) = self.current_line_contents() else {
             return;
         };
-        let line = line.trim_end_matches('\n');
+        let line = trim_line_ending(&line);
         let target = line
             .graphemes(true)
             .enumerate()
@@ -7543,7 +7540,7 @@ impl Editor {
                 .and_then(|buffer| buffer.get(buffer_y))
                 .map(|line| {
                     self.config.editing_model.source_column(
-                        line.trim_end_matches('\n'),
+                        trim_line_ending(&line),
                         window.cx,
                         tab_width,
                     )
@@ -8399,7 +8396,7 @@ impl Editor {
         let anchor = buffer
             .get(range.start.line)
             .and_then(|line| {
-                let grapheme = char_to_grapheme(line.trim_end_matches('\n'), range.start.character);
+                let grapheme = char_to_grapheme(trim_line_ending(&line), range.start.character);
                 self.buffer_to_window_coords(window, grapheme, range.start.line)
             })
             .map(|(x, y)| {
@@ -10627,7 +10624,7 @@ impl Editor {
                 }
                 PluginRequest::GetCursorDisplayColumn { request_id } => {
                     let display_col = if let Some(line) = self.current_line_contents() {
-                        let line = line.trim_end_matches('\n');
+                        let line = trim_line_ending(&line);
                         self.config.editing_model.source_column(
                             line,
                             self.window().cx,
@@ -10671,7 +10668,7 @@ impl Editor {
                 PluginRequest::SetCursorDisplayColumn { column, y } => {
                     // Convert display column to character index
                     if let Some(line) = self.viewport_line(y.saturating_sub(self.window().vtop)) {
-                        let line = line.trim_end_matches('\n');
+                        let line = trim_line_ending(&line);
                         self.window_mut().cx = self.config.editing_model.source_grapheme(
                             line,
                             column,
@@ -11267,7 +11264,7 @@ impl Editor {
                 }
                 PluginRequest::CharIndexToDisplayColumn { request_id, x, y } => {
                     let display_col = if let Some(line) = self.current_buffer().get(y) {
-                        let line = line.trim_end_matches('\n');
+                        let line = trim_line_ending(&line);
                         crate::unicode_utils::char_to_column(line, x)
                     } else {
                         x
@@ -11282,7 +11279,7 @@ impl Editor {
                     y,
                 } => {
                     let char_index = if let Some(line) = self.current_buffer().get(y) {
-                        let line = line.trim_end_matches('\n');
+                        let line = trim_line_ending(&line);
                         crate::unicode_utils::column_to_char(line, column)
                     } else {
                         column
@@ -17625,17 +17622,7 @@ impl Editor {
 
     fn line_character_len(&self, line: usize) -> usize {
         let contents = self.current_buffer().contents_snapshot();
-        let Some(line) = contents.get_line(line) else {
-            return 0;
-        };
-        let mut length = line.len_chars();
-        if line.get_char(length.saturating_sub(1)) == Some('\n') {
-            length -= 1;
-        }
-        if line.get_char(length.saturating_sub(1)) == Some('\r') {
-            length -= 1;
-        }
-        length
+        contents.get_line(line).map_or(0, line_text_len)
     }
 
     fn line_end_motion_range(&self, count: u16) -> TextRange {
@@ -17878,7 +17865,7 @@ impl Editor {
     fn word_under_cursor(&self) -> Option<String> {
         let line_index = self.buffer_line();
         let line = self.current_buffer().get(line_index)?;
-        let line = line.trim_end_matches('\n');
+        let line = trim_line_ending(&line);
         let chars = line.chars().collect::<Vec<_>>();
         if chars.is_empty() {
             return None;
@@ -18686,8 +18673,7 @@ impl Editor {
             }
             Action::MoveToFirstLineChar => {
                 if let Some(line) = self.current_line_contents() {
-                    self.window_mut().cx = line
-                        .trim_end_matches('\n')
+                    self.window_mut().cx = trim_line_ending(&line)
                         .graphemes(true)
                         .position(|g| !g.chars().all(char::is_whitespace))
                         .unwrap_or(0);
@@ -18695,7 +18681,7 @@ impl Editor {
             }
             Action::MoveToLastLineChar => {
                 if let Some(line) = self.current_line_contents() {
-                    let line = line.trim_end_matches('\n');
+                    let line = trim_line_ending(&line);
                     let trailing = line
                         .graphemes(true)
                         .rev()
@@ -19258,7 +19244,7 @@ impl Editor {
                 let line = self.buffer_line();
 
                 let deleted = self.current_buffer().get(line).and_then(|line_content| {
-                    let line_content = line_content.trim_end_matches('\n');
+                    let line_content = trim_line_ending(&line_content);
                     line_content
                         .graphemes(true)
                         .nth(cx)
@@ -19870,7 +19856,7 @@ impl Editor {
 
                 if self.window().cx > 0 {
                     if let Some(line) = self.current_line_contents() {
-                        let line = line.trim_end_matches('\n');
+                        let line = trim_line_ending(&line);
                         let cursor = grapheme_to_char(line, self.window().cx);
                         let prefix = char_prefix(line, cursor);
                         let text = prefix.trim_end_matches([' ', '\t']);
@@ -19929,7 +19915,7 @@ impl Editor {
                 } else if self.buffer_line() > 0 {
                     let line_num = self.buffer_line();
                     let previous_line = self.current_buffer().get(line_num - 1).unwrap_or_default();
-                    let previous_line = previous_line.trim_end_matches('\n');
+                    let previous_line = trim_line_ending(&previous_line);
                     let previous_char_len = previous_line.chars().count();
                     let previous_grapheme_len = grapheme_len(previous_line);
 
@@ -20682,7 +20668,7 @@ impl Editor {
                         .current_buffer()
                         .get(target_line)
                         .map(|line| {
-                            let line = line.trim_end_matches('\n');
+                            let line = trim_line_ending(&line);
                             match location.column_encoding {
                                 plugin::LocationColumnEncoding::Utf8Byte => {
                                     crate::unicode_utils::byte_to_grapheme(line, location.column)
@@ -23531,7 +23517,7 @@ impl Editor {
 
                         for y in y0..=y1 {
                             if let Some(line) = self.current_buffer().get(y) {
-                                let line = line.trim_end_matches('\n');
+                                let line = trim_line_ending(&line);
                                 let line_len = grapheme_len(line);
                                 if min_x >= line_len {
                                     continue;
@@ -23839,7 +23825,7 @@ impl Editor {
             }
 
             let current_line = self.current_buffer().get(y).unwrap_or_default();
-            let current_line = current_line.trim_end_matches('\n');
+            let current_line = trim_line_ending(&current_line);
             let mut new_line = current_line.to_string();
 
             // Extend the line with spaces if needed
@@ -27082,8 +27068,7 @@ impl Editor {
 
     fn move_to_first_non_blank_on_current_line(&mut self) {
         if let Some(line) = self.current_line_contents() {
-            self.window_mut().cx = line
-                .trim_end_matches('\n')
+            self.window_mut().cx = trim_line_ending(&line)
                 .graphemes(true)
                 .position(|grapheme| !grapheme.chars().all(char::is_whitespace))
                 .unwrap_or(0);
@@ -28503,7 +28488,7 @@ impl Editor {
 
         let buffer_line = self.buffer_line();
         let line = self.current_line_contents().unwrap_or_default();
-        let line = line.trim_end_matches('\n');
+        let line = trim_line_ending(&line);
         let display_col = self.config.editing_model.source_column(
             line,
             self.window().cx,
@@ -29990,11 +29975,7 @@ impl BufferStateSnapshot {
         let cursor_y = self.cursor.y.min(buffer.last_navigable_line());
         let cursor_x = buffer
             .get(cursor_y)
-            .map(|line| {
-                self.cursor
-                    .x
-                    .min(line.trim_end_matches('\n').chars().count())
-            })
+            .map(|line| self.cursor.x.min(trim_line_ending(&line).chars().count()))
             .unwrap_or(0);
         buffer.vtop = viewport_top;
         buffer.pos = (cursor_x, cursor_y.saturating_sub(viewport_top));
@@ -41536,12 +41517,12 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
                     let source = editor.current_buffer().get(line);
                     let expected_reverse = source
                         .as_deref()
-                        .map(|text| char_to_grapheme(text.trim_end_matches('\n'), column))
+                        .map(|text| char_to_grapheme(trim_line_ending(text), column))
                         .unwrap_or(column);
                     let expected_search = source
                         .as_deref()
                         .map(|text| {
-                            let text = text.trim_end_matches('\n');
+                            let text = trim_line_ending(text);
                             if column > 0
                                 && text.graphemes(true).nth(column).is_some_and(|grapheme| {
                                     grapheme.chars().all(char::is_whitespace)
@@ -41584,7 +41565,7 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
                 let expected = editor
                     .current_buffer()
                     .get(line)
-                    .map(|text| grapheme_len(text.trim_end_matches('\n')))
+                    .map(|text| grapheme_len(trim_line_ending(&text)))
                     .unwrap_or_default();
                 assert_eq!(
                     editor.benchmark_line_boundary(line, /*last_cell*/ false),
@@ -41644,7 +41625,7 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
                         .unwrap_or(column);
                     let character = source
                         .as_deref()
-                        .map(|text| grapheme_to_char(text.trim_end_matches('\n'), column))
+                        .map(|text| grapheme_to_char(trim_line_ending(text), column))
                         .unwrap_or(column);
                     let expected_lsp = source
                         .as_deref()
@@ -41703,7 +41684,7 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
                     editor.test_set_viewport_cursor(line, column, /*cy*/ 0);
                     let character = source
                         .as_deref()
-                        .map(|text| grapheme_to_char(text.trim_end_matches('\n'), column))
+                        .map(|text| grapheme_to_char(trim_line_ending(text), column))
                         .unwrap_or(column);
                     let expected_symbol = source
                         .as_deref()
@@ -41787,7 +41768,7 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
                     editor.test_set_viewport_cursor(line, column, /*cy*/ 0);
                     let end_character = source
                         .as_deref()
-                        .map(|text| grapheme_to_char(text.trim_end_matches('\n'), column))
+                        .map(|text| grapheme_to_char(trim_line_ending(text), column))
                         .unwrap_or(column);
                     for first_non_blank in [false, true] {
                         let start_character = if first_non_blank {
