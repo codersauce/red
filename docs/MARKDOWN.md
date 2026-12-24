@@ -184,9 +184,14 @@ answer:
 | Anything else | `[image: alt (path)]` |
 
 Inside Herdr or Zellij 0.45+, images reach a capable outer terminal directly.
-In tmux they need passthrough (`set -g allow-passthrough on`) and an outer
-terminal with Kitty graphics; otherwise Red uses block characters. GNU screen
-always gets block characters.
+In tmux, Kitty and Ghostty show images if you allow passthrough
+(`set -g allow-passthrough on`) and true color. Without passthrough, and in other
+terminals, Red uses block characters. With `set -g focus-events on`, images also
+come back after you switch tmux windows while Red draws. Over a slow connection,
+tmux can drop an image with `on`, and its place stays empty until Red gets the
+focus again. `set -g allow-passthrough all` avoids that, but also lets programs in
+hidden windows send sequences to your terminal. GNU screen always gets block
+characters.
 A session started with `--detach` never shows full-resolution images. Red uses
 block characters there, or the label if it can't tell that the terminal has
 enough colors.

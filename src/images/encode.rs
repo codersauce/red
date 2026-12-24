@@ -7,6 +7,8 @@
 use base64::Engine as _;
 use image::ImageEncoder as _;
 
+use crate::color::Color;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KittySourceRect {
     pub x: u32,
@@ -71,6 +73,70 @@ pub(crate) fn kitty_place(
     }
     control.push_str(&format!(",c={cols},r={rows},q=2,z=-1"));
     format!("\u{1b}_G{control}\u{1b}\\")
+}
+
+/// Prepares an image that text cells show, wherever they end up on the screen.
+/// See [`placeholder`].
+pub(crate) fn kitty_place_in_text(id: u32, cols: u16, rows: u16) -> String {
+    format!("\u{1b}_Ga=p,U=1,i={id},c={cols},r={rows},q=2\u{1b}\\")
+}
+
+/// The text of the cell that shows one cell of an image. The marks above the
+/// character name the row and the column, its color names the image.
+pub(crate) fn placeholder(row: u16, col: u16) -> Option<String> {
+    Some(String::from_iter([
+        '\u{10EEEE}',
+        position_mark(row)?,
+        position_mark(col)?,
+    ]))
+}
+
+/// A cell that continues the image cell to its left. Red draws with line wrapping off,
+/// and tmux then puts marks in the last column on the cell before it.
+pub(crate) const NEXT_PLACEHOLDER: &str = "\u{10EEEE}";
+
+pub(crate) fn placeholder_color(id: u32) -> Color {
+    let [_, r, g, b] = id.to_be_bytes();
+    Color::Rgb { r, g, b }
+}
+
+/// The combining marks that stand for 0, 1, 2 and so on in the Kitty protocol.
+#[rustfmt::skip]
+const POSITION_MARKS: &[(u32, u32)] = &[
+    (0x0305, 0x0305), (0x030d, 0x030d), (0x030e, 0x030e), (0x0310, 0x0310),
+    (0x0312, 0x0312), (0x033d, 0x033f), (0x0346, 0x0346), (0x034a, 0x034c),
+    (0x0350, 0x0352), (0x0357, 0x0357), (0x035b, 0x035b), (0x0363, 0x036f),
+    (0x0483, 0x0487), (0x0592, 0x0595), (0x0597, 0x0599), (0x059c, 0x05a1),
+    (0x05a8, 0x05a9), (0x05ab, 0x05ac), (0x05af, 0x05af), (0x05c4, 0x05c4),
+    (0x0610, 0x0617), (0x0657, 0x065b), (0x065d, 0x065e), (0x06d6, 0x06dc),
+    (0x06df, 0x06e2), (0x06e4, 0x06e4), (0x06e7, 0x06e8), (0x06eb, 0x06ec),
+    (0x0730, 0x0730), (0x0732, 0x0733), (0x0735, 0x0736), (0x073a, 0x073a),
+    (0x073d, 0x073d), (0x073f, 0x0741), (0x0743, 0x0743), (0x0745, 0x0745),
+    (0x0747, 0x0747), (0x0749, 0x074a), (0x07eb, 0x07f1), (0x07f3, 0x07f3),
+    (0x0816, 0x0819), (0x081b, 0x0823), (0x0825, 0x0827), (0x0829, 0x082d),
+    (0x0951, 0x0951), (0x0953, 0x0954), (0x0f82, 0x0f83), (0x0f86, 0x0f87),
+    (0x135d, 0x135f), (0x17dd, 0x17dd), (0x193a, 0x193a), (0x1a17, 0x1a17),
+    (0x1a75, 0x1a7c), (0x1b6b, 0x1b6b), (0x1b6d, 0x1b73), (0x1cd0, 0x1cd2),
+    (0x1cda, 0x1cdb), (0x1ce0, 0x1ce0), (0x1dc0, 0x1dc1), (0x1dc3, 0x1dc9),
+    (0x1dcb, 0x1dcc), (0x1dd1, 0x1de6), (0x1dfe, 0x1dfe), (0x20d0, 0x20d1),
+    (0x20d4, 0x20d7), (0x20db, 0x20dc), (0x20e1, 0x20e1), (0x20e7, 0x20e7),
+    (0x20e9, 0x20e9), (0x20f0, 0x20f0), (0x2cef, 0x2cf1), (0x2de0, 0x2dff),
+    (0xa66f, 0xa66f), (0xa67c, 0xa67d), (0xa6f0, 0xa6f1), (0xa8e0, 0xa8f1),
+    (0xaab0, 0xaab0), (0xaab2, 0xaab3), (0xaab7, 0xaab8), (0xaabe, 0xaabf),
+    (0xaac1, 0xaac1), (0xfe20, 0xfe26), (0x10a0f, 0x10a0f), (0x10a38, 0x10a38),
+    (0x1d185, 0x1d189), (0x1d1aa, 0x1d1ad), (0x1d242, 0x1d244),
+];
+
+fn position_mark(index: u16) -> Option<char> {
+    let mut left = u32::from(index);
+    for (first, last) in POSITION_MARKS {
+        let count = last - first + 1;
+        if left < count {
+            return char::from_u32(first + left);
+        }
+        left -= count;
+    }
+    None
 }
 
 /// Splits a transmission into the chunks the protocol allows. Every chunk asks
@@ -261,6 +327,22 @@ mod tests {
             heights.push(source.h);
         }
         assert!(heights.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
+    fn every_cell_of_an_image_has_its_own_text_of_one_cell() {
+        let marks: Vec<_> = (0..u16::MAX).map_while(position_mark).collect();
+        assert_eq!(marks.len(), 297);
+        assert_eq!(marks[..3], ['\u{305}', '\u{30d}', '\u{30e}']);
+        assert_eq!(marks[296], '\u{1d244}');
+        for (index, mark) in marks.iter().enumerate() {
+            assert!(!marks[..index].contains(mark));
+            let text = placeholder(index as u16, 0).unwrap();
+            assert_eq!(crate::unicode_utils::display_width(&text), 1);
+        }
+        assert_eq!(placeholder(297, 0), None);
+        let color = Color::Rgb { r: 1, g: 2, b: 3 };
+        assert_eq!(placeholder_color(0x0001_0203), color);
     }
 
     #[test]

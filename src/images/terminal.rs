@@ -131,6 +131,13 @@ impl TerminalGraphics {
         }
     }
 
+    /// Whether Kitty images are shown by text cells. tmux moves, clips and
+    /// covers those like any text, while a sequence that it passes through
+    /// draws wherever its cursor happens to be.
+    pub(crate) fn images_in_text(&self) -> bool {
+        self.output == ImageOutput::Terminal && self.detection.in_tmux()
+    }
+
     /// The number before that of the first Kitty image. Programs that share a
     /// terminal also share its image numbers, so there each starts elsewhere.
     pub(crate) fn image_ids_after(&self) -> u32 {
