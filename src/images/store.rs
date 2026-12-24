@@ -30,8 +30,8 @@ const TOO_LARGE: &str = "too large";
 pub(crate) enum ImageSource {
     /// A local file, by absolute path.
     File(PathBuf),
-    /// An encoded image that has no file, such as one an agent made.
-    #[allow(dead_code)] // Images in the conversation are the first caller.
+    /// An encoded image that has no file, such as a drawn diagram.
+    #[allow(dead_code)] // Nothing draws one yet.
     Bytes(ImageBytes),
     /// A download. Only Markdown buffers fetch images.
     Url(String),

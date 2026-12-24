@@ -200,6 +200,8 @@ pub enum RestoredItem {
         /// What the person typed, without the context and recap Red sent with
         /// it. `None` when the message carried no text.
         text: Option<String>,
+        /// Files of the images, in the order in which the text names them.
+        images: Vec<std::path::PathBuf>,
     },
     Agent {
         id: Option<String>,
@@ -256,6 +258,9 @@ pub struct ToolActivity {
     pub full_title: String,
     pub status: ToolStatus,
     pub detail: String,
+    /// Markdown for a picture that the tool opened or made.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub picture: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

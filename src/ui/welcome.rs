@@ -682,6 +682,7 @@ pub(crate) fn draw_tutorial_coach(
         height: COACH_HEIGHT,
     };
     draw_border(buffer, bounds, &border.with_bg(surface.bg));
+    buffer.note_overlay(bounds);
 
     let progress = tutorial.progress();
     let heading = format!(

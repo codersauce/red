@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 use super::launch::FRAME_LIMIT;
 use crate::images::upload;
 
+const SOURCE: &str = "[Image source: ";
+
 /// The longest reason for leaving out an image, to know how much room it needs.
 const LONGEST_REASON: &str = "a reason that is longer than any that can really happen here";
 
@@ -33,7 +35,8 @@ pub(super) async fn user_message(
         .iter()
         .map(|path| note(path, LONGEST_REASON))
         .collect();
-    let used = message(json!([text, notes])).to_string().len();
+    let sources: Vec<_> = images.iter().map(|path| source_part(path)).collect();
+    let used = message(json!([text, sources, notes])).to_string().len();
     let images = tokio::task::spawn_blocking(move || image_parts(&images, used))
         .await
         .unwrap_or_default();
@@ -47,15 +50,58 @@ fn image_parts(paths: &[PathBuf], used: usize) -> Vec<Value> {
     upload::prepare(paths, room)
         .into_iter()
         .zip(paths)
-        .map(|(upload, path)| match upload {
-            Ok(image) => json!({"type":"image","source":{
-                "type":"base64",
-                "media_type":image.media_type,
-                "data":STANDARD.encode(image.bytes),
-            }}),
-            Err(reason) => note(path, &reason),
+        .flat_map(|(upload, path)| {
+            let image = match upload {
+                Ok(image) => json!({"type":"image","source":{
+                    "type":"base64",
+                    "media_type":image.media_type,
+                    "data":STANDARD.encode(image.bytes),
+                }}),
+                Err(reason) => note(path, &reason),
+            };
+            [source_part(path), image]
         })
         .collect()
+}
+
+/// Tells Claude which file it sees, and Red which one to show when the
+/// conversation is resumed.
+fn source_part(path: &Path) -> Value {
+    json!({"type":"text","text":format!("{SOURCE}{}]", path.display())})
+}
+
+/// The files that `source_part` named in a message.
+pub(super) fn image_files(content: &Value) -> Vec<PathBuf> {
+    text_parts(content).filter_map(image_file).collect()
+}
+
+/// The image file that a call of the Read tool opens.
+pub(super) fn picture_read(input: &Value) -> Option<PathBuf> {
+    let path = PathBuf::from(input["file_path"].as_str()?);
+    (path.is_absolute() && crate::agent_images::is_image_name(&path)).then_some(path)
+}
+
+/// What a message says besides naming its image files.
+pub(super) fn message_text(content: &Value) -> String {
+    if let Some(text) = content.as_str() {
+        return text.to_string();
+    }
+    text_parts(content)
+        .filter(|text| image_file(text).is_none())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn text_parts(content: &Value) -> impl Iterator<Item = &str> {
+    let parts = content.as_array().into_iter().flatten();
+    parts
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+}
+
+fn image_file(text: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(text.strip_prefix(SOURCE)?.strip_suffix(']')?);
+    path.is_absolute().then_some(path)
 }
 
 fn note(path: &Path, reason: &str) -> Value {
@@ -116,14 +162,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let picture = crate::agent_images::save_pasted(dir.path(), 1, 1, &[1, 2, 3, 255]).unwrap();
         let missing = dir.path().join("missing.png");
-        let content = content("look", vec![picture.clone(), missing]).await;
+        let files = vec![picture.clone(), missing];
+        let content = content("look", files.clone()).await;
+        assert_eq!(image_files(&content), files);
+        assert!(message_text(&content).starts_with("look\n(The image "));
+        let source = format!("[Image source: {}]", picture.display());
         let data = STANDARD.encode(std::fs::read(picture).unwrap());
         assert_eq!(content[0], json!({"type":"text","text":"look"}));
+        assert_eq!(content[1], json!({"type":"text","text":source}));
         assert_eq!(
-            content[1],
+            content[2],
             json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}})
         );
-        let note = content[2]["text"].as_str().unwrap();
+        let note = content[4]["text"].as_str().unwrap();
         assert!(note.ends_with("missing.png could not be attached: not found)"));
     }
 
@@ -145,7 +196,7 @@ mod tests {
         // The room is used, and no image is left out.
         assert!(line.len() > FRAME_LIMIT / 4, "{}", line.len());
         for index in 1..=3 {
-            assert_eq!(message["message"]["content"][index]["type"], "image");
+            assert_eq!(message["message"]["content"][2 * index]["type"], "image");
         }
     }
 
@@ -153,14 +204,15 @@ mod tests {
     async fn images_that_find_no_room_are_named() {
         let dir = tempfile::tempdir().unwrap();
         let picture = crate::agent_images::save_pasted(dir.path(), 1, 1, &[1, 2, 3, 255]).unwrap();
-        // Room for the notes, whose length depends on the path, for the rest of the
+        // Room for the texts, whose length depends on the path, for the rest of the
         // message, and for some of the pictures.
-        let notes = 4 * note(&picture, LONGEST_REASON).to_string().len();
+        let texts = [source_part(&picture), note(&picture, LONGEST_REASON)];
+        let notes = 4 * json!(texts).to_string().len();
         let text = "x".repeat(FRAME_LIMIT - notes - 400);
         let message = user_message("session", "id", text, vec![picture; 4]).await;
         crate::claude::launch::frame(&message).unwrap();
-        assert_eq!(message["message"]["content"][1]["type"], "image");
-        let last = message["message"]["content"][4]["text"].as_str().unwrap();
+        assert_eq!(message["message"]["content"][2]["type"], "image");
+        let last = message["message"]["content"][8]["text"].as_str().unwrap();
         assert!(last.ends_with("too many images in one message)"), "{last}");
     }
 

@@ -12,6 +12,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::content::{image_files, message_text, picture_read};
 use crate::{
     agent_backend::types::{
         RestoredHistory, RestoredItem, RestoredTurn, SessionPage, SessionPreview, SessionQuery,
@@ -74,20 +75,6 @@ fn project_path(config: &Path, workspace: &Path) -> Result<PathBuf> {
 
 pub(super) fn valid_id(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|u| u.to_string() == id)
-}
-
-fn message_text(content: &Value) -> String {
-    if let Some(text) = content.as_str() {
-        return text.to_string();
-    }
-    content
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|block| block["type"] == "text")
-        .filter_map(|b| b["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn belongs_to(line: &Value, cwd: &Path, id: &str, entrypoint: &str) -> bool {
@@ -212,13 +199,24 @@ fn read_history(
                 items: vec![RestoredItem::User {
                     id: uuid,
                     text: Some(typed_prompt(&text).into()),
+                    images: image_files(content),
                 }],
             });
         } else if let Some(turn) = history.turns.last_mut() {
             let text = message_text(content);
-            if !text.is_empty() {
-                turn.items.push(RestoredItem::Agent { id: uuid, text });
-            }
+            let opened = content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "tool_use" && block["name"] == "Read")
+                .filter_map(|block| picture_read(&block["input"]))
+                .map(|path| crate::agent_images::markdown(&path));
+            let texts = Some(text).filter(|text| !text.is_empty()).into_iter();
+            turn.items
+                .extend(texts.chain(opened).map(|text| RestoredItem::Agent {
+                    id: uuid.clone(),
+                    text,
+                }));
         }
     }
     Ok(history)
@@ -469,13 +467,18 @@ mod tests {
                         "user",
                         json!([
                             {"type":"text","text":format!("Question {turn} [Image #{turn}]")},
+                            {"type":"text","text":"[Image source: /shot.png]"},
                             {"type":"image","source":{"type":"base64",
                                 "media_type":"image/png","data":picture}}
                         ]),
                     ),
                     record(
                         "assistant",
-                        json!([{"type":"text","text":format!("Answer {turn}")}]),
+                        json!([
+                            {"type":"text","text":format!("Answer {turn}")},
+                            {"type":"tool_use","name":"Read","input":{"file_path":"/b.png"}},
+                            {"type":"tool_use","name":"Read","input":{"file_path":"/b.rs"}}
+                        ]),
                     ),
                 ]
             })
@@ -485,10 +488,19 @@ mod tests {
         let history = read(tmp.path(), root, &id, "red").unwrap();
         assert!(!history.truncated);
         assert_eq!(history.turns.len(), 3);
-        let RestoredItem::User { text, .. } = &history.turns[0].items[0] else {
+        let RestoredItem::User { text, images, .. } = &history.turns[0].items[0] else {
             panic!("the turn starts with the question");
         };
         assert_eq!(text.as_deref(), Some("Question 1 [Image #1]"));
+        assert_eq!(images, &[PathBuf::from("/shot.png")]);
+        let answers: Vec<_> = history.turns[0].items[1..]
+            .iter()
+            .map(|item| match item {
+                RestoredItem::Agent { text, .. } => text.as_str(),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(answers, ["Answer 1", "![b.png](</b.png>)"]);
         let (_, title) = open(&dir, root, &id, "red").unwrap();
         assert_eq!(title, "Question 1 [Image #1]");
     }

@@ -87,7 +87,8 @@ impl Editor {
         }
         let read = self.clipboard.image_reader()?;
         let directory = directory.to_path_buf();
-        let keep = self.panel_manager.images().files().to_vec();
+        let images = self.panel_manager.images().files();
+        let keep: Vec<_> = images.map(Path::to_path_buf).collect();
         let (sender, file) = mpsc::channel();
         std::thread::spawn(move || {
             let saved = read().and_then(|image| {

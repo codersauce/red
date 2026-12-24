@@ -34,7 +34,7 @@ use crate::{
     plugin::{rpc::RpcStatuslineSide, DecorationAnchor},
     splash,
     theme::{SelectionForegroundPriority, Style, SurfacePalette, Theme, Tone},
-    ui::{statusline_section_icon, statusline_slot_style, IconCatalog},
+    ui::{statusline_section_icon, statusline_slot_style, IconCatalog, ScreenRect},
     undo::{TextPosition, TextRange},
     unicode_utils::{
         char_prefix, display_width, document_cell_width, fit_display_width, grapheme_len,
@@ -1425,6 +1425,7 @@ impl Editor {
         }
         self.begin_image_frame(super::image_frame::Repaint::Everything);
         self.reserve_draft_images();
+        self.reserve_conversation_images();
 
         buffer.shortcut_help_regions.clear();
         buffer.overlay_rects.clear();
@@ -1498,6 +1499,7 @@ impl Editor {
             &active_panel_dividers,
             self.config.window_borders_ascii,
         );
+        self.paint_conversation_images(buffer);
         self.paint_panel_draft_images(buffer);
         drop(panels_span);
 
@@ -2323,6 +2325,8 @@ impl Editor {
             return Ok(());
         };
         let target = target.clone();
+        // The preview takes the place of what the window shows.
+        self.drop_window_images(window.id);
         let width = window.inner_width();
         let x = window.position.x;
         let y = window.position.y;
@@ -3048,6 +3052,12 @@ impl Editor {
             match cmd {
                 RenderCommand::BufferText { x, y, text, style } => {
                     buffer.set_text(x, y, &text, &style);
+                    buffer.note_overlay(ScreenRect {
+                        x,
+                        y,
+                        width: display_width(&text),
+                        height: 1,
+                    });
                 }
             }
         }

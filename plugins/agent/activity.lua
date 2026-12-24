@@ -64,6 +64,7 @@ function M.tool_activity(update)
         status = M.optional_text(update.status, "in_progress"),
         kind = update.kind,
         detail = update.detail,
+        picture = update.picture,
     }
 end
 
@@ -119,6 +120,9 @@ function M.update_tool_activity(update)
         end
     end
     red.state.activity_rows = updated
+    if status == "completed" then
+        M.show_picture(target, M.optional_text(update.picture, ""))
+    end
     M.render_activity()
     if active ~= "" then
         M.set_phase("tool", active)
@@ -127,6 +131,26 @@ function M.update_tool_activity(update)
     else
         M.set_phase("working", "Working…")
     end
+end
+
+-- A picture that a tool opened or made gets a block of its own.
+function M.show_picture(tool_call_id, picture)
+    local id = "picture:" .. tool_call_id
+    if picture == "" or tool_call_id == "" then
+        return
+    end
+    local blocks = red.state.transcript_blocks
+    for _, block in ipairs(blocks) do
+        if block.id == id then
+            return
+        end
+    end
+    -- The step that opened it stays above.
+    M.ensure_activity_block()
+    blocks = red.state.transcript_blocks
+    table.insert(blocks, { id = id, kind = "activity", format = "markdown", text = picture })
+    red.state.transcript_blocks = blocks
+    M.render_conversation()
 end
 
 function M.ensure_activity_block()

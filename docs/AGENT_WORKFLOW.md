@@ -544,6 +544,17 @@ find no room.
 A large screenshot takes a moment to arrive. Red goes on meanwhile, and what you
 type waits, so it lands behind the picture and `Enter` sends both.
 
+The conversation shows a picture below the text that names it:
+
+- pictures you sent
+- image files that the agent opened, or that Codex made
+- local image files, such as `shots/login.png`, that a reply shows with Markdown
+
+Red never loads a picture from the web, and shows its description instead. The
+same goes for a missing file, and for terminals that can't draw pictures.
+Searching, selecting and copying use only the text. A resumed conversation shows
+its pictures again for as long as the files exist.
+
 `Ctrl-v` reads the clipboard of the computer that runs Red, so it can't reach
 your local clipboard over SSH or in a session started with `--detach`. Attach a
 file by its path there.

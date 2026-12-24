@@ -121,7 +121,7 @@ function M.normalize_transcript_blocks(blocks)
     for _, block in ipairs(blocks) do
         local kind = util.text(block.kind, "text")
         local format = "plain"
-        if kind == "agent" then
+        if kind == "agent" or (kind == "activity" and block.format == "markdown") then
             format = "markdown"
         end
         table.insert(normalized, {

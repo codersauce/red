@@ -34,6 +34,7 @@ pub(crate) mod text_link;
 pub(crate) use picker::{ThemeBrowser, ThemeCatalogEntry, ThemeSettings};
 mod picker_items;
 mod picker_matching;
+pub(crate) mod pictures;
 mod pointer;
 mod prompt_buffer;
 pub mod render_buffer;

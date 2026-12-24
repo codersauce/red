@@ -1,6 +1,6 @@
 # Plugin compatibility
 
-Red host API version `0.24.0` is defined by
+Red host API version `0.25.0` is defined by
 [`src/plugin/host_api.json`](../src/plugin/host_api.json). That file is the canonical,
 machine-readable list of execute actions, request actions, signatures, and introduction
 versions. Runtime dispatch and the bundled-plugin corpus are checked against it in tests.
@@ -24,11 +24,16 @@ required/optional arity (`HUSK-A0002`) and obvious literal argument types
 annotations use `HUSK-A0004`. `--no-typecheck` is an unsupported development
 escape hatch; compatibility guarantees do not apply while it is enabled.
 
-Host API `0.24.0` retains the complete `0.4.0`, `0.6.0`, `0.7.0`,
+Host API `0.25.0` retains the complete `0.4.0`, `0.6.0`, `0.7.0`,
 `0.8.0`, `0.9.0`,
 `0.10.0`, `0.11.0`, `0.12.0`, `0.14.0`, `0.16.0`, `0.17.0`, `0.18.0`, `0.19.0`,
-`0.20.0`, `0.21.0`, `0.22.0`, and `0.23.0` contracts, so existing packages that declare those minors
+`0.20.0`, `0.21.0`, `0.22.0`, `0.23.0`, and `0.24.0` contracts, so existing packages that declare those minors
 continue to load. Packages using the theme browser action should target `"red_api_version": "^0.23.0"`.
+
+## Host API 0.25.0
+
+`agent:activity` names a picture that the agent opened or made. See
+[Agent event fields](#agent-event-fields).
 
 ## Host API 0.24.0
 
@@ -769,6 +774,16 @@ their existing format.
 | `agent:conversation_restore_pending`, `agent:session_restored`, `agent:conversation_resumable` | `session_id` | Same session ID as `thread_id` | `thread_id` |
 | `agent:activity` | `update.activity` | `thought` or `tool` | `update.session_update` |
 | `agent:activity` | `update.phase` | `updated` for a thought, `started` or `finished` for a tool | `update.session_update` |
+
+Host API `0.25.0` adds `update.picture` to `agent:activity`. It is present when a
+tool has opened or made an image file, and holds Markdown such as:
+
+```markdown
+![shot.png](</work/shot.png>)
+```
+
+A block of the agent's conversation with that text and `format = "markdown"` shows
+the picture. Earlier hosts leave the field out.
 
 Recovery starts with `agent:conversation_restore_pending`. The pane can accept
 a draft while `AgentResumeSession` reconnects. Wait for `agent:session_restored`

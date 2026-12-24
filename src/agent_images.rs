@@ -6,6 +6,7 @@
 
 use std::{
     borrow::Cow,
+    collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
     time::Duration,
@@ -19,13 +20,20 @@ use sha2::{Digest as _, Sha256};
 use crate::{images::store, private_storage};
 
 const PREFIX: &str = "[Image #";
+/// How many numbers a restored conversation may skip at once.
+const MAX_GAP: usize = 100;
+
+fn reference(number: usize) -> String {
+    format!("{PREFIX}{number}]")
+}
 
 /// The files behind the image numbers. A number never changes its file, so a
 /// message that waits in a queue can't end up with another picture.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct AttachedImages {
-    files: Vec<PathBuf>,
+    /// Image 1 comes first. A restored conversation can leave gaps.
+    files: Vec<Option<PathBuf>>,
 }
 
 impl AttachedImages {
@@ -35,23 +43,19 @@ impl AttachedImages {
         let index = self
             .files
             .iter()
-            .position(|known| *known == file)
+            .position(|known| known.as_ref() == Some(&file))
             .unwrap_or_else(|| {
-                self.files.push(file);
+                self.files.push(Some(file));
                 self.files.len() - 1
             });
-        format!("{PREFIX}{}]", index + 1)
+        reference(index + 1)
     }
 
     /// The images that `text` refers to, each once, in the order of the text.
     pub(crate) fn in_text(&self, text: &str) -> Vec<AttachedImage<'_>> {
         let mut images: Vec<AttachedImage<'_>> = Vec::new();
         for reference in references(text) {
-            let file = reference
-                .number
-                .checked_sub(1)
-                .and_then(|index| self.files.get(index));
-            if let Some(file) = file {
+            if let Some(file) = self.file(reference.number) {
                 if !images.iter().any(|image| image.number == reference.number) {
                     images.push(AttachedImage {
                         number: reference.number,
@@ -94,7 +98,7 @@ impl AttachedImages {
 
     fn known_references<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
         references(text)
-            .filter(|reference| (1..=self.files.len()).contains(&reference.number))
+            .filter(|reference| self.file(reference.number).is_some())
             .map(|reference| reference.range)
     }
 
@@ -102,8 +106,67 @@ impl AttachedImages {
         self.files.is_empty()
     }
 
-    pub(crate) fn files(&self) -> &[PathBuf] {
-        &self.files
+    pub(crate) fn files(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().flatten().map(PathBuf::as_path)
+    }
+
+    fn file(&self, number: usize) -> Option<&Path> {
+        self.files.get(number.checked_sub(1)?)?.as_deref()
+    }
+
+    /// Takes in the files of a message from an earlier session and returns its
+    /// text. Its images keep their numbers, unless those already mean another
+    /// file. `files` are in the order in which the text names them.
+    pub(crate) fn adopt(&mut self, text: &str, files: &[PathBuf]) -> String {
+        let mut numbers: Vec<usize> = Vec::new();
+        for reference in references(text) {
+            if !numbers.contains(&reference.number) {
+                numbers.push(reference.number);
+            }
+        }
+        let renamed: HashMap<usize, String> = numbers
+            .into_iter()
+            .zip(files)
+            .map(|(number, file)| (number, self.adopt_as(number, file)))
+            .collect();
+        let mut adopted = String::with_capacity(text.len());
+        let mut copied = 0;
+        for reference in references(text) {
+            if let Some(name) = renamed.get(&reference.number) {
+                adopted.push_str(&text[copied..reference.range.start]);
+                adopted.push_str(name);
+                copied = reference.range.end;
+            }
+        }
+        adopted.push_str(&text[copied..]);
+        // Other programs send images that the text doesn't name.
+        for file in files.iter().skip(renamed.len()) {
+            if !adopted.is_empty() {
+                adopted.push(' ');
+            }
+            adopted.push_str(&self.attach(file.clone()));
+        }
+        adopted
+    }
+
+    fn adopt_as(&mut self, number: usize, file: &Path) -> String {
+        // A number that someone typed can be far beyond any real one.
+        let free = (1..=self.files.len() + MAX_GAP).contains(&number)
+            && self.file(number).is_none()
+            && !self.files().any(|known| known == file);
+        if !free {
+            let same = self.file(number) == Some(file);
+            return if same {
+                reference(number)
+            } else {
+                self.attach(file.to_path_buf())
+            };
+        }
+        if self.files.len() < number {
+            self.files.resize(number, None);
+        }
+        self.files[number - 1] = Some(file.to_path_buf());
+        reference(number)
     }
 }
 
@@ -154,6 +217,39 @@ fn references(text: &str) -> impl Iterator<Item = Reference> + '_ {
             range: start..end + 1,
         })
     })
+}
+
+/// Markdown that shows an image file in a conversation.
+pub(crate) fn markdown(path: &Path) -> String {
+    let encoded = |text: &str, special: &[char]| {
+        let mut encoded = String::with_capacity(text.len());
+        for character in text.chars() {
+            if special.contains(&character) || character.is_control() {
+                let mut bytes = [0; 4];
+                for byte in character.encode_utf8(&mut bytes).bytes() {
+                    encoded.push_str(&format!("%{byte:02X}"));
+                }
+            } else {
+                encoded.push(character);
+            }
+        }
+        encoded
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = encoded(&name, &['[', ']', '\\', '`', '*', '_', '<', '&', '!']);
+    let path = encoded(&path.to_string_lossy(), &['%', '<', '>', '\\', '&']);
+    format!("![{name}](<{path}>)")
+}
+
+/// Whether Red can show a file, by its name.
+pub(crate) fn is_image_name(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["png", "jpg", "jpeg", "gif"]
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
 }
 
 /// The image file that a paste names, if it names nothing else. Terminals paste
@@ -370,6 +466,49 @@ mod tests {
             assert_eq!((mode(&store), mode(&first)), (0o700, 0o600));
         }
         assert!(save_pasted(&store, 2, 2, &[9; 3]).is_err());
+    }
+
+    #[test]
+    fn a_restored_message_keeps_its_numbers_unless_they_are_taken() {
+        let file = |name: &str| PathBuf::from(name);
+        let mut images = AttachedImages::default();
+        let text = "see [Image #2] and [Image #4], again [Image #2]";
+        let files = [file("/two"), file("/four")];
+        assert_eq!(images.adopt(text, &files), text);
+        assert_eq!(images.adopt(text, &files), text, "the second time as well");
+        let shown = |images: &AttachedImages, text: &str| -> Vec<PathBuf> {
+            let named = images.in_text(text).into_iter();
+            named.map(|image| image.file.to_path_buf()).collect()
+        };
+        assert_eq!(shown(&images, text), files);
+        assert_eq!(images.attach(file("/new")), "[Image #5]");
+
+        // Another conversation used the same number for another file.
+        let other = images.adopt("[Image #2] or [Image #6]", &[file("/x"), file("/two")]);
+        assert_eq!(other, "[Image #6] or [Image #2]");
+        assert_eq!(shown(&images, &other), [file("/x"), file("/two")]);
+
+        // Without a name in the text, and with one that is only text.
+        assert_eq!(images.adopt("hi", &[file("/y")]), "hi [Image #7]");
+        assert_eq!(images.adopt("[Image #1]", &[]), "[Image #1]");
+        assert!(shown(&images, "[Image #1]").is_empty());
+        let far = images.adopt("[Image #999999999]", &[file("/z")]);
+        assert_eq!(far, "[Image #8]");
+    }
+
+    #[test]
+    fn the_markdown_of_a_file_leads_back_to_it() {
+        use crate::{images::ImageSource, ui::pictures::markdown_files};
+        for path in [
+            "/a/shot.png",
+            "/a b/we [ird] <name> (1) 100%20 *x*.png",
+            "/a/line\nbreak & é.png",
+        ] {
+            assert_eq!(
+                markdown_files(&markdown(Path::new(path)), Path::new("/")),
+                [ImageSource::File(path.into())]
+            );
+        }
     }
 
     #[test]

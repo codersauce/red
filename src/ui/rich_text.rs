@@ -74,6 +74,7 @@ mod tests {
             break_after: RenderedTextLineBreak::Hard,
             selection: TextPanelLineSelection::Semantic,
             copy_source: None,
+            pictures: Vec::new(),
         };
 
         paint_rich_text(&mut buffer, 1, 0, 5, &line, |_| style.clone());

@@ -146,6 +146,7 @@ impl NativeTurn {
             status: ToolStatus::InProgress,
             kind,
             detail: String::new(),
+            picture: String::new(),
         };
         let command = item["type"] == "commandExecution";
         if !completed {

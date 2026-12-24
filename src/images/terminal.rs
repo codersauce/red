@@ -140,6 +140,18 @@ impl TerminalGraphics {
         }
     }
 
+    /// The number before that of the first Kitty image. Programs that share a
+    /// terminal also share its image numbers, so there each starts elsewhere.
+    pub(crate) fn image_ids_after(&self) -> u32 {
+        use std::hash::{BuildHasher, RandomState};
+        if self.detection.in_multiplexer() {
+            // Terminals can address numbers up to 24 bits by a color.
+            RandomState::new().hash_one(()) as u32 & 0x00ff_ffff
+        } else {
+            0
+        }
+    }
+
     /// Wraps a graphics sequence so that it reaches the outer terminal.
     pub(crate) fn wrap(&self, sequence: &str) -> String {
         if self.detection.in_tmux() {

@@ -23,6 +23,7 @@ mod agent_draft_images;
 mod agent_edit_decision;
 mod agent_follow;
 mod agent_trust;
+mod conversation_images;
 use agent_edit_decision::{AgentEditAnswer, AgentWrite};
 mod agent_lsp;
 mod save;
@@ -34702,6 +34703,7 @@ mod test {
                             full_title: "Reading /workspace/main.rs".into(),
                             status: crate::agent_backend::types::ToolStatus::InProgress,
                             detail: String::new(),
+                            picture: String::new(),
                         },
                     ),
                 ),
