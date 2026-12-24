@@ -2,7 +2,7 @@
 use super::DetachedEditorCore;
 use crate::{buffer::BufferId, color::Color, window::WindowId};
 
-pub use super::markdown_images::NativeImage;
+pub use super::image_frame::NativeImage;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Viewport {
@@ -117,7 +117,7 @@ impl DetachedEditorCore {
                 navigation,
             })
         });
-        let images = e.markdown_images.borrow().native_images();
+        let images = e.images.borrow().frame.native_images();
         let viewport = if e.current_dialog.is_none()
             && self.render_buffer.overlay_rects.is_empty()
             && images.is_empty()
