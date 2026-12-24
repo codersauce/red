@@ -1,7 +1,7 @@
 //! Panics that Red expects from a library and recovers from.
 //!
 //! The panic hook runs before a panic is caught, and the editor's hook gives the
-//! terminal back to the shell. Work that runs through [`catch`] tells the hook to
+//! terminal back to the shell. Work that runs through `catch` tells the hook to
 //! leave the terminal alone, because the editor carries on.
 
 use std::cell::Cell;
