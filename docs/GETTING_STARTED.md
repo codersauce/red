@@ -479,6 +479,8 @@ instead of overwriting either version. Deleted files stay
 open and receive their own conflict indicator.
 
 Run `:diffdisk` to compare the disk and buffer versions in a unified diff.
+Its **Overwrite** button replaces only the version that the diff shows. If the
+file changed again meanwhile, Red shows the new difference instead of writing.
 The default choice keeps your local edits and leaves the disk
 untouched. Use `:e!` to discard your edits and reload, `:w <file>` to save
 them elsewhere, or `:w!` to overwrite the changed disk version deliberately.

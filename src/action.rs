@@ -141,6 +141,10 @@ pub enum Action {
     Save,
     /// Overwrites the backing file after an explicit `:w!` or conflict confirmation.
     ForceSave,
+    /// Overwrites the backing file only if it's still the version that the conflict dialog
+    /// showed.
+    #[serde(skip)]
+    OverwriteReviewedFile,
     SaveAll,
     /// Writes every modified buffer, overwriting changed files, after `:wqa!` or `:xa!`.
     ForceSaveAll,

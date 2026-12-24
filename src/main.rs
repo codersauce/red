@@ -371,6 +371,7 @@ fn restore_terminal_after_panic() {
     _ = write!(stdout, "\x1b]112\x1b\\");
     _ = stdout.execute(event::DisableBracketedPaste);
     _ = stdout.execute(event::DisableFocusChange);
+    _ = stdout.execute(event::DisableMouseCapture);
     _ = stdout.execute(terminal::LeaveAlternateScreen);
     _ = stdout.execute(cursor::Show);
     _ = terminal::disable_raw_mode();
@@ -396,6 +397,7 @@ async fn run_editor_inner(args: Args) -> anyhow::Result<()> {
     }
 
     let _panic_guard = EditorPanicGuard::install();
+    red::termination::watch(restore_terminal_after_panic)?;
 
     let result = editor.run().await;
 
@@ -405,6 +407,8 @@ async fn run_editor_inner(args: Args) -> anyhow::Result<()> {
     if let Err(e) = editor.lsp_mut().shutdown().await {
         log!("Error shutting down LSP: {}", e);
     }
+    drop(editor);
+    red::termination::finish();
 
     cleanup_result?;
     result?;
@@ -914,6 +918,7 @@ async fn attach_session(session: &str) -> anyhow::Result<()> {
         let mut rows = Vec::new();
         terminal::enable_raw_mode()?;
         let mut terminal_guard = DetachedTerminalGuard::default();
+        red::termination::watch(|| drop(DetachedTerminalGuard::default()))?;
         let mut output = std::io::BufWriter::with_capacity(1 << 20, stdout());
         let mut clipboard = SessionClipboard::new(&client.clipboard_config);
         output
@@ -935,6 +940,10 @@ async fn attach_session(session: &str) -> anyhow::Result<()> {
             let mut last_heartbeat = Instant::now();
             let mut pending_events = std::collections::VecDeque::new();
             loop {
+                if red::termination::requested() {
+                    client.detach().await?;
+                    return Ok(());
+                }
                 if pending_events.is_empty() {
                     event::poll(DETACHED_POLL_INTERVAL)?;
                 }
@@ -1049,6 +1058,7 @@ async fn attach_session(session: &str) -> anyhow::Result<()> {
         // restores the real terminal. BufWriter::drop must not replay them.
         let _ = output.into_parts();
         drop(terminal_guard);
+        red::termination::finish();
         result?;
         flush?;
         Ok(())

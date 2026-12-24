@@ -2102,6 +2102,8 @@ pub struct Editor {
     config_notification: Option<NotificationId>,
     session_notification: Option<NotificationId>,
     external_file_notifications: HashMap<BufferId, NotificationId>,
+    /// What the open conflict dialog compared with. `None` as text is a deleted file.
+    reviewed_disk_version: Option<(BufferId, Option<String>)>,
     persistent_notification_messages: [Option<String>; 2],
 
     /// Compatibility display slot while existing producers are migrated.
@@ -3995,6 +3997,7 @@ impl Editor {
             config_notification: None,
             session_notification: None,
             external_file_notifications: HashMap::new(),
+            reviewed_disk_version: None,
             persistent_notification_messages: [None, None],
             last_error: None,
             current_dialog: None,
@@ -9558,6 +9561,9 @@ impl Editor {
         let mut last_terminal_size_reconciliation = Instant::now();
 
         'editor_loop: loop {
+            if crate::termination::requested() {
+                break 'editor_loop;
+            }
             pending_events.append(&mut self.edit_batch.pending_input);
             // Wait for input, but at most 10ms so LSP messages, timers, and
             // plugin requests are still serviced on a steady tick. Unlike an
@@ -21149,6 +21155,10 @@ impl Editor {
                     self.sync_inline_change_summaries();
                     self.render(buffer)?;
                 }
+                Action::OverwriteReviewedFile => {
+                    self.overwrite_reviewed_file(buffer, runtime).await?;
+                    self.render(buffer)?;
+                }
                 Action::SaveAll | Action::ForceSaveAll => {
                     self.execute_write_all(buffer, runtime, matches!(action, Action::ForceSaveAll))
                         .await?;
@@ -21422,8 +21432,18 @@ impl Editor {
                 }
                 Action::FilePicker => {
                     self.release_current_dialog_callbacks(runtime).await;
-                    self.current_dialog =
-                        Some(Box::new(FilePicker::new(self, std::env::current_dir()?)?));
+                    let picker = std::env::current_dir()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|root| FilePicker::new(self, root));
+                    match picker {
+                        Ok(picker) => self.current_dialog = Some(Box::new(picker)),
+                        Err(error) => {
+                            self.set_legacy_message(Some(format!(
+                                "Cannot list the files of the current folder: {error}"
+                            )));
+                            self.render(buffer)?;
+                        }
+                    }
                 }
                 Action::KeyboardShortcuts => {
                     self.open_keyboard_shortcuts(Some(runtime), None);
@@ -22335,7 +22355,7 @@ impl Editor {
                         )
                         .await?
                     {
-                        self.apply_completion(item, *commit_character, runtime)
+                        self.apply_completion(item, *commit_character, buffer, runtime)
                             .await?;
                     } else {
                         self.close_completion_popup();
@@ -22347,7 +22367,7 @@ impl Editor {
                     item,
                     commit_character,
                 } => {
-                    self.apply_completion(item, *commit_character, runtime)
+                    self.apply_completion(item, *commit_character, buffer, runtime)
                         .await?;
                     self.render(buffer)?;
                 }
@@ -29101,6 +29121,7 @@ impl Editor {
         &mut self,
         item: &CompletionResponseItem,
         commit_character: Option<char>,
+        buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         let continuation = self.coordinated_completion_continuation(item, commit_character);
@@ -29145,16 +29166,21 @@ impl Editor {
             };
             additional_text_edits.push(edit);
         }
-        if !self
-            .apply_completion_edits(
-                snapshot.as_ref(),
-                &main_text_edit,
-                &additional_text_edits,
-                item,
-                commit_character,
-                runtime,
-            )
-            .await?
+        let typed = additional_text_edits.is_empty()
+            && self
+                .type_completion_in_block(&main_text_edit, item, commit_character, buffer, runtime)
+                .await?;
+        if !typed
+            && !self
+                .apply_completion_edits(
+                    snapshot.as_ref(),
+                    &main_text_edit,
+                    &additional_text_edits,
+                    item,
+                    commit_character,
+                    runtime,
+                )
+                .await?
         {
             return Ok(());
         }
@@ -39331,6 +39357,60 @@ end)
         );
         editor.config.commenting.auto_wrap = false;
         assert!(editor.can_batch_block_replay());
+    }
+
+    /// Runs the keys, with `\u{0}` standing for opening the list of suggestions.
+    async fn block_insertion_with_suggestions(keys: &str) -> String {
+        let mut harness = RenderedCursorHarness::new("alpha\n  one\n  two\n  three", (0, 1));
+        harness
+            .press(KeyCode::Char('v'), KeyModifiers::CONTROL, "selecting")
+            .await;
+        for key in keys.chars() {
+            match key {
+                '\0' => {
+                    harness
+                        .editor
+                        .execute(
+                            &Action::RequestCompletion,
+                            &mut harness.buffer,
+                            &mut harness.runtime,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(harness.editor.current_dialog.is_some());
+                }
+                '\t' => {
+                    harness
+                        .press(KeyCode::Tab, KeyModifiers::NONE, "accepting")
+                        .await
+                }
+                key => harness.press_char(key).await,
+            }
+        }
+        harness.escape().await;
+        assert!(harness.editor.is_normal());
+        harness.editor.current_buffer().contents()
+    }
+
+    #[tokio::test]
+    async fn suggestions_keep_a_block_insertion_going() {
+        for (keys, expected) in [
+            ("jjIal\0", "alpha\nal  one\nal  two\nal  three"),
+            ("jjIal\0so", "alpha\nalso  one\nalso  two\nalso  three"),
+            // Neovim gives every row the accepted word too.
+            ("jjIal\0\t", "alpha\nalpha  one\nalpha  two\nalpha  three"),
+            (
+                "jjIal\0\tX",
+                "alpha\nalphaX  one\nalphaX  two\nalphaX  three",
+            ),
+            ("jjcal\0\t", "alpha\nalpha one\nalpha two\nalpha three"),
+        ] {
+            assert_eq!(
+                block_insertion_with_suggestions(keys).await,
+                expected,
+                "{keys:?}"
+            );
+        }
     }
 
     #[tokio::test]
