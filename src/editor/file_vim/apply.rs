@@ -1,7 +1,9 @@
 //! Apply revision-checked operations to Red's native transaction, history and plugin services.
 
 use super::REPEAT_HOST_CHANGE;
-use crate::editor::{Action, Editor, KeyAction, Mode, RenderBuffer, Runtime, TextRange};
+use crate::editor::{
+    with_line_ending, Action, Editor, KeyAction, Mode, RenderBuffer, Runtime, TextRange,
+};
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use vimlet::{
     AppliedEdit, ByteOffset, Command, EditTarget, HostOperation, HostOutcome, OperationKind,
@@ -289,6 +291,11 @@ impl Editor {
                 inserted: r.text.clone(),
             });
         }
+        let mut cursor = *cursor;
+        let typed = matches!(transaction, Transaction::Continue | Transaction::End);
+        if typed || !visual && matches!(semantic, Some(vimlet::Action::ReplaceChar('\n'))) {
+            self.adopt_line_endings(&mut edits, &mut cursor);
+        }
         if let Some(action) = native.filter(|_| {
             self.is_insert() && matches!(transaction, Transaction::Continue | Transaction::Begin)
         }) {
@@ -303,7 +310,7 @@ impl Editor {
                 let matches = edits.as_slice().first().is_some_and(|edit| {
                     edits.len() == 1
                         && self.file_version().revision == op.expected.revision + 1
-                        && self.file_cursor_byte() == *cursor
+                        && self.file_cursor_byte() == cursor
                         && after.len_bytes()
                             == before.len_bytes() - edit.removed.len() + edit.inserted.len()
                         && after
@@ -389,6 +396,47 @@ impl Editor {
             changed: self.file_version() != op.expected,
         })
     }
+
+    /// Vimlet starts typed and repeated lines with a line feed. Uses the ending of the line
+    /// that each edit is on instead, and keeps `cursor` on the same character.
+    fn adopt_line_endings(&self, edits: &mut [AppliedEdit], cursor: &mut ByteOffset) {
+        let (mut removed, mut inserted) = (0, 0);
+        for edit in edits {
+            let start = edit.range.start.0;
+            let Some(position) = self.current_buffer().byte_idx_to_position(start) else {
+                continue;
+            };
+            let text = with_line_ending(
+                &edit.inserted.replace("\r\n", "\n"),
+                self.line_ending_near(position.line),
+            )
+            .into_owned();
+            cursor.0 =
+                follow_line_endings(cursor.0, start + inserted - removed, &edit.inserted, &text);
+            edit.inserted = text;
+            inserted += edit.inserted.len();
+            removed += edit.removed.len();
+        }
+    }
+}
+
+/// The offset in the edited text that `cursor` has once `edits` insert `inserted` instead.
+fn follow_line_endings(cursor: usize, start: usize, old: &str, new: &str) -> usize {
+    let Some(offset) = cursor.checked_sub(start) else {
+        return cursor;
+    };
+    if offset >= old.len() {
+        return cursor - old.len() + new.len();
+    }
+    let breaks = |text: &str| text.bytes().filter(|byte| *byte == b'\n').count();
+    let line = breaks(&old[..offset]);
+    let column = offset - old[..offset].rfind('\n').map_or(0, |at| at + 1);
+    let line_start = new
+        .split_inclusive('\n')
+        .take(line)
+        .map(str::len)
+        .sum::<usize>();
+    start + line_start + column
 }
 
 // Native indentation and snippet hooks can replace a larger range than the requested key.

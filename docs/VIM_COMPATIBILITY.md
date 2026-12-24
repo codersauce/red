@@ -34,7 +34,7 @@ the corresponding integration tests.
 | Area | Status | Red behavior |
 |---|---|---|
 | Default register | **supported** | Yank, delete, change, `p`, and `P`; characterwise paste preserves Neovim cursor placement for single-line and multiline text. Vimlet maintains the automatic yank (`0`), numbered delete and small-delete registers. A linewise register ends with a newline. Red sends default-register writes to the configured clipboard. |
-| Named text-register prefix (`"a`) | **not yet supported** | Named storage exists for macros, but interactive text-operation register selection is not implemented. |
+| Register prefix (`"a`) | **supported** | Selects the register of the next yank, delete, change or paste in Normal and Visual mode. Names are `a`–`z`, `A`–`Z` to append, `0`–`9`, `-`, `"`, the black hole `_`, and the clipboard registers `+` and `*`. Counts may come before or after the prefix, `.` uses the register of the repeated change, and Escape cancels the prefix. The read-only registers (`".`, `"%`, `":` and others) are not available, and several cursors share the default register. With clipboard sync on, a plain `p` still pastes the clipboard after `"ayy`; use `"ap`. |
 | Dot-repeat (`.`) | **supported** | Vimlet replays the semantic edit at the current cursor. Red supplies the steps for plugin commands and compound editor mappings. |
 | Count before dot | **supported** | `N.` replaces the count on a Vimlet change. A failed operator target preserves the previous change. Entering Insert and immediately escaping installs an empty change. |
 | Dot after confirmed substitute | **not yet supported** | The substitute is undoable as one transaction, but confirmation answers are not a reusable dot recipe. |

@@ -821,8 +821,6 @@ fn installed_from_catalog(
 
 const MACRO_MAX_REPLAY_DEPTH: usize = 20;
 const MACRO_MAX_REPLAY_EVENTS: usize = 10_000;
-const MIN_EDITOR_WINDOW_WIDTH: usize = 10;
-const MIN_EDITOR_WINDOW_HEIGHT: usize = 7;
 const MIN_DOCKED_PANEL_WIDTH: usize = 12;
 const MIN_DOCKED_PANEL_HEIGHT: usize = 4;
 const SESSION_SNAPSHOT_WARNING: &str =
@@ -916,10 +914,8 @@ fn line_text_len(line: ropey::RopeSlice<'_>) -> usize {
     length
 }
 
-fn substitute_replacement_with_line_ending<'a>(
-    replacement: &'a str,
-    line_ending: &str,
-) -> Cow<'a, str> {
+/// Rewrites the line feeds of `replacement` as `line_ending`.
+fn with_line_ending<'a>(replacement: &'a str, line_ending: &str) -> Cow<'a, str> {
     if line_ending == "\n" || !replacement.contains('\n') {
         Cow::Borrowed(replacement)
     } else {
@@ -3679,6 +3675,7 @@ impl Editor {
     fn is_waiting_for_key_sequence(&self) -> bool {
         self.waiting_key_action.is_some()
             || self.file_vim.pending()
+            || self.file_vim.register_pending()
             || self.pending_mark_action.is_some()
             || self.repeater.is_some()
     }
@@ -4759,14 +4756,15 @@ impl Editor {
             plugin::PanelSide::Left | plugin::PanelSide::Right
         );
         let terminal_width = usize::from(self.size.0);
+        let terminal_height = usize::from(self.size.1);
         let reserved_on_axis = if target_is_vertical {
             self.panel_manager
                 .reserved_left_width(terminal_width)
                 .saturating_add(self.panel_manager.reserved_right_width(terminal_width))
         } else {
             self.panel_manager
-                .reserved_top_height()
-                .saturating_add(self.panel_manager.reserved_bottom_height())
+                .reserved_top_height(terminal_height)
+                .saturating_add(self.panel_manager.reserved_bottom_height(terminal_height))
         };
         let reserved_other = if current_is_vertical == target_is_vertical {
             reserved_on_axis.saturating_sub(current_size.saturating_add(1))
@@ -4782,7 +4780,7 @@ impl Editor {
                 if conversation {
                     plugin::panel::MIN_COMFORTABLE_EDITOR_WIDTH
                 } else {
-                    MIN_EDITOR_WINDOW_WIDTH
+                    plugin::panel::MIN_EDITOR_WINDOW_WIDTH
                 },
                 if conversation {
                     plugin::panel::MIN_READABLE_PANE_WIDTH
@@ -4792,8 +4790,8 @@ impl Editor {
             )
         } else {
             (
-                usize::from(self.size.1),
-                MIN_EDITOR_WINDOW_HEIGHT,
+                terminal_height,
+                plugin::panel::MIN_EDITOR_WINDOW_HEIGHT,
                 MIN_DOCKED_PANEL_HEIGHT,
             )
         };
@@ -5348,29 +5346,20 @@ impl Editor {
         if matches!(self.zoomed_pane, Some(FocusTarget::Window(_))) {
             return (0, 0);
         }
-        let max_reserved = terminal_width.saturating_sub(MIN_EDITOR_WINDOW_WIDTH);
-        let reserved_left = self
-            .panel_manager
-            .reserved_left_width(terminal_width)
-            .min(max_reserved);
-        let reserved_right = self
-            .panel_manager
-            .reserved_right_width(terminal_width)
-            .min(max_reserved.saturating_sub(reserved_left));
-        (reserved_left, reserved_right)
+        (
+            self.panel_manager.reserved_left_width(terminal_width),
+            self.panel_manager.reserved_right_width(terminal_width),
+        )
     }
 
     fn reserved_panel_heights(&self, terminal_height: usize) -> (usize, usize) {
         if matches!(self.zoomed_pane, Some(FocusTarget::Window(_))) {
             return (0, 0);
         }
-        let max_reserved = terminal_height.saturating_sub(MIN_EDITOR_WINDOW_HEIGHT);
-        let reserved_top = self.panel_manager.reserved_top_height().min(max_reserved);
-        let reserved_bottom = self
-            .panel_manager
-            .reserved_bottom_height()
-            .min(max_reserved.saturating_sub(reserved_top));
-        (reserved_top, reserved_bottom)
+        (
+            self.panel_manager.reserved_top_height(terminal_height),
+            self.panel_manager.reserved_bottom_height(terminal_height),
+        )
     }
 
     fn indentation(&self) -> &Indentation {
@@ -12439,6 +12428,7 @@ impl Editor {
         let pending_input = !self.is_normal()
             || self.waiting_key_action.is_some()
             || self.file_vim.pending()
+            || self.file_vim.register_pending()
             || self.pending_mark_action.is_some()
             || self.repeater.is_some()
             || self.transaction_active();
@@ -12457,6 +12447,7 @@ impl Editor {
             self.file_vim
                 .session
                 .record_host_change(file_vim::REPEAT_HOST_CHANGE);
+            self.file_vim.forget_repeat_register();
             self.last_semantic_change = Some(if let Some(mut recipe) = change.repeat_recipe {
                 recipe.steps.extend(
                     change
@@ -14603,11 +14594,19 @@ impl Editor {
         }
 
         Ok(match self.mode {
-            Mode::Normal => self.handle_normal_event(ev),
+            Mode::Normal => {
+                let action = self.handle_normal_event(ev);
+                self.settle_register_prefix(ev, action.as_ref());
+                action
+            }
             Mode::Insert => self.handle_insert_event(ev)?,
             Mode::Command => self.handle_command_event(ev, runtime),
             Mode::Search => self.handle_search_event(ev),
-            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => self.handle_visual_event(ev),
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
+                let action = self.handle_visual_event(ev);
+                self.settle_register_prefix(ev, action.as_ref());
+                action
+            }
         })
     }
 
@@ -16357,8 +16356,7 @@ impl Editor {
             } else {
                 default_line_ending
             };
-            let replacement =
-                substitute_replacement_with_line_ending(&command.replacement, line_ending);
+            let replacement = with_line_ending(&command.replacement, line_ending);
             let line = contents
                 .strip_suffix("\r\n")
                 .or_else(|| contents.strip_suffix('\n'))
@@ -17059,6 +17057,9 @@ impl Editor {
     }
 
     fn handle_visual_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
+        if let Some(action) = self.register_prefix_input(ev) {
+            return Some(action);
+        }
         if let Some(input) = self.file_prefix_input(ev) {
             return Some(input);
         }
@@ -17193,6 +17194,9 @@ impl Editor {
     }
 
     fn handle_normal_event(&mut self, ev: &event::Event) -> Option<KeyAction> {
+        if let Some(action) = self.register_prefix_input(ev) {
+            return Some(action);
+        }
         if let (Some(directory), Event::Key(event)) = (&self.current_buffer().directory, ev) {
             if matches!(event.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 let action = match (event.code, event.modifiers) {
@@ -18785,6 +18789,8 @@ impl Editor {
                 let down = matches!(action, Action::ScrollLineDown(_));
                 let lines = if *count == 0 { 1 } else { usize::from(*count) };
                 self.scroll_view_lines(down, lines);
+                #[cfg(feature = "helix")]
+                self.felix_follow_scroll();
                 self.render_motion_frame(buffer)?;
             }
             Action::EnterSearch(direction) => {
@@ -19400,7 +19406,7 @@ impl Editor {
                         TextPosition::new(line, 0),
                         TextPosition::new(line, current_line_without_ending.chars().count()),
                     ),
-                    &replacement,
+                    &with_line_ending(&replacement, self.line_ending_near(line)),
                 );
 
                 let focused = self.window_mut();
@@ -19758,10 +19764,11 @@ impl Editor {
                 let document = self.current_buffer();
                 let start = document.char_idx_to_position(document.position_to_char_idx(next_line));
                 // At unterminated EOF the separator belongs before the new line's indentation.
+                let ending = self.line_ending_near(line);
                 let text = if start.line == line {
-                    format!("\n{inserted_prefix}")
+                    format!("{ending}{inserted_prefix}")
                 } else {
-                    format!("{inserted_prefix}\n")
+                    format!("{inserted_prefix}{ending}")
                 };
                 self.replace_range(TextRange::insertion(start), &text);
                 let focused = self.window_mut();
@@ -19812,7 +19819,7 @@ impl Editor {
                 }
                 self.replace_range(
                     TextRange::insertion(TextPosition::new(line, 0)),
-                    &format!("{inserted_prefix}\n"),
+                    &format!("{inserted_prefix}{}", self.line_ending_near(line)),
                 );
                 self.window_mut().cx = grapheme_len(inserted_prefix);
                 self.mode = Mode::Insert;
@@ -20570,6 +20577,7 @@ impl Editor {
                     self.position_at_line(*y, GoToLinePosition::Center);
                     self.window_mut().cx = std::cmp::min(*x, self.line_length().saturating_sub(1));
                     self.check_bounds();
+                    self.refresh_cursor_goal();
                     #[cfg(feature = "helix")]
                     self.sync_felix_host_jump();
                     self.render(buffer)?;
@@ -20720,6 +20728,8 @@ impl Editor {
                     let scroll_lines = self.config.mouse_scroll_lines.unwrap_or(3);
                     if self.active_has_expanded_markdown() {
                         self.scroll_markdown_viewport(false, scroll_lines);
+                        #[cfg(feature = "helix")]
+                        self.felix_follow_scroll();
                         self.render_motion_frame(buffer)?;
                     } else {
                         let old_vtop = self.window().vtop;
@@ -20738,6 +20748,8 @@ impl Editor {
                                 self.window().cy.saturating_add(scrolled_lines).min(max_cy);
                             self.window_mut().skipcol = 0;
                             self.clamp_cursor_to_scrolled_viewport();
+                            #[cfg(feature = "helix")]
+                            self.felix_follow_scroll();
                             self.render_motion_frame(buffer)?;
                         }
                     }
@@ -20746,6 +20758,8 @@ impl Editor {
                     let scroll_lines = self.config.mouse_scroll_lines.unwrap_or(3);
                     if self.active_has_expanded_markdown() {
                         self.scroll_markdown_viewport(true, scroll_lines);
+                        #[cfg(feature = "helix")]
+                        self.felix_follow_scroll();
                         self.render_motion_frame(buffer)?;
                     } else {
                         let viewport_height = self.vheight().max(1);
@@ -20778,6 +20792,8 @@ impl Editor {
                                 .max(scrolloff);
                             self.window_mut().skipcol = 0;
                             self.clamp_cursor_to_scrolled_viewport();
+                            #[cfg(feature = "helix")]
+                            self.felix_follow_scroll();
                             self.render_motion_frame(buffer)?;
                         }
                     }
@@ -23429,7 +23445,11 @@ impl Editor {
     }
 
     fn import_macro_register(&mut self, name: char, content: &Content) {
-        if name.is_ascii_alphanumeric() {
+        // Only characterwise text can be the notation of a macro.
+        if name == '-' || name.is_ascii_alphanumeric() && content.kind != ContentKind::Charwise {
+            let register = file_vim::vim_register(content);
+            self.file_vim.session.registers_mut().set(name, register);
+        } else if name.is_ascii_alphanumeric() {
             if let Ok(events) = Self::macro_events_from_notation(&content.text) {
                 let keys = events.iter().filter_map(Self::file_macro_key).collect();
                 self.file_vim
@@ -26402,6 +26422,22 @@ impl Editor {
     fn replace_scalars(&mut self, start: usize, end: usize, text: &str) {
         let (range, text) = self.current_buffer().scalar_replacement(start, end, text);
         self.replace_range(range, &text);
+    }
+
+    /// The ending for a new line beside `line`. An unterminated last line follows the one above.
+    fn line_ending_near(&self, line: usize) -> &'static str {
+        let buffer = self.current_buffer();
+        let ending = |line| {
+            let text = buffer.get(line)?;
+            if text.ends_with("\r\n") {
+                Some("\r\n")
+            } else {
+                text.ends_with('\n').then_some("\n")
+            }
+        };
+        ending(line)
+            .or_else(|| ending(line.checked_sub(1)?))
+            .unwrap_or("\n")
     }
 
     fn replace_range(&mut self, range: TextRange, new_text: &str) {
@@ -49404,6 +49440,144 @@ while True:
             .await
             .unwrap();
         assert_eq!((editor.window().cx, editor.window().cy), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn following_a_hover_link_draws_the_cursor_on_the_character_that_x_deletes() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("sample.txt");
+        let source = "name foo\n  bar();\nfinal\n";
+        std::fs::write(&file, source).unwrap();
+        let mut harness = RenderedCursorHarness::new(source, (0, 0));
+        *harness.editor.current_buffer_mut() =
+            Buffer::new(Some(file.to_string_lossy().into_owned()), source.into());
+        harness.editor.render(&mut harness.buffer).unwrap();
+        for _ in 0..5 {
+            harness.press_char('l').await;
+        }
+        harness.editor.track_hover(42);
+        let target = json!({
+            "uri": crate::lsp::file_uri(&file).unwrap(),
+            "range": {
+                "start": {"line": 1, "character": 2},
+                "end": {"line": 1, "character": 5},
+            },
+        });
+        let show = harness.editor.hover_action(&ResponseMessage {
+            id: 42,
+            request: None,
+            result: json!({"contents": "Docs", "actions": [{"title": "Go to ", "commands": [
+                {"command": "rust-analyzer.gotoLocation", "title": "bar", "arguments": [target]},
+            ]}]}),
+        });
+        assert!(matches!(show, Some(Action::ShowDialog)));
+
+        // The focused card hides the editor cursor.
+        harness
+            .editor
+            .process_editor_event(
+                Event::Key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT)),
+                &mut harness.buffer,
+                &mut harness.runtime,
+                EventRenderMode::Immediate,
+            )
+            .await
+            .unwrap();
+        harness
+            .press(KeyCode::Enter, KeyModifiers::NONE, "following the link")
+            .await;
+
+        harness.assert_cursor((2, 1), "following the link");
+        harness.press_char('x').await;
+        assert_eq!(
+            harness.editor.current_buffer().contents(),
+            "name foo\n  ar();\nfinal\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_control_character_has_its_own_visible_cell() {
+        let mut editor = test_editor(/*width*/ 40, /*height*/ 10);
+        let mut frame = RenderBuffer::new(/*width*/ 40, /*height*/ 10, &Style::default());
+        let mut runtime = Runtime::new();
+        let source = "abc\0def \u{7f}\u{9b}!\n";
+        *editor.current_buffer_mut() = Buffer::new(None, source.to_string());
+        editor.render(&mut frame).unwrap();
+        let (left, row) = editor.render_cursor_position().unwrap();
+        let drawn = |frame: &RenderBuffer| {
+            (0..11)
+                .map(|x| frame.cells[row * frame.width + left + x].text.clone())
+                .collect::<String>()
+        };
+        assert_eq!(drawn(&frame), "abc·def ··!");
+
+        for column in 0..11 {
+            assert_eq!(
+                editor.render_cursor_position(),
+                Some((left + column, row)),
+                "column {column}"
+            );
+            editor
+                .execute(&Action::MoveRight, &mut frame, &mut runtime)
+                .await
+                .unwrap();
+        }
+        assert_eq!(editor.current_buffer().contents(), source);
+    }
+
+    #[tokio::test]
+    async fn shrinking_the_terminal_keeps_the_file_visible_beside_every_docked_panel() {
+        for (side, size) in [
+            (plugin::PanelSide::Top, 14),
+            (plugin::PanelSide::Bottom, 14),
+            (plugin::PanelSide::Left, 40),
+            (plugin::PanelSide::Right, 40),
+        ] {
+            let mut editor = test_editor(/*width*/ 96, /*height*/ 26);
+            let mut frame =
+                RenderBuffer::new(/*width*/ 96, /*height*/ 26, &Style::default());
+            *editor.current_buffer_mut() = Buffer::new(None, "the editor\n".to_string());
+            editor.panel_manager.create_panel(
+                "tree".into(),
+                plugin::PanelConfig {
+                    side,
+                    width: size,
+                    ..Default::default()
+                },
+            );
+            editor.apply_panel_layout();
+            editor.render(&mut frame).unwrap();
+
+            editor.resize_terminal_surface(35, 11, &mut frame);
+            editor.render(&mut frame).unwrap();
+
+            let (x, y) = editor.render_cursor_position().unwrap();
+            assert_eq!(frame.cells[y * frame.width + x].text, "t", "{side:?}");
+            assert_eq!(editor.panel_manager.panel_at_position(x, y, 35, 11), None);
+            let window = editor.window();
+            for corner in [
+                window.position,
+                Point::new(
+                    window.position.x + window.size.0 - 1,
+                    window.position.y + window.size.1 - 1,
+                ),
+            ] {
+                assert_eq!(
+                    editor
+                        .panel_manager
+                        .panel_at_position(corner.x, corner.y, 35, 11),
+                    None,
+                    "{side:?} covers the editor at {corner:?}"
+                );
+                assert!(
+                    editor
+                        .panel_manager
+                        .panel_divider_at_position(corner.x, corner.y, 35, 11)
+                        .is_none(),
+                    "{side:?} divider covers the editor at {corner:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

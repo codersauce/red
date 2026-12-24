@@ -680,6 +680,37 @@ impl Editor {
         self.felix.generation = self.felix.generation.wrapping_add(1);
     }
 
+    /// Scrolling moves the cursor only when it would leave the viewport margin. Like a page
+    /// motion, it then takes the primary selection along, so the cursor on screen is always
+    /// the one that the next key edits.
+    pub(super) fn felix_follow_scroll(&mut self) {
+        if self.config.editing_model != crate::config::EditingModel::Helix {
+            return;
+        }
+        self.check_bounds();
+        let Some((doc, view, _, _)) = self.felix_owner() else {
+            return;
+        };
+        let Some(selections) = self.felix.selections.get(&(doc, view)) else {
+            return;
+        };
+        let buffer = self.current_buffer();
+        let head = buffer.position_to_char_idx(self.cursor_text_position());
+        let rope = buffer.contents_snapshot();
+        let text = rope.slice(..);
+        if selections.primary().cursor(text) == head {
+            return;
+        }
+        let extend = self.felix.session.mode == felix_core::Mode::Select;
+        let mut ranges = selections.ranges().to_vec();
+        ranges[selections.primary_index()] = selections.primary().move_to(text, head, extend);
+        let Some(next) = Selections::new(text, ranges, selections.primary_index()) else {
+            return;
+        };
+        self.felix.selections.insert((doc, view), next);
+        self.felix.generation = self.felix.generation.wrapping_add(1);
+    }
+
     fn felix_selection_at_cursor(&self) -> Selections {
         let buffer = self.current_buffer();
         let pos = buffer.position_to_char_idx(self.cursor_text_position());
@@ -2537,6 +2568,96 @@ mod tests {
             }
             assert_eq!(editor.current_buffer().contents(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn wheel_scrolling_never_separates_the_cursor_from_the_selection_it_edits() {
+        let text = (1..=80)
+            .map(|line| format!("{}row {line:02}\n", " ".repeat(2 * (line % 4))))
+            .collect::<String>();
+        for wrap in [true, false] {
+            let (mut editor, mut frame, mut runtime) = fixture_editor(&text);
+            editor.window_mut().wrap = wrap;
+            editor.config.scrolloff = Some(3);
+            editor.test_set_size(80, 12);
+            helix_keys(&mut editor, "6j").await;
+            let primary = |editor: &Editor| {
+                let buffer = editor.current_buffer();
+                let text = buffer.contents_snapshot();
+                buffer.char_idx_to_position(
+                    editor
+                        .felix_active_selection()
+                        .unwrap()
+                        .primary()
+                        .cursor(text.slice(..)),
+                )
+            };
+
+            // The selected line stays inside the margin, so the selection stays too.
+            editor
+                .execute(&Action::ScrollDown, &mut frame, &mut runtime)
+                .await
+                .unwrap();
+            assert_eq!(primary(&editor), TextPosition::new(6, 0), "wrap={wrap}");
+            assert_eq!(cursor(&editor), primary(&editor), "wrap={wrap}");
+
+            // The next notch would hide it. The cursor and the selection move together.
+            editor
+                .execute(&Action::ScrollDown, &mut frame, &mut runtime)
+                .await
+                .unwrap();
+            assert_eq!(cursor(&editor).line, 9, "wrap={wrap}");
+            assert_eq!(primary(&editor), cursor(&editor), "wrap={wrap}");
+            helix_keys(&mut editor, "rZ").await;
+            let lines = editor.current_buffer().contents();
+            let lines = lines.lines().collect::<Vec<_>>();
+            assert_eq!(lines[6], "      row 07", "wrap={wrap}");
+            assert_eq!(lines[9], "Z   row 10", "wrap={wrap}");
+
+            for _ in 0..2 {
+                editor
+                    .execute(&Action::ScrollUp, &mut frame, &mut runtime)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(primary(&editor), cursor(&editor), "wrap={wrap}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wheel_scrolling_keeps_a_visible_selection_on_the_line_ending() {
+        let (mut editor, mut frame, mut runtime) = fixture_editor(&"row\n".repeat(80));
+        editor.config.scrolloff = Some(3);
+        editor.test_set_size(80, 12);
+        helix_keys(&mut editor, "6jglal").await;
+        let before = editor.felix_active_selection().cloned();
+        editor
+            .execute(&Action::ScrollDown, &mut frame, &mut runtime)
+            .await
+            .unwrap();
+        assert_eq!(editor.window().vtop, 3);
+        assert_eq!(editor.felix_active_selection().cloned(), before);
+    }
+
+    #[tokio::test]
+    async fn wheel_scrolling_extends_only_the_primary_selection_in_select_mode() {
+        let text = "row\n".repeat(80);
+        let (mut editor, mut frame, mut runtime) = fixture_editor(&text);
+        editor.config.scrolloff = Some(3);
+        editor.test_set_size(80, 12);
+        helix_keys(&mut editor, "6jv").await;
+        for _ in 0..2 {
+            editor
+                .execute(&Action::ScrollDown, &mut frame, &mut runtime)
+                .await
+                .unwrap();
+        }
+        let selection = editor.felix_active_selection().unwrap();
+        assert_eq!(selection.ranges().len(), 1);
+        assert_eq!(
+            (selection.primary().start(), selection.primary().end()),
+            (6 * 4, 9 * 4 + 1)
+        );
     }
 
     #[tokio::test]

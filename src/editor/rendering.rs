@@ -37,9 +37,9 @@ use crate::{
     ui::{statusline_section_icon, statusline_slot_style, IconCatalog},
     undo::{TextPosition, TextRange},
     unicode_utils::{
-        char_prefix, display_width, fit_display_width, grapheme_len, is_printable_ascii,
-        trim_line_ending, truncate_display_width, truncate_display_width_from_end,
-        truncate_display_width_with_marker, TruncationSide,
+        char_prefix, display_width, document_cell_width, fit_display_width, grapheme_len,
+        is_control_grapheme, is_printable_ascii, trim_line_ending, truncate_display_width,
+        truncate_display_width_from_end, truncate_display_width_with_marker, TruncationSide,
     },
     utils::{expand_user_path, get_workspace_path},
     window::WindowId,
@@ -1308,7 +1308,11 @@ fn render_source_segment(
                 continue;
             }
         }
-        if grapheme == "\t" || (width > 0 && display_width(grapheme) == 0) {
+        if is_control_grapheme(grapheme) {
+            // The terminal would drop or run the character. Its cell must still be visible,
+            // because the cursor can stop there and edits change it.
+            buffer.set_text(geometry.x + local_x, geometry.y, "·", style);
+        } else if grapheme == "\t" || (width > 0 && display_width(grapheme) == 0) {
             let cells = segment.visible_columns_before(grapheme_col + width)
                 - segment.visible_columns_before(grapheme_col);
             buffer.fill_ascii_spaces(
@@ -1643,8 +1647,14 @@ impl Editor {
                     .panel_manager
                     .reserved_right_width(usize::from(self.size.0))
                     > 0
-                || self.panel_manager.reserved_top_height() > 0
-                || self.panel_manager.reserved_bottom_height() > 0);
+                || self
+                    .panel_manager
+                    .reserved_top_height(usize::from(self.size.1))
+                    > 0
+                || self
+                    .panel_manager
+                    .reserved_bottom_height(usize::from(self.size.1))
+                    > 0);
         self.previous_render_buffer.is_some()
             && self.learn_session.is_none()
             && !self.force_full_redraw
@@ -2663,12 +2673,14 @@ impl Editor {
                 let cells = if grapheme == "\t" {
                     tab_width.advance(col)
                 } else {
-                    display_width(grapheme)
+                    document_cell_width(grapheme)
                 };
                 if x.saturating_add(cells) > width {
                     break;
                 }
-                if grapheme == "\t" {
+                if is_control_grapheme(grapheme) {
+                    buffer.set_text(start_x + x, y, "·", style);
+                } else if grapheme == "\t" {
                     buffer.set_text(start_x + x, y, &" ".repeat(cells), style);
                 } else {
                     buffer.set_text(start_x + x, y, grapheme, style);
@@ -5596,14 +5608,15 @@ mod tests {
         const LINE: &str = "\u{1b}[2m2026-09-19T16:33:34Z\u{1b}[0m \
             \u{1b}[32mINFO\u{1b}[0m starting wireproxy \
             \u{1b}[3mlisten\u{1b}[0;2m=\u{1b}[0m127.0.0.1:27999";
-        const EXPECTED: &str = "[2m2026-09-19T16:33:34Z[0m \
-            [32mINFO[0m starting wireproxy \
-            [3mlisten[0;2m=[0m127.0.0.1:27999";
+        const EXPECTED: &str = "·[2m2026-09-19T16:33:34Z·[0m \
+            ·[32mINFO·[0m starting wireproxy \
+            ·[3mlisten·[0;2m=·[0m127.0.0.1:27999";
         let theme = Theme::default();
-        let mut source = segment(0, display_width(LINE), true);
+        let width = display_width(EXPECTED);
+        let mut source = segment(0, width, true);
         source.end_byte = LINE.len();
         let mut cursor = StyleCursor::new(&[]);
-        let mut buffer = RenderBuffer::new(EXPECTED.len() + 2, 1, &theme.style);
+        let mut buffer = RenderBuffer::new(width + 2, 1, &theme.style);
         let width = buffer.width;
 
         render_source_segment(
