@@ -668,6 +668,11 @@ impl Buffer {
             return false;
         };
         let saved = saved.to_string();
+        // Discards every unsaved change, even if the two diffs below match equal
+        // characters in different ways and find no overlap.
+        if saved == proposed {
+            return false;
+        }
         let current = self.contents();
         let user_diff = similar::TextDiff::configure()
             .timeout(std::time::Duration::from_millis(250))
@@ -676,31 +681,24 @@ impl Buffer {
             .timeout(std::time::Duration::from_millis(250))
             .diff_chars(current.as_str(), proposed);
 
-        !user_diff
-            .ops()
+        let agent_changes = crate::diff_ranges::changed_ranges(proposed_diff.ops());
+        !crate::diff_ranges::changed_ranges(user_diff.ops())
             .iter()
-            .filter(|operation| operation.tag() != similar::DiffTag::Equal)
-            .any(|user_change| {
-                let protected = user_change.new_range();
-                proposed_diff
-                    .ops()
-                    .iter()
-                    .filter(|operation| operation.tag() != similar::DiffTag::Equal)
-                    .any(|agent_change| {
-                        let changed = agent_change.old_range();
-                        match (protected.is_empty(), changed.is_empty()) {
-                            (true, true) => protected.start == changed.start,
-                            (true, false) => {
-                                changed.start <= protected.start && protected.start < changed.end
-                            }
-                            (false, true) => {
-                                protected.start < changed.start && changed.start < protected.end
-                            }
-                            (false, false) => {
-                                protected.start < changed.end && changed.start < protected.end
-                            }
+            .any(|(_, protected)| {
+                agent_changes.iter().any(|(changed, _)| {
+                    match (protected.is_empty(), changed.is_empty()) {
+                        (true, true) => protected.start == changed.start,
+                        (true, false) => {
+                            changed.start <= protected.start && protected.start < changed.end
                         }
-                    })
+                        (false, true) => {
+                            protected.start < changed.start && changed.start < protected.end
+                        }
+                        (false, false) => {
+                            protected.start < changed.end && changed.start < protected.end
+                        }
+                    }
+                })
             })
     }
 
@@ -1707,6 +1705,7 @@ enum CharType {
 mod test {
     use super::*;
     use std::fs;
+    use std::ops::Range;
     use std::path::PathBuf;
 
     #[cfg(unix)]
@@ -2027,6 +2026,81 @@ mod test {
 
         assert!(!buffer.preserves_unsaved_edits("remove\nkeep\n"));
         assert!(buffer.preserves_unsaved_edits("keep\nagent\n"));
+    }
+
+    #[test]
+    fn agent_edits_cannot_restore_the_saved_text_over_unsaved_changes() {
+        let mut buffer = Buffer::new(None, "ba".to_string());
+        replace_all(&mut buffer, "aa");
+
+        assert!(!buffer.preserves_unsaved_edits("ba"));
+    }
+
+    /// Runs of changed characters, as ranges of the old and the new text. Counts
+    /// the characters of every change instead of using the positions of the diff.
+    fn changed_runs(before: &str, after: &str) -> Vec<(Range<usize>, Range<usize>)> {
+        let diff = similar::TextDiff::from_chars(before, after);
+        let (mut old, mut new, mut in_run) = (0, 0, false);
+        let mut runs: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+        for change in diff.iter_all_changes() {
+            let tag = change.tag();
+            if tag != similar::ChangeTag::Equal && !in_run {
+                runs.push((old..old, new..new));
+            }
+            in_run = tag != similar::ChangeTag::Equal;
+            old += usize::from(tag != similar::ChangeTag::Insert);
+            new += usize::from(tag != similar::ChangeTag::Delete);
+            if in_run {
+                let run = runs.last_mut().unwrap();
+                (run.0.end, run.1.end) = (old, new);
+            }
+        }
+        runs
+    }
+
+    #[test]
+    fn agent_edits_are_accepted_only_beside_unsaved_changes_in_random_texts() {
+        let mut texts = crate::diff_ranges::random_texts(2);
+        let (mut accepted, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            let [saved, current, proposed] = [(); 3].map(|()| texts.next().unwrap());
+            let mut buffer = Buffer::new(None, saved);
+            // An empty buffer holds one line break.
+            let saved = buffer.contents();
+            if saved == current || current == proposed {
+                continue;
+            }
+            replace_all(&mut buffer, &current);
+            let case = format!("{saved:?} -> {current:?} -> {proposed:?}");
+
+            let agent = changed_runs(&current, &proposed);
+            let conflict = changed_runs(&saved, &current).into_iter().any(|(_, user)| {
+                agent.iter().any(|(changed, _)| {
+                    if user.is_empty() && changed.is_empty() {
+                        // Text would be put back where the user deleted some.
+                        user.start == changed.start
+                    } else if user.is_empty() {
+                        changed.contains(&user.start)
+                    } else if changed.is_empty() {
+                        user.start < changed.start && changed.start < user.end
+                    } else {
+                        changed.clone().any(|index| user.contains(&index))
+                    }
+                })
+            });
+            assert_eq!(
+                buffer.preserves_unsaved_edits(&proposed),
+                !conflict && proposed != saved,
+                "{case}"
+            );
+            assert!(!buffer.preserves_unsaved_edits(&saved), "{case}");
+            if conflict {
+                refused += 1;
+            } else {
+                accepted += 1;
+            }
+        }
+        assert!(accepted > 100 && refused > 100, "{accepted} {refused}");
     }
 
     #[tokio::test]

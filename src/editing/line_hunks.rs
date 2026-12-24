@@ -8,7 +8,9 @@
 
 use std::{ops::Range, time::Duration};
 
-use similar::{DiffOp, DiffTag, TextDiff};
+use similar::{DiffTag, TextDiff};
+
+use crate::diff_ranges::{changed_ranges, op_ranges};
 
 /// Bounds diffing on very large or very different files; a timed-out diff is still
 /// correct, only less minimal.
@@ -61,11 +63,7 @@ pub(crate) fn hunks_from_diff(diff: &LineDiff<'_>) -> Vec<LineHunk> {
     }
     let new_lines: Vec<&str> = diff.new_slices().to_vec();
     let mut hunks: Vec<LineHunk> = Vec::new();
-    for op in diff.ops() {
-        if op.tag() == DiffTag::Equal {
-            continue;
-        }
-        let (old, new) = (op.old_range(), op.new_range());
+    for (old, new) in changed_ranges(diff.ops()) {
         match hunks.last_mut() {
             Some(last) if last.old_lines.end == old.start && last.new_lines.end == new.start => {
                 last.old_lines.end = old.end;
@@ -147,11 +145,11 @@ pub(crate) fn anchor_edits(
         let diff = TextDiff::configure()
             .deadline(deadline)
             .diff_chars(old, hunk.new_text.as_str());
-        for op in diff.ops().iter().filter(|op| op.tag() != DiffTag::Equal) {
+        for (old, new) in changed_ranges(diff.ops()) {
             changes.push(AppliedTextEdit {
-                start_char: base + op.old_range().start,
-                end_char: base + op.old_range().end,
-                new_char_len: op.new_range().len(),
+                start_char: base + old.start,
+                end_char: base + old.end,
+                new_char_len: new.len(),
             });
         }
     }
@@ -219,13 +217,14 @@ pub(crate) fn unified_diff(
     let mut total = 0;
     let clean = preview_line_text;
     for group in diff.grouped_ops(context) {
-        let (Some(first), Some(last)) = (group.first(), group.last()) else {
-            continue;
+        // Only the first group can start with a change, and then at the first line.
+        let (old_start, new_start) = match group.first() {
+            Some(op) if op.tag() == DiffTag::Equal => (op.old_range().start, op.new_range().start),
+            Some(_) => (0, 0),
+            None => continue,
         };
-        let old_start = first.old_range().start;
-        let new_start = first.new_range().start;
-        let old_len = last.old_range().end - old_start;
-        let new_len = last.new_range().end - new_start;
+        let old_len = group.iter().map(|op| op.old_range().len()).sum();
+        let new_len = group.iter().map(|op| op.new_range().len()).sum();
         let mut push = |line: DiffLine, lines: &mut Vec<DiffLine>| {
             total += 1;
             if lines.len() < max_lines {
@@ -245,8 +244,7 @@ pub(crate) fn unified_diff(
             },
             &mut lines,
         );
-        for op in &group {
-            let (tag, old_range, new_range) = op_ranges(op);
+        for (tag, old_range, new_range) in op_ranges((old_start, new_start), &group) {
             match tag {
                 DiffTag::Equal => {
                     for (offset, line) in old[old_range.clone()].iter().enumerate() {
@@ -293,10 +291,6 @@ pub(crate) fn unified_diff(
     (lines, stat, total)
 }
 
-fn op_ranges(op: &DiffOp) -> (DiffTag, Range<usize>, Range<usize>) {
-    (op.tag(), op.old_range(), op.new_range())
-}
-
 /// `start,len` in unified-diff notation, where an empty range names the line before it.
 fn hunk_range(start: usize, len: usize) -> String {
     match len {
@@ -309,6 +303,7 @@ fn hunk_range(start: usize, len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diff_ranges::random_texts;
 
     fn apply(before: &str, hunks: &[LineHunk]) -> String {
         let mut chars: Vec<char> = before.chars().collect();
@@ -347,6 +342,66 @@ mod tests {
             );
         }
         assert!(line_hunks("same\n", "same\n").is_empty());
+    }
+
+    #[test]
+    fn hunks_keep_the_order_of_lines_when_equal_lines_can_be_matched_differently() {
+        let (before, after) = ("a\n\n", "\n\nb");
+        assert_eq!(apply(before, &line_hunks(before, after)), after);
+    }
+
+    #[test]
+    fn hunks_anchors_and_headers_reproduce_random_documents() {
+        let mut texts = random_texts(1);
+        for _ in 0..20_000 {
+            let (before, after) = (texts.next().unwrap(), texts.next().unwrap());
+            let case = format!("{before:?} -> {after:?}");
+            let hunks = line_hunks(&before, &after);
+            assert_eq!(apply(&before, &hunks), after, "{case}");
+            for pair in hunks.windows(2) {
+                assert!(pair[0].old_lines.end < pair[1].old_lines.start, "{case}");
+                assert!(pair[0].new_lines.end < pair[1].new_lines.start, "{case}");
+            }
+
+            // The edits run backwards, so the text before each one is still old.
+            let mut length = before.chars().count();
+            let mut limit = length;
+            for edit in anchor_edits(0, &before, &after) {
+                assert!(edit.start_char <= edit.end_char, "{case}");
+                assert!(edit.end_char <= limit, "{case}");
+                limit = edit.start_char;
+                length = length - (edit.end_char - edit.start_char) + edit.new_char_len;
+            }
+            assert_eq!(length, after.chars().count(), "{case}");
+
+            let old: Vec<&str> = before.split_inclusive('\n').collect();
+            let (mut rebuilt, mut at) = (Vec::new(), 0);
+            for line in unified_diff(&line_diff(&before, &after), 0, usize::MAX).0 {
+                match line.kind {
+                    DiffLineKind::Hunk => {
+                        let start = |range: &str| {
+                            let (start, len) =
+                                range[1..].split_once(',').unwrap_or((&range[1..], "1"));
+                            start.parse::<usize>().unwrap() - usize::from(len != "0")
+                        };
+                        let ranges: Vec<&str> = line.text.split(' ').collect();
+                        rebuilt.extend(
+                            old[at..start(ranges[1])]
+                                .iter()
+                                .map(|l| preview_line_text(l)),
+                        );
+                        at = start(ranges[1]);
+                        assert_eq!(rebuilt.len(), start(ranges[2]), "{case}");
+                    }
+                    DiffLineKind::Context => unreachable!("no context was asked for"),
+                    DiffLineKind::Removed => at += 1,
+                    DiffLineKind::Added => rebuilt.push(line.text),
+                }
+            }
+            rebuilt.extend(old[at..].iter().map(|l| preview_line_text(l)));
+            let expected: Vec<_> = after.split_inclusive('\n').map(preview_line_text).collect();
+            assert_eq!(rebuilt, expected, "{case}");
+        }
     }
 
     #[test]

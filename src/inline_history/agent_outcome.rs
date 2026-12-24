@@ -65,11 +65,9 @@ impl InlineAgentEdit {
     }
 
     fn diff_lines(before: &str, after: &str) -> Vec<usize> {
-        similar::TextDiff::from_lines(before, after)
-            .ops()
-            .iter()
-            .filter(|op| op.tag() != similar::DiffTag::Equal)
-            .map(|op| op.new_range().start)
+        crate::diff_ranges::changed_ranges(similar::TextDiff::from_lines(before, after).ops())
+            .into_iter()
+            .map(|(_, new)| new.start)
             .collect()
     }
 }
@@ -168,8 +166,10 @@ impl InlineAgentOutcome {
                     edit.before.len() <= MAX_IMAGE_BYTES
                         && edit.after.len() <= MAX_IMAGE_BYTES
                         && !edit.transaction_ids.is_empty()
-                        && edit.changed_lines
-                            == InlineAgentEdit::diff_lines(&edit.before, &edit.after),
+                        // Red 0.17 stored some of these lines wrong. Rejecting them
+                        // would discard the whole session.
+                        && edit.changed_lines.len()
+                            == InlineAgentEdit::diff_lines(&edit.before, &edit.after).len(),
                     "Agent outcome edit exceeds its limits"
                 );
             }

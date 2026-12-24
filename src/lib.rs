@@ -34,6 +34,7 @@ pub mod command_palette;
 mod comment;
 pub mod config;
 pub mod copilot;
+mod diff_ranges;
 pub mod dispatcher;
 mod download;
 pub mod editing;

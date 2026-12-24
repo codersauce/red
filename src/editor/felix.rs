@@ -822,14 +822,11 @@ impl Editor {
             let diff = similar::TextDiff::configure()
                 .timeout(std::time::Duration::from_millis(250))
                 .diff_chars(old.as_str(), hunk.new_text.as_str());
-            for op in diff
-                .ops()
-                .iter()
+            for (range, new) in crate::diff_ranges::changed_ranges(diff.ops())
+                .into_iter()
                 .rev()
-                .filter(|op| op.tag() != similar::DiffTag::Equal)
             {
-                let range = op.old_range();
-                let insert = diff.new_slices()[op.new_range()].concat();
+                let insert = diff.new_slices()[new].concat();
                 apply(self, start + range.start, start + range.end, &insert);
             }
         }
@@ -2493,6 +2490,25 @@ mod tests {
             let presented = frame.cells.clone();
             editor.render(&mut frame).unwrap();
             assert_eq!(presented, frame.cells, "presented frame after {key}");
+        }
+    }
+
+    #[test]
+    fn rewritten_lines_match_the_new_text_in_random_documents() {
+        let mut texts = crate::diff_ranges::random_texts(3);
+        let (mut editor, _, _) = fixture_editor("");
+        for _ in 0..3_000 {
+            let (before, after) = (texts.next().unwrap(), texts.next().unwrap());
+            for text in [&before, &after] {
+                editor.begin_transaction("reload file");
+                editor.replace_reloaded_contents(text);
+                editor.commit_transaction(editor.cursor_snapshot());
+            }
+            assert_eq!(
+                editor.current_buffer().contents(),
+                after,
+                "{before:?} -> {after:?}"
+            );
         }
     }
 
