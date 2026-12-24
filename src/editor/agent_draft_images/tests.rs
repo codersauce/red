@@ -1,10 +1,12 @@
+use std::{collections::VecDeque, sync::mpsc};
+
 use crossterm::event::KeyEvent;
 
 use super::super::image_frame::image_hidden_by_overlays;
 use super::*;
 use crate::{
     buffer::Buffer,
-    clipboard::{ClipboardImage, ClipboardProvider},
+    clipboard::{ClipboardImage, ClipboardProvider, ImageReader},
     config::MarkdownImagesMode,
     images::ImageOutput,
     plugin::{PanelConfig, PanelSide, TextPanelComposerConfig},
@@ -22,8 +24,9 @@ impl ClipboardProvider for PictureClipboard {
         Ok(())
     }
 
-    fn get_image(&mut self) -> anyhow::Result<Option<ClipboardImage>> {
-        self.0.clone().map_err(anyhow::Error::msg)
+    fn image_reader(&self) -> Option<ImageReader> {
+        let picture = self.0.clone().map_err(anyhow::Error::msg);
+        Some(Box::new(|| picture))
     }
 }
 
@@ -74,6 +77,15 @@ fn control_v() -> Event {
     Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL))
 }
 
+/// Presses Ctrl-V and waits for the picture. Returns whether the key was taken.
+fn paste(editor: &mut Editor, directory: &Path) -> bool {
+    let taken = editor
+        .paste_draft_image_into(&control_v(), directory)
+        .is_some();
+    editor.finish_picture_paste();
+    taken
+}
+
 /// Draws until every picture has loaded, and returns the text of the panel.
 fn render(editor: &mut Editor) -> String {
     let mut buffer = RenderBuffer::new(100, 30, &Style::default());
@@ -103,8 +115,7 @@ fn control_v_attaches_the_picture_on_the_clipboard() {
     let dir = tempfile::tempdir().unwrap();
     let mut editor = editor(MarkdownImagesMode::Kitty);
     editor.clipboard = Box::new(PictureClipboard(Ok(Some(picture(40, 20)))));
-    let action = editor.paste_draft_image_into(&control_v(), dir.path());
-    assert!(action.is_some());
+    assert!(paste(&mut editor, dir.path()));
     assert_eq!(draft(&editor), "[Image #1] ");
     let images = editor.panel_manager.images().in_text(&draft(&editor));
     assert_eq!(images[0].file.parent(), Some(dir.path()));
@@ -115,23 +126,81 @@ fn control_v_attaches_the_picture_on_the_clipboard() {
 fn control_v_without_a_picture_stays_with_the_text_field() {
     let dir = tempfile::tempdir().unwrap();
     let mut editor = editor(MarkdownImagesMode::Kitty);
+    // Without access to a clipboard, at once.
+    assert!(!paste(&mut editor, dir.path()));
     editor.clipboard = Box::new(PictureClipboard(Ok(None)));
-    assert!(editor
-        .paste_draft_image_into(&control_v(), dir.path())
-        .is_none());
+    assert!(paste(&mut editor, dir.path()));
+    let mut events = VecDeque::from([Event::FocusGained]);
+    editor.picture_paste.release_into(&mut events);
+    assert_eq!(events, [control_v(), Event::FocusGained], "the key again");
+    assert!(!paste(&mut editor, dir.path()));
 
     // In Normal mode the key selects a block, also with a picture at hand.
     editor.clipboard = Box::new(PictureClipboard(Ok(Some(picture(4, 2)))));
     let escape = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     editor.panel_manager.handle_focused_text_input(&escape, 100);
-    assert!(editor
-        .paste_draft_image_into(&control_v(), dir.path())
-        .is_none());
+    assert!(!paste(&mut editor, dir.path()));
     editor.panel_manager.focus_editor();
+    assert!(!paste(&mut editor, dir.path()));
+    assert_eq!(draft(&editor), "");
+}
+
+/// A clipboard whose picture takes as long as the test wants.
+struct SlowClipboard(std::sync::Mutex<Option<mpsc::Receiver<ClipboardImage>>>);
+
+impl ClipboardProvider for SlowClipboard {
+    fn get_text(&mut self) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn set_text(&mut self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn image_reader(&self) -> Option<ImageReader> {
+        let picture = self.0.lock().unwrap().take()?;
+        Some(Box::new(move || Ok(Some(picture.recv()?))))
+    }
+}
+
+#[tokio::test]
+async fn typed_text_waits_for_a_slow_picture_and_lands_behind_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = editor(MarkdownImagesMode::Kitty);
+    open_first_prompt(&mut editor, "see");
+    let (sender, picture_to_come) = mpsc::channel();
+    editor.clipboard = Box::new(SlowClipboard(Some(picture_to_come).into()));
     assert!(editor
         .paste_draft_image_into(&control_v(), dir.path())
-        .is_none());
-    assert_eq!(draft(&editor), "");
+        .is_some());
+
+    let mut buffer = RenderBuffer::new(100, 30, &Style::default());
+    let mut runtime = crate::plugin::Runtime::new();
+    let mut events = VecDeque::new();
+    let key = |character| Event::Key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+    let mode = crate::editor::EventRenderMode::Immediate;
+    for character in ['o', 'k'] {
+        editor
+            .process_editor_event(key(character), &mut buffer, &mut runtime, mode)
+            .await
+            .unwrap();
+    }
+    assert!(!editor.poll_picture_paste());
+    editor.picture_paste.release_into(&mut events);
+    assert_eq!(first_prompt(&editor), "see");
+    assert!(events.is_empty(), "still waiting");
+
+    sender.send(picture(40, 20)).unwrap();
+    editor.finish_picture_paste();
+    events.push_back(key('!'));
+    editor.picture_paste.release_into(&mut events);
+    for event in events {
+        editor
+            .process_editor_event(event, &mut buffer, &mut runtime, mode)
+            .await
+            .unwrap();
+    }
+    assert_eq!(first_prompt(&editor), "see [Image #1] ok!");
 }
 
 #[test]
@@ -146,9 +215,7 @@ fn a_clipboard_that_fails_leaves_the_draft_alone() {
     ] {
         let mut editor = editor(MarkdownImagesMode::Kitty);
         editor.clipboard = Box::new(PictureClipboard(clipboard));
-        assert!(editor
-            .paste_draft_image_into(&control_v(), dir.path())
-            .is_some());
+        assert!(paste(&mut editor, dir.path()));
         assert_eq!(draft(&editor), "");
     }
 }
@@ -238,9 +305,7 @@ fn the_first_prompt_takes_images_like_the_panel() {
     let mut editor = editor(MarkdownImagesMode::Kitty);
     open_first_prompt(&mut editor, "see");
     editor.clipboard = Box::new(PictureClipboard(Ok(Some(picture(40, 20)))));
-    assert!(editor
-        .paste_draft_image_into(&control_v(), dir.path())
-        .is_some());
+    assert!(paste(&mut editor, dir.path()));
     assert_eq!(first_prompt(&editor), "see [Image #1] ");
     assert_eq!(draft(&editor), "", "the panel behind it stays as it is");
 

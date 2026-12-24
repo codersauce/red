@@ -2131,6 +2131,7 @@ pub struct Editor {
 
     /// System clipboard bridge for the default register.
     clipboard: Box<dyn ClipboardProvider>,
+    picture_paste: agent_draft_images::clipboard::PicturePaste,
     clipboard_notice: Option<String>,
     /// The text panel whose text was written to the clipboard last, if it was one.
     clipboard_source_panel: Option<String>,
@@ -4008,6 +4009,7 @@ impl Editor {
             mouse_selection: mouse::MouseSelectionState::default(),
             registers: HashMap::new(),
             clipboard,
+            picture_paste: Default::default(),
             clipboard_notice: None,
             clipboard_source_panel: None,
             diagnostics: HashMap::new(),
@@ -9560,6 +9562,7 @@ impl Editor {
 
         'editor_loop: loop {
             pending_events.append(&mut self.edit_batch.pending_input);
+            self.picture_paste.release_into(&mut pending_events);
             // Wait for input, but at most 10ms so LSP messages, timers, and
             // plugin requests are still serviced on a steady tick. Unlike an
             // unconditional sleep, this wakes the moment a key arrives.
@@ -9854,7 +9857,7 @@ impl Editor {
             self.layout_cache.borrow_mut().clear();
             self.bracket_match_cache = None;
         }
-        let images_ready = self.poll_images();
+        let images_ready = self.poll_images() | self.poll_picture_paste();
         if resumed_workspace || detected {
             self.force_full_redraw = true;
         }
@@ -11918,6 +11921,10 @@ impl Editor {
                 repeat_signature: None,
                 navigation_deferred: false,
             });
+        }
+
+        if self.picture_paste.hold(&ev) {
+            return Ok(ProcessedEvent::default());
         }
 
         if let Some(trace) = &mut self.input_trace {

@@ -2,10 +2,7 @@
 //! small pictures above the text. The first message of a conversation is written
 //! in a dialog, later ones in the panel.
 
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 
@@ -19,7 +16,7 @@ use crate::{
     config::Config,
     editing::Mode,
     images::{raster, ImagePresentation, ImageSource, ImageState},
-    plugin::panel::{draft_images::AGENT_PANEL as PANEL, TextPanelNotice},
+    plugin::panel::draft_images::AGENT_PANEL as PANEL,
     ui::{
         draft_images::{insert_image, remove_leftovers, remove_whole_reference, DraftImageArea},
         Component,
@@ -31,8 +28,8 @@ use crate::{
 const COLUMNS: usize = 6;
 const ROWS: usize = 3;
 const GAP: usize = 1;
-/// How long Red keeps pasted pictures.
-const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+pub(super) mod clipboard;
 
 impl Editor {
     /// The key behind an entry in the shortcut help of the first prompt.
@@ -84,45 +81,26 @@ impl Editor {
                     && key.modifiers == KeyModifiers::CONTROL
                     && mode == Mode::Insert =>
             {
-                match self.save_clipboard_image(directory) {
-                    Ok(file) => file?,
-                    Err(error) => {
-                        self.report_paste_failure(error.to_string());
-                        return Some(KeyAction::Single(Action::Refresh));
-                    }
-                }
+                return self.paste_from_clipboard(event, directory);
             }
             _ => return None,
         };
+        self.attach_to_draft(file);
+        Some(KeyAction::Single(Action::Refresh))
+    }
+
+    fn attach_to_draft(&mut self, file: PathBuf) {
         match &mut self.current_dialog {
             Some(dialog) => {
                 let images = self.panel_manager.images_mut();
-                dialog
-                    .agent_composer_mut()?
-                    .edit_draft(|draft| insert_image(images, draft, file));
+                if let Some(composer) = dialog.agent_composer_mut() {
+                    composer.edit_draft(|draft| insert_image(images, draft, file));
+                }
             }
             None => {
                 self.panel_manager.attach_image(PANEL, file);
             }
         }
-        Some(KeyAction::Single(Action::Refresh))
-    }
-
-    fn report_paste_failure(&mut self, reason: String) {
-        if self.current_dialog.is_some() {
-            // The message row stays visible below a dialog.
-            self.clipboard_notice = Some(reason);
-        } else {
-            self.show_focused_text_panel_notice(TextPanelNotice::failed(reason));
-        }
-    }
-
-    fn save_clipboard_image(&mut self, directory: &Path) -> anyhow::Result<Option<PathBuf>> {
-        let Some(image) = self.clipboard.get_image()? else {
-            return Ok(None);
-        };
-        agent_images::remove_old(directory, KEEP, self.panel_manager.images().files());
-        agent_images::save_pasted(directory, image.width, image.height, &image.rgba).map(Some)
     }
 
     /// Reserves the rows for the pictures. Call before anything is drawn.

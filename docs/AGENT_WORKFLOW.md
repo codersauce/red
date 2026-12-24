@@ -537,7 +537,12 @@ directory. Pasting another one removes those older than 30 days, except pictures
 attached in the current session. Prompt history keeps the text of a message, not
 its pictures. A file that you attach by its path stays where
 it is. Codex reads the files itself. For Claude, Red sends the picture, and
-scales down one that is longer than 2,000 pixels.
+scales down one that is longer than 2,000 pixels. Several large pictures are
+scaled down further to fit into one message, and the message names any that still
+find no room.
+
+A large screenshot takes a moment to arrive. Red goes on meanwhile, and what you
+type waits, so it lands behind the picture and `Enter` sends both.
 
 `Ctrl-v` reads the clipboard of the computer that runs Red, so it can't reach
 your local clipboard over SSH or in a session started with `--detach`. Attach a
