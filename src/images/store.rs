@@ -17,7 +17,8 @@ use super::{DecodedImage, PixelSize};
 
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 8_192;
-const MAX_DECODER_BYTES: u64 = 32 * 1024 * 1024;
+/// Enough for a screenshot of a 5K display, which has 59 MB of pixels.
+const MAX_DECODER_BYTES: u64 = 128 * 1024 * 1024;
 /// Memory for images that may be painted again soon.
 const MEMORY_BUDGET: usize = 128 * 1024 * 1024;
 
@@ -36,13 +37,35 @@ pub(crate) enum ImageSource {
     Url(String),
 }
 
-/// An encoded image in memory, compared by its content.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ImageBytes(Arc<[u8]>);
+/// An encoded image in memory. Equal content is the same image.
+#[derive(Debug, Clone)]
+pub(crate) struct ImageBytes {
+    bytes: Arc<[u8]>,
+    /// Computed once, because the store looks images up for every painted row.
+    content: [u8; 32],
+}
 
 impl From<Vec<u8>> for ImageBytes {
     fn from(bytes: Vec<u8>) -> Self {
-        Self(bytes.into())
+        use sha2::{Digest, Sha256};
+        Self {
+            content: Sha256::digest(&bytes).into(),
+            bytes: bytes.into(),
+        }
+    }
+}
+
+impl PartialEq for ImageBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.content == other.content
+    }
+}
+
+impl Eq for ImageBytes {}
+
+impl std::hash::Hash for ImageBytes {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.content.hash(state);
     }
 }
 
@@ -98,7 +121,7 @@ impl Entry {
             (ImageState::Loading | ImageState::Ready(_), Some(size)) => size.rgba_bytes(),
             _ => 0,
         };
-        pixels + self.encoded.as_ref().map_or(0, |bytes| bytes.0.len())
+        pixels + self.encoded.as_ref().map_or(0, |bytes| bytes.bytes.len())
     }
 }
 
@@ -197,7 +220,7 @@ impl ImageStore {
                 if self.entries.contains_key(source) {
                     return;
                 }
-                (None, encoded_size(&bytes.0))
+                (None, bounded(&bytes.bytes).and_then(encoded_size))
             }
             ImageSource::Url(_) => return,
         };
@@ -418,8 +441,10 @@ impl Job {
     fn run(self) -> Outcome {
         let _span = crate::perf::PerfSpan::start("images:decode");
         let result = match &self.input {
-            JobInput::File(path) => read_file(path).and_then(|bytes| decode_image_bytes(&bytes)),
-            JobInput::Bytes(bytes) => decode_image_bytes(&bytes.0),
+            JobInput::File(path) => {
+                read_file(path, MAX_IMAGE_BYTES as u64).and_then(|bytes| decode_image_bytes(&bytes))
+            }
+            JobInput::Bytes(bytes) => bounded(&bytes.bytes).and_then(decode_image_bytes),
         };
         if let Ok(image) = &result {
             image.content_hash();
@@ -447,26 +472,37 @@ fn readable_file(metadata: std::io::Result<std::fs::Metadata>) -> Result<(), Str
     Err(reason.to_string())
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    let unreadable = |_| "unreadable".to_string();
+pub(crate) fn read_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let unreadable = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::NotFound => "not found".to_string(),
+        _ => "unreadable".to_string(),
+    };
     let file = std::fs::File::open(path).map_err(unreadable)?;
     let mut bytes = Vec::new();
     // The file can grow after its length was checked.
-    file.take(MAX_IMAGE_BYTES as u64 + 1)
+    file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(unreadable)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(TOO_LARGE.to_string());
+    }
     Ok(bytes)
 }
 
-fn file_size(path: &Path) -> Result<PixelSize, String> {
+/// The size of the image in a file, or a short reason why it isn't one.
+pub(crate) fn file_size(path: &Path) -> Result<PixelSize, String> {
     let file = std::fs::File::open(path).map_err(|_| "unreadable".to_string())?;
     header_size(std::io::BufReader::new(file))
 }
 
-fn encoded_size(bytes: &[u8]) -> Result<PixelSize, String> {
+fn bounded(bytes: &[u8]) -> Result<&[u8], String> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(TOO_LARGE.to_string());
     }
+    Ok(bytes)
+}
+
+pub(crate) fn encoded_size(bytes: &[u8]) -> Result<PixelSize, String> {
     header_size(Cursor::new(bytes))
 }
 
@@ -530,10 +566,7 @@ fn append_bounded(bytes: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
     true
 }
 
-fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err(TOO_LARGE.to_string());
-    }
+pub(crate) fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
     // A damaged file can make a decoder panic instead of returning an error.
     crate::recovered_panic::catch(|| decode_image(bytes))
         .unwrap_or_else(|| Err(UNSUPPORTED.to_string()))

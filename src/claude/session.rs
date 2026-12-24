@@ -272,6 +272,7 @@ impl Actor {
                 context.uri, context.text
             ));
         }
+        let content = super::content::user_content(text, prompt.images).await;
         self.turn = Some(Running {
             id,
             accepted: false,
@@ -284,7 +285,7 @@ impl Actor {
         self.process
             .write(
                 json!({"type":"user","session_id":self.session.id,"parent_tool_use_id":null,
-            "uuid":id.to_string(),"message":{"role":"user","content":text}}),
+            "uuid":id.to_string(),"message":{"role":"user","content":content}}),
             )
             .await
     }

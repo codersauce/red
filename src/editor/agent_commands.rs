@@ -85,6 +85,12 @@ impl Editor {
             text: text.clone(),
             context: context.map(|(uri, text)| EditorContext { uri, text }),
             recap: None,
+            images: self
+                .agent_images
+                .in_text(&text)
+                .into_iter()
+                .map(|image| image.file.to_path_buf())
+                .collect(),
         };
         match self.agent_manager.agents_mut().prompt(
             &SessionId::from_raw(session_id.clone()),

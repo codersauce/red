@@ -1828,6 +1828,8 @@ pub struct Editor {
     markdown_table_cache: RefCell<HashMap<BufferId, markdown_tables::CachedTables>>,
     markdown_conceal_cache: RefCell<HashMap<BufferId, markdown_conceal::CachedConcealment>>,
     images: RefCell<image_frame::EditorImages>,
+    /// The files behind references such as `[Image #1]` in messages to agents.
+    agent_images: crate::agent_images::AttachedImages,
     markdown_block_cache: RefCell<HashMap<BufferId, markdown_blocks::CachedBlocks>>,
     /// Bumps when the theme changes so rendered blocks can be cached against it.
     theme_generation: u64,
@@ -3888,6 +3890,7 @@ impl Editor {
             markdown_table_cache: RefCell::new(HashMap::new()),
             markdown_conceal_cache: RefCell::new(HashMap::new()),
             images: RefCell::new(image_frame::EditorImages::new()),
+            agent_images: crate::agent_images::AttachedImages::default(),
             markdown_block_cache: RefCell::new(HashMap::new()),
             theme_generation: 0,
             markdown_block_generation: 0,

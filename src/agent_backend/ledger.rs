@@ -522,6 +522,7 @@ mod tests {
             text: text.to_string(),
             context: None,
             recap: None,
+            images: Vec::new(),
         }
     }
 

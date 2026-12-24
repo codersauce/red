@@ -290,6 +290,8 @@ pub struct Prompt {
     pub context: Option<EditorContext>,
     /// Optional separate recap. The Agent pane currently includes its recap in `text`.
     pub recap: Option<String>,
+    /// Image files that the text refers to, in its order.
+    pub images: Vec<std::path::PathBuf>,
 }
 
 /// Bounded editor context sent along with a prompt.
