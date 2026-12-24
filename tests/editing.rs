@@ -2695,6 +2695,59 @@ async fn gv_in_visual_mode_exchanges_current_and_previous_areas() {
 }
 
 #[tokio::test]
+async fn new_lines_keep_the_line_ending_of_their_neighbors() {
+    for (original, keys, expected) in [
+        ("ab\r\ncd\r\n", "ox\u{1b}", "ab\r\nx\r\ncd\r\n"),
+        ("ab\r\ncd\r\n", "jox\u{1b}", "ab\r\ncd\r\nx\r\n"),
+        ("ab\r\ncd\r\n", "Ox\u{1b}", "x\r\nab\r\ncd\r\n"),
+        ("ab\r\ncd\r\n", "jOx\u{1b}", "ab\r\nx\r\ncd\r\n"),
+        ("ab\r\ncd\r\n", "a\nx\u{1b}", "a\r\nxb\r\ncd\r\n"),
+        ("ab\r\ncd\r\n", "A\nx\u{1b}", "ab\r\nx\r\ncd\r\n"),
+        ("ab\r\ncd\r\n", "ox\u{1b}j.", "ab\r\nx\r\ncd\r\nx\r\n"),
+        ("ab\r\ncd\r\n", "A\nx\u{1b}j.", "ab\r\nx\r\ncd\r\nx\r\n"),
+        ("ab\r\ncd\r\n", "2ox\u{1b}", "ab\r\nx\r\nx\r\ncd\r\n"),
+        ("ab\r\ncd\r\n", "3Ox\u{1b}", "x\r\nx\r\nx\r\nab\r\ncd\r\n"),
+        ("ab\r\ncd\r\n", "2A\nx\u{1b}", "ab\r\nx\r\nx\r\ncd\r\n"),
+        ("ab\r\ncd\r\n", "r\n", "\r\nb\r\ncd\r\n"),
+        // A repeated line break follows the line it lands on.
+        ("ab\r\ncd\nef\n", "A\nx\u{1b}j.", "ab\r\nx\r\ncd\nx\nef\n"),
+        // The last line has no ending of its own.
+        ("ab\r\ncd", "jox\u{1b}", "ab\r\ncd\r\nx"),
+        ("ab\r\ncd", "jOx\u{1b}", "ab\r\nx\r\ncd"),
+        ("ab\ncd\n", "ox\u{1b}", "ab\nx\ncd\n"),
+        ("ab\ncd\n", "Ox\u{1b}", "x\nab\ncd\n"),
+        ("ab", "ox\u{1b}", "ab\nx"),
+    ] {
+        let mut harness = EditorHarness::with_config(
+            Buffer::new(None, original.to_string()),
+            default_key_config(),
+        );
+        for key in keys.chars() {
+            execute_unmodified_key(
+                &mut harness,
+                match key {
+                    '\u{1b}' => KeyCode::Esc,
+                    '\n' => KeyCode::Enter,
+                    key => KeyCode::Char(key),
+                },
+            )
+            .await;
+        }
+        assert_eq!(
+            harness.buffer_contents(),
+            expected,
+            "{keys:?} in {original:?}"
+        );
+        type_normal_keys(&mut harness, "uu").await;
+        assert_eq!(
+            harness.buffer_contents(),
+            original,
+            "undo {keys:?} in {original:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn visual_block_actions_edit_display_columns_without_their_default_keys() {
     let original = "\tword\nabcdefgh\nijklmno\n";
     for (action, expected) in [

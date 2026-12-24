@@ -914,10 +914,8 @@ fn line_text_len(line: ropey::RopeSlice<'_>) -> usize {
     length
 }
 
-fn substitute_replacement_with_line_ending<'a>(
-    replacement: &'a str,
-    line_ending: &str,
-) -> Cow<'a, str> {
+/// Rewrites the line feeds of `replacement` as `line_ending`.
+fn with_line_ending<'a>(replacement: &'a str, line_ending: &str) -> Cow<'a, str> {
     if line_ending == "\n" || !replacement.contains('\n') {
         Cow::Borrowed(replacement)
     } else {
@@ -16347,8 +16345,7 @@ impl Editor {
             } else {
                 default_line_ending
             };
-            let replacement =
-                substitute_replacement_with_line_ending(&command.replacement, line_ending);
+            let replacement = with_line_ending(&command.replacement, line_ending);
             let line = contents
                 .strip_suffix("\r\n")
                 .or_else(|| contents.strip_suffix('\n'))
@@ -19392,7 +19389,7 @@ impl Editor {
                         TextPosition::new(line, 0),
                         TextPosition::new(line, current_line_without_ending.chars().count()),
                     ),
-                    &replacement,
+                    &with_line_ending(&replacement, self.line_ending_near(line)),
                 );
 
                 let focused = self.window_mut();
@@ -19750,10 +19747,11 @@ impl Editor {
                 let document = self.current_buffer();
                 let start = document.char_idx_to_position(document.position_to_char_idx(next_line));
                 // At unterminated EOF the separator belongs before the new line's indentation.
+                let ending = self.line_ending_near(line);
                 let text = if start.line == line {
-                    format!("\n{inserted_prefix}")
+                    format!("{ending}{inserted_prefix}")
                 } else {
-                    format!("{inserted_prefix}\n")
+                    format!("{inserted_prefix}{ending}")
                 };
                 self.replace_range(TextRange::insertion(start), &text);
                 let focused = self.window_mut();
@@ -19804,7 +19802,7 @@ impl Editor {
                 }
                 self.replace_range(
                     TextRange::insertion(TextPosition::new(line, 0)),
-                    &format!("{inserted_prefix}\n"),
+                    &format!("{inserted_prefix}{}", self.line_ending_near(line)),
                 );
                 self.window_mut().cx = grapheme_len(inserted_prefix);
                 self.mode = Mode::Insert;
@@ -26403,6 +26401,22 @@ impl Editor {
     fn replace_scalars(&mut self, start: usize, end: usize, text: &str) {
         let (range, text) = self.current_buffer().scalar_replacement(start, end, text);
         self.replace_range(range, &text);
+    }
+
+    /// The ending for a new line beside `line`. An unterminated last line follows the one above.
+    fn line_ending_near(&self, line: usize) -> &'static str {
+        let buffer = self.current_buffer();
+        let ending = |line| {
+            let text = buffer.get(line)?;
+            if text.ends_with("\r\n") {
+                Some("\r\n")
+            } else {
+                text.ends_with('\n').then_some("\n")
+            }
+        };
+        ending(line)
+            .or_else(|| ending(line.checked_sub(1)?))
+            .unwrap_or("\n")
     }
 
     fn replace_range(&mut self, range: TextRange, new_text: &str) {
