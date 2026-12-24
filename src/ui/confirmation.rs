@@ -439,7 +439,8 @@ impl Confirmation {
         rows: Vec<Vec<ConfirmationSegment>>,
         target: ConfirmationTarget,
     ) -> Self {
-        let view = host.surface_view();
+        // A decision is for the whole editor, however small the active split is.
+        let view = host.full_surface_view();
         let armed_at = matches!(
             target,
             ConfirmationTarget::Choices { .. } | ConfirmationTarget::Prompt(_)
@@ -591,6 +592,10 @@ impl Component for Confirmation {
 
     fn set_theme(&mut self, theme: &Theme) {
         self.theme = theme.clone();
+    }
+
+    fn uses_full_editor_viewport(&self) -> bool {
+        true
     }
 
     fn resize(&mut self, viewport_width: usize, viewport_height: usize) -> bool {
