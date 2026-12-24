@@ -1625,15 +1625,16 @@ mod tests {
     }
 
     #[test]
-    fn terminal_controls_do_not_change_wrapping_columns() {
+    fn terminal_controls_wrap_as_one_visible_cell() {
         let line = "ab\u{1b}[31mcd";
         let segments = wrap_line_segments(line, 0, 4, 0, BreakIndentOptions::disabled());
 
-        assert_eq!(segments.len(), 2);
+        assert_eq!(segments.len(), 3);
         assert_eq!((segments[0].start_col, segments[0].end_col), (0, 4));
         assert_eq!((segments[1].start_col, segments[1].end_col), (4, 8));
+        assert_eq!((segments[2].start_col, segments[2].end_col), (8, 9));
         assert_eq!(segments[0].start_byte, 0);
-        assert_eq!(segments[1].end_byte, line.len());
+        assert_eq!(segments[2].end_byte, line.len());
     }
 
     #[test]

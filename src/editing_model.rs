@@ -5,7 +5,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     tab_stops::TabStops,
-    unicode_utils::{display_width, printable_ascii_coordinate},
+    unicode_utils::{document_cell_width, printable_ascii_coordinate},
 };
 
 /// Document editing grammar selected at startup.
@@ -28,7 +28,7 @@ impl EditingModel {
         if self == Self::Helix {
             return felix_core::cell_width(grapheme, col, 1);
         }
-        display_width(grapheme)
+        document_cell_width(grapheme)
     }
 
     pub(crate) fn source_column(

@@ -63,6 +63,24 @@ pub fn display_width(s: &str) -> usize {
         .sum()
 }
 
+/// Whether a grapheme of document text is a control character other than a tab or a line ending.
+pub(crate) fn is_control_grapheme(grapheme: &str) -> bool {
+    !matches!(grapheme, "\t" | "\n" | "\r" | "\r\n")
+        && grapheme.chars().next().is_some_and(char::is_control)
+}
+
+/// Cells that a grapheme of document text occupies, except for a tab.
+///
+/// Unlike [`display_width`], this gives a control character the cell of its placeholder.
+/// Without one, two cursor positions would look the same but edit different characters.
+pub(crate) fn document_cell_width(grapheme: &str) -> usize {
+    if is_control_grapheme(grapheme) {
+        1
+    } else {
+        display_width(grapheme)
+    }
+}
+
 /// Returns the byte boundary before trailing whitespace and the preceding word.
 /// Words use the prompt editor's existing whitespace-delimited semantics, and
 /// the result always falls on an extended-grapheme boundary.
@@ -122,10 +140,8 @@ pub fn display_width_with_tabs_from_column(
     for grapheme in s.graphemes(true) {
         if grapheme == "\t" {
             column = tab_width.next(column);
-        } else if grapheme.chars().all(char::is_control) {
-            // Terminal control sequences do not occupy display cells.
         } else {
-            column += display_width(grapheme);
+            column += document_cell_width(grapheme);
         }
     }
     column - start_column
@@ -419,7 +435,7 @@ pub fn grapheme_to_column_with_tabs(
         column += if grapheme == "\t" {
             tab_width.advance(column)
         } else {
-            display_width(grapheme)
+            document_cell_width(grapheme)
         };
     }
     column
@@ -459,7 +475,7 @@ pub fn column_to_grapheme_with_tabs(
         let grapheme_width = if grapheme == "\t" {
             tab_width.advance(current_column)
         } else {
-            display_width(grapheme)
+            document_cell_width(grapheme)
         };
         if current_column + grapheme_width > target_column {
             return idx;
@@ -621,7 +637,7 @@ mod tests {
                         expected_grapheme_forward += if grapheme == "\t" {
                             width - (expected_grapheme_forward % width)
                         } else {
-                            display_width(grapheme)
+                            document_cell_width(grapheme)
                         };
                     }
                     let mut expected_grapheme_reverse = 0;
@@ -630,7 +646,7 @@ mod tests {
                         let grapheme_width = if grapheme == "\t" {
                             width - (display_column % width)
                         } else {
-                            display_width(grapheme)
+                            document_cell_width(grapheme)
                         };
                         if display_column + grapheme_width > position {
                             expected_grapheme_reverse = index;

@@ -49461,6 +49461,36 @@ while True:
     }
 
     #[tokio::test]
+    async fn a_control_character_has_its_own_visible_cell() {
+        let mut editor = test_editor(/*width*/ 40, /*height*/ 10);
+        let mut frame = RenderBuffer::new(/*width*/ 40, /*height*/ 10, &Style::default());
+        let mut runtime = Runtime::new();
+        let source = "abc\0def \u{7f}\u{9b}!\n";
+        *editor.current_buffer_mut() = Buffer::new(None, source.to_string());
+        editor.render(&mut frame).unwrap();
+        let (left, row) = editor.render_cursor_position().unwrap();
+        let drawn = |frame: &RenderBuffer| {
+            (0..11)
+                .map(|x| frame.cells[row * frame.width + left + x].text.clone())
+                .collect::<String>()
+        };
+        assert_eq!(drawn(&frame), "abc·def ··!");
+
+        for column in 0..11 {
+            assert_eq!(
+                editor.render_cursor_position(),
+                Some((left + column, row)),
+                "column {column}"
+            );
+            editor
+                .execute(&Action::MoveRight, &mut frame, &mut runtime)
+                .await
+                .unwrap();
+        }
+        assert_eq!(editor.current_buffer().contents(), source);
+    }
+
+    #[tokio::test]
     async fn open_location_converts_utf8_bytes_and_reuses_buffers_for_splits() {
         let file =
             std::env::temp_dir().join(format!("red-open-location-{}.txt", uuid::Uuid::new_v4()));

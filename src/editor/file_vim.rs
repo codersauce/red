@@ -54,7 +54,7 @@ impl vimlet::Geometry for FileGeometry {
         if grapheme == "\t" {
             self.0.advance(column)
         } else {
-            crate::unicode_utils::display_width(grapheme).max(1)
+            crate::unicode_utils::document_cell_width(grapheme).max(1)
         }
     }
 }
