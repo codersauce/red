@@ -501,6 +501,11 @@ async fn the_keys_replace_a_selected_snippet_placeholder() {
         ("<C-r>c", "call(c1|  c2|c3)"),
         ("<C-w>", "call()"),
         ("<C-u>X", "call(X)"),
+        ("<C-h>X", "call(X)"),
+        // Tab goes to the end of the snippet.
+        ("<C-i>X", "call(name)X"),
+        // The key after Ctrl-r names a register or cancels.
+        ("<C-r><Tab><C-r>a", "call(AAA)"),
     ] {
         let mut editor = editor("", (0, 0));
         type_keys(&mut editor, "i").await;

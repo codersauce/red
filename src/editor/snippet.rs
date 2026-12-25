@@ -406,6 +406,7 @@ impl Editor {
 
     pub(super) fn handle_snippet_event(&mut self, event: &Event) -> Option<KeyAction> {
         if !self.is_insert()
+            || self.insert_register_pending
             || self.panel_manager.focused_panel_id().is_some()
             || self
                 .snippet_session

@@ -57,6 +57,8 @@ impl Editor {
         // Helix and dialogs such as pickers have their own meanings for these keys.
         if !self.inline_editor_focused()
             || key.modifiers != KeyModifiers::CONTROL
+            || self.insert_register_pending
+            || self.waiting_key_action.is_some()
             || self.config.editing_model != EditingModel::Vim
             || self
                 .current_dialog
