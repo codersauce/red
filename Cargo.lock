@@ -1537,12 +1537,13 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "detty"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "546a5ac4eadcd7e40885d0f38a3bdf880e457ae62f6cf5ec585297dc4c5333fb"
+checksum = "ebb2984eb299ac619085097ab6c453d1c9a396b25562b6cf4a21638484ce4bca"
 dependencies = [
  "libc",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crossterm_winapi::{Console, Handle, InputRecord};
+use crossterm_winapi::{Console, Handle, InputRecord, KeyEventRecord};
 
 use crate::event::{
     sys::windows::{parse::MouseButtonsPressed, poll::WinApiPoll},
@@ -10,7 +10,10 @@ use crate::event::{
 #[cfg(feature = "event-stream")]
 use crate::event::sys::Waker;
 use crate::event::{
-    source::EventSource,
+    source::{
+        parser::{Parser, QUIET_END},
+        EventSource,
+    },
     sys::windows::parse::{handle_key_event, handle_mouse_event},
     timeout::PollTimeout,
     InternalEvent,
@@ -21,6 +24,8 @@ pub(crate) struct WindowsEventSource {
     poll: WinApiPoll,
     surrogate_buffer: Option<u16>,
     mouse_buttons_pressed: MouseButtonsPressed,
+    /// Only for bytes that were put back. The console itself gives events.
+    parser: Parser,
 }
 
 impl WindowsEventSource {
@@ -36,19 +41,38 @@ impl WindowsEventSource {
 
             surrogate_buffer: None,
             mouse_buttons_pressed: MouseButtonsPressed::default(),
+            parser: Parser::with_quiet_end(QUIET_END),
         })
     }
 }
 
 impl EventSource for WindowsEventSource {
     fn try_read(&mut self, timeout: Option<Duration>) -> std::io::Result<Option<InternalEvent>> {
+        if let Some(event) = self.parser.next() {
+            return Ok(Some(event));
+        }
+
         let poll_timeout = PollTimeout::new(timeout);
 
         loop {
-            if let Some(event_ready) = self.poll.poll(poll_timeout.leftover())? {
+            if let Some(event) = self.parser.next_after_timeout() {
+                return Ok(Some(event));
+            }
+            let timeout = self.parser.poll_timeout(poll_timeout.leftover());
+            if let Some(event_ready) = self.poll.poll(timeout)? {
                 let number = self.console.number_of_console_input_events()?;
                 if event_ready && number != 0 {
                     let event = match self.console.read_single_input_event()? {
+                        // What was put back can stop inside a sequence. Its rest comes as keys.
+                        InputRecord::KeyEvent(record) if self.parser.is_inside_sequence() => {
+                            if let Some(bytes) = typed_bytes(&record) {
+                                self.parser.advance(&bytes, true);
+                            }
+                            if let Some(event) = self.parser.next() {
+                                return Ok(Some(event));
+                            }
+                            None
+                        }
                         InputRecord::KeyEvent(record) => {
                             handle_key_event(record, &mut self.surrogate_buffer)
                         }
@@ -93,8 +117,18 @@ impl EventSource for WindowsEventSource {
         }
     }
 
+    fn unread(&mut self, bytes: &[u8], more: bool) {
+        self.parser.advance(bytes, more);
+    }
+
     #[cfg(feature = "event-stream")]
     fn waker(&self) -> Waker {
         self.poll.waker()
     }
+}
+
+/// The character of a key that was pressed, as a terminal elsewhere would send it.
+fn typed_bytes(record: &KeyEventRecord) -> Option<Vec<u8>> {
+    let character = char::from_u32(record.u_char.into())?;
+    (record.key_down && character != '\0').then(|| character.to_string().into_bytes())
 }

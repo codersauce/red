@@ -209,7 +209,6 @@ pub fn poll(timeout: Duration) -> std::io::Result<bool> {
 pub fn read() -> std::io::Result<Event> {
     match read_internal(&EventFilter)? {
         InternalEvent::Event(event) => Ok(event),
-        #[cfg(unix)]
         _ => unreachable!(),
     }
 }
@@ -218,9 +217,11 @@ pub fn read() -> std::io::Result<Event> {
 ///
 /// They are parsed as if they came next, so a sequence or a paste that is cut off at the
 /// end goes on with what the terminal sends afterwards.
-#[cfg(unix)]
-pub fn unread(bytes: &[u8]) {
-    lock_internal_event_reader().unread(bytes);
+///
+/// Call it once for each read of the other reader. Set `more` if that read may have
+/// stopped inside a sequence. Otherwise an Esc at the end is a key of its own.
+pub fn unread(bytes: &[u8], more: bool) {
+    lock_internal_event_reader().unread(bytes, more);
 }
 
 /// Polls to check if there are any `InternalEvent`s that can be read within the given duration.
@@ -966,13 +967,10 @@ pub(crate) enum InternalEvent {
     /// An event.
     Event(Event),
     /// A cursor position (`col`, `row`).
-    #[cfg(unix)]
     CursorPosition(u16, u16),
     /// The progressive keyboard enhancement flags enabled by the terminal.
-    #[cfg(unix)]
     KeyboardEnhancementFlags(KeyboardEnhancementFlags),
     /// Attributes and architectural class of the terminal.
-    #[cfg(unix)]
     PrimaryDeviceAttributes,
 }
 

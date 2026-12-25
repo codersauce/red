@@ -178,7 +178,7 @@ answer:
 | --- | --- |
 | Kitty, Ghostty, WezTerm, Konsole | Full-resolution images (Kitty graphics) |
 | iTerm2 | Full-resolution images (Kitty graphics or the iTerm2 protocol, depending on its version) |
-| foot, mlterm, Windows Terminal, other Sixel terminals | Full-resolution images (Sixel) |
+| foot, mlterm, Windows Terminal 1.22 or later, other Sixel terminals | Full-resolution images (Sixel) |
 | VS Code | Full-resolution images if `terminal.integrated.enableImages` is on |
 | Other truecolor terminals | A smoothed picture drawn with block characters |
 | Anything else | `[image: alt (path)]` |
@@ -190,6 +190,10 @@ always gets block characters.
 A session started with `--detach` never shows full-resolution images. Red uses
 block characters there, or the label if it can't tell that the terminal has
 enough colors.
+
+On Windows, terminals such as Git Bash that run Red through the Windows console
+get block characters, because the console would put an iTerm2 image in the wrong
+place.
 
 To choose for yourself, set `markdown_images` to `"kitty"`, `"iterm2"`,
 `"sixel"`, `"halfblocks"`, or `"off"` (the placeholder only).
