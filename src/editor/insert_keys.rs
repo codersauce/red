@@ -140,7 +140,7 @@ impl Editor {
     }
 
     /// Whether a dialog such as a picker gets the keys. Suggestions leave them to the file.
-    fn dialog_takes_keys(&self) -> bool {
+    pub(super) fn dialog_takes_keys(&self) -> bool {
         self.current_dialog
             .as_ref()
             .is_some_and(|dialog| !dialog.allows_event_passthrough())

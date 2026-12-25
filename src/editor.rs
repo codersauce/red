@@ -14595,6 +14595,7 @@ impl Editor {
             self.mouse_selection.gesture = None;
             self.mouse_selection.last_click = None;
             self.note_user_input();
+            self.cancel_count(ev);
             if !matches!(
                 ev,
                 Event::Key(KeyEvent {
@@ -14621,8 +14622,11 @@ impl Editor {
         if let Some(action) = self.handle_keyboard_shortcuts_event(ev, runtime) {
             return Ok(Some(action));
         }
-        let alias = self.insert_key_alias(ev);
+        let alias = self
+            .insert_key_alias(ev)
+            .or_else(|| self.escape_key_alias(ev));
         let ev = alias.as_ref().unwrap_or(ev);
+        self.cancel_count(ev);
         if let Some(action) = self.handle_snippet_event(ev) {
             return Ok(Some(action));
         }
@@ -15739,6 +15743,43 @@ impl Editor {
         }
 
         changes
+    }
+
+    /// As in Vim, Escape drops a count, whatever else it does.
+    fn cancel_count(&mut self, ev: &event::Event) {
+        if matches!(ev, Event::Key(key) if key.code == KeyCode::Esc) {
+            self.repeater = None;
+        }
+    }
+
+    /// Escape, if `ev` is `Ctrl-[` or `Ctrl-c` in Normal or Visual mode and not mapped.
+    fn escape_key_alias(&self, ev: &event::Event) -> Option<Event> {
+        let Event::Key(key) = ev else { return None };
+        if !matches!(key.code, KeyCode::Char('[' | 'c'))
+            || key.modifiers != KeyModifiers::CONTROL
+            || !(self.is_normal() || self.is_visual())
+            || self.config.editing_model != crate::config::EditingModel::Vim
+            || self.workspace_manager.is_active()
+            || self.panel_manager.has_focused_panel()
+            || self.dialog_takes_keys()
+        {
+            return None;
+        }
+        let name = Self::key_string_for_event(ev)?;
+        let mapped = match &self.waiting_key_action {
+            Some(KeyAction::Nested(keys)) => keys.contains_key(&name),
+            _ if self.is_normal() => self.config.keys.normal.contains_key(&name),
+            _ => self
+                .config
+                .keys
+                .visual_mappings(self.mode)
+                .contains_key(&name),
+        };
+        (!mapped).then_some(Event::Key(KeyEvent {
+            code: KeyCode::Esc,
+            modifiers: KeyModifiers::NONE,
+            ..*key
+        }))
     }
 
     fn handle_repeater(&mut self, ev: &event::Event) -> bool {
