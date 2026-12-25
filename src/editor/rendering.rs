@@ -1346,7 +1346,10 @@ impl Editor {
         crate::terminal_output::CursorState {
             position,
             shape: self.active_cursor_shape(),
-            color: Some(self.theme.terminal_cursor_color(surface)),
+            color: Some(
+                self.guide_cursor_color()
+                    .unwrap_or_else(|| self.theme.terminal_cursor_color(surface)),
+            ),
         }
     }
 
@@ -1542,6 +1545,7 @@ impl Editor {
         if let Some(help) = &self.keyboard_shortcuts {
             help.render(buffer, &self.theme)?;
         }
+        let cursor_position = self.render_guide(buffer).unwrap_or(cursor_position);
         self.update_terminal_cursor_surface(buffer, cursor_position);
         self.render_cursor_cell(buffer, cursor_position);
         self.last_rendered_cursor_position = cursor_position;
@@ -1576,6 +1580,7 @@ impl Editor {
             .unwrap_or(true);
 
         self.is_focused
+            && !self.guide_has_keyboard()
             && self.focused_terminal().is_none()
             && dialog_allows_editor_cursor
             && !self.has_term()
@@ -1670,6 +1675,7 @@ impl Editor {
                 dialog.allows_event_passthrough() && !has_docked_panels
             })
             && self.keyboard_shortcuts.is_none()
+            && !self.guide_is_open()
             && !self.keymap_hints_visible
             && !self.panel_manager.has_focused_panel()
             && !self.workspace_manager.is_active()
@@ -4334,7 +4340,7 @@ impl Editor {
         let context = StatuslineContext {
             mode: if self.pane_resize_mode.is_some() {
                 "RESIZE".to_string()
-            } else if self.focused_terminal().is_some() {
+            } else if self.focused_terminal().is_some() || self.guide_covers_terminal() {
                 "TERMINAL".to_string()
             } else if let Some(multi_cursor) = self.multi_cursor_status_label() {
                 multi_cursor
@@ -4875,6 +4881,14 @@ impl Editor {
     }
 
     pub(crate) fn render_cursor_position(&self) -> Option<(usize, usize)> {
+        if self.guide_has_keyboard() {
+            return self.guide_cursor_position();
+        }
+        self.surface_cursor_position()
+    }
+
+    /// The cursor below the guide layer.
+    pub(super) fn surface_cursor_position(&self) -> Option<(usize, usize)> {
         if self.keyboard_shortcuts.is_some() {
             return None;
         }
@@ -4980,6 +4994,9 @@ impl Editor {
             return self.config.cursor.insert;
         }
 
+        if self.guide_has_keyboard() {
+            return self.config.cursor.insert;
+        }
         if self.is_waiting_for_key_sequence() {
             return self.config.cursor.waiting;
         }

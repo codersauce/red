@@ -191,6 +191,91 @@ impl Analysis {
     }
 }
 
+/// Where a name is defined: zero-based line and column in Unicode scalars.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedDefinition {
+    pub name: String,
+    pub line: usize,
+    pub column: usize,
+    /// How many lines it takes, from the one with its name.
+    pub lines: usize,
+    /// False when the name only has the wanted words among others.
+    pub exact: bool,
+}
+
+/// `saveFile`, `SaveFile`, `save-file` and "save file" are all `save_file`.
+pub(super) fn spoken_name(name: &str) -> String {
+    let mut plain = String::with_capacity(name.len() + 4);
+    let mut after_lower = false;
+    for c in name.trim().chars() {
+        if c.is_alphanumeric() {
+            if c.is_uppercase() && after_lower {
+                plain.push('_');
+            }
+            plain.extend(c.to_lowercase());
+        } else if !plain.ends_with('_') {
+            plain.push('_');
+        }
+        after_lower = c.is_lowercase() || c.is_numeric();
+    }
+    plain.trim_matches('_').to_string()
+}
+
+/// Finds the definitions of a name in one file, in source order.
+///
+/// Much cheaper than a full analysis, so it also works on very large files. Exact names
+/// win; only without one are there names that have the wanted words among others.
+/// `None` when the language has no grammar here.
+pub fn definitions_named(
+    registry: &LanguageRegistry,
+    language_id: &str,
+    source: &str,
+    wanted: &str,
+) -> Option<Vec<NamedDefinition>> {
+    let mut parser = Parser::new();
+    parser.set_language(&registry.grammar(language_id)?).ok()?;
+    let wanted = spoken_name(wanted);
+    let (mut exact, mut similar) = (Vec::new(), Vec::new());
+    if wanted.is_empty() {
+        return Some(exact);
+    }
+    let among = format!("_{wanted}_");
+    let tree = parser.parse(source, None)?;
+    let mut cursor = tree.walk();
+    'nodes: loop {
+        let node = cursor.node();
+        let kind = node.kind();
+        if definition_kind(kind).is_some() || matches!(kind, "class_definition" | "class") {
+            if let Some(name_node) = node.child_by_field_name("name") {
+                let name = plain_name(name_node, source);
+                let spoken = spoken_name(&name);
+                let same = spoken == wanted;
+                if same || format!("_{spoken}_").contains(&among) {
+                    let start = name_node.start_position();
+                    let line_start = name_node.start_byte() - start.column;
+                    let list = if same { &mut exact } else { &mut similar };
+                    list.push(NamedDefinition {
+                        name,
+                        line: start.row,
+                        lines: node.end_position().row.saturating_sub(start.row) + 1,
+                        column: source[line_start..name_node.start_byte()].chars().count(),
+                        exact: same,
+                    });
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break 'nodes;
+            }
+        }
+    }
+    Some(if exact.is_empty() { similar } else { exact })
+}
+
 pub const MAX_SOURCE_BYTES: usize = 1_500_000;
 /// Parses at or below this size stay on the editor thread. Larger buffers are
 /// parsed in the background so a keystroke does not wait on tree-sitter.

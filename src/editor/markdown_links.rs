@@ -288,6 +288,12 @@ impl Editor {
         }
     }
 
+    /// Whether the link under the cursor opens another program, such as the browser.
+    pub(super) fn link_leaves_editor(&self) -> bool {
+        self.prepare_markdown_link()
+            .is_ok_and(|link| matches!(link.destination, PreparedDestination::External(_)))
+    }
+
     fn prepare_markdown_link(&self) -> anyhow::Result<PreparedLink> {
         if self.mode != Mode::Normal {
             bail!("Follow link is available in Normal mode");

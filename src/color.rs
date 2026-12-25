@@ -261,7 +261,8 @@ fn contrast_candidate(
     })
 }
 
-fn mix_color(from: Color, to: Color, amount: f32) -> Color {
+/// Mixes two opaque colors.
+pub(crate) fn mix_color(from: Color, to: Color, amount: f32) -> Color {
     let Color::Rgb {
         r: from_r,
         g: from_g,

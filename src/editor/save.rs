@@ -36,6 +36,11 @@ struct ExternalFormatOnSave {
     changed: bool,
 }
 
+/// How the message starts when a formatter found nothing to do.
+/// The name of a language server's formatting in the undo history.
+pub(super) const FORMAT_LABEL: &str = "format document";
+pub(super) const ALREADY_FORMATTED: &str = "already formatted";
+
 impl PendingLspEdit {
     fn is_save_as(&self) -> bool {
         self.save
@@ -138,7 +143,7 @@ impl Editor {
                 }],
                 vec![(uri.clone(), pending.revision)],
                 None,
-                "format document".to_string(),
+                FORMAT_LABEL.to_string(),
                 None,
                 save.as_ref().map(|_| uri),
                 save.and_then(|save| save.save_as),
@@ -421,7 +426,7 @@ impl Editor {
                     return Ok(());
                 }
                 Ok(ExternalFormatOutcome::Unchanged { name }) => {
-                    self.set_quiet_message(Some(format!("already formatted with {name}")));
+                    self.set_quiet_message(Some(format!("{ALREADY_FORMATTED} with {name}")));
                     return Ok(());
                 }
                 Ok(ExternalFormatOutcome::Unavailable { name })

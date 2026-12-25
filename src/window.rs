@@ -130,6 +130,14 @@ pub(crate) struct DividerSpan {
 }
 
 impl DividerSpan {
+    /// Column, row, width and height of the painted line.
+    pub(crate) fn cells(&self) -> (usize, usize, usize, usize) {
+        match self.axis {
+            DividerAxis::Vertical => (self.origin.x, self.origin.y, 1, self.length),
+            DividerAxis::Horizontal => (self.origin.x, self.origin.y, self.length, 1),
+        }
+    }
+
     /// Checks one separator cell without confusing neighboring split junctions.
     pub(crate) fn contains(&self, x: usize, y: usize) -> bool {
         match self.axis {
@@ -799,6 +807,13 @@ pub(crate) enum WindowPresentation {
     Hidden,
 }
 
+/// A remembered split tree. See [`WindowManager::arrangement`].
+#[derive(Debug, Clone)]
+pub(crate) struct WindowArrangement {
+    root: Split,
+    active: Option<WindowId>,
+}
+
 /// Manages windows and their layout
 pub struct WindowManager {
     /// The root of the split tree
@@ -1050,6 +1065,95 @@ impl WindowManager {
         }
         manager.set_active(snapshot.active_window_id.min(window_count - 1));
         Some(manager)
+    }
+
+    /// Remembers how the windows are arranged, to come back to it later.
+    pub(crate) fn arrangement(&self) -> WindowArrangement {
+        WindowArrangement {
+            root: self.root.clone(),
+            active: self.active_stable_window_id(),
+        }
+    }
+
+    /// The splits, their sizes and line wrapping, for telling whether they changed.
+    /// The size of the screen has no part in it.
+    pub(crate) fn shape(&self) -> String {
+        fn describe(node: &Split) -> String {
+            match node {
+                Split::Window(window) => format!("{:?}{}", window.id, window.wrap),
+                Split::Horizontal { top, bottom, ratio } => {
+                    format!("({}/{}:{ratio})", describe(top), describe(bottom))
+                }
+                Split::Vertical { left, right, ratio } => {
+                    format!("({}|{}:{ratio})", describe(left), describe(right))
+                }
+            }
+        }
+        describe(&self.root)
+    }
+
+    /// Goes back to a remembered arrangement.
+    ///
+    /// Windows keep what they show now: only the splits, their sizes, line wrapping
+    /// and the active window go back. A window opened since is dropped. One closed since
+    /// comes back if `closed` still knows the index of its buffer, which can have moved.
+    pub(crate) fn restore_arrangement(
+        &mut self,
+        saved: &WindowArrangement,
+        closed: &HashMap<WindowId, usize>,
+    ) -> Option<()> {
+        fn rebuild(
+            node: &Split,
+            live: &WindowManager,
+            closed: &HashMap<WindowId, usize>,
+        ) -> Option<Split> {
+            let both =
+                |a: Option<Split>, b: Option<Split>, join: &dyn Fn(_, _) -> Split| match (a, b) {
+                    (Some(a), Some(b)) => Some(join(Box::new(a), Box::new(b))),
+                    (a, b) => a.or(b),
+                };
+            match node {
+                Split::Window(saved) => {
+                    let mut window = match live.window(saved.id) {
+                        Some(window) => window.clone(),
+                        None => {
+                            let mut window = saved.clone();
+                            window.buffer_index = *closed.get(&saved.id)?;
+                            window
+                        }
+                    };
+                    if window.wrap != saved.wrap {
+                        window.wrap = saved.wrap;
+                        (window.vleft, window.skipcol) = (0, 0);
+                    }
+                    Some(Split::Window(window))
+                }
+                Split::Horizontal { top, bottom, ratio } => both(
+                    rebuild(top, live, closed),
+                    rebuild(bottom, live, closed),
+                    &|top, bottom| Split::Horizontal {
+                        top,
+                        bottom,
+                        ratio: *ratio,
+                    },
+                ),
+                Split::Vertical { left, right, ratio } => both(
+                    rebuild(left, live, closed),
+                    rebuild(right, live, closed),
+                    &|left, right| Split::Vertical {
+                        left,
+                        right,
+                        ratio: *ratio,
+                    },
+                ),
+            }
+        }
+        let (origin, size) = self.layout_geometry()?;
+        self.root = rebuild(&saved.root, self, closed)?;
+        self.root.layout(origin, size);
+        let active = saved.active.and_then(|id| self.window_index(id));
+        self.set_active(active.unwrap_or(0));
+        Some(())
     }
 
     /// Returns the currently active window
@@ -1592,7 +1696,6 @@ impl WindowManager {
     }
 
     /// Exchange neighboring leaf views while preserving the split tree and its geometry.
-    #[cfg(feature = "helix")]
     pub fn swap_adjacent(&mut self, direction: Direction) -> Option<()> {
         let target = self.find_window_in_direction(direction)?;
         let active = self.active_window_id();

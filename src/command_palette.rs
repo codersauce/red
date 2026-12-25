@@ -124,6 +124,8 @@ const SPECIAL_BUILTIN_COLON_COMMANDS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CommandPaletteEntry {
     pub(crate) id: String,
+    /// `None` for plugin commands, which do not say what they change.
+    pub(crate) effect: Option<Effect>,
     pub(crate) title: String,
     pub(crate) category: String,
     pub(crate) description: String,
@@ -133,8 +135,33 @@ pub(crate) struct CommandPaletteEntry {
     pub(crate) action: Action,
 }
 
+/// What a command changes, and so whether it can be taken back.
+///
+/// Every command has to say this. The guide runs commands for the user and decides
+/// by it whether to act at once or to ask first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Effect {
+    /// Display or layout. The next command still acts on the same text.
+    Looks,
+    /// Another window or pane gets the focus, so the next command acts there.
+    Focuses,
+    /// Display as well, and running it again takes it back.
+    Toggles,
+    /// The cursor, or which file a window shows.
+    Moves,
+    /// Text in a buffer, through its undo history.
+    Edits,
+    /// Opens a menu, prompt or popup. What happens there is up to the user.
+    Opens,
+    /// Reaches files, settings, accounts or programs, or closes something.
+    Lasts,
+    /// Like `Lasts`, and unsaved changes are lost.
+    Discards,
+}
+
 struct BuiltinCommand {
     id: &'static str,
+    effect: Effect,
     title: &'static str,
     category: &'static str,
     description: &'static str,
@@ -160,6 +187,7 @@ pub(crate) fn entries_for_model(
         #[cfg(feature = "helix")]
         EditingModel::Helix => Some(builtin(
             "copy_between_registers",
+            Effect::Opens,
             "Copy between registers",
             "Helix",
             "Copy all fragments from one register to another",
@@ -176,6 +204,7 @@ pub(crate) fn entries_for_model(
             let shortcuts = shortcuts_for_action(keys, &command.action);
             CommandPaletteEntry {
                 id: command.id.to_string(),
+                effect: Some(command.effect),
                 title: command.title.to_string(),
                 category: command.category.to_string(),
                 description: command.description.to_string(),
@@ -210,6 +239,7 @@ pub(crate) fn entries_for_model(
 
                 CommandPaletteEntry {
                     id: format!("plugin.{}.{}", command.plugin, command.name),
+                    effect: None,
                     title,
                     category: category.to_string(),
                     description: description.to_string(),
@@ -461,6 +491,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
     vec![
         builtin(
             "editor.jobs",
+            Effect::Opens,
             "Jobs",
             "Editor",
             "Inspect shell and update output; cancel running shell commands",
@@ -470,6 +501,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.messages",
+            Effect::Opens,
             "Messages",
             "Editor",
             "Review unresolved problems that need your attention",
@@ -479,6 +511,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "ai.copilot",
+            Effect::Opens,
             "Copilot status",
             "AI",
             "Manage inline AI completions",
@@ -488,6 +521,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "ai.copilot_signin",
+            Effect::Lasts,
             "Sign in to Copilot",
             "AI",
             "Authenticate the official GitHub Copilot language server",
@@ -497,6 +531,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "ai.inline_completion",
+            Effect::Lasts,
             "Request inline completion",
             "AI",
             "Request an AI suggestion at the cursor",
@@ -506,6 +541,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.inline_last",
+            Effect::Opens,
             "Last inline completion",
             "Editor",
             "Reopen the most recent background inline result",
@@ -515,6 +551,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.inline_history",
+            Effect::Opens,
             "Inline assist history",
             "Editor",
             "Browse running requests, drafts, answers, and source-linked annotations",
@@ -531,7 +568,18 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
             Action::OpenInlineHistory,
         ),
         builtin(
+            "editor.guide",
+            Effect::Opens,
+            crate::ui::guide::NAME,
+            "Editor",
+            "Ask how something works, or tell the editor what to do",
+            None,
+            &["help", "ask", "assistant", "talk"],
+            Action::Guide,
+        ),
+        builtin(
             "editor.keyboard_shortcuts",
+            Effect::Opens,
             "Keyboard shortcuts",
             "Editor",
             "Browse all effective bindings and contextual shortcuts",
@@ -541,6 +589,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.command_palette",
+            Effect::Opens,
             "All commands",
             "Editor",
             "Search available commands and keymaps",
@@ -550,6 +599,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.welcome",
+            Effect::Opens,
             "Welcome to Red",
             "Editor",
             "Open the first-run welcome, guided tour, and release highlights",
@@ -559,6 +609,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.tutorial",
+            Effect::Opens,
             "Take the guided Red tour",
             "Editor",
             "Practice editing, navigation, Git, and reviewable agent changes",
@@ -568,6 +619,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.config_diagnostics",
+            Effect::Opens,
             "Configuration diagnostics",
             "Editor",
             "Review ignored settings and active fallbacks",
@@ -577,6 +629,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.whats_new",
+            Effect::Opens,
             "What’s new in Red",
             "Editor",
             "Read highlights and release notes for the installed version",
@@ -586,6 +639,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.update",
+            Effect::Lasts,
             "Update Red",
             "Editor",
             "Install the latest stable standalone release",
@@ -595,6 +649,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.learn",
+            Effect::Opens,
             "Learn Red",
             "Editor",
             "Choose a learning track and practice safely",
@@ -604,6 +659,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.statusline_manager",
+            Effect::Opens,
             "Configure status line",
             "Editor",
             "Arrange available fields on the left and right with a live preview",
@@ -613,6 +669,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.lsp_setup",
+            Effect::Opens,
             "Set up language server",
             "Editor",
             "Find or install a server for the current language",
@@ -622,6 +679,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.lsp_restart",
+            Effect::Lasts,
             "Restart language server",
             "Editor",
             "Start the servers of the current file again, for example when one is stuck",
@@ -631,6 +689,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.language_tools",
+            Effect::Opens,
             "Language tools",
             "Editor",
             "Locate, install or update language pack servers and formatters",
@@ -640,6 +699,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.reload_languages",
+            Effect::Lasts,
             "Reload language definitions",
             "Editor",
             "Reload language packs, trusted grammars, highlighting, and language servers",
@@ -649,6 +709,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "file.save",
+            Effect::Lasts,
             "Save file",
             "File",
             "Write the current buffer",
@@ -658,6 +719,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "file.save_all",
+            Effect::Lasts,
             "Save all files",
             "File",
             "Write every modified file buffer",
@@ -667,6 +729,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "file.compare_on_disk",
+            Effect::Opens,
             "Compare with file on disk",
             "File",
             "Inspect external file changes and explicitly resolve a save conflict",
@@ -676,6 +739,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "file.save_and_quit",
+            Effect::Lasts,
             "Save and quit",
             "File",
             "Write the current buffer and quit",
@@ -685,6 +749,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "file.quit",
+            Effect::Lasts,
             "Quit",
             "File",
             "Keep scratchpads and check for unsaved file edits before quitting",
@@ -694,6 +759,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "file.force_quit",
+            Effect::Discards,
             "Force quit",
             "File",
             "Keep scratchpads and discard unsaved file edits",
@@ -703,6 +769,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "file.reload",
+            Effect::Discards,
             "Reload file",
             "File",
             "Reload the current file from disk",
@@ -712,6 +779,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "file.picker",
+            Effect::Opens,
             "Find file",
             "File",
             "Open the file picker",
@@ -721,6 +789,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "buffer.new",
+            Effect::Moves,
             "New buffer",
             "Buffer",
             "Open an empty, unnamed buffer in the current window",
@@ -730,6 +799,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "buffer.list",
+            Effect::Opens,
             "List buffers",
             "Buffer",
             "Show open buffer numbers, names, and unsaved changes",
@@ -739,6 +809,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "buffer.alternate",
+            Effect::Moves,
             "Alternate buffer",
             "Buffer",
             "Switch to the most recently used buffer",
@@ -748,6 +819,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "buffer.next",
+            Effect::Moves,
             "Next buffer",
             "Buffer",
             "Switch to the next buffer",
@@ -757,6 +829,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "buffer.previous",
+            Effect::Moves,
             "Previous buffer",
             "Buffer",
             "Switch to the previous buffer",
@@ -766,6 +839,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "buffer.delete",
+            Effect::Lasts,
             "Delete buffer",
             "Buffer",
             "Close the current buffer",
@@ -775,6 +849,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "edit.undo",
+            Effect::Edits,
             "Undo",
             "Edit",
             "Undo the last edit",
@@ -784,6 +859,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "edit.redo",
+            Effect::Edits,
             "Redo",
             "Edit",
             "Redo the last undone edit",
@@ -793,6 +869,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "edit.comment",
+            Effect::Edits,
             "Toggle line comments",
             "Edit",
             "Comment or uncomment the current line",
@@ -802,6 +879,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "edit.repeat",
+            Effect::Edits,
             "Repeat last change",
             "Edit",
             "Repeat the last semantic edit",
@@ -811,6 +889,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "syntax.next_call",
+            Effect::Moves,
             "Go to next function call",
             "Editor",
             "Jump to the next Tree-sitter function call",
@@ -820,6 +899,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "syntax.previous_call",
+            Effect::Moves,
             "Go to previous function call",
             "Editor",
             "Jump to the previous Tree-sitter function call",
@@ -829,6 +909,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "syntax.next_function",
+            Effect::Moves,
             "Go to next function",
             "Editor",
             "Jump to the next Tree-sitter function declaration",
@@ -838,6 +919,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "syntax.previous_function",
+            Effect::Moves,
             "Go to previous function",
             "Editor",
             "Jump to the previous Tree-sitter function declaration",
@@ -847,6 +929,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "syntax.next_class",
+            Effect::Moves,
             "Go to next class",
             "Editor",
             "Jump to the next Tree-sitter class or type declaration",
@@ -856,6 +939,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "syntax.previous_class",
+            Effect::Moves,
             "Go to previous class",
             "Editor",
             "Jump to the previous Tree-sitter class or type declaration",
@@ -865,6 +949,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "syntax.swap_next_parameter",
+            Effect::Edits,
             "Swap with next parameter",
             "Edit",
             "Swap the current parameter with its next sibling",
@@ -874,6 +959,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "syntax.swap_previous_parameter",
+            Effect::Edits,
             "Swap with previous parameter",
             "Edit",
             "Swap the current parameter with its previous sibling",
@@ -883,6 +969,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "syntax.swap_next_function",
+            Effect::Edits,
             "Swap with next function",
             "Edit",
             "Swap the current function with its next sibling",
@@ -892,6 +979,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "syntax.swap_previous_function",
+            Effect::Edits,
             "Swap with previous function",
             "Edit",
             "Swap the current function with its previous sibling",
@@ -901,6 +989,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "edit.join",
+            Effect::Edits,
             "Join lines",
             "Edit",
             "Join the current and next line",
@@ -910,6 +999,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "edit.join_keep_spaces",
+            Effect::Edits,
             "Join lines without trimming",
             "Edit",
             "Join lines and preserve whitespace",
@@ -919,6 +1009,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "search.forward",
+            Effect::Opens,
             "Search forward",
             "Search",
             "Search toward the end of the buffer",
@@ -928,6 +1019,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "search.backward",
+            Effect::Opens,
             "Search backward",
             "Search",
             "Search toward the start of the buffer",
@@ -937,6 +1029,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "search.clear",
+            Effect::Looks,
             "Clear search highlights",
             "Search",
             "Remove visible search highlights",
@@ -946,6 +1039,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "view.toggle_wrap",
+            Effect::Toggles,
             "Toggle line wrapping",
             "View",
             "Toggle wrapping for long lines",
@@ -955,6 +1049,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "view.toggle_markdown_tables",
+            Effect::Toggles,
             "Toggle Markdown tables",
             "View",
             "Switch Markdown tables between rendered cells and source in this window",
@@ -964,6 +1059,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "view.toggle_markdown_conceal",
+            Effect::Toggles,
             "Toggle Markdown conceal",
             "View",
             "Wrap Markdown on visible text, hiding link targets and emphasis markers",
@@ -973,6 +1069,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "view.toggle_markdown_extended_marks",
+            Effect::Toggles,
             "Toggle Markdown highlight marks",
             "View",
             "Hide ==highlight== markers and paint the text like a mark",
@@ -982,6 +1079,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "view.markdown_outline",
+            Effect::Opens,
             "Markdown outline",
             "Navigation",
             "List headings in this Markdown buffer and jump to one. Space o opens it",
@@ -991,6 +1089,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "edit.yank_code_block",
+            Effect::Lasts,
             "Copy code block",
             "Edit",
             "Copy the fenced code block around the cursor, without its fences",
@@ -1000,6 +1099,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "view.toggle_markdown_mermaid",
+            Effect::Toggles,
             "Toggle Mermaid diagrams",
             "View",
             "Draw Mermaid fences as text diagrams in this window",
@@ -1009,6 +1109,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "view.toggle_markdown_frontmatter",
+            Effect::Toggles,
             "Toggle Markdown frontmatter",
             "View",
             "Draw leading YAML frontmatter as a table in this window",
@@ -1018,6 +1119,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "view.toggle_markdown_math",
+            Effect::Toggles,
             "Toggle Markdown math",
             "View",
             "Draw $...$ and $$...$$ math as Unicode in this window",
@@ -1027,6 +1129,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "view.enable_wrap",
+            Effect::Looks,
             "Enable line wrapping",
             "View",
             "Wrap long lines at the window edge",
@@ -1036,6 +1139,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "view.disable_wrap",
+            Effect::Looks,
             "Disable line wrapping",
             "View",
             "Scroll horizontally instead of wrapping",
@@ -1045,6 +1149,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "view.enable_relative_line_numbers",
+            Effect::Looks,
             "Enable relative line numbers",
             "View",
             "Show each non-cursor line's distance from the cursor",
@@ -1054,6 +1159,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "view.disable_relative_line_numbers",
+            Effect::Looks,
             "Disable relative line numbers",
             "View",
             "Show absolute numbers on every line",
@@ -1063,6 +1169,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "view.syntax",
+            Effect::Opens,
             "Set syntax",
             "View",
             "Choose syntax highlighting for the current buffer",
@@ -1072,6 +1179,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.new_horizontal",
+            Effect::Focuses,
             "New buffer in horizontal split",
             "Window",
             "Create a horizontal split containing an empty, unnamed buffer",
@@ -1081,6 +1189,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.new_vertical",
+            Effect::Focuses,
             "New buffer in vertical split",
             "Window",
             "Create a vertical split containing an empty, unnamed buffer",
@@ -1090,6 +1199,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.split_horizontal",
+            Effect::Focuses,
             "Split horizontally",
             "Window",
             "Create a horizontal split",
@@ -1099,6 +1209,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.split_vertical",
+            Effect::Focuses,
             "Split vertically",
             "Window",
             "Create a vertical split",
@@ -1108,6 +1219,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.close",
+            Effect::Focuses,
             "Close window",
             "Window",
             "Close the active split",
@@ -1117,6 +1229,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.only",
+            Effect::Looks,
             "Keep only current window",
             "Window",
             "Close every other split",
@@ -1126,6 +1239,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.next",
+            Effect::Focuses,
             "Next window",
             "Window",
             "Focus the next split",
@@ -1135,6 +1249,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.previous",
+            Effect::Focuses,
             "Previous window",
             "Window",
             "Focus the previous split",
@@ -1144,6 +1259,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.left",
+            Effect::Focuses,
             "Focus window left",
             "Window",
             "Move focus to the split on the left",
@@ -1153,6 +1269,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.down",
+            Effect::Focuses,
             "Focus window below",
             "Window",
             "Move focus to the split below",
@@ -1162,6 +1279,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.up",
+            Effect::Focuses,
             "Focus window above",
             "Window",
             "Move focus to the split above",
@@ -1171,6 +1289,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.right",
+            Effect::Focuses,
             "Focus window right",
             "Window",
             "Move focus to the split on the right",
@@ -1180,6 +1299,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.move_to_left",
+            Effect::Looks,
             "Move window to left edge",
             "Window",
             "Move the current split to the full-height left edge",
@@ -1189,6 +1309,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.move_to_bottom",
+            Effect::Looks,
             "Move window to bottom edge",
             "Window",
             "Move the current split to the full-width bottom edge",
@@ -1198,6 +1319,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.move_to_top",
+            Effect::Looks,
             "Move window to top edge",
             "Window",
             "Move the current split to the full-width top edge",
@@ -1207,6 +1329,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.move_to_right",
+            Effect::Looks,
             "Move window to right edge",
             "Window",
             "Move the current split to the full-height right edge",
@@ -1216,6 +1339,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.resize_mode",
+            Effect::Opens,
             "Resize pane",
             "Window",
             "Resize the focused pane with h, j, k, l, or the arrow keys",
@@ -1224,7 +1348,48 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
             Action::EnterPaneResizeMode,
         ),
         builtin(
+            "window.wider",
+            Effect::Looks,
+            "Make window wider",
+            "Window",
+            "Widen the active split",
+            None,
+            &["resize", "grow"],
+            Action::ResizeWindowRight(1),
+        ),
+        builtin(
+            "window.narrower",
+            Effect::Looks,
+            "Make window narrower",
+            "Window",
+            "Narrow the active split",
+            None,
+            &["resize", "shrink"],
+            Action::ResizeWindowLeft(1),
+        ),
+        builtin(
+            "window.taller",
+            Effect::Looks,
+            "Make window taller",
+            "Window",
+            "Raise the height of the active split",
+            None,
+            &["resize", "grow"],
+            Action::ResizeWindowDown(1),
+        ),
+        builtin(
+            "window.shorter",
+            Effect::Looks,
+            "Make window shorter",
+            "Window",
+            "Lower the height of the active split",
+            None,
+            &["resize", "shrink"],
+            Action::ResizeWindowUp(1),
+        ),
+        builtin(
             "window.balance",
+            Effect::Looks,
             "Balance windows",
             "Window",
             "Give all splits equal space",
@@ -1234,6 +1399,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "panel.layout_reset",
+            Effect::Lasts,
             "Reset panel layout",
             "Panel",
             "Restore docked panels to their plugin-defined positions and sizes",
@@ -1243,6 +1409,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "panel.answer_start",
+            Effect::Looks,
             "Go to start of answer",
             "Panel",
             "Show the start of the answer in the focused text panel, then of the answer before",
@@ -1252,6 +1419,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "panel.latest_output",
+            Effect::Looks,
             "Jump to bottom",
             "Panel",
             "Return the focused text panel to its latest output and follow it",
@@ -1261,6 +1429,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.maximize",
+            Effect::Looks,
             "Maximize window",
             "Window",
             "Maximize the active split",
@@ -1270,6 +1439,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.toggle_zoom",
+            Effect::Looks,
             "Maximize/restore pane",
             "Window",
             "Toggle a fullscreen view of the focused window or pane",
@@ -1279,6 +1449,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "terminal.toggle",
+            Effect::Focuses,
             "Toggle terminal",
             "Terminal",
             "Jump to the last terminal, or back to where you were",
@@ -1288,6 +1459,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "terminal.new",
+            Effect::Focuses,
             "New terminal",
             "Terminal",
             "Open a shell in a new window",
@@ -1297,6 +1469,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "lsp.diagnostics",
+            Effect::Opens,
             "Diagnostics",
             "LSP",
             "Browse all known language-server diagnostics",
@@ -1306,6 +1479,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "lsp.errors",
+            Effect::Opens,
             "Errors",
             "LSP",
             "Browse language-server errors",
@@ -1315,6 +1489,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "lsp.definition",
+            Effect::Moves,
             "Go to definition",
             "LSP",
             "Jump to the symbol definition",
@@ -1324,6 +1499,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.follow_link",
+            Effect::Moves,
             "Follow link",
             "Navigation",
             "Open the Markdown link under the cursor",
@@ -1333,6 +1509,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.toggle_markdown_task",
+            Effect::Edits,
             "Toggle task",
             "Editing",
             "Check or uncheck the Markdown task on the current line",
@@ -1342,6 +1519,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.follow_link_in_split",
+            Effect::Moves,
             "Open link in split",
             "Navigation",
             "Open the Markdown link in a reusable destination split",
@@ -1351,6 +1529,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "editor.clear_link_destination",
+            Effect::Looks,
             "Clear link destination",
             "Navigation",
             "Release this Markdown pane's link destination without closing it",
@@ -1360,6 +1539,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "lsp.hover",
+            Effect::Opens,
             "Show hover documentation",
             "LSP",
             "Show documentation for the symbol under the cursor",
@@ -1369,6 +1549,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "lsp.line_diagnostics",
+            Effect::Opens,
             "Show line diagnostics",
             "LSP",
             "Inspect every diagnostic that covers the current line",
@@ -1378,6 +1559,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "lsp.next_diagnostic",
+            Effect::Moves,
             "Go to next diagnostic",
             "LSP",
             "Move to the next diagnostic in the current buffer",
@@ -1387,6 +1569,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "lsp.previous_diagnostic",
+            Effect::Moves,
             "Go to previous diagnostic",
             "LSP",
             "Move to the previous diagnostic in the current buffer",
@@ -1396,6 +1579,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "lsp.format",
+            Effect::Edits,
             "Format document",
             "Editing",
             "Format the current document with its configured formatter",
@@ -1405,6 +1589,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "lsp.code_action",
+            Effect::Opens,
             "Show code actions",
             "LSP",
             "Show applicable fixes and refactors",
@@ -1414,6 +1599,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "lsp.rename",
+            Effect::Opens,
             "Rename symbol",
             "LSP",
             "Rename the symbol under the cursor",
@@ -1423,6 +1609,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "lsp.signature",
+            Effect::Opens,
             "Show signature help",
             "LSP",
             "Show the active call signature",
@@ -1432,6 +1619,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "debug.buffer",
+            Effect::Looks,
             "Dump buffer",
             "Debug",
             "Show the current buffer state",
@@ -1441,6 +1629,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "debug.history",
+            Effect::Looks,
             "Dump history",
             "Debug",
             "Show editor action history",
@@ -1450,6 +1639,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "debug.diagnostics",
+            Effect::Looks,
             "Dump diagnostics",
             "Debug",
             "Show language-server diagnostics",
@@ -1459,6 +1649,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "debug.capabilities",
+            Effect::Looks,
             "Dump LSP capabilities",
             "Debug",
             "Show language-server capabilities",
@@ -1468,6 +1659,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "debug.timers",
+            Effect::Looks,
             "Dump plugin timers",
             "Debug",
             "Show plugin timer statistics",
@@ -1477,6 +1669,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "debug.logs",
+            Effect::Moves,
             "View logs",
             "Debug",
             "Open the editor log",
@@ -1486,6 +1679,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "debug.plugin_status",
+            Effect::Opens,
             "Plugin status",
             "Extensions",
             "See which plugins are running, starting, or stopped, and why",
@@ -1495,6 +1689,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "debug.plugins",
+            Effect::Opens,
             "Language packs",
             "Extensions",
             "Browse, install, update, and manage language packs",
@@ -1504,6 +1699,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "debug.registers",
+            Effect::Opens,
             "Show registers",
             "Debug",
             "Show register contents",
@@ -1514,8 +1710,11 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
     ]
 }
 
+// One row of the table above, read as columns.
+#[allow(clippy::too_many_arguments)]
 fn builtin(
     id: &'static str,
+    effect: Effect,
     title: &'static str,
     category: &'static str,
     description: &'static str,
@@ -1525,6 +1724,7 @@ fn builtin(
 ) -> BuiltinCommand {
     BuiltinCommand {
         id,
+        effect,
         title,
         category,
         description,
@@ -1540,12 +1740,50 @@ pub(crate) fn shortcut_entries(
     commands: &[RegisteredPluginCommand],
     active_mode: Option<Mode>,
 ) -> Vec<crate::ui::ShortcutEntry> {
+    labelled_shortcut_entries(keys, commands, active_mode, key_action_label)
+}
+
+/// The same for all modes, without anything the user wrote into a binding, such as the
+/// command it runs in a terminal. For telling someone else about them.
+pub(crate) fn shared_shortcut_entries(
+    keys: &Keys,
+    commands: &[RegisteredPluginCommand],
+) -> Vec<crate::ui::ShortcutEntry> {
+    fn label(action: &KeyAction) -> Option<String> {
+        let plain = |action: &Action| match action {
+            Action::RunInTerminal(_) => "Run a command in a terminal".to_string(),
+            Action::SearchKeyboardShortcuts(_) => "Search keyboard shortcuts".to_string(),
+            Action::EnterMode(mode) => format!("Enter {mode:?} mode"),
+            Action::ExploreCommand(_) if action_label(action).starts_with("Code explore ") => {
+                "Code explore".to_string()
+            }
+            _ => action_label(action),
+        };
+        match action {
+            KeyAction::Single(action) => Some(plain(action)),
+            KeyAction::Multiple(actions) => {
+                Some(actions.iter().map(plain).collect::<Vec<_>>().join(" then "))
+            }
+            KeyAction::Repeating(_, action) => label(action),
+            KeyAction::None | KeyAction::Nested(_) => key_action_label(action),
+        }
+    }
+    labelled_shortcut_entries(keys, commands, None, label)
+}
+
+fn labelled_shortcut_entries(
+    keys: &Keys,
+    commands: &[RegisteredPluginCommand],
+    active_mode: Option<Mode>,
+    label: fn(&KeyAction) -> Option<String>,
+) -> Vec<crate::ui::ShortcutEntry> {
     fn collect(
         mappings: &HashMap<String, KeyAction>,
         prefix: &mut Vec<String>,
         mode: Mode,
         metadata: &[CommandPaletteEntry],
         executable: bool,
+        label: fn(&KeyAction) -> Option<String>,
         output: &mut Vec<crate::ui::ShortcutEntry>,
     ) {
         let mut mappings = mappings.iter().collect::<Vec<_>>();
@@ -1553,8 +1791,8 @@ pub(crate) fn shortcut_entries(
         for (key, action) in mappings {
             prefix.push(display_key(key).to_owned());
             if let KeyAction::Nested(nested) = action {
-                collect(nested, prefix, mode, metadata, executable, output);
-            } else if let Some(label) = key_action_label(action) {
+                collect(nested, prefix, mode, metadata, executable, label, output);
+            } else if let Some(label) = label(action) {
                 let command = metadata
                     .iter()
                     .find(|entry| key_action_is(action, &entry.action));
@@ -1592,6 +1830,7 @@ pub(crate) fn shortcut_entries(
                 mode,
                 &metadata,
                 active_mode.is_some(),
+                label,
                 &mut output,
             );
         }
@@ -1694,6 +1933,7 @@ fn key_action_label(action: &KeyAction) -> Option<String> {
 fn action_label(action: &Action) -> String {
     match action {
         Action::KeyboardShortcuts => "Keyboard shortcuts".to_string(),
+        Action::Guide => crate::ui::guide::NAME.to_string(),
         Action::SearchKeyboardShortcuts(topic) => format!("Keyboard shortcuts for {topic}"),
         Action::CommandPalette => "All commands".to_string(),
         Action::OpenMessages => "Messages".to_string(),

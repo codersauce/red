@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Input pause before the question may interrupt the user.
-const TYPING_PAUSE: Duration = Duration::from_millis(700);
+pub(super) const TYPING_PAUSE: Duration = Duration::from_millis(700);
 
 pub(super) const APPROVAL_TITLE: &str = "Agent approval";
 const BUFFER_CHANGED: &str = "the buffer awaiting approval was closed or renamed";
