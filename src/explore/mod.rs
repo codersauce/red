@@ -574,11 +574,15 @@ pub(crate) fn spawn_index(
     std::thread::Builder::new()
         .name("explore-index".into())
         .spawn(move || {
-            #[cfg(test)]
-            if pause.is_some_and(|gate| gate.recv().is_err()) {
-                return;
-            }
-            run_index(origin, registry, review, base, sender)
+            run_index(
+                origin,
+                registry,
+                review,
+                base,
+                sender,
+                #[cfg(test)]
+                pause,
+            )
         })
         .ok();
     receiver
@@ -590,6 +594,7 @@ fn run_index(
     review: bool,
     base: Option<String>,
     sender: std::sync::mpsc::Sender<IndexEvent>,
+    #[cfg(test)] mut pause: Option<std::sync::mpsc::Receiver<()>>,
 ) {
     let Some(root) = origin.resolve() else {
         let _ = sender.send(IndexEvent::Failed {
@@ -600,6 +605,12 @@ fn run_index(
     let mut index = Index::default();
     let mut report = |done, total| {
         let _ = sender.send(IndexEvent::Progress { done, total });
+        // Holds the index once it has started. The limit is only for an index that
+        // runs on the test's own thread, where nobody could let it go on.
+        #[cfg(test)]
+        if let Some(pause) = pause.take() {
+            let _ = pause.recv_timeout(std::time::Duration::from_secs(60));
+        }
     };
     let outcome = if review {
         index.scan_pr_with(&root, &registry, base.as_deref(), &mut report)
