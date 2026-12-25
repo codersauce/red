@@ -104,6 +104,11 @@ fn mentions(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The sign a prompt ends with, such as `$`. The folder before it can change.
+fn prompt_sign(prompt: &Option<String>) -> Option<char> {
+    prompt.as_ref()?.trim_end().chars().next_back()
+}
+
 /// A path as the user would write it.
 fn folder(path: &Path) -> String {
     let home = crate::utils::home_dir();
@@ -125,6 +130,7 @@ impl TerminalPane {
         self.exit_status().is_none()
             && self.is_shell()
             && !self.session.is_busy()
+            && !self.session.is_in_command()
             && self.job.as_ref().is_none_or(|job| !job.is_running())
     }
 
@@ -185,6 +191,16 @@ impl TerminalPane {
         }
     }
 
+    /// Drops a command that is not running yet, and its text at the prompt.
+    fn drop_waiting_job(&mut self) {
+        match self.job.as_ref().map(|job| job.step) {
+            Some(Step::Typed(..)) => self.session.interrupt(),
+            Some(Step::Clearing(_)) => {}
+            _ => return,
+        }
+        self.fail_job("the user took the terminal back before the command ran");
+    }
+
     /// Moves the agent's command along.
     fn step_job(&mut self, now: Instant, still: bool) -> anyhow::Result<()> {
         let last_output = self.last_output();
@@ -222,12 +238,16 @@ impl TerminalPane {
                 let quiet = last_output.map_or(since(at), |last| since(last.max(at)));
                 let text = self.session.prompt();
                 let asks = text.as_deref().is_some_and(is_question);
-                // A shell can ask by itself, with `read`. Only its marks tell for sure
-                // whether it waits for a command.
+                // A shell can ask by itself, with `read`, and only its marks tell for sure
+                // that it waits for a command. Without them it has to look like it: the same
+                // prompt, or one that ends alike while the shell edits its line.
                 let is_back = !self.session.has_marks()
                     && is_shell_free
                     && text.is_some()
-                    && (text == job.prompt || !asks);
+                    && (text == job.prompt
+                        || !asks
+                            && self.session.edits_line()
+                            && prompt_sign(&text) == prompt_sign(&job.prompt));
                 if done > before && is_shell_free {
                     self.end_job(code, now);
                 } else if is_back && quiet >= SETTLED {
@@ -379,8 +399,9 @@ impl Editor {
             "{name} is busy; wait for it with read_terminal"
         );
         let mut ready = now;
-        if pane.session.was_typed_in() {
-            // It stays in sight, above the new prompt.
+        // A `read` of the shell's own would take the command as its answer.
+        if pane.session.was_typed_in() || !pane.session.edits_line() {
+            // What was typed stays in sight, above the new prompt.
             pane.session.interrupt();
             ready += CLEARING;
         }
@@ -661,6 +682,7 @@ impl Editor {
         let Some(pane) = self.terminals.pane_mut(id) else {
             return;
         };
+        pane.drop_waiting_job();
         pane.share = None;
         pane.handoff = None;
         pane.session.set_read_only(false);
@@ -681,6 +703,7 @@ impl Editor {
         };
         let message = if share.access == TerminalAccess::Run {
             share.access = TerminalAccess::Read;
+            pane.drop_waiting_job();
             pane.session.set_read_only(false);
             pane.handoff = Some(Instant::now());
             self.name_terminal(id);

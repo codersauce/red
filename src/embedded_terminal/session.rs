@@ -178,6 +178,8 @@ pub struct TerminalSession {
 struct ShellMarks {
     /// The shell also reports ends, once it has reported a prompt.
     seen: bool,
+    /// A command started and has not ended.
+    running: bool,
     ended: u64,
     last_code: Option<u32>,
     /// The end of the output so far, where a mark can be cut in two.
@@ -191,7 +193,10 @@ impl ShellMarks {
         let mut from = 0;
         while let Some(at) = self.rest[from..].iter().position(|byte| *byte == 0x1b) {
             let mark = &self.rest[from + at..];
-            self.seen |= mark.starts_with(b"\x1b]133;A") || mark.starts_with(END);
+            let is_prompt = mark.starts_with(b"\x1b]133;A");
+            self.seen |= is_prompt || mark.starts_with(END);
+            self.running |= mark.starts_with(b"\x1b]133;C");
+            self.running &= !is_prompt;
             let Some(code) = mark.strip_prefix(END) else {
                 if END.starts_with(mark) {
                     from += at;
@@ -210,6 +215,7 @@ impl ShellMarks {
                 break;
             };
             self.ended += 1;
+            self.running = false;
             self.last_code = std::str::from_utf8(&code[..end])
                 .ok()
                 .and_then(|code| code.strip_prefix(';')?.split(';').next()?.parse().ok());
@@ -557,6 +563,24 @@ impl TerminalSession {
     /// Whether the shell marks its prompts and commands.
     pub fn has_marks(&self) -> bool {
         self.marks.seen
+    }
+
+    /// Whether the shell has reported a command that is not done. It can be one of its own,
+    /// such as `read`, which [`Self::is_busy`] cannot see.
+    pub fn is_in_command(&self) -> bool {
+        self.marks.running
+    }
+
+    /// Whether the program edits its line itself, as a shell does at its prompt. While a
+    /// plain `read` waits, the system does that.
+    pub fn edits_line(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(Host::Pty { master, .. }) = self.process.as_ref().map(|process| &process.host) {
+            use nix::sys::termios::LocalFlags;
+            let modes = master.get_termios();
+            return modes.is_some_and(|modes| !modes.local_flags.contains(LocalFlags::ICANON));
+        }
+        false
     }
 
     /// Commands the shell has reported as done, and the exit code of the last one.

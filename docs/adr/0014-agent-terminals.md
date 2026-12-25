@@ -59,9 +59,9 @@ The agent still has no way to type. Red puts one line at an idle prompt as a pas
 
 Codex's rules apply to these commands as to any other. Handing the shell over stands in for Claude Code's approval of each command. In both, commands that can delete files or run as another user ask again.
 
-The end of a command comes from the shell's own marks (OSC 133). Without them Red waits until the shell has the terminal again and is quiet, and says that the exit code is unknown. Red does not install anything in the user's shell to get them.
+The end of a command comes from the shell's own marks (OSC 133). Without them Red waits until the shell has the terminal again, is quiet and shows its prompt, and says that the exit code is unknown. A prompt counts if it is the same as before, or if it ends in the same sign while the shell edits its line itself, which a plain `read` does not. When in doubt the command keeps running for the agent, because text for a prompt must never answer a question. Red does not install anything in the user's shell to get them.
 
-Taking the terminal back is one key, does not stop what runs, and leaves reading. The same key again ends that.
+Taking the terminal back is one key, does not stop what runs, and leaves reading. A command that is still being typed is dropped. The same key again ends that.
 
 ### Lifetime
 

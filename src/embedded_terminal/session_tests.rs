@@ -570,6 +570,14 @@ fn a_shell_says_when_a_command_ends_even_in_pieces() {
     marks.read(b"out\x1b]133;D;7\x07\x1b]133;A\x07$ ");
     assert_eq!((marks.ended, marks.last_code), (1, Some(7)));
     assert!(marks.seen);
+    for (mark, running) in [("C", true), ("D;0", false), ("C", true), ("A", false)] {
+        let mut marks = ShellMarks {
+            running: !running,
+            ..Default::default()
+        };
+        marks.read(format!("\x1b]133;{mark}\x07").as_bytes());
+        assert_eq!(marks.running, running, "{mark}");
+    }
     for piece in [
         &b"x\x1b[0m\x1b]13"[..],
         b"3;D;1",

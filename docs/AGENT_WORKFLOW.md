@@ -802,7 +802,7 @@ Your keys stay out while the agent has control. Ctrl-w Enter takes the terminal
 back, and what runs in it goes on. The agent can still read it until you press
 Ctrl-w Enter again. Sharing also ends with the conversation. Fish and other
 shells that mark their commands tell the agent the exit code. With the rest it
-has to judge by the output.
+has to judge by the output, and Red waits for a prompt that looks like the last.
 
 **Changes** above a reply lists editor writes and their save status at the
 time of the edit. Select a file to open its first changed line or the heading

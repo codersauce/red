@@ -369,6 +369,80 @@ async fn a_question_of_the_shell_itself_is_for_the_user() {
 }
 
 #[tokio::test]
+async fn a_command_that_did_not_start_never_runs_after_the_user_takes_over() {
+    let mut s = Shell::new().await;
+    for typed in [true, false] {
+        s.hand_over();
+        let reply = s.run("echo mis''placed");
+        if typed {
+            s.until(|s| s.text().contains("mis''placed")).await;
+        }
+        s.take_back().await;
+        let error = s.reply(reply).await.unwrap_err();
+        assert!(error.contains("before the command ran"), "{error}");
+        // The user gets a clean prompt, and longer than the typing takes nothing runs.
+        s.type_text("echo mi''ne\n");
+        s.until(|s| s.text().contains("\nmine")).await;
+        std::thread::sleep(TYPING + Duration::from_millis(100));
+        s.until(|_| true).await;
+        assert!(!s.text().contains("misplaced"), "{}", s.text());
+        assert!(s.pane().job.is_none());
+        s.type_text("clear\n");
+        s.take_back().await;
+        s.until(|s| s.pane().is_idle() && !s.text().contains("mine"))
+            .await;
+    }
+}
+
+/// Without marks, only what looks like the prompt says that the shell is back.
+#[tokio::test]
+async fn text_before_a_read_is_not_taken_for_a_prompt() {
+    let mut s = Shell::new().await;
+    s.hand_over();
+    let reply = s.run("printf 'Enter a value '; read -r x; echo \"got $x\"");
+    s.until(|s| s.text().contains("\nEnter a value ")).await;
+    let started = Instant::now();
+    s.until(|_| started.elapsed() > SETTLED * 2).await;
+    let mut busy = s.run("echo sneaky");
+    assert!(busy.try_recv().unwrap().unwrap_err().contains("busy"));
+    s.take_back().await;
+    s.type_text("teal\n");
+    s.until(|s| s.text().contains("\ngot teal")).await;
+    drop(reply);
+
+    // One the user left waiting does not get the agent's command either.
+    s.until(|s| s.pane().is_idle()).await;
+    s.type_text("read -r y\n");
+    s.until(|s| !s.pane().session.edits_line()).await;
+    s.hand_over();
+    let reply = s.run("echo \"y is $y.\"");
+    let report = s.reply(reply).await.unwrap();
+    assert!(
+        report["output"].as_str().unwrap().contains("\ny is .\n"),
+        "{report}"
+    );
+}
+
+/// A prompt with the folder in it changes with `cd`.
+#[tokio::test]
+async fn a_prompt_that_changes_still_says_the_shell_is_back() {
+    let mut s = Shell::new().await;
+    s.type_text("PS1='in $PWD $ '\n");
+    s.until(|s| s.pane().is_idle() && s.text().contains("\nin "))
+        .await;
+    if !s.pane().session.edits_line() {
+        // Such a shell has a prompt without the folder, or is told apart by its marks.
+        return;
+    }
+    s.hand_over();
+    let reply = s.run("cd /");
+    let report = s.reply(reply).await.unwrap();
+    assert_eq!(report["folder"], "/", "{report}");
+    assert!(report.get("note").is_some(), "{report}");
+    assert!(s.pane().is_idle());
+}
+
+#[tokio::test]
 async fn a_shell_that_ends_answers_the_agent() {
     let mut s = Shell::new().await;
     s.hand_over();

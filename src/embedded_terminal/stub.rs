@@ -105,6 +105,12 @@ impl TerminalSession {
     pub fn is_busy(&self) -> bool {
         match *self {}
     }
+    pub fn is_in_command(&self) -> bool {
+        match *self {}
+    }
+    pub fn edits_line(&self) -> bool {
+        match *self {}
+    }
     pub fn resize(&mut self, _: u16, _: u16) {
         match *self {}
     }
