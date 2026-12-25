@@ -230,11 +230,13 @@ async fn changed_files(cwd: &Path) -> anyhow::Result<Vec<PickerItem>> {
     let root = tokio::task::spawn_blocking(move || git_status_root(&path))
         .await?
         .context("No Git repository for changed files")?;
+    let args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+    let args = crate::git_scope::limited(Path::new(&root), &args).await?;
     let mut command = tokio::process::Command::new("git");
     command
         .arg("-C")
         .arg(&root)
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null());
     let output = git_status_output(command, Duration::from_secs(30)).await?;

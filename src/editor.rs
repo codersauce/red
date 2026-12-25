@@ -30832,17 +30832,22 @@ pub async fn git_status_listing(path: &str) -> Value {
         return json!({"root": null, "statuses": [], "status_index": {}, "error": null});
     };
 
+    let args = [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--ignored=matching",
+        "--untracked-files=normal",
+    ];
+    let args = match crate::git_scope::limited(Path::new(&root), &args).await {
+        Ok(args) => args,
+        Err(error) => return git_status_error(error.to_string()),
+    };
     let mut command = tokio::process::Command::new("git");
     command
         .arg("-C")
         .arg(&root)
-        .args([
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--ignored=matching",
-            "--untracked-files=normal",
-        ])
+        .args(args)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null());
     let output = match git_status_output(command, Duration::from_secs(30)).await {

@@ -197,7 +197,6 @@ impl ProcessManager {
         let mut command = Command::new(&options.command);
         command
             .env_clear()
-            .args(&options.args)
             .stdin(if options.stdin.is_some() {
                 Stdio::piped()
             } else {
@@ -215,86 +214,35 @@ impl ProcessManager {
             );
             command.env(key, value);
         }
+        let args: Vec<_> = options.args.iter().map(OsString::from).collect();
         let cwd = options.cwd.as_deref().unwrap_or(Path::new("."));
-        if is_git(&options.command) && !crate::utils::git_stays_local(cwd) {
-            // As in a folder without a repository, Git then says that there is none.
-            command.env("GIT_DIR", NO_REPOSITORY);
+        let mut limit = None;
+        if is_git(&options.command) {
+            if !crate::utils::git_stays_local(cwd) {
+                // As in a folder without a repository, Git then says that there is none.
+                command.env("GIT_DIR", NO_REPOSITORY);
+            } else if crate::git_scope::concerns(&args) {
+                limit = Some(cwd.to_owned());
+            }
         }
-        if let Some(cwd) = options.cwd {
+        if let Some(cwd) = &options.cwd {
             command.current_dir(cwd);
         }
 
-        let mut child = command.spawn().map_err(|error| {
-            anyhow::anyhow!(
-                "plugin `{plugin_name}` failed to spawn `{}`: {error}",
-                options.command
-            )
-        })?;
-        let stdin = options
-            .stdin
-            .map(|input| {
-                child
-                    .stdin
-                    .take()
-                    .map(|stdin| (stdin, input))
-                    .ok_or_else(|| anyhow::anyhow!("spawned process did not provide stdin"))
-            })
-            .transpose()?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("spawned process did not provide stdout"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("spawned process did not provide stderr"))?;
         let process_id = Uuid::new_v4().to_string();
         let (kill_sender, kill_receiver) = mpsc::channel();
-
-        let stdout_reader = spawn_output_reader(
-            stdout,
-            OutputStream::Stdout,
-            plugin_name.to_string(),
-            process_id.clone(),
-            self.event_sender.clone(),
-            options.raw_output,
-        );
-        let stderr_reader = spawn_output_reader(
-            stderr,
-            OutputStream::Stderr,
-            plugin_name.to_string(),
-            process_id.clone(),
-            self.event_sender.clone(),
-            options.raw_output,
-        );
-        if let Some((mut stdin, input)) = stdin {
-            let event_sender = self.event_sender.clone();
-            let plugin_name = plugin_name.to_string();
-            let process_id = process_id.clone();
-            thread::spawn(move || {
-                if let Err(error) = stdin.write_all(input.as_bytes()) {
-                    // A child can reject an operation before consuming its input
-                    // (for example, a failing Git pre-commit hook). Its stderr and
-                    // exit status explain that outcome; EPIPE must not replace them.
-                    if error.kind() == std::io::ErrorKind::BrokenPipe {
-                        return;
-                    }
-                    let _ = event_sender.send(ProcessEvent::Error {
-                        plugin_name,
-                        process_id,
-                        message: format!("failed to write process stdin: {error}"),
-                    });
-                }
-            });
-        }
-        spawn_process_supervisor(
-            child,
-            plugin_name.to_string(),
-            process_id.clone(),
+        let process = NewProcess {
+            command,
+            options,
+            plugin_name: plugin_name.to_string(),
+            process_id: process_id.clone(),
             kill_receiver,
-            self.event_sender.clone(),
-            [stdout_reader, stderr_reader],
-        );
+            event_sender: self.event_sender.clone(),
+        };
+        match limit {
+            Some(directory) => process.start_limited(directory, args),
+            None => process.start(args)?,
+        }
 
         self.processes.insert(
             process_id.clone(),
@@ -387,6 +335,123 @@ impl ProcessManager {
             }
             self.pending_events.push_back(event);
         }
+    }
+}
+
+struct NewProcess {
+    command: Command,
+    options: ProcessSpawnOptions,
+    plugin_name: String,
+    process_id: String,
+    kill_receiver: Receiver<()>,
+    event_sender: SyncSender<ProcessEvent>,
+}
+
+impl NewProcess {
+    /// Looks at the project first, away from the editor's thread.
+    fn start_limited(self, directory: PathBuf, args: Vec<OsString>) {
+        thread::spawn(move || {
+            let (plugin_name, process_id) = (self.plugin_name.clone(), self.process_id.clone());
+            let event_sender = self.event_sender.clone();
+            let started = crate::git_scope::limit(&directory, args).and_then(|args| {
+                if matches!(
+                    self.kill_receiver.try_recv(),
+                    Err(mpsc::TryRecvError::Empty)
+                ) {
+                    self.start(args).map(|()| true)
+                } else {
+                    Ok(false)
+                }
+            });
+            if let Err(error) = &started {
+                let _ = event_sender.send(ProcessEvent::Error {
+                    plugin_name: plugin_name.clone(),
+                    process_id: process_id.clone(),
+                    message: error.to_string(),
+                });
+            }
+            if !matches!(started, Ok(true)) {
+                let _ = event_sender.send(ProcessEvent::Exit {
+                    plugin_name,
+                    process_id,
+                    code: None,
+                });
+            }
+        });
+    }
+
+    fn start(mut self, args: Vec<OsString>) -> anyhow::Result<()> {
+        let plugin_name = self.plugin_name;
+        let mut child = self.command.args(args).spawn().map_err(|error| {
+            anyhow::anyhow!(
+                "plugin `{plugin_name}` failed to spawn `{}`: {error}",
+                self.options.command
+            )
+        })?;
+        let stdin = self
+            .options
+            .stdin
+            .map(|input| {
+                child
+                    .stdin
+                    .take()
+                    .map(|stdin| (stdin, input))
+                    .ok_or_else(|| anyhow::anyhow!("spawned process did not provide stdin"))
+            })
+            .transpose()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("spawned process did not provide stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("spawned process did not provide stderr"))?;
+        let stdout_reader = spawn_output_reader(
+            stdout,
+            OutputStream::Stdout,
+            plugin_name.clone(),
+            self.process_id.clone(),
+            self.event_sender.clone(),
+            self.options.raw_output,
+        );
+        let stderr_reader = spawn_output_reader(
+            stderr,
+            OutputStream::Stderr,
+            plugin_name.clone(),
+            self.process_id.clone(),
+            self.event_sender.clone(),
+            self.options.raw_output,
+        );
+        if let Some((mut stdin, input)) = stdin {
+            let event_sender = self.event_sender.clone();
+            let plugin_name = plugin_name.clone();
+            let process_id = self.process_id.clone();
+            thread::spawn(move || {
+                if let Err(error) = stdin.write_all(input.as_bytes()) {
+                    // A child can reject an operation before consuming its input
+                    // (for example, a failing Git pre-commit hook). Its stderr and
+                    // exit status explain that outcome; EPIPE must not replace them.
+                    if error.kind() == std::io::ErrorKind::BrokenPipe {
+                        return;
+                    }
+                    let _ = event_sender.send(ProcessEvent::Error {
+                        plugin_name,
+                        process_id,
+                        message: format!("failed to write process stdin: {error}"),
+                    });
+                }
+            });
+        }
+        spawn_process_supervisor(
+            child,
+            plugin_name,
+            self.process_id,
+            self.kill_receiver,
+            self.event_sender,
+            [stdout_reader, stderr_reader],
+        );
+        Ok(())
     }
 }
 
@@ -654,6 +719,48 @@ mod tests {
             );
             assert!(exited, "{pointer}: {events:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_stays_in_the_checkouts_of_the_project() {
+        let run = |place: &crate::git_scope::tests::Place, args: &[&str]| {
+            let mut manager = manager_with_commands(&["git"]);
+            let options = ProcessSpawnOptions {
+                command: "git".to_string(),
+                args: args.iter().map(ToString::to_string).collect(),
+                cwd: Some(place.root()),
+                ..ProcessSpawnOptions::default()
+            };
+            manager.spawn("test", options).unwrap();
+            let events = collect_until_exit(&mut manager);
+            assert_eq!(manager.active_process_count("test"), 0);
+            events
+        };
+        let place = crate::git_scope::tests::Place::new();
+        place.lead_elsewhere("one");
+        let events = run(&place, &["status", "--porcelain", "--branch"]);
+        assert!(
+            matches!(
+                &events[..],
+                [ProcessEvent::Stdout { line, .. }, ProcessEvent::Exit { code: Some(0), .. }]
+                    if line == "## main"
+            ),
+            "{events:?}"
+        );
+        place.lead_elsewhere("ignored");
+        let events = run(&place, &["stash", "push", "--include-untracked"]);
+        assert!(
+            matches!(
+                &events[..],
+                [
+                    ProcessEvent::Error { .. },
+                    ProcessEvent::Exit { code: None, .. }
+                ]
+            ),
+            "{events:?}"
+        );
+        assert!(!place.was_read());
     }
 
     fn collect_until_exit(manager: &mut ProcessManager) -> Vec<ProcessEvent> {
