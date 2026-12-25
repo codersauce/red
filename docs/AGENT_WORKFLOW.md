@@ -849,6 +849,10 @@ Ctrl-w Enter again. Sharing also ends with the conversation. If you replace the
 shell, as `exec python3` does, the terminal counts as busy and the agent runs
 nothing in it.
 
+Programs in a terminal can write your clipboard (OSC 52), but not while the agent
+has control. After you take the terminal back they can again once you run a command
+of your own.
+
 Fish and other shells that mark their commands tell the agent the exit code. With
 the rest it has to judge by the output, and Red waits for a prompt that looks like
 the last. Red trusts the marks only if they were there before the first command,
