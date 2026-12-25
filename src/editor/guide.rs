@@ -357,6 +357,7 @@ impl Editor {
     }
 
     fn stop_guide(&mut self) {
+        self.guide.outdated = false;
         self.guide.held.clear();
         self.guide.approved.clear();
         self.guide.queue.clear();
@@ -1012,6 +1013,7 @@ impl Editor {
         self.guide.broken = false;
         self.guide.off_file = false;
         self.guide.chooses = false;
+        self.guide.outdated = false;
         self.guide.steps = (0, 0);
         self.guide.definition = None;
         self.guide.layer.exchange = Exchange {
@@ -1731,10 +1733,15 @@ impl Editor {
             self.guide.lasting |= reach::asks_first(effect) || command.id == CLOSE_OTHERS;
             let before = self.unsaved(None);
             let fact = self.run_guide_command(command, buffer, runtime).await?;
-            // The user agreed to this step, so they know what it changed.
-            let own = self.unsaved(None);
-            let own = own.into_iter().filter(|one| !before.contains(one));
-            self.guide.said.1.extend(own);
+            // The user agreed to this step, so they know what it changed. But not what
+            // someone else had changed in the same file before it.
+            let mut own = self.unsaved(None);
+            let known = &mut self.guide.said.1;
+            own.retain(|now| {
+                let old = before.iter().find(|old| old.0 == now.0);
+                old.is_none_or(|old| old != now && known.contains(old))
+            });
+            known.extend(own);
             if self.guide.search.is_some() {
                 self.guide.approved.push_front(held);
                 return Ok(());

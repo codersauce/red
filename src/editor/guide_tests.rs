@@ -2456,3 +2456,55 @@ async fn output_in_a_terminal_is_not_the_work_of_a_step() {
     let after = (h.editor.guide_fingerprint(), h.editor.guide_place());
     assert_eq!(after, before);
 }
+
+/// Red only counts what an approved step changed itself as known.
+#[tokio::test]
+async fn a_foreign_change_does_not_hide_behind_an_approved_step() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("notes.txt");
+    std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+    let (mut h, left, right) = two_files().await;
+    h.run(Action::OpenFile(path.to_string_lossy().into_owned()))
+        .await;
+    h.run(Action::JoinLines(2)).await;
+    let index = h.editor.buffer_manager.active_index();
+    let commands = &mut h.editor.guide.catalog.commands;
+    let save = commands.iter_mut().find(|c| c.id == "file.save").unwrap();
+    save.action = Action::Refresh;
+    let file = h.editor.current_buffer();
+    let uri = file.uri().unwrap().unwrap();
+    let pending =
+        PendingLspEdit::new(file.id(), file.revision(), uri).with_save(PendingLspFormatSave {
+            save_as: None,
+            previous_file: None,
+            retry_invalid_edits: false,
+        });
+    h.editor.pending_lsp_edit_requests.insert(7, pending);
+    h.ask("x").await;
+    h.answer(&format!(
+        ">do file.save\n>do edit.join w{left} 2\n>do file.force_quit\nBye."
+    ))
+    .await;
+    h.choose_yes().await;
+    assert!(h.editor.guide.late.is_some(), "{:#?}", h.rows());
+
+    // Someone else changes the file that the next step edits too.
+    h.editor.focus_target(&FocusTarget::Window(WindowId(left)));
+    h.run(Action::InsertCharAtCursorPos('b')).await;
+    h.editor.focus_target(&FocusTarget::Window(WindowId(right)));
+    h.editor.pending_lsp_edit_requests.clear();
+    h.editor.buffer_manager[index].write(None, false).unwrap();
+    h.settle().await;
+    h.settle().await;
+    assert_eq!(h.text(left).lines().count(), 2, "{:#?}", h.rows());
+    assert!(!h.editor.take_deferred_quit());
+    assert!(h.shows("are lost: left.txt"), "{:#?}", h.rows());
+    assert!(h.shows("changed since you were asked"), "{:#?}", h.rows());
+
+    // Whoever leaves it at that gets an ordinary question next time.
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    h.ask("quit").await;
+    h.answer(">do file.force_quit\nBye.").await;
+    assert!(h.editor.guide.asking.is_some());
+    assert!(!h.shows("changed since you were asked"));
+}

@@ -787,6 +787,8 @@ impl Component for Confirmation {
             // Unbound choices (trust, save, allow) need deliberate confirmation.
             if armed {
                 self.selected = index;
+                // Nobody can paste a click.
+                self.moved_at = None;
             }
             return Some(KeyAction::Single(Action::Refresh));
         }
