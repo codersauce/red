@@ -2357,7 +2357,8 @@ mod test {
     async fn a_burst_does_not_fail_a_server_that_keeps_reading() {
         let mut client = running_shell_server("cat > /dev/null; exit 0").await;
         let text = "x".repeat(4096);
-        tokio::time::timeout(Duration::from_secs(20), async {
+        // Only against waiting forever: 20 MB can take a busy computer a while.
+        tokio::time::timeout(Duration::from_secs(120), async {
             for _ in 0..5_000 {
                 client
                     .did_change("/tmp/busy.rs", text.clone())
