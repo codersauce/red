@@ -371,6 +371,7 @@ impl Editor {
         let range = self
             .take_selected_snippet_range()
             .unwrap_or_else(|| TextRange::insertion(self.cursor_text_position()));
+        let text = self.with_line_ending_near(&text, range.start.line);
         let end = self.current_buffer().range_for_text(range.start, &text).end;
         self.replace_range(range, &text);
         self.move_to_insert_text_position(end);

@@ -311,7 +311,9 @@ impl Editor {
             });
         }
         let mut cursor = *cursor;
-        let typed = matches!(transaction, Transaction::Continue | Transaction::End);
+        // After an arrow key, for example, typed text begins a change of its own.
+        let typed =
+            self.is_insert() || matches!(transaction, Transaction::Continue | Transaction::End);
         if typed || !visual && matches!(semantic, Some(vimlet::Action::ReplaceChar('\n'))) {
             self.adopt_line_endings(&mut edits, &mut cursor);
         }

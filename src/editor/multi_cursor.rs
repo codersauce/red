@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::{
     buffer::BufferId,
     editing::{CharRange, MotionResolver, SelectionSet},
@@ -1160,7 +1162,15 @@ impl Editor {
             let start = target.start.saturating_add_signed(shift);
             if let Some(piece) = piece {
                 covered = target.end;
-                edits.push((target.text_range(self.current_buffer()), piece.text));
+                let target_range = target.text_range(self.current_buffer());
+                let (text, piece) = if matches!(placement, Placement::Insert) {
+                    let text = self.with_line_ending_near(piece.text, target_range.start.line);
+                    let chars = text.chars().count();
+                    (text, Piece { chars, ..piece })
+                } else {
+                    (Cow::Borrowed(piece.text), piece)
+                };
+                edits.push((target_range, text));
                 updated[index] = placement.range(start, piece);
                 if let Some(typed) = typed.get_mut(index) {
                     *typed += piece.chars;
@@ -1172,7 +1182,7 @@ impl Editor {
             }
         }
         for (range, text) in edits.into_iter().rev() {
-            self.replace_range(range, text);
+            self.replace_range(range, &text);
         }
         // The inserted scalars may compose with their neighbors. Resolve
         // normal-mode paste carets against the final grapheme boundaries.
