@@ -364,6 +364,8 @@ fn panic_ends_editor(editor_thread: thread::ThreadId) -> bool {
 }
 
 fn restore_terminal_after_panic() {
+    // This writes nothing, so it works even if the terminal takes no more output.
+    _ = terminal::disable_raw_mode();
     let mut stdout = stdout();
     _ = stdout.execute(terminal::EndSynchronizedUpdate);
     _ = stdout.execute(terminal::EnableLineWrap);
@@ -374,7 +376,6 @@ fn restore_terminal_after_panic() {
     _ = stdout.execute(event::DisableMouseCapture);
     _ = stdout.execute(terminal::LeaveAlternateScreen);
     _ = stdout.execute(cursor::Show);
-    _ = terminal::disable_raw_mode();
 }
 
 async fn run_editor_inner(args: Args) -> anyhow::Result<()> {
@@ -1140,6 +1141,8 @@ struct DetachedTerminalGuard {
 /// Gives the terminal back for a client that hangs, whose own guard isn't within reach.
 #[cfg(unix)]
 fn restore_detached_terminal() {
+    // This writes nothing, so it works even if the terminal takes no more output.
+    _ = terminal::disable_raw_mode();
     leave_detached_terminal(&mut stdout(), red::keyboard::restore_after_panic);
 }
 

@@ -264,6 +264,41 @@ fn keys_and_a_paste_during_the_questions_arrive() {
 }
 
 #[test]
+fn a_signal_ends_the_editor_when_the_terminal_takes_no_output() {
+    // The editor may take five seconds to end by itself, and one to give the terminal back.
+    // A second signal ends the first wait.
+    for (signals, limit) in [(1, 12), (2, 5)] {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let line = "some text that fills the whole screen with every page\n";
+        std::fs::write(folder.path().join("a.txt"), line.repeat(3000)).unwrap();
+        let mut terminal = Terminal::start(home.path(), folder.path(), &["a.txt"]);
+
+        // The thread that reads the screen stops when it can't store what it has read.
+        let output = terminal.output.clone();
+        let stopped = output.lock().unwrap();
+        for _ in 0..12 {
+            terminal.keys("\x06");
+        }
+        let start = Instant::now();
+        for _ in 0..signals {
+            assert!(
+                terminal.red.try_wait().unwrap().is_none(),
+                "the terminal still takes output"
+            );
+            kill(Pid::from_raw(terminal.red.id() as i32), Signal::SIGTERM).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        assert_eq!(terminal.end().signal(), Some(Signal::SIGTERM as i32));
+        let time = start.elapsed();
+        assert!(time < Duration::from_secs(limit), "{signals}: {time:?}");
+        assert!(!terminal.is_raw(), "raw mode is still on");
+        drop(stopped);
+    }
+}
+
+#[test]
 fn a_deleted_start_folder_is_only_an_error() {
     let home = tempfile::tempdir().unwrap();
     let parent = tempfile::tempdir().unwrap();
