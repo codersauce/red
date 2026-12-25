@@ -14514,7 +14514,8 @@ impl Editor {
             return Ok(Some(action));
         }
         let alias = self.insert_key_alias(ev);
-        if let Some(action) = self.handle_snippet_event(alias.as_ref().unwrap_or(ev)) {
+        let ev = alias.as_ref().unwrap_or(ev);
+        if let Some(action) = self.handle_snippet_event(ev) {
             return Ok(Some(action));
         }
         if let Some(action) = self.handle_inline_completion_event(ev) {
@@ -14629,8 +14630,6 @@ impl Editor {
         {
             return Ok(self.handle_agent_composer_event(ev));
         }
-
-        let ev = alias.as_ref().unwrap_or(ev);
 
         if let Some(current_dialog) = &mut self.current_dialog {
             let action = current_dialog.handle_event(ev);
