@@ -566,6 +566,16 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
             Action::OpenInlineHistory,
         ),
         builtin(
+            "editor.guide",
+            Effect::Opens,
+            crate::ui::guide::NAME,
+            "Editor",
+            "Ask how something works, or tell the editor what to do",
+            None,
+            &["help", "ask", "assistant", "talk"],
+            Action::Guide,
+        ),
+        builtin(
             "editor.keyboard_shortcuts",
             Effect::Opens,
             "Keyboard shortcuts",
@@ -1921,6 +1931,7 @@ fn key_action_label(action: &KeyAction) -> Option<String> {
 fn action_label(action: &Action) -> String {
     match action {
         Action::KeyboardShortcuts => "Keyboard shortcuts".to_string(),
+        Action::Guide => crate::ui::guide::NAME.to_string(),
         Action::SearchKeyboardShortcuts(topic) => format!("Keyboard shortcuts for {topic}"),
         Action::CommandPalette => "All commands".to_string(),
         Action::OpenMessages => "Messages".to_string(),

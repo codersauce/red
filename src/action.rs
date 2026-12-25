@@ -281,6 +281,12 @@ pub enum Action {
         id: uuid::Uuid,
         access: Option<crate::agent_tools::terminal::TerminalAccess>,
     },
+    /// Only the guide's own confirmation dialog can answer for the user.
+    #[serde(skip)]
+    GuideAnswer {
+        question: u64,
+        accepted: bool,
+    },
     RepeatLastChange,
     PlayMacro(char),
     SetMark(char),
@@ -586,6 +592,8 @@ pub enum Action {
     CommandPalette,
     /// Opens contextual, searchable keyboard help without replacing the active surface.
     KeyboardShortcuts,
+    /// Open or close the layer for talking to the editor.
+    Guide,
     /// Opens keyboard help on every Red shortcut that matches the text.
     SearchKeyboardShortcuts(String),
     OpenSyntaxPicker,

@@ -372,6 +372,7 @@ impl Editor {
             return false;
         }
         self.keyboard_shortcuts.is_none()
+            && !self.guide_has_keyboard()
             && self.substitute_confirmation.is_none()
             && self.pane_resize_mode.is_none()
             && !self.has_term()
@@ -1510,7 +1511,7 @@ impl Editor {
             })
             .collect();
         for (id, finished) in ids {
-            let gone = self.terminal_window(id).is_none();
+            let gone = self.terminal_window(id).is_none() && !self.guide_can_bring_back(id);
             if finished && gone {
                 self.drop_hidden_buffer(id);
             }

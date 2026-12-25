@@ -553,6 +553,7 @@ Esc = { EnterMode = "Normal" }
 "Alt-w" = { PluginCommand = "AgentClose" }
 "Alt-x" = "CommandPalette"
 "F1" = "KeyboardShortcuts"
+"Alt-g" = "Guide"
 "Ctrl-j" = { PluginCommand = "BufferPicker" }
 "Ctrl-z" = "Suspend"
 "Ctrl-e" = { PluginCommand = "NeoTree" }

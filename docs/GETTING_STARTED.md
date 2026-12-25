@@ -384,6 +384,37 @@ Search respects the tree's Git ignore settings, includes its visible dotfiles,
 and never traverses `.git` metadata. It runs in the background without requiring
 `fd`, `find`, or additional plugin process permissions.
 
+## Asking the editor
+
+`Alt-g` opens Flare, also from a terminal. Say what you want, in your own words:
+
+- "open a terminal next to my file"
+- "comment out the main function"
+- "put @shell on the right"
+- "where is the status line?"
+
+Flare does it, shows it, or tells you the key.
+
+It cannot type into a terminal or read one, but the agent can. Ask for that and press
+`Tab`: your request is waiting in the agent window, and nothing is sent until you send it.
+
+| Keys | Action |
+| --- | --- |
+| `Enter` | Ask |
+| `u` | Take back everything the last request did |
+| `1` to `9` | Choose one of the offers |
+| `Tab` | Continue in the agent window |
+| `Ctrl-c` | Stop the answer |
+| `Esc` | Close Flare. You are back where you were |
+
+It asks before it saves, deletes, quits or runs a plugin's command. If you go on typing in
+your file, Flare waits with its remaining steps until you are back.
+
+Flare uses the agent you [configured](#agent-workflow), with a small model. It sends
+your question, the layout of your windows, names of files and terminals, commands and shortcuts. It
+never sends what is in your files or terminals. `disable_ai = true` turns it off, and
+`reduced_motion = true` under `[agent]` keeps its colors but not its movement.
+
 ## Windows and buffers
 
 - `Ctrl-w s` splits horizontally (top/bottom); `Ctrl-w v` or `Ctrl-w d` splits

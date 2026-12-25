@@ -1,0 +1,1496 @@
+//! The guide with a scripted assistant: no model, no network, real editor.
+
+use super::*;
+use crate::{
+    buffer::Buffer,
+    config::Config,
+    editor::EventRenderMode,
+    guide::voice::Speaker,
+    lsp::LspManager,
+    theme::{Style, Theme},
+};
+
+const WIDTH: usize = 100;
+const HEIGHT: usize = 32;
+
+struct Harness {
+    editor: Editor,
+    screen: RenderBuffer,
+    runtime: Runtime,
+    speaker: Speaker,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self::with_config(|_| {})
+    }
+
+    fn with_config(change: impl FnOnce(&mut Config)) -> Self {
+        let mut config: Config = toml::from_str(include_str!("../../default_config.toml")).unwrap();
+        config.lsp.servers.clear();
+        config.clipboard.enabled = false;
+        // Tests of the movement turn it on again.
+        config.agent.reduced_motion = true;
+        config.terminal.shell = Some("/bin/sh".to_string());
+        config.agent.env = [("TOKEN".to_string(), "secret-value".to_string())].into();
+        change(&mut config);
+        let lsp = Box::new(LspManager::new(config.lsp.clone()));
+        let source = Buffer::new(
+            Some("/private/place/source.txt".into()),
+            "private text\nsecond\n".into(),
+        );
+        let mut editor =
+            Editor::with_size(lsp, WIDTH, HEIGHT, config, Theme::default(), vec![source]).unwrap();
+        editor.test_disable_terminal_output();
+        let runtime = Runtime::new();
+        let (voice, speaker) = Voice::pair();
+        editor.guide.voice = Some(voice);
+        editor.refresh_guide_catalog(&runtime);
+        Self {
+            editor,
+            screen: RenderBuffer::new(WIDTH, HEIGHT, &Style::default()),
+            runtime,
+            speaker,
+        }
+    }
+
+    async fn event(&mut self, event: Event) {
+        self.editor
+            .process_editor_event(
+                event,
+                &mut self.screen,
+                &mut self.runtime,
+                EventRenderMode::Immediate,
+            )
+            .await
+            .unwrap();
+        self.settle().await;
+    }
+
+    /// Runs the background service and paints, without waiting for the frame time.
+    async fn settle(&mut self) {
+        loop {
+            self.editor
+                .service_guide(&mut self.screen, &mut self.runtime)
+                .await
+                .unwrap();
+            if self.editor.guide.search.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.editor.render(&mut self.screen).unwrap();
+    }
+
+    async fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        self.event(Event::Key(KeyEvent::new(code, modifiers))).await;
+    }
+
+    async fn guide_key(&mut self) {
+        self.press(KeyCode::Char('g'), KeyModifiers::ALT).await;
+    }
+
+    async fn chars(&mut self, text: &str) {
+        for c in text.chars() {
+            self.press(KeyCode::Char(c), KeyModifiers::NONE).await;
+        }
+    }
+
+    async fn run(&mut self, action: Action) {
+        self.editor
+            .execute(&action, &mut self.screen, &mut self.runtime)
+            .await
+            .unwrap();
+    }
+
+    /// Asks, and returns what the model would receive.
+    async fn ask(&mut self, question: &str) -> String {
+        if !self.editor.guide_has_keyboard() {
+            self.guide_key().await;
+        }
+        self.chars(question).await;
+        self.press(KeyCode::Enter, KeyModifiers::NONE).await;
+        loop {
+            match self.speaker.say.try_recv() {
+                Ok(Say::Ask { text, .. }) => return text,
+                Ok(Say::Stop) => {}
+                Err(error) => panic!("nothing was asked: {error}"),
+            }
+        }
+    }
+
+    async fn answer(&mut self, text: &str) {
+        let turn = self.editor.guide.turn;
+        for piece in text.as_bytes().chunks(5) {
+            self.stream(turn, std::str::from_utf8(piece).unwrap()).await;
+        }
+        self.speaker.heard.send(Heard::Done { turn }).unwrap();
+        self.settle().await;
+    }
+
+    async fn stream(&mut self, turn: u64, text: &str) {
+        let text = text.to_string();
+        self.speaker.heard.send(Heard::Text { turn, text }).unwrap();
+        self.settle().await;
+    }
+
+    /// Presses a key that waits to see whether a word follows.
+    async fn short_key(&mut self, c: char) {
+        self.chars(&c.to_string()).await;
+        tokio::time::sleep(KEY_OR_WORD).await;
+        self.settle().await;
+    }
+
+    async fn until_terminal_is_busy(&mut self, id: BufferId, busy: bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while self.editor.terminal_is_busy(id) != busy {
+            assert!(Instant::now() < deadline, "{:#?}", self.rows());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.editor
+                .service_terminals(&mut self.screen)
+                .await
+                .unwrap();
+        }
+        self.editor
+            .service_terminals(&mut self.screen)
+            .await
+            .unwrap();
+        self.settle().await;
+    }
+
+    fn rows(&self) -> Vec<String> {
+        self.screen
+            .cells
+            .chunks(self.screen.width)
+            .map(|row| row.iter().map(|cell| cell.text.to_string()).collect())
+            .collect()
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        self.rows().iter().any(|row| row.contains(text))
+    }
+
+    /// Handle and rectangle of the only terminal window.
+    fn terminal(&self) -> SeenWindow {
+        let windows = self.editor.guide_sight().windows;
+        let mut terminals = windows.into_iter().filter(|w| w.kind == "terminal");
+        let found = terminals.next().expect("a terminal window");
+        assert!(terminals.next().is_none());
+        found
+    }
+
+    fn geometry(&self) -> Vec<(u64, usize, usize, usize, usize)> {
+        let windows = self.editor.guide_sight().windows;
+        windows
+            .iter()
+            .map(|w| (w.handle, w.x, w.y, w.width, w.height))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn puts_the_terminal_beside_the_file_names_the_key_and_takes_it_back() {
+    let mut h = Harness::new();
+    h.run(Action::ToggleTerminal).await;
+    h.settle().await;
+    let before = h.geometry();
+    let terminal = h.terminal();
+    assert!(terminal.focused && terminal.x == 0 && terminal.y > 0);
+
+    // From inside the terminal.
+    let asked = h.ask("Put the terminal beside my file").await;
+    assert!(
+        asked.contains("terminal \"@shell\", full width, bottom"),
+        "{asked}"
+    );
+    let id = terminal.handle;
+    h.answer(&format!(
+        ">do window.move_to_right w{id}\nYour terminal is on the right now. Next time: \
+         {{key:window.move_to_right}}."
+    ))
+    .await;
+
+    let moved = h.terminal();
+    assert!(moved.x > 0 && moved.y == 0, "{moved:?}");
+    assert!(moved.focused, "the focus stays where it was");
+    assert!(h.shows("✓ Move window"), "{:#?}", h.rows());
+    assert!(h.shows("Next time: Ctrl-w L."), "{:#?}", h.rows());
+    assert!(h.shows("undo"), "{:#?}", h.rows());
+
+    h.short_key('u').await;
+    assert_eq!(h.geometry(), before);
+    assert!(h.terminal().focused);
+    assert!(h.shows("Back as before"));
+}
+
+#[tokio::test]
+async fn escape_leaves_cursor_focus_and_mode_as_they_were() {
+    let mut h = Harness::new();
+    h.press(KeyCode::Char('j'), KeyModifiers::NONE).await;
+    h.press(KeyCode::Char('i'), KeyModifiers::NONE).await;
+    let cursor = h.editor.surface_cursor_position();
+    h.guide_key().await;
+    assert!(
+        h.shows("“open a terminal beside my file”"),
+        "{:#?}",
+        h.rows()
+    );
+    assert_ne!(h.editor.render_cursor_position(), cursor);
+    h.chars("jjx").await;
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    assert!(!h.editor.guide_is_open());
+    assert_eq!(h.editor.mode, Mode::Insert);
+    assert_eq!(h.editor.render_cursor_position(), cursor);
+    assert_eq!(
+        h.editor.current_buffer().contents(),
+        "private text\nsecond\n"
+    );
+
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    h.run(Action::ToggleTerminal).await;
+    h.guide_key().await;
+    assert!(h.shows("TERMINAL"), "the mode does not change");
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    assert!(h.editor.focused_terminal().is_some());
+}
+
+#[tokio::test]
+async fn sees_the_layout_but_no_contents_paths_or_secrets() {
+    let mut h = Harness::new();
+    let asked = h.ask("where am I?").await;
+    let told = sight::briefing(&h.editor.guide.catalog) + &asked;
+    assert!(asked.contains(": file \"source.txt\""), "{asked}");
+    for private in [
+        "private text",
+        "second\n",
+        "/private/place",
+        "secret-value",
+        "TOKEN",
+    ] {
+        assert!(!told.contains(private), "it was told {private:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_offer_runs_without_the_model_and_belongs_to_the_same_undo() {
+    let mut h = Harness::new();
+    h.run(Action::ToggleTerminal).await;
+    h.settle().await;
+    let before = h.geometry();
+    let id = h.terminal().handle;
+    h.ask("make the terminal horizontal").await;
+    h.answer(&format!(
+        ">do window.move_to_right w{id}\n>offer window.move_to_top w{id} | Put it on top\nThey \
+         are side by side now."
+    ))
+    .await;
+    assert!(h.shows("1 Put it on top"), "{:#?}", h.rows());
+    h.short_key('1').await;
+    let terminal = h.terminal();
+    assert_eq!((terminal.x, terminal.y), (0, 0));
+    assert!(h.speaker.say.try_recv().is_err(), "no request was needed");
+    h.short_key('u').await;
+    assert_eq!(h.geometry(), before);
+}
+
+#[tokio::test]
+async fn a_word_that_starts_with_u_is_not_an_undo() {
+    let mut h = Harness::new();
+    h.run(Action::ToggleTerminal).await;
+    h.settle().await;
+    let id = h.terminal().handle;
+    h.ask("move it").await;
+    h.answer(&format!(">do window.move_to_right w{id}\nDone."))
+        .await;
+    let moved = h.geometry();
+    let asked = h.ask("use tabs").await;
+    assert!(asked.ends_with("<user>use tabs</user>"), "{asked}");
+    assert!(asked.contains("<last_request_result>"), "{asked}");
+    assert_eq!(h.geometry(), moved);
+}
+
+#[tokio::test]
+async fn undo_closes_an_opened_terminal_unless_it_is_busy() {
+    for busy in [false, true] {
+        let mut h = Harness::new();
+        let before = h.geometry();
+        h.ask("open a terminal").await;
+        h.answer(">do terminal.toggle\nHere it is.").await;
+        assert_eq!(h.geometry().len(), 2);
+        // Let the shell settle, so that it is waiting for input.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        if busy {
+            h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+            h.chars("sleep 30").await;
+            h.press(KeyCode::Enter, KeyModifiers::NONE).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            h.guide_key().await;
+        }
+        h.short_key('u').await;
+        assert_eq!(h.geometry(), before);
+        assert_eq!(h.shows("busy terminal keeps running"), busy);
+        let terminals = h.editor.buffer_manager.iter().filter(|b| b.terminal);
+        assert_eq!(terminals.count(), usize::from(busy));
+    }
+}
+
+/// Without room for another split, the new terminal takes the window of the other one.
+#[tokio::test]
+async fn undo_brings_back_the_terminal_that_a_new_one_covered() {
+    for (command, runs) in [("echo first; exec cat", true), ("echo first", false)] {
+        let mut h = Harness::new();
+        h.event(Event::Resize(WIDTH as u16, 24)).await;
+        h.run(Action::RunInTerminal(command.into())).await;
+        let first = h.editor.current_buffer().id();
+        h.until_terminal_is_busy(first, runs).await;
+        let before = h.geometry();
+
+        h.ask("open another terminal").await;
+        h.answer(">do terminal.new\nHere it is.").await;
+        assert_eq!(h.geometry(), before, "{command}");
+        let second = h.editor.current_buffer().id();
+        assert_ne!(second, first);
+        assert!(h.shows("✓ New terminal"), "{:#?}", h.rows());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        h.until_terminal_is_busy(second, false).await;
+
+        h.short_key('u').await;
+        assert_eq!(h.editor.current_buffer().id(), first, "{command}");
+        assert_eq!(h.geometry(), before, "{command}");
+        assert_eq!(h.editor.terminal_is_busy(first), runs);
+        let terminals = h.editor.buffer_manager.iter().filter(|b| b.terminal);
+        assert_eq!(terminals.count(), 1, "{command}");
+    }
+}
+
+/// The agent opens terminals of its own, also while a request can still be undone.
+#[tokio::test]
+async fn undo_never_ends_a_terminal_of_the_agent() {
+    let mut h = Harness::new();
+    h.ask("open a terminal").await;
+    h.answer(">do terminal.toggle\nHere it is.").await;
+    let id = h.editor.current_buffer().id();
+    h.editor.terminals.pane_mut(id).unwrap().agent = Some(crate::editor::agent_watch::CommandKey {
+        session: "conversation".into(),
+        id: "tests".into(),
+    });
+    // At rest at its prompt, where one of the user's would be closed.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    h.short_key('u').await;
+    assert_eq!(h.geometry().len(), 1);
+    assert!(h.editor.terminals.pane(id).is_some());
+}
+
+#[tokio::test]
+async fn arrows_follow_a_resize_and_vanish_with_their_target() {
+    let mut h = Harness::new();
+    h.run(Action::ToggleTerminal).await;
+    h.settle().await;
+    let id = h.terminal().handle;
+    h.ask("how do I make it bigger?").await;
+    h.answer(&format!(
+        ">point divider w{id} | drag this line\n>point w999999 | nowhere\nDrag the line."
+    ))
+    .await;
+    assert!(h.shows("drag this line"), "{:#?}", h.rows());
+    assert!(!h.shows("nowhere"));
+    let line = |h: &Harness| {
+        let target = Target::Divider(Some(id));
+        h.editor.guide_target(&h.screen, &target).unwrap().y
+    };
+    let label = |h: &Harness| {
+        h.rows()
+            .iter()
+            .position(|row| row.contains("drag this line"))
+            .unwrap()
+    };
+    let (first, first_label) = (line(&h), label(&h));
+    h.run(Action::ResizeWindowUp(6)).await;
+    h.settle().await;
+    assert_ne!(line(&h), first);
+    assert_ne!(label(&h), first_label);
+    assert!(label(&h).abs_diff(line(&h)) <= 2);
+
+    h.run(Action::CloseWindow).await;
+    h.settle().await;
+    assert!(!h.shows("drag this line"), "{:#?}", h.rows());
+}
+
+#[tokio::test]
+async fn a_menu_takes_the_keyboard_and_gives_it_back() {
+    let mut h = Harness::new();
+    h.ask("which commands are there for windows?").await;
+    h.answer(">do editor.command_palette | balance\n>point menu:window.balance | this one\nHere.")
+        .await;
+    assert!(!h.editor.guide_has_keyboard());
+    assert!(h.shows("Alt-g") && h.shows("back here"), "{:#?}", h.rows());
+    assert!(h.shows("this one"), "{:#?}", h.rows());
+    assert!(h.shows("Balance windows"), "the entry stays visible");
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    assert!(h.editor.current_dialog.is_none());
+    assert!(h.editor.guide_has_keyboard());
+}
+
+#[tokio::test]
+async fn a_new_question_replaces_a_running_answer_and_late_text_is_dropped() {
+    let mut h = Harness::new();
+    h.ask("one").await;
+    let old = h.editor.guide.turn;
+    h.stream(old, "First ans").await;
+    assert!(h.shows("First ans"));
+    h.ask("two").await;
+    h.stream(old, "wer.\n>do terminal.toggle\n").await;
+    assert_eq!(h.geometry().len(), 1);
+    assert!(!h.shows("First ans"));
+    h.press(KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+    assert!(h.shows("Stopped."));
+}
+
+#[tokio::test]
+async fn made_up_shortcuts_and_commands_do_not_get_through() {
+    let mut h = Harness::new();
+    h.ask("quit everything").await;
+    h.answer(">do editor.no_such_command\nPress `Ctrl-Alt-q` to leave.")
+        .await;
+    assert!(!h.shows("Ctrl-Alt-q"));
+    assert!(h.shows("Red has no command for that"), "{:#?}", h.rows());
+}
+
+#[tokio::test]
+async fn it_cannot_claim_what_did_not_happen() {
+    let mut h = Harness::new();
+    h.run(Action::ToggleTerminal).await;
+    h.settle().await;
+    let id = h.terminal().handle;
+    for (step, says) in [
+        ("window.close w99".to_string(), "not open any more"),
+        (format!("window.move_to_bottom w{id}"), "nothing to change"),
+    ] {
+        h.ask("do it").await;
+        h.answer(&format!(">do {step}\nI did what you wanted."))
+            .await;
+        assert_eq!(h.geometry().len(), 2);
+        assert!(h.shows(says), "{:#?}", h.rows());
+        assert!(!h.shows("I did what you wanted"), "{:#?}", h.rows());
+    }
+}
+
+#[tokio::test]
+async fn f1_opens_the_shortcuts_and_comes_back() {
+    let mut h = Harness::new();
+    h.guide_key().await;
+    h.press(KeyCode::F(1), KeyModifiers::NONE).await;
+    assert!(h.editor.keyboard_shortcuts.is_some());
+    assert!(!h.editor.guide_has_keyboard());
+    while h.editor.keyboard_shortcuts.is_some() {
+        h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    }
+    assert!(h.editor.guide_has_keyboard());
+}
+
+/// A file with functions in it, a terminal beside it with the focus.
+async fn with_code() -> (Harness, u64) {
+    with_code_in(Harness::new()).await
+}
+
+async fn with_code_in(mut h: Harness) -> (Harness, u64) {
+    let filler = "// fn main() is mentioned here\n".repeat(60);
+    let code = format!(
+        "{filler}fn quuxly_helper() {{}}\n\nfn main() {{\n    quuxly_helper();\n}}\n{filler}"
+    );
+    let file = Buffer::new(Some("/private/place/code.rs".into()), code);
+    let index = h.editor.buffer_manager.add_buffer(file);
+    h.editor
+        .set_current_buffer(&mut h.screen, index)
+        .await
+        .unwrap();
+    let file_window = h.editor.window().id.0;
+    h.run(Action::ToggleTerminal).await;
+    h.settle().await;
+    (h, file_window)
+}
+
+#[tokio::test]
+async fn jumps_to_a_function_from_the_terminal_and_back() {
+    let (mut h, file) = with_code().await;
+    h.ask("jump to the main method").await;
+    h.answer(">do cursor.go_to | main\nHere is main.").await;
+    assert_eq!(h.editor.window().id.0, file);
+    assert_eq!(h.editor.buffer_line(), 62);
+    assert_eq!(h.editor.window().cx, 3);
+    assert!(h.shows("main, line 63 of code.rs"), "{:#?}", h.rows());
+    assert!(h.shows("fn main() {"));
+    assert!(h.editor.guide_has_keyboard());
+    assert!(h.editor.current_dialog.is_none());
+
+    h.short_key('u').await;
+    assert!(h.terminal().focused);
+    let window = h.editor.window_manager.window(WindowId(file)).unwrap();
+    assert_eq!(window.cursor_line(), 0);
+}
+
+#[tokio::test]
+async fn goes_to_a_line_and_says_when_a_name_is_not_there() {
+    let (mut h, _) = with_code().await;
+    h.ask("line 5").await;
+    h.answer(">do cursor.go_to | 5\n").await;
+    assert_eq!(h.editor.buffer_line(), 4);
+    h.ask("go to the parser").await;
+    h.answer(">do cursor.go_to | no_such_parser\nI jumped to the parser.")
+        .await;
+    assert_eq!(h.editor.buffer_line(), 4);
+    assert!(
+        h.shows("No “no_such_parser” in this project"),
+        "{:#?}",
+        h.rows()
+    );
+    assert!(!h.shows("I jumped"));
+    // `u` still belongs to the jump before.
+    assert!(h.editor.guide_can_undo());
+
+    // Part of a name is not the name: offered, never taken for it.
+    h.ask("jump to quuxly").await;
+    h.answer(">do cursor.go_to | quuxly\nI jumped to quuxly.")
+        .await;
+    assert_eq!(h.editor.buffer_line(), 4);
+    assert!(h.shows("No “quuxly” in this project"), "{:#?}", h.rows());
+    assert!(h.shows("1 Go to quuxly_helper"), "{:#?}", h.rows());
+    h.short_key('1').await;
+    assert_eq!(h.editor.buffer_line(), 60);
+}
+
+#[tokio::test]
+async fn the_guide_key_closes_a_menu_that_the_guide_opened() {
+    let mut h = Harness::new();
+    h.ask("which commands are there?").await;
+    h.answer(">do editor.command_palette | window\nHere.").await;
+    h.guide_key().await;
+    assert!(h.editor.current_dialog.is_none());
+    assert!(h.editor.guide_has_keyboard());
+}
+
+#[tokio::test]
+async fn opens_the_file_that_has_it_and_comes_back() {
+    let project = tempfile::tempdir().unwrap();
+    // Not the enclosing repository: the test project is one of its own.
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(project.path())
+        .status()
+        .unwrap();
+    assert!(git.success());
+    for (path, text) in [
+        (
+            "src/editor.rs",
+            "fn remain() {}\nfn completion_main_edit() {}\n",
+        ),
+        ("src/main.rs", "mod editor;\n\nfn main() {}\n"),
+        ("examples/demo.rs", "fn main() {}\n"),
+        ("tools/other/src/main.rs", "fn main() {}\n"),
+        ("src/notes.rs", "// fn main() is elsewhere\n"),
+    ] {
+        let path = project.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let mut h = Harness::new();
+    let open = project.path().join("src/editor.rs");
+    h.run(Action::OpenFile(open.to_string_lossy().into_owned()))
+        .await;
+    h.run(Action::MoveTo(3, 2)).await;
+    h.settle().await;
+    let name = |h: &Harness| h.editor.guide_sight().windows[0].name.clone();
+
+    h.ask("jump to the main method").await;
+    h.answer(">do cursor.go_to | main\nHere it is.").await;
+    assert_eq!(name(&h), "main.rs");
+    assert_eq!(h.editor.buffer_line(), 2);
+    assert!(h.shows("Opened src/main.rs, line 3"), "{:#?}", h.rows());
+    assert!(
+        h.shows("1 main in tools/other/src/main.rs"),
+        "{:#?}",
+        h.rows()
+    );
+    assert!(h.shows("2 main in examples/demo.rs"), "{:#?}", h.rows());
+
+    h.short_key('2').await;
+    assert_eq!(name(&h), "demo.rs");
+
+    // Plugins draw the bar above a window, so they have to hear about the undo.
+    let plugin = project.path().join("listener.lua");
+    std::fs::write(
+        &plugin,
+        "local red = require(\"red\")\n\
+         red.on(\"window:buffer_changed\", function(ctx) ctx.ui.message(\"switched\") end)\n",
+    )
+    .unwrap();
+    let registry = &mut h.editor.plugin_registry;
+    registry.add("listener", &plugin.to_string_lossy());
+    registry.initialize(&mut h.runtime).await.unwrap();
+    while super::super::ACTION_DISPATCHER.try_recv_request().is_some() {}
+    h.short_key('u').await;
+    let heard = std::iter::from_fn(|| super::super::ACTION_DISPATCHER.try_recv_request())
+        .any(|request| {
+            matches!(request, PluginRequest::Action(Action::Print(text)) if text == "switched")
+        });
+    assert!(heard, "plugins were not told");
+    assert_eq!(name(&h), "editor.rs");
+    assert_eq!(h.editor.buffer_line(), 1);
+    assert_eq!(h.editor.window().cx, 3);
+    assert_eq!(h.geometry().len(), 1);
+}
+
+impl Harness {
+    fn text(&self, window: u64) -> String {
+        let window = self.editor.window_manager.window(WindowId(window)).unwrap();
+        self.editor.buffer_manager[window.buffer_index].contents()
+    }
+
+    /// The dialog ignores keys for a moment, because the user may still be typing.
+    async fn say_yes(&mut self) {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        self.press(KeyCode::Char('y'), KeyModifiers::NONE).await;
+    }
+}
+
+#[tokio::test]
+async fn edits_at_once_and_one_key_takes_all_of_it_back() {
+    let (mut h, file) = with_code().await;
+    let before = h.text(file);
+    h.ask("comment out the main function").await;
+    h.answer(">do cursor.go_to | main\n>do edit.comment all\nCommented out.")
+        .await;
+    assert!(
+        h.text(file).contains("// fn main() {\n"),
+        "{}",
+        h.text(file)
+    );
+    assert!(h.text(file).contains("\n// }\n"));
+    assert!(h.editor.current_dialog.is_none());
+    assert!(h.shows("Commented out."));
+
+    h.short_key('u').await;
+    assert_eq!(h.text(file), before);
+    assert!(h.terminal().focused);
+    assert!(h.shows("Back as before"));
+    assert!(!h.editor.guide_can_undo());
+}
+
+#[cfg(feature = "helix")]
+fn helix() -> Harness {
+    Harness::with_config(|config| {
+        config.editing_model = crate::config::EditingModel::Helix;
+    })
+}
+
+#[cfg(feature = "helix")]
+#[tokio::test]
+async fn an_edit_is_taken_back_with_helix_keys_too() {
+    let (mut h, file) = with_code_in(helix()).await;
+    let before = h.text(file);
+    h.ask("comment out the main function").await;
+    h.answer(">do cursor.go_to | main\n>do edit.comment all\nCommented out.")
+        .await;
+    assert!(h.text(file).contains("// fn main() {\n"), "{:#?}", h.rows());
+    assert!(h.text(file).contains("\n// }\n"));
+
+    h.short_key('u').await;
+    assert_eq!(h.text(file), before);
+    assert!(h.terminal().focused);
+    assert!(h.shows("Back as before"));
+}
+
+/// The user's selection and their own typing survive a request and its undo.
+#[cfg(feature = "helix")]
+#[tokio::test]
+async fn helix_selections_and_own_typing_survive_an_undone_edit() {
+    let (mut h, file) = with_code_in(helix()).await;
+    h.editor.focus_target(&FocusTarget::Window(WindowId(file)));
+    h.chars("gg").await;
+    h.chars("imine ").await;
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    h.chars("wvw").await;
+    let text = h.text(file);
+    assert!(text.starts_with("mine // fn"), "{text}");
+    let selected = h.editor.felix_active_selection().cloned();
+    let mode = h.editor.mode;
+
+    h.ask("comment out the main function").await;
+    h.answer(">do cursor.go_to | main\n>do edit.comment all\nCommented out.")
+        .await;
+    assert_ne!(h.text(file), text);
+    h.short_key('u').await;
+    assert_eq!(h.text(file), text);
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    assert_eq!(h.editor.felix_active_selection().cloned(), selected);
+    assert_eq!(h.editor.mode, mode);
+
+    // The user's own undo still reaches their own typing.
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    h.chars("u").await;
+    assert!(h.text(file).starts_with("// fn"), "{}", h.text(file));
+}
+
+/// A request in the middle of an insertion must not take the typed text back with it.
+async fn typing_is_not_part_of_the_undo(h: Harness) {
+    let (mut h, file) = with_code_in(h).await;
+    h.editor.focus_target(&FocusTarget::Window(WindowId(file)));
+    h.chars("gg").await;
+    h.chars("imine ").await;
+    let text = h.text(file);
+    assert!(text.starts_with("mine // fn"), "{:.80}", text);
+    h.ask("comment out the main function").await;
+    h.answer(">do cursor.go_to | main\n>do edit.comment all\nCommented out.")
+        .await;
+    assert!(h.text(file).contains("// fn main() {\n"));
+    h.short_key('u').await;
+    assert!(h.text(file) == text, "{:.80}", h.text(file));
+
+    // Their own undo then takes back their typing.
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    h.chars("u").await;
+    assert!(h.text(file).starts_with("// fn"), "{:.80}", h.text(file));
+}
+
+#[tokio::test]
+async fn an_open_insertion_is_not_part_of_the_undo() {
+    typing_is_not_part_of_the_undo(Harness::new()).await;
+}
+
+#[cfg(feature = "helix")]
+#[tokio::test]
+async fn an_open_helix_insertion_is_not_part_of_the_undo() {
+    typing_is_not_part_of_the_undo(helix()).await;
+}
+
+#[tokio::test]
+async fn an_edit_after_the_users_own_change_is_left_alone() {
+    let (mut h, file) = with_code().await;
+    h.ask("comment line 2").await;
+    h.answer(">do cursor.go_to | 2\n>do edit.comment\nDone.")
+        .await;
+    assert!(h.editor.guide_can_undo());
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    h.editor.focus_target(&FocusTarget::Window(WindowId(file)));
+    h.run(Action::DeleteCurrentLine).await;
+    let changed = h.text(file);
+    h.guide_key().await;
+    assert!(!h.editor.guide_can_undo());
+    assert_eq!(h.text(file), changed);
+}
+
+#[tokio::test]
+async fn does_not_edit_elsewhere_when_the_place_was_not_found() {
+    let (mut h, file) = with_code().await;
+    let before = h.text(file);
+    h.ask("comment out parse_everything").await;
+    h.answer(">do cursor.go_to | parse_everything\n>do edit.comment\n>do file.save\nDone.")
+        .await;
+    assert_eq!(h.text(file), before);
+    assert!(
+        h.shows("not done, because of the step before"),
+        "{:#?}",
+        h.rows()
+    );
+    assert!(h.editor.current_dialog.is_none());
+    assert!(!h.shows("Done."));
+}
+
+#[tokio::test]
+async fn saves_only_after_one_key_and_says_what_happened() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("notes.txt");
+    std::fs::write(&path, "one\ntwo\n").unwrap();
+    let mut h = Harness::new();
+    h.run(Action::OpenFile(path.to_string_lossy().into_owned()))
+        .await;
+    h.settle().await;
+    let on_disk = || std::fs::read_to_string(&path).unwrap();
+
+    for accept in [false, true] {
+        h.ask("join the first two lines and save").await;
+        h.answer(">do edit.join 2\n>do file.save\nJoined and saved it.")
+            .await;
+        assert_eq!(on_disk(), "one\ntwo\n");
+        assert!(h.editor.current_dialog.is_some());
+        assert!(h.shows("Save file: notes.txt"), "{:#?}", h.rows());
+        assert!(!h.shows("Joined and saved it"), "{:#?}", h.rows());
+        if accept {
+            h.say_yes().await;
+            assert_eq!(on_disk(), "one two\n");
+            assert!(h.shows("✓ Save file: notes.txt"), "{:#?}", h.rows());
+            assert!(!h.editor.guide_can_undo());
+        } else {
+            h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+            assert_eq!(on_disk(), "one\ntwo\n");
+            assert!(h.shows("Not done: Save"), "{:#?}", h.rows());
+            assert!(h.editor.guide_has_keyboard());
+            h.short_key('u').await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn closing_a_terminal_asks_only_while_something_runs_in_it() {
+    for busy in [false, true] {
+        let (mut h, file) = with_code().await;
+        let terminal = h.terminal().handle;
+        let before = h.geometry();
+        // Let the shell settle, so that it is waiting for input.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        if busy {
+            h.chars("sleep 30").await;
+            h.press(KeyCode::Enter, KeyModifiers::NONE).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        h.editor.focus_target(&FocusTarget::Window(WindowId(file)));
+        h.ask("close the terminal").await;
+        h.answer(&format!(">do window.close w{terminal}\nClosed it."))
+            .await;
+        assert_eq!(h.editor.current_dialog.is_some(), busy);
+        if busy {
+            assert_eq!(h.geometry().len(), 2);
+            assert!(h.shows("Still running"), "{:#?}", h.rows());
+            assert!(!h.shows("Closed it."), "{:#?}", h.rows());
+            // A key that was already on its way does not answer.
+            h.press(KeyCode::Char('y'), KeyModifiers::NONE).await;
+            assert_eq!(h.geometry().len(), 2);
+            h.say_yes().await;
+        }
+        assert_eq!(h.geometry().len(), 1);
+        assert_eq!(h.editor.window().id.0, file);
+        assert!(h.shows("✓ Close window: @shell"), "{:#?}", h.rows());
+        assert!(h.editor.guide_has_keyboard());
+
+        // The same terminal comes back, with whatever runs in it.
+        h.short_key('u').await;
+        assert_eq!(h.geometry(), before);
+        assert_eq!(h.terminal().handle, terminal);
+        let id = h.editor.buffer_manager.iter().find(|b| b.terminal);
+        assert_eq!(h.editor.terminal_is_busy(id.unwrap().id()), busy);
+    }
+}
+
+#[tokio::test]
+async fn finished_output_comes_back_too() {
+    let mut h = Harness::new();
+    h.run(Action::RunInTerminal("echo finished-output".into()))
+        .await;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        h.editor.service_terminals(&mut h.screen).await.unwrap();
+        h.settle().await;
+        if h.shows("echo finished-output finished") {
+            break;
+        }
+    }
+    assert!(h.shows("echo finished-output finished"), "{:#?}", h.rows());
+    let terminal = h.terminal().handle;
+    h.ask("close the terminal").await;
+    h.answer(&format!(">do window.close w{terminal}\nClosed."))
+        .await;
+    assert_eq!(h.geometry().len(), 1);
+    h.editor.service_terminals(&mut h.screen).await.unwrap();
+    h.short_key('u').await;
+    assert_eq!(h.geometry().len(), 2);
+    assert!(h.shows("finished-output"), "{:#?}", h.rows());
+}
+
+#[tokio::test]
+async fn closing_all_other_windows_is_taken_back() {
+    let (mut h, file) = with_code().await;
+    h.run(Action::SplitVertical).await;
+    h.settle().await;
+    let before = h.geometry();
+    assert_eq!(before.len(), 3);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    h.ask("keep only my file").await;
+    h.answer(&format!(">do window.only w{file}\nDone.")).await;
+    assert_eq!(h.geometry().len(), 1);
+    h.short_key('u').await;
+    assert_eq!(h.geometry(), before);
+}
+
+#[tokio::test]
+async fn quitting_without_saving_names_what_is_lost_and_quits_on_yes() {
+    let mut h = Harness::new();
+    h.run(Action::JoinLines(2)).await;
+    h.ask("quit without saving").await;
+    h.answer(">do file.force_quit\nBye.").await;
+    assert!(
+        h.shows("Unsaved changes are lost: source.txt"),
+        "{:#?}",
+        h.rows()
+    );
+    let quit = h
+        .editor
+        .answer_for_guide(1, true, &mut h.screen, &mut h.runtime)
+        .await
+        .unwrap();
+    assert!(quit);
+    // Without a question there is nothing to answer.
+    let again = h
+        .editor
+        .execute(
+            &Action::GuideAnswer {
+                question: 1,
+                accepted: true,
+            },
+            &mut h.screen,
+            &mut h.runtime,
+        )
+        .await
+        .unwrap();
+    assert!(!again);
+}
+
+#[tokio::test]
+async fn a_display_toggle_is_taken_back() {
+    let mut h = Harness::new();
+    let wrap = h.editor.window().wrap;
+    h.ask("turn wrapping the other way round").await;
+    h.answer(">do view.toggle_wrap\nDone.").await;
+    assert_eq!(h.editor.window().wrap, !wrap);
+    h.short_key('u').await;
+    assert_eq!(h.editor.window().wrap, wrap);
+}
+
+#[tokio::test]
+async fn a_result_that_comes_late_counts_and_the_next_step_waits_for_it() {
+    let mut h = Harness::new();
+    let file = h.editor.window().id.0;
+    let before = h.text(file);
+    // Without a server, red says so and the assistant's claim is not shown.
+    h.ask("format this and turn wrapping off").await;
+    h.answer(">do lsp.format\n>do view.disable_wrap\nFormatted.")
+        .await;
+    assert!(h.shows("no language server"), "{:#?}", h.rows());
+    assert!(!h.shows("Formatted."));
+    h.short_key('u').await;
+
+    // Like the real command with a server: it asks and changes nothing yet.
+    let commands = &mut h.editor.guide.catalog.commands;
+    let format = commands.iter_mut().find(|c| c.id == "lsp.format").unwrap();
+    format.action = Action::Refresh;
+    h.ask("format this and turn wrapping off").await;
+    h.answer(">do lsp.format\n>do view.disable_wrap\nFormatted.")
+        .await;
+    assert!(h.editor.guide.late.is_some(), "{:#?}", h.rows());
+    assert!(h.editor.window().wrap);
+    assert!(!h.shows("Formatted."));
+
+    // Stands in for the edits that the language server sends.
+    h.run(Action::JoinLines(2)).await;
+    h.settle().await;
+    assert!(!h.editor.window().wrap);
+    assert!(h.shows("Formatted."), "{:#?}", h.rows());
+    h.short_key('u').await;
+    assert_eq!(h.text(file), before);
+    assert!(h.editor.window().wrap);
+}
+
+#[tokio::test]
+async fn a_plugin_command_asks_first() {
+    let mut h = Harness::new();
+    let entry = h.editor.guide.catalog.commands[0].clone();
+    h.editor.guide.catalog.commands.push(CommandPaletteEntry {
+        id: "plugin.git.PushAll".into(),
+        title: "Push everything".into(),
+        effect: None,
+        action: Action::JoinLines(2),
+        ..entry
+    });
+    let before = h.text(h.editor.window().id.0);
+    h.ask("push").await;
+    h.answer(">do plugin.git.PushAll\nPushed.").await;
+    assert!(h.shows("Push everything"), "{:#?}", h.rows());
+    assert!(h.shows("comes from a plugin"), "{:#?}", h.rows());
+    assert_eq!(h.text(h.editor.window().id.0), before);
+    h.press(KeyCode::Char('n'), KeyModifiers::NONE).await;
+}
+
+#[tokio::test]
+async fn a_new_terminal_goes_beside_the_file_without_a_second_split() {
+    for (side, says) in [
+        ("right", "New terminal on the right"),
+        ("left", "New terminal on the left"),
+        ("above", "New terminal above"),
+        ("below", "New terminal below"),
+    ] {
+        let mut h = Harness::new();
+        let file = h.editor.window().id.0;
+        let before = h.geometry();
+        h.ask("start a new terminal next to this").await;
+        h.answer(&format!(">do terminal.new {side}\nThere it is."))
+            .await;
+        let windows = h.editor.guide_sight().windows;
+        assert_eq!(windows.len(), 2, "{side}");
+        let file = windows.iter().find(|w| w.handle == file).unwrap();
+        let terminal = h.terminal();
+        assert!(terminal.focused, "{side}");
+        assert!(
+            match side {
+                "right" => terminal.x > file.x && terminal.y == file.y,
+                "left" => terminal.x < file.x && terminal.y == file.y,
+                "above" => terminal.y < file.y && terminal.x == file.x,
+                _ => terminal.y > file.y && terminal.x == file.x,
+            },
+            "{side}"
+        );
+        assert!(h.shows(says), "{:#?}", h.rows());
+        assert!(h.shows(":terminal"), "{:#?}", h.rows());
+        h.short_key('u').await;
+        assert_eq!(h.geometry(), before, "{side}");
+    }
+}
+
+// The light ---------------------------------------------------------------------
+
+use super::motion::Place;
+
+impl Harness {
+    /// With movement, but the same on every day of the year.
+    fn lively() -> Self {
+        let mut h = Self::new();
+        h.editor.config.agent.reduced_motion = false;
+        h.editor.guide.motion.no_surprises();
+        h
+    }
+
+    /// Runs until nothing moves any more. Returns how many frames that took.
+    async fn rest(&mut self) -> usize {
+        let mut frames = 0;
+        let started = Instant::now();
+        loop {
+            self.settle().await;
+            if !self.editor.guide_is_moving() {
+                return frames;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "never rests");
+            frames += 1;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn wakes_and_leaves_without_a_trace_and_never_holds_up_the_keyboard() {
+    let mut h = Harness::lively();
+    h.settle().await;
+    let before = h.screen.cells.clone();
+
+    h.guide_key().await;
+    assert!(h.editor.guide_is_moving());
+    assert!(!h.shows("Ask how"), "it unfolds first: {:#?}", h.rows());
+    // The first letter is not lost, and ends the waking.
+    h.chars("hi").await;
+    assert!(h.shows("› hi"), "{:#?}", h.rows());
+
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    if h.editor.guide_is_open() {
+        h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    }
+    assert!(!h.editor.guide_is_open());
+    h.rest().await;
+    assert!(h.screen.cells == before, "{:#?}", h.rows());
+
+    // A key while it leaves goes to the editor, and nothing of the layer stays.
+    h.guide_key().await;
+    h.rest().await;
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    h.chars("j").await;
+    assert_eq!(h.editor.window_manager.active_window().unwrap().cy, 1);
+    h.rest().await;
+    assert!(!h.shows("Flare"), "{:#?}", h.rows());
+}
+
+#[tokio::test]
+async fn the_light_goes_to_what_changed_and_comes_back_cool() {
+    let (mut h, _) = with_code().await;
+    h.editor.config.agent.reduced_motion = false;
+    h.editor.guide.motion.no_surprises();
+    h.ask("comment out main").await;
+    h.answer(">do cursor.go_to | main\n>do edit.comment all\nQuiet now.")
+        .await;
+    let places = h.editor.guide.motion.places();
+    let lines = places.iter().find_map(|(place, tone)| match place {
+        Place::Lines(_, lines) if lines.len() > 1 => Some((lines.clone(), *tone)),
+        _ => None,
+    });
+    let (lines, tone) = lines.unwrap_or_else(|| panic!("{places:?} {:#?}", h.rows()));
+    assert_eq!((lines.start, tone), (62, Tone::Ember));
+    h.rest().await;
+    assert!(h.editor.guide.motion.places().is_empty());
+
+    h.short_key('u').await;
+    let places = h.editor.guide.motion.places();
+    let back = (places[0].0.clone(), places[0].1);
+    assert!(matches!(back, (Place::Lines(_, back), Tone::Ash) if back == lines));
+    h.rest().await;
+}
+
+#[tokio::test]
+async fn a_new_window_lights_up_and_a_pointer_names_its_target_last() {
+    let mut h = Harness::lively();
+    h.ask("open a terminal").await;
+    h.answer(">do terminal.new right\nThere.").await;
+    let id = h.terminal().handle;
+    let places = h.editor.guide.motion.places();
+    assert_eq!(places, vec![(Place::Window(WindowId(id)), Tone::Ember)]);
+    h.rest().await;
+
+    h.ask("where is it").await;
+    h.answer(&format!(">point w{id} | right here\nThere."))
+        .await;
+    assert!(!h.shows("right here"), "the light travels first");
+    h.rest().await;
+    assert!(h.shows("right here"), "{:#?}", h.rows());
+}
+
+#[tokio::test]
+async fn a_question_that_loses_something_stays_plain() {
+    let mut h = Harness::lively();
+    h.ask("save it").await;
+    h.answer(">do file.save").await;
+    h.settle().await;
+    assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+    h.rest().await;
+    assert!(h.editor.guide.motion.places().is_empty());
+}
+
+#[tokio::test]
+async fn with_reduced_motion_nothing_moves() {
+    let mut h = Harness::new();
+    h.guide_key().await;
+    assert!(h.shows("Ask how"));
+    assert!(!h.editor.guide_is_moving());
+    h.ask("open a terminal").await;
+    assert!(h.shows("thinking…"), "{:#?}", h.rows());
+    h.answer(">do terminal.new right\nThere.").await;
+    assert!(!h.editor.guide_is_moving());
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    assert!(!h.shows("Flare"));
+}
+
+// What a review found ----------------------------------------------------------
+
+impl Harness {
+    fn click(&self, x: usize, y: usize) -> Event {
+        Event::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: x as u16,
+            row: y as u16,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    async fn click_into(&mut self, window: u64) {
+        let (_, x, y, _, _) = self
+            .geometry()
+            .into_iter()
+            .find(|(id, ..)| *id == window)
+            .unwrap();
+        let click = self.click(x + 8, y + 3);
+        self.event(click).await;
+    }
+
+    async fn click_layer(&mut self) {
+        let rect = self.editor.guide.layer.rect();
+        let click = self.click(rect.x + 3, rect.y + 1);
+        self.event(click).await;
+    }
+}
+
+/// Language servers that are set up but not there.
+fn with_missing_servers() -> Harness {
+    Harness::with_config(|config| {
+        let shipped: Config = toml::from_str(include_str!("../../default_config.toml")).unwrap();
+        config.lsp.servers = shipped.lsp.servers;
+        for server in config.lsp.servers.values_mut() {
+            server.command = "/not/there/server".into();
+        }
+    })
+}
+
+/// By key this shows a warning. An error here would end the editor.
+#[tokio::test]
+async fn a_command_that_fails_is_a_failed_step_and_not_the_end() {
+    let (mut h, file) = with_code_in(with_missing_servers()).await;
+    let before = h.text(file);
+    h.ask("go to the definition and comment it").await;
+    h.answer(">do lsp.definition\n>do edit.comment\nThere.")
+        .await;
+    assert!(h.shows("– Go to definition"), "{:#?}", h.rows());
+    assert!(
+        h.shows("server unavailable") || h.shows("  unavailable"),
+        "{:#?}",
+        h.rows()
+    );
+    assert!(
+        h.shows("Toggle line comments: not done, because of"),
+        "{:#?}",
+        h.rows()
+    );
+    assert_eq!(h.text(file), before);
+    assert!(!h.editor.defer_motion_render);
+}
+
+#[tokio::test]
+async fn steps_wait_while_the_user_types_in_the_editor() {
+    let (mut h, file) = with_code().await;
+    h.ask("comment out the main function").await;
+    h.click_into(file).await;
+    h.chars("i").await;
+    h.answer(">do cursor.go_to | main\n>do edit.comment all\nDone.")
+        .await;
+    h.chars("dd").await;
+    assert!(h.editor.is_insert());
+    let typed = h.text(file);
+    assert!(typed.contains("dd"));
+    assert!(!typed.contains("// fn main() {"));
+    assert!(h.shows("I'll go on when you are back"), "{:#?}", h.rows());
+
+    h.guide_key().await;
+    h.settle().await;
+    assert!(h.text(file).contains("// fn main() {"), "{:#?}", h.rows());
+    h.short_key('u').await;
+    assert_eq!(h.text(file), typed);
+}
+
+#[tokio::test]
+async fn undo_leaves_what_the_user_opened_and_arranged_since() {
+    let (mut h, file) = with_code().await;
+    h.ask("comment line 2").await;
+    h.answer(">do cursor.go_to | 2\n>do edit.comment\nDone.")
+        .await;
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    // A terminal of their own, hidden again, and another size.
+    h.run(Action::OpenTerminal).await;
+    let own = h.editor.current_buffer().id();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    h.run(Action::CloseWindow).await;
+    h.editor.focus_target(&FocusTarget::Window(WindowId(file)));
+    h.run(Action::ResizeWindowDown(3)).await;
+    h.settle().await;
+    let arranged = h.geometry();
+    h.guide_key().await;
+    assert!(h.editor.guide_can_undo());
+    h.short_key('u').await;
+    assert!(h.shows("Back as before"), "{:#?}", h.rows());
+    assert_eq!(h.geometry(), arranged);
+    assert!(h.editor.terminals.pane(own).is_some());
+}
+
+#[tokio::test]
+async fn undo_is_not_offered_when_the_text_cannot_go_back() {
+    let (mut h, file) = with_code().await;
+    h.editor.focus_target(&FocusTarget::Window(WindowId(file)));
+    h.run(Action::DeleteCurrentLine).await;
+    h.ask("undo that and comment this line instead").await;
+    h.answer(">do edit.undo\n>do edit.comment\nDone.").await;
+    assert!(!h.editor.guide_can_undo(), "{:#?}", h.rows());
+}
+
+#[tokio::test]
+async fn an_answer_counts_only_for_its_own_question() {
+    let mut h = Harness::new();
+    h.run(Action::JoinLines(2)).await;
+    h.ask("save this").await;
+    h.answer(">do file.save\nSaved.").await;
+    let first = h.editor.guide.asking.unwrap();
+    // The question keeps the keyboard, so nothing else can be asked behind it.
+    h.click_layer().await;
+    assert!(!h.editor.guide_has_keyboard());
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    h.ask("quit without saving").await;
+    h.answer(">do file.force_quit\nBye.").await;
+    assert_ne!(h.editor.guide.asking, Some(first));
+    let quit = h
+        .editor
+        .answer_for_guide(first, true, &mut h.screen, &mut h.runtime)
+        .await
+        .unwrap();
+    assert!(!quit);
+    assert!(h.editor.guide.asking.is_some());
+}
+
+#[tokio::test]
+async fn nothing_is_thrown_away_after_a_save_that_failed() {
+    let mut h = Harness::new();
+    // Its directory does not exist.
+    h.run(Action::JoinLines(2)).await;
+    h.ask("save and quit").await;
+    h.answer(">do file.save\n>do file.force_quit\nBye.").await;
+    let question = h.editor.guide.asking.unwrap();
+    let quit = h
+        .editor
+        .answer_for_guide(question, true, &mut h.screen, &mut h.runtime)
+        .await
+        .unwrap();
+    h.settle().await;
+    assert!(!quit);
+    assert!(!h.editor.take_deferred_quit());
+    assert!(h.editor.current_buffer().is_dirty());
+    assert!(h.shows("Not done: "), "{:#?}", h.rows());
+}
+
+#[tokio::test]
+async fn the_users_own_move_is_not_a_late_result() {
+    let (mut h, file) = with_code().await;
+    let commands = &mut h.editor.guide.catalog.commands;
+    let format = commands.iter_mut().find(|c| c.id == "lsp.format").unwrap();
+    format.action = Action::Refresh;
+    h.ask("format this").await;
+    h.answer(">do lsp.format\nFormatted.").await;
+    assert!(h.editor.guide.late.is_some());
+    h.click_into(file).await;
+    h.run(Action::DeleteCurrentLine).await;
+    h.settle().await;
+    let text = h.text(file);
+    assert!(h.shows("not done yet when you went on"), "{:#?}", h.rows());
+    h.guide_key().await;
+    assert!(!h.editor.guide_can_undo());
+    assert_eq!(h.text(file), text);
+}
+
+#[tokio::test]
+async fn a_dialog_of_the_users_is_not_replaced() {
+    let mut h = Harness::new();
+    h.run(Action::CommandPalette).await;
+    assert!(h.editor.current_dialog.is_some());
+    h.ask("show me my open files").await;
+    h.answer(">do buffer.list\nHere.").await;
+    assert!(h.shows("Close what is open"), "{:#?}", h.rows());
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    assert!(h.editor.current_dialog.is_some());
+}
+
+/// Red's messages can have paths and terminal titles in them, and a key can run a
+/// command with a password in it.
+#[tokio::test]
+async fn messages_and_own_commands_stay_on_this_computer() {
+    let mut h = Harness::with_config(|config| {
+        let secret = Action::RunInTerminal("psql postgres://me:hunter2@db".into());
+        config
+            .keys
+            .normal
+            .insert("Alt-y".into(), KeyAction::Single(secret));
+    });
+    let briefing = sight::briefing(&h.editor.guide.catalog);
+    assert!(briefing.contains("Run a command in a terminal"));
+    assert!(!briefing.contains("hunter2"));
+
+    h.run(Action::JoinLines(2)).await;
+    h.ask("quit").await;
+    h.answer(">do file.quit\nBye.").await;
+    h.say_yes().await;
+    assert!(h.shows("– Quit"), "{:#?}", h.rows());
+    let next = h.ask("why not?").await;
+    assert!(next.contains("Quit (this did not happen)"), "{next}");
+    assert!(!next.contains("/private/place"), "{next}");
+}
+
+#[tokio::test]
+async fn a_model_that_is_gone_is_not_started_again_and_again() {
+    let mut h = Harness::new();
+    h.guide_key().await;
+    let gone = "Codex was not found".to_string();
+    h.speaker.heard.send(Heard::Lost(gone)).unwrap();
+    h.settle().await;
+    h.settle().await;
+    assert!(h.editor.guide.voice.is_none());
+    assert!(h.shows("Codex was not found"), "{:#?}", h.rows());
+}
+
+#[tokio::test]
+async fn a_screen_without_room_keeps_the_keyboard_in_the_editor() {
+    let mut h = Harness::new();
+    h.guide_key().await;
+    assert!(h.editor.guide_has_keyboard());
+    h.event(Event::Resize(20, 6)).await;
+    h.settle().await;
+    assert!(!h.editor.guide_has_keyboard());
+    h.guide_key().await;
+    assert!(!h.editor.guide_has_keyboard());
+}
+
+#[tokio::test]
+async fn a_question_does_not_open_under_the_users_typing() {
+    let (mut h, file) = with_code().await;
+    h.ask("quit without saving").await;
+    let turn = h.editor.guide.turn;
+    let text = ">do file.force_quit\nBye.".to_string();
+    h.speaker.heard.send(Heard::Text { turn, text }).unwrap();
+    h.settle().await;
+    // Back to the file while the answer is still coming.
+    h.click_into(file).await;
+    h.chars("i").await;
+    h.speaker.heard.send(Heard::Done { turn }).unwrap();
+    h.settle().await;
+    h.chars("yy").await;
+    assert!(h.editor.current_dialog.is_none(), "{:#?}", h.rows());
+    assert!(h.text(file).contains("yy"));
+    assert!(h.shows("I'll go on when you are back"), "{:#?}", h.rows());
+    assert!(!h.editor.take_deferred_quit());
+
+    h.guide_key().await;
+    h.settle().await;
+    assert!(h.editor.guide.asking.is_some());
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+}
+
+// Terminals by name -----------------------------------------------------------
+
+#[tokio::test]
+async fn it_knows_terminals_by_the_name_the_user_mentions() {
+    let (mut h, file) = with_code().await;
+    let id = h.terminal().handle;
+    let asked = h.ask("put @shell on the left").await;
+    assert!(
+        asked.contains(&format!("w{id}: terminal \"@shell\"")),
+        "{asked}"
+    );
+    h.answer(&format!(">do window.move_to_left w{id}\nThere."))
+        .await;
+    assert_eq!(h.terminal().x, 0);
+    h.ask("go to it").await;
+    h.answer(&format!(
+        ">do window.focus w{file}\n>do window.focus w{id}\nThere."
+    ))
+    .await;
+    assert!(h.shows("Focus on @shell"), "{:#?}", h.rows());
+
+    // Closing the window keeps the shell, and it can still be found.
+    h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+    h.editor.focus_target(&FocusTarget::Window(WindowId(id)));
+    h.run(Action::CloseWindow).await;
+    let asked = h.ask("where is my terminal?").await;
+    assert!(asked.contains("without a window: @shell"), "{asked}");
+}
+
+/// Mentioning a terminal to the agent lets it read that terminal.
+#[tokio::test]
+async fn only_the_request_that_is_handed_over_mentions_a_terminal() {
+    let (mut h, _) = with_code().await;
+    h.ask("put @shell on the right").await;
+    h.answer("@shell is on the right.").await;
+    h.ask("which theme is this?").await;
+    h.answer("It is red.").await;
+    let draft = h.editor.guide_handover();
+    assert!(draft.contains("Me: put shell on the right"), "{draft}");
+    assert!(!draft.contains('@'), "{draft}");
+
+    let shell = default_shell();
+    let shell = shell.rsplit('/').next().unwrap();
+    h.ask(&format!("run the tests in @{shell}")).await;
+    h.answer(">agent | run the tests in the terminal\nTab hands it to the agent.")
+        .await;
+    assert!(
+        h.shows("Tab continue in the agent window"),
+        "{:#?}",
+        h.rows()
+    );
+    let draft = h.editor.guide_handover();
+    assert!(draft.contains("Me: run the tests in @shell\n"), "{draft}");
+    assert_eq!(draft.matches('@').count(), 1, "{draft}");
+}
