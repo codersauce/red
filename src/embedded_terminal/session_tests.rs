@@ -830,3 +830,41 @@ fn typing_before_the_prompt_does_not_hide_the_shell() {
         }
     }
 }
+
+#[test]
+fn what_an_agents_command_leaves_behind_ends_with_its_terminal() {
+    // SAFETY: signal 0 only asks whether the process exists.
+    let is_there = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+    for for_agent in [true, false] {
+        let mut session = TerminalSession::spawn(SpawnOptions {
+            shell: "/bin/sh".into(),
+            command: Some("trap '' HUP; sleep 600 & echo $!".into()),
+            cwd: std::env::temp_dir(),
+            for_agent,
+            screen: ScreenOptions {
+                cols: 20,
+                rows: 4,
+                scrollback_lines: 100,
+                colors: TerminalColors::default(),
+            },
+        })
+        .unwrap();
+        wait_exit(&mut session);
+        let pid: i32 = screen(&mut session)[0].parse().unwrap();
+        // The next command in the same terminal leaves it alone.
+        session.begin().unwrap();
+        assert!(is_there(pid));
+        drop(session);
+        end_programs();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while for_agent && is_there(pid) {
+            assert!(Instant::now() < deadline, "still running");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !for_agent {
+            assert!(is_there(pid), "the user's own may go on");
+            // SAFETY: the process was started above and still runs.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}

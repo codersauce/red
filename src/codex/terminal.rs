@@ -212,6 +212,37 @@ impl Settings {
     }
 }
 
+/// Words of sh, bash, zsh and fish that another command can follow.
+const KEYWORDS: [&str; 27] = [
+    "if",
+    "then",
+    "elif",
+    "else",
+    "fi",
+    "for",
+    "foreach",
+    "while",
+    "until",
+    "do",
+    "done",
+    "case",
+    "esac",
+    "select",
+    "repeat",
+    "function",
+    "time",
+    "coproc",
+    "nocorrect",
+    "noglob",
+    "begin",
+    "end",
+    "switch",
+    "and",
+    "or",
+    "not",
+    "in",
+];
+
 /// The commands of a line made only of plain words and `&&`, `||`, `;` or `|`.
 /// `None` when it takes a shell to tell what runs.
 fn plain_commands(script: &str) -> Option<Vec<Vec<String>>> {
@@ -254,8 +285,12 @@ fn plain_commands(script: &str) -> Option<Vec<Vec<String>>> {
     parts
         .iter()
         .map(|part| {
-            // A leading assignment is not the command.
-            shlex::split(part).filter(|words| words.first().is_some_and(|word| !word.contains('=')))
+            // Neither a leading assignment nor a word such as `then` is the command.
+            shlex::split(part).filter(|words| {
+                words
+                    .first()
+                    .is_some_and(|word| !word.contains('=') && !KEYWORDS.contains(&word.as_str()))
+            })
         })
         .collect()
 }

@@ -181,6 +181,10 @@ fn only_lines_of_plain_words_are_split_into_commands() {
         ),
         ("cargo test 2>&1", None),
         ("X=1 make", None),
+        ("if true; then curl x; fi", None),
+        ("while true; do curl x; done", None),
+        ("not curl x", None),
+        ("echo if then", words(&["echo+if+then"])),
         ("make &", None),
         ("make |& tee", None),
         ("make &&& x", None),
@@ -257,6 +261,12 @@ async fn rules_are_checked_for_every_command_and_doubt_is_reported() {
         (forbid_curl, blocking, "cargo test", Verdict::Clear),
         // Only a shell knows what this runs.
         (forbid_curl, blocking, "cargo $(x)", Verdict::Unknown),
+        (
+            forbid_curl,
+            blocking,
+            "if true; then cargo x; fi",
+            Verdict::Unknown,
+        ),
         (forbid_curl, allowing, "cargo $(x)", Verdict::Clear),
         ("exit 1", allowing, "cargo test", Verdict::Unknown),
         ("echo oops", allowing, "cargo test", Verdict::Unknown),

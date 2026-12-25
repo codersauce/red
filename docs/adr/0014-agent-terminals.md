@@ -65,7 +65,7 @@ Taking the terminal back is one key, does not stop what runs, and leaves reading
 
 ### Lifetime
 
-Stopping a turn stops the command it waits for, unless the user has control. Other commands keep running between turns, are listed in the statusline message, and hold back quitting. They end with the conversation. When Red quits, programs get half a second to end before they are killed, so a server cannot keep its port. Saved workspaces leave terminals and their windows out.
+Stopping a turn stops the command it waits for, unless the user has control. Other commands keep running between turns, are listed in the statusline message, and hold back quitting. They end with the conversation. When Red quits, programs get half a second to end before they are killed, so a server cannot keep its port. What an agent's command leaves in the background may outlive the command, but not its terminal. The user's own may, as with `nohup` in any terminal. Saved workspaces leave terminals and their windows out.
 
 ## Limits
 

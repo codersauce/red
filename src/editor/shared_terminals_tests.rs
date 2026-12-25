@@ -376,6 +376,7 @@ async fn a_command_that_did_not_start_never_runs_after_the_user_takes_over() {
     let mut s = Shell::new().await;
     for typed in [true, false] {
         s.hand_over();
+        let row = s.pane().session.position().cursor.0;
         let reply = s.run("echo mis''placed");
         if typed {
             s.until(|s| s.text().contains("mis''placed")).await;
@@ -383,9 +384,13 @@ async fn a_command_that_did_not_start_never_runs_after_the_user_takes_over() {
         s.take_back().await;
         let error = s.reply(reply).await.unwrap_err();
         assert!(error.contains("before the command ran"), "{error}");
-        // The user gets a clean prompt, and longer than the typing takes nothing runs.
+        // The user gets a clean prompt, and longer than the typing takes nothing runs. A
+        // shell can drop what arrives while it still handles the Ctrl-C.
+        s.until(|s| {
+            s.pane().session.position().cursor.0 > row && s.pane().session.prompt().is_some()
+        })
+        .await;
         s.type_text("echo mi''ne\n");
-        // A late prompt can end up in front of it.
         s.until(|s| s.text().contains("mine")).await;
         std::thread::sleep(TYPING + Duration::from_millis(100));
         s.until(|_| true).await;

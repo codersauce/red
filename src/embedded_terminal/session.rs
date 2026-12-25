@@ -112,6 +112,7 @@ enum Host {
         pid: Option<u32>,
         /// An interactive shell, which waits at a prompt between programs.
         interactive: bool,
+        for_agent: bool,
     },
     Remote(tokio::sync::mpsc::UnboundedSender<ProcessControl>),
 }
@@ -210,6 +211,9 @@ pub struct TerminalSession {
     exit_reported: bool,
     marks: ShellMarks,
     shell: Shell,
+    /// Process groups of the agent's commands that ended and left something running.
+    #[cfg(unix)]
+    leftovers: Vec<i32>,
     /// Bytes of answers since a moment.
     answers: (Instant, usize),
     /// The user typed since the prompt was last known to be clear.
@@ -358,6 +362,8 @@ impl TerminalSession {
             exit_reported: false,
             marks: ShellMarks::default(),
             shell: Shell::Starting,
+            #[cfg(unix)]
+            leftovers: Vec::new(),
             answers: (Instant::now(), 0),
             was_typed_in: false,
         };
@@ -432,6 +438,7 @@ impl TerminalSession {
                 killer,
                 pid,
                 interactive: options.command.is_none(),
+                for_agent: options.for_agent,
             },
         });
         self.read_only = options.for_agent;
@@ -451,6 +458,21 @@ impl TerminalSession {
     pub fn stop(&mut self) {
         if let Some(process) = self.process.as_mut().filter(|_| self.exited.is_none()) {
             process.stop();
+        }
+    }
+
+    /// What an agent's command leaves in the background may go on, but not after its
+    /// terminal, because nobody would see it any more. The user's own is left alone.
+    #[cfg(unix)]
+    fn note_leftovers(&mut self) {
+        if let Some(Host::Pty {
+            pid: Some(pid),
+            for_agent: true,
+            ..
+        }) = self.process.as_ref().map(|process| &process.host)
+        {
+            self.leftovers
+                .extend(i32::try_from(*pid).ok().filter(|group| is_leftover(*group)));
         }
     }
 
@@ -818,7 +840,11 @@ impl TerminalSession {
         if self.exited.is_none() {
             let status = self.process.as_ref().map(|process| process.exit.try_recv());
             match status {
-                Some(Ok(status)) => self.exited = Some((status, Instant::now())),
+                Some(Ok(status)) => {
+                    self.exited = Some((status, Instant::now()));
+                    #[cfg(unix)]
+                    self.note_leftovers();
+                }
                 // Whoever ran it is gone, and the program with it.
                 Some(Err(TryRecvError::Disconnected)) => {
                     self.exited = Some((ExitStatus { code: 1 }, Instant::now()));
@@ -1373,6 +1399,11 @@ impl TerminalSession {
 impl Drop for TerminalSession {
     fn drop(&mut self) {
         self.stop();
+        #[cfg(unix)]
+        {
+            self.leftovers.retain(|group| is_leftover(*group));
+            end_groups(&self.leftovers);
+        }
     }
 }
 
@@ -1531,15 +1562,31 @@ fn hang_up(pid: Option<u32>, master: &dyn MasterPty, _: &mut (dyn ChildKiller + 
         .filter(|group| *group > 1)
         .collect();
     groups.dedup();
-    for group in &groups {
-        // SAFETY: killpg only takes integers, and each group belongs to this PTY.
+    end_groups(&groups);
+}
+
+/// Whether a group outlived its leader. The system gives the number of a group to no
+/// other process while the group exists, so a leader that is there is a stranger.
+#[cfg(unix)]
+fn is_leftover(group: i32) -> bool {
+    // SAFETY: both only take integers, and signal 0 only asks.
+    group > 1 && unsafe { libc::kill(group, 0) != 0 && libc::killpg(group, 0) == 0 }
+}
+
+#[cfg(unix)]
+fn end_groups(groups: &[i32]) {
+    if groups.is_empty() {
+        return;
+    }
+    for group in groups {
+        // SAFETY: killpg only takes integers, and each group belongs to a terminal of Red.
         unsafe { libc::killpg(*group, libc::SIGHUP) };
     }
     let now = Instant::now();
     ENDING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .extend(groups.into_iter().map(|group| (group, now)));
+        .extend(groups.iter().map(|group| (*group, now)));
     let _ = spawn_thread("terminal-kill", || {
         std::thread::sleep(HANGUP_GRACE);
         kill_the_rest();
