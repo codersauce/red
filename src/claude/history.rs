@@ -2,6 +2,7 @@
 //! foreign session or reconstruct a prompt from tool results or attachments.
 
 use std::{
+    collections::HashMap,
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -165,6 +166,8 @@ fn read_history(
     if history.truncated {
         lines.next();
     }
+    // Pictures that Claude asked to read, until the result says that it could.
+    let mut asked = HashMap::new();
     for line in lines.filter(|l| !l.is_empty()) {
         let Ok(frame) = serde_json::from_slice::<Value>(line) else {
             history.truncated = true;
@@ -184,10 +187,15 @@ fn read_history(
         let content = &frame["message"]["content"];
         let uuid = frame["uuid"].as_str().map(str::to_owned);
         if kind == "user" {
-            if content
-                .as_array()
-                .is_some_and(|a| a.iter().any(|b| b["type"] == "tool_result"))
-            {
+            let mut results = blocks(content, "tool_result").peekable();
+            if results.peek().is_some() {
+                for result in results {
+                    let id = result["tool_use_id"].as_str().unwrap_or_default();
+                    let picture = asked.remove(id).filter(|_| result["is_error"] != true);
+                    if let Some(turn) = history.turns.last_mut() {
+                        turn.items.extend(picture);
+                    }
+                }
                 continue;
             }
             let text = message_text(content);
@@ -204,22 +212,26 @@ fn read_history(
             });
         } else if let Some(turn) = history.turns.last_mut() {
             let text = message_text(content);
-            let opened = content
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|block| block["type"] == "tool_use" && block["name"] == "Read")
-                .filter_map(|block| picture_read(&block["input"]))
-                .map(|path| crate::agent_images::markdown(&path));
-            let texts = Some(text).filter(|text| !text.is_empty()).into_iter();
-            turn.items
-                .extend(texts.chain(opened).map(|text| RestoredItem::Agent {
-                    id: uuid.clone(),
-                    text,
-                }));
+            for call in blocks(content, "tool_use").filter(|call| call["name"] == "Read") {
+                if let (Some(call_id), Some(path)) =
+                    (call["id"].as_str(), picture_read(&call["input"]))
+                {
+                    let text = crate::agent_images::markdown(&path);
+                    let id = uuid.clone();
+                    asked.insert(call_id.to_owned(), RestoredItem::Agent { id, text });
+                }
+            }
+            if !text.is_empty() {
+                turn.items.push(RestoredItem::Agent { id: uuid, text });
+            }
         }
     }
     Ok(history)
+}
+
+fn blocks<'a>(content: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+    let blocks = content.as_array().into_iter().flatten();
+    blocks.filter(move |block| block["type"] == kind)
 }
 
 pub(super) fn preview(id: &str, history: &RestoredHistory) -> SessionPreview {
@@ -478,8 +490,22 @@ mod tests {
                         "assistant",
                         json!([
                             {"type":"text","text":format!("Answer {turn}")},
-                            {"type":"tool_use","name":"Read","input":{"file_path":absolute("/b.png")}},
-                            {"type":"tool_use","name":"Read","input":{"file_path":"/b.rs"}}
+                            {"type":"tool_use","id":"read","name":"Read",
+                                "input":{"file_path":absolute("/b.png")}},
+                            {"type":"tool_use","id":"code","name":"Read",
+                                "input":{"file_path":absolute("/b.rs")}},
+                            {"type":"tool_use","id":"declined","name":"Read",
+                                "input":{"file_path":absolute("/c.png")}},
+                            {"type":"tool_use","id":"interrupted","name":"Read",
+                                "input":{"file_path":absolute("/d.png")}}
+                        ]),
+                    ),
+                    record(
+                        "user",
+                        json!([
+                            {"type":"tool_result","tool_use_id":"declined","is_error":true},
+                            {"type":"tool_result","tool_use_id":"code"},
+                            {"type":"tool_result","tool_use_id":"read"}
                         ]),
                     ),
                 ]
