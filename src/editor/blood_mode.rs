@@ -94,11 +94,8 @@ fn glyphs(buffer: &RenderBuffer, solid: &mut Vec<bool>) {
     solid.resize(buffer.cells.len(), false);
     for (index, cell) in buffer.cells.iter().enumerate() {
         if cell.c != ' ' {
-            let wide = cell.c > '\u{2e7f}' && display_width(&cell.text) > 1;
-            solid[index] = true;
-            if wide && index + 1 < solid.len() {
-                solid[index + 1] = true;
-            }
+            let end = (index + display_width(&cell.text).max(1)).min(solid.len());
+            solid[index..end].fill(true);
         }
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::{buffer::Buffer, config::Config, lsp::LspManager};
+use unicode_segmentation::UnicodeSegmentation;
 
 const PAGE: Style = Style {
     fg: Some(rgb(200, 200, 200)),
@@ -16,10 +17,13 @@ const BLOOD_PAGE: Style = Style {
     underline: false,
 };
 
+/// Has wide characters from below and above the CJK blocks.
+const LINE: &str = "let 漢字 = pour(\"❤️ ⚡ ©️ 🩸\");";
+
 fn page(style: &Style) -> RenderBuffer {
     let mut buffer = RenderBuffer::new(60, 20, style);
     for row in 0..18 {
-        buffer.set_text(4, row, "let 漢字 = pour(\"red\");", style);
+        buffer.set_text(4, row, LINE, style);
     }
     buffer
 }
@@ -44,11 +48,19 @@ fn play(returning: bool, fps: f32, mut check: impl FnMut(&Motion)) -> Motion {
 #[test]
 fn words_are_never_replaced_by_blood() {
     let live = page(&BLOOD_PAGE);
+    let mut words = vec![false; live.width];
+    let mut column = 4;
+    for grapheme in LINE.graphemes(true) {
+        let end = column + display_width(grapheme);
+        words[column..end].fill(grapheme != " ");
+        column = end;
+    }
+    assert_eq!(display_width("❤️⚡©️🩸"), 8);
     for returning in [false, true] {
         let mut painted = 0;
         play(returning, 30.0, |motion| {
             for (index, (shown, real)) in motion.frame.cells.iter().zip(&live.cells).enumerate() {
-                if motion.solid[index] {
+                if index / live.width < 18 && words[index % live.width] {
                     assert_eq!(shown.text, real.text);
                 } else if shown.text != real.text {
                     assert!(BLOCKS.contains(&shown.c));
