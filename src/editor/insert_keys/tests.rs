@@ -184,12 +184,30 @@ async fn insert_keys_leave_the_same_text_as_neovim() {
         ("i<C-r>bZ<Esc>j$.", TEXT, (1, 8), "above word|foo bar b1 baz|below teb22Zxt qb1 q|                b22Z", (3, 19)),
         ("iab<C-r>bZ<Esc>u", TEXT, (1, 8), "above word|foo bar baz|below text qq", (1, 8)),
         ("i<C-r>b<C-w>X<Esc>", TEXT, (1, 8), "above word|foo bar b1 baz|below Xxt qq", (2, 6)),
-        ("I<C-w>ab<C-u>X<Esc>", TEXT, (1, 8), "Xfoo bar baz|below text qq", (0, 0)),
-        ("i<C-w>ab<C-u>X<Esc>", TEXT, (1, 8), "above word|foo Xbaz|below text qq", (1, 4)),
         ("i<BS><BS>ab<C-u>X<Esc>", TEXT, (1, 8), "above word|Xbaz|below text qq", (1, 0)),
         ("3i<C-w>X<Esc>j$.", TEXT, (1, 8), "above word|foo Xbaz|below text Xq", (2, 11)),
         ("iab<C-w><C-w>X<Esc>uu", TEXT, (1, 8), "above word|foo bar abbaz|below text qq", (1, 10)),
         ("i<C-w>X<Esc>", "foobar baz\n", (0, 3), "Xbar baz", (0, 0)),
+        ("i<BS>ab<C-u>X<Esc>", "one two\nthree four\n", (1, 0), "one twoXthree four", (0, 7)),
+        ("i<BS>ab<C-w>X<Esc>", "one two\nthree four\n", (1, 0), "one twoXthree four", (0, 7)),
+        ("o<BS>ab<C-w>X<Esc>", "one two\nthree four\n", (1, 0), "one two|three fourX", (1, 10)),
+        ("i<BS>ab<C-u><C-u>X<Esc>", "one two\nthree four\n", (1, 0), "Xthree four", (0, 0)),
+        ("i<BS><BS>ab<C-u>X<Esc>", "one two\nthree four\n", (1, 0), "one twaXthree four", (0, 7)),
+        ("i<C-w>ab<C-u>X<Esc>j0.", "one two\nthree four\nfive\n", (1, 0), "Xthree fourXfive", (0, 11)),
+        ("A foo<Left><C-u>X<Esc>", "keep this\n", (0, 0), "keep thisXo", (0, 9)),
+        ("A foo<Left><Right><C-u>X<Esc>", "keep this\n", (0, 0), "keep thisX", (0, 9)),
+        ("A foo<Left>x<C-u>X<Esc>", "keep this\n", (0, 0), "keep thisXo", (0, 9)),
+        ("A foo<Left><Right><C-u><C-u>X<Esc>", "keep this\n", (0, 0), "X", (0, 0)),
+        ("A<Left><Right><C-u>X<Esc>", "keep this\n", (0, 0), "X", (0, 0)),
+        ("A foo<Left><C-u>X<Esc>j$.", "keep this\nand that\n", (0, 0), "keep thisXo|Xt", (1, 0)),
+        ("I<C-w>ab<C-u>X<Esc>", TEXT, (1, 8), "Xfoo bar baz|below text qq", (0, 0)),
+        ("i<C-w>ab<C-u>X<Esc>", TEXT, (1, 8), "above word|foo Xbaz|below text qq", (1, 4)),
+        ("A<BS>ab<C-u>X<Esc>", "keep this\n", (0, 0), "keep thiaX", (0, 9)),
+        ("i<BS>ab<C-u>X<Esc>u", "one two\nthree four\n", (1, 0), "one twoabthree four", (0, 9)),
+        ("3i<C-r>b<Esc>", TEXT, (1, 8), "above word|foo bar b1 baz|below teb22b1 xt qq|           b22b1|              b22", (4, 16)),
+        ("o <C-u>X<Esc>", "    foo bar\n", (0, 0), "    foo bar|X", (1, 0)),
+        ("O <C-w>abx<C-w>X<Esc>", "    foo bar\n", (0, 0), "X|    foo bar", (0, 0)),
+        ("oab<Right><C-u>X<Esc>", "    foo bar\n", (0, 0), "    foo bar|    X", (1, 4)),
         ("iab<Del><C-w>X<Esc>", TEXT, (1, 8), "above word|foo bar Xaz|below text qq", (1, 8)),
     ];
     for (keys, text, cursor, expected, at) in cases {
@@ -211,7 +229,7 @@ async fn ctrl_and_alt_keys_without_a_meaning_type_nothing() {
     let mut editor = editor(TEXT, (1, 8));
     type_keys(&mut editor, "i").await;
     let mapped = editor.config.keys.insert.clone();
-    for letter in ('a'..='z').chain(['5', '[', '-', '.', '(']) {
+    for letter in ('a'..='z').chain(['5', '-', '.', '(']) {
         for modifiers in [
             KeyModifiers::CONTROL,
             KeyModifiers::ALT,
@@ -247,6 +265,37 @@ async fn ctrl_letters_stand_for_backspace_enter_and_tab() {
         assert_eq!(second_line(&format!("iab{key}")).await, "foo bar ab");
     }
     assert_eq!(second_line("i<C-i>").await, second_line("i<Tab>").await);
+}
+
+#[tokio::test]
+async fn ctrl_bracket_is_escape() {
+    // Terminals with Kitty's keyboard protocol send it as a key of its own.
+    let mut editor = editor(TEXT, (1, 8));
+    type_keys(&mut editor, "iab<C-[>").await;
+    assert!(!editor.is_insert());
+    assert_eq!(
+        outcome(&editor),
+        ("above word|foo bar abbaz|below text qq".into(), (1, 9))
+    );
+    type_keys(&mut editor, "i<C-r><C-[>").await;
+    assert!(editor.is_insert());
+    assert_eq!(editor.waiting_command, None);
+}
+
+#[tokio::test]
+async fn a_dialog_that_opens_after_ctrl_r_gets_the_next_key() {
+    let mut editor = editor(TEXT, (1, 8));
+    type_keys(&mut editor, "i<C-r>").await;
+    editor.current_dialog = Some(Box::new(crate::ui::Picker::new(
+        Some("Files".into()),
+        &editor,
+        &["one".into(), "two".into()],
+        None,
+    )));
+    type_keys(&mut editor, "a").await;
+    assert_eq!(editor.current_buffer().contents(), TEXT);
+    assert!(!editor.insert_register_pending);
+    assert_eq!(editor.waiting_command, None);
 }
 
 #[tokio::test]
@@ -340,6 +389,20 @@ async fn each_cursor_stops_where_its_own_register_row_starts() {
     assert_eq!(outcome(&editor).0, "one two|one two");
     type_keys(&mut editor, "<C-w>").await;
     assert_eq!(outcome(&editor).0, " two| two");
+}
+
+#[tokio::test]
+async fn several_cursors_insert_what_the_clipboard_holds_now() {
+    let mut editor = editor("one two\none two\n", (0, 0));
+    editor.config.clipboard.enabled = true;
+    editor.test_set_clipboard(Box::new(
+        crate::clipboard::MemoryClipboardProvider::with_text("new"),
+    ));
+    editor
+        .registers
+        .insert('+', Content::blockwise("X\nYZ\n".into()));
+    type_keys(&mut editor, "<C-n><C-n>c<C-r>+").await;
+    assert_eq!(outcome(&editor).0, "new two|new two");
 }
 
 #[tokio::test]

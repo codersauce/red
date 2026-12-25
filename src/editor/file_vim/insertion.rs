@@ -131,8 +131,8 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         let copies = match edit {
-            InsertEdit::Lines(_) => self.file_vim.insertion_count,
-            InsertEdit::Delete(_) | InsertEdit::TakeBack(_) | InsertEdit::Block(_) => 1,
+            InsertEdit::Lines(_) | InsertEdit::Block(_) => self.file_vim.insertion_count,
+            InsertEdit::Delete(_) | InsertEdit::TakeBack(_) => 1,
         };
         // Such an edit belongs to one place. It can't be repeated for a count or in the
         // other rows of a block.

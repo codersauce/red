@@ -817,6 +817,7 @@ impl Editor {
         }
         self.mode = super::Mode::Insert;
         self.insert_entry_cursor = None;
+        self.insertion_stop = None;
         self.generated_indent = None;
         self.move_to_active_multi_cursor(true);
         true
@@ -906,6 +907,7 @@ impl Editor {
         }
         self.mode = super::Mode::Normal;
         self.insert_entry_cursor = None;
+        self.insertion_stop = None;
         self.commit_transaction(self.cursor_snapshot());
         self.cancel_transaction_if_empty();
         if let Some(session) = self.multi_cursor.as_mut() {

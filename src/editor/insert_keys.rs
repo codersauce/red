@@ -5,8 +5,9 @@
 //! lines or blocks are edits of their own, which dot makes again at the new place.
 
 use super::{
-    file_vim::actual_file_edit, with_line_ending, Action, BoxFuture, Content, ContentKind, Editor,
-    KeyAction, Mode, RenderBuffer, Runtime, TextPosition, TextRange,
+    file_vim::{actual_file_edit, vim_register},
+    with_line_ending, Action, BoxFuture, Content, ContentKind, Editor, KeyAction, Mode,
+    RenderBuffer, Runtime, TextPosition, TextRange, DEFAULT_REGISTER,
 };
 use crate::{
     config::EditingModel,
@@ -38,7 +39,113 @@ pub(super) enum InsertEdit {
     Block(String),
 }
 
+/// Where `Ctrl-w` and `Ctrl-u` stop once before they delete older text. It moves as in
+/// Neovim, where both keys also start a new undo step (`Ctrl-g u`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct InsertionStop {
+    /// Where the insertion started, or went on after the cursor moved.
+    start: TextPosition,
+    stop: TextPosition,
+    /// Whether the stop is still the start.
+    follows_start: bool,
+    /// Whether the cursor moved since the last edit.
+    moved: bool,
+    /// Whether anything was edited since the insertion or the undo step started.
+    edited: bool,
+}
+
 impl Editor {
+    /// Notes that an insertion starts at the cursor.
+    pub(super) fn start_insertion(&mut self) {
+        let start = self.cursor_text_position();
+        self.insert_entry_cursor = Some(self.cursor_snapshot());
+        self.insertion_stop = Some(InsertionStop {
+            start,
+            stop: start,
+            follows_start: true,
+            moved: false,
+            edited: false,
+        });
+    }
+
+    /// Notes that an insertion starts in a new line. The stop is before its indentation.
+    pub(super) fn start_insertion_in_new_line(&mut self) {
+        self.start_insertion();
+        if let Some(insertion) = &mut self.insertion_stop {
+            insertion.start.character = 0;
+            insertion.stop.character = 0;
+        }
+    }
+
+    /// Notes that a key such as an arrow moved the cursor inside the insertion.
+    pub(super) fn insertion_cursor_moved(&mut self) {
+        self.insert_entry_cursor = Some(self.cursor_snapshot());
+        if let Some(insertion) = &mut self.insertion_stop {
+            insertion.moved = true;
+        }
+    }
+
+    /// Call this before an edit of the insertion, with the cursor still at its old place.
+    pub(super) fn insertion_edit_starts(&mut self) {
+        let cursor = self.cursor_text_position();
+        let Some(insertion) = &mut self.insertion_stop else {
+            return;
+        };
+        if insertion.follows_start {
+            insertion.stop = insertion.start;
+        }
+        if std::mem::take(&mut insertion.moved) {
+            insertion.start = cursor;
+            // Typing on further to the right belongs to the same insertion.
+            if insertion.edited && cursor.character > insertion.stop.character {
+                insertion.follows_start = false;
+            }
+        }
+        insertion.edited = true;
+    }
+
+    /// Call this after an edit of the insertion that began with the cursor at `from`.
+    pub(super) fn insertion_edited(&mut self, from: TextPosition) {
+        let cursor = self.cursor_text_position();
+        if cursor >= from {
+            return;
+        }
+        if self.typed_text_start().is_some_and(|start| cursor < start) {
+            self.insert_entry_cursor = Some(self.cursor_snapshot());
+        }
+        let Some(insertion) = &mut self.insertion_stop else {
+            return;
+        };
+        if from.character == 0 && from.line == insertion.start.line {
+            // The line of the start was joined to the one above.
+            insertion.start = cursor;
+        }
+        let stop = &mut insertion.stop;
+        if cursor.line == stop.line && cursor.character < stop.character {
+            *stop = cursor;
+        }
+    }
+
+    /// Keeps the stop where it is from now on, as an undo step inside an insertion does.
+    fn freeze_insertion_stop(&mut self) {
+        let cursor = self.cursor_text_position();
+        if let Some(insertion) = &mut self.insertion_stop {
+            if std::mem::take(&mut insertion.follows_start) {
+                insertion.stop = insertion.start;
+            }
+            insertion.start = cursor;
+            insertion.moved = false;
+            insertion.edited = false;
+        }
+    }
+
+    /// Whether a dialog such as a picker gets the keys. Suggestions leave them to the file.
+    fn dialog_takes_keys(&self) -> bool {
+        self.current_dialog
+            .as_ref()
+            .is_some_and(|dialog| !dialog.allows_event_passthrough())
+    }
+
     /// Closes the suggestions first when a key other than Escape leaves Insert mode.
     pub(super) fn leaving_insert(&self, action: KeyAction) -> KeyAction {
         match action {
@@ -51,7 +158,8 @@ impl Editor {
         }
     }
 
-    /// The key that `Ctrl-h`, `Ctrl-j`, `Ctrl-m` or `Ctrl-i` stands for, unless it is mapped.
+    /// The key that `Ctrl-h`, `Ctrl-j`, `Ctrl-m`, `Ctrl-i` or `Ctrl-[` stands for, unless it
+    /// is mapped.
     pub(super) fn insert_key_alias(&self, event: &Event) -> Option<Event> {
         let Event::Key(key) = event else { return None };
         // Helix and dialogs such as pickers have their own meanings for these keys.
@@ -60,10 +168,7 @@ impl Editor {
             || self.insert_register_pending
             || self.waiting_key_action.is_some()
             || self.config.editing_model != EditingModel::Vim
-            || self
-                .current_dialog
-                .as_ref()
-                .is_some_and(|dialog| !dialog.allows_event_passthrough())
+            || self.dialog_takes_keys()
         {
             return None;
         }
@@ -71,6 +176,7 @@ impl Editor {
             KeyCode::Char('h') => KeyCode::Backspace,
             KeyCode::Char('j' | 'm') => KeyCode::Enter,
             KeyCode::Char('i') => KeyCode::Tab,
+            KeyCode::Char('[') => KeyCode::Esc,
             _ => return None,
         };
         let mapped = Self::key_string_for_event(event)
@@ -87,7 +193,7 @@ impl Editor {
         if !self.insert_register_pending {
             return None;
         }
-        if !self.inline_editor_focused() {
+        if !self.inline_editor_focused() || self.dialog_takes_keys() {
             self.cancel_insert_register();
             return None;
         }
@@ -188,12 +294,14 @@ impl Editor {
             self.delete_backwards_at_multi_cursors(kind);
             return self.notify_change(runtime).await;
         }
+        self.freeze_insertion_stop();
         let cursor = self.cursor_text_position();
-        let start = self.insertion_start();
-        let Some(target) = self.backwards_target(kind, cursor, start) else {
+        let stop = self.insertion_stop.map(|insertion| insertion.stop);
+        let Some(target) = self.backwards_target(kind, cursor, stop) else {
             return Ok(());
         };
         if self.file_insertion_is_running() {
+            let start = self.typed_text_start();
             if start.is_some_and(|start| target >= start) {
                 return self.take_back_typed_text(target, buffer, runtime).await;
             }
@@ -225,10 +333,15 @@ impl Editor {
         self.begin_transaction("insert");
         if self.multi_cursor_is_inserting() {
             // The rows that several cursors yanked go back to one cursor each.
-            let content = match self.registers.get(&name.to_ascii_lowercase()) {
-                Some(content) if content.kind == ContentKind::Blockwise => content.clone(),
-                _ => Content::charwise(text),
-            };
+            // The clipboard can hold something else by now than what Red stored.
+            let content = [name.to_ascii_lowercase(), DEFAULT_REGISTER]
+                .iter()
+                .filter_map(|name| self.registers.get(name))
+                .find(|content| {
+                    content.kind == ContentKind::Blockwise && vim_register(content) == register
+                })
+                .cloned()
+                .unwrap_or_else(|| Content::charwise(text));
             self.insert_register_at_multi_cursors(&content);
             return self.notify_change(runtime).await;
         }
@@ -264,20 +377,20 @@ impl Editor {
         self.notify_change(runtime).await
     }
 
-    /// Where the running insertion started. Moving the cursor starts a new one.
-    pub(super) fn insertion_start(&self) -> Option<TextPosition> {
+    /// Where the text starts that was typed without moving the cursor.
+    fn typed_text_start(&self) -> Option<TextPosition> {
         self.insert_entry_cursor.map(|entry| {
             TextPosition::new(entry.y, self.grapheme_to_char_on_line(entry.x, entry.y))
         })
     }
 
     /// The first position that the key deletes, or `None` at the start of the file. A deletion
-    /// stops once at the start of the insertion, and the next one goes past it.
+    /// ends at `stop`, and the next one goes past it.
     pub(super) fn backwards_target(
         &self,
         kind: Backwards,
         cursor: TextPosition,
-        start: Option<TextPosition>,
+        stop: Option<TextPosition>,
     ) -> Option<TextPosition> {
         let line = cursor.line;
         if cursor.character == 0 {
@@ -302,29 +415,27 @@ impl Editor {
                 }
             }
         };
-        let stop = start
-            .filter(|start| start.line == line && start.character < cursor.character)
-            .map_or(0, |start| start.character);
+        let stop = stop
+            .filter(|stop| stop.line == line && stop.character < cursor.character)
+            .map_or(0, |stop| stop.character);
         Some(TextPosition::new(line, character.max(stop)))
     }
 
     /// Makes the edit at the cursor. Returns whether it changed the text.
     pub(super) fn apply_insert_edit(&mut self, edit: &InsertEdit, copies: usize) -> bool {
         let revision = self.current_buffer().revision();
+        self.insertion_edit_starts();
+        let from = self.cursor_text_position();
         match edit {
             InsertEdit::Delete(kind) => {
                 let cursor = self.cursor_text_position();
-                let start = self.insertion_start();
-                let Some(target) = self.backwards_target(*kind, cursor, start) else {
+                let stop = self.insertion_stop.map(|insertion| insertion.stop);
+                let Some(target) = self.backwards_target(*kind, cursor, stop) else {
                     return false;
                 };
                 self.generated_indent = None;
                 self.replace_range(TextRange::new(target, cursor), "");
                 self.move_to_insert_text_position(target);
-                // Text typed from here on is a new piece for the next deletion.
-                if start.is_some_and(|start| start.line == target.line && target < start) {
-                    self.insert_entry_cursor = Some(self.cursor_snapshot());
-                }
             }
             InsertEdit::TakeBack(characters) => {
                 let cursor = self.cursor_text_position();
@@ -344,10 +455,13 @@ impl Editor {
                 self.insert_entry_cursor = Some(self.cursor_snapshot());
             }
             InsertEdit::Block(text) => {
-                self.insert_block_rows(text);
+                for _ in 0..copies.max(1) {
+                    self.insert_block_rows(text);
+                }
                 self.insert_entry_cursor = Some(self.cursor_snapshot());
             }
         }
+        self.insertion_edited(from);
         self.current_buffer().revision() != revision
     }
 

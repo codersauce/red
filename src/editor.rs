@@ -1981,6 +1981,7 @@ pub struct Editor {
 
     /// Cursor position where the current insert session began.
     insert_entry_cursor: Option<CursorSnapshot>,
+    insertion_stop: Option<insert_keys::InsertionStop>,
     /// `Ctrl-r` in Insert mode waits for the name of a register.
     insert_register_pending: bool,
 
@@ -3973,6 +3974,7 @@ impl Editor {
             compact_hidden_panes: Default::default(),
             pending_panel_events: Vec::new(),
             insert_entry_cursor: None,
+            insertion_stop: None,
             insert_register_pending: false,
             generated_indent: None,
             waiting_command: None,
@@ -18518,7 +18520,7 @@ impl Editor {
             }
 
             if matches!(old_mode, Mode::Normal) && matches!(new_mode, Mode::Insert) {
-                self.insert_entry_cursor = Some(self.cursor_snapshot());
+                self.start_insertion();
                 self.begin_transaction("insert");
             }
 
@@ -18534,6 +18536,7 @@ impl Editor {
                 // EnterMode renders before the generic post-action cursor-goal refresh.
                 self.refresh_cursor_goal();
                 self.insert_entry_cursor = None;
+                self.insertion_stop = None;
                 let after_cursor = self.cursor_snapshot();
                 self.commit_transaction(after_cursor);
                 self.cancel_transaction_if_empty();
@@ -19948,7 +19951,7 @@ impl Editor {
                 let target_line = line + 1;
                 let decision = self.indentation_decision_for_line(target_line);
                 let target_columns = self.apply_indentation_to_line(target_line, decision, true);
-                self.insert_entry_cursor = Some(self.cursor_snapshot());
+                self.start_insertion_in_new_line();
                 self.mark_generated_indent(target_line, target_columns);
                 self.notify_change(runtime).await?;
                 self.refresh_cursor_goal();
@@ -19995,7 +19998,7 @@ impl Editor {
                 self.mode = Mode::Insert;
                 let decision = self.indentation_decision_for_line(line);
                 let target_columns = self.apply_indentation_to_line(line, decision, true);
-                self.insert_entry_cursor = Some(self.cursor_snapshot());
+                self.start_insertion_in_new_line();
                 self.mark_generated_indent(line, target_columns);
                 self.notify_change(runtime).await?;
                 self.refresh_cursor_goal();
@@ -23368,7 +23371,7 @@ impl Editor {
                     self.move_to_first_selected_line(&selection);
 
                     if matches!(mode, Mode::Insert) {
-                        self.insert_entry_cursor = Some(self.cursor_snapshot());
+                        self.start_insertion();
                         if !self.transaction_active() {
                             self.begin_transaction("insert block");
                         }
@@ -23438,7 +23441,7 @@ impl Editor {
             self.execute_block_action(buffer, runtime, Mode::Insert)
                 .await?;
         } else {
-            self.insert_entry_cursor = Some(self.cursor_snapshot());
+            self.start_insertion();
             self.execute(&Action::EnterMode(Mode::Insert), buffer, runtime)
                 .await?;
         }
